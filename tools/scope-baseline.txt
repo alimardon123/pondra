@@ -27,7 +27,7 @@ node kv/slate.rs 3
 node learned.rs 2
 node log.rs 4
 node matches.rs 4
-node node.rs 12
+node node.rs 11
 node node/kept.rs 1
 node node/run.rs 4
 node once.rs 2

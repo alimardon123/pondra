@@ -73,7 +73,7 @@ impl crate::lake_state::LakeState for Feeding {
 
 /// The feeds' job kind (added by the `kafka` extension): on every node that writes, a look at the feeds when a commit
 /// comes, and at least every 5 s (`look`).
-pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind { name: "feeds", wakes: crate::jobs::Wakes::CommitsOr(Duration::from_secs(5)), on: crate::jobs::On::Writers, counted: "tasks", extension: "kafka", run: |a| Box::pin(look(a)) };
+pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind { name: "feeds", wakes: crate::jobs::Wakes::CommitsOr(Duration::from_secs(5)), on: crate::jobs::On::Writers, counted: "tasks", extension: "kafka", backups: false, vital: false, run: |a| Box::pin(look(a)) };
 
 /// One look at the feeds (the runner's turn, every node: this node's shards of every feed run, and the others stopped, as
 /// feeds come and go and as nodes join and leave).

@@ -210,14 +210,19 @@ impl App {
 
     /// Phase 6's entry (step 8, l6/step8-run-plan.md): a statement as the front made it (`front::Expanded`), its `$n`
     /// bound to `params` once planned (`engine::bound`; here only, as the nodes a spread query is sent to get its text),
-    /// planned and run. It is planned from `front.tree`, the front's parse, handed down as a value
-    /// (`engine::planned_from`) and rewritten as a tree (`sys::planned_front`); with none, its text is parsed once. The
-    /// text goes along for what reads it as text: its history, the nodes a spread query is sent to, the checks of what it
-    /// reads (`here_only_for`).
+    /// planned and run. It is planned from its parse, handed down as a value: `front.tree`, the front's, rewritten as a tree
+    /// (`sys::planned_front`), or with none its text's, parsed once where its session plans from a parse
+    /// (`query::session_parsed`, `engine::planned_from`). A rewritten print is kept as no text's parse, so nothing finds the
+    /// tree by that print. The text goes along for what reads it as text: its history, the nodes a spread query is sent to,
+    /// the checks of what it reads (`here_only_for`).
     pub async fn query_front(&self, front: &crate::front::Expanded, params: &crate::engine::Params, spread: Option<&str>, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
-        match self.query_planned(&crate::sys::planned_front(front)?, params, spread, scope).await {
-            // (as `query`: `*` left as it is when `sys::hide`'s EXCLUDE names a column its table lacks)
-            Err(e) if crate::query::handed().is_none() && excluded(&front.text, &format!("{e:#}")) => self.query_bound(&crate::asof::as_of(&front.text)?, params, spread, false, scope).await,
+        match self.query_planned(&crate::sys::planned_front(front, true)?, params, spread, scope).await {
+            // (as `query`: `*` left as it is when `sys::hide`'s EXCLUDE names a column its table lacks, the tree rewritten
+            // again without it; a plan's spot is one in that text, as `query_as` says it)
+            Err(e) if crate::query::handed().is_none() && excluded(&front.text, &format!("{e:#}")) => {
+                let again = crate::sys::planned_front(front, false)?;
+                self.query_planned(&again, params, spread, scope).await.map_err(|e| spot_within(e, &again.text))
+            }
             r => r,
         }
     }
@@ -245,15 +250,9 @@ impl App {
     /// procedures calling procedures 16 deep don't run out of stack.
     #[inline(never)]
     pub fn query_as<'a>(&'a self, query: &'a str, spread: Option<&'a str>, files: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<RecordBatch>>> {
-        self.query_bound(query, &[], spread, files, scope)
-    }
-
-    /// `query_as`, its placeholders bound to `params` (`query_front`'s second try).
-    #[inline(never)]
-    fn query_bound<'a>(&'a self, query: &'a str, params: &'a crate::engine::Params, spread: Option<&'a str>, files: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<RecordBatch>>> {
         Box::pin(async move {
             // (every door: files listed once a statement; a plan's spot is one in `query`, which a script's door may say: E1)
-            crate::ext::listing(self.query_listed(query, None, params, spread, files, scope)).await.map_err(|e| spot_within(e, query))
+            crate::ext::listing(self.query_listed(query, None, &[], spread, files, scope)).await.map_err(|e| spot_within(e, query))
         })
     }
 
@@ -298,13 +297,23 @@ impl App {
         let cap = scope.max_rows().filter(|_| top && ANSWERING.try_with(|_| ()).is_ok());
         let run = async {
             // (a plain EXPLAIN ANALYZE spreads as its query would, and answers what each member's steps ran: step 11.2)
-            let analyzed = crate::explain::analyzed(query);
+            let analyzed = crate::explain::analyzed(query, tree);
             let spread_sql = analyzed.as_deref().unwrap_or(query);
             // (typed parameters: here only, as the nodes it would be sent to are sent its text, which doesn't carry them)
             let over = if spread == Some("0") || !params.is_empty() || self.here_only_for(spread_sql, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
             // (boxed, and only with nodes to spread over: its future is 300 KB, which every query on one node carried)
             let spread_out = match over.live > 1 {
-                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, spread == Some("1"), analyzed.is_some(), scope)).await,
+                true => {
+                    // (its own share and the log tail are planned here from its text (`spmd::plan`): its tree kept as that
+                    // text's parse, so neither parses it again; an EXPLAIN ANALYZE's spreads its query, another text)
+                    // (copied only when the text has none kept yet: a tree the front kept as this very text's is found as it is)
+                    if let (Some(Ok(stmts)), None) = (tree.map(|t| &**t), &analyzed) {
+                        if crate::parsed::already(query).is_none() {
+                            crate::parsed::keep(query, stmts.clone());
+                        }
+                    }
+                    Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, spread == Some("1"), analyzed.is_some(), scope)).await
+                }
                 false => Ok(None),
             };
             match spread_out {
@@ -322,13 +331,16 @@ impl App {
             }
             let here = crate::clock::Instant::now();
             let members = (crate::lists::now(query) && self.members.nodes().len() > 1).then(|| (self.members.me().to_string(), self.members.nodes())); // (a list read now answers for every member: `each_node`)
-            let ctx = crate::each_node::within(members, crate::query::session_for(&self.lake, query, "", None, scope)).await?;
+            // (its parse: the one handed down, or its text's, made once where its session plans from one, for its plan too)
+            let parse = tree.cloned().map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from);
+            let ctx = crate::each_node::within(members, crate::query::session_parsed(&self.lake, query, &parse, scope)).await?;
             crate::query::mark("session with its tables");
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             crate::explain::prepare(&ctx, query); // (each operator's expected rows: `explain::expected`)
             let peak = &crate::query::peak_pool(&ctx); // (this statement's own memory pool: the peak its cost reports; the closure below runs again on a retry)
+            let parse = &parse;
             let out = crate::query::frugally(&self.lake.node, &ctx, |ctx| async move {
-                let df = crate::engine::sql_from(&ctx, query, tree, params).await?; // (from the front's parse, where the caller has it)
+                let df = crate::engine::sql_from(&ctx, query, parse.get(), params).await?; // (from its parse, handed down or made for what it names)
                 crate::query::mark("parsed to logical plan");
                 let (state, logical) = df.into_parts();
                 crate::history::named_columns(&logical); // (as SQL named them, before the planner's rules moved any)
@@ -689,20 +701,28 @@ impl App {
 
 /// The core's job kinds (`jobs::Kinds`, added by the engine; an extension adds its own, as kafka's feeds): streaming tasks
 /// on every node that writes, and the leader's: views filled from the rows already there, stream joins, views kept by
-/// key, the tasks' ticks, and windows emitted once. A wake starts the due ones in this order.
+/// key, the tasks' ticks, and windows emitted once; then tiering: the paced round and the million-row trigger
+/// (`App::tier_all`). A wake starts the due ones in this order.
 pub(crate) static KINDS: &[crate::jobs::Kind] = &[
-    crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine",
+    crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { crate::tasks::run_all(&a.lake, &*a.members, a.log()?).await }) },
-    crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+    crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { crate::views::fill_all(&a).await }) },
-    crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+    crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { crate::views::join_all(&a.lake, a.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?).await }) },
-    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
-    crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine",
+    crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(crate::runs::ticks(a)) },
-    crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine",
+    crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine", backups: false, vital: false,
         run: |a| Box::pin(async move { crate::views::emit_all(&a).await }) },
+    // (the paced round: as the node's loop ran it, a round a period from its start, and a panic stops the node; a backup
+    // tends its clones' pins in it: `backup::tend`, hourly)
+    crate::jobs::Kind { name: "tiering", wakes: crate::jobs::Wakes::Round, on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: true, vital: true,
+        run: |a| Box::pin(async move { a.tier_all(0).await.map(|_| ()) }) },
+    // (a backup has no backlog: the paced kind tends its pins, as both loops did)
+    crate::jobs::Kind { name: "tiering backlog", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true,
+        run: |a| Box::pin(async move { a.tier_all(1_000_000).await.map(|_| ()) }) },
 ];
 
 /// An answer `App::remembered` gives: the bytes another run kept (remembered, or shared by the

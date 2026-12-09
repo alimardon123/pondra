@@ -389,18 +389,37 @@ fn begins(sql: &str, at: usize) -> bool {
     before.is_empty() || before.ends_with([';', '(']) || as_word || sql.contains("--") || sql.contains("/*")
 }
 
-/// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace before each (case aside): whitespace as
-/// the looks' `\s` reads it, U+00A0 too, so a trigger stays a superset of its look (11-08 audit L12).
-fn follows(sql: &str, mut at: usize, rest: &[&str]) -> bool {
-    for piece in rest {
-        let tail = sql.get(at..).unwrap_or("");
-        at += tail.len() - tail.trim_start().len();
-        if !sql.get(at..at + piece.len()).is_some_and(|s| s.eq_ignore_ascii_case(piece)) {
-            return false;
-        }
-        at += piece.len();
+/// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace or comment before each (case aside):
+/// whitespace as the looks' `\s` reads it, U+00A0 too, so a trigger stays a superset of its look (11-08 audit L12); a
+/// comment as a statement hook reads past it (`dialect::Rest`), so `VERSION AS /* … */ OF 3` fires `as of`.
+fn follows(sql: &str, at: usize, rest: &[&str]) -> bool {
+    let Some((piece, more)) = rest.split_first() else { return true };
+    let tail = sql.get(at..).unwrap_or("");
+    let at = at + tail.len() - tail.trim_start().len();
+    let tail = &sql[at..];
+    if let Some(line) = tail.strip_prefix("--") {
+        return line.find('\n').is_some_and(|n| follows(sql, at + 3 + n, rest));
     }
-    true
+    if tail.starts_with("/*") {
+        return closed(tail).into_iter().flatten().any(|end| follows(sql, at + end, rest));
+    }
+    sql.get(at..at + piece.len()).is_some_and(|s| s.eq_ignore_ascii_case(piece)) && follows(sql, at + piece.len(), more)
+}
+
+/// Where a `/* … */` comment at the start of `c` ends, read flat (its first `*/`) and nested (Postgres's): a dialect
+/// reads it one way or the other.
+fn closed(c: &str) -> [Option<usize>; 2] {
+    let flat = c[2..].find("*/").map(|e| e + 4);
+    let (b, mut depth, mut i) = (c.as_bytes(), 0, 0);
+    while i + 1 < b.len() {
+        match &b[i..i + 2] {
+            b"/*" => (depth, i) = (depth + 1, i + 2),
+            b"*/" if depth == 1 => return [flat, Some(i + 2)],
+            b"*/" => (depth, i) = (depth - 1, i + 2),
+            _ => i += 1,
+        }
+    }
+    [flat, None]
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -426,7 +445,7 @@ pub mod tests {
 
     /// A word triggers where it stands whole, ASCII case aside, and `_` and digits are a word's: `my_pivot` and `pivot2`
     /// aren't `pivot`; anything not ASCII stands between words, so the trigger stays a superset of a look's `\b`. A mark
-    /// triggers anywhere, its pieces with any whitespace between them, Unicode's too.
+    /// triggers anywhere, its pieces with any whitespace or comment between them, Unicode's too.
     #[test]
     fn a_trigger_is_a_whole_word_or_a_mark() {
         let mut s = Passes::default();
@@ -442,6 +461,11 @@ pub mod tests {
         assert_eq!(fired("SELECT (x)\n\t. a"), [1]);
         assert_eq!(fired("SELECT (x)\u{A0}.a, (y)\u{2003}. b"), [1], "whitespace as `\\s` reads it: U+00A0 too (11-08 audit L12)");
         assert_eq!(fired("SELECT (x) , .5"), Vec::<usize>::new());
+        assert_eq!(fired("SELECT (x) /* a */ -- b\n .a"), [1], "a comment between a mark's pieces, as a hook reads past it");
+        assert_eq!(fired("SELECT (y)/* /* c */ */.b"), [1], "a nested one, read nested");
+        assert_eq!(fired("SELECT (y)/* /* c */.b"), [1], "or flat");
+        assert_eq!(fired("SELECT (x) /* a .b"), Vec::<usize>::new(), "an open comment");
+        assert_eq!(fired("SELECT (x) -- .a"), Vec::<usize>::new(), "a line comment to the end");
         assert_eq!(fired("SELECT x::INT"), [1]);
         assert_eq!(fired("SELECT \u{17F}ample"), [0, 1, 2], "Unicode's case folding: every pass");
         assert_eq!(fired("SELECT TOP 1 x"), [2]);

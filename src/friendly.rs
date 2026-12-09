@@ -207,6 +207,22 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: xor_next, read: xor_read, settle: |_| {} },
             }),
         },
+        // (a window frame's `EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS`, read with its call)
+        Pass {
+            name: "friendly.exclude",
+            order: 56,
+            words: vec!["exclude"],
+            marks: vec![],
+            run: Run::Parse(Parse {
+                claims: "exclude",
+                reads: &[
+                    "SELECT sum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t",
+                    "SELECT count(*) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) + 1 FROM t",
+                    "SELECT first_value(x) OVER (PARTITION BY g ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM t",
+                ],
+                hook: Hook::Prefix(excluded_frame),
+            }),
+        },
         Pass {
             name: "friendly.lambda",
             order: 20,
@@ -1351,6 +1367,121 @@ fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         edits.push((t.start[i], t.end(lit), call));
     }
     Ok(edits)
+}
+
+/// A call whose window frame ends in `EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS` (SQL's, as Postgres and DuckDB
+/// read it), read by the fallback dialect: the call is parsed as GenericDialect reads it without those words, and its
+/// first argument marked `pondra_excluding(x, 'current row')`, which `window_exclude::Excluded` makes the call over its
+/// frame less those rows (`count(*)` marks a 1; a call with no argument, `rank()`, reads no frame, so there is nothing to
+/// mark; NO OTHERS is the frame as written). None when the expression isn't such a call. (A WINDOW clause's frame with
+/// EXCLUDE isn't read: write it in the call's OVER.)
+fn excluded_frame(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let (end, cut, mode) = frame_excluded(p)?;
+    let mut tokens: Vec<TokenWithSpan> = (0..=end).filter(|n| !cut.contains(n)).map(|n| p.peek_nth_token_ref(n).clone()).collect();
+    tokens.push(TokenWithSpan::wrap(Token::EOF));
+    let generic = GenericDialect {};
+    let mut call = Parser::new(&generic).with_tokens_with_locations(tokens);
+    let read = match call.parse_expr() {
+        Ok(e) if call.peek_token_ref().token == Token::EOF => e,
+        Ok(_) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    (0..=end).for_each(|_| drop(p.next_token()));
+    Some(match (read, mode) {
+        (Expr::Function(f), Some(mode)) => excluding(f, mode).map(Expr::Function),
+        (read, _) => Ok(read),
+    })
+}
+
+/// Where a call `name(…) [FILTER (…)] [IGNORE | RESPECT NULLS] OVER (… frame EXCLUDE …)` starting at the parser's next
+/// token ends, the tokens of its EXCLUDE, and the rows it leaves out (None for NO OTHERS); None when it isn't one.
+fn frame_excluded(p: &Parser) -> Option<(usize, std::ops::RangeInclusive<usize>, Option<&'static str>)> {
+    let tok = |n: usize| &p.peek_nth_token_ref(n).token;
+    let is = |n: usize, w: &str| matches!(tok(n), Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let closing = |open: usize| {
+        let (mut depth, mut k) = (0usize, open);
+        loop {
+            match tok(k) {
+                Token::LParen => depth += 1,
+                Token::RParen if depth <= 1 => return Some(k),
+                Token::RParen => depth -= 1,
+                Token::EOF => return None,
+                _ => {}
+            }
+            k += 1;
+        }
+    };
+    if !matches!(tok(0), Token::Word(_)) || !matches!(tok(1), Token::LParen | Token::Period) {
+        return None; // (nearly every expression: no call)
+    }
+    let mut n = 0;
+    while matches!(tok(n + 1), Token::Period) && matches!(tok(n + 2), Token::Word(_)) {
+        n += 2;
+    }
+    if tok(n + 1) != &Token::LParen {
+        return None;
+    }
+    n = closing(n + 1)? + 1;
+    if is(n, "filter") && tok(n + 1) == &Token::LParen {
+        n = closing(n + 1)? + 1;
+    }
+    if (is(n, "ignore") || is(n, "respect")) && is(n + 1, "nulls") {
+        n += 2;
+    }
+    if !is(n, "over") || tok(n + 1) != &Token::LParen {
+        return None;
+    }
+    let (open, end) = (n + 1, closing(n + 1)?);
+    let mut depth = 0i32;
+    for k in open + 1..end {
+        match tok(k) {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            // (after a frame's end, at the window's own depth)
+            _ if depth == 0 && is(k, "exclude") && (is(k - 1, "row") || is(k - 1, "preceding") || is(k - 1, "following")) => {
+                let (last, mode) = if is(k + 1, "current") && is(k + 2, "row") {
+                    (k + 2, Some("current row"))
+                } else if is(k + 1, "group") || is(k + 1, "ties") {
+                    (k + 1, Some(if is(k + 1, "group") { "group" } else { "ties" }))
+                } else if is(k + 1, "no") && is(k + 2, "others") {
+                    (k + 2, None)
+                } else {
+                    return None;
+                };
+                return Some((end, k..=last, mode));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `f` with its first argument marked `pondra_excluding(x, 'mode')` (a `*` as 1). A call with no argument is left as it
+/// is; one whose first argument is named is refused, never run without its EXCLUDE.
+fn excluding(mut f: Function, mode: &str) -> Result<Function, ParserError> {
+    let FunctionArguments::List(list) = &mut f.args else { return Ok(f) };
+    let Some(first) = list.args.first_mut() else { return Ok(f) };
+    let x = match first {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => std::mem::replace(x, Expr::value(Value::Null)),
+        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Expr::value(Value::Number("1".into(), false)),
+        _ => return Err(ParserError::ParserError(format!("EXCLUDE {}: {}'s first argument is named; write it as the first one, unnamed", mode.to_uppercase(), f.name))),
+    };
+    let mark = Function {
+        name: ObjectName::from(vec![Ident::new("pondra_excluding")]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(x)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(Value::SingleQuotedString(mode.into()))))],
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    };
+    *first = FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(mark)));
+    Ok(f)
 }
 
 /// A LIKE pattern as an anchored regular expression: `%` any run, `_` one character, the `escape` making the next character
@@ -4444,12 +4575,16 @@ const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
 /// arrow, which `->` elsewhere still is), so such a query is planned from this tree (`engine::sql`),
-/// the same way on every node. None for any other text.
-pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
+/// the same way on every node. Read from `tree`, the query's parse, where its caller hands one down (a door's query:
+/// `engine::planned_from`), else from its text's. None for any other text.
+pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<datafusion::sql::parser::Statement> {
     if !sql.contains("->") {
         return None;
     }
-    let mut stmts = crate::parsed::generic(sql).ok()?; // (the statement's kept parse, its own copy)
+    let mut stmts = match tree {
+        Some(tree) => (**tree).as_ref().ok()?.clone(), // (its own copy of the parse handed down)
+        None => crate::parsed::generic(sql).ok()?, // (the statement's kept parse, its own copy)
+    };
     let [stmt @ Statement::Query(_)] = stmts.as_mut_slice() else { return None };
     let mut found = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
@@ -4787,6 +4922,22 @@ mod tests {
         assert_eq!(text("SELECT @@VERSION AS version, @@Version").unwrap(), "SELECT version() AS version, version()");
         assert_eq!(text("SELECT '@@x', 1 -- @@y").unwrap(), "SELECT '@@x', 1 -- @@y");
         assert!(text("SELECT @@spid").unwrap_err().to_string().contains("@@spid is SQL Server's: Pondra's settings are SHOW spid"));
+        // (a window frame's EXCLUDE, read by the fallback dialect with its call: the call's first argument marked)
+        assert_eq!(
+            read("SELECT sum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t"),
+            read("SELECT sum(pondra_excluding(x, 'current row')) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t")
+        );
+        assert_eq!(
+            read("SELECT count(*) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING exclude group) + 1, string_agg(DISTINCT g, ',') FILTER (WHERE v > 1) OVER (ORDER BY v RANGE UNBOUNDED PRECEDING EXCLUDE TIES) FROM t"),
+            read("SELECT count(pondra_excluding(1, 'group')) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) + 1, string_agg(DISTINCT pondra_excluding(g, 'ties'), ',') FILTER (WHERE v > 1) OVER (ORDER BY v RANGE UNBOUNDED PRECEDING) FROM t")
+        );
+        assert_eq!(
+            read("SELECT rank() OVER (ORDER BY v ROWS UNBOUNDED PRECEDING EXCLUDE GROUP), last_value(x) OVER (ORDER BY v ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE NO OTHERS) FROM t"),
+            read("SELECT rank() OVER (ORDER BY v ROWS UNBOUNDED PRECEDING), last_value(x) OVER (ORDER BY v ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM t")
+        );
+        // (DuckDB's `* EXCLUDE ties` leaves a column out, as generic reads it; a named first argument is refused)
+        assert!(crate::parsed::read("SELECT * EXCLUDE ties FROM t").is_ok());
+        assert!(crate::parsed::read("SELECT f(a => x) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM t").is_err());
     }
 
     /// DuckDB 1.2's prefix alias, in a SELECT list and a FROM: the AS form; a Snowflake path, a cast, a named argument,
@@ -5463,6 +5614,9 @@ mod tests {
         assert!(s.contains(r#"u.s['a'] AS "a", u.s['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
     }
 
+    /// `lambdas` as a caller with no parse handed down calls it: from its text.
+    fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> { super::lambdas(sql, None) }
+
     #[test]
     fn lambdas_read() {
         let s = lambdas("SELECT array_filter(l, x -> x > 1 AND x < 5), j -> 'a' FROM t").unwrap().to_string();
@@ -5470,6 +5624,10 @@ mod tests {
         assert!(lambdas("SELECT j -> 'a' FROM t").is_none());
         let s = lambdas("SELECT list_filter(l, x -> x.a = 2 AND t.b = x.\"C\".d) FROM t").unwrap().to_string();
         assert!(s.contains("x -> x['a'] = 2 AND t.b = x['C']['d']"), "{s}");
+        // (a door's query: read from the parse handed down, not its text's)
+        let tree = std::sync::Arc::new(crate::parsed::generic("SELECT array_filter(l, x -> x > 2) FROM t"));
+        let s = super::lambdas("SELECT array_filter(l, x -> x > 1) FROM t", Some(&tree)).unwrap().to_string();
+        assert!(s.contains("x -> x > 2"), "{s}");
     }
 
     /// A lambda that takes each element's position too reads the list zipped with its positions, from 1: a transform

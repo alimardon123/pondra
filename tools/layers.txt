@@ -247,6 +247,7 @@ string_agg engine
 sys engine
 signin engine
 similar_to engine
+window_exclude engine
 tasks engine
 temp engine
 tier engine
