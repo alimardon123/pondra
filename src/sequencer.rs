@@ -1,0 +1,205 @@
+//! The counters `CREATE SEQUENCE` and identity columns keep (`sq/{name}`), as the leader's sequencer moves them inside its
+//! commits (`log.rs`); what a sequence is and how a node hands values out is seq.rs's.
+use crate::log::{Ack, Outcome};
+use crate::store::{json, Lake};
+use crate::table_record::Opt;
+use anyhow::{bail, ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+
+pub fn key(name: &str) -> String { format!("sq/{name}") }
+
+/// A sequence as the catalog keeps it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Sequence {
+    pub declared: Vec<Opt>,
+    pub last: i64,    // Postgres's last_value…
+    pub called: bool, // …and is_called: the next value is `last` (false) or the one after it
+    pub version: u64, // the commit that made or last changed it: a node's block from before goes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned: Option<String>, // `table.column`: an identity column's
+}
+
+impl Opt {
+    pub fn rank(&self) -> usize { [matches!(self, Opt::As(_)), matches!(self, Opt::Increment(_)), matches!(self, Opt::Min(_)), matches!(self, Opt::Max(_)), matches!(self, Opt::Start(_)), matches!(self, Opt::Cache(_)), matches!(self, Opt::Cycle(_))].iter().position(|m| *m).unwrap_or(0) }
+    fn sql(&self) -> String {
+        match self {
+            Opt::As(t) => format!("AS {t}"),
+            Opt::Increment(n) => format!("INCREMENT BY {n}"),
+            Opt::Min(Some(n)) => format!("MINVALUE {n}"),
+            Opt::Min(None) => "NO MINVALUE".into(),
+            Opt::Max(Some(n)) => format!("MAXVALUE {n}"),
+            Opt::Max(None) => "NO MAXVALUE".into(),
+            Opt::Start(n) => format!("START WITH {n}"),
+            Opt::Cache(n) => format!("CACHE {n}"),
+            Opt::Cycle(true) => "CYCLE".into(),
+            Opt::Cycle(false) => "NO CYCLE".into(),
+        }
+    }
+}
+
+/// The options as SQL, each kind once (the last written), in Postgres's order.
+pub fn options_sql(declared: &[Opt]) -> String {
+    let last: Vec<&Opt> = (0..7).filter_map(|r| declared.iter().rev().find(|o| o.rank() == r)).collect();
+    last.iter().map(|o| o.sql()).collect::<Vec<_>>().join(" ")
+}
+
+/// What a sequence's options come to.
+pub struct Shape {
+    pub start: i64,
+    pub increment: i64,
+    pub min: i64,
+    pub max: i64,
+    pub cache: i64,
+    pub cycle: bool,
+    pub as_type: &'static str, // its type: BIGINT, INTEGER or SMALLINT (the catalog's `seqtypid`)
+}
+
+/// The options worked out, Postgres's defaults where none is given, and checked.
+pub fn shape(declared: &[Opt]) -> Result<Shape> {
+    let last = |f: fn(&Opt) -> Option<Option<i64>>| declared.iter().rev().find_map(f);
+    let as_type = match declared.iter().rev().find_map(|o| if let Opt::As(t) = o { Some(t.to_lowercase()) } else { None }).as_deref() {
+        None | Some("bigint" | "int8" | "long") => "BIGINT",
+        Some("integer" | "int" | "int4") => "INTEGER",
+        Some("smallint" | "int2" | "short") => "SMALLINT",
+        Some(t) => bail!("a sequence counts in smallint, integer or bigint, not {t}"),
+    };
+    let (lo, hi) = match as_type {
+        "SMALLINT" => (i16::MIN as i64, i16::MAX as i64),
+        "INTEGER" => (i32::MIN as i64, i32::MAX as i64),
+        _ => (i64::MIN, i64::MAX),
+    };
+    let increment = last(|o| if let Opt::Increment(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
+    ensure!(increment != 0, "INCREMENT must not be zero");
+    let min = last(|o| if let Opt::Min(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { 1 } else { lo });
+    let max = last(|o| if let Opt::Max(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { hi } else { -1 });
+    ensure!(lo <= min && max <= hi, "MINVALUE ({min}) and MAXVALUE ({max}) must be within {as_type}'s range");
+    ensure!(min < max, "MINVALUE ({min}) must be less than MAXVALUE ({max})");
+    let start = last(|o| if let Opt::Start(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(if increment > 0 { min } else { max });
+    ensure!((min..=max).contains(&start), "START value ({start}) must be between MINVALUE ({min}) and MAXVALUE ({max})");
+    let cache = last(|o| if let Opt::Cache(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
+    ensure!(cache >= 1, "CACHE ({cache}) must be greater than zero");
+    let cycle = declared.iter().rev().find_map(|o| if let Opt::Cycle(c) = o { Some(*c) } else { None }).unwrap_or(false);
+    Ok(Shape { start, increment, min, max, cache, cycle, as_type })
+}
+
+/// What the sequencer is asked to do to the counters.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    Take { name: String, count: u64 },                                      // a block of values
+    Make { name: String, declared: Vec<Opt>, owned: Option<String> },        // made anew (one there replaced)
+    Alter { name: String, declared: Vec<Opt>, restart: Option<Option<i64>> }, // options added; RESTART [WITH n]
+    Set { name: String, value: i64, called: bool },                         // setval
+    Rename { name: String, to: String },
+    Drop { name: String },
+}
+
+/// The sequencer's copy of the counters it has touched (it alone writes `sq/`), and which this
+/// commit changed.
+#[derive(Default)]
+pub struct Held {
+    known: HashMap<String, Option<Sequence>>,
+    touched: BTreeSet<String>,
+}
+
+impl Held {
+    async fn get(&mut self, lake: &Lake, name: &str) -> Result<&mut Option<Sequence>> {
+        if !self.known.contains_key(name) {
+            let s = lake.cat.get::<Sequence>(&key(name)).await?;
+            self.known.insert(name.to_string(), s);
+        }
+        Ok(self.known.get_mut(name).expect("loaded"))
+    }
+
+    /// Carry out one op as commit `version`: its answer (a block's first value, how many and its
+    /// step: `block`), or why not.
+    pub async fn apply(&mut self, lake: &Lake, op: Op, version: u64) -> Result<Outcome> {
+        let refused = |e: String| Ok(Outcome::Refused(e));
+        let name = match &op {
+            Op::Take { name, .. } | Op::Make { name, .. } | Op::Alter { name, .. } | Op::Set { name, .. } | Op::Rename { name, .. } | Op::Drop { name } => name.clone(),
+        };
+        let slot = self.get(lake, &name).await?;
+        let (first, n, step) = match (op, slot.as_mut()) {
+            (Op::Make { declared, owned, .. }, _) => {
+                let start = match shape(&declared) {
+                    Ok(s) => s.start,
+                    Err(e) => return refused(format!("{e:#}")),
+                };
+                *slot = Some(Sequence { declared, last: start, called: false, version, owned });
+                (0, 0, 0)
+            }
+            (_, None) => return refused(format!("relation \"{name}\" does not exist")),
+            (Op::Take { count, .. }, Some(s)) => match take(s, &name, count) {
+                Ok(b) => b,
+                Err(e) => return refused(e),
+            },
+            (Op::Alter { declared, restart, .. }, Some(s)) => {
+                let all = [s.declared.clone(), declared].concat();
+                match shape(&all) {
+                    Ok(shape) => {
+                        if let Some(at) = restart {
+                            (s.last, s.called) = (at.unwrap_or(shape.start), false);
+                        }
+                        (s.declared, s.version) = (all, version);
+                    }
+                    Err(e) => return refused(format!("{e:#}")),
+                }
+                (0, 0, 0)
+            }
+            (Op::Set { value, called, .. }, Some(s)) => {
+                let Ok(shape) = shape(&s.declared) else { return refused(format!("sequence {name}'s options don't hold")) };
+                if !(shape.min..=shape.max).contains(&value) {
+                    return refused(format!("setval: value {value} is out of bounds for sequence \"{name}\" ({}..{})", shape.min, shape.max));
+                }
+                (s.last, s.called, s.version) = (value, called, version);
+                (0, 0, 0)
+            }
+            (Op::Rename { to, .. }, Some(_)) => {
+                let mut s = slot.take().expect("there");
+                s.version = version;
+                self.touched.insert(name);
+                *self.get(lake, &to).await? = Some(s);
+                self.touched.insert(to);
+                return Ok(Outcome::Acks(vec![Ack::default()]));
+            }
+            (Op::Drop { .. }, Some(_)) => {
+                *slot = None;
+                (0, 0, 0)
+            }
+        };
+        self.touched.insert(name);
+        Ok(Outcome::Acks(vec![Ack { block: first as u64, row: n, ms: step as u64, seg: version, ..Default::default() }]))
+    }
+
+    /// What this commit writes: the sequences it changed, and those it dropped.
+    pub fn writes(&mut self) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
+        let (mut puts, mut deletes) = (vec![], vec![]);
+        for name in std::mem::take(&mut self.touched) {
+            match self.known.get(&name).cloned().flatten() {
+                Some(s) => puts.push((key(&name), json(&s))),
+                None => deletes.push(key(&name)),
+            }
+        }
+        (puts, deletes)
+    }
+}
+
+/// Up to `count` values of `s`, from the next on: (the first, how many, the step). Past its
+/// bounds it starts again at the other end if it cycles; otherwise it is used up.
+fn take(s: &mut Sequence, name: &str, count: u64) -> std::result::Result<(i64, u64, i64), String> {
+    let shape = shape(&s.declared).map_err(|e| format!("{e:#}"))?;
+    let (inc, min, max) = (shape.increment, shape.min, shape.max);
+    let next = if s.called { s.last.checked_add(inc) } else { Some(s.last) };
+    let first = match next.filter(|v| (min..=max).contains(v)) {
+        Some(v) => v,
+        None if shape.cycle => if inc > 0 { min } else { max },
+        None if inc > 0 => return Err(format!("nextval: reached maximum value of sequence \"{name}\" ({max})")),
+        None => return Err(format!("nextval: reached minimum value of sequence \"{name}\" ({min})")),
+    };
+    let room = if inc > 0 { (max as i128 - first as i128) / inc as i128 } else { (first as i128 - min as i128) / -(inc as i128) } + 1;
+    let n = (count.max(1) as i128).min(room);
+    s.last = (first as i128 + (n - 1) * inc as i128) as i64; // (within the bounds: no overflow)
+    s.called = true;
+    Ok((first, n as u64, inc))
+}

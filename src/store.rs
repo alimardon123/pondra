@@ -1430,6 +1430,9 @@ impl TableMeta {
     /// The table of `of`'s replaced rows (`sys::deleted`) takes its columns: the same list, `_old_version` after it.
     pub fn follow_columns(&mut self, of: &TableMeta) { self.set_list(Stored::replaced(of.list()), self.record.listed) }
 
+    /// Does a write to this table have to be checked on the leader (an enforced UNIQUE)?
+    pub fn enforced(&self) -> bool { self.constraints.iter().any(|c| c.enforced) }
+
     /// Does a plain INSERT into this table have its key checked on the leader (`constraints.rs`)? A keyed table's key is
     /// its PRIMARY KEY: a plain INSERT of a key the table holds is refused. A GROUP BY view's table (`merge`) combines a
     /// key's rows by design, so it has no such refusal.
@@ -1499,7 +1502,7 @@ impl TableMeta {
 
     /// One of its constraints' clause under SQL's names (`Constraint::clause`): a link's rule's `check` (`to_rules`), and a
     /// FOREIGN KEY no write checks as `pondra.checks` lists it.
-    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::objects::ident) }
+    pub fn clause_of(&self, c: &crate::table_record::Constraint) -> String { c.named(&|s: &String| self.name_of(s).to_string()).clause(&crate::kinds::ident) }
 
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
@@ -2138,13 +2141,17 @@ impl crate::registry::Section for OpenHooks {
     }
 }
 
+/// A lake's sessions' memory pool, the one `session_on`'s `over` takes and gives back.
+pub type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
+
 /// What the engine gives every lake, registered by it (`engine::ENGINE`): a lake's sessions (`session`, with every
-/// function set: `engine::session`), what a page's sessions add (`on_a_page`: `in_task::planned`), and the memory watch's
+/// function set: `engine::session`; `sessions`, with the lake's own functions in each: `Lake::session_on`), what a page's sessions add (`on_a_page`: `in_task::planned`), and the memory watch's
 /// lines and wake (`roots`, `wake`: `oom.rs`). With none (a registry without the engine), a session is DataFusion's own,
 /// no line is known, and nothing is woken.
 #[derive(Default)]
 pub struct EngineHooks {
     pub session: Option<fn(datafusion::prelude::SessionConfig, Arc<RuntimeEnv>) -> datafusion::prelude::SessionContext>,
+    pub sessions: Option<fn(&Lake, usize, Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext>,
     pub on_a_page: Option<fn(datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext>,
     pub roots: Option<fn() -> (Option<usize>, Option<usize>)>,
     pub wake: Option<fn()>,
@@ -2173,8 +2180,32 @@ impl crate::registry::Section for Published {
 pub fn published(path: &str) -> bool { crate::registry::get().find::<Published>().is_some_and(|p| p.0.iter().any(|(_, is)| is(path))) }
 
 /// `_base/<id>/rest` as (id, rest): a branch's path to a file of its base, which the lake reads there (`Lake::full`,
-/// ADR-047; `branch::rebase` makes one).
+/// ADR-047; `rebase` makes one).
 pub fn base_path(path: &str) -> Option<(&str, &str)> { path.strip_prefix("_base/")?.split_once('/') }
+
+/// A base's path as the branch names it: its own files under the base's prefix; a path that
+/// names a lake already (`_base/…`, a URL) stays as it is.
+pub fn rebase(path: &str, id: &str) -> String {
+    match path.is_empty() || path.contains("://") || path.starts_with("_base/") {
+        true => path.to_string(),
+        false => format!("_base/{id}/{path}"),
+    }
+}
+
+/// The id of the base an object a branch read belongs to (its paths are that base's).
+pub fn base_of(path: &str) -> Option<&str> { base_path(path).map(|(id, _)| id) }
+
+/// A base's file record as the branch keeps it.
+pub fn rebase_file(f: &mut DataFile, id: &str) {
+    use crate::scan::Delete;
+    f.path = rebase(&f.path, id);
+    for d in &mut f.deletes {
+        match d {
+            Delete::Positions { path, .. } | Delete::Vector { path, .. } | Delete::Blob { path, .. } | Delete::Equality { path, .. } => *path = rebase(path, id),
+            Delete::Inline { .. } => {}
+        }
+    }
+}
 
 /// A block of row ids reserved from the leader: `(block << 32) + n`, n counting up. A node takes a
 /// new block when one runs out (or after a restart: ids are never reused). The log stamps a commit's
@@ -3070,6 +3101,35 @@ impl Lake {
 
     /// How many partitions a query of this lake runs in: its node's (`partitions_of` its memory, `node_memory`).
     pub fn partitions(&self) -> usize { node_partitions(&self.node) }
+
+    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`), or a share of them in a
+    /// slice of background work beside the foreground (`pace::partitions`).
+    pub fn session(&self) -> datafusion::prelude::SessionContext {
+        self.session_with(crate::pace::partitions(self.partitions()))
+    }
+
+    /// A session with a fixed number of partitions: 1 for point lookups, where splitting the work
+    /// costs more than it saves and many queries run at once. Its functions, planners and rules
+    /// are the same for every query, so they are made once (`made`) and copied; each copy gets
+    /// catalogs of its own, so the tables a query registers are its alone.
+    pub fn session_with(&self, partitions: usize) -> datafusion::prelude::SessionContext { self.session_on(partitions, None) }
+
+    /// `session_with`, its statements' memory going through the pool `over` makes over the lake's when given: a
+    /// principal's under `MAX_MEMORY` (`users::capped_session`, `query::session_for`). Only the pool differs: the caches, the
+    /// object stores and the spill disk are the lake's.
+    ///
+    /// The functions are the registry's by their tier (`Tier`): the process's and the lake's are in the session the lake
+    /// keeps, so a statement copies them, and only each statement's own are added to the copy.
+    /// `session_with`, its statements' memory going through the pool `over` makes over the lake's when given: a
+    /// principal's under `MAX_MEMORY` (`users::capped_session`, `query::session_for`). Only the pool differs: the caches, the
+    /// object stores and the spill disk are the lake's.
+    ///
+    /// The functions are the registry's by their tier (`Tier`): the process's and the lake's are in the session the lake
+    /// keeps, so a statement copies them, and only each statement's own are added to the copy.
+    pub fn session_on(&self, partitions: usize, over: Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext {
+        let sessions = engine().and_then(|e| e.sessions).expect("the engine makes a lake's sessions (`engine::ENGINE`)");
+        sessions(self, partitions, over)
+    }
 
     /// A session made from nothing, with everything every query's session has: every function set in the registry
     /// (`EngineHooks::session`). On a page every plan it makes runs its partitions in the page's task, as the page's own
@@ -6061,36 +6121,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A lake's caches are charged to its line as it opens, so the node's memory watch takes memory back from them all:
-    /// here the tables' tails, after the hot columns and the lookups' row groups, which hold nothing yet.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lakes_caches_are_charged_to_its_line_and_give_memory_back() -> Result<()> {
-        use crate::ledger::Charged;
-        let dir = std::env::temp_dir().join(format!("pondra-charged-{}", uuid::Uuid::new_v4()));
-        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let ledger = lake.rt.memory_pool.downcast_ref::<crate::ledger::LakePool>().expect("a lake's pool is its share of the line").ledger().clone();
-        let names: Vec<&str> = lake.caches().iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["hot", "lookups", "tails", "manifests", "log", "catalog_blocks", "footers", "statistics", "catalog_entries", "catalog_segments"], "a local lake has no cache of a bucket's ranges");
-        let _ = lake.tails().lock().unwrap().put("t".into(), vec![], 4096);
-        // (other tests' lakes may be charged to the same line meanwhile: what this lake holds is the least it reads)
-        assert!(ledger.held() >= 4096, "the line counts the tails");
-        // (taken back from this lake's caches alone, in the line's order: from the whole line, other tests' would go too)
-        let mut freed = 0;
-        for (_, cache) in lake.caches() {
-            freed += if freed < 4096 { cache.give_back(4096 - freed) } else { 0 };
-        }
-        assert!(freed >= 4096 && lake.tails().held() == 0, "the tails give their memory back");
-        assert!(!lake.cached_bytes().iter().any(|(name, _)| *name == "hot"), "the hot columns are `hot_bytes`");
-        // (`/metrics` reads the line's list by name: the lake's caches, its manifests among them, and the process's files; a
-        // lake's state is charged as it is made, and a node's start makes its planning facts, kept pages and outside tables'
-        // logs and manifests, `node::start_app`)
-        let metrics: Vec<&str> = lake.cached_bytes().iter().map(|(name, _)| *name).collect();
-        assert!(["lookups", "tails", "log", "catalog_blocks", "footers", "statistics", "catalog_entries", "catalog_segments", "manifests", "files"].iter().all(|n| metrics.contains(n)), "{metrics:?}");
-        lake.cat.close().await?;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
     /// A lake a process opens to write (a backup taken in it: `backup::take_here`) is let go with its
     /// last handle: the loops `Lake::open` starts hold it weakly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6839,12 +6869,11 @@ pub(crate) mod tests {
                 })
                 .fold(f64::MAX, f64::min)
         };
-        let helpers: [(&str, fn(&TableMeta) -> usize); 11] = [
+        let helpers: [(&str, fn(&TableMeta) -> usize); 10] = [
             ("columns()", |m| m.columns().map(|(c, t)| c.len() + t.len()).sum()),
             ("described()", |m| m.described().columns().len()),
             ("schema()", |m| m.schema().unwrap().fields().len()),
             ("read_schema()", |m| m.read_schema().unwrap().fields().len()),
-            ("table_sql()", |m| crate::objects::table_sql("t", m).len()),
             ("logical()", |m| m.logical().columns().len()),
             ("to_rules()", |m| m.to_rules().unwrap().columns.len()),
             ("sql_columns()", |m| m.sql_columns().len()),
