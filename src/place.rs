@@ -182,6 +182,13 @@ mod tests {
         assert_eq!(Ranges::of("t_feed", &seen).unwrap(), r);
         // (the deal is pinned: FNV and splitmix, not a random state, so a build or a machine can't change it)
         assert_eq!(&r.slots[..8], &[2, 1, 4, 0, 0, 4, 2, 2]);
+        // (and so is a key's hash, as an owner is only as stable as it: DataFusion's fixed repartition hash, foldhash's
+        // fixed state, the same on x86-64 and arm64. A target feature or a DataFusion that hashes otherwise fails here,
+        // not by members of one release dealing a key two ways)
+        let (k, s): (ArrayRef, ArrayRef) = (Arc::new(Int64Array::from(vec![Some(42), None])), Arc::new(StringArray::from(vec![Some("key 42"), None])));
+        assert_eq!(hashes(&[k.clone()]).unwrap(), [0xed5b_5072_6db8_abda, 0]);
+        assert_eq!(hashes(&[s.clone()]).unwrap(), [0x2abb_c2aa_c252_e904, 0]);
+        assert_eq!(hashes(&[k, s]).unwrap(), [0x1a7e_7320_83b4_b457, 0]);
         // (a key's owner is the same in any batch that holds it)
         let whole = r.owners(&rows(0, 10_000), &[0, 1]).unwrap();
         let parts: Vec<u32> = (0..10).flat_map(|i| r.owners(&rows(i * 1000, 1000), &[0, 1]).unwrap()).collect();
