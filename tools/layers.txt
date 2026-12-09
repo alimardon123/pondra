@@ -182,11 +182,15 @@ lateral engine
 lateral_join engine
 tried engine
 list_reduce engine
+sort_by engine
 late_rows engine
 layout engine
 learned engine
 lineage engine
+column_lineage engine
 usage engine
+read_by engine
+table_metrics engine
 lifted engine
 type_names engine
 literals engine
