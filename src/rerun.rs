@@ -767,7 +767,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             let timed = timed || changing(plan).is_some();
             (group_keys(plan), vec![], Some(Full { reads, timed }), why.unwrap_or_else(|| "asked for (refresh = 'full')".into()))
         }
-        Rule::OnChange | Rule::AddsUp | Rule::Join => bail!("{name} is kept from each change: it isn't run again"),
+        Rule::OnChange | Rule::AddsUp | Rule::Join | Rule::Top => bail!("{name} is kept from each change: it isn't run again"),
     };
     crate::format::require(lake, 2, "a materialized view that runs its query again (median, count(DISTINCT …), ORDER BY … LIMIT, …)").await?;
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
