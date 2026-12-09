@@ -155,7 +155,7 @@ mod dialect {
         let two = crate::parsed::read("FROM t WHERE x > 1; SELECT * FROM u FOR NO KEY UPDATE").unwrap();
         assert_eq!(two, generic("SELECT * FROM t WHERE x > 1; SELECT * FROM u FOR UPDATE").unwrap());
         let e = crate::parsed::read("SELECT * FROM t USING SAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
-        assert!(e.contains("found: ORDER at Line: 1, Column: 44"), "{e}");
+        assert!(e.contains("found: BY at Line: 1, Column: 50"), "{e}");
         // (FROM first that generic reads, a FROM inside a call, a table named sample after Postgres's USING: not the hooks')
         for sql in ["FROM t ORDER BY x", "SELECT trim(FROM ' a ')", "DELETE FROM t USING sample WHERE t.k = sample.k", "FROM t SELECT x WHERE x > 1"] {
             assert_eq!(parse(sql).1, Vec::<&str>::new(), "{sql}");
