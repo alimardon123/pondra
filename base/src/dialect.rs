@@ -158,7 +158,11 @@ pub fn spliced(d: &dyn Dialect, p: &mut Parser, mut edits: Vec<Splice>) -> Optio
         }
         at = e.to;
     }
-    // (then the rest of the text as it is: a statement's parse may read past a `;` of its own, a block's BEGIN … END)
+    // (then the rest of the text as it is: a statement's parse may read past a `;` of its own, a block's BEGIN … END; the
+    // whitespace before it goes, as the parse stops before whitespace after a statement's last token)
+    while toks.last().is_some_and(|t| matches!(t.token, Token::Whitespace(_))) {
+        toks.pop();
+    }
     let after = toks.len();
     let mut i = at;
     while p.token_at(i).token != Token::EOF {
