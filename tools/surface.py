@@ -36,7 +36,8 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT = os.path.join(REPO, "docs", "surface.json")
-SRC = sorted(glob.glob(os.path.join(REPO, "src", "*.rs")))
+# The Rust sources: src/'s and the base floor's (base/src/, whose lib.rs only declares modules).
+SRC = sorted(glob.glob(os.path.join(REPO, "src", "*.rs")) + [f for f in glob.glob(os.path.join(REPO, "base", "src", "*.rs")) if os.path.basename(f) != "lib.rs"])
 ROUTINES = "SELECT DISTINCT routine_name FROM information_schema.routines ORDER BY 1"
 # information_schema.columns doesn't list pondra's own tables (system_tables says what is used instead).
 SYSTEM_COLUMNS = ("SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns "
@@ -343,7 +344,7 @@ def collect_node(bin_path):
 # ---- SQLSTATEs, Python and JavaScript ----
 
 def collect_sqlstates():
-    with open(os.path.join(REPO, "src", "codes.rs"), encoding="utf-8") as f:
+    with open(os.path.join(REPO, "base", "src", "codes.rs"), encoding="utf-8") as f:
         return sorted(set(re.findall(r'"([0-9A-Z]{5})"', f.read())))
 
 

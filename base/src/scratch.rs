@@ -64,7 +64,7 @@ pub fn installed() -> Arc<dyn Scratch> { INSTALLED.get().cloned().unwrap_or_else
 
 /// The lock file in a spill folder. The process that made the folder holds it, so a folder whose
 /// lock another process can take is one its process left behind. It is not an object of the lake.
-pub(crate) const LOCK_FILE: &str = ".lock";
+pub const LOCK_FILE: &str = ".lock";
 
 /// The spill folders this process made and has not yet removed (`Folder`). A process static, as `MEMORY` is: a
 /// folder of a static (`store::SPILLS`) outlives a node until the program ends, and `leave` removes what is left.
@@ -112,7 +112,7 @@ impl Drop for Folder {
 /// scratch), else the temporary directory, unless that is itself held in memory (tmpfs: /tmp on Fedora
 /// and Arch), where a spill would free nothing: then the user's cache folder. A lake held in memory
 /// spills here too, and so do a query's spills (`store.rs`) and a shuffle's (`spill.rs`).
-pub(crate) fn spill_base() -> PathBuf {
+pub fn spill_base() -> PathBuf {
     if let Some(dir) = crate::env::get("PONDRA_SPILL_DIR").or_else(|| crate::env::get("PONDRA_CACHE_DIR")) {
         return PathBuf::from(dir);
     }
@@ -144,7 +144,7 @@ fn held_in_ram(dir: &FsPath) -> bool {
 /// made 0700 and used only while it is ours alone, so no other user can read what is in it or take a lock
 /// away; `name` elsewhere, where the temporary folder is the user's own. `base` is made first, parents and all
 /// (a PONDRA_SPILL_DIR not made yet). Refused (PermissionDenied) when it is someone else's or open to others.
-pub(crate) fn own_dir(base: &FsPath, name: &str) -> std::io::Result<PathBuf> {
+pub fn own_dir(base: &FsPath, name: &str) -> std::io::Result<PathBuf> {
     let dir = own_path(base, name);
     #[cfg(unix)]
     {

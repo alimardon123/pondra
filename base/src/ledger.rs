@@ -201,6 +201,14 @@ impl<K: Hash + Eq + Send, V: Send> Charged for Mutex<ByteLru<K, V>> {
     fn gives_back(&self) -> bool { true }
 }
 
+/// DataFusion's caches (a lake's Parquet footers and files' statistics, `store::Lake::kept`) keep what they hold at their
+/// own limits, and are counted. The impl lives here because base owns the trait.
+impl<K: datafusion::execution::cache::CacheKey, V: datafusion::execution::cache::CacheValue> Charged
+    for datafusion::execution::cache::default_cache::DefaultCache<K, V>
+{
+    fn held(&self) -> usize { self.memory_used() }
+}
+
 /// About the memory a parsed JSON value holds, to charge a cache of them (`ByteLru::put`): each value's own 32 bytes, a
 /// string's text, and each field's name with a map's overhead for it. Neither exact nor costly: a walk over what was parsed.
 pub fn json_bytes(v: &serde_json::Value) -> usize {
@@ -303,7 +311,7 @@ impl Ledger {
     /// A ledger whose queries hold `line` at most, inside `whole` with the caches (`line` itself when the setting is the whole
     /// line), alone on a root of its own sizes: a test's. A spiller's grow the caches don't make room for is refused, and
     /// the operator spills.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn new(line: usize, whole: usize) -> Arc<Ledger> { Ledger::on(&Root::new(line, whole), line, whole) }
 
     /// A node's budget on `root`, as `new` takes its sizes: the node's lakes share it, and the root holds it to what the
@@ -318,7 +326,7 @@ impl Ledger {
     }
 
     /// The root this budget is on: the process's memory.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     pub fn root(&self) -> &Arc<Root> { &self.root }
 
     /// A new lake's pool on this line.
@@ -655,6 +663,14 @@ pub trait Holds: Send + Sync {
     fn cap(&self, _bytes: u64) {}
     /// Whether it takes a cap (`cap`): a query spill disk does, a shuffle's pieces and the lakes in memory don't.
     fn capped(&self) -> bool { false }
+}
+
+/// A lake's query spill disk holds room on the process's spill disk (`store::spill_room`), and takes its cap from it (`set_room`).
+/// The impl lives here because base owns the trait.
+impl Holds for datafusion::execution::disk_manager::DiskManager {
+    fn held(&self) -> u64 { self.used_disk_space() }
+    fn cap(&self, bytes: u64) { let _ = self.set_max_temp_directory_size(bytes); } // (a disabled manager refuses: none is on the list)
+    fn capped(&self) -> bool { true }
 }
 
 /// A list of what holds room on a spill disk. Each is held weakly, so one that goes leaves it, and counted as it is now,
