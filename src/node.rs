@@ -4929,7 +4929,7 @@ mod tests {
                     let chosen = run(sql.clone()).await;
                     now.push_str(&format!("{sql}\n{}\n", chosen.iter().map(|c| format!("  {c}\n")).collect::<String>()));
                 }
-                while app.lake.hot().usage().2 > 0 {
+                while crate::hot::of(&app.lake).usage().2 > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
                 let same = now == said;
@@ -4988,7 +4988,7 @@ mod tests {
             // (a lake held in memory loads a file's columns on its first read, `hot`: once the last query's loads are done,
             // they are let go of, so the next reads the table's files from the store, the path this is about)
             let cold = || async {
-                let hot = app.lake.hot();
+                let hot = crate::hot::of(&app.lake);
                 for _ in 0..2000 {
                     if hot.usage().2 == 0 {
                         break;
@@ -5035,7 +5035,7 @@ mod tests {
             let explained = app.query("EXPLAIN SELECT sum(id) FROM f", Some("0"), &node.scope).await.unwrap();
             assert_eq!(said(&explained), None, "a plain EXPLAIN ran nothing");
             // (no column held, none on its way: the query reads the table's file from the store, `hot`)
-            let hot = app.lake.hot();
+            let hot = crate::hot::of(&app.lake);
             for _ in 0..2000 {
                 if hot.usage().2 == 0 {
                     break;

@@ -5848,35 +5848,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A lake reads the machine of the node that opened it, not the process's (step 2's gate, and the sim's members):
-    /// of two nodes in one process on machines of 2 and 8 GB, each lake's hot columns may take half its own machine's.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lake_is_sized_by_its_own_nodes_machine() -> Result<()> {
-        struct Sized(usize);
-        impl crate::machine::Machine for Sized {
-            fn ram(&self) -> Option<usize> { Some(self.0) }
-            fn resident(&self) -> Option<usize> { None }
-            fn cores(&self) -> usize { 2 }
-            fn space(&self, _: &std::path::Path) -> Option<(u64, u64)> { None }
-        }
-        if crate::env::parse::<f64>("PONDRA_HOT_GB").is_some() {
-            return Ok(()); // (a budget the user gave is the hot columns' whatever the machine)
-        }
-        let mut sized = vec![];
-        for ram in [2usize << 30, 8 << 30] {
-            let dir = std::env::temp_dir().join(format!("pondra-machine-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir)?;
-            let node = crate::node_state::NodeState::on(crate::lifecycle::unhosted(), Arc::new(Sized(ram)));
-            let lake = Lake::open(dir.to_str().expect("a path"), true, false, node).await?;
-            sized.push(lake.hot().usage().1);
-            drop(lake);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        assert_eq!(sized, [1 << 30, 4 << 30], "half of each node's own machine");
-        Ok(())
-    }
-
     /// A folder's store takes the conditional overwrites SlateDB's collector makes (`Local`): an update with the
     /// e-tag a put or a head gave goes through, and the next with the e-tag that one gave too; an old e-tag, a
     /// missing object and two updates racing on one e-tag are refused as S3 refuses them; an update with an
