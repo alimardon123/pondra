@@ -1416,7 +1416,7 @@ mod tests {
             let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
             assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
             // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)
-            assert!(crate::views::cannot_follow(&lake, "o", true).await.unwrap().is_empty());
+            assert!(crate::views::cannot_follow(&lake, "o").await.unwrap().is_empty());
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -1573,7 +1573,7 @@ mod tests {
             }
             let jf: crate::views::View = lake.cat.get(&crate::views::view_key("jf")).await.unwrap().unwrap();
             assert!(jf.ids, "a row view of a row view of a join carries its ids");
-            assert!(crate::views::cannot_follow(&lake, "o", true).await.unwrap().is_empty(), "nothing is refused for a change of o");
+            assert!(crate::views::cannot_follow(&lake, "o").await.unwrap().is_empty(), "nothing is refused for a change of o");
             let mut filed = 0;
             for sql in ["tier", "INSERT INTO o VALUES (3, 'north', 4), (4, 'east', 7)", "INSERT INTO m VALUES ('north', 'r'), ('west', 'p')",
                 "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)", "UPDATE m SET who = 'q' WHERE g = 'east'", "tier",
@@ -1722,6 +1722,112 @@ mod tests {
             for name in ["jn", "jr"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// Views of a keyed table (PRIMARY KEY) kept from each change: the table's UPDATE, DELETE and upserts hand them the rows
+    /// they replace (`change::appends`, `log::Append::followed`), which a view of sums and counts subtracts, one of a max works
+    /// its groups out again from, and a row view (filled through the table's fold, with its rows' ids, B2) takes its rows of
+    /// back, as does a row view of that view; their delete markers are no rows of theirs. Each equals its query right after an
+    /// INSERT, a DELETE, UPDATEs of a value, of the group column and of the key, upserts of keys it holds, a MERGE, a NULL group
+    /// filled and emptied, a key deleted and given again (one statement after another, and in one transaction), and
+    /// transactions, with no refresh between: still kept from each change. A view that looks across the table's rows (a
+    /// window) runs whole (`Step::Keyed`). A row view without its rows' ids (one made before) and a GROUP BY with no aggregate
+    /// have a change of the table refused, as an append table's is. The table's entry says such views follow it
+    /// (`TableMeta::taken_back`) until the last is dropped.
+    #[tokio::test]
+    async fn views_of_a_keyed_table_take_back_the_rows_its_changes_replace() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run_sql(&app, &node, "CREATE TABLE kt (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO kt VALUES (1, 'p', 1), (2, 'p', 2), (3, 'q', 3)").await.unwrap();
+            // (name, the columns compared, the query)
+            let views = [
+                ("kg", "g, s, n", "SELECT g, sum(v) AS s, count(*) AS n FROM kt GROUP BY g"),
+                ("kx", "g, hi", "SELECT g, max(v) AS hi FROM kt GROUP BY g"),
+                ("kw", "id, run", "SELECT id, sum(v) OVER (ORDER BY id) AS run FROM kt"),
+                ("kr", "id, g, w", "SELECT id, g, v * 2 AS w FROM kt WHERE v > 2"),
+                ("kc", "id, w", "SELECT id, w + 1 AS w FROM kr WHERE g <> 'r'"),
+            ];
+            // (a node from before would drop kt's flag as it writes kt's entry again: the first such view waits for every node to know it)
+            crate::format::as_if_a_node_knew(&lake, crate::format::TAKEN_BACK - 1);
+            let e = run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW kg AS {}", views[0].2)).await.unwrap_err();
+            assert!(format!("{e:#}").contains(&format!("format {}", crate::format::TAKEN_BACK)), "{e:#}");
+            assert!(lake.cat.get::<crate::views::View>(&crate::views::view_key("kg")).await.unwrap().is_none(), "refused whole");
+            crate::format::as_if_a_node_knew(&lake, crate::format::TAKEN_BACK);
+            for (name, _, sql) in &views {
+                run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                match *name {
+                    "kw" => assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some() && r.reason.starts_with("kt is keyed: ")), "kw: run whole, {:?}", v.rerun.map(|r| r.reason)),
+                    _ => assert!(v.rerun.is_none(), "{name}: kept from each change, not {:?}", v.rerun.map(|r| r.reason)),
+                }
+                assert_eq!(v.ids, name.starts_with("kr") || name.starts_with("kc"), "{name}: its rows keep their source rows' ids");
+            }
+            let flagged = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap().taken_back }
+            };
+            assert!(flagged("kt").await, "kt's changes go to the leader, which hands its views the rows they replace");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::TAKEN_BACK);
+            let steps = [
+                "INSERT INTO kt VALUES (6, 'q', 6)",
+                "DELETE FROM kt WHERE id = 1",
+                "UPDATE kt SET v = 10 WHERE id = 2",
+                "UPDATE kt SET v = 0 WHERE id = 6", // (out of kr's WHERE: its row goes)
+                "UPDATE kt SET g = 'p' WHERE id = 3", // (q -> p: the group q keeps 6 alone)
+                "INSERT INTO kt VALUES (2, 'q', 5), (4, 'q', 4) ON CONFLICT (id) DO UPDATE SET g = excluded.g, v = excluded.v",
+                "INSERT OR REPLACE INTO kt VALUES (3, 'r', 9)",
+                "BEGIN; INSERT INTO kt VALUES (5, 'p', 7); UPDATE kt SET v = 8 WHERE id = 5; DELETE FROM kt WHERE id = 5; COMMIT",
+                "BEGIN; UPDATE kt SET v = 11 WHERE id = 4; DELETE FROM kt WHERE id = 6; COMMIT",
+                "INSERT INTO kt VALUES (9, NULL, 3), (10, NULL, 4)", // (a NULL group)
+                "UPDATE kt SET g = 'q' WHERE id = 9",
+                "UPDATE kt SET id = 7 WHERE id = 4", // (the key)
+                "MERGE INTO kt USING (SELECT 2 AS id, 'p' AS g, 20 AS v UNION ALL SELECT 8 AS id, 'q' AS g, 8 AS v) AS s ON kt.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g, v = s.v WHEN NOT MATCHED THEN INSERT (id, g, v) VALUES (s.id, s.g, s.v)",
+                "DELETE FROM kt WHERE id = 10", // (the NULL group empties)
+                "DELETE FROM kt WHERE id = 3",
+                "INSERT INTO kt VALUES (3, 'q', 1)", // (a key deleted, then given again)
+                "BEGIN; DELETE FROM kt WHERE id = 8; INSERT INTO kt VALUES (8, 'p', 2); COMMIT",
+            ];
+            for at in steps {
+                run_sql(&app, &node, at).await.unwrap_or_else(|e| panic!("{at}: {e:#}"));
+                for (name, cols, query) in &views {
+                    if *name == "kw" {
+                        run_sql(&app, &node, "REFRESH MATERIALIZED VIEW kw").await.unwrap(); // (run whole: no leader loop runs it here)
+                    }
+                    assert_eq!(rows(format!("SELECT {cols} FROM {name} ORDER BY {cols}")).await, rows(format!("SELECT {cols} FROM ({query}) ORDER BY {cols}")).await, "{name}, right after {at}");
+                }
+            }
+            let mut old: crate::views::View = lake.cat.get(&crate::views::view_key("kr")).await.unwrap().unwrap();
+            old.ids = false; // (as one made before keeps it)
+            lake.cat.commit(vec![(crate::views::view_key("kr"), crate::store::json(&old))], &[]).await.unwrap();
+            let refused = run_sql(&app, &node, "UPDATE kt SET v = 12 WHERE id = 7").await.expect_err("kr has no ids");
+            assert!(format!("{refused:#}").contains("kr (isn't row by row"), "{refused:#}");
+            // (a GROUP BY with no aggregate can't take a change back: a group would stay after its last row went)
+            run_sql(&app, &node, "CREATE TABLE kd (id BIGINT PRIMARY KEY, g VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO kd VALUES (1, 'a'), (2, 'b')").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW kdg AS SELECT g FROM kd GROUP BY g").await.unwrap();
+            let refused = run_sql(&app, &node, "DELETE FROM kd WHERE id = 1").await.expect_err("kdg can't take it back");
+            assert!(format!("{refused:#}").contains("kdg"), "{refused:#}");
+            // (the views kept from each change dropped, kt's changes are the node's own again; kw runs whole)
+            for v in ["kc", "kr", "kg", "kx"] {
+                assert!(flagged("kt").await, "{v} and others still follow kt");
+                run_sql(&app, &node, &format!("DROP MATERIALIZED VIEW {v}")).await.unwrap();
+            }
+            assert!(!flagged("kt").await, "no view kept from each change follows kt");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -2316,7 +2422,7 @@ mod tests {
                     _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
                 };
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
-                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] }
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false }
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
@@ -6683,7 +6789,7 @@ mod tests {
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
             let orphan = || {
                 let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)]).unwrap();
-                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![] }
+                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![], followed: None, replaces: false }
             };
             let f = crate::log::pack(&app.lake, &[orphan()]).await.unwrap();
             let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
