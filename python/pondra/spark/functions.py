@@ -1380,7 +1380,8 @@ def from_json(col, schema, options=None):
     x = _col(col)
     if options or kind[0] == "map":  # (the node reads a MAP, and the options; its answers are Spark's)
         args = f"{x.sql}, {_lit(ddl).sql}" + (f", {_json_options_sql(options, 'from_json')}" if options else "")
-        return Column(f"spark_from_json({args})", f"from_json({x._name})")
+        node = "spark_from_json_last_win" if _last_win() else "spark_from_json"  # (a MAP's key given twice: the session's policy)
+        return Column(f"{node}({args})", f"from_json({x._name})")
     return Column(_json_top(kind, x.sql), f"from_json({x._name})")
 
 
