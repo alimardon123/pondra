@@ -97,7 +97,7 @@ pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Resu
     Ok(match changed {
         true => {
             let (text, itself) = crate::text::text_held(&stmts); // (held to its print, as `text_kept` holds a tree it keeps)
-            let tree = (itself && !long).then(|| Arc::new(Ok(stmts)));
+            let tree = (itself && !long).then(|| std::sync::Arc::new(Ok(stmts)));
             crate::front::Expanded { text, tree, sent: sent.and(crate::codes::Places::Tree) }
         }
         false => crate::front::Expanded { text: front.text.clone(), tree: (!long).then_some(tree), sent }, // (its parse goes down all the same: none is made again)
@@ -159,7 +159,7 @@ mod tests {
         use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
         let asof = "SELECT * FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym";
         crate::context::sync_scope(|| for sql in ["SELECT *, _row_id FROM t", "SELECT * FROM t WHERE _deleted", asof] {
-            let fronts = Expanded { text: sql.into(), tree: Some(Arc::new(crate::parsed::generic(sql))), sent: crate::codes::Places::Sent };
+            let fronts = Expanded { text: sql.into(), tree: Some(std::sync::Arc::new(crate::parsed::generic(sql))), sent: crate::codes::Places::Sent };
             let out = planned_front(&Expanded::of_text(sql.into()), true).unwrap();
             assert!(crate::parsed::already(&out.text).is_none(), "its print is no text's parse: {}", out.text);
             let Some(Ok(stmts)) = out.tree.as_deref() else { panic!("a tree handed on: {sql}") };
