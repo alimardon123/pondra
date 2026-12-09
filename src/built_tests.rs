@@ -216,9 +216,9 @@ mod dialect {
             assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");
         }
         assert!(parse("ALTER TABLE t SET TBLPROPERTIES (a. b = 1)").0.is_err(), "a key with a space in it is no dotted key");
-        // (an error stands in the text where it is)
+        // (an error stands in the text as sent: its BY at column 49, not 56 where the written `10 PERCENT` would put it)
         let e = crate::parsed::read("SELECT x FROM t TABLESAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
-        assert!(e.contains("found: ORDER at Line: 1, Column: 43"), "{e}");
+        assert!(e.contains("found: BY at Line: 1, Column: 49"), "{e}");
     }
 
     /// A bracket is read once (`friendly::comprehends`), so nested ones take time in proportion to the text, with or
