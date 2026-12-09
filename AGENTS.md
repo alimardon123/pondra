@@ -3427,11 +3427,11 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    their rows now take their place. A row view of it carries those ids on. An outer join or a subquery keeps the lookup
    as each write arrives (ADR-059 §2), except a LEFT JOIN of other tables to its source (M18d): each row still holds one
    source row, and a write to the other table works out the source rows its written rows join, before or after
-   (`rerun::matched_through`: that join made inner, the filters above it left out). Whether a view's joins are plain is
+   (`rules_of_change::matched_through`: that join made inner, the filters above it left out). Whether a view's joins are plain is
    read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
-   joining views' sources held. `cargo test --lib a_row_view_of_a_join a_distinct_is`
+   joining views' sources held. `cargo test --lib a_row_view_of_a_join the_join_rule_equals a_distinct_is`
 492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
    materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
    query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a

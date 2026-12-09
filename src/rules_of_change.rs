@@ -9,6 +9,8 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::TableReference;
 use datafusion::logical_expr::{Aggregate, Distinct, Expr, JoinType, LogicalPlan};
 use std::collections::BTreeMap; // (G1a-1b)
+use crate::rerun::scans;
+use std::sync::Arc;
 
 /// How a plan node takes a change of its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +20,10 @@ pub enum Rule {
     /// Adds up: partial rows merged as they are read (`finish::merged`), a change's old rows taken back (a GROUP BY of
     /// aggregates that add up, DISTINCT).
     AddsUp,
-    /// The join rule, ΔA ⋈ B@new + A@old ⋈ ΔB: a change of either side joined with the other's rows (M18's two paths,
-    /// one function at G1c; outer joins F2).
+    /// The join rule: a write to one side read through the joins, each other side as it was and with its new rows, and the
+    /// keys it touches worked out again (`rerun::after_writes`, gated by `plain_joins`; a row view's outer joins to a written
+    /// table made inner, `matched_through`); a windows view joined on its keys takes them from each table's changed rows
+    /// (`rerun::touched`); outer joins of a GROUP BY F2.
     Join,
     /// By key: the keys a change touches worked out again (a window, an aggregate that needs every row of its group).
     ByKey,
@@ -409,6 +413,68 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
 /// Why a view of `source` gets replaced rows: it runs its query again, or follows `by`, which does (`Source::replaced_by`).
 pub fn again(source: &str, by: &str) -> String {
     if by == source { format!("{source} runs its query again") } else { format!("{source} follows {by}, which runs its query again") }
+}
+
+/// Is a view's plan one GROUP BY (under projections alone: no HAVING), or none (a row view, M18c), over inner joins,
+/// filters and projections of its tables, with no subquery: then each output row a write changes holds a written row
+/// (`rerun::after_writes`). `rows_of`: a row view kept by its source's row ids (M18c), which may also LEFT JOIN other tables to
+/// its source (M18d): each of its rows still holds exactly one source row, and the ones a write to another table changes
+/// are those its written rows join (`matched_through`).
+pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
+    let mut top = plan;
+    while matches!(top, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)) {
+        if top.expressions().iter().any(subquery) {
+            return false;
+        }
+        top = top.inputs()[0];
+    }
+    let input = match top {
+        LogicalPlan::Aggregate(a) => a.input.as_ref(),
+        _ => top, // (a row view's: what an aggregate below would be is refused there)
+    };
+    let below = input.exists(|p| {
+        let node = match p {
+            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
+            // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
+            LogicalPlan::Join(j) if crate::asof::marked(j) => false,
+            LogicalPlan::Join(j) => j.join_type == JoinType::Inner || rows_of.is_some_and(|s| match j.join_type {
+                JoinType::Left => scans(&j.left, s) && !scans(&j.right, s),
+                JoinType::Right => scans(&j.right, s) && !scans(&j.left, s),
+                _ => false,
+            }),
+            _ => false,
+        };
+        Ok(!node || p.expressions().iter().any(subquery))
+    });
+    !top.expressions().iter().any(subquery) && matches!(below, Ok(false))
+}
+
+/// A row view's query for the source rows a write to `table` touches (M18d): each outer join whose other side reads
+/// `table`, made inner, so a source row counts when the written rows join it, matched before or after; and the filters
+/// above such a join left out, as a row it would drop (`m.who IS NULL`) may be the one the write takes away. More source
+/// rows than changed, never fewer: each is worked out again whole.
+pub(crate) fn matched_through(plan: LogicalPlan, table: &str) -> datafusion::common::Result<(LogicalPlan, bool)> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    if matches!(plan, LogicalPlan::TableScan(_)) {
+        return Ok((plan, false));
+    }
+    let mut below = false;
+    let plan = plan.map_children(|c| {
+        let (c, made) = matched_through(c, table)?;
+        below |= made;
+        Ok(Transformed::yes(c))
+    })?.data;
+    let plan = match plan {
+        LogicalPlan::Join(mut j) if (j.join_type == JoinType::Left && scans(&j.right, table)) || (j.join_type == JoinType::Right && scans(&j.left, table)) => {
+            (j.join_type, below) = (JoinType::Inner, true);
+            LogicalPlan::Join(j)
+        }
+        LogicalPlan::Filter(f) if below => Arc::unwrap_or_clone(f.input),
+        p => p,
+    };
+    Ok((plan.recompute_schema()?, below))
 }
 
 #[cfg(test)]

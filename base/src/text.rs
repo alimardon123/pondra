@@ -43,7 +43,7 @@ pub fn staged_for(name: &str) -> Option<&str> {
 /// A name's parts as SQL reads them, written as text: a quoted part as written (`"My.s"` is one part, `"a""b"` is `a"b`),
 /// an unquoted one in lower case, split at dots and spaces. The one splitter of a name in text. (An unquoted part is
 /// anything but those: `my-db`, as Pondra's names after a statement's head take it, `path::NAME`.)
-pub(crate) fn parts(name: &str) -> Vec<String> {
+pub fn parts(name: &str) -> Vec<String> {
     static PART: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""(?:[^"]|"")*"|[^."\s]+"#).expect("a regex"));
     PART.find_iter(name).map(|m| match m.as_str().strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
         Some(quoted) => quoted.replace("\"\"", "\""),
@@ -52,7 +52,7 @@ pub(crate) fn parts(name: &str) -> Vec<String> {
 }
 
 /// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not.
-pub(crate) fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
+pub fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
 
 /// One part of a name: as written if quoted, else in lower case.
 pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
@@ -166,12 +166,12 @@ pub fn control(sql: &str) -> Option<&'static str> {
 }
 
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
-pub(crate) fn text(stmts: &[Statement]) -> String { stmts.iter().map(sql).collect::<Vec<_>>().join(";\n") }
+pub fn text(stmts: &[Statement]) -> String { stmts.iter().map(sql).collect::<Vec<_>>().join(";\n") }
 
 /// `stmts` as SQL text (`text`), kept as that text's parse (`parsed::keep`) when each prints as itself: the next look and
 /// the engine (`engine::planned`) take the tree rather than parse the text again (step 8's one parse). A statement written
 /// with a fix for the reader (a doubled minus, a macro's `()`) parses back to another tree: then the text is parsed again.
-pub(crate) fn text_kept(stmts: Vec<Statement>) -> String {
+pub fn text_kept(stmts: Vec<Statement>) -> String {
     let (text, itself) = text_itself(&stmts);
     if itself {
         crate::parsed::keep(&text, stmts);
@@ -181,7 +181,7 @@ pub(crate) fn text_kept(stmts: Vec<Statement>) -> String {
 
 /// `stmts` as SQL text (`text`), and whether each prints as itself (`printed`): only then does the text parse back to
 /// `stmts`, so that a tree handed on with it is the one the text's reader makes (`text_kept`, `sys::planned_front`).
-pub(crate) fn text_itself(stmts: &[Statement]) -> (String, bool) {
+pub fn text_itself(stmts: &[Statement]) -> (String, bool) {
     let parts = stmts.iter().map(printed).collect::<Vec<_>>();
     (parts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(";\n"), parts.iter().all(|(_, itself)| *itself))
 }
@@ -402,14 +402,14 @@ pub fn calls_measure(sql: &str) -> bool {
 }
 
 /// An expression's place in its statement, which tells it from another of the same text.
-pub(crate) fn at(e: &Expr) -> usize { std::ptr::from_ref(e) as usize }
+pub fn at(e: &Expr) -> usize { std::ptr::from_ref(e) as usize }
 
 /// Runs `change` over `stmt`, then gives each item it changed that has no alias (in a SELECT, or a RETURNING)
 /// its text as written for a name, so a change made where SQL comes in never renames a column:
 /// `SELECT json_agg(t) FROM t` still answers `json_agg(t)`. Items are found by their places, so `change` must
 /// change expressions where they are (moving a query is fine; a query it clones is new to it). Whether
 /// `change` changed anything.
-pub(crate) fn names_kept(stmt: &mut Statement, change: impl FnOnce(&mut Statement) -> bool) -> bool {
+pub fn names_kept(stmt: &mut Statement, change: impl FnOnce(&mut Statement) -> bool) -> bool {
     let mut written = HashMap::new();
     let _ = crate::walk::visit_mut(stmt, &mut Items(|item: &mut SelectItem| {
         if let SelectItem::UnnamedExpr(e) = item {
@@ -467,42 +467,42 @@ impl<F: FnMut(&mut SelectItem)> ast::VisitorMut for Items<F> {
 /// A text's tokens as sqlparser's generic dialect reads them, whitespace and comments among them, each with the bytes it
 /// covers (`start[i]..end[i]`, one after the other, so a text edited between tokens keeps the rest as written). What the
 /// front's passes and every other look at a statement's words read (`tokens`), so none tokenizes on its own.
-pub(crate) struct Tokens {
-    pub(crate) toks: Vec<Token>,
-    pub(crate) start: Vec<usize>,
-    pub(crate) end: Vec<usize>,
+pub struct Tokens {
+    pub toks: Vec<Token>,
+    pub start: Vec<usize>,
+    pub end: Vec<usize>,
 }
 
 /// A token that is neither whitespace nor a comment, with its bytes (`Tokens::solid`).
 #[derive(Clone, Copy)]
-pub(crate) struct Solid<'a> {
-    pub(crate) token: &'a Token,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
+pub struct Solid<'a> {
+    pub token: &'a Token,
+    pub start: usize,
+    pub end: usize,
 }
 
 impl Tokens {
     /// The tokens that are neither whitespace nor a comment, in order: a word's neighbours are the next ones.
-    pub(crate) fn solid(&self) -> Vec<Solid<'_>> {
+    pub fn solid(&self) -> Vec<Solid<'_>> {
         (0..self.toks.len()).filter(|&i| !matches!(self.toks[i], Token::Whitespace(_))).map(|i| Solid { token: &self.toks[i], start: self.start[i], end: self.end[i] }).collect()
     }
 
     /// The tokens `solid` gives, without their places.
-    pub(crate) fn solid_refs(&self) -> Vec<&Token> { self.toks.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect() }
+    pub fn solid_refs(&self) -> Vec<&Token> { self.toks.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect() }
 
     /// The tokens `solid` gives, copied, for a look that keeps them.
-    pub(crate) fn solid_tokens(&self) -> Vec<Token> { self.toks.iter().filter(|t| !matches!(t, Token::Whitespace(_))).cloned().collect() }
+    pub fn solid_tokens(&self) -> Vec<Token> { self.toks.iter().filter(|t| !matches!(t, Token::Whitespace(_))).cloned().collect() }
 
     /// The next token after `i` that is neither whitespace nor a comment (or the count of them all).
-    pub(crate) fn next(&self, i: usize) -> usize { (i + 1..self.toks.len()).find(|&j| !matches!(self.toks[j], Token::Whitespace(_))).unwrap_or(self.toks.len()) }
+    pub fn next(&self, i: usize) -> usize { (i + 1..self.toks.len()).find(|&j| !matches!(self.toks[j], Token::Whitespace(_))).unwrap_or(self.toks.len()) }
 
     /// Is token `i` the unquoted keyword `k`.
-    pub(crate) fn word(&self, i: usize, k: Keyword) -> bool { matches!(self.toks.get(i), Some(Token::Word(w)) if w.keyword == k && w.quote_style.is_none()) }
+    pub fn word(&self, i: usize, k: Keyword) -> bool { matches!(self.toks.get(i), Some(Token::Word(w)) if w.keyword == k && w.quote_style.is_none()) }
 }
 
 /// `sql`'s tokens (None: the tokenizer refuses it, an unclosed string), tokenized once in the statement's context
 /// (`context::tokens`): the front's passes over one statement, and the looks after them, share them.
-pub(crate) fn tokens(sql: &str) -> Option<std::sync::Arc<Tokens>> {
+pub fn tokens(sql: &str) -> Option<std::sync::Arc<Tokens>> {
     if sql.len() > crate::parsed::LONGEST {
         return tokenized(sql).map(std::sync::Arc::new); // (a bulk INSERT's rows: tokenized each time, as they are parsed)
     }
@@ -514,7 +514,7 @@ pub(crate) fn tokens(sql: &str) -> Option<std::sync::Arc<Tokens>> {
 /// than it reads: `SELECT /*! 1 + */ 2` would be 3, and `SELECT 1 /*! ; DROP TABLE t */` two statements. None for one in
 /// a string, a quoted name or another comment (a token that starts before it holds it), and when the tokenizer refuses
 /// the text. (Every door refuses a text with one, `dialect_stmts.rs`; the audit log classes it as the parser reads it.)
-pub(crate) fn hint(sql: &str) -> Option<usize> {
+pub fn hint(sql: &str) -> Option<usize> {
     if !sql.contains("/*!") {
         return None;
     }
@@ -541,7 +541,7 @@ fn tokenized(sql: &str) -> Option<Tokens> {
 
 /// What a stretch of SQL text is, as the tokenizer reads it (`stretches`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stretch {
+pub enum Stretch {
     /// Words, numbers, operators and the whitespace between them.
     Code,
     /// A `-- …` or `/* … */` comment.
@@ -574,7 +574,7 @@ fn stretch_of(t: &Token) -> Stretch {
 /// here both ways, as Postgres and DuckDB read it; every door refuses a text with one, `hint`.) Each look at a script's text by hand reads it here: its split at `;`s
 /// (`routines::pieces`), its blocks (`script::tokens`), its `$name`s (`vars::names`). So none tells strings and comments
 /// apart its own way (11-06 audit M7).
-pub(crate) fn stretches(text: &str, mut f: impl FnMut(Stretch, std::ops::Range<usize>)) {
+pub fn stretches(text: &str, mut f: impl FnMut(Stretch, std::ops::Range<usize>)) {
     let (b, mut from, mut at, mut raw) = (text.as_bytes(), 0, 0, false);
     while let Some(j) = b[at..].iter().position(|&c| MARKS[c as usize]) {
         let i = at + j;
@@ -727,7 +727,7 @@ fn differs(text: &str, i: usize) -> bool {
 
 /// Is the `$` at byte `i` of code part of a name, as the tokenizer reads it? `a$b` is one name, as `x1$b` is: neither
 /// uses `$b`. `1$b`'s is a placeholder's.
-pub(crate) fn in_name(text: &str, i: usize) -> bool {
+pub fn in_name(text: &str, i: usize) -> bool {
     let before = &text[..i];
     let run = before.trim_end_matches(|c: char| c.is_alphabetic() || c.is_ascii_digit() || matches!(c, '_' | '$' | '#' | '@'));
     before[run.len()..].contains(|c: char| !c.is_ascii_digit())
@@ -747,14 +747,14 @@ pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<Stri
 }
 
 /// Bytes for the places sqlparser gives tokens and nodes: lines from 1, columns from 1 counted in characters.
-pub(crate) struct Offsets<'a> {
-    pub(crate) sql: &'a str,
+pub struct Offsets<'a> {
+    pub sql: &'a str,
     lines: Vec<usize>,
     ascii: bool, // (a column is then a byte: no line is walked for it)
 }
 
 impl<'a> Offsets<'a> {
-    pub(crate) fn of(sql: &'a str) -> Self { Offsets { sql, lines: std::iter::once(0).chain(sql.match_indices('\n').map(|(i, _)| i + 1)).collect(), ascii: sql.is_ascii() } }
+    pub fn of(sql: &'a str) -> Self { Offsets { sql, lines: std::iter::once(0).chain(sql.match_indices('\n').map(|(i, _)| i + 1)).collect(), ascii: sql.is_ascii() } }
 
     /// The byte at `l`: the text's end for a place just past its last character.
     pub(crate) fn byte(&self, l: &Location) -> usize {
@@ -767,7 +767,7 @@ impl<'a> Offsets<'a> {
     }
 
     /// A node's span as bytes, None when the parser gave it none.
-    pub(crate) fn range(&self, s: Span) -> Option<(usize, usize)> {
+    pub fn range(&self, s: Span) -> Option<(usize, usize)> {
         (s != Span::empty() && s.start.line > 0).then(|| (self.byte(&s.start), self.byte(&s.end))).filter(|(a, b)| a < b)
     }
 }
@@ -777,7 +777,7 @@ impl<'a> Offsets<'a> {
 /// (`text::tokens`: an `E'…'` string with an escaped quote, a `$$` body and a comment in a comment too; 11-06 audit M7),
 /// so a word there is not read. A text the tokenizer refuses holds no code: nothing in it is rewritten or refused here,
 /// and the parser says what is wrong with it.
-pub(crate) fn code_mask(sql: &str) -> Vec<bool> {
+pub fn code_mask(sql: &str) -> Vec<bool> {
     let Some(t) = tokens(sql) else { return vec![false; sql.len()] };
     let mut mask = vec![true; sql.len()];
     for j in 0..t.toks.len() {
@@ -789,7 +789,7 @@ pub(crate) fn code_mask(sql: &str) -> Vec<bool> {
 }
 
 /// The `)` that closes the `(` at `open`, counting only the parentheses that are code.
-pub(crate) fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
+pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
     let mut depth = 0;
     for (i, c) in sql.bytes().enumerate().skip(open) {
         if !code[i] {
