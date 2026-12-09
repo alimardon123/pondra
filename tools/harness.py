@@ -13907,6 +13907,10 @@ def row_filters():
                 "append in": as_(dee, '{"id": 43, "region": "eu", "v": 0}\n', path="/append/w?producer=dee-in&seq=1"),
                 # (/insert takes a query's rows as files, unread one by one: a filter on the rows its writer may insert refuses it)
                 "files": as_(dee, "SELECT 44, 'eu', 0", path="/insert/w?job=dee-files"),
+                # (the Iceberg REST commits of files refuse it the same way: a table's, and a transaction's with one table)
+                "rest table": as_(dee, '{"requirements": [], "updates": []}', path="/v1/namespaces/default/tables/w"),
+                "rest transaction": as_(dee, '{"table-changes": [{"identifier": {"namespace": ["default"], "name": "w"}, "requirements": [], "updates": []}]}',
+                                        path="/v1/transactions/commit"),
                 "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
     # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
@@ -13915,12 +13919,12 @@ def row_filters():
     unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
               "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
-    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
+    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing; /insert and the Iceberg REST commits refuse it too"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
         and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and refusal in inserted["load"] \
         and inserted["load in"] == "copied" and str(inserted["append"]).startswith("ERROR 403") and refusal in str(inserted["append"]) \
         and "ERROR" not in str(inserted["append in"]) and inserted["after"] == [1, 3, 5, 10, 11, 12, 41, 43] \
-        and str(inserted["files"]).startswith("ERROR 403") and "lets dee insert some rows only" in str(inserted["files"]) \
+        and all(str(inserted[k]).startswith("ERROR 403") and "lets dee insert some rows only" in str(inserted[k]) for k in ("files", "rest table", "rest transaction")) \
         and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
