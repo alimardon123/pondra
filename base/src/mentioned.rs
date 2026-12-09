@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 
 /// What one statement names, and the views and temporary views it reads (`union`).
 #[derive(Debug, Default, Clone, PartialEq)]
-pub(crate) struct Mentioned {
+pub struct Mentioned {
     /// Each relation it reads, CTEs left out: as DataFusion's planner asks its schemas for it (an unquoted part lower-cased,
     /// when the session says so) and as written (`resolve_table_references`).
     pub tables: BTreeSet<TableReference>,
@@ -35,7 +35,7 @@ pub(crate) struct Mentioned {
 impl Mentioned {
     /// What `stmt`, the parse of `sql`, names; None where DataFusion can't resolve a relation's name (more than three parts).
     /// `normalize`: the session's `enable_ident_normalization`.
-    pub(crate) fn of(sql: &str, stmt: &DFStatement, normalize: bool) -> Option<Mentioned> {
+    pub fn of(sql: &str, stmt: &DFStatement, normalize: bool) -> Option<Mentioned> {
         use datafusion::sql::resolve::resolve_table_references;
         let tables = resolve_table_references(stmt, normalize).ok()?.0.into_iter().chain(resolve_table_references(stmt, false).ok()?.0).collect();
         let mut names = Names::default();
@@ -46,7 +46,7 @@ impl Mentioned {
 
     /// What `sql` names, its statements' read as the engine reads them (`parsed::generic`, kept in the statement's context);
     /// None for a text the parser doesn't take.
-    pub(crate) fn of_text(sql: &str, normalize: bool) -> Option<Mentioned> {
+    pub fn of_text(sql: &str, normalize: bool) -> Option<Mentioned> {
         let mut all: Option<Mentioned> = None;
         for s in crate::parsed::generic(sql).ok()? {
             let m = Mentioned::of(sql, &DFStatement::Statement(Box::new(s)), normalize)?;
@@ -63,7 +63,7 @@ impl Mentioned {
     }
 
     /// `other`'s names added: a view's, or a temporary view's, the statement reads. `every` stays the statement's own.
-    pub(crate) fn union(&mut self, other: Mentioned) {
+    pub fn union(&mut self, other: Mentioned) {
         self.tables.extend(other.tables);
         self.quoted.extend(other.quoted);
         self.functions.extend(other.functions);
@@ -74,7 +74,7 @@ impl Mentioned {
 
 /// Whether `sql` names a system column, and whether it names `_deleted`: as a word of the SQL (a name, quoted or not),
 /// not of a string or a comment. The text's tokens are read only where its bytes hold one of those words.
-pub(crate) fn columns(sql: &str) -> (bool, bool) {
+pub fn columns(sql: &str) -> (bool, bool) {
     let has = |w: &str| crate::text::contains_ci(sql, w);
     let (system, deleted) = (crate::text::NAMES.iter().any(|n| has(n)), has("_deleted"));
     if !system && !deleted {

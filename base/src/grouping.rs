@@ -48,7 +48,7 @@ pub fn expression(e: &str) -> Cow<'_, str> {
 
 /// Whether `sql` may hold something generic groups otherwise: a JSON operator, or `IS [NOT] DISTINCT FROM`. A look
 /// before anything is parsed, here and for the front (`front::expand`, which groups every form's and dialect's tree).
-pub(crate) fn wanted(sql: &str) -> bool {
+pub fn wanted(sql: &str) -> bool {
     const OPERATORS: [&str; 6] = ["->", "#>", "@>", "<@", "?", "#-"];
     OPERATORS.iter().any(|op| sql.contains(op)) || distinct_from(sql)
 }
@@ -61,7 +61,7 @@ fn regrouped(mut stmts: Vec<ast::Statement>) -> Option<String> { regroup(&mut st
 /// `regrouped` in place, on a tree whichever dialect read (the front's: generic's, or the fallback's for FROM first), or on a
 /// client's frame as it is inlined (`expander.rs`).
 /// Whether any was. (The walk visits an expression after its operands, so an inner one is regrouped first.)
-pub(crate) fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
+pub fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
     let mut moved = false;
     let _ = crate::walk::visit_expressions_mut(stmts, |e| {
         if is_json_op(e) {
@@ -75,7 +75,7 @@ pub(crate) fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
 }
 
 /// The front's look for `regroup` (`passes.rs`): a text that may hold what generic groups otherwise.
-pub(crate) fn pass() -> crate::passes::Pass {
+pub fn pass() -> crate::passes::Pass {
     use crate::passes::{Pass, Run};
     let marks: Vec<&'static [&'static str]> = vec![&["->"], &["#>"], &["@>"], &["<@"], &["?"], &["#-"]];
     Pass { name: "grouping.regroups", order: 85, words: vec!["distinct"], marks, run: Run::Wants(wanted) }
@@ -140,7 +140,7 @@ fn name_questions(items: &mut Vec<ast::SelectItem>) {
         .collect();
 }
 
-fn written(stmts: &[ast::Statement]) -> String { stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n") }
+pub fn written(stmts: &[ast::Statement]) -> String { stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n") }
 
 /// Regroups one JSON operator node in place. True when its grouping changed; the node is then nested where it was moved.
 fn regroup_at(e: &mut ast::Expr) -> bool {
@@ -492,20 +492,6 @@ mod tests {
         assert!(!distinct_from("SELECT DISTINCT from_date FROM t") && distinct_from("a IS NOT DISTINCT/**/FROM b"));
         assert!(!distinct_from("SELECT DISTINCT * FROM t") && !distinct_from("SELECT DISTINCT ON (a) a FROM t"), "no IS before it (11-10 audit L8)");
         assert!(!distinct_from("SELECT a IS NOT NULL, DISTINCT FROM t") && distinct_from("x is\n distinct from y"));
-    }
-
-    /// A tree only the fallback dialect reads (FROM first) is regrouped as generic's is: `text` hands such text back as it
-    /// was, so the front groups the tree it read (`front::expand`), in every form (11-10 audit H3).
-    #[test]
-    fn a_tree_the_fallback_read_is_regrouped() {
-        let sql = "SELECT [x FOR x IN l] AS d, a IS DISTINCT FROM b OR c FROM t";
-        assert!(crate::parsed::generic(sql).is_err() && matches!(text(sql), Cow::Borrowed(_)) && wanted(sql), "generic can't read it; the front's look can");
-        let mut stmts = crate::parsed::read(sql).unwrap();
-        assert!(regroup(&mut stmts));
-        assert!(written(&stmts).contains("(a IS DISTINCT FROM b) OR c"), "{}", written(&stmts));
-        let mut again = crate::parsed::read(&written(&stmts)).unwrap();
-        assert!(!regroup(&mut again), "its print reads grouped");
-        assert!(!wanted("SELECT DISTINCT * FROM t"));
     }
 
     /// Each grouping answers as DuckDB 2.0 does, run: with booleans the old reading answered otherwise, with no error.
