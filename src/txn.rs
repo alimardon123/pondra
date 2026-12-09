@@ -2443,7 +2443,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
         ensure!(lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?.is_none(), "{name} is a view's: change the table it follows");
     } else {
         refuse_change(lake, &name, &meta, stmt).await?;
-        crate::views::can_follow(lake, &name, false).await?;
+        crate::views::can_follow(lake, &name).await?;
         if let Some(v) = crate::views::filling(lake, &name).await? {
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows")));
         }
@@ -2456,7 +2456,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     }
     if upsert {
         if old.iter().any(|b| b.num_rows() > 0) {
-            crate::views::can_follow(lake, &name, false).await?;
+            crate::views::can_follow(lake, &name).await?;
             if let Some(v) = crate::views::filling(lake, &name).await? {
                 return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows: change them once it is (in a moment)")));
             }
@@ -3540,7 +3540,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)
         if old.iter().any(|b| b.num_rows() > 0) || joined {
             match old.iter().any(|b| b.num_rows() > 0) {
-                true => crate::views::can_follow(lake, name, append).await?,
+                true => crate::views::can_follow(lake, name).await?,
                 false => crate::views::can_follow_joined(lake, name).await?,
             }
             if let Some(v) = crate::views::filling(lake, name).await? {

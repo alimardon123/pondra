@@ -1068,8 +1068,17 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         bail!("{c} is a system column of the view's own table: name it something else ({c} AS source{c})");
     }
     // (row by row over a table, or over a view that is, or one kept by key, or a row view of the tables it joins (M18c),
-    // whose rows change: then a row keeps its first source row's id)
-    let ids = keeps_ids(&plan, &merge, upstream.as_ref(), &src);
+    // whose rows change: then a row keeps its first source row's id. A keyed table's read folds each key's rows into its
+    // newest (`query::upsert_view`), which is the table's own: read off the query over its rows as they are, B2)
+    let plain_read;
+    let read = match crate::rerun::unfollow(&src) {
+        Some(crate::rerun::Unfollow::Keyed) if upstream.is_none() && merge.is_empty() => {
+            plain_read = over_plain(lake, sql, &source, &src, scope).await?;
+            &plain_read
+        }
+        _ => &plan,
+    };
+    let ids = keeps_ids(read, &merge, upstream.as_ref(), &src);
     // (its rows are replaced as their groups are worked out again: what follows must take them back: `way`'s
     // Step::Replaced when it can't)
     if let Some(k) = &replaced_by {
@@ -2076,13 +2085,13 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
 /// a change empties) subtracts them; one that is row by row (`View::ids`) drops their rows. Views
 /// that emit windows or sessions once, or read other tables too without following them (which a
 /// change would find as they are now, not as they were), and streaming tasks can't, so a change is
-/// refused while they follow the table. (`append`: an append table's; a keyed table's change is upserts, which a row view of
-/// it takes as new rows, while a GROUP BY view of it takes back the rows it replaces: `change::appends`, `Append::replaced`.)
+/// refused while they follow the table. (A keyed table's change hands them the rows it replaces as an append table's does,
+/// its upserts' new rows and the old rows as `{t}$deleted`'s: `change::appends`, `Append::followed`.)
 /// The GROUP BY views among them that can't subtract what the change takes back (`subtracts`), and those that join the
 /// table (`View::looks_up`), have the groups it touches worked out again in its commit (`rework`): they are marked to take
 /// markers first (`marked`).
-pub async fn can_follow(lake: &Lake, table: &str, append: bool) -> Result<()> {
-    let (not, reworked) = follows(lake, table, append, true).await?;
+pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
+    let (not, reworked) = follows(lake, table, true, true).await?;
     ensure!(not.is_empty(), "{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "));
     marked(lake, &reworked).await
 }
@@ -2104,12 +2113,13 @@ pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
 /// (a flow: a row-by-row view's rows change as its source's do; a GROUP BY view's partial rows
 /// taken back arrive as new ones), and its tasks.
 #[cfg(test)]
-pub(crate) async fn cannot_follow(lake: &Lake, table: &str, append: bool) -> Result<Vec<String>> { Ok(follows(lake, table, append, true).await?.0) }
+pub(crate) async fn cannot_follow(lake: &Lake, table: &str) -> Result<Vec<String>> { Ok(follows(lake, table, true, true).await?.0) }
 
 /// `cannot_follow`'s list, and the GROUP BY views a change of `table`'s rows works groups of out again (`rework`), with
 /// what follows them: a view of such a view takes those groups' rows as they were and as they are now, a change of rows.
-/// `old`: the change hands its followers the rows it takes back (an append table's `$deleted`, a keyed table's
-/// `Append::replaced`; a view's, as `append`).
+/// `append`: `table` keeps rows as they come (a table's; a view's that isn't a GROUP BY's partial rows, or that works the groups a
+/// change touches out again); `old`: the change hands its followers the rows it takes back (a table's `$deleted`, a
+/// keyed table's as `Append::followed` gives them; a view's, as `append`).
 async fn follows(lake: &Lake, table: &str, append: bool, old: bool) -> Result<(Vec<String>, Vec<String>)> {
     let (mut not, mut reworked) = (vec![], vec![]);
     for (k, v) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.follows(table)) {
@@ -2207,9 +2217,15 @@ pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMet
 /// combining read with its markers, is the source's own): what it reads is its definition's, whoever asks (the node's
 /// own scope).
 async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
-    let planned = crate::sys::planned(&v.sql)?;
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
-    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, &crate::auth::Principal::node().scope).await?;
+    over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope).await
+}
+
+/// Query `sql` planned over its source `source` (`src`) read as a plain table of its columns, the other tables it reads as
+/// they are (`plan`'s reading).
+async fn over_plain(lake: &Lake, sql: &str, source: &str, src: &TableMeta, scope: &crate::rights::Scope) -> Result<LogicalPlan> {
+    let planned = crate::sys::planned(sql)?;
+    let ctx = crate::query::over_ctx(lake, source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
     Ok(crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan())
 }
 

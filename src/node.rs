@@ -1447,7 +1447,7 @@ mod tests {
             let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
             assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
             // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)
-            assert!(crate::views::cannot_follow(&lake, "o", true).await.unwrap().is_empty());
+            assert!(crate::views::cannot_follow(&lake, "o").await.unwrap().is_empty());
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -1605,7 +1605,7 @@ mod tests {
             }
             let jf: crate::views::View = lake.cat.get(&crate::views::view_key("jf")).await.unwrap().unwrap();
             assert!(jf.ids, "a row view of a row view of a join carries its ids");
-            assert!(crate::views::cannot_follow(&lake, "o", true).await.unwrap().is_empty(), "nothing is refused for a change of o");
+            assert!(crate::views::cannot_follow(&lake, "o").await.unwrap().is_empty(), "nothing is refused for a change of o");
             let mut filed = 0;
             for sql in ["tier", "INSERT INTO o VALUES (3, 'north', 4), (4, 'east', 7)", "INSERT INTO m VALUES ('north', 'r'), ('west', 'p')",
                 "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)", "UPDATE m SET who = 'q' WHERE g = 'east'", "tier",
@@ -1760,13 +1760,15 @@ mod tests {
         .await
     }
 
-    /// A GROUP BY view of a keyed table (PRIMARY KEY) kept from each change: the table's UPDATE, DELETE and upserts hand it the
-    /// rows they replace (`change::appends`, `log::Append::replaced`), which a view of sums and counts subtracts and one of a
-    /// max works its groups out again from; their delete markers are no rows of theirs. Each equals its query right after an
+    /// Views of a keyed table (PRIMARY KEY) kept from each change: the table's UPDATE, DELETE and upserts hand them the rows
+    /// they replace (`change::appends`, `log::Append::followed`), which a view of sums and counts subtracts, one of a max works
+    /// its groups out again from, and a row view (filled through the table's fold, with its rows' ids, B2) takes its rows of
+    /// back, as does a row view of that view; their delete markers are no rows of theirs. Each equals its query right after an
     /// INSERT, a DELETE, UPDATEs of a value and of the group column, upserts of keys it holds, and transactions, with no refresh
     /// between: still kept from each change. A view that looks across the table's rows (a window) runs whole (`Step::Keyed`).
+    /// A row view without its rows' ids (one made before) has a change of the table refused, as an append table's is.
     #[tokio::test]
-    async fn a_group_by_view_of_a_keyed_table_takes_back_the_rows_its_changes_replace() {
+    async fn views_of_a_keyed_table_take_back_the_rows_its_changes_replace() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
@@ -1786,6 +1788,8 @@ mod tests {
                 ("kg", "g, s, n", "SELECT g, sum(v) AS s, count(*) AS n FROM kt GROUP BY g"),
                 ("kx", "g, hi", "SELECT g, max(v) AS hi FROM kt GROUP BY g"),
                 ("kw", "id, run", "SELECT id, sum(v) OVER (ORDER BY id) AS run FROM kt"),
+                ("kr", "id, g, w", "SELECT id, g, v * 2 AS w FROM kt WHERE v > 2"),
+                ("kc", "id, w", "SELECT id, w + 1 AS w FROM kr WHERE g <> 'r'"),
             ];
             for (name, _, sql) in &views {
                 run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
@@ -1794,6 +1798,7 @@ mod tests {
                     "kw" => assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some() && r.reason.starts_with("kt is keyed: ")), "kw: run whole, {:?}", v.rerun.map(|r| r.reason)),
                     _ => assert!(v.rerun.is_none(), "{name}: kept from each change, not {:?}", v.rerun.map(|r| r.reason)),
                 }
+                assert_eq!(v.ids, name.starts_with("kr") || name.starts_with("kc"), "{name}: its rows keep their source rows' ids");
             }
             let steps = [
                 "INSERT INTO kt VALUES (6, 'q', 6)",
@@ -1815,6 +1820,11 @@ mod tests {
                     assert_eq!(rows(format!("SELECT {cols} FROM {name} ORDER BY {cols}")).await, rows(format!("SELECT {cols} FROM ({query}) ORDER BY {cols}")).await, "{name}, right after {at}");
                 }
             }
+            let mut old: crate::views::View = lake.cat.get(&crate::views::view_key("kr")).await.unwrap().unwrap();
+            old.ids = false; // (as one made before keeps it)
+            lake.cat.commit(vec![(crate::views::view_key("kr"), crate::store::json(&old))], &[]).await.unwrap();
+            let refused = run_sql(&app, &node, "UPDATE kt SET v = 12 WHERE id = 4").await.expect_err("kr has no ids");
+            assert!(format!("{refused:#}").contains("kr (isn't row by row"), "{refused:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

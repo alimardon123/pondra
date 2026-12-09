@@ -1086,7 +1086,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("pondra-matches-{}", uuid::Uuid::new_v4()));
             let lake = lake_with_ticks(&dir).await?;
             create(&lake, "dips", TICKER, options(), &crate::auth::Principal::node().scope).await?;
-            let not = crate::views::cannot_follow(&lake, "ticks", false).await?;
+            let not = crate::views::cannot_follow(&lake, "ticks").await?;
             assert!(not.iter().any(|w| w.contains("emits windows, sessions or matches once")), "{not:?}");
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
