@@ -74,7 +74,7 @@ impl Machine for Unknown {
     fn space(&self, _: &Path) -> Option<(u64, u64)> { None }
 }
 
-/// A unit test's machine, when its test installed none: fixed, so no test depends on the machine it runs on. As CI's
+/// A floor's unit test's machine, when its test installed none: fixed, so no test depends on the machine it runs on. As CI's
 /// runner is: 16 GB, the cores the standard library sees, and a disk with 64 GB free of 128. It reads no resident
 /// memory, so no memory watch runs beside a test.
 #[cfg(any(test, feature = "testing"))]
@@ -97,13 +97,13 @@ static HOSTED: AtomicBool = AtomicBool::new(false);
 /// Installs the process's machine, once: a second install keeps the first, which it answers.
 pub fn install(machine: Mach) -> Mach { INSTALLED.get_or_init(|| machine).clone() }
 
-/// The process's machine: the one its host installed, else one that reads nothing (`Unknown`; a unit test's, `Testing`).
+/// The process's machine: the one its host installed, else one that reads nothing (`Unknown`; a floor's unit tests',
+/// `Testing`: not the integration tests', which run the library as a host does, `registry::unit_tests`).
 pub fn process() -> &'static dyn Machine {
     match INSTALLED.get() {
         Some(m) => m.as_ref(),
         #[cfg(any(test, feature = "testing"))]
-        None => &Testing,
-        #[cfg(not(any(test, feature = "testing")))]
+        None if crate::registry::unit_tests() => &Testing,
         None => &Unknown,
     }
 }
@@ -113,8 +113,7 @@ pub fn installed() -> Mach {
     match INSTALLED.get() {
         Some(m) => m.clone(),
         #[cfg(any(test, feature = "testing"))]
-        None => Arc::new(Testing),
-        #[cfg(not(any(test, feature = "testing")))]
+        None if crate::registry::unit_tests() => Arc::new(Testing),
         None => Arc::new(Unknown),
     }
 }
@@ -136,5 +135,15 @@ mod tests {
         let unknown = Unknown;
         assert!(unknown.ram().is_none() && unknown.resident().is_none() && unknown.space(Path::new(".")).is_none());
         assert!(unknown.cores() >= 1);
+    }
+
+    /// A floor's unit tests take the fixed machine when they installed none (`Testing`); the integration tests, which link
+    /// the library as a host does, don't (tests/node_library.rs).
+    #[test]
+    fn a_floors_unit_tests_take_the_fixed_machine() {
+        assert!(crate::registry::unit_tests());
+        if INSTALLED.get().is_none() {
+            assert_eq!(process().ram(), Some(16 << 30));
+        }
     }
 }

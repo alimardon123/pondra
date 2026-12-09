@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -375,6 +375,32 @@ else, over the history kept (`PONDRA_HISTORY_DAYS`, 7). A statement that failed 
 SELECT name, kind FROM pondra.usage WHERE reads = 0 AND writes = 0 ORDER BY name;  -- what nobody used this week
 ```
 
+## How each table changed
+
+`pondra.table_metrics` has each table's versions as its files tell them, with nothing stored for it. A table's
+record keeps its last 100 versions, each a commit that changed its files, with its time. Each file keeps its
+rows, bytes, its columns' least and greatest values and which of them hold a NULL. So each version has a row
+of its own (`column_name` null) and a row for each column:
+
+| Column | Meaning |
+|---|---|
+| `table_name` | the table, as `pondra.tables` lists it (`t`, `s.t`) |
+| `version`, `at` | the commit (`t AT (VERSION => n)` reads it) and when it was made |
+| `change` | `write` (added rows), `delete` (took rows out) or `rewrite` (only rewrote files: a compaction) |
+| `column_name` | the column, or null on the version's own row |
+| `rows`, `files`, `bytes` | on the version's row: the rows its files held then (less rows deleted from them), its files and their bytes |
+| `min`, `max` | on a column's row: its least and greatest value in the files then, as text, or null when they keep none |
+| `has_nulls` | on a column's row: whether a file then held a NULL in it (null when a file doesn't say) |
+
+Rows written moments ago are still in the log: they show from the next tier round, which writes them to a
+file. You see the tables you may read, and the columns you may read of each; a table a grant filters the rows
+of shows none.
+
+```sql
+SELECT version, at, change, rows FROM pondra.table_metrics
+WHERE table_name = 'events' AND column_name IS NULL ORDER BY version;  -- how the table grew
+```
+
 ## Parts and finding things
 
 `pondra.parts` lists what is inside every object you may see: a table's or view's columns (with their
@@ -403,9 +429,19 @@ a column of one you may read, a row a tag:
 | `column_name` | the column or measure the tag is on, or null for the object itself |
 | `tag` | its name |
 | `value` | its value, or null when it has none |
+| `inherited` | true for a tag the column takes from the columns its values come from |
+| `source` | for an inherited tag, the column it is set on (`object.column`), or null where you may not see that object |
+
+A column's tags follow its values. A view's column made from a tagged column takes its tags, and so does a view of
+that view. So does a table's column filled from one by `INSERT … SELECT`, `CREATE TABLE … AS`, `MERGE` (by name), or
+a task's statement. A copy of an email stays `pii` after the statement that made it is gone from the history. A count
+of a tagged column takes none. A tag set on the column itself wins over one it would take. An object's own tags
+(`domain`, `steward`) stay on the object. There is no setting: this is the one rule. A view's columns follow its query as
+it is now. A table's follow every write that filled it from another, kept in its entry by column, so renaming the column keeps
+them.
 
 ```sql
-SELECT kind, object, column_name, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object, column_name;
+SELECT kind, object, column_name, value, inherited, source FROM pondra.tags WHERE tag = 'pii' ORDER BY object, column_name;
 ```
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when

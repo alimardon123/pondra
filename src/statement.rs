@@ -814,6 +814,7 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 /// Changes the session it runs in, in any of `sql`'s statements: a setting (SET, RESET, USE, DISCARD, PREPARE…), a
 /// `$name`'s value or a cursor's statement. `is_write` lets each through, as a read door runs them in its own session; a
 /// statement's query (an extension's `request@1`) runs in its caller's, so it refuses them too (audit 12-08 L1's review).
+#[cfg(feature = "wasm-host")]
 pub(crate) fn changes_session(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some())
 }
@@ -1688,8 +1689,8 @@ mod tests {
         assert!(matches!(crate::routines::statement(&t), Some(crate::write::Stmt::TempRoutine(..))));
         let tt = read("CREATE FUNCTION tt(x INT) AS TABLE SELECT x DIV 2 AS d").expect("read");
         assert!(tt.starts_with("CREATE FUNCTION tt(x INT) AS TABLE SELECT CAST(pondra_truncate(") && reads(&tt), "{tt}");
-        let q = read("CREATE PROCEDURE q() AS INSERT INTO t SELECT a DIV 2 FROM s").expect("read");
-        assert!(q.starts_with("CREATE PROCEDURE q() AS INSERT INTO t SELECT CAST(pondra_truncate(") && reads(&q), "{q}");
+        let q = read("CREATE PROCEDURE q() AS INSERT INTO t SELECT a DIV 2 FROM s").expect("read"); // (what it writes read in UTC, as a session with no zone reads it: `zones::written`)
+        assert!(q.starts_with("CREATE PROCEDURE q() AS INSERT INTO t SELECT spark_stored(CAST(pondra_truncate(") && reads(&q), "{q}");
         // (a body of several statements is refused, naming the language)
         for sql in ["CREATE PROCEDURE q() AS BEGIN INSERT INTO t VALUES (1); END", "CREATE PROCEDURE q() AS IF 1 = 1 THEN INSERT INTO t VALUES (1); END IF"] {
             let refused = in_language("spark", sql).unwrap_err();
@@ -1698,9 +1699,9 @@ mod tests {
         }
         // (a task: its WHEN and its statement read, its head as written; a statement Pondra's own is kept as it is)
         let k = read("CREATE TASK k SCHEDULE '1 hour' WHEN (SELECT count(*) FROM s) / 2 > 0 AS INSERT INTO t SELECT a DIV 2 FROM s").expect("read");
-        assert!(k.starts_with("CREATE TASK k SCHEDULE '1 hour' WHEN ") && k.contains(" > 0 AS INSERT INTO t SELECT CAST(pondra_truncate(") && reads(&k), "{k}");
+        assert!(k.starts_with("CREATE TASK k SCHEDULE '1 hour' WHEN ") && k.contains(" > 0 AS INSERT INTO t SELECT spark_stored(CAST(pondra_truncate(") && reads(&k), "{k}");
         let k3 = read("CREATE TASK k3 SCHEDULE '1 hour' WITH (retries = 2) AS INSERT INTO t SELECT a DIV 2 FROM s").expect("read");
-        assert!(k3.starts_with("CREATE TASK k3 SCHEDULE '1 hour' WITH (retries = 2) AS INSERT INTO t SELECT CAST(pondra_truncate(") && reads(&k3), "{k3}");
+        assert!(k3.starts_with("CREATE TASK k3 SCHEDULE '1 hour' WITH (retries = 2) AS INSERT INTO t SELECT spark_stored(CAST(pondra_truncate(") && reads(&k3), "{k3}");
         assert_eq!(read("CREATE TASK k2 AFTER k AS REFRESH MATERIALIZED VIEW m"), None);
         assert_eq!(in_language("pondra", "CREATE FUNCTION f(x INT) RETURNS DOUBLE RETURN x / 2").unwrap(), None, "Pondra's own: as written");
         // (a parameter named `cost` stays in the body; COST after it is an option)

@@ -299,6 +299,26 @@ objects, in the project's schema too:
 permission denied: table sales.orders is project shop's, and prod is protected: change it in the project and apply it (or an admin lifts the protection: ALTER DATABASE prod SET (protected = false))
 ```
 
+### Columns people still read
+
+On a protected database, `DROP COLUMN` and `RENAME COLUMN` are also refused (`2BP01`) while
+`pondra.history` holds statements that read the column and went well, in the days it keeps
+(`PONDRA_HISTORY_DAYS`, 7). The refusal names who ran them and how many. A view, materialized view or
+task that reads the column refuses it on every database, as before. A `deprecated` tag on the column or
+its table that holds a date lets the change through once that date has passed, so its readers are told
+first (each query that reads a deprecated table is told so):
+
+```sql norun
+ALTER TABLE sales.orders DROP COLUMN country;
+-- ERROR 2BP01: country of sales.orders was read in the last 7 days by bi_reader (412 statements) and etl (31):
+--   tell them first, ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = 'YYYY-MM-DD', and change it once that day has passed
+ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = '2027-01-31';
+```
+
+A branch of the database (`CREATE DATABASE dev CLONE prod`) is not protected: there the same readers
+come back as a notice and the change goes ahead, so a project sees them before its apply. A column's
+type only ever widens, which every reader still reads, so `ALTER COLUMN … TYPE` is never held back.
+
 A user granted APPLY can apply to the database without being an admin, so a CI account needs no admin
 token. APPLY is granted on the database alone, not on a schema or a table:
 
