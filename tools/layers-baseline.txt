@@ -42,7 +42,6 @@ fetch -> wasm32  15
 files -> auth  4
 files -> ext  1
 find -> measures  1
-flight -> sso  1
 flight -> tls  4
 friendly -> pg_bytea  5
 front -> measures  3
@@ -72,6 +71,7 @@ keep_parquet -> sys  1
 keep_parquet -> tier  1
 kv -> wasm32  6
 lake_files -> ext_names  1
+lib -> unsafe  1
 lib -> wasm32  2
 log -> adopt  1
 log -> constraints  3
@@ -132,6 +132,7 @@ python -> wasm32  13
 query -> matcher  1
 query -> pattern  1
 read_iceberg -> write_outside  1
+registry -> unsafe  2
 replace -> delta  6
 replace -> iceberg  1
 rerun -> matcher  1
@@ -156,9 +157,7 @@ serve -> pg_casts  1
 serve -> pg_types  2
 server -> apply  5
 server -> python  9
-server -> served
-server -> sso  3
-server -> tls  12
+server -> tls  11
 server -> udf  4
 service -> unsafe  2
 set -> extension  2

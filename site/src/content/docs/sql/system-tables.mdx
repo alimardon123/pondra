@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -317,6 +317,63 @@ A row is shown where you may see both of its ends: a table, view or materialized
 materialized view you may read as the reader, a function or task to anyone, and a share to the lake's admin only. A
 name with no kind in this lake is shown only where you may read it as a table. A lake that keeps no records of its dependencies (`pondra sql`)
 derives the same rows from its entries.
+
+## Where data comes from
+
+`pondra.lineage` joins up the edges Pondra already records into one view, from where data comes (`source`) to
+where it goes (`target`), with no store of its own:
+
+- **Definitions**: what a view, materialized view, task or function reads, what a task or procedure writes,
+  what a share shares (the data edges of `pondra.depends`).
+- **Statements**: each statement in `pondra.history` that read one object and wrote another
+  (`INSERT … SELECT`, `MERGE`, `CREATE TABLE … AS`), one row per object read, table written and user.
+- **Measures**: a measure defined from other measures of its view
+  ([measures](/pondra/guides/measures/)), so a metric's tree is read from its definitions.
+
+| Column | Meaning |
+|---|---|
+| `source`, `source_kind` | what the data comes from: `t`, `s.t` or `lake.s.t`, and its kind (`table`, `view`, `materialized view`, `task`, `function`), or null where this lake has no object of that name |
+| `source_column` | for a measure: the measure it is defined from; else null |
+| `target`, `target_kind`, `target_column` | where it goes, the same way |
+| `how` | `view`, `materialized view`, `task`, `function` or `share` for a definition (the reader's kind), `query` for statements, `measure` for a measure |
+| `who`, `at` | for statements: the user, and when the last one ran |
+| `statements`, `version` | for statements: how many in the history kept, and the version the last one read |
+
+A row is shown where you may see both of its ends, as `pondra.depends` shows them. Statements are those
+`pondra.history` shows you: your own, or everyone's to a superuser, for as long as the history keeps them
+(`PONDRA_HISTORY_DAYS`, 7). A statement that read and wrote the same table, an `UPDATE`, is no edge, nor is a
+name that is no object here: a table function such as `range`, or a table dropped since.
+
+Where a number in a dashboard comes from, back to the tables:
+
+```sql
+WITH RECURSIVE up(name) AS (
+  SELECT 'daily_revenue'
+  UNION
+  SELECT l.source FROM pondra.lineage l JOIN up ON l.target = up.name WHERE l.how <> 'measure'
+)
+SELECT name FROM up;
+```
+
+## How much each object is used
+
+`pondra.usage` has a row per table and view you may read, counted from the statements in `pondra.history`:
+which are read most, by whom, and which nobody uses (a row of zeros).
+
+| Column | Meaning |
+|---|---|
+| `name`, `kind` | the table or view, as `pondra.tables` lists it (`t`, `s.t`; another lake's `lake.s.t`), and its kind |
+| `reads`, `readers` | how many queries and writes read it (not DDL: a `CREATE VIEW` that names it is no use), and how many users ran them |
+| `last_read` | when the last of them ran, or null |
+| `top_readers` | the users who read it most, with their statements: `ann (412), etl (31)` (five at most) |
+| `writes`, `last_write` | how many statements wrote rows into it (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE … AS`), and when the last ran |
+
+The counts are of the statements `pondra.history` shows you: everyone's to a superuser, your own to anyone
+else, over the history kept (`PONDRA_HISTORY_DAYS`, 7). A statement that failed counts for nothing.
+
+```sql
+SELECT name, kind FROM pondra.usage WHERE reads = 0 AND writes = 0 ORDER BY name;  -- what nobody used this week
+```
 
 ## Parts and finding things
 

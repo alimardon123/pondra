@@ -44,10 +44,11 @@ pub use functions::{spark_functions, SPARK};
 /// Pondra's statements, `spark_sql('…')` its table function in a FROM, and `spark_expr('…')` its expression function (an
 /// expression where Pondra's statement has one: pondra.spark's `F.expr`, `selectExpr` and `filter` text). `databricks`
 /// names it too, as DataFusion's dialect setting does.
-pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, zoned: Some(statements_in), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
+pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, settled: Some(statements_set), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
 
-/// `spark_sql_text(text[, zone])`: Spark SQL's statements as Pondra's SQL text, read as a Spark session reads them
-/// (`statement::in_language_at`: Pondra's own statements as written), in the session's time zone where one is given.
+/// `spark_sql_text(text[, zone[, policy]])`: Spark SQL's statements as Pondra's SQL text, read as a Spark session reads them
+/// (`statement::in_language_at`: Pondra's own statements as written), in the session's time zone and map key policy where
+/// they are given (NULL for one not given: `statements_set`).
 /// pondra.spark's `spark.sql` runs a statement that isn't a query (INSERT, CREATE TABLE … AS, UPDATE, MERGE) as this text,
 /// so a write reads text, parts and fields in the zone as its queries do (12-04 audit H3).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -59,7 +60,8 @@ impl SparkSqlText {
     pub(crate) fn new() -> Self {
         use datafusion::arrow::datatypes::DataType::Utf8;
         use datafusion::logical_expr::{Signature, Volatility};
-        SparkSqlText { signature: Signature::one_of(vec![datafusion::logical_expr::TypeSignature::Exact(vec![Utf8]), datafusion::logical_expr::TypeSignature::Exact(vec![Utf8, Utf8])], Volatility::Immutable) }
+        let exact = |n: usize| datafusion::logical_expr::TypeSignature::Exact(vec![Utf8; n]);
+        SparkSqlText { signature: Signature::one_of(vec![exact(1), exact(2), exact(3)], Volatility::Immutable) }
     }
 }
 
@@ -76,20 +78,19 @@ impl datafusion::logical_expr::ScalarUDFImpl for SparkSqlText {
     fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
         use datafusion::arrow::array::{Array, AsArray, StringArray};
         let n = args.number_rows;
-        let texts = args.args[0].to_array(n)?;
-        let zones = args.args.get(1).map(|z| z.to_array(n)).transpose()?;
-        let (texts, zones) = (texts.as_string::<i32>(), zones.as_ref().map(|z| z.as_string::<i32>()));
+        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<datafusion::common::Result<Vec<_>>>()?;
+        let (texts, settings) = (arrays[0].as_string::<i32>(), arrays[1..].iter().map(|a| a.as_string::<i32>()).collect::<Vec<_>>());
         let mut out = Vec::with_capacity(n);
         for r in 0..n {
-            if texts.is_null(r) || zones.is_some_and(|z| z.is_null(r)) {
+            if texts.is_null(r) {
                 out.push(None);
                 continue;
             }
-            let (text, zone) = (texts.value(r), zones.map(|z| z.value(r)));
-            if let Some(z) = zone {
+            let (text, settings) = (texts.value(r), settings.iter().map(|a| a.is_valid(r).then(|| a.value(r))).collect::<Vec<_>>());
+            if let Some(Some(z)) = settings.first() {
                 zones::zone(z).map_err(|why| crate::codes::for_datafusion(crate::codes::coded("22023", format!("spark_sql_text: {why}"))))?;
             }
-            let read = crate::statement::in_language_at(LANGUAGE.name, text, zone).map_err(crate::codes::for_datafusion)?;
+            let read = crate::statement::in_language_at(LANGUAGE.name, text, &settings).map_err(crate::codes::for_datafusion)?;
             out.push(Some(read.unwrap_or_else(|| text.to_string())));
         }
         Ok(datafusion::logical_expr::ColumnarValue::Array(std::sync::Arc::new(StringArray::from(out))))
@@ -132,20 +133,36 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Sta
 
 /// Spark SQL's statements as Pondra's: each read with Spark's grammar, and what Spark means by it turned into Pondra's SQL.
 pub fn statements(text: &str) -> Result<Vec<ast::Statement>> {
-    turned(text, None)
+    turned(text, None, false)
 }
 
-/// Spark SQL's statements as Pondra's, in the session's time zone `zone` (pondra.spark's `spark.sql`, `F.expr` and a
-/// filter's text send it where it isn't UTC: `spark_sql('…', 'America/Los_Angeles')`): text and parts are read in it,
-/// and an instant's fields, format and date are its wall-clock time there, as F's functions read them (`zones::before`).
-pub fn statements_in(text: &str, zone: &str) -> Result<Vec<ast::Statement>> {
-    zones::zone(zone).map_err(|why| crate::codes::coded("22023", format!("Spark SQL: {why}")))?;
-    turned(text, Some(zone))
+/// Spark SQL's statements as Pondra's, in the session's settings (`Language::settled`), each NULL where it isn't given: its
+/// time zone (pondra.spark's `spark.sql`, `F.expr` and a filter's text send it where it isn't UTC: `spark_sql('…',
+/// 'America/Los_Angeles')`; text and parts are read in it, and an instant's fields, format and date are its wall-clock
+/// time there, as F's functions read them: `zones::before`), then its map key policy, `spark.sql.mapKeyDedupPolicy`: `EXCEPTION`, Spark's default, where
+/// a map given a key twice raises, or `LAST_WIN`, where it keeps the key's first place and its last value (pondra.spark
+/// sends it where its session set it: `spark_sql('…', NULL, 'LAST_WIN')`; `MAP_BUILDERS`).
+pub fn statements_set(text: &str, settings: &[Option<&str>]) -> Result<Vec<ast::Statement>> {
+    let (zone, policy) = match settings {
+        [] => (None, None),
+        [zone] => (*zone, None),
+        [zone, policy] => (*zone, *policy),
+        _ => bail!(crate::codes::coded("42883", "Spark SQL takes its text, then the session's time zone and map key policy: spark_sql('…', 'UTC', 'LAST_WIN')")),
+    };
+    if let Some(z) = zone {
+        zones::zone(z).map_err(|why| crate::codes::coded("22023", format!("Spark SQL: {why}")))?;
+    }
+    let last_win = match policy.map(str::to_ascii_uppercase).as_deref() {
+        None | Some("EXCEPTION") => false,
+        Some("LAST_WIN") => true,
+        Some(_) => bail!(crate::codes::coded("22023", format!("Spark SQL: the map key policy is EXCEPTION or LAST_WIN, not {}", policy.unwrap_or_default()))),
+    };
+    turned(text, zone, last_win)
 }
 
-fn turned(text: &str, zone: Option<&str>) -> Result<Vec<ast::Statement>> {
+fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Statement>> {
     let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?);
-    let mut t = Turn { names: &spark_functions().names, zone, as_written: 0 };
+    let mut t = Turn { names: &spark_functions().names, zone, last_win, as_written: 0 };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
     }
@@ -364,7 +381,8 @@ impl Dialect for Spark {
 
 struct Turn<'a> {
     names: &'a HashMap<String, String>, // Spark's name (or alias) → the name its own version has here
-    zone: Option<&'a str>, // the session's time zone, where it was given (`statements_in`)
+    zone: Option<&'a str>, // the session's time zone, where it was given (`statements_set`)
+    last_win: bool, // the session's map key policy is LAST_WIN (`statements_set`)
     as_written: u32, // inside a LATERAL subquery or a MERGE, whose equalities later passes read as written (`zones::before`)
 }
 
@@ -398,6 +416,18 @@ impl VisitorMut for Turn<'_> {
             windowed.iter().for_each(|name| quote_window(order, name)); // (`ORDER BY window.start`: the window column's field)
         }
         widen_values(&mut q.body);
+        // (a select's `(a, 1)` is Spark's struct, its fields named as `struct(a, 1)` names them, `a` and `col2`: DataFusion's tuple
+        // names them `c0`, `c1`, and takes names and literals alone, so `(DATE('2022-02-22'), 1)` was refused)
+        let _ = selects(&mut q.body, &mut |s| {
+            for item in s.projection.iter_mut() {
+                if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
+                    if let Expr::Tuple(values) = e {
+                        *e = rules::struct_of(values);
+                    }
+                }
+            }
+            Ok(())
+        });
         if let Err(e) = selects(&mut q.body, &mut json_tuples) {
             return ControlFlow::Break(e);
         }
@@ -407,7 +437,7 @@ impl VisitorMut for Turn<'_> {
         if let Err(e) = selects(&mut q.body, &mut grouping_ids) {
             return ControlFlow::Break(e);
         }
-        let (names, zone) = (self.names, self.zone);
+        let (names, zone, last_win) = (self.names, self.zone, self.last_win);
         let _ = selects(&mut q.body, &mut |s| {
             // (the names the select's columns and aliases hold: a cast of a column named the column where none holds it already)
             let taken: std::collections::HashSet<String> = s.projection.iter().filter_map(|item| match item {
@@ -427,7 +457,7 @@ impl VisitorMut for Turn<'_> {
                     n => n,
                 };
                 let mut now = e.clone();
-                if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone, as_written: 0 }) {
+                if let ControlFlow::Break(_) = crate::walk::visit_mut(&mut now, &mut Turn { names, zone, last_win, as_written: 0 }) {
                     continue; // (said when the walk reaches it)
                 }
                 // (a column of the same text as before, named as it is written and holding no literal, keeps DataFusion's own name,
@@ -556,7 +586,7 @@ impl VisitorMut for Turn<'_> {
                 Err(err) => return ControlFlow::Break(err),
             }
         }
-        match turn(e, self.names) {
+        match turn(e, self.names, self.last_win) {
             Ok(Some(to)) => *e = to,
             Ok(None) => {}
             Err(err) => return ControlFlow::Break(err),
@@ -615,7 +645,7 @@ fn bare(x: &Expr) -> Expr {
 }
 
 /// One expression, its parts turned already: Spark's meaning as Pondra's SQL (None: as it is).
-fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
+fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result<Option<Expr>> {
     let spark = |name: &str| names.get(name).cloned();
     Ok(match e {
         Expr::Value(v) => {
@@ -772,6 +802,28 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
                 ("explode_outer", [a]) => Some(expr(&format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"))?), // (…and a NULL for those)
                 ("explode" | "explode_outer" | "posexplode" | "posexplode_outer" | "inline" | "inline_outer" | "stack", _) => {
                     bail!("{name}({}): a generator (explode, posexplode, inline, each one's _outer, and stack) goes alone in a select's list, as Spark's does", args.join(", "))
+                }
+                // (a map given a key twice, under the session's LAST_WIN policy: the key keeps its first place and its last value,
+                // as Spark's map builder does, `functions::MAP_BUILDERS`; under Spark's default, EXCEPTION, it raises)
+                ("map", entries) if last_win && plain && !entries.is_empty() && entries.len() % 2 == 0 => {
+                    let (keys, values): (Vec<&str>, Vec<&str>) = entries.chunks_exact(2).map(|p| (p[0].as_str(), p[1].as_str())).unzip();
+                    Some(expr(&format!("{}(make_array({}), make_array({}))", functions::last_win("map_from_arrays"), keys.join(", "), values.join(", ")))?)
+                }
+                (builder, _) if last_win && functions::MAP_BUILDERS.contains(&builder) => {
+                    f.name = ast::ObjectName::from(vec![ast::Ident::new(functions::last_win(builder))]);
+                    None
+                }
+                // (`map_concat`: the maps' entries in one map, built as Spark's map builder builds one, so a key in two raises as
+                // Spark's default does, or keeps its first place and last value under LAST_WIN; NULL where any map is)
+                ("map_concat", []) if plain => Some(expr("map(make_array(), make_array())")?),
+                ("map_concat", maps) if plain => {
+                    let nulls = maps.iter().map(|m| format!("({m}) IS NULL")).collect::<Vec<_>>().join(" OR ");
+                    let all = |part: &str| match maps {
+                        [m] => format!("{part}({m})"),
+                        _ => format!("array_concat({})", maps.iter().map(|m| format!("{part}({m})")).collect::<Vec<_>>().join(", ")),
+                    };
+                    let build = if last_win { functions::last_win("map_from_arrays") } else { "map_from_arrays".to_string() };
+                    Some(expr(&format!("CASE WHEN {nulls} THEN NULL ELSE {build}({}, {}) END", all("map_keys"), all("map_values")))?)
                 }
                 _ => {
                     if let Some(to) = spark(&name) {
@@ -1057,7 +1109,7 @@ fn interval(e: &Expr) -> Result<Option<Expr>> {
 /// The name Spark gives a column that is an expression: its printed form as Spark prints it, where sqlparser's differs. A
 /// string is its text, a decimal its digits without leading zeros, an interval's number quoted (`INTERVAL '2' MONTH`);
 /// `make_dt_interval`, `make_interval`, `try_make_interval` and `make_ym_interval` have the parts left out as 0
-/// (`make_dt_interval(2, 0, 0, 0.000000)`), and
+/// (`make_dt_interval(2, 0, 0, 0.000000)`), `percentile` has its default frequency (`percentile(x, 0.5, 1)`), and
 /// `from_csv` and `from_xml` are named by their text alone (`from_csv(26/08/2015)`).
 fn spark_name(e: &Expr) -> String {
     // (a cast of a column is named the column, as Spark's analyzer names it: `CAST(id AS STRING)` is `id`)
@@ -1112,6 +1164,10 @@ fn spark_name(e: &Expr) -> String {
                 // (`from_unixtime(x)` is named with Spark's default format, which the call does not give)
                 if name == "from_unixtime" && l.args.len() == 1 {
                     l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new("yyyy-MM-dd HH:mm:ss")))));
+                }
+                // (`percentile(col, 0.5)` is named with its default frequency, 1: `percentile(col, 0.5, 1)`)
+                if name == "percentile" && l.args.len() == 2 {
+                    l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ast::Ident::new("1")))));
                 }
                 let (parts, seconds) = match name.as_str() {
                     "make_dt_interval" => (4, true),
@@ -1751,6 +1807,9 @@ mod tests {
         }
         let added = q("SELECT try_add(interval 1 year, interval 2 year) FROM t");
         assert!(added.contains("AS \"try_add(INTERVAL '1' YEAR, INTERVAL '2' YEAR)\""), "{added}");
+        // (percentile with its default frequency, as Spark names it; a frequency given is named as written)
+        let pct = q("SELECT percentile(x, 0.5), percentile(x, 0.5, 2) FROM t");
+        assert!(pct.contains("AS \"percentile(x, 0.5, 1)\"") && pct.contains("AS \"percentile(x, 0.5, 2)\""), "{pct}");
         assert_eq!(q("SELECT x FROM t"), "SELECT x FROM t");
     }
 
@@ -1802,13 +1861,13 @@ mod tests {
             "SELECT unix_seconds(spark_timestamp('2016-04-08', 'UTC', 'yyyy-MM-dd')) AS u, spark_timestamp('2016-12-31 00:12:00', 'UTC') AS t");
     }
 
-    /// In a session's time zone (`statements_in`, `spark_sql('…', zone)`), Spark SQL reads text, parts and fields as F's
+    /// In a session's time zone (`statements_set`, `spark_sql('…', zone)`), Spark SQL reads text, parts and fields as F's
     /// functions write them (`zones::before`): text and a timestamp's literal and cast are read in it, a field, a format, a
     /// date and a cast to text of an instant read its wall-clock time there, date_trunc's fields are read back in it, and
     /// make_timestamp's parts are in it. A zone that is none is refused; without one, nothing reads a zone.
     #[test]
     fn a_session_zone_is_read_as_f_reads_it() {
-        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let q = |s: &str| super::statements_set(s, &[Some("America/Los_Angeles")]).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         let (z, w) = ("'America/Los_Angeles'", "spark_wall(ts, 'America/Los_Angeles')");
         assert_eq!(q("SELECT TIMESTAMP '2024-01-01 10:00:00' AS t, CAST(s AS TIMESTAMP) AS c, to_timestamp(s, 'yyyy-MM-dd') AS p, try_to_timestamp(s) AS r FROM t"),
             format!("SELECT spark_timestamp('2024-01-01 10:00:00', {z}) AS t, spark_timestamp(s, {z}) AS c, spark_timestamp(s, {z}, 'yyyy-MM-dd') AS p, \
@@ -1845,7 +1904,7 @@ mod tests {
         assert_eq!(q("SELECT * FROM t WHERE ts >= (SELECT max(ts) FROM u) AND d IN (SELECT d AS e FROM u) AND n IN (SELECT * FROM u) AND 5 < (SELECT 4)"),
             format!("SELECT * FROM t WHERE spark_zoned(ts, {z}) >= (SELECT spark_zoned(max(ts), {z}) FROM u) AND spark_zoned(d, {z}) IN (SELECT spark_zoned(d, {z}) AS e FROM u) \
                      AND n IN (SELECT * FROM u) AND 5 < (SELECT 4 AS \"4\")"));
-        assert!(super::statements_in("SELECT 1", "Mars/Olympus").unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
+        assert!(super::statements_set("SELECT 1", &[Some("Mars/Olympus")]).unwrap_err().to_string().contains("'Mars/Olympus' isn't a time zone"));
         assert_eq!(super::statements("SELECT year(ts) AS y FROM t").unwrap()[0].to_string(), "SELECT spark_year(ts) AS y FROM t"); // (no zone: as it was)
     }
 
@@ -1855,7 +1914,7 @@ mod tests {
     /// (`spark_compared`, the column in the target's name in a MERGE). Without a zone, as written.
     #[test]
     fn a_session_zone_reads_what_a_write_gives() {
-        let q = |s: &str| super::statements_in(s, "America/Los_Angeles").unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        let q = |s: &str| super::statements_set(s, &[Some("America/Los_Angeles")]).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         let z = "'America/Los_Angeles'";
         assert_eq!(q("INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DEFAULT)"),
             format!("INSERT INTO t VALUES (spark_stored(1, {z}), spark_stored('2024-01-01 10:00:00', {z})), (spark_stored(2, {z}), spark_stored(DEFAULT, {z}))"));

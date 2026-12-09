@@ -4351,7 +4351,7 @@ def refreshed():
             moved == [[{"n": 0}], [{"n": 0}], [{"n": 3}], [{"n": 3}]]
             and moves == {"after_load": "AFTER load_more", "at_minute": "SCHEDULE 'cron * * * * * UTC'", "hourly": "SCHEDULE '1 hour'", "clock": "SCHEDULE '1 second'"}
             and "AFTER load_more AS" in shown_moves[0] and "SCHEDULE 'cron * * * * * UTC' AS" in shown_moves[1] and "SCHEDULE '1 second' AS" in shown_moves[2]
-            and "load_more is waited for by task after_load" in kept_task,
+            and "load_more is waited for by materialized view after_load" in kept_task,
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
         "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
@@ -4383,6 +4383,7 @@ def refreshed():
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
                           "shown": shown, "refused": refused, "asked_now": asked_now, "moved": moved, "moves": moves, "shown_moves": shown_moves,
                           "kept_task": kept_task, "moves_refused": moves_refused, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
+        sys.exit(1)  # (`all` counts a section that ends so as failed: without it, a false check here passed CI)
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
 
@@ -5478,7 +5479,7 @@ def flight_protocol(fport):
     listed = outcome(lambda: list(ch.unary_stream(svc + "ListActions", request_serializer=ident, response_deserializer=ident)(b"", metadata=auth)))
     names = sorted(get(t, 1).decode() for t in listed[1]) if listed[0] == "ok" else listed
     refused = []
-    for name in ["CreatePreparedStatement", "ClosePreparedStatement", "CreatePreparedSubstraitPlan", "BeginSavepoint", "EndSavepoint", "CancelQuery", "NoSuchAction"]:
+    for name in ["CreatePreparedSubstraitPlan", "BeginSavepoint", "EndSavepoint", "CancelQuery", "NoSuchAction"]:
         for body in (b"", b"not protobuf"):
             got = outcome(lambda: do_action(name, body))
             refused.append(got[0] == "UNIMPLEMENTED" and name in got[1])
@@ -5490,6 +5491,8 @@ def flight_protocol(fport):
     tid = get(get(get(begun[1][0], 1), 2), 1) if begun[0] == "ok" and begun[1] else b""  # (Result → Any → ActionBeginTransactionResult)
     ended = outcome(lambda: do_action("EndTransaction", any_of(b"ActionEndTransactionRequest", ld(1, tid) + varint(2 << 3) + varint(2))))  # ROLLBACK
     unread = outcome(lambda: do_action("EndTransaction", b"not protobuf"))
+    create = lambda sql: outcome(lambda: do_action("CreatePreparedStatement", any_of(b"ActionCreatePreparedStatementRequest", ld(1, sql))))
+    unprepared, prepared = create(b"SELECT '$1'"), create(b"SELECT $1")  # (a `$1` in a string takes no value)
     xdbc = None  # (a Flight SQL command the JSON commands don't take: the protocol's default refuses it, and the status names its SQLSTATE)
     try:
         ch.unary_unary(svc + "GetFlightInfo", request_serializer=ident, response_deserializer=ident)(varint(1 << 3) + varint(2) + ld(2, any_of(b"CommandGetXdbcTypeInfo", b"")), metadata=auth)
@@ -5497,11 +5500,13 @@ def flight_protocol(fport):
         xdbc = e.code().name, dict(list(e.initial_metadata() or ()) + list(e.trailing_metadata() or ())).get("x-pondra-sqlstate")
     ch.close()
     return {
-        "ListActions lists the actions Pondra takes, and no others": names == ["BeginTransaction", "EndTransaction"],
-        "an action Pondra doesn't take is UNIMPLEMENTED, naming it, whatever its body (never INVALID_ARGUMENT)": all(refused) and len(refused) == 14,
+        "ListActions lists the actions Pondra takes, and no others": names == ["BeginTransaction", "ClosePreparedStatement", "CreatePreparedStatement", "EndTransaction"],
+        "an action Pondra doesn't take is UNIMPLEMENTED, naming it, whatever its body (never INVALID_ARGUMENT)": all(refused) and len(refused) == 10,
         "GetSchema, PollFlightInfo and DoExchange are UNIMPLEMENTED, naming them": all(s[0] == "UNIMPLEMENTED" and m in s[1] for s, m in ((schema, "GetSchema"), (poll, "PollFlightInfo"), (exchange, "DoExchange"))),
         "BeginTransaction gives an id that EndTransaction ends; a body it can't read is INVALID_ARGUMENT": begun[0] == "ok" and tid.startswith(b"fl-") and ended[0] == "ok" and unread[0] == "INVALID_ARGUMENT",
         "a Flight SQL command the JSON commands don't take is UNIMPLEMENTED, its status carrying 0A000 in x-pondra-sqlstate": xdbc == ("UNIMPLEMENTED", "0A000"),
+        "CreatePreparedStatement prepares a statement that takes values ($1), and refuses one that takes none UNIMPLEMENTED, so a client sends it as a statement": \
+            unprepared[0] == "UNIMPLEMENTED" and prepared[0] == "ok",
     }
 
 
@@ -5684,8 +5689,8 @@ def flight():
     """Arrow Flight and Flight SQL. pyarrow: DoPut exactly-once (a retried stream is applied
     once), DoGet SQL, GetFlightInfo, ListFlights, a table's log as a columnar stream (chosen
     columns; following new commits), tokens and the basic-auth handshake. ADBC (Flight SQL):
-    queries, a write sent as a query, bulk ingest into a new table, catalog objects. Writes to a
-    follower's Flight port reach the leader."""
+    queries, a write sent as a query, prepared statements with bound values, bulk ingest into a new
+    table, catalog objects. Writes to a follower's Flight port reach the leader."""
     import pyarrow as pa, pyarrow.flight as fl
     import adbc_driver_flightsql.dbapi as adbc
     lake = new_lake()
@@ -5838,6 +5843,83 @@ def flight():
         declared = str(e).splitlines()[0][:200]
     conn.close()
     checks["a $name declared in a Flight SQL transaction is bound in its INSERT and UPDATE"] = declared == [{"amount": 14}]
+    # A prepared statement's values (DB-API's `execute(sql, parameters)`, by position: `$1` the first) answer as the same
+    # statement with them written in: executed with values, again with others, with a timestamp and a zoned one (bound as
+    # their literals), and with none (not prepared: sent as a statement). On this cluster of two its values are bound into
+    # the text, as those of a statement either node may run are; on a node alone, typed in its plan where they may be
+    # (`typed_params`), and ADBC compares the schema its info announced with its stream's. The answers written in are read
+    # first, before the INSERTs below add rows.
+    import datetime
+    per_user = "SELECT user, count(*) AS n, sum(amount) AS s FROM ev WHERE amount = {} AND user <> {} GROUP BY user ORDER BY user"
+    since, plain = "SELECT count(*) AS n FROM ev WHERE ts >= {}", "SELECT count(*) AS n FROM ev"
+    zoned = datetime.datetime(2026, 9, 22, 12, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+    sent = [(per_user, (5, "u0"), (5, "'u0'")), (per_user, (100, "u3"), (100, "'u3'")),
+            (since, (datetime.datetime(2026, 9, 22, 10, 0),), ("TIMESTAMP '2026-09-22 10:00:00'",)),
+            (since, (zoned,), ("TIMESTAMPTZ '2026-09-22 12:00:00+02:00'",)), (plain, None, ())]
+    def answers(port, fport):  # (each of `sent` written in, over HTTP, and prepared with its values, over ADBC)
+        conn = adbc.connect(f"grpc://127.0.0.1:{fport}", db_kwargs={"adbc.flight.sql.authorization_header": "Bearer a"}, autocommit=True)
+        cur, written, prepared = conn.cursor(), [], []
+        try:
+            for sql, values, literals in sent:
+                written.append(call(port, "POST", "/sql", sql.format(*literals).encode(), headers={"authorization": "Bearer a"}))
+                cur.execute(sql.format(*[f"${i + 1}" for i in range(len(literals))]), parameters=values)
+                prepared.append([dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()])
+        except Exception as e:  # (a refusal fails the check, it doesn't end the run)
+            prepared = str(e).splitlines()[0][:200]
+        cur.close(); conn.close()
+        return written, prepared
+    on_two = answers(port, fport)
+    alone = Node(new_lake(), port + 2, flight=f"127.0.0.1:{fport + 2}", **tokens).start()
+    for sql in ["CREATE TABLE ev (user VARCHAR, amount BIGINT, ts TIMESTAMP)",
+                "INSERT INTO ev VALUES ('u0', 5, TIMESTAMP '2026-09-22 10:00:00'), ('u1', 5, TIMESTAMP '2026-09-22 09:00:00'), "
+                "('u3', 100, TIMESTAMP '2026-09-22 11:00:00'), ('u4', 100, TIMESTAMP '2026-09-21 11:00:00')"]:
+        call(alone.port, "POST", "/sql", sql.encode(), headers={"authorization": "Bearer a"})
+    on_one = answers(alone.port, fport + 2)
+    alone.kill()
+    # A prepared INSERT writes its values, once and for each row of `executemany`; an `executemany` of no rows writes none
+    # (not the values bound before). A value missing is refused in every door's words (42P02).
+    conn = adbc.connect(f"grpc://127.0.0.1:{fport}", db_kwargs={"adbc.flight.sql.authorization_header": "Bearer a"}, autocommit=True)
+    cur = conn.cursor()
+    insert, words = "INSERT INTO ev VALUES ($1, $2, TIMESTAMP '2026-09-22 10:00:00')", []
+    try:
+        cur.execute(insert, parameters=("bound", 3))
+        cur.executemany(insert, [("many", 1), ("many", 2)])
+        many = cur.rowcount
+        cur.executemany(insert, pa.record_batch([pa.array([], pa.string()), pa.array([], pa.int64())], names=["0", "1"]))
+        bound_rows = q("SELECT user, sum(amount) AS s FROM ev WHERE user IN ('bound', 'many') GROUP BY user ORDER BY user")
+    except Exception as e:  # (a refusal fails the checks, it doesn't end the run)
+        many = bound_rows = str(e).splitlines()[0][:200]
+    def missing_value():
+        try:
+            cur.execute(per_user.format("$1", "$2"), parameters=(5,))
+        except Exception as e:
+            words.append(str(e))
+            raise
+    missing = sqlstate_of(missing_value)
+    cur.close(); conn.close()
+    # A statement prepared in a transaction that has since ended is refused by name (25P01): ADBC keeps its handle across
+    # a COMMIT, and it is prepared again in the transaction the client is in now.
+    conn = adbc.connect(f"grpc://127.0.0.1:{fport}", db_kwargs={"adbc.flight.sql.authorization_header": "Bearer a"}, autocommit=False)
+    cur, ended_words = conn.cursor(), []
+    def after_commit():
+        try:
+            cur.execute("SELECT count(*) AS n FROM ev WHERE amount = $1", parameters=(5,))
+            cur.fetchall()
+            conn.commit()
+            cur.execute("SELECT count(*) AS n FROM ev WHERE amount = $1", parameters=(5,))
+        except Exception as e:
+            ended_words.append(str(e))
+            raise
+    ended = sqlstate_of(after_commit)
+    cur.close(); conn.close()
+    checks["a Flight SQL prepared statement answers as its values written in: with values, again with others, a timestamp's, a zoned one's, and with none, on two nodes (bound into the text) and on one (typed)"] = \
+        on_two[0] == on_two[1] and on_one[0] == on_one[1]
+    checks["a prepared INSERT over Flight SQL writes its values, executed once and for each row of executemany, and none for an executemany of none"] = \
+        bound_rows == [{"user": "bound", "s": 3}, {"user": "many", "s": 3}] and many == 2
+    checks["a prepared statement's missing value is refused over Flight SQL in every door's words (42P02: no value for $2)"] = \
+        missing == "42P02" and any("no value for $2 (give it one)" in w for w in words)
+    checks["a statement prepared in a Flight SQL transaction that has ended is refused by name (25P01: prepare it again)"] = \
+        ended == "25P01" and any("prepared in a transaction that has ended" in w for w in ended_words)
     # A number with an exponent: the schema GetFlightInfo announces is the type its rows come back with (decimal(16, 0), not the planner's decimal(1, -15)).
     exp_info = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT 1e15 AS x"})), opts("r"))
     exp_rows = client.do_get(exp_info.endpoints[0].ticket, options=opts("r")).read_all()
@@ -7387,6 +7469,11 @@ def procedures():
     body = json.dumps({"sql": "SELECT count(*) AS n FROM orders WHERE qty = $q AND user = $u AND id < $top", "params": {"q": 3, "u": "u7", "top": {"sql": "1000 + 1"}}}).encode()
     checks["$name parameters (JSON values, SQL expressions)"] = q(body, headers={"content-type": "application/json"}) == q("SELECT count(*) AS n FROM orders WHERE qty = 3 AND user = 'u7' AND id < 1001")
     checks["a parameter with no value is an error"] = "no value for $nope" in err(json.dumps({"sql": "SELECT $nope", "params": {"x": 1}}), headers={"content-type": "application/json"})
+    bound_typed = json.dumps({"sql": "SELECT count(*) AS n FROM orders WHERE qty BETWEEN $lo AND $1 AND user IN ($u, $none)", "params": {"lo": 2, "1": 4.5, "u": "u7", "none": None}}).encode()
+    written = q("SELECT count(*) AS n FROM orders WHERE qty BETWEEN 2 AND 4.5 AND user IN ('u7', NULL)")
+    # (typed only where the query runs here anyway: `spread=0`, or a lake of one node; spread, they are bound into its text)
+    checks["$name and $1 bound typed (spread=0) and into the text (spread): the answer of their values written in"] = \
+        q(bound_typed, path="/sql?spread=0", headers={"content-type": "application/json"}) == q(bound_typed, headers={"content-type": "application/json"}) == written
     # Python procedures
     q("""CREATE PROCEDURE py_top(k BIGINT DEFAULT 3) LANGUAGE python AS $$
 print("running on", con.url)
@@ -7446,6 +7533,10 @@ $$""")
     top = rpc("tools/call", {"name": "py_top", "arguments": {"k": 1}})
     checks["MCP: each procedure is a tool, its parameters the tool's"] = listed.get("py_top", {}).get("inputSchema", {}).get("properties", {}).get("k", {}).get("type") == "integer" and \
         "k" not in listed["py_top"]["inputSchema"]["required"] and not top["isError"] and mcp_dicts(json.loads(top["content"][0]["text"]))["rows"] == want[:1]
+    by_name = {"sql": "SELECT count(*) AS n FROM orders WHERE qty = $q AND user = $u", "params": {"q": 3, "u": "u7"}}
+    asked, missing = rpc("tools/call", {"name": "query", "arguments": by_name}), rpc("tools/call", {"name": "query", "arguments": {"sql": "SELECT $nope", "params": {"x": 1}}})
+    checks["MCP: query's params, answered as POST /sql answers them, refused in its words"] = not asked["isError"] and missing["isError"] and "no value for $nope" in missing["content"][0]["text"] and \
+        mcp_dicts(json.loads(asked["content"][0]["text"]))["rows"] == q(json.dumps(by_name).encode(), headers={"content-type": "application/json"})
     q("CREATE SCHEMA ops"); q("CREATE MACRO ops.twice_it(x) AS x * 2")
     checks["a schema's macros"] = q("SELECT ops.twice_it(21) AS v") == [{"v": 42}]
     q("DROP SCHEMA ops CASCADE")
@@ -10178,6 +10269,27 @@ def history():
             and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in timed_out] == [("failed", True)] \
             and [(r["outcome"], "statement timeout" in (r["error"] or "")) for r in idle] == [("failed", True)] and q("SELECT count(*) AS n FROM t WHERE k < 0")[0]["n"] == 1
         checks["a failed statement: failed, with its error"] = [(r["outcome"], "nope" in (r["error"] or "")) for r in failed] == [("failed", True)]
+        # pondra.lineage (step 12, G1): a statement that read t and wrote copy_t is an edge, by its user, beside the catalog's
+        # (a view over copy_t); "where does this number come from?" is a recursive query over it, back to t
+        q("CREATE TABLE copy_t (k BIGINT, v VARCHAR)")
+        q("INSERT INTO copy_t SELECT k, v FROM t WHERE k < 5 -- h-lineage")
+        q("CREATE VIEW top_k AS SELECT max(k) AS k FROM copy_t")
+        wrote = until("h-lineage")
+        edge = lambda: q("SELECT source_kind, target_kind, how, who, statements FROM pondra.lineage WHERE source = 't' AND target = 'copy_t'")
+        deadline = time.time() + 15
+        while not (got := edge()) and time.time() < deadline:
+            time.sleep(0.5)
+        up = q("WITH RECURSIVE up(name) AS (SELECT 'top_k' UNION SELECT l.source FROM pondra.lineage l JOIN up ON l.target = up.name) SELECT name FROM up ORDER BY name")
+        seen.update(lineage=got, lineage_up=up)
+        checks["pondra.lineage: an INSERT … SELECT is an edge from what it read to what it wrote, by its user; a recursive query over it finds where a view's number comes from"] = \
+            len(wrote) == 1 and [(r["source_kind"], r["target_kind"], r["how"], r["who"], r["statements"]) for r in got] == [("table", "table", "query", wrote[0]["user"], 1)] \
+            and [r["name"] for r in up] == ["copy_t", "t", "top_k"]
+        # pondra.usage (step 12): copy_t written once, read never; top_k never used, a row of zeros
+        used = {r["name"]: r for r in q("SELECT name, kind, reads, readers, top_readers, writes FROM pondra.usage WHERE name IN ('copy_t', 'top_k')")}
+        seen["usage"] = used
+        checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros"] = \
+            (used.get("copy_t", {}).get("writes"), used.get("copy_t", {}).get("kind")) == (1, "table") \
+            and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0}
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
         except OSError:
@@ -20087,6 +20199,9 @@ def begin():
                 return True
             time.sleep(0.1)
         return False
+    def counted(n):  # (the lake's table count once it is n, or as it is after 15 s: a follower's CREATE reaches the leader's count a moment after its answer)
+        settled(n)
+        return tables_now()
     for port, hp, door in ((pga, A.port, "leader"), (pgb, A.port + 1, "follower")):
         d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}8_{door}_{tag}"
         for n, made, values in (("y", "(id INT, v TEXT)", "(1, 'old')"), ("ex", "(id INT)", "(5)"), ("dm", "(id INT)", "(1)")):
@@ -20099,9 +20214,9 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('m')} AS SELECT 1 AS id UNION ALL SELECT 2")
-            inside = (rows(c, t("m")), rows(o, t("m")), tables_now() - n0)
+            inside = (rows(c, t("m")), rows(o, t("m")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
-            r["made"] = (inside, rows(o, t("m")), tables_now() - n0, notes == [])
+            r["made"] = (inside, rows(o, t("m")), counted(n0 + 1) - n0, notes == [])
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('rb')} AS SELECT 1 AS id")
@@ -20193,7 +20308,7 @@ def begin():
             n0 = tables_now()
             c.execute("BEGIN")
             c.execute(f"CREATE TABLE {t('u')} (id bigserial PRIMARY KEY, name TEXT NOT NULL)")
-            inside = (rows(c, t("u")), rows(o, t("u")), tables_now() - n0)
+            inside = (rows(c, t("u")), rows(o, t("u")), counted(n0 + 1) - n0)
             c.execute("COMMIT")
             seen = rows(o, t("u"))
             o.execute(f"INSERT INTO {t('u')} (name) VALUES ('a')")
@@ -22955,7 +23070,7 @@ def sqla():
     checks["INSERT … DEFAULT VALUES over Postgres: the identity goes on from the last row"] = \
         pg_state(conn, "INSERT INTO dv DEFAULT VALUES") is None and [r[0] for r in conn.execute("SELECT id FROM dv ORDER BY id").fetchall()] == [1, 2, 3]
 
-    # LIKE … ESCAPE '/': a/% is a literal %, a// a literal /; ILIKE and NOT LIKE alike; a pattern not written out refused
+    # LIKE … ESCAPE '/': a/% is a literal %, a// a literal /; ILIKE and NOT LIKE alike; a pattern from a column read row by row
     lk = q("SELECT 'a%b' LIKE 'a/%b' ESCAPE '/' AS t, 'axb' LIKE 'a/%b' ESCAPE '/' AS f, 'A%B' ILIKE 'a/%b' ESCAPE '/' AS ci, "
            "'a%b' NOT LIKE 'a/%b' ESCAPE '/' AS nl, 'a/b' LIKE 'a//b' ESCAPE '/' AS sl")[0]
     info["like"] = lk
@@ -22963,10 +23078,10 @@ def sqla():
         lk == {"t": True, "f": False, "ci": True, "nl": False, "sl": True}
     q("CREATE TABLE lk (p TEXT)")
     q("INSERT INTO lk VALUES ('a/%b')")
-    nonlit = err("SELECT count(*) AS n FROM lk WHERE 'a%b' LIKE p ESCAPE '/'")
-    info["like_column"] = nonlit[1:]
-    checks["LIKE … ESCAPE '/' with a pattern that isn't written out: refused 0A000, saying to use \\"] = \
-        nonlit[1] == "0A000" and "isn't written out" in nonlit[2]
+    by_row = q("SELECT count(*) FILTER (WHERE 'a%b' LIKE p ESCAPE '/') AS hit, count(*) FILTER (WHERE 'axb' LIKE p ESCAPE '/') AS miss FROM lk")[0]
+    info["like_column"] = by_row
+    checks["LIKE … ESCAPE '/' with a pattern from a column: read row by row, as Postgres reads it (/% a literal %)"] = \
+        by_row == {"hit": 1, "miss": 0}
     # SQLAlchemy's startswith (get_schema_names): a parameter joined to '%', its value bound in place, over Postgres too
     joined = q("SELECT 'pg_x' NOT LIKE 'pg/_' || '%' ESCAPE '/' AS a, 'pgxx' NOT LIKE CAST('pg/_' AS VARCHAR) || '%' ESCAPE '/' AS b")[0]
     bound = conn.execute("SELECT %s::VARCHAR || '%%' AS p, 'pg_toast' LIKE %s::VARCHAR || '%%' ESCAPE '/' AS m", ("pg/_", "pg/_")).fetchone()

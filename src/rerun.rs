@@ -23,6 +23,7 @@
 //! applied once, whichever leader runs it. Nothing is held between runs.
 use crate::codes::coded;
 use crate::query::{session_for, table_ref};
+use crate::rules_of_change::Rule;
 use crate::store::*;
 use crate::text::{CREATED, ROW_ID, VERSION};
 use crate::top::Top;
@@ -648,28 +649,6 @@ fn group_keys(plan: &LogicalPlan) -> Vec<String> {
     }
 }
 
-/// What the rows alone can't keep: the first aggregate that needs every row of its group (`median`, a DISTINCT, an
-/// ordered `string_agg`, …: `rules_of_change::ChangeRules::needs_every_row`), as "median() needs every row of a group".
-pub fn needs(plan: &LogicalPlan) -> Option<String> {
-    let rules = crate::registry::get().section::<crate::rules_of_change::ChangeRules>();
-    let mut found = None;
-    let _ = plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Aggregate(a) = node {
-            found = rules.needs_every_row(a);
-        }
-        Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-    });
-    found
-}
-
-/// What makes a view look across rows of `source` that each write's rows alone can't answer, below
-/// its own `GROUP BY` if it has one: an `ORDER BY` or `LIMIT`, a window, a `DISTINCT`, a `GROUP BY`
-/// or a subquery over it, or reading it twice. None: it is row by row (filters, projections and
-/// joins with other tables).
-pub fn across(plan: &LogicalPlan, source: &str) -> Option<String> {
-    crate::rules_of_change::across(plan, &table_ref(source))
-}
-
 /// The query's own `GROUP BY`, under its projection and `HAVING`.
 fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
     match plan {
@@ -699,12 +678,6 @@ fn changing(plan: &LogicalPlan) -> Option<String> {
         Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
-}
-
-/// How a view is run again.
-pub enum How {
-    ByKey,
-    Full,
 }
 
 /// Why a view can't follow its source's rows as they come, or by key: the table is a GROUP BY view's table, keyed, or a
@@ -755,7 +728,7 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
 /// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
     let asked = why.is_none();
     for a in moves.after.iter_mut() {
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
@@ -774,7 +747,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
         crate::format::require(lake, crate::format::KEYED, "a materialized view kept by key (PRIMARY KEY …), or its versions (scd = 0 or 2)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
     }
     let (keys, joins, full, reason) = match how {
-        How::ByKey => {
+        Rule::ByKey => {
             let keys = keys(plan).map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
             if let Some(u) = unfollow(src) {
                 return Err(coded("0A000", match u {
@@ -789,11 +762,12 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             let joins = joins(lake, plan, sql, source).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
             (keys, joins, None, why.unwrap_or_else(|| "asked for (refresh = 'by key')".into()))
         }
-        How::Full => {
+        Rule::Whole => {
             let (reads, timed) = reads(lake, sql, source).await?;
             let timed = timed || changing(plan).is_some();
             (group_keys(plan), vec![], Some(Full { reads, timed }), why.unwrap_or_else(|| "asked for (refresh = 'full')".into()))
         }
+        Rule::OnChange | Rule::AddsUp | Rule::Join => bail!("{name} is kept from each change: it isn't run again"),
     };
     crate::format::require(lake, 2, "a materialized view that runs its query again (median, count(DISTINCT …), ORDER BY … LIMIT, …)").await?;
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
@@ -1556,7 +1530,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     let progress_only = pending.is_empty();
     if progress_only {
         // (nothing came out different: only its progress moves, both parts' together)
-        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] };
+        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] };
         let s = meta.schema()?;
         pending = vec![empty(view.to_string(), s.clone()), empty(crate::sys::deleted(view), s)];
     }
@@ -1668,6 +1642,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
 pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Vec<RecordBatch>> {
     let joins = v.rerun.as_ref().map_or(&[][..], |r| &r.joins);
     let ctx = run_session(lake, v, now).await?;
+    // (the join rule's case on the keys, `Rerun::joins`: each joined table's changed rows give the keys, no other table read; a GROUP BY or row view of a join reads the others, `after_writes`)
     if !joins.is_empty() {
         // (windows over a join: each table's changed rows' columns equal to the keys, as the keys' types)
         let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
@@ -2039,7 +2014,7 @@ pub(crate) struct Written {
 /// A write to tables a GROUP BY view reads besides its source alone (the tables it joins: M18b): the groups it touches
 /// and those groups' rows after it, as of commit `at`. The groups: the view's `keys` over its query with each written
 /// table read as its written rows (old and new) and every other table as of `at` (another written one with its new rows
-/// too). Right when each output row a write changes holds a written row: inner joins only, no subquery (`plain`); else
+/// too). Right when each output row a write changes holds a written row: inner joins only, no subquery (`rules_of_change::plain_joins`); else
 /// `whole`: every group the view (`target`) holds as of `at` and every group it would. Their rows: the query
 /// over the tables after the write (each written one as of `at` without its old rows, plus its new ones), cut to those
 /// groups. `carried`: system columns of the view's source that its query carries through (a row view of the tables it
@@ -2139,7 +2114,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     let now = with(after.iter().map(|(w, _, a, ..)| (w.table.clone(), view(a))).collect()).await?;
     // (read off the view's own shape: `now`'s plan holds each written table's rows then and now inlined, a union)
     let plain = match shape(lake, &sql, &v.source, Some(at), scope).await? {
-        Some(p) => plain_joins(&p, (!carried.is_empty()).then_some(v.source.as_str())),
+        Some(p) => crate::rules_of_change::plain_joins(&p, (!carried.is_empty()).then_some(v.source.as_str())),
         None => false,
     };
     #[cfg(test)]
@@ -2158,7 +2133,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             let mut df = with(read).await?;
             if !carried.is_empty() && w.table != v.source {
                 let (state, plan) = df.into_parts();
-                df = DataFrame::new(state, matched_through(plan, &w.table)?.0);
+                df = DataFrame::new(state, crate::rules_of_change::matched_through(plan, &w.table)?.0);
             }
             touched.extend(df.select(keys.iter().map(|k| ident(k)).collect::<Vec<_>>())?.distinct()?.collect().await?);
         }
@@ -2199,42 +2174,6 @@ fn live(b: &RecordBatch) -> Result<RecordBatch> {
     Ok(datafusion::arrow::compute::filter_record_batch(b, &keep)?)
 }
 
-/// Is a view's plan one GROUP BY (under projections alone: no HAVING), or none (a row view, M18c), over inner joins,
-/// filters and projections of its tables, with no subquery: then each output row a write changes holds a written row
-/// (`after_writes`). `rows_of`: a row view kept by its source's row ids (M18c), which may also LEFT JOIN other tables to
-/// its source (M18d): each of its rows still holds exactly one source row, and the ones a write to another table changes
-/// are those its written rows join (`matched_through`).
-pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
-    let mut top = plan;
-    while matches!(top, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)) {
-        if top.expressions().iter().any(subquery) {
-            return false;
-        }
-        top = top.inputs()[0];
-    }
-    let input = match top {
-        LogicalPlan::Aggregate(a) => a.input.as_ref(),
-        _ => top, // (a row view's: what an aggregate below would be is refused there)
-    };
-    let below = input.exists(|p| {
-        let node = match p {
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
-            // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
-            LogicalPlan::Join(j) if crate::asof::marked(j) => false,
-            LogicalPlan::Join(j) => j.join_type == JoinType::Inner || rows_of.is_some_and(|s| match j.join_type {
-                JoinType::Left => scans(&j.left, s) && !scans(&j.right, s),
-                JoinType::Right => scans(&j.right, s) && !scans(&j.left, s),
-                _ => false,
-            }),
-            _ => false,
-        };
-        Ok(!node || p.expressions().iter().any(subquery))
-    });
-    !top.expressions().iter().any(subquery) && matches!(below, Ok(false))
-}
-
 /// Does `plan` read table `table`: a scan of it, or a view of it the plan inlined (DataFusion names it as the table)?
 pub(crate) fn scans(plan: &LogicalPlan, table: &str) -> bool {
     use datafusion::common::tree_node::TreeNode;
@@ -2255,7 +2194,7 @@ pub(crate) fn names(p: &LogicalPlan, of: &datafusion::common::TableReference) ->
     }
 }
 
-/// A view's query planned over an empty table of the columns of each table it reads: its shape alone, which `plain_joins`
+/// A view's query planned over an empty table of the columns of each table it reads: its shape alone, which `rules_of_change::plain_joins`
 /// reads. A lake's table is planned as the query over its files and log, and `after_writes` reads a written one as its
 /// rows then and now; DataFusion inlines each such plan where it scans it, so read off the real plan no view of a join was
 /// ever plain, and each write worked its view out whole (12-05). None when it reads anything but this lake's tables.
@@ -2274,35 +2213,9 @@ pub(crate) async fn shape(lake: &Lake, sql: &str, source: &str, at: Option<u64>,
     Ok(Some(crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan()))
 }
 
-/// The views a write worked out whole, by lake: `plain_joins` didn't hold (tests say which views must never be).
+/// The views a write worked out whole, by lake: `rules_of_change::plain_joins` didn't hold (tests say which views must never be).
 #[cfg(test)]
 pub(crate) static WHOLE: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
-
-/// A row view's query for the source rows a write to `table` touches (M18d): each outer join whose other side reads
-/// `table`, made inner, so a source row counts when the written rows join it, matched before or after; and the filters
-/// above such a join left out, as a row it would drop (`m.who IS NULL`) may be the one the write takes away. More source
-/// rows than changed, never fewer: each is worked out again whole.
-fn matched_through(plan: LogicalPlan, table: &str) -> datafusion::common::Result<(LogicalPlan, bool)> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
-    if matches!(plan, LogicalPlan::TableScan(_)) {
-        return Ok((plan, false));
-    }
-    let mut below = false;
-    let plan = plan.map_children(|c| {
-        let (c, made) = matched_through(c, table)?;
-        below |= made;
-        Ok(Transformed::yes(c))
-    })?.data;
-    let plan = match plan {
-        LogicalPlan::Join(mut j) if (j.join_type == JoinType::Left && scans(&j.right, table)) || (j.join_type == JoinType::Right && scans(&j.left, table)) => {
-            (j.join_type, below) = (JoinType::Inner, true);
-            LogicalPlan::Join(j)
-        }
-        LogicalPlan::Filter(f) if below => Arc::unwrap_or_clone(f.input),
-        p => p,
-    };
-    Ok((plan.recompute_schema()?, below))
-}
 
 /// The table scan a stack of single-input nodes reads.
 fn scan_of(plan: &LogicalPlan) -> Option<&LogicalPlan> {
@@ -2435,8 +2348,8 @@ mod tests {
             async move { Ok::<_, anyhow::Error>(ctx.sql(&sql).await?.into_unoptimized_plan()) }
         };
         let asof = crate::asof::as_of("SELECT t.id, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym")?.into_owned();
-        assert!(!plain_joins(&plan(asof).await?, Some("trades")), "an as-of join keeps its lookup");
-        assert!(plain_joins(&plan("SELECT t.id, p.price FROM trades t LEFT JOIN prices p ON t.sym = p.sym".into()).await?, Some("trades")), "a LEFT JOIN to the source is plain (M18d)");
+        assert!(!crate::rules_of_change::plain_joins(&plan(asof).await?, Some("trades")), "an as-of join keeps its lookup");
+        assert!(crate::rules_of_change::plain_joins(&plan("SELECT t.id, p.price FROM trades t LEFT JOIN prices p ON t.sym = p.sym".into()).await?, Some("trades")), "a LEFT JOIN to the source is plain (M18d)");
         Ok(())
     }
 

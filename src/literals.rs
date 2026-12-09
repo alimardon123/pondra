@@ -56,6 +56,21 @@ pub fn literal_rows(sql: &str, target: &Schema) -> Option<RecordBatch> {
     columns(typed(values, target)?)
 }
 
+/// One value as DataFusion's planner reads it alone (`sql_to_expr`, knowing no table or function), when that is a literal:
+/// a request's parameter bound typed is the constant its text plans to (`routines::typed`, which leaves out the values the
+/// front rewrites before planning), so the plan is the same either way it is bound (the analyzer's rules, `WholeLiterals`
+/// among them, then see it as they see the text's). None: no literal.
+pub fn constant(value: ast::Expr) -> Option<ScalarValue> {
+    let config = crate::optimize::config(SessionConfig::new());
+    let options = config.options();
+    let provider = Literals { options, functions: vec![] };
+    let planner = SqlToRel::new_with_options(&provider, ParserOptions::from(&options.sql_parser));
+    match planner.sql_to_expr(value, &DFSchema::empty(), &mut PlannerContext::new()).ok()? {
+        Expr::Literal(v, _) => Some(v),
+        _ => None,
+    }
+}
+
 /// The functions of the statement's time, made from the session's config as the session makes them. The
 /// session then passes its config to each function again (`SessionState`), so each one gets that step too:
 /// a function that takes no config keeps itself.

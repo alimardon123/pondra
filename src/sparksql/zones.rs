@@ -776,7 +776,7 @@ fn set_compared(a: &mut ast::Assignment, target: &[ast::Ident], z: &str) -> anyh
     Ok(())
 }
 
-/// Spark SQL's text in a session zone (`sparksql::statements_in`), as the turn reads it before it renames Spark's
+/// Spark SQL's text in a session zone (`sparksql::statements_set`), as the turn reads it before it renames Spark's
 /// functions: what F's functions write for the same call (python/pondra/spark/functions.py's `_wall`, `_instant` and
 /// `_timestamp` callers), so `spark.sql`, `F.expr` and a filter's text read the zone as F does.
 /// - `TIMESTAMP 'text'`, `CAST(x AS TIMESTAMP)`, `timestamp(x)` and `to_timestamp(x[, pattern])` (its `_ltz` and `_ntz`

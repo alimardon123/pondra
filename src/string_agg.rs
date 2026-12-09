@@ -11,19 +11,22 @@
 //! the pool sees their total and spills them. Not retried frugally (`query::exhausted`): a group is as long the second
 //! time.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
-use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::{internal_err, not_impl_err, plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::functions_aggregate::array_agg::ArrayAgg;
 use datafusion::functions_aggregate::string_agg::StringAgg;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF, Signature};
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF, Signature, Volatility};
+use datafusion::physical_expr::expressions::Literal;
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
 /// Replaces `string_agg` in a session, capped by the memory its node has for queries (`env::NodeMemory`).
 pub fn register(ctx: &SessionContext) {
     let cap = cap(ctx.state_ref().read().config());
-    ctx.register_udaf(AggregateUDF::from(Capped(StringAgg::default(), cap)));
+    ctx.register_udaf(AggregateUDF::from(Capped::new(cap)));
 }
 
 /// How long one group's string may grow in a session of `config`, in bytes: an eighth of a partition's share of its node's
@@ -53,31 +56,188 @@ fn refused(cap: usize) -> DataFusionError {
     ))
 }
 
-/// DataFusion's `string_agg`, and the cap of its session (`cap`).
+/// DataFusion's `string_agg`, and the cap of its session (`cap`). Its signature is `UserDefined`, so `coerce_types` decides
+/// the arguments: text as DataFusion's `string_agg` takes it, and a BINARY first argument as BINARY (`binary`), so its
+/// answer is BINARY, as Postgres's and Spark's `string_agg` over bytes answer it.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct Capped(StringAgg, usize);
+struct Capped(StringAgg, usize, Signature);
+
+impl Capped {
+    fn new(cap: usize) -> Self { Capped(StringAgg::default(), cap, Signature::user_defined(Volatility::Immutable)) }
+}
 
 impl AggregateUDFImpl for Capped {
     fn name(&self) -> &str { self.0.name() }
     fn aliases(&self) -> &[String] { self.0.aliases() }
-    fn signature(&self) -> &Signature { self.0.signature() }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.0.return_type(types) }
-    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { self.0.state_fields(args) }
+    fn signature(&self) -> &Signature { &self.2 }
 
-    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(One { inner: self.0.accumulator(args)?, cap: self.1 }))
+    // A BINARY first argument is cast to BINARY (from LargeBinary or BinaryView); its delimiter stays as it is. Text is
+    // coerced as DataFusion's `string_agg` coerces it. A BINARY delimiter with any other first argument is refused here.
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [first, delim] if binary(first) => {
+                if !(binary(delim) || matches!(delim, DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)) {
+                    return plan_err!("string_agg of BINARY takes a BINARY, text or NULL delimiter, not {delim}");
+                }
+                Ok(vec![DataType::Binary, delim.clone()])
+            }
+            [first, delim] if binary(delim) => plan_err!("string_agg with a BINARY delimiter takes a BINARY first argument, not {first}"),
+            _ => {
+                let fields: Vec<_> = types.iter().map(|t| Arc::new(Field::new("a", t.clone(), true))).collect();
+                Ok(fields_with_udf(&fields, &AggregateUDF::from(StringAgg::default()))?.iter().map(|f| f.data_type().clone()).collect())
+            }
+        }
     }
 
-    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { self.0.groups_accumulator_supported(args) }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types.first().is_some_and(binary) {
+            true => Ok(DataType::Binary),
+            false => self.0.return_type(types),
+        }
+    }
+
+    // The state of a BINARY string_agg is the joined bytes so far (or, with DISTINCT or ORDER BY, ArrayAgg's list).
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if !of_bytes(args.input_fields) {
+            return self.0.state_fields(args);
+        }
+        if !args.is_distinct && args.ordering_fields.is_empty() {
+            Ok(vec![Field::new(format_state_name(args.name, "string_agg"), DataType::Binary, true).into()])
+        } else {
+            ArrayAgg::default().state_fields(args)
+        }
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let inner = match of_bytes(args.expr_fields) {
+            true => bytes_accumulator(args)?,
+            false => self.0.accumulator(args)?,
+        };
+        Ok(Box::new(One { inner, cap: self.1 }))
+    }
+
+    // (a BINARY string_agg has no groups accumulator: each group takes its own accumulator, as DISTINCT's do)
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { !of_bytes(args.expr_fields) && self.0.groups_accumulator_supported(args) }
 
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
+        if of_bytes(args.expr_fields) {
+            return not_impl_err!("string_agg of BINARY has no groups accumulator");
+        }
         Ok(Box::new(Groups::new(self.0.create_groups_accumulator(args)?, self.1)))
     }
 
     // (DataFusion's reversed `string_agg` is its own, uncapped: this one, reversed, is this one)
-    fn reverse_expr(&self) -> ReversedUDAF { ReversedUDAF::Reversed(Arc::new(AggregateUDF::from(Capped(StringAgg::default(), self.1)))) }
+    fn reverse_expr(&self) -> ReversedUDAF { ReversedUDAF::Reversed(Arc::new(AggregateUDF::from(Capped::new(self.1)))) }
     fn order_sensitivity(&self) -> AggregateOrderSensitivity { self.0.order_sensitivity() }
     fn documentation(&self) -> Option<&Documentation> { self.0.documentation() }
+}
+
+/// BINARY, LargeBinary or BinaryView: what a `string_agg` of these answers BINARY for.
+fn binary(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) }
+
+fn of_bytes(fields: &[FieldRef]) -> bool { fields.first().is_some_and(|f| binary(f.data_type())) }
+
+/// A BINARY `string_agg`'s accumulator: joined as the values arrive, or for DISTINCT or ORDER BY, the values kept in order
+/// by `ArrayAgg` (as text's are) and then joined.
+fn bytes_accumulator(args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+    let delim = delimiter_bytes(&args)?;
+    if !args.is_distinct && args.order_bys.is_empty() {
+        return Ok(Box::new(Joined { value: None, delim }));
+    }
+    let inner = ArrayAgg::default().accumulator(AccumulatorArgs {
+        return_field: Field::new("f", DataType::new_list(DataType::Binary, true), true).into(),
+        exprs: &without_delimiter(args.exprs),
+        expr_fields: &without_delimiter(args.expr_fields),
+        schema: args.schema,
+        ignore_nulls: args.ignore_nulls,
+        order_bys: args.order_bys,
+        is_reversed: args.is_reversed,
+        name: args.name,
+        is_distinct: args.is_distinct,
+    })?;
+    Ok(Box::new(JoinedList { inner, delim }))
+}
+
+/// The bytes between a BINARY `string_agg`'s values: a BINARY delimiter's, a text's UTF-8, or none for NULL.
+fn delimiter_bytes(args: &AccumulatorArgs) -> Result<Vec<u8>> {
+    let Some(lit) = args.exprs[1].downcast_ref::<Literal>() else {
+        return not_impl_err!("string_agg delimiter must be a literal");
+    };
+    Ok(match lit.value() {
+        ScalarValue::Binary(b) | ScalarValue::LargeBinary(b) | ScalarValue::BinaryView(b) => b.clone().unwrap_or_default(),
+        v if v.is_null() => vec![],
+        v => match v.try_as_str() {
+            Some(s) => s.unwrap_or("").as_bytes().to_vec(),
+            None => return not_impl_err!("string_agg delimiter \"{v}\" is not bytes or text"),
+        },
+    })
+}
+
+/// The arguments without the delimiter (the second), as `ArrayAgg` takes the values.
+fn without_delimiter<T: Clone>(values: &[T]) -> Vec<T> {
+    values.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, v)| v.clone()).collect()
+}
+
+/// A BINARY `string_agg` with no DISTINCT and no ORDER BY: its values joined as they arrive, NULLs left out.
+#[derive(Debug)]
+struct Joined {
+    value: Option<Vec<u8>>, // (None until a value: no values answer NULL)
+    delim: Vec<u8>,
+}
+
+impl Joined {
+    fn push(&mut self, values: &[ArrayRef]) {
+        for v in values[0].as_binary::<i32>().iter().flatten() {
+            match &mut self.value {
+                Some(joined) => {
+                    joined.extend_from_slice(&self.delim);
+                    joined.extend_from_slice(v);
+                }
+                slot => *slot = Some(v.to_vec()),
+            }
+        }
+    }
+}
+
+impl Accumulator for Joined {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.push(values);
+        Ok(())
+    }
+    // (a partial's bytes are joined with the same delimiter: the same answer, as one aggregate's)
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.push(states);
+        Ok(())
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> { Ok(vec![self.evaluate()?]) }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Binary(self.value.clone())) }
+    fn size(&self) -> usize { size_of::<Self>() + self.value.as_ref().map_or(0, Vec::capacity) + self.delim.capacity() }
+}
+
+/// A BINARY `string_agg` with DISTINCT or ORDER BY: the values as `ArrayAgg` keeps them, joined at the end.
+#[derive(Debug)]
+struct JoinedList {
+    inner: Box<dyn Accumulator>,
+    delim: Vec<u8>,
+}
+
+impl Accumulator for JoinedList {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.inner.update_batch(&without_delimiter(values)) }
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> { self.inner.merge_batch(states) }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> { self.inner.state() }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        match self.inner.evaluate()? {
+            ScalarValue::List(list) => {
+                let mut joined = Joined { value: None, delim: self.delim.clone() };
+                joined.update_batch(std::slice::from_ref(list.values()))?;
+                joined.evaluate()
+            }
+            other => internal_err!("ArrayAgg of BINARY answered {}, not a list", other.data_type()),
+        }
+    }
+
+    fn size(&self) -> usize { size_of::<Self>() + self.inner.size() + self.delim.capacity() }
 }
 
 /// One group's `string_agg` (no GROUP BY; or one with DISTINCT or its own ORDER BY, kept as a list): its own size, the
@@ -199,6 +359,71 @@ impl GroupsAccumulator for Groups {
 mod tests {
     use super::*;
     use datafusion::arrow::array::{LargeStringArray, StringArray};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+
+    /// The batches of one SQL query, in a session with `string_agg` registered (`engine::session`).
+    async fn rows(sql: &str) -> Vec<RecordBatch> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        ctx.sql(sql).await.unwrap().collect().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn bytes_are_joined_as_bytes_and_answer_bytes() {
+        let got = rows("SELECT string_agg(col, X'42') FROM (VALUES (X'01'), (X'02'), (NULL), (X'03')) t(col)").await;
+        assert_eq!(got[0].column(0).data_type(), &DataType::Binary);
+        assert_eq!(got[0].column(0).as_binary::<i32>().value(0), &[0x01, 0x42, 0x02, 0x42, 0x03][..], "NULL left out");
+    }
+
+    #[tokio::test]
+    async fn distinct_bytes_in_order_join_as_text_does() {
+        let got = rows("SELECT string_agg(DISTINCT col, X'42' ORDER BY col) FROM (VALUES (X'01'), (X'02'), (X'01'), (NULL)) t(col)").await;
+        assert_eq!(got[0].column(0).as_binary::<i32>().value(0), &[0x01, 0x42, 0x02][..]);
+    }
+
+    #[tokio::test]
+    async fn bytes_ordered_descending_answer_in_that_order() {
+        let got = rows("SELECT string_agg(col, X'2C' ORDER BY col DESC) FROM (VALUES (X'01'), (X'03'), (X'02')) t(col)").await;
+        assert_eq!(got[0].column(0).as_binary::<i32>().value(0), &[0x03, 0x2C, 0x02, 0x2C, 0x01][..]);
+    }
+
+    #[tokio::test]
+    async fn a_text_or_null_delimiter_joins_bytes_with_its_bytes_or_none() {
+        let got = rows("SELECT string_agg(col, '') AS a, string_agg(col, NULL) AS b FROM (VALUES (X'01'), (X'02')) t(col)").await;
+        assert_eq!(got[0].column(0).as_binary::<i32>().value(0), &[0x01, 0x02][..], "'' is no bytes");
+        assert_eq!(got[0].column(1).as_binary::<i32>().value(0), &[0x01, 0x02][..], "NULL is no bytes");
+    }
+
+    #[tokio::test]
+    async fn all_null_bytes_answer_null() {
+        let got = rows("SELECT string_agg(col, X'42') FROM (VALUES (arrow_cast(NULL, 'Binary')), (arrow_cast(NULL, 'Binary'))) t(col)").await;
+        assert_eq!(got[0].column(0).data_type(), &DataType::Binary);
+        assert!(got[0].column(0).is_null(0));
+    }
+
+    #[tokio::test]
+    async fn text_is_unchanged() {
+        let got = rows("SELECT string_agg(s, ', ') AS j, arrow_typeof(string_agg(s, ', ')) AS t FROM (VALUES ('a'), ('b')) v(s)").await;
+        assert_eq!(array_value_to_string(got[0].column(0), 0).unwrap(), "a, b");
+        assert_eq!(array_value_to_string(got[0].column(1), 0).unwrap(), "LargeUtf8");
+    }
+
+    #[tokio::test]
+    async fn bytes_per_group_join_within_their_group() {
+        let got = rows("SELECT k, string_agg(col, X'2C') FROM (VALUES (1, X'01'), (1, X'02'), (2, X'03'), (2, NULL)) t(k, col) GROUP BY k ORDER BY k").await;
+        assert_eq!(got[0].num_rows(), 2);
+        assert_eq!(got[0].column(1).as_binary::<i32>().value(0), &[0x01, 0x2C, 0x02][..]);
+        assert_eq!(got[0].column(1).as_binary::<i32>().value(1), &[0x03][..]);
+    }
+
+    #[tokio::test]
+    async fn a_bytes_delimiter_needs_bytes_first() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let planned = ctx.sql("SELECT string_agg(s, X'42') FROM (VALUES ('a')) t(s)").await;
+        assert!(planned.is_err(), "text with a BINARY delimiter is refused at planning");
+    }
 
     fn groups(cap: usize) -> Groups { Groups::new(Box::new(Nothing), cap) }
 

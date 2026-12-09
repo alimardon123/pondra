@@ -1359,6 +1359,17 @@ async fn password_mark(lake: &Lake, user: &str, me: &User) -> Result<String> {
 /// (`USERS 'any'`) keeps those roles. It lasts its hours, as `/login`'s does, not the token's.
 pub async fn session_of(lake: &Lake, c: &crate::sso::Claimed) -> Result<(String, u64)> { signed_session(lake, j!({"u": c.user, "p": c.provider, "r": c.roles})).await }
 
+/// The session a door hands back to whom its sign-in signed in, to sign in with from then on (Flight's handshake): for one
+/// an identity provider's token signed in, `session_of`'s, from what the sign-in kept (`Principal::provider`: the token
+/// isn't checked again); else its user's (`session`).
+#[cfg(feature = "doors")]
+pub async fn session_for(lake: &Lake, p: &Principal) -> Result<(String, u64)> {
+    match &p.provider {
+        Some((provider, roles)) => signed_session(lake, j!({"u": p.name, "p": provider, "r": roles})).await, // (as `session_of` signs it)
+        None => session(lake, &p.name).await,
+    }
+}
+
 async fn signed_session(lake: &Lake, mut payload: Value) -> Result<(String, u64)> {
     let until = crate::log::now_ms() + session_ms();
     payload["x"] = j!(until);
@@ -1649,7 +1660,7 @@ async fn principal_with(lake: &Lake, user: &str, claimed: &[String], unmade: boo
     };
     // (READ ONLY: a reader's role, whatever it is granted; a superuser takes no option from a role or public)
     let role = if superuser { Role::Admin } else if access.writes() && !access.limits.read_only() { Role::Write } else { Role::Read };
-    Ok(Principal { name: user.to_string(), role, scope: if superuser { crate::rights::Scope::everything() } else { crate::rights::Scope::granted(access) }, door: "node", from: None, operator: false, epoch, until: None, reads: false }.asking())
+    Ok(Principal { name: user.to_string(), role, scope: if superuser { crate::rights::Scope::everything() } else { crate::rights::Scope::granted(access) }, door: "node", from: None, operator: false, epoch, until: None, reads: false, provider: None }.asking())
 }
 
 /// Seconds as said: `90 seconds`, `5 minutes`, `1 hour`.
@@ -1830,7 +1841,7 @@ pub async fn any(lake: &Lake) -> bool {
         return c.2;
     }
     let yes = match lake.cat.scan::<User>("u/", "u0").await {
-        Ok(all) => all.iter().any(|(_, u)| u.login && (u.verifier.is_some() || !u.tokens.is_empty())) || !crate::sso::all(lake).await.is_ok_and(|p| p.is_empty()),
+        Ok(all) => all.iter().any(|(_, u)| u.login && (u.verifier.is_some() || !u.tokens.is_empty())) || provided(lake).await.unwrap_or(true),
         Err(_) => return true, // (users that can't be read are taken for ones who sign in, and read again next time: open only when surely so)
     };
     if let Some(s) = &signs {
@@ -1838,6 +1849,11 @@ pub async fn any(lake: &Lake) -> bool {
     }
     yes
 }
+
+/// Does an identity provider sign users in here (`sso::all`, as every sign-in by token reads them)? Err: the lake's
+/// providers can't be read, which `any` takes for yes, and MCP's 401 for no (HTTP's `challenge`, through
+/// `signin::provided`).
+pub async fn provided(lake: &Lake) -> Result<bool> { crate::sso::all(lake).await.map(|p| !p.is_empty()) }
 
 /// Whom a credential signs in (`auth::Credential`, read alike at every door): a token's role, a user's token or session,
 /// or a user's name and password. None: nobody (refused where a sign-in is needed).
@@ -1881,9 +1897,12 @@ async fn of_token(lake: &Lake, auth: &crate::auth::Auth, token: &str, vouched: b
         return Ok(Principal::token(role));
     }
     if let Some(c) = crate::sso::check(lake, token).await {
-        // (an identity provider's: ADR-074. Refused, it says why, which every door tells: `signin`)
+        // (an identity provider's: ADR-074. Refused, it says why, which every door tells: `signin`. Signed in, it keeps its
+        // provider and the roles it claimed, which a session handed back for it names: `session_for`)
         let provider = |e: anyhow::Error| Some(format!("the identity provider's token: {e:#}"));
-        return claimed(lake, &c.map_err(provider)?).await.map_err(provider);
+        let c = c.map_err(provider)?;
+        let p = claimed(lake, &c).await.map_err(provider)?;
+        return Ok(Principal { provider: Some((c.provider, c.roles)), ..p });
     }
     // (where an admin token is set the nodes call each other with it, so a `pn_` key read from the bucket opens nothing)
     if token.starts_with("pn_") && nodes_key(auth.admin_set(), crate::ext::shared_master(), vouched) && keys(lake).await.is_ok_and(|k| crate::crypto::same(k.node.as_bytes(), token.as_bytes())) {
@@ -2394,8 +2413,17 @@ mod tests {
             let node = crate::query::session_for(&lake, sql, "", None, &crate::auth::Principal::node().scope).await?;
             assert!(!node.runtime_env().memory_pool.to_string().starts_with("max_memory("));
             assert_eq!(node.sql(sql).await?.collect().await?[0].num_rows(), 1, "the node's own: the lake's pool");
-            let held = lake.state::<Memory>()?.0.lock().unwrap().get("bot").map(|h| h.held());
-            assert_eq!(held, Some(0), "what its refused statement held, given back");
+            // (the refused plan's streams give their reservations back as their tasks end, which may be just after its error
+            // came back on another worker thread: a flake on CI, 12-08 run 48041085687, held 240. Waited for, a while at most)
+            drop(ctx);
+            let held = || lake.state::<Memory>().map(|m| m.0.lock().unwrap().get("bot").map(|h| h.held()));
+            for _ in 0..500 {
+                if held()? == Some(0) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(held()?, Some(0), "what its refused statement held, given back");
             anyhow::Ok(())
         })
         .await
