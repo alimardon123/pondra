@@ -4064,6 +4064,9 @@ mod tests {
             assert_eq!(ask(node.scope.clone()).await, Vec::<String>::new(), "as it was kept");
             run("ALTER TABLE t ADD COLUMN z BIGINT").await;
             assert_eq!(ask(node.scope.clone()).await, ["t z schema added"], "a column added since the version kept");
+            // (one query reading both: each plans the monitors' rows against tables of its own)
+            let both = Box::pin(app.query("SELECT (SELECT count(*) FROM pondra.table_metrics) AS m, (SELECT count(*) FROM pondra.anomalies) AS a", None, &node.scope)).await;
+            assert!(both.is_ok(), "{:#}", both.err().unwrap());
             let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec!["x".into(), "y".into()], rows: None }]));
             let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
             assert_eq!(ask(ann.scope).await, Vec::<String>::new(), "granted x and y: not z, nor that it was added");

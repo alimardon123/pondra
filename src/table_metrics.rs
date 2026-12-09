@@ -84,6 +84,11 @@ pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn
         Arc::new(shown.iter().map(|s| s.3).collect::<Int64Array>()),
     ])?;
     let aux = SessionContext::new_with_state(ctx.state());
+    // (its catalog is the query's: a query naming pondra.table_metrics and pondra.anomalies reads this twice, each view
+    // planned against its own tables, so the names are made again)
+    for name in ["__told", "__kept", "__shown", "__shown_kept"] {
+        aux.deregister_table(name)?;
+    }
     aux.register_table("__told", told)?;
     aux.register_table("__kept", kept)?;
     aux.register_table("__shown", Arc::new(MemTable::try_new(schema, vec![vec![shown]])?))?;
