@@ -120,10 +120,8 @@ export const ICONS = {
 /** An icon: `<span class=ic>` holding the SVG (the class sizes and colours it). */
 export const icon = (name, cls = 'ic', size = { tg: 13, kk: 12 }[cls] || 16) => h('span', { class: cls, 'aria-hidden': 'true', html: svg(name, size) });
 export const svg = (name, size = 16, sw = 1.7) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.t_other}</svg>`;
-/** A column type's kind — text, number, decimal, date, time, true/false, JSON-like, list, bytes —
- * and its icon, coloured by the kind (`--t-text`, …). `t` is a type as the node names it, read by its one name
- * (`sqlType`): the catalog's (`information_schema`, `DESCRIBE`: `bigint`, `text[]`), or Arrow's in an answer's
- * columns (`Int64`); an older node's `BIGINT`, `VARCHAR` read as well. */
+/** A type's kind (text, number, decimal, date, time, true/false, JSON-like, list, bytes) and its icon, coloured by
+ * the kind (`--t-text`, …), by its one name (`sqlType`); an older node's `BIGINT` too. */
 export function typeKind(t = '') {
   t = sqlType(t).toUpperCase();
   return /\]$|^VECTOR/.test(t) ? 'list' : /^(STRUCT|MAP)/.test(t) ? 'json' : /INT(EGER)?\b/.test(t) ? 'num' : /^(DEC|NUMERIC|DOUBLE|REAL)/.test(t) ? 'dec'
@@ -132,8 +130,7 @@ export function typeKind(t = '') {
 export const typeIcon = t => 't_' + typeKind(t);
 export const typeMark = t => h('span', { class: 'ty-i k-' + typeKind(t), 'aria-hidden': 'true', html: svg(typeIcon(t), 13, 2) });
 
-/** A type by its one name, as every door of the node names it (`type_names::name`, Postgres's words): Arrow's (an
- * answer's columns) turned to it, and a name the catalog gave as it is. */
+/** A type by its one name (`type_names::name`): Arrow's turned to it, a catalog's as it is. */
 export function sqlType(t = '') {
   const b = (t.match(/^\w+/) || [t])[0];
   if (t.endsWith('[]')) return sqlType(t.slice(0, -2)) + '[]';
