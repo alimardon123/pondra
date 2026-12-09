@@ -170,7 +170,7 @@ pub fn said(p: &(dyn std::any::Any + Send)) -> String {
 
 /// `f`, the node's own vital work ([`Vital::Stop`]): a panic in it stops the node (its `life`'s `stop`), and unwinds on.
 /// Where it runs (a task of the node's, or a job's run on the queries' runtime) is the caller's.
-pub(crate) async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> T {
+pub async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> T {
     match AssertUnwindSafe(f).catch_unwind().await {
         Ok(v) => v,
         Err(p) => {
@@ -248,7 +248,7 @@ impl Tasks {
     }
 
     /// The lifecycle a vital task's panic stops the node by (`stops_the_node`).
-    pub(crate) fn life(&self) -> crate::lifecycle::Life { self.life.clone() }
+    pub fn life(&self) -> crate::lifecycle::Life { self.life.clone() }
 
     /// Start work a request asked for, as `who` (its caller, or a door's connection): its panic is its own, never the
     /// node's.
