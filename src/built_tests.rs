@@ -279,11 +279,9 @@ mod dialect {
     #[test]
     fn the_text_forms_left_are_counted_and_still_refused() {
         const LEFT: &[(&str, &str, &str, &str)] = &[
-            ("t AT (VERSION => n)", "past_names.syntax", "SELECT * FROM t AT (VERSION => 3)", "a table-factor hook"),
-            ("a subquery before MATCH_RECOGNIZE", "pattern.text", "SELECT * FROM (SELECT * FROM t) MATCH_RECOGNIZE (ORDER BY ts PATTERN (a+) DEFINE a AS true)", "MATCH_RECOGNIZE after a derived table"),
             ("ALTER TABLE t ALTER COLUMN c FIRST | AFTER b", "write::placed", "ALTER TABLE t ALTER COLUMN c AFTER b", "MySQL's column place, which it reads for ADD and MODIFY, in ALTER COLUMN"),
         ];
-        assert!(LEFT.len() <= 3, "the forms left may only fall: {}", LEFT.len());
+        assert!(LEFT.len() <= 1, "the forms left may only fall: {}", LEFT.len());
         for (form, pass, example, upstream) in LEFT {
             assert!(generic(example).is_err(), "sqlparser reads {form} now ({upstream}): delete {pass}'s part for it");
             assert!(parse(example).0.is_err(), "no hook reads {form}: it is {pass}'s");
@@ -527,7 +525,6 @@ mod passes {
                 (Phase::Refuse, "dialect_stmts.skip_locked"),
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
-                (Phase::Text, "past_names.syntax"),
                 (Phase::Text, "friendly.text"),
                 (Phase::Text, "pattern.text"),
                 (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
@@ -549,6 +546,8 @@ mod passes {
                 (Phase::Parse, "friendly.asof"),
                 (Phase::Parse, "friendly.sample"),
                 (Phase::Parse, "friendly.locks"),
+                (Phase::Parse, "past_names.at"),
+                (Phase::Parse, "pattern.hoist"),
                 (Phase::Parse, "friendly.spelled"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),

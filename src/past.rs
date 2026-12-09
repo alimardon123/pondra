@@ -4,8 +4,8 @@
 //! (`_updated_at`), and a change keeps the versions it replaced in `{t}$deleted` (invariant 55),
 //! for the table's retention (`tier::purge`).
 //!
-//! Where SQL comes in, `t AT (…)` becomes `pondra_at(t, version => …)` (`past_names::syntax`, so the parser
-//! takes it), then a table of its own, `"at:<base64url JSON>"` (`past_names::table_factor`), which every
+//! Where SQL comes in, `t AT (…)` is read as `pondra_at(t, version => …)` (`past_names::at`, a hook of the fallback
+//! dialect), then a table of its own, `"at:<base64url JSON>"` (`past_names::table_factor`), which every
 //! session reading it registers (`table`), as files anywhere are (`ext.rs`).
 
 use anyhow::{anyhow, bail, ensure, Result};
