@@ -336,6 +336,7 @@ impl App {
                 let df = crate::engine::sql_from(&ctx, query, parse.get(), params).await?; // (from its parse, handed down or made for what it names)
                 crate::query::mark("parsed to logical plan");
                 let (state, logical) = df.into_parts();
+                crate::history::named_columns(&logical); // (as SQL named them, before the planner's rules moved any)
                 let task = crate::query::task_with_peak(&state, peak)?;
                 let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
                 let logical = state.optimize(&logical)?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)

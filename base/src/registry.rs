@@ -129,34 +129,49 @@ impl Registry {
     }
 }
 
-/// The extensions this program is built with: the root crate's `built_in` (src/lib.rs), found by the linker, as base
-/// can't name the crate above it. A program with none, or two, fails to link, and `src/lib.rs` checks the signature
-/// against `Extensions` at compile time.
-pub type Extensions = fn() -> &'static [&'static dyn Extension];
+/// What this program is built with: its extensions, and whether it is a floor's own unit tests, `cfg(test)` in the crate
+/// that gives it (the integration tests link the library as a host does: theirs is false).
+pub struct Built {
+    pub extensions: &'static [&'static dyn Extension],
+    pub unit_tests: bool,
+}
+
+/// What this program is built with: the root crate's `built_in` (src/lib.rs), found by the linker, as base can't name
+/// the crate above it. A program with none, or two, fails to link, and `src/lib.rs` checks the signature against
+/// `Extensions` at compile time.
+pub type Extensions = fn() -> &'static Built;
 unsafe extern "Rust" {
-    safe fn pondra_built_in() -> &'static [&'static dyn Extension];
+    safe fn pondra_built_in() -> &'static Built;
 }
 
 /// The registry of this build's extensions, built on first use and never changed after.
 pub fn get() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    REGISTRY.get_or_init(|| Registry::build(pondra_built_in()))
+    REGISTRY.get_or_init(|| Registry::build(pondra_built_in().extensions))
 }
+
+/// Is this program a floor's own unit tests (`Built::unit_tests`)? Only they take a test's fixed machine
+/// (`machine::process`); a program built with the `testing` feature for its integration tests runs as a host's would.
+#[cfg(any(test, feature = "testing"))]
+pub fn unit_tests() -> bool { pondra_built_in().unit_tests }
 
 /// Base's own unit tests link no program: their extensions are base's own.
 #[cfg(test)]
 mod built_in {
-    use super::{BuiltIn, Extension};
+    use super::BuiltIn;
 
     #[unsafe(no_mangle)]
-    fn pondra_built_in() -> &'static [&'static dyn Extension] {
+    fn pondra_built_in() -> &'static super::Built {
         // (a static: a reference to a static isn't promoted out of a function's body)
-        static EXTENSIONS: &[&dyn Extension] = &[
-            &crate::settings::SETTINGS,
-            #[cfg(feature = "lake")]
-            &DIALS,
-        ];
-        EXTENSIONS
+        static BUILT: super::Built = super::Built {
+            extensions: &[
+                &crate::settings::SETTINGS,
+                #[cfg(feature = "lake")]
+                &DIALS,
+            ],
+            unit_tests: true,
+        };
+        &BUILT
     }
 
     /// Base's own tests run nodes that reach no other member: the hosts' dial (`dial.rs`) is a floor above.

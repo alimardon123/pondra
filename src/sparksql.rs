@@ -162,14 +162,17 @@ pub fn statements_set(text: &str, settings: &[Option<&str>]) -> Result<Vec<ast::
 
 fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Statement>> {
     let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?);
+    if let Some(ast::Statement::Delete(d)) = stmts.iter().find(|s| matches!(s, ast::Statement::Delete(d) if !d.tables.is_empty())) {
+        // (Spark's DELETE takes one table; `DELETE t FROM t JOIN …` is MySQL's, which Pondra's SQL refuses too: `dialect_stmts`)
+        bail!(crate::codes::coded("42601", format!("DELETE {} FROM … is MySQL's and SQL Server's: Spark's DELETE is DELETE FROM t WHERE …", d.tables[0])));
+    }
     let mut t = Turn { names: &spark_functions().names, zone, last_win, as_written: 0 };
     if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut stmts, &mut t) {
         return Err(e);
     }
-    if let Some(z) = zone {
-        for s in stmts.iter_mut() {
-            zones::written(s, z)?; // (what a write gives a TIMESTAMP column, read in the zone too: 12-05 audit H3)
-        }
+    for s in stmts.iter_mut() {
+        // (what a write gives a TIMESTAMP column, read in the zone too, UTC's where none is given: 12-05 audit H3, 12-09 H2)
+        zones::written(s, zone.unwrap_or("UTC"))?;
     }
     Ok(stmts)
 }
@@ -305,10 +308,14 @@ impl Dialect for Spark {
             parser.next_token();
             return Some(Ok(Expr::Value(ast::Value::HexStringLiteral(s).with_empty_span())));
         }
-        // (Spark's number suffixes, where the letters touch the number: `0.5d` is a DOUBLE, `1Y` a TINYINT)
-        if let Some(cast) = number_suffix(parser) {
-            parser.next_token();
-            parser.next_token();
+        // (Spark's number suffixes, where the letters touch the number: `0.5d` is a DOUBLE, `1Y` a TINYINT; a minus written
+        // before one is the negative number's, `-128Y` TINYINT -128, where a minus over a cast written out, `-CAST(128 AS
+        // TINYINT)`, overflows first, as Spark's ANSI cast does: 12-09 audit L7)
+        let minus = parser.peek_nth_token_ref(0).token == datafusion::sql::sqlparser::tokenizer::Token::Minus;
+        if let Some(cast) = number_suffix(parser, usize::from(minus), minus) {
+            for _ in 0..2 + usize::from(minus) {
+                parser.next_token();
+            }
             return Some(Parser::new(&GenericDialect {}).try_with_sql(&cast).and_then(|mut p| p.parse_expr()));
         }
         // (Spark's `trim(BOTH FROM s)`, the spaces trimmed: sqlparser wants the characters to trim after the side, so the
@@ -575,16 +582,20 @@ impl VisitorMut for Turn<'_> {
     /// (`zones::before`), and an answer of wall-clock time as its instant after (`zones::after`).
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
         let mut instant = None;
-        let zone = self.zone.or_else(|| zone_read(e, self.names).then_some("UTC")); // (Spark's examples run in UTC: a session with no zone reads these calls in it)
-        if let Some(z) = zone {
-            match zones::before(e, z, self.as_written == 0) {
-                Ok(Some(to)) => {
-                    *e = to;
-                    return ControlFlow::Continue(());
-                }
-                Ok(None) => instant = zones::after(e).map(|near| (z, near)),
-                Err(err) => return ControlFlow::Break(err),
+        // (Spark's examples run in UTC: a session with no zone reads these calls in it, and reads text as an instant there as
+        // any zone does, an offset it names kept (12-09 audit H2); an instant's wall-clock time in UTC is itself, so nothing walls it)
+        let (z, walls) = match self.zone.or_else(|| zone_read(e, self.names).then_some("UTC")) {
+            Some(z) => (z, true),
+            None => ("UTC", false),
+        };
+        match zones::before(e, z, self.as_written == 0, walls) {
+            Ok(Some(to)) => {
+                *e = to;
+                return ControlFlow::Continue(());
             }
+            Ok(None) if walls => instant = zones::after(e).map(|near| (z, near)),
+            Ok(None) => {}
+            Err(err) => return ControlFlow::Break(err),
         }
         match turn(e, self.names, self.last_win) {
             Ok(Some(to)) => *e = to,
@@ -813,6 +824,10 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
                     f.name = ast::ObjectName::from(vec![ast::Ident::new(functions::last_win(builder))]);
                     None
                 }
+                ("from_json", _) if last_win => {
+                    f.name = ast::ObjectName::from(vec![ast::Ident::new("spark_from_json_last_win")]); // (a MAP's key given twice: `json::Options::last_win`)
+                    None
+                }
                 // (`map_concat`: the maps' entries in one map, built as Spark's map builder builds one, so a key in two raises as
                 // Spark's default does, or keeps its first place and last value under LAST_WIN; NULL where any map is)
                 ("map_concat", []) if plain => Some(expr("map(make_array(), make_array())")?),
@@ -955,18 +970,11 @@ fn widen(values: Vec<&mut Expr>) {
     }
 }
 
-/// The SQL for a minus over a suffixed number's cast (`number_suffix`'s `CAST(128 AS TINYINT)`, or `1L`, which the tokenizer
-/// reads as a long number and `post_visit_expr` casts later): the cast of the negative number, `CAST(-128 AS TINYINT)`.
+/// The SQL for a minus over `1L`, which the tokenizer reads as a long number and `post_visit_expr` casts later: the cast of
+/// the negative number, `CAST(-9223372036854775808 AS BIGINT)`. (A minus before another suffix is read with it,
+/// `number_suffix`; one over a cast written out is a minus over that cast.)
 fn folded_minus(x: &Expr) -> Option<String> {
-    let digits = |e: &Expr| match e {
-        Expr::Value(v) => match &v.value {
-            ast::Value::Number(n, false) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n.clone()),
-            _ => None,
-        },
-        _ => None,
-    };
     match x {
-        Expr::Cast { expr: inner, data_type, array: false, format: None, .. } if whole_number(data_type) => Some(format!("CAST(-{} AS {data_type})", digits(&**inner)?)),
         Expr::Value(v) => match &v.value {
             ast::Value::Number(n, true) if n.bytes().all(|b| b.is_ascii_digit()) => Some(format!("CAST(-{n} AS BIGINT)")),
             _ => None,
@@ -1030,9 +1038,9 @@ fn expr(sql: &str) -> Result<Expr> {
 
 /// Spark's number suffixes where the letters touch the number (`SELECT 1 d` is the alias d): the cast the next token is
 /// as text, from the number and the suffix (`0.5d` is `CAST(0.5 AS DOUBLE)`, `1.5BD` a DECIMAL of its digits and places).
-fn number_suffix(parser: &Parser) -> Option<String> {
+fn number_suffix(parser: &Parser, at: usize, minus: bool) -> Option<String> {
     use datafusion::sql::sqlparser::tokenizer::Token;
-    let (num, letters) = (parser.peek_nth_token_ref(0), parser.peek_nth_token_ref(1));
+    let (num, letters) = (parser.peek_nth_token_ref(at), parser.peek_nth_token_ref(at + 1));
     let (Token::Number(n, false), Token::Word(w)) = (&num.token, &letters.token) else { return None };
     if w.quote_style.is_some() || num.span.end != letters.span.start {
         return None;
@@ -1051,7 +1059,7 @@ fn number_suffix(parser: &Parser) -> Option<String> {
         }
         _ => return None,
     };
-    Some(format!("CAST({n} AS {to})"))
+    Some(format!("CAST({}{n} AS {to})", if minus { "-" } else { "" }))
 }
 
 /// A unit of Spark's interval strings, singular or plural (`5 days`, `1 millisecond`).
@@ -1567,6 +1575,7 @@ mod tests {
         assert_eq!(q("SELECT decode(x, 1, 'one', NULL, 'none', 'other') AS d, decode(b, 'UTF-8') AS s FROM t"),
             "SELECT CASE WHEN (x) IS NOT DISTINCT FROM (1) THEN 'one' WHEN (x) IS NOT DISTINCT FROM (NULL) THEN 'none' ELSE 'other' END AS d, spark_decode(b, 'UTF-8') AS s FROM t");
         assert!(super::statements("SELECT grouping_id() FROM t").unwrap_err().to_string().contains("GROUP BY"));
+        assert!(super::statements("DELETE t FROM t JOIN c ON c.id = t.id").unwrap_err().to_string().contains("Spark's DELETE is DELETE FROM t WHERE")); // (MySQL's)
         // (a GROUP BY's `a DIV 2` is turned as anywhere else: it was printed and read again with Pondra's grammar, which
         // refused DIV, 12-07)
         assert_eq!(q("SELECT count(*) AS n FROM t GROUP BY a DIV 2"), "SELECT count(*) AS n FROM t GROUP BY CAST(pondra_truncate((a) / (2)) AS BIGINT)");
@@ -1621,7 +1630,7 @@ mod tests {
         assert_eq!(q("SELECT a + b AS s, a - b * c AS d, -a AS n, -1 AS m, sum(a) AS t FROM t"), "SELECT spark_add(a, b) AS s, spark_subtract(a, spark_multiply(b, c)) AS d, negative(a) AS n, -1 AS m, spark_sum(a) AS t FROM t"); // (Spark's `+`, `-`, `*`, `-x` and `sum`: `TryArith::strict`, `negative`, `sums.rs`)
         let hex = super::statements(r"SELECT X'\'' AS b").unwrap_err(); // (Spark's \' read into a hex literal: its quote would print past its end)
         assert_eq!((crate::codes::of(&hex), q("SELECT X'0aFF' AS b")), ("42601", "SELECT X'0aFF' AS b".to_string()));
-        assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT CAST(pondra_truncate((a) / (2)) AS BIGINT) AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too)
+        assert_eq!(q("INSERT INTO t SELECT a DIV 2 AS h FROM s WHERE b = \"x\""), "INSERT INTO t SELECT spark_stored(CAST(pondra_truncate((a) / (2)) AS BIGINT), 'UTC') AS h FROM s WHERE b = 'x'"); // (a statement's queries are turned too, and what it writes marked: `zones::written`)
     }
 
     /// Spark's shifts are its shift functions, looser than `+` and `-` and tighter than `&` and the comparisons (`1 + 2 << 1`
@@ -1658,6 +1667,8 @@ mod tests {
         // (a minus over a suffixed number folds into the cast of the negative: Spark's `-128Y` is TINYINT -128, not an overflow)
         assert_eq!(q("SELECT -128Y AS y, -32768S AS s, -9223372036854775808L AS l, -1Y AS one, - 5L AS five FROM t"), "SELECT CAST(-128 AS TINYINT) AS y, CAST(-32768 AS SMALLINT) AS s, CAST(-9223372036854775808 AS BIGINT) AS l, CAST(-1 AS TINYINT) AS one, CAST(-5 AS BIGINT) AS five FROM t");
         assert_eq!(q("SELECT -(1Y) AS n FROM t"), "SELECT -(CAST(1 AS TINYINT)) AS n FROM t");
+        // (a minus over a cast written out is a minus over it, which overflows as Spark's ANSI cast does: 12-09 audit L7)
+        assert_eq!(q("SELECT -CAST(128 AS TINYINT) AS n, 2 * -128Y AS m, a -1Y AS d FROM t"), "SELECT -CAST(128 AS TINYINT) AS n, spark_multiply(2, CAST(-128 AS TINYINT)) AS m, spark_subtract(a, CAST(1 AS TINYINT)) AS d FROM t");
         assert_eq!(q("SELECT 1 d, 1 AS e FROM t"), "SELECT 1 AS d, 1 AS e FROM t");
     }
 
@@ -1930,7 +1941,27 @@ mod tests {
         assert_eq!(q("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)"),
             format!("MERGE INTO t AS x USING s ON x.id = s.id WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))"));
         assert_eq!(q("CREATE TABLE c AS SELECT d FROM s"), "CREATE TABLE c AS SELECT d FROM s", "(a new table's columns take the query's types: nothing to read)");
-        assert_eq!(super::statements("INSERT INTO t VALUES (1, '2024-01-01 10:00:00')").unwrap()[0].to_string(), "INSERT INTO t VALUES (1, '2024-01-01 10:00:00')"); // (no zone)
+        // (no zone: UTC's, 12-09 audit H2. A literal Pondra's write reads as Spark does stays as it is, so a bulk INSERT's values
+        // are plain; text that names an offset, or Spark's other forms, and a column's value are marked, as in any zone)
+        let u = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(u("INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DATE '2024-01-02')"), "INSERT INTO t VALUES (1, '2024-01-01 10:00:00'), (2, DATE '2024-01-02')");
+        assert_eq!(u("INSERT INTO t VALUES (1, '2024-01-02 03:04:05+02'), (2, '2024-01-01')"),
+            "INSERT INTO t VALUES (1, spark_stored('2024-01-02 03:04:05+02', 'UTC')), (2, spark_stored('2024-01-01', 'UTC'))");
+        assert_eq!(u("INSERT INTO t SELECT 1, s FROM u"), "INSERT INTO t SELECT 1 AS \"1\", spark_stored(s, 'UTC') FROM u");
+        assert_eq!(u("UPDATE t SET ts = s, n = '2024-01-01' WHERE id = 1"), "UPDATE t SET ts = spark_compared(s, ts, 'UTC'), n = '2024-01-01' WHERE id = 1");
+    }
+
+    /// With no session zone, UTC's, text and dates are read as instants as in any zone, an offset they name kept (12-09 audit
+    /// H2): a TIMESTAMP literal, a cast and a comparison with one, where Pondra's own reading would differ (the text names an
+    /// offset, or a column's could); an instant's wall-clock time in UTC is itself, so nothing walls it.
+    #[test]
+    fn with_no_zone_text_is_read_in_utc() {
+        let u = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        assert_eq!(u("SELECT TIMESTAMP '2024-01-02 03:04:05+02' AS o, TIMESTAMP '2024-01-02 03:04:05' AS p, CAST(s AS TIMESTAMP) AS c, CAST('2024-01-02' AS TIMESTAMP) AS d, \
+                      to_timestamp(s) AS t, year(ts) AS y, CAST(ts AS DATE) AS e FROM t WHERE ts >= '2024-01-02 03:04:05+02' AND ts < '2024-02-01' AND ts <> s"),
+            "SELECT spark_timestamp('2024-01-02 03:04:05+02', 'UTC') AS o, TIMESTAMP '2024-01-02 03:04:05' AS p, spark_timestamp(s, 'UTC') AS c, CAST('2024-01-02' AS TIMESTAMP) AS d, \
+             spark_timestamp(s, 'UTC') AS t, spark_year(ts) AS y, CAST(ts AS DATE) AS e FROM t \
+             WHERE ts >= spark_compared('2024-01-02 03:04:05+02', ts, 'UTC') AND ts < '2024-02-01' AND spark_compared(ts, s, 'UTC') <> spark_compared(s, ts, 'UTC')");
     }
 
     /// The front inlines `spark_sql('…')` on the statement's tree (its tree pass, step 8): a text the door never placed,

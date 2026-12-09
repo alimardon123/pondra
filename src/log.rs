@@ -823,7 +823,7 @@ impl Sequencer {
             let entries = lake.cat.scan_raw("t/", "t0").await?;
             let marks = entries.iter().map(|(k, v)| Ok((&k[2..], serde_json::from_slice::<Mark>(v)?.tiered))).collect::<Result<BTreeMap<&str, u64>>>()?;
             let from = marks.values().copied().min().unwrap_or(u64::MAX - 1);
-            let rows: u64 = crate::tier::waiting(&lake, from, None, |t| Some(marks.get(t).copied().unwrap_or(u64::MAX))).await?.values().sum();
+            let rows: u64 = waiting(&lake, from, None, |t| Some(marks.get(t).copied().unwrap_or(u64::MAX))).await?.values().sum();
             lake.backlog.fetch_add(rows, Ordering::Relaxed);
         }
         lake.node.trace("the log's backlog counted");
@@ -1651,6 +1651,26 @@ pub fn now_ms() -> u64 { crate::clock::wall_ms() }
 
 /// Microseconds since the Unix epoch (`clock::wall_us`).
 pub fn now_us() -> u64 { crate::clock::wall_us() }
+
+/// Rows per table in log segments (after, upto] (`None`: to the end), from segment metadata only.
+pub async fn backlog(lake: &Lake, after: u64, upto: Option<u64>) -> Result<BTreeMap<String, u64>> {
+    waiting(lake, after, upto, |_| None).await
+}
+
+/// `backlog`, each table's from its own mark (`mark`: its `tiered`, the segment its files hold the log to): the rows
+/// still to tier. A table's rows at or below its mark are in its files already, so a table whose mark is above `after`
+/// isn't counted for them; one with no mark counts from `after`.
+pub async fn waiting(lake: &Lake, after: u64, upto: Option<u64>, mark: impl Fn(&str) -> Option<u64>) -> Result<BTreeMap<String, u64>> {
+    let mut rows = BTreeMap::new();
+    let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1));
+    for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
+        let n = key[2..].parse::<u64>()?;
+        for (table, parts) in seg.parts.iter().filter(|(t, _)| mark(t).is_none_or(|m| n > m)) {
+            *rows.entry(table.clone()).or_default() += parts.iter().map(|p| p.2).sum::<u64>();
+        }
+    }
+    Ok(rows)
+}
 
 #[cfg(test)]
 mod tests {

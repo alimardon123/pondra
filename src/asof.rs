@@ -47,7 +47,8 @@ pub fn as_of(sql: &str) -> anyhow::Result<Cow<'_, str>> {
     if !asked(sql) {
         return Ok(Cow::Borrowed(sql));
     }
-    let Ok(mut stmts) = crate::parsed::generic(sql) else { return Ok(Cow::Borrowed(sql)) };
+    // (read as the front reads it: DuckDB's `ASOF JOIN … ON`, which generic refuses, is the fallback dialect's, `friendly::asof_on`)
+    let Ok(mut stmts) = crate::parsed::read(sql) else { return Ok(Cow::Borrowed(sql)) };
     Ok(match as_of_tree(&mut stmts)? {
         true => Cow::Owned(crate::text::text_kept(stmts)), // (kept as its parse: the engine plans from it, `parsed::keep`)
         false => Cow::Borrowed(sql),
@@ -87,7 +88,7 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             _ => None,
         }
     }
-    // DuckDB's `ASOF [LEFT] JOIN … ON a.k = b.k AND a.t >= b.t` (marked by `friendly::asof_on`):
+    // DuckDB's `ASOF [LEFT] JOIN … ON a.k = b.k AND a.t >= b.t` (marked by the fallback dialect's `friendly::asof_on`):
     // the inequality is the match condition, and an ASOF JOIN without LEFT keeps only matched rows
     // (`kept`: the looked-up side's operand isn't NULL where a row matched). Its `USING (k, t)` is
     // `ON a.k = b.k AND a.t >= b.t` (the last column the inequality's), `left` the FROM item before it.
@@ -607,7 +608,7 @@ mod tests {
     /// side's, where `*` or a name alone asks for it.
     #[test]
     fn duckdbs_using_is_its_keys_and_its_last_columns_inequality() {
-        let planned = |sql: &str| super::as_of(&crate::friendly::text(sql).unwrap()).unwrap().into_owned();
+        let planned = |sql: &str| super::as_of(sql).unwrap().into_owned();
         assert_eq!(planned("SELECT * FROM tr ASOF JOIN pr USING (sym, ts)"), "SELECT tr.*, pr.* EXCLUDE (sym, ts) FROM tr LEFT JOIN pr ON (tr.sym = pr.sym) AND pondra_asof(tr.ts >= pr.ts) WHERE pr.ts IS NOT NULL");
         assert_eq!(
             planned("SELECT sym, ts, p, pr.ts AS pts FROM tr ASOF LEFT JOIN pr USING (sym, ts) WHERE ts > (SELECT min(ts) FROM pr) ORDER BY ts"),
@@ -623,7 +624,7 @@ mod tests {
         let q = planned("SELECT sym, p FROM tr ASOF JOIN pr USING (sym, ts) QUALIFY row_number() OVER (PARTITION BY sym ORDER BY ts) = 1");
         assert!(q.contains("PARTITION BY tr.sym ORDER BY tr.ts"), "{q}");
         assert_eq!(planned("SELECT * FROM u ASOF JOIN (SELECT 2 AS id) v USING (id)"), "SELECT u.*, v.* EXCLUDE (id) FROM u LEFT JOIN (SELECT 2 AS id) v ON pondra_asof(u.id >= v.id) WHERE v.id IS NOT NULL");
-        let refused = |sql: &str| super::as_of(&crate::friendly::text(sql).unwrap()).unwrap_err().to_string();
+        let refused = |sql: &str| super::as_of(sql).unwrap_err().to_string();
         assert!(refused("SELECT * FROM u ASOF JOIN (SELECT 2 AS id) USING (id)").contains("aliased subquery"));
         assert!(refused("SELECT * FROM a JOIN b ON a.x = b.x ASOF JOIN c USING (t)").contains("first FROM item"));
     }
