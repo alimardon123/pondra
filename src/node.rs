@@ -1144,7 +1144,7 @@ mod tests {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
-            for sql in ["CREATE TABLE r_t (id BIGINT PRIMARY KEY, v BIGINT)", "CREATE TABLE tt (id BIGINT PRIMARY KEY, ts TIMESTAMP)", "ALTER TABLE tt SET (ttl = 'ts:60')", "CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 3", "CREATE MATERIALIZED VIEW r_mv AS SELECT v, count(*) AS n FROM r_t GROUP BY v"] {
+            for sql in ["CREATE TABLE r_t (id BIGINT PRIMARY KEY, v BIGINT)", "CREATE TABLE tt (id BIGINT PRIMARY KEY, ts TIMESTAMP)", "ALTER TABLE tt SET (ttl = 'ts:60')", "CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 3", "CREATE TABLE r_o (v BIGINT)", "CREATE MATERIALIZED VIEW r_mv AS SELECT v, count(*) AS n FROM r_o GROUP BY v"] {
                 run(sql).await.unwrap();
             }
             let reads = |sql: &str| {
@@ -1753,6 +1753,59 @@ mod tests {
             }
             for name in ["jn", "jr"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// A view of a keyed table (PRIMARY KEY): its writes replace rows without saying what they were, so a GROUP BY view of
+    /// it and a row view of it run their queries whole (`rules_of_change::way`), not kept from each change, which counted a
+    /// DELETE's or an UPDATE's rows as new ones. Each equals its query after a DELETE, an UPDATE of a value and of the group
+    /// column, upserts of keys it holds, and a transaction that adds a key and takes it away again.
+    #[tokio::test]
+    async fn a_view_of_a_keyed_table_runs_its_query_again() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run_sql(&app, &node, "CREATE TABLE kt (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO kt VALUES (1, 'p', 1), (2, 'p', 2), (3, 'q', 3)").await.unwrap();
+            // (name, the columns compared, the query)
+            let views = [
+                ("kg", "g, s, n", "SELECT g, sum(v) AS s, count(*) AS n FROM kt GROUP BY g"),
+                ("kx", "g, hi", "SELECT g, max(v) AS hi FROM kt GROUP BY g"),
+                ("kr", "id, g, v", "SELECT id, g, v FROM kt WHERE v > 0"),
+            ];
+            for (name, _, sql) in &views {
+                run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                let r = v.rerun.as_ref().unwrap_or_else(|| panic!("{name}: kept from each change"));
+                assert!(r.full.is_some() && r.reason.starts_with("kt is keyed: "), "{name}: run whole, as kt is keyed: {}", r.reason);
+            }
+            let steps = [
+                "DELETE FROM kt WHERE id = 1",
+                "UPDATE kt SET v = 10 WHERE id = 2",
+                "UPDATE kt SET g = 'p' WHERE id = 3", // (q -> p: the group q empties)
+                "INSERT INTO kt VALUES (2, 'q', 5), (4, 'q', 4) ON CONFLICT (id) DO UPDATE SET g = excluded.g, v = excluded.v",
+                "INSERT OR REPLACE INTO kt VALUES (3, 'r', 0)",
+                "BEGIN; INSERT INTO kt VALUES (5, 'p', 7); UPDATE kt SET v = 8 WHERE id = 5; DELETE FROM kt WHERE id = 5; COMMIT",
+            ];
+            for at in steps {
+                run_sql(&app, &node, at).await.unwrap_or_else(|e| panic!("{at}: {e:#}"));
+                for (name, cols, query) in &views {
+                    run_sql(&app, &node, &format!("REFRESH MATERIALIZED VIEW {name}")).await.unwrap(); // (no leader loop runs it here)
+                    assert_eq!(rows(format!("SELECT {cols} FROM {name} ORDER BY {cols}")).await, rows(format!("SELECT * FROM ({query}) ORDER BY {cols}")).await, "{name}, after {at}");
+                }
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);

@@ -293,6 +293,8 @@ pub struct Source {
 pub enum Step {
     /// Its source is worked out as it is read (a last step, history): made's first check, of its source.
     Source,
+    /// Its source is a keyed table, whose writes replace rows without saying what they were (made's first check too).
+    Keyed,
     /// Its table can't keep its rows as they come (`Source::kept` is Err).
     Kept,
     /// A node looks across its source's rows, or it reads its source twice (`across`).
@@ -331,7 +333,7 @@ impl Way {
 }
 
 /// A view's way, from a walk of its plan (`plan`, its query as `views::made` plans it) and what made reads of its source,
-/// in made's order and words: a source worked out as it is read (a last step, history): whole; rows its table can't keep
+/// in made's order and words: a source worked out as it is read (a last step, history), or a keyed table: whole; rows its table can't keep
 /// as they come (`Source::kept`): by key when an aggregate needs every row and the view can be, else whole; a node below
 /// its own GROUP BY that reads the source and isn't row by row, or the source read twice: by key, first rows (`top.rs`)
 /// or whole; a source kept by key whose replaced rows it can't take back: by key or whole; else kept from each change.
@@ -357,6 +359,12 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
     if src.history.is_some() {
         let why = format!("{name} is a history view, whose __start_at and __end_at are worked out as it is read");
         return whole(why.clone(), Step::Source, why);
+    }
+    // (a keyed table's write replaces its keys' rows and doesn't say what they were: a view kept from each change would
+    // count each replaced row and never take the old one back)
+    if source.upstream.is_none() && matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) {
+        let why = format!("{name} is keyed: its writes replace rows without saying what they were, so a view kept from each change can't take them back");
+        return whole(why.clone(), Step::Keyed, why);
     }
     // (what `rerun::create` takes by key: else the query runs whole)
     let fits = crate::rerun::keys(plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins;
@@ -595,6 +603,7 @@ mod tests {
 
         // (name, query, made's refresh, made's reason: `None` when kept from each change)
         let w = |why: &str| Some(format!("{why}: the whole query is run again"));
+        const KEYED: &str = "k is keyed: its writes replace rows without saying what they were, so a view kept from each change can't take them back";
         let k = |why: &str| Some(why.to_string());
         let shapes: Vec<(&str, &str, &str, Option<String>)> = vec![
             // Nexmark (tools/bench/nexmark.py's `pondra` queries)
@@ -642,7 +651,10 @@ mod tests {
             ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "incremental", None),
             ("top_groups", "SELECT g, count(*) AS n FROM o GROUP BY g HAVING count(*) > 2 ORDER BY n DESC LIMIT 3", "incremental", None),
             ("recent_med", "SELECT g, median(amount) AS med FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("median() needs every row of a group, and now() answers otherwise as time passes")),
-            ("keyed_med", "SELECT g, median(v) AS med FROM k GROUP BY g", "full", w("median() needs every row of a group, and k is keyed (a new row says nothing of the group its key's old row was in)")),
+            // (a keyed table: its writes replace rows, whatever the view keeps)
+            ("keyed_med", "SELECT g, median(v) AS med FROM k GROUP BY g", "full", w(KEYED)),
+            ("keyed_sum", "SELECT g, sum(v) AS s, count(*) AS n FROM k GROUP BY g", "full", w(KEYED)),
+            ("keyed_rows", "SELECT id, v FROM k WHERE v > 0", "full", w(KEYED)),
             ("med_rows", "SELECT g, med FROM med_o WHERE med > 5", "incremental", None),
             ("med_top", "SELECT g, max(med) AS top FROM med_o GROUP BY g", "by key", k("med_o runs its query again, replacing its rows, and only a view row by row or of sums and counts takes them back: the groups a change touches are worked out again")),
             ("med_sums", "SELECT g, count(*) AS n, sum(med) AS s FROM med_o GROUP BY g", "incremental", None),

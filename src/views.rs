@@ -1042,6 +1042,10 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         ensure!(plain && refresh.is_none(), "{cause}: make {name} from {source}'s own source, or let it run its query again (no refresh = 'incremental', windows, history or checks)");
         return rerun(way.view, way.reason).await;
     }
+    if way.step == Some(Step::Keyed) {
+        ensure!(plain && refresh.is_none(), "{cause}: let {name} run its query again (no refresh = 'incremental', windows, history or checks)");
+        return rerun(way.view, way.reason).await;
+    }
     let (sql, planned, plan, finish, key, merge) = match kept {
         Ok(k) => k,
         // (what the rows alone can't keep: by key, if it can be; else run whole: `way`'s Step::Kept)
