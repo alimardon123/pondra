@@ -4,7 +4,10 @@
   GH_TOKEN=… GITHUB_REPOSITORY=owner/repo python3 tools/size_line.py --platform linux-x64-release > main-size.json
 
 The linux-x64 build of every train car (the release profile, as a pull request's own) keeps what it measured as an
-artifact, `size-linux-x64-release`, of the commit it built. This walks the history of the commit being checked, first
+artifact, `size-linux-x64-release`, of the commit it built; a car whose linux-x64 builds the dist profile (a change to the
+lock file, a build script or that profile) keeps it from build.yml's `release-size`, and main's run measures it there
+when its commit kept none, so the line never stays on an older commit while main grows (12-09: it did, for 8 hours, once
+the crate cuts' cars had built the dist profile). This walks the history of the commit being checked, first
 parents only (a pull request's merge with main, main's landed cars), to the newest commit with one, and prints it:
 
   {"sha": "…", "program": 351392296, "download": 103317289, "run": "https://…"}

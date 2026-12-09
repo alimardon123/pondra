@@ -54,7 +54,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 axum = { version = "0.8" }
 http-body-util = { version = "0.1" } # (a body capped at a size: Flight's calls before their caller signs in; already built for axum)
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] } # (raw_value: Delta's decimal statistics read as written, read_delta.rs; a node has it through axum, a page only through this)
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] } # (raw_value: Delta's decimal statistics read as written, read_delta.rs; a node has it through axum, a page only through this. preserve_order: an object's keys in their order, as Spark's from_json gives a MAP's; already on through DataFusion)
 anyhow = "1"
 log = { version = "0.4" } # (SlateDB's error records, which the command says on stderr: `cli::main`; already in Cargo.lock)
 bytes = "1"
