@@ -186,6 +186,7 @@ lineage engine
 usage engine
 read_by engine
 table_metrics engine
+monitors engine
 lifted engine
 type_names engine
 literals engine

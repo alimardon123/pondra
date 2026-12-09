@@ -43,6 +43,7 @@ machine ([system tables](/pondra/sql/system-tables/#settings)).
 | `PONDRA_HISTORY` | on | `off`: this node writes nothing to `pondra.history`, the row every statement leaves |
 | `PONDRA_HISTORY_RATE` | `500` | at most this many rows a second a node in `pondra.history`; past it, fast statements that went well are counted in one row (`class = 'skipped'`). Slow and failed ones are always written |
 | `PONDRA_HISTORY_DAYS` | `7` | how many days `pondra.history` keeps. Read when it is first made |
+| `PONDRA_MONITOR_DAYS` | `90` | how many days the hourly versions the monitors keep, which `pondra.table_metrics` shows past the ones a table's record tells, are kept. Read when they are first kept |
 | `PONDRA_SLOW_MS` | `1000` | a statement this slow keeps its plan and trace in `pondra.history` and writes a line to the node's log |
 | `PONDRA_LEARN_MS` | `100` | a query this slow notes in `pondra.history` how far its joins' rows were from what was expected (`misestimate`), ten times off keeping its plan too, and the filters it found 2× or more off (`learned`, `pondra.learned`) |
 | `PONDRA_LEARN` | off | `on`: the planner uses what runs learned (`pondra.learned`); by default they are learned and listed, not used |

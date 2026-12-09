@@ -367,10 +367,12 @@ SELECT name, kind FROM pondra.usage WHERE reads = 0 AND writes = 0 ORDER BY name
 
 ## How each table changed
 
-`pondra.table_metrics` has each table's versions as its files tell them, with nothing stored for it. A table's
-record keeps its last 100 versions, each a commit that changed its files, with its time. Each file keeps its
-rows, bytes, its columns' least and greatest values and which of them hold a NULL. So each version has a row
-of its own (`column_name` null) and a row for each column:
+`pondra.table_metrics` has each table's versions as its files tell them. A table's record keeps its last 100
+versions, each a commit that changed its files, with its time. Each file keeps its rows, bytes, its columns'
+least and greatest values and which of them hold a NULL. So each version has a row of its own (`column_name`
+null) and a row for each column. Older versions come from the monitors: every hour, the node that leads the
+lake keeps the newest version of each table changed since, the same rows, for `PONDRA_MONITOR_DAYS` (90), so
+a table written all day keeps one version an hour past its last 100.
 
 | Column | Meaning |
 |---|---|

@@ -9,6 +9,11 @@
 //!
 //! A table is listed to whoever may read it (`ddl::listed_for`), a column to whoever may read that column. A table a grant's
 //! filter shows only some rows of tells none of its numbers, as no listing does (`Listed::filtered`).
+//!
+//! A version older than the ones its record tells is kept by the monitors' sweep (`monitors.rs`): each hour, the newest
+//! version of each table changed since, the same rows, in `pondra$monitors`. They are read with the ones the record tells,
+//! each from where the record's oldest leaves off, back to when the table was made (`TableMeta::stamped`), for
+//! `PONDRA_MONITOR_DAYS`.
 use crate::bounds::Ranged;
 use crate::data_file::DataFile;
 use crate::rights::Scope;
@@ -18,6 +23,7 @@ use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, 
 use datafusion::catalog::TableProvider;
 use datafusion::common::ScalarValue;
 use datafusion::datasource::MemTable;
+use datafusion::prelude::SessionContext;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -26,7 +32,7 @@ pub(crate) fn mentioned(sql: &str) -> bool { crate::find::names(sql, "pondra", "
 
 /// One row: a version's (`column` None), or one of its columns'.
 #[derive(Default)]
-struct Row {
+pub(crate) struct Row {
     table: String,
     version: Option<i64>,
     at: Option<i64>,
@@ -40,45 +46,76 @@ struct Row {
     has_nulls: Option<bool>,
 }
 
-/// `pondra.table_metrics` as `scope` may read it.
-pub(crate) async fn table(lake: &Lake, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
+/// `pondra.table_metrics` as `scope` may read it: the versions each table's record tells, and before them the ones the
+/// monitors' sweep kept (`kept`: `pondra$monitors` as `query::table_view` reads it, when it is there).
+pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
     let me = crate::naming::lake_name(lake);
-    let mut rows = vec![];
+    let (mut rows, mut shown) = (vec![], vec![]);
     for o in Box::pin(crate::ddl::listed_for(lake, scope)).await? { // (boxed: a big future)
         if o.lake != me || o.kind != "table" || o.filtered {
             continue; // (another lake's records are its own; a view keeps no files; a filtered one tells nothing)
         }
         let name = crate::text::join(&o.schema, &o.name);
         let Some(meta) = lake.cat.meta(&crate::store::table_key(&name)).await? else { continue };
-        let sealed = match meta.sealed.is_some() {
-            true => {
-                let mut all = vec![];
-                for m in crate::manifest::list(lake, &meta).await? {
-                    all.extend(crate::manifest::files(lake, &m).await?);
-                }
-                all
-            }
-            false => vec![],
-        };
-        rows.extend(versions(&name, &meta, &sealed, o.shown.as_ref()));
+        rows.extend(versions(&name, &meta, &sealed(lake, &meta).await?, o.shown.as_ref()));
+        // (the kept rows it may read: its own and its columns', from when it was made to the oldest its record tells)
+        let until = told(&meta).first().map(|&(c, _)| c as i64);
+        let columns = meta.live().map(|(_, c, _)| c).filter(|c| o.shown.as_ref().is_none_or(|s| s.contains(*c)));
+        shown.extend(std::iter::once("").chain(columns).map(|c| (name.clone(), c.to_string(), meta.stamped as i64, until)));
     }
-    batch(&rows)
+    let told = Arc::new(MemTable::try_new(crate::answer::schema(&columns())?, vec![vec![batch(&rows)?]])?);
+    let Some(kept) = kept else { return Ok(told) };
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+        datafusion::arrow::datatypes::Field::new("table_name", datafusion::arrow::datatypes::DataType::Utf8, false),
+        datafusion::arrow::datatypes::Field::new("column_name", datafusion::arrow::datatypes::DataType::Utf8, false),
+        datafusion::arrow::datatypes::Field::new("since", datafusion::arrow::datatypes::DataType::Int64, false),
+        datafusion::arrow::datatypes::Field::new("until", datafusion::arrow::datatypes::DataType::Int64, true),
+    ]));
+    let shown = RecordBatch::try_new(schema.clone(), vec![
+        Arc::new(shown.iter().map(|s| Some(s.0.as_str())).collect::<StringArray>()) as ArrayRef,
+        Arc::new(shown.iter().map(|s| Some(s.1.as_str())).collect::<StringArray>()),
+        Arc::new(shown.iter().map(|s| Some(s.2)).collect::<Int64Array>()),
+        Arc::new(shown.iter().map(|s| s.3).collect::<Int64Array>()),
+    ])?;
+    let aux = SessionContext::new_with_state(ctx.state());
+    aux.register_table("__told", told)?;
+    aux.register_table("__kept", kept)?;
+    aux.register_table("__shown", Arc::new(MemTable::try_new(schema, vec![vec![shown]])?))?;
+    let names = columns().iter().map(|(c, _)| format!("k.\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let sql = format!("SELECT * FROM __told UNION ALL SELECT {names} FROM __kept k JOIN __shown s ON k.table_name = s.table_name AND coalesce(k.column_name, '') = s.column_name \
+                       WHERE k.version >= s.since AND (s.until IS NULL OR k.version < s.until)");
+    Ok(crate::engine::sql(&aux, &sql).await?.into_view())
 }
+
+/// A table's sealed files: every manifest's (none while it has none).
+pub(crate) async fn sealed(lake: &Lake, meta: &TableMeta) -> Result<Vec<DataFile>> {
+    let mut all = vec![];
+    for m in crate::manifest::list(lake, meta).await? {
+        all.extend(crate::manifest::files(lake, &m).await?);
+    }
+    Ok(all)
+}
+
+/// The versions a table's record tells, oldest first: each moment whose files it can tell (`stamps::files_at`), with its time.
+fn told(meta: &TableMeta) -> Vec<(u64, u64)> { meta.moments.iter().copied().filter(|&(c, _)| crate::stamps::files_at(meta, c).is_some()).collect() }
 
 /// A table's rows: each version its record tells, oldest first, else its files now.
 fn versions(name: &str, meta: &TableMeta, sealed: &[DataFile], shown: Option<&std::collections::HashSet<String>>) -> Vec<Row> {
-    let told: Vec<(u64, u64)> = meta.moments.iter().copied().filter(|&(c, _)| crate::stamps::files_at(meta, c).is_some()).collect();
-    let mut rows = vec![];
-    if told.is_empty() {
-        let files: Vec<Cow<'_, DataFile>> = meta.files.iter().chain(sealed).map(Cow::Borrowed).collect();
-        rows.extend(one(name, meta, None, &files, shown));
+    let told = told(meta);
+    match told.is_empty() {
+        true => one(name, meta, None, &meta.files.iter().chain(sealed).map(Cow::Borrowed).collect::<Vec<_>>(), shown),
+        false => told.into_iter().flat_map(|v| at(name, meta, sealed, v, shown)).collect(),
     }
-    for (c, ms) in told {
-        let mut files: Vec<Cow<'_, DataFile>> = crate::stamps::files_at(meta, c).into_iter().flatten().collect();
-        files.extend(sealed.iter().filter(|f| crate::stamps::held_at(f, c)).map(|f| crate::stamps::as_of(f, c)));
-        rows.extend(one(name, meta, Some((c, ms)), &files, shown));
-    }
-    rows
+}
+
+/// The rows of the newest version a table's record tells (every column's), with its commit: what the monitors' sweep keeps.
+pub(crate) fn newest(name: &str, meta: &TableMeta, sealed: &[DataFile]) -> Option<(u64, Vec<Row>)> { told(meta).last().map(|&v| (v.0, at(name, meta, sealed, v, None))) }
+
+/// A version's rows: the files it held then, each as it was then.
+fn at(name: &str, meta: &TableMeta, sealed: &[DataFile], (c, ms): (u64, u64), shown: Option<&std::collections::HashSet<String>>) -> Vec<Row> {
+    let mut files: Vec<Cow<'_, DataFile>> = crate::stamps::files_at(meta, c).into_iter().flatten().collect();
+    files.extend(sealed.iter().filter(|f| crate::stamps::held_at(f, c)).map(|f| crate::stamps::as_of(f, c)));
+    one(name, meta, Some((c, ms)), &files, shown)
 }
 
 /// One version's rows: the version's, then each column's it may read, in the table's order.
@@ -117,23 +154,31 @@ fn range(files: &[Cow<'_, DataFile>], stored: &str, t: &datafusion::arrow::datat
     })
 }
 
-fn batch(rows: &[Row]) -> Result<Arc<dyn TableProvider>> {
+/// Its columns, as `pondra$monitors` keeps them too.
+pub(crate) fn columns() -> Vec<(String, String)> {
+    use datafusion::arrow::datatypes::{DataType, TimeUnit};
+    let ts = crate::answer::type_name(&DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())));
+    let (text, int) = (|n: &str| (n.to_string(), "Utf8".to_string()), |n: &str| (n.to_string(), "Int64".to_string()));
+    vec![text("table_name"), int("version"), ("at".into(), ts), text("change"), text("column_name"), int("rows"), int("files"), int("bytes"), text("min"), text("max"),
+         ("has_nulls".into(), crate::answer::type_name(&DataType::Boolean))]
+}
+
+pub(crate) fn batch(rows: &[Row]) -> Result<RecordBatch> {
     let text = |f: &dyn Fn(&Row) -> Option<&str>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let int = |f: &dyn Fn(&Row) -> Option<i64>| Arc::new(rows.iter().map(f).collect::<Int64Array>()) as ArrayRef;
-    let batch = RecordBatch::try_from_iter(vec![
-        ("table_name", text(&|r| Some(r.table.as_str()))),
-        ("version", int(&|r| r.version)),
-        ("at", Arc::new(rows.iter().map(|r| r.at).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
-        ("change", text(&|r| r.change)),
-        ("column_name", text(&|r| r.column.as_deref())),
-        ("rows", int(&|r| r.rows)),
-        ("files", int(&|r| r.files)),
-        ("bytes", int(&|r| r.bytes)),
-        ("min", text(&|r| r.min.as_deref())),
-        ("max", text(&|r| r.max.as_deref())),
-        ("has_nulls", Arc::new(rows.iter().map(|r| r.has_nulls).collect::<BooleanArray>()) as ArrayRef),
-    ])?;
-    Ok(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?))
+    Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, vec![
+        text(&|r| Some(r.table.as_str())),
+        int(&|r| r.version),
+        Arc::new(rows.iter().map(|r| r.at).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef,
+        text(&|r| r.change),
+        text(&|r| r.column.as_deref()),
+        int(&|r| r.rows),
+        int(&|r| r.files),
+        int(&|r| r.bytes),
+        text(&|r| r.min.as_deref()),
+        text(&|r| r.max.as_deref()),
+        Arc::new(rows.iter().map(|r| r.has_nulls).collect::<BooleanArray>()) as ArrayRef,
+    ])?)
 }
 
 #[cfg(test)]

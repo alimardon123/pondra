@@ -26,6 +26,7 @@ node kv/slate.rs 3
 node learned.rs 2
 node log.rs 4
 node matches.rs 4
+node monitors.rs 2  # (monitors::marks reads the versions its sweep kept from its own rows, and the sweep makes its table: the node's own work, as history.rs does)
 node node.rs 12
 node node/kept.rs 1
 node node/run.rs 4

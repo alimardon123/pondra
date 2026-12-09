@@ -3941,6 +3941,79 @@ mod tests {
         .await
     }
 
+    /// The monitors' sweep (step 12) keeps each changed table's newest version, as `pondra.table_metrics` tells it, once: a
+    /// sweep with nothing new keeps nothing more, and one on a node that starts to lead reads which versions were kept from
+    /// the rows. `pondra.table_metrics` shows a kept version older than the ones a table's record tells, none it tells twice.
+    #[test]
+    fn the_monitors_keep_each_changed_tables_newest_version() {
+        // (in a debug build a statement's write path and this test's own frames pass the 8 MiB a test's thread has, as
+        // `an_added_primary_key_writes_the_table_again_under_it`'s do)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(monitors_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn monitors_steps() {
+        use datafusion::arrow::array::{Array, RecordBatch};
+        use datafusion::arrow::util::display::array_value_to_string;
+        fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { Box::pin(crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let read = |sql: &'static str| {
+                let (lake, scope) = (lake.clone(), node.scope.clone());
+                Box::pin(async move {
+                    let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
+                    let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
+                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        None => None,
+                    };
+                    if let Some(k) = &kept {
+                        ctx.register_table("kept", k.clone()).unwrap();
+                    }
+                    ctx.register_table("table_metrics", Box::pin(crate::table_metrics::table(&lake, &ctx, kept, &scope)).await.unwrap()).unwrap();
+                    rows_of(&ctx.sql(sql).await.unwrap().collect().await.unwrap())
+                })
+            };
+            let sweep = || (crate::monitors::KIND.run)(app.clone());
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            run("CREATE TABLE t (x BIGINT)").await;
+            run("INSERT INTO t VALUES (1), (5)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            sweep().await.unwrap();
+            let kept = "SELECT table_name, column_name, rows, min, max FROM kept ORDER BY version, column_name NULLS FIRST";
+            assert_eq!(read(kept).await, ["t - 2 - -", "t x - 1 5"], "its newest version: its rows, and its column's range");
+            sweep().await.unwrap();
+            assert_eq!(read(kept).await.len(), 2, "nothing new: nothing more kept");
+            run("INSERT INTO t VALUES (9)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            crate::monitors::forget(&lake); // (as a node that starts to lead: which versions were kept, from the rows)
+            sweep().await.unwrap();
+            assert_eq!(read(kept).await, ["t - 2 - -", "t x - 1 5", "t - 3 - -", "t x - 1 9"], "the version since, once");
+            // (a record that tells only its newest version, as one past `stamps::MOMENTS` would: the one before is the kept one)
+            let key = crate::store::table_key("t");
+            let mut meta = (*lake.cat.meta(&key).await.unwrap().unwrap()).clone();
+            let newest = *meta.moments.last().unwrap();
+            meta.moments.retain(|m| *m == newest);
+            lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();
+            let shown = "SELECT column_name, rows, min, max, version = (SELECT max(version) FROM table_metrics) FROM table_metrics ORDER BY version, column_name NULLS FIRST";
+            assert_eq!(read(shown).await, ["- 2 - - false", "x - 1 5 false", "- 3 - - true", "x - 1 9 true"], "the kept version, then the one the record tells");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start

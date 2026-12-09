@@ -289,7 +289,7 @@ static MACHINE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(s
 static MACHINE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| None);
 
 /// The lake's own records: what was done and by whom, which no writer but the nodes may add to.
-const RECORDS: [&str; 3] = ["pondra$audit", "pondra$history", "pondra$runs"];
+const RECORDS: [&str; 4] = ["pondra$audit", "pondra$history", "pondra$runs", crate::records::MONITORS];
 
 /// What the nodes' own write routes (`/cluster/commit`, `/cluster/files`) take from a caller that
 /// isn't an admin (a `pondra sql` writer on another machine, with a write token): rows into tables

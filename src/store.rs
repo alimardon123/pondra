@@ -3724,8 +3724,8 @@ fn moves_rights(marks: Option<&crate::records::Rights>, d: &Delta) -> bool {
 }
 
 /// The node's own records, which its writer appends (`history::writer`) and no remembered answer
-/// reads (`App::remembers`): the statements' history and the audit log.
-const RECORDS: [&str; 2] = [crate::records::HISTORY, crate::records::AUDIT];
+/// reads (`App::remembers`): the statements' history and the audit log, and the monitors' sweep's rows (`monitors.rs`).
+const RECORDS: [&str; 3] = [crate::records::HISTORY, crate::records::AUDIT, crate::records::MONITORS];
 
 /// A commit no remembered answer depends on (`Catalog::version`): only the records' rows, their
 /// producers' progress and their tables' entries (`history.rs`, every second on every node; the

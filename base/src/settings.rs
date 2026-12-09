@@ -347,6 +347,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_INLINE_KB", Kb, No), // (64, or 1024 while acks count followers' copies: `log::inline_bytes`)
     node("PONDRA_JOIN_ORDER", Int, Is("2")),
     node("PONDRA_KAFKA_GROUP_DAYS", Days, Is("7")),
+    node("PONDRA_MONITOR_DAYS", Days, Is("90")),
     test("PONDRA_KEEP_AT_ONCE", Int, No),
     test("PONDRA_KEEP_PARQUET", Text, No),
     node("PONDRA_KEYED_PAST", Text, No), // (on unless set off, as PONDRA_HISTORY: `tier::keyed_past_on`)
