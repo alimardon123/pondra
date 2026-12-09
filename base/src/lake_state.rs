@@ -1,7 +1,7 @@
 //! A lake's state by module (invariant 301): what an engine or an extension module keeps for one lake, such as its
 //! functions' answers (`pyfn`) or the answers kept for their pages (`pages`). The lake is the catalog's and can't name
 //! those modules (the floors), so it keeps each module's state by its type (`States`, `Lake::state`), and the module that
-//! owns it says what it is. (Not an object's parts, `objects::Part`: those are what `pondra.parts` lists.)
+//! owns it says what it is. (Not an object's parts, `kinds::Part`: those are what `pondra.parts` lists.)
 //!
 //! The rules, so a lake's state stays listed and never becomes a bag of anything:
 //! 1. Each state is a registry entry (`Registered`): its name and what it holds. One nobody registered is refused, so the
