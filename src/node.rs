@@ -5186,6 +5186,22 @@ mod tests {
             let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: crate::codes::Places::Lost }, &[], Some("0"), &node.scope).await.unwrap();
             let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
+            // (in a statement's context, with no tree: its text parsed once and rewritten as a tree, an ASOF JOIN's too, which
+            // its plan and what it names take as a value; its print kept as no text's parse, so nothing found the tree by it)
+            for ddl in ["CREATE TABLE trades (sym BIGINT, ts BIGINT)", "CREATE TABLE quotes (sym BIGINT, ts BIGINT, px BIGINT)", "INSERT INTO trades VALUES (1, 5)", "INSERT INTO quotes VALUES (1, 1, 10), (1, 4, 40), (1, 6, 60)"] {
+                crate::write::on_node(&app, crate::write::parse(ddl).unwrap(), None, &node).await.unwrap();
+            }
+            let asof = "SELECT q.px FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym";
+            crate::context::scope(async {
+                let b = app.query_front(&Expanded::of_text(sql.into()), &[], Some("0"), &node.scope).await.unwrap();
+                assert_eq!(b[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["a", "_row_id"]);
+                assert_eq!(one(app.query_front(&Expanded::of_text(asof.into()), &[], Some("0"), &node.scope).await.unwrap()), 40, "the latest quote at or before the trade");
+                for sql in [sql, asof] {
+                    let printed = crate::sys::planned_front(&Expanded::of_text(sql.into()), true).unwrap().text;
+                    assert!(printed != sql && crate::parsed::already(&printed).is_none(), "its print is no text's parse: {printed}");
+                }
+            })
+            .await;
         })
         .await
     }
