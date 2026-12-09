@@ -96,6 +96,7 @@ jobs:
       web: ${{ steps.plan.outputs.web }}
       forms: ${{ steps.plan.outputs.forms }}
       dbt: ${{ steps.plan.outputs.dbt }}
+      lean: ${{ steps.plan.outputs.lean }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -242,6 +243,10 @@ jobs:
           if has "$bin|^python/dbt-pondra/|$self"; then dbt=true; fi
           if [ "$FULL" = true ] && has '^(deploy/|install\.(sh|ps1)$|src/service\.rs$|tools/(image|deploy_check|distribute|sign|package)\.py$|tools/ci_(artifact|build)\.sh$|\.github/workflows/(deploy|deploy-check|build)\.yml$)'; then deploy=true; fi
           if [ "$FULL" = true ] && { [ "$code" = true ] || [ "$deploy" = true ]; }; then full=true; fi
+          # (the lean build, built and run: on main and with `full-ci` when the code changes, as the other platforms; and a
+          # pull request's or a train's when Cargo.toml's parts or the smoke that runs it change)
+          lean=$full
+          if has "^(Cargo\.toml|tools/smoke\.py)\$|$self"; then lean=true; fi
           upgrade=false; resilience=false; sharing=false; sso=false
           # (and the upgrade checks on a release's run too: two pull requests that passed apart are checked together
           # before a tag, on the build the tag publishes)
@@ -255,10 +260,10 @@ jobs:
           binary=false
           if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ "$sharing" = true ] || [ "$sso" = true ] || [ "$forms" = true ] || [ "$dbt" = true ]; then binary=true; fi
           suite=$(jq -nc --argjson h "$harness" --argjson d "$docs" '{include: ((if $h then [range(1; 6) | {part: "harness, \(.) of 5", shard: "\(.)/5"}] else [] end) + (if $d then [{part: "frames, console, docs, failover"}] else [] end))}')
-          printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\n' \
-            "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" >> "$GITHUB_OUTPUT"
+          printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\nlean=%s\n' \
+            "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" "$lean" >> "$GITHUB_OUTPUT"
           runs=
-          for k in binary full unit harness docs site web forms dbt upgrade resilience sharing sso deploy; do
+          for k in binary full unit harness docs site web forms dbt upgrade resilience sharing sso deploy lean; do
             if [ "${!k}" = true ]; then runs="$runs $k"; fi
           done
           echo "Runs:${runs:- nothing (no check reads what this changes)}$([ "$files" != ALL ] || echo ' (everything: started by hand, or no passed run of main found)')." >> "$GITHUB_STEP_SUMMARY"
@@ -630,6 +635,36 @@ jobs:
       - if: needs.plan.outputs.event != 'pull_request'
         run: cargo build --release --workspace
 
+  # The lean build (Cargo.toml: `--no-default-features --features server`, without the extension host and Spark SQL, a
+  # tenth of the program), built and run, not only compiled: 12-09's compiled and then panicked on its first query (a
+  # registry section only Spark SQL fills, read as one every build has). smoke.py runs it as each platform's program
+  # is run (a shell, a node, SQL), and checks that it refuses INSTALL and Spark SQL's functions and language by name.
+  # On main as the other platforms (a failure is said on the pull request that broke it: `red`), and a pull request's
+  # when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
+  lean:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' }}
+    name: lean build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: unit # (the release profile's dependencies, main's: the host's job saves them)
+          save-if: false
+      - run: cargo build --release --no-default-features --features server --bin pondra
+      - name: Its size
+        run: |
+          strip -o pondra-lean target/release/pondra
+          echo "The lean program (release profile, stripped): $(stat -c %s pondra-lean) bytes, $(gzip -6 -c pondra-lean | wc -c) gzipped." | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: python3 tools/smoke.py target/release/pondra --lean
+
   # The suite, on linux-x64's very binary, in six parts side by side: the quick correctness suite
   # (upserts, split brain, crashes, clients, Kafka, windows, sums, schemas, files on S3, lakes on
   # GCS and Azure, scale, Flight…) in five, each section dealt by its measured time
@@ -824,7 +859,7 @@ jobs:
   # its lane looks, so a platform that only main builds (the pull request merged on Linux alone) is
   # fixed at once, by whoever merged it. Also in the run's summary, and as an error.
   red:
-    needs: [plan, site, web, forms, dbt, linux, release-size, build, unit, host, suite, resilience, upgrade, sharing, sso, deploy]
+    needs: [plan, site, web, forms, dbt, linux, release-size, build, unit, host, lean, suite, resilience, upgrade, sharing, sso, deploy]
     if: ${{ always() && needs.plan.outputs.event == 'push' && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-24.04
     permissions:
