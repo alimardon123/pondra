@@ -1,9 +1,9 @@
 //! The registry (designs/redesign/redesign.md §6): the one place a feature says what it adds.
 //!
-//! A section is a typed table (`objects::Kinds`, …), defined by the module that reads it, so this
+//! A section is a typed table (`kinds::Kinds`, …), defined by the module that reads it, so this
 //! module knows no section and depends on nothing. Every extension, ours built in or one installed,
 //! adds its entries through `Extension::register`, and no other list names them. The registry is
-//! built once, from the extensions the build has (`crate::built_in`), and read as a frozen snapshot
+//! built once, from the extensions the build has (the root crate's `built_in`, which the linker finds: `get`), and read as a frozen snapshot
 //! from then on: a hot path takes one atomic load and no lock.
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -129,10 +129,59 @@ impl Registry {
     }
 }
 
+/// The extensions this program is built with: the root crate's `built_in` (src/lib.rs), found by the linker, as base
+/// can't name the crate above it. A program with none, or two, fails to link, and `src/lib.rs` checks the signature
+/// against `Extensions` at compile time.
+pub type Extensions = fn() -> &'static [&'static dyn Extension];
+unsafe extern "Rust" {
+    safe fn pondra_built_in() -> &'static [&'static dyn Extension];
+}
+
 /// The registry of this build's extensions, built on first use and never changed after.
 pub fn get() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    REGISTRY.get_or_init(|| Registry::build(crate::built_in()))
+    REGISTRY.get_or_init(|| Registry::build(pondra_built_in()))
+}
+
+/// Base's own unit tests link no program: their extensions are base's own.
+#[cfg(test)]
+mod built_in {
+    use super::{BuiltIn, Extension};
+
+    #[unsafe(no_mangle)]
+    fn pondra_built_in() -> &'static [&'static dyn Extension] {
+        // (a static: a reference to a static isn't promoted out of a function's body)
+        static EXTENSIONS: &[&dyn Extension] = &[
+            &crate::settings::SETTINGS,
+            #[cfg(feature = "lake")]
+            &DIALS,
+        ];
+        EXTENSIONS
+    }
+
+    /// Base's own tests run nodes that reach no other member: the hosts' dial (`dial.rs`) is a floor above.
+    #[cfg(feature = "lake")]
+    struct NoMembers;
+
+    #[cfg(feature = "lake")]
+    impl crate::calls::Dial for NoMembers {
+        fn url(&self, to: &str) -> String { to.to_string() }
+        fn call<'a>(&'a self, _node: &'a crate::node_state::NodeState, _to: &'a str, _call: crate::calls::Call) -> futures::future::BoxFuture<'a, anyhow::Result<crate::calls::Reply>> {
+            Box::pin(async { anyhow::bail!("base's own tests reach no other member") })
+        }
+        fn unreached(&self, _e: &anyhow::Error) -> bool { true }
+    }
+
+    #[cfg(feature = "lake")]
+    fn no_members() -> std::sync::Arc<dyn crate::calls::Dial> { std::sync::Arc::new(NoMembers) }
+
+    /// The node's dial section, as the hosts fill it, for base's tests: the members reach no other one (`no_members`).
+    #[cfg(feature = "lake")]
+    static DIALS: BuiltIn = BuiltIn {
+        name: "base_tests",
+        requires: &[],
+        register: |r| r.section_mut::<crate::calls::Dials>().native = Some(no_members),
+    };
 }
 
 #[cfg(test)]

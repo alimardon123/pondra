@@ -23,6 +23,7 @@
 //! applied once, whichever leader runs it. Nothing is held between runs.
 use crate::codes::coded;
 use crate::query::{session_for, table_ref};
+use crate::rules_of_change::Rule;
 use crate::store::*;
 use crate::text::{CREATED, ROW_ID, VERSION};
 use crate::top::Top;
@@ -648,28 +649,6 @@ fn group_keys(plan: &LogicalPlan) -> Vec<String> {
     }
 }
 
-/// What the rows alone can't keep: the first aggregate that needs every row of its group (`median`, a DISTINCT, an
-/// ordered `string_agg`, …: `rules_of_change::ChangeRules::needs_every_row`), as "median() needs every row of a group".
-pub fn needs(plan: &LogicalPlan) -> Option<String> {
-    let rules = crate::registry::get().section::<crate::rules_of_change::ChangeRules>();
-    let mut found = None;
-    let _ = plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Aggregate(a) = node {
-            found = rules.needs_every_row(a);
-        }
-        Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-    });
-    found
-}
-
-/// What makes a view look across rows of `source` that each write's rows alone can't answer, below
-/// its own `GROUP BY` if it has one: an `ORDER BY` or `LIMIT`, a window, a `DISTINCT`, a `GROUP BY`
-/// or a subquery over it, or reading it twice. None: it is row by row (filters, projections and
-/// joins with other tables).
-pub fn across(plan: &LogicalPlan, source: &str) -> Option<String> {
-    crate::rules_of_change::across(plan, &table_ref(source))
-}
-
 /// The query's own `GROUP BY`, under its projection and `HAVING`.
 fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
     match plan {
@@ -699,12 +678,6 @@ fn changing(plan: &LogicalPlan) -> Option<String> {
         Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
-}
-
-/// How a view is run again.
-pub enum How {
-    ByKey,
-    Full,
 }
 
 /// Why a view can't follow its source's rows as they come, or by key: the table is a GROUP BY view's table, keyed, or a
@@ -755,7 +728,7 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
 /// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: How, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
     let asked = why.is_none();
     for a in moves.after.iter_mut() {
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
@@ -774,7 +747,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
         crate::format::require(lake, crate::format::KEYED, "a materialized view kept by key (PRIMARY KEY …), or its versions (scd = 0 or 2)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
     }
     let (keys, joins, full, reason) = match how {
-        How::ByKey => {
+        Rule::ByKey => {
             let keys = keys(plan).map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
             if let Some(u) = unfollow(src) {
                 return Err(coded("0A000", match u {
@@ -789,11 +762,12 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             let joins = joins(lake, plan, sql, source).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
             (keys, joins, None, why.unwrap_or_else(|| "asked for (refresh = 'by key')".into()))
         }
-        How::Full => {
+        Rule::Whole => {
             let (reads, timed) = reads(lake, sql, source).await?;
             let timed = timed || changing(plan).is_some();
             (group_keys(plan), vec![], Some(Full { reads, timed }), why.unwrap_or_else(|| "asked for (refresh = 'full')".into()))
         }
+        Rule::OnChange | Rule::AddsUp | Rule::Join => bail!("{name} is kept from each change: it isn't run again"),
     };
     crate::format::require(lake, 2, "a materialized view that runs its query again (median, count(DISTINCT …), ORDER BY … LIMIT, …)").await?;
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
@@ -1546,7 +1520,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
     if pending.is_empty() {
         // (nothing came out different: only its progress moves, both parts' together)
-        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] };
+        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] };
         let s = meta.schema()?;
         pending = vec![empty(view.to_string(), s.clone()), empty(crate::sys::deleted(view), s)];
     }

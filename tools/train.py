@@ -159,12 +159,13 @@ def pointed(log):
             test = m[1]
             parts = test.split("::tests::")[0].split("::") if "::tests::" in test else test.split("::")[:-1]
             for i in range(len(parts), 0, -1):
-                files |= {f"src/{'/'.join(parts[:i])}.rs", f"src/{'/'.join(parts[:i])}/mod.rs"}
+                # (a module of the base floor is base/src's, a flat file: `base/src/x.rs`)
+                files |= {f"src/{'/'.join(parts[:i])}.rs", f"src/{'/'.join(parts[:i])}/mod.rs", f"base/src/{'/'.join(parts[:i])}.rs"}
         elif line == "failures:":
             test = None
         if line.startswith("##[error]"):
-            files |= set(re.findall(r"\(((?:src|tools|tests|web|docs)/[\w./-]+)\)", line))
-        where = re.search(r"(-->|panicked at) ((?:src|tools|tests|web)/[\w./-]+\.rs):\d", line)
+            files |= set(re.findall(r"\(((?:base/)?(?:src|tools|tests|web|docs)/[\w./-]+)\)", line))
+        where = re.search(r"(-->|panicked at) ((?:base/)?(?:src|tools|tests|web)/[\w./-]+\.rs):\d", line)
         if where and (block == "error" if where[1] == "-->" else test is not None):
             files.add(where[2])
     return files

@@ -277,7 +277,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             let states = r.section_mut::<crate::lake_state::Registered>();
             states.add_at_open::<crate::hot::Hot>(); // (caches every query reads: made as the lake opens, and charged in this order, `Lake::caches`)
             states.add_at_open::<crate::serve::Groups>();
-            states.add_at_open::<std::sync::Mutex<crate::query::Tails>>();
+            states.add_at_open::<crate::query::TailsCell>();
             states.add::<crate::seq::Blocks>();
             states.add::<crate::seq::Takers>();
             states.add::<crate::pages::Pages>();
@@ -645,15 +645,37 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 /// the tree). A session in another dialect reads its own lambdas, and its own strings: read as the
 /// generic dialect, Databricks' `"a"` became a column.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    sql_from(ctx, sql, None).await
+    sql_from(ctx, sql, None, &[]).await
 }
 
 /// `sql` for the front's statement (phase 6, step 8): planned from `tree`, the front's parse of `sql`, where it made one
-/// (`planned_from`).
-pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    let plan = planned_from(ctx, sql, tree).await?;
+/// (`planned_from`), its placeholders bound to `params` (`bound`).
+pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    let plan = bound(planned_from(ctx, sql, tree).await?, params)?;
     read_only().verify_plan(&plan)?;
     run(ctx, plan).await
+}
+
+/// A statement's typed parameters (phase 6, step 8): each placeholder's value by its name without the `$` (`$1`'s is "1"),
+/// as DataFusion's `ParamValues::Map` looks one up.
+pub type Params = [(String, datafusion::scalar::ScalarValue)];
+
+/// `plan` with each placeholder the value `params` gives it, put in before the analyzer sees the plan, so its types and
+/// casts are worked out as for the same value written in the text (`routines::typed` makes each one that constant). None
+/// given: the plan as it came. A placeholder given no value is refused as text binding refuses one (`routines::unbound`).
+fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<LogicalPlan> {
+    if params.is_empty() {
+        return Ok(plan);
+    }
+    #[cfg(feature = "lake")] // (a page's doors send none)
+    {
+        let mut missing: Vec<String> = plan.get_parameter_names()?.into_iter().filter(|n| !params.iter().any(|(k, _)| n.strip_prefix('$') == Some(k.as_str()))).collect();
+        if !missing.is_empty() {
+            missing.sort(); // (a set's: said in one order)
+            return Err(crate::routines::unbound(&missing, None));
+        }
+    }
+    Ok(plan.with_param_values(params.to_vec())?)
 }
 
 /// A user's statement planned as `sql` plans it, refused unless `may` allows its plan. `may` runs before
@@ -912,6 +934,22 @@ mod tests {
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// A plan's placeholders take their values typed, by name (`$1`'s is "1"), before the analyzer types the plan (`bound`):
+    /// its rows are those of the same values written in. One given no value is refused in text binding's words (42P02).
+    #[cfg(feature = "lake")]
+    #[tokio::test]
+    async fn a_plans_placeholders_take_their_values_typed() {
+        use datafusion::scalar::ScalarValue;
+        let ctx = SessionContext::new();
+        let sql = "SELECT id FROM (VALUES (1, 'a'), (2, 'b'), (3, 'b')) AS t(id, s) WHERE s = $1 AND id > $low";
+        let params = [("1".to_string(), ScalarValue::Utf8(Some("b".into()))), ("low".to_string(), ScalarValue::Int64(Some(2)))];
+        let rows = sql_from(&ctx, sql, None, &params).await.unwrap().collect().await.unwrap();
+        let ids: Vec<i64> = rows.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+        assert_eq!(ids, [3]);
+        let Err(e) = sql_from(&ctx, sql, None, &params[1..]).await else { panic!("planned with no value for $1") };
+        assert_eq!(crate::codes::of(&e), "42P02");
     }
 
     /// A lake's sessions get the functions of the lake each module adds (`Tier::Lake`, `Tier::Session`): `files('…')`, the

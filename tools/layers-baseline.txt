@@ -70,6 +70,7 @@ keep_parquet -> adopt  1
 keep_parquet -> tier  1
 kv -> wasm32  6
 lake_files -> ext_names  1
+lib -> unsafe  1
 lib -> wasm32  2
 log -> tier  1
 log -> wasm32  2
@@ -99,6 +100,7 @@ python -> wasm32  13
 query -> matcher  1
 query -> pattern  1
 read_iceberg -> write_outside  1
+registry -> unsafe  2
 replace -> delta  6
 replace -> iceberg  1
 rerun -> matcher  1

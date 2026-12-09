@@ -29,7 +29,7 @@ pub fn alone<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> 
 
 /// The queries' runtime: made when first asked for, with a thread a core, as [`runtime`] makes them.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn queries() -> &'static tokio::runtime::Runtime {
+pub fn queries() -> &'static tokio::runtime::Runtime {
     static R: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     R.get_or_init(|| {
         runtime().thread_name("pondra-query").build().expect("a runtime")
@@ -55,7 +55,7 @@ fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
 /// its followers took its term (12-02, Google Cloud). Here the OS shares the cores between the two runtimes, as it does
 /// for a request that hopped. A runtime of one thread (a test's, the sim's members', a page's) keeps its work: its time
 /// may be paused.
-pub(crate) fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
+pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
     let Some(queries) = queries_here(true) else { return f };
     struct Ends(tokio::task::AbortHandle); // (the task, ended when its wait is dropped: a stopped query's partitions stop too)
     impl Drop for Ends {

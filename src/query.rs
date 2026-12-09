@@ -238,19 +238,34 @@ pub type Tails = crate::ledger::ByteLru<String, Vec<Arc<Tail>>>;
 /// An empty `Tails`, holding at most `TAILS`.
 pub fn tails() -> Tails { Tails::new(TAILS) }
 
+/// The lake's tables' tails under their `Mutex`, newtyped so base's state trait and charge can be implemented for them here
+/// (the orphan rule: a `Mutex` is foreign to this crate).
+pub struct TailsCell(std::sync::Mutex<Tails>);
+
+impl std::ops::Deref for TailsCell {
+    type Target = std::sync::Mutex<Tails>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl crate::ledger::Charged for TailsCell {
+    fn held(&self) -> usize { crate::ledger::Charged::held(&self.0) }
+    fn give_back(&self, bytes: usize) -> usize { crate::ledger::Charged::give_back(&self.0, bytes) }
+    fn gives_back(&self) -> bool { crate::ledger::Charged::gives_back(&self.0) }
+}
+
 /// A lake's tables' tails, made as it opens (`lake_state::Registered::add_at_open`): its caches give memory back in the
 /// order it lists them (`Lake::caches`), and every query of a table reads them.
-impl crate::lake_state::LakeState for std::sync::Mutex<Tails> {
+impl crate::lake_state::LakeState for TailsCell {
     const NAME: &'static str = "tails";
     const ABOUT: &'static str = "tables' tails as queries read them: by table, one a form";
 
-    fn make() -> Self { std::sync::Mutex::new(tails()) }
+    fn make() -> Self { TailsCell(std::sync::Mutex::new(tails())) }
 
     fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self) }
 }
 
 /// This lake's tables' tails as queries read them (`Tails`).
-pub fn tails_of(lake: &Lake) -> Arc<std::sync::Mutex<Tails>> { lake.state::<std::sync::Mutex<Tails>>().expect("the engine keeps a lake's tails (`engine::ENGINE`)") }
+pub fn tails_of(lake: &Lake) -> Arc<TailsCell> { lake.state::<TailsCell>().expect("the engine keeps a lake's tails (`engine::ENGINE`)") }
 
 /// All rows of a table (files ∪ tail up to `upto`); upsert tables carry `_ord` (0 for files).
 pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<DataFrame> {

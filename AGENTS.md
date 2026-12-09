@@ -1919,7 +1919,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    writes nothing. Its log is held until every table it follows has been read past it
    (`rerun::follows` in `tier::expire`). Nothing follows it inline: a view of it takes rows back or
    runs again itself. A row view that looks across its source's rows (`ORDER BY`, `LIMIT`,
-   `DISTINCT`, a window, a subquery over it: `rerun::across`) is never kept from each write's rows.
+   `DISTINCT`, a window, a subquery over it: `rules_of_change::across`) is never kept from each write's rows.
    `harness.py bykey`, `refreshed`.
 254. **A branch's key renews and releases its own pin, and opens nothing else** (`branch::key_for`,
    `keyed`; the guard in `server.rs`). A base answers every pin with `pb_` plus an HMAC of the

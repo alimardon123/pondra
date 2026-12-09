@@ -1,0 +1,7 @@
++266_206
+
+The base floor as its own crate, pondra-base (#1465, redesign step 16's first cut): the same code, with a crate boundary
+between base and the rest. Under the page's LTO the code links as one, so the bytes are most likely the generic instances
+that each crate makes for itself (a release build shares no generic instances across crates), about 0.4% of the module;
+step 16's lean pass measures them function by function and trims them. Measured on CI: this pull request with main merged
+(e9286b33) made the module 67,794,218 wasm bytes, against main's 67,528,012 (2e07eb26).
