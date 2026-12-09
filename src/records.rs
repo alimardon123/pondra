@@ -1,7 +1,7 @@
 //! The catalog's record scheme (designs/redesign/redesign.md §4): which prefix each record of the catalog is kept under,
 //! and whose it is.
 //!
-//! A kind of object's records are under its kind's prefix (`objects::Kind::prefix`: `t/` for a table). Every other
+//! A kind of object's records are under its kind's prefix (`kinds::Kind::prefix`: `t/` for a table). Every other
 //! record's prefix is registered by the module that owns it, in the registry's `Prefixes` section, beside the code that
 //! writes it (`store::PREFIXES`, `branch::PREFIXES`, …), and no other list names them. The registry refuses, when it is
 //! built, a prefix that starts another (`s/` and `sq/` don't overlap: the slash ends a prefix), so two owners never read
@@ -44,7 +44,7 @@ pub fn of_extension(name: &str) -> String {
 /// This module's own: the namespace it gives installed extensions.
 pub const PREFIXES: &[Prefix] = &[Prefix { prefix: EXTENSIONS, owner: "records", holds: "installed extensions' records, each under ex/<extension>/" }];
 
-/// The registry's section of prefixes that aren't a kind's. A kind's prefix is its own kind's (`objects::Kinds`).
+/// The registry's section of prefixes that aren't a kind's. A kind's prefix is its own kind's (`kinds::Kinds`).
 #[derive(Default)]
 pub struct Prefixes(Vec<Prefix>);
 
@@ -77,7 +77,7 @@ impl Prefixes {
 
 /// The registry's section of the prefixes whose records say who may do what: a commit that writes under one moves the
 /// catalog's rights version (`store::Catalog::rights_version`). Each owner marks its own as it registers them (the user
-/// and role kinds' `u/` and the identity providers' `ip/`: `objects::RIGHTS`; the lake's keys: `users::RIGHTS`), and
+/// and role kinds' `u/` and the identity providers' `ip/`: `kinds::RIGHTS`; the lake's keys: `users::RIGHTS`), and
 /// the catalog reads the marks, so no list of them is kept anywhere else.
 #[derive(Default)]
 pub struct Rights(Vec<&'static str>);
@@ -117,7 +117,7 @@ pub struct Listed {
 /// Every prefix of this registry: the kinds' first, one entry per prefix, then the others in the order they were added.
 fn all_of(r: &Registry) -> Vec<Listed> {
     let mut all: Vec<Listed> = Vec::new();
-    for k in r.find::<crate::objects::Kinds>().map(|k| k.0.as_slice()).unwrap_or_default() {
+    for k in r.find::<crate::kinds::Kinds>().map(|k| k.0.as_slice()).unwrap_or_default() {
         match all.iter_mut().find(|p| p.prefix == k.prefix) {
             Some(p) => p.owner = format!("{}, {}", p.owner, k.name),
             None => all.push(Listed { prefix: k.prefix, owner: format!("kind {}", k.name), holds: k.about }),
@@ -183,7 +183,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "overlaps")]
     fn a_prefix_that_starts_another_is_refused_when_the_registry_is_built() {
-        Registry::build(&[&crate::objects::CATALOG, &Adds(&[Prefix { prefix: "t/hidden/", owner: "test", holds: "a table's shadow" }])]);
+        Registry::build(&[&crate::kinds::CATALOG, &Adds(&[Prefix { prefix: "t/hidden/", owner: "test", holds: "a table's shadow" }])]);
     }
 
     #[test]
@@ -195,7 +195,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "test's prefix \"s/\" overlaps store's \"s/\"")]
     fn a_prefix_registered_twice_is_refused() {
-        Registry::build(&[&crate::objects::CATALOG, &Adds(&[Prefix { prefix: "s/", owner: "test", holds: "segments again" }])]);
+        Registry::build(&[&crate::kinds::CATALOG, &Adds(&[Prefix { prefix: "s/", owner: "test", holds: "segments again" }])]);
     }
 
     #[test]
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "\"zz/\" is marked as saying who may do what, but no kind or module registers it")]
     fn a_mark_nobody_registers_is_refused() {
-        Registry::build(&[&crate::objects::CATALOG, &Marks(&["zz/"])]);
+        Registry::build(&[&crate::kinds::CATALOG, &Marks(&["zz/"])]);
     }
 
     #[test]

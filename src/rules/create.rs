@@ -15,41 +15,6 @@ use super::{Column, Table};
 
 pub use crate::table_record::{Constraint, Kind};
 
-impl Constraint {
-    /// The same constraint with its columns named another way (stored names to SQL's, or back).
-    pub fn named(&self, n: &dyn Fn(&String) -> String) -> Constraint { Constraint { columns: self.columns.iter().map(n).collect(), ..self.clone() } }
-
-    /// As `CREATE TABLE` and `ALTER TABLE … ADD` write it: a link's ON VIOLATION after it (Keep, and a fact, say none).
-    pub fn sql(&self, ident: &dyn Fn(&str) -> String) -> String {
-        let on = match self.on {
-            Some(crate::rules::OnViolation::Drop) => " ON VIOLATION DROP ROW",
-            Some(crate::rules::OnViolation::Fail) => " ON VIOLATION FAIL",
-            _ => "",
-        };
-        format!("CONSTRAINT {} {}{on}", ident(&self.name), self.def(ident))
-    }
-
-    /// Without its name, as Postgres's `pg_get_constraintdef` writes it.
-    pub fn def(&self, ident: &dyn Fn(&str) -> String) -> String {
-        format!("{}{}", self.clause(ident), if self.enforced { "" } else { " NOT ENFORCED" })
-    }
-
-    /// The constraint's clause alone (its kind and columns, without NOT ENFORCED): a FOREIGN KEY's parent named part by part
-    /// through `ident`, and MATCH FULL after its key list, as `pg_get_constraintdef` writes it.
-    pub fn clause(&self, ident: &dyn Fn(&str) -> String) -> String {
-        let list = |c: &[String]| c.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
-        match self.kind {
-            Kind::Unique => format!("UNIQUE ({})", list(&self.columns)),
-            Kind::PrimaryKey => format!("PRIMARY KEY ({})", list(&self.columns)),
-            Kind::ForeignKey => {
-                let (t, c) = self.references.clone().unwrap_or_default();
-                let parent = t.split('.').map(|p| ident(p)).collect::<Vec<_>>().join(".");
-                let keys = if c.is_empty() { String::new() } else { format!("({})", list(&c)) };
-                format!("FOREIGN KEY ({}) REFERENCES {parent}{keys}{}", list(&self.columns), if self.full { " MATCH FULL" } else { "" })
-            }
-        }
-    }
-}
 
 /// Is a PRIMARY KEY (a column's or the table's) said NOT ENFORCED: a fact, not the table's key?
 pub fn informational(c: &Option<ast::ConstraintCharacteristics>) -> bool { matches!(c, Some(c) if c.enforced == Some(false)) }
@@ -167,72 +132,94 @@ fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
     }
 }
 
+/// The rules a CREATE TABLE declares, over `schema`: its columns as the form planned them (a uuid, json, varchar(n)
+/// or enum column as text), without `_deleted`; a named type's labels are `types`' (None: no such type, refused 42704). A node's
+/// table has the same rules (`TableMeta::to_rules`).
+#[cfg_attr(feature = "server", allow(dead_code))] // (the node's tests make it; a page calls it)
+pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::SchemaRef, types: &dyn Fn(&str) -> Option<Vec<String>>) -> Result<Table> {
+    // The statement's column types first, as the node reads them (`types::columns`, before the spec): an inline ENUM's
+    // labels, a held type, and a named type's labels with the type's name.
+    let mut written = BTreeMap::new();
+    for w in &c.columns {
+        let inline = enum_labels(&w.data_type)?;
+        let held = sql_type(&w.data_type)?;
+        let labels = match (inline, &w.data_type) {
+            (Some(labels), _) => Some((None, labels)),
+            (None, ast::DataType::Custom(name, _)) if held.is_none() && named(&w.data_type) => {
+                let of = object(name);
+                let Some(labels) = types(&of) else { return Err(crate::codes::coded("42704", crate::rules::types::missing(&of))) };
+                Some((Some(of), labels))
+            }
+            _ => None,
+        };
+        written.insert(ident(&w.name), (held, labels));
+    }
+    let d = declared(c)?;
+    if !d.expect.is_empty() {
+        // (a page's table: its writes don't yet carry what such checks find, so nothing would count or keep their rows)
+        return Err(crate::codes::coded("0A000", format!("{}: EXPECT and ON VIOLATION DROP ROW checks are a node's table's for now", c.name)));
+    }
+    if let Some(k) = d.constraints.iter().find(|k| matches!(k.on, Some(crate::rules::OnViolation::Drop | crate::rules::OnViolation::Fail))) {
+        // (a page's writes check no link: `links` stays empty below; NOT ENFORCED alone is a fact a page takes)
+        return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY's ON VIOLATION is a node's table's for now (NOT ENFORCED alone keeps {} as a fact)", c.name, k.name)));
+    }
+    // The columns as the node's table holds them: each type as `create_spec` and `create_table` write it, the delete marker last.
+    let mut fields: Vec<(String, String)> = schema
+        .fields()
+        .iter()
+        .map(|f| -> Result<(String, String)> { Ok((f.name().clone(), crate::answer::type_name(&crate::answer::dtype(&crate::answer::type_name(f.data_type()))?))) })
+        .collect::<Result<_>>()?;
+    if d.keyed() && !fields.iter().any(|(n, _)| n == "_deleted") {
+        fields.push(("_deleted".into(), "Boolean".into()));
+    }
+    for (name, t) in fields.iter_mut() {
+        if let Some(s) = written.get(name).and_then(|(held, _)| held.as_deref()).and_then(crate::column_types::stored) {
+            *t = crate::answer::type_name(&s); // (INET: its 16 bytes, as `create_spec` holds it)
+        }
+    }
+    let table = object(&c.name); // (the table's name as the node has it: its identity columns' sequences are named from it)
+    let columns: Vec<Column> = fields
+        .iter()
+        .map(|(name, _)| {
+            let (held, labels) = written.get(name).cloned().unwrap_or((None, None));
+            let identity = d.identity.get(name);
+            Column {
+                name: name.clone(),
+                stored: name.clone(),
+                not_null: required(name, &d.not_null, &d.key, &d.identity),
+                default: match identity {
+                    Some(_) => Some(identity_default(&identity_sequence(&table, name))),
+                    None => d.defaults.get(name).cloned(),
+                },
+                always: identity.is_some_and(|i| i.always),
+                held,
+                labels,
+            }
+        })
+        .collect();
+    constraint_columns(&fields, &d.constraints).map_err(definition)?; // (create_table's refusals, as its block maps them)
+    identity_types(&fields, &d.identity).map_err(definition)?;
+    let schema = crate::column_types::parsing(crate::answer::schema(&fields)?, |n| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref()));
+    Ok(Table {
+        schema,
+        order: columns.iter().map(|c: &crate::rules::Column| c.name.clone()).collect(),
+        columns,
+        key: d.key.clone(),
+        key_checked: d.keyed(),
+        unique: d.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique).map(|c| (c.name.clone(), c.columns.clone())).collect(),
+        checks: d.checks.clone(),
+        expect: vec![], // (refused above while a temporary table's writes don't carry what they find)
+        mapped: false,
+        planned: Default::default(),
+        planned_expect: Default::default(),
+        links: vec![],
+    })
+}
+
 // ---------------------------------------------------------------- identity columns (`seq.rs`)
 
 pub use crate::table_record::{Identity, Opt};
-
-impl Opt {
-    pub fn rank(&self) -> usize { [matches!(self, Opt::As(_)), matches!(self, Opt::Increment(_)), matches!(self, Opt::Min(_)), matches!(self, Opt::Max(_)), matches!(self, Opt::Start(_)), matches!(self, Opt::Cache(_)), matches!(self, Opt::Cycle(_))].iter().position(|m| *m).unwrap_or(0) }
-    fn sql(&self) -> String {
-        match self {
-            Opt::As(t) => format!("AS {t}"),
-            Opt::Increment(n) => format!("INCREMENT BY {n}"),
-            Opt::Min(Some(n)) => format!("MINVALUE {n}"),
-            Opt::Min(None) => "NO MINVALUE".into(),
-            Opt::Max(Some(n)) => format!("MAXVALUE {n}"),
-            Opt::Max(None) => "NO MAXVALUE".into(),
-            Opt::Start(n) => format!("START WITH {n}"),
-            Opt::Cache(n) => format!("CACHE {n}"),
-            Opt::Cycle(true) => "CYCLE".into(),
-            Opt::Cycle(false) => "NO CYCLE".into(),
-        }
-    }
-}
-
-/// The options as SQL, each kind once (the last written), in Postgres's order.
-pub fn options_sql(declared: &[Opt]) -> String {
-    let last: Vec<&Opt> = (0..7).filter_map(|r| declared.iter().rev().find(|o| o.rank() == r)).collect();
-    last.iter().map(|o| o.sql()).collect::<Vec<_>>().join(" ")
-}
-
-/// What a sequence's options come to.
-pub struct Shape {
-    pub start: i64,
-    pub increment: i64,
-    pub min: i64,
-    pub max: i64,
-    pub cache: i64,
-    pub cycle: bool,
-    pub as_type: &'static str, // its type: BIGINT, INTEGER or SMALLINT (the catalog's `seqtypid`)
-}
-
-/// The options worked out, Postgres's defaults where none is given, and checked.
-pub fn shape(declared: &[Opt]) -> Result<Shape> {
-    let last = |f: fn(&Opt) -> Option<Option<i64>>| declared.iter().rev().find_map(f);
-    let as_type = match declared.iter().rev().find_map(|o| if let Opt::As(t) = o { Some(t.to_lowercase()) } else { None }).as_deref() {
-        None | Some("bigint" | "int8" | "long") => "BIGINT",
-        Some("integer" | "int" | "int4") => "INTEGER",
-        Some("smallint" | "int2" | "short") => "SMALLINT",
-        Some(t) => bail!("a sequence counts in smallint, integer or bigint, not {t}"),
-    };
-    let (lo, hi) = match as_type {
-        "SMALLINT" => (i16::MIN as i64, i16::MAX as i64),
-        "INTEGER" => (i32::MIN as i64, i32::MAX as i64),
-        _ => (i64::MIN, i64::MAX),
-    };
-    let increment = last(|o| if let Opt::Increment(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
-    ensure!(increment != 0, "INCREMENT must not be zero");
-    let min = last(|o| if let Opt::Min(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { 1 } else { lo });
-    let max = last(|o| if let Opt::Max(n) = o { Some(*n) } else { None }).flatten().unwrap_or(if increment > 0 { hi } else { -1 });
-    ensure!(lo <= min && max <= hi, "MINVALUE ({min}) and MAXVALUE ({max}) must be within {as_type}'s range");
-    ensure!(min < max, "MINVALUE ({min}) must be less than MAXVALUE ({max})");
-    let start = last(|o| if let Opt::Start(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(if increment > 0 { min } else { max });
-    ensure!((min..=max).contains(&start), "START value ({start}) must be between MINVALUE ({min}) and MAXVALUE ({max})");
-    let cache = last(|o| if let Opt::Cache(n) = o { Some(Some(*n)) } else { None }).flatten().unwrap_or(1);
-    ensure!(cache >= 1, "CACHE ({cache}) must be greater than zero");
-    let cycle = declared.iter().rev().find_map(|o| if let Opt::Cycle(c) = o { Some(*c) } else { None }).unwrap_or(false);
-    Ok(Shape { start, increment, min, max, cache, cycle, as_type })
-}
+pub use crate::sequencer::{options_sql, shape, Shape};
 
 /// The parser's options (an identity column's), checked.
 pub fn options(given: &[ast::SequenceOptions]) -> Result<Vec<Opt>> {
@@ -330,13 +317,6 @@ pub fn in_order(sql: &str) -> Option<String> {
     (out != sql).then(|| out.into_owned())
 }
 
-impl Identity {
-    /// How `CREATE TABLE` says it.
-    pub fn sql(&self) -> String {
-        let options = options_sql(&self.declared);
-        format!("GENERATED {} AS IDENTITY{}", if self.always { "ALWAYS" } else { "BY DEFAULT" }, if options.is_empty() { String::new() } else { format!(" ({options})") })
-    }
-}
 
 /// A column of `CREATE TABLE` that is an identity: ALWAYS or not, and its options. A computed
 /// column (`GENERATED ALWAYS AS (expr)`) isn't taken yet, and says so.
@@ -1221,91 +1201,6 @@ fn named(t: &ast::DataType) -> bool {
     matches!(t, ast::DataType::Custom(_, args) if args.is_empty()) && serial_type(t).is_none() && !t.to_string().eq_ignore_ascii_case("variant")
 }
 
-impl Table {
-    /// The rules a CREATE TABLE declares, over `schema`: its columns as the form planned them (a uuid, json, varchar(n)
-    /// or enum column as text), without `_deleted`; a named type's labels are `types`' (None: no such type, refused 42704). A node's
-    /// table has the same rules (`TableMeta::to_rules`).
-    #[cfg_attr(feature = "server", allow(dead_code))] // (the node's tests make it; a page calls it)
-    pub fn of_create(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::SchemaRef, types: &dyn Fn(&str) -> Option<Vec<String>>) -> Result<Table> {
-        // The statement's column types first, as the node reads them (`types::columns`, before the spec): an inline ENUM's
-        // labels, a held type, and a named type's labels with the type's name.
-        let mut written = BTreeMap::new();
-        for w in &c.columns {
-            let inline = enum_labels(&w.data_type)?;
-            let held = sql_type(&w.data_type)?;
-            let labels = match (inline, &w.data_type) {
-                (Some(labels), _) => Some((None, labels)),
-                (None, ast::DataType::Custom(name, _)) if held.is_none() && named(&w.data_type) => {
-                    let of = object(name);
-                    let Some(labels) = types(&of) else { return Err(crate::codes::coded("42704", crate::rules::types::missing(&of))) };
-                    Some((Some(of), labels))
-                }
-                _ => None,
-            };
-            written.insert(ident(&w.name), (held, labels));
-        }
-        let d = declared(c)?;
-        if !d.expect.is_empty() {
-            // (a page's table: its writes don't yet carry what such checks find, so nothing would count or keep their rows)
-            return Err(crate::codes::coded("0A000", format!("{}: EXPECT and ON VIOLATION DROP ROW checks are a node's table's for now", c.name)));
-        }
-        if let Some(k) = d.constraints.iter().find(|k| matches!(k.on, Some(crate::rules::OnViolation::Drop | crate::rules::OnViolation::Fail))) {
-            // (a page's writes check no link: `links` stays empty below; NOT ENFORCED alone is a fact a page takes)
-            return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY's ON VIOLATION is a node's table's for now (NOT ENFORCED alone keeps {} as a fact)", c.name, k.name)));
-        }
-        // The columns as the node's table holds them: each type as `create_spec` and `create_table` write it, the delete marker last.
-        let mut fields: Vec<(String, String)> = schema
-            .fields()
-            .iter()
-            .map(|f| -> Result<(String, String)> { Ok((f.name().clone(), crate::answer::type_name(&crate::answer::dtype(&crate::answer::type_name(f.data_type()))?))) })
-            .collect::<Result<_>>()?;
-        if d.keyed() && !fields.iter().any(|(n, _)| n == "_deleted") {
-            fields.push(("_deleted".into(), "Boolean".into()));
-        }
-        for (name, t) in fields.iter_mut() {
-            if let Some(s) = written.get(name).and_then(|(held, _)| held.as_deref()).and_then(crate::column_types::stored) {
-                *t = crate::answer::type_name(&s); // (INET: its 16 bytes, as `create_spec` holds it)
-            }
-        }
-        let table = object(&c.name); // (the table's name as the node has it: its identity columns' sequences are named from it)
-        let columns: Vec<Column> = fields
-            .iter()
-            .map(|(name, _)| {
-                let (held, labels) = written.get(name).cloned().unwrap_or((None, None));
-                let identity = d.identity.get(name);
-                Column {
-                    name: name.clone(),
-                    stored: name.clone(),
-                    not_null: required(name, &d.not_null, &d.key, &d.identity),
-                    default: match identity {
-                        Some(_) => Some(identity_default(&identity_sequence(&table, name))),
-                        None => d.defaults.get(name).cloned(),
-                    },
-                    always: identity.is_some_and(|i| i.always),
-                    held,
-                    labels,
-                }
-            })
-            .collect();
-        constraint_columns(&fields, &d.constraints).map_err(definition)?; // (create_table's refusals, as its block maps them)
-        identity_types(&fields, &d.identity).map_err(definition)?;
-        let schema = crate::column_types::parsing(crate::answer::schema(&fields)?, |n| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref()));
-        Ok(Table {
-            schema,
-            order: columns.iter().map(|c: &crate::rules::Column| c.name.clone()).collect(),
-            columns,
-            key: d.key.clone(),
-            key_checked: d.keyed(),
-            unique: d.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique).map(|c| (c.name.clone(), c.columns.clone())).collect(),
-            checks: d.checks.clone(),
-            expect: vec![], // (refused above while a temporary table's writes don't carry what they find)
-            mapped: false,
-            planned: Default::default(),
-            planned_expect: Default::default(),
-            links: vec![],
-        })
-    }
-}
 
 // (the node's parser, store and sequencer make the tables these compare with: the lake only)
 #[cfg(all(test, feature = "lake"))]
@@ -1378,7 +1273,7 @@ mod tests {
                 Ok(schema) => schema,
                 Err(_) => text_schema(&c),
             };
-            let page = Table::of_create(&c, &schema, &|_| None).err().unwrap_or_else(|| panic!("a page takes {sql}"));
+            let page = table_of(&c, &schema, &|_| None).err().unwrap_or_else(|| panic!("a page takes {sql}"));
             assert_eq!(crate::codes::of(&page), crate::codes::of(&node), "{sql}");
             assert_eq!(format!("{page:#}"), format!("{node:#}"), "{sql}");
             assert_eq!(crate::codes::of(&page), code, "{sql}");
@@ -1422,20 +1317,20 @@ mod tests {
     #[test]
     fn a_named_type_that_is_not_there_is_refused_and_serial_and_variant_are_not_named() -> Result<()> {
         let c = create("CREATE TABLE t (a mood)");
-        let Err(e) = Table::of_create(&c, &text_schema(&c), &|_| None) else { panic!("a named type") };
+        let Err(e) = table_of(&c, &text_schema(&c), &|_| None) else { panic!("a named type") };
         assert_eq!(crate::codes::of(&e), "42704");
         assert_eq!(crate::codes::words(&e), "type \"mood\" does not exist");
         // (a serial is an integer column the form plans, a VARIANT a text one)
         let c = create("CREATE TABLE t (id SERIAL PRIMARY KEY, a VARIANT)");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false), Field::new("a", DataType::Utf8, true)]));
-        Table::of_create(&c, &schema, &|_| None)?;
+        table_of(&c, &schema, &|_| None)?;
         Ok(())
     }
 
     #[test]
     fn a_named_type_takes_its_labels_and_its_name_from_the_types_it_is_given() -> Result<()> {
         let c = create("CREATE TABLE t (a INT, m mood)");
-        let t = Table::of_create(&c, &text_schema(&c), &|n| (n == "mood").then(|| vec!["sad".into(), "ok".into()]))?;
+        let t = table_of(&c, &text_schema(&c), &|n| (n == "mood").then(|| vec!["sad".into(), "ok".into()]))?;
         assert_eq!(t.column("m").and_then(|m| m.labels.clone()), Some((Some("mood".into()), vec!["sad".into(), "ok".into()])));
         Ok(())
     }
@@ -1457,7 +1352,7 @@ mod tests {
         ] {
             let c = create(sql);
             let name = object(&c.name);
-            let page = Table::of_create(&c, &planned(&lake, &c).await?, &|_| None)?;
+            let page = table_of(&c, &planned(&lake, &c).await?, &|_| None)?;
             let spec = crate::write::create_spec(&c, &lake, false, &crate::auth::Principal::node().scope).await?;
             crate::write::create_table(&lake, &name, &spec).await?;
             let node = lake.cat.get::<TableMeta>(&table_key(&name)).await?.expect("the table is made").to_rules()?;
@@ -1702,12 +1597,12 @@ mod tests {
     fn a_page_takes_a_bare_link_and_refuses_one_that_checks() {
         for sql in ["CREATE TABLE t (a INT, CONSTRAINT k FOREIGN KEY (a) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL)", "CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED ON VIOLATION DROP ROW)"] {
             let c = create(sql);
-            let Err(e) = Table::of_create(&c, &text_schema(&c), &|_| None) else { panic!("a page takes {sql}") };
+            let Err(e) = table_of(&c, &text_schema(&c), &|_| None) else { panic!("a page takes {sql}") };
             assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
             assert!(crate::codes::words(&e).contains("a FOREIGN KEY's ON VIOLATION is a node's table's for now"), "{sql}: {e:#}");
         }
         let c = create("CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED)");
-        assert!(Table::of_create(&c, &text_schema(&c), &|_| None).unwrap().links.is_empty());
+        assert!(table_of(&c, &text_schema(&c), &|_| None).unwrap().links.is_empty());
     }
 
     /// A view's FOREIGN KEY is a fact: ON DELETE CASCADE is refused for it as for a table's (0A000), and NOT ENFORCED alone is taken.
