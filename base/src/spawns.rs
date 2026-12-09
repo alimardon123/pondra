@@ -185,6 +185,16 @@ pub async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Outp
     }
 }
 
+/// `f`, a panic in it its `Err` (`said`): a job's run that panics fails as one that errs does (12-09 audit M1). A
+/// library's node restarting in place unwinds on, as `stops_the_node`'s does.
+pub async fn caught<T>(f: impl Future<Output = T>) -> Result<T, String> {
+    match AssertUnwindSafe(f).catch_unwind().await {
+        Ok(v) => Ok(v),
+        Err(p) if p.downcast_ref::<crate::lifecycle::Restarting>().is_some() => std::panic::resume_unwind(p),
+        Err(p) => Err(said(&*p)),
+    }
+}
+
 tokio::task_local! {
     /// Set around the node's own work, which no request asked for ([`as_node`]: a loop of the node's, a task's tick).
     static NODE: ();

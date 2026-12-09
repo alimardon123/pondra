@@ -293,7 +293,12 @@ type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>, Option<Did>);
 pub struct Kept {
     writer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Sent>>,
     tasks: Mutex<Option<(u64, Arc<Vec<(String, Task)>>)>>,
-    ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; never `retain`ed, as `of` is the name)
+    ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; a dropped task's goes at a look after its tick, `ticks`)
+}
+
+#[cfg(test)]
+impl Kept {
+    pub(crate) fn ticking(&self) -> &crate::jobs::Turns<()> { &self.ticking }
 }
 
 impl crate::lake_state::LakeState for Kept {
@@ -1138,6 +1143,7 @@ fn parent(all: &[(String, Task)], name: &str, task: &Task, at: u64) -> Option<St
 pub(crate) async fn ticks(app: App) -> Result<()> {
     let all = tasks(&app.lake).await?;
     let kept = app.lake.state::<Kept>()?;
+    kept.ticking.retain_idle(|job| job.strip_prefix("task:").is_some_and(|n| all.iter().any(|(name, _)| name == n))); // (a dropped task's: 12-09 audit L3)
     for (name, task) in all.iter() {
         let job = format!("task:{name}");
         if kept.ticking.with(&job, |r| r.running) == Some(true) {

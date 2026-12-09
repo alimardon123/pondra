@@ -1012,6 +1012,12 @@ pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
     lake.state::<Kept>().ok()?.pace.failing(view, of)
 }
 
+/// View `name`'s look failed before its turn (its schedule): noted on its pace, logged when new, and the other views go on.
+fn failed(kept: &Kept, name: &str, e: anyhow::Error) {
+    let what = format!("materialized view {name}");
+    kept.pace.with_new(name, |runs| runs.failed.note(&what, Some(format!("{e:#}"))));
+}
+
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
 /// its own on the queries' runtime (a run that reads many rows never holds up the others, the
 /// leader's other work, or appends and commits), or on a member of the cluster (`run`). A run is no
@@ -1034,8 +1040,20 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         let r = v.rerun.as_ref().expect("filtered");
         let job = crate::views::job_id(&name, &v).to_string();
         let tick = match (&r.moves.cron, &r.moves.after[..]) {
-            (Some(cron), _) => cron_tick(lake, &name, &job, cron).await?,
-            (None, [_, ..]) => after_tick(lake, &name, &job, &r.moves.after).await?,
+            (Some(cron), _) => match cron_tick(lake, &name, &job, cron).await {
+                Ok(t) => t,
+                Err(e) => {
+                    failed(&kept, &name, e);
+                    continue;
+                }
+            },
+            (None, [_, ..]) => match after_tick(lake, &name, &job, &r.moves.after).await {
+                Ok(t) => t,
+                Err(e) => {
+                    failed(&kept, &name, e);
+                    continue;
+                }
+            },
             (None, []) => None,
         };
         let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&job))).await?.is_none();
