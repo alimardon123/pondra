@@ -3649,7 +3649,13 @@ turn on auto-merge before its run starts. Three pull requests' runs go at once (
 account's runners are shared with the owner's other work, 2026-10-16; three on GitHub Pro, 2026-10-17;
 the repository variable `CI_SLOTS` changes it), and a run does only what its
 change touches (build.yml's `plan`: a change no check reads runs nothing; one that leaves the crate
-alone skips its unit tests).
+alone skips its unit tests). Within that, a pull request's own `ci` run (not the train's, not main's, not `full-ci`)
+runs only the harness sections, suite checks, upgrade steps and resilience parts its changes can reach:
+`tools/impact.py` takes each changed line to the function it is in and runs the units that ran that function on
+main's coverage map (`impact.yml`, nightly: the program built with coverage runs every unit, `tools/cover.py`), and
+anything it can't place (a public const, a macro, a file main added since the map, a check's helper) runs every unit.
+The run's summary says what it picked and why. The train runs every check before main has the change. A new harness
+section always runs on its pull request; `full-ci` runs everything.
 
 Add `--s3` to any of them with a simulated-R2 bucket to see the object-storage behaviour:
 
