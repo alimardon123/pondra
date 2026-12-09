@@ -677,8 +677,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     }
     crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`: binding prints the text back without it, 11-07 audit M2)
     let sql = &crate::languages::inline(sql)?; // (a parameter of Spark SQL's is in its text: bound once it is Pondra's)
-    let sql = &crate::past_names::syntax(sql); // (`t AT (VERSION => $v)`)
-    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`)
+    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`)
     let values = params.iter().map(|(k, v)| Ok((k.clone(), literal(v).map_err(|e| unbound(&[format!("${k}")], Some(format!("{e:#}"))))?))).collect::<Result<HashMap<_, _>>>()?;
     let bound = |p: &str| numbered || p.trim_start_matches('$').starts_with(|c: char| c.is_alphabetic() || c == '_');
     named_as_written(&mut stmts, |e| {

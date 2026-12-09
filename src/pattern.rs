@@ -25,7 +25,8 @@ use datafusion::sql::sqlparser::ast::*;
 use datafusion::common::{DataFusionError, SchemaError};
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::Volatility;
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
+use datafusion::sql::sqlparser::{dialect::{Dialect, GenericDialect}, keywords::Keyword, parser::{Parser, ParserError}, tokenizer::Token};
+use pondra_base::dialect::{spliced, Piece, Rest};
 use regex::Regex;
 use serde_json::json;
 use std::borrow::Cow;
@@ -53,6 +54,20 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     vec![
         Pass { name: "pattern.refused", order: 30, words: vec!["match_recognize"], marks: vec![], run: Run::Refuse(refused) },
         Pass { name: "pattern.text", order: 50, words: vec!["match_recognize"], marks: vec![], run: Run::Text(run) },
+        Pass {
+            name: "pattern.hoist",
+            order: 6,
+            words: vec!["match_recognize"],
+            marks: vec![],
+            run: Run::Parse(crate::passes::Parse {
+                claims: "match_recognize",
+                reads: &[
+                    "SELECT * FROM (SELECT * FROM t) MATCH_RECOGNIZE (ORDER BY ts PATTERN (a+) DEFINE a AS true)",
+                    "SELECT m.* FROM (SELECT * FROM t WHERE k > 0) AS x MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES count(*) AS n PATTERN (a b) DEFINE b AS b.v > a.v) AS m",
+                ],
+                hook: crate::passes::Hook::Statement(hoist),
+            }),
+        },
         Pass { name: "pattern.wanted", order: 70, words: vec!["match_recognize"], marks: vec![], run: Run::Wants(wanted) },
     ]
 }
@@ -70,12 +85,11 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
     Box::pin(async move { Ok(wanted(facts.sql) && rewrite(front, stmts).await?) })
 }
 
-/// `sql` as the parser reads it, with three rewrites. FINAL and RUNNING before a call are wrapped as calls that parse
+/// `sql` as the parser reads it, with two rewrites. FINAL and RUNNING before a call are wrapped as calls that parse
 /// (`FINAL last(x)` is `pondra_final(last(x))`; the rewrite takes the wrapper away, since ONE ROW PER MATCH reads at the
 /// last row, where both agree). Each PATTERN is written as one quoted name that holds its text in hex, because sqlparser
 /// refuses forms standard SQL has (`{- b -}` of more than a symbol, PERMUTE of alternatives); `matcher::read` reads the
-/// text instead. A subquery before a MATCH_RECOGNIZE is written as a CTE in a derived table (`hoists`), so the clause can
-/// read it as a table. A word in a string or a comment is left as it is.
+/// text instead. A word in a string or a comment is left as it is. (A subquery before a MATCH_RECOGNIZE is a hook's: `hoist`.)
 pub fn text(sql: &str) -> Cow<'_, str> {
     if !wanted(sql) {
         return Cow::Borrowed(sql);
@@ -83,9 +97,6 @@ pub fn text(sql: &str) -> Cow<'_, str> {
     let code = crate::text::code_mask(sql);
     let mut edits = calls(sql, &code);
     edits.extend(patterns(sql, &code));
-    if crate::once::emit_final(sql).is_none() {
-        edits.extend(hoists(sql, &code)); // (an EMIT FINAL view's subquery stays as it is: `write` refuses it, with its words)
-    }
     if edits.is_empty() {
         return Cow::Borrowed(sql);
     }
@@ -94,7 +105,7 @@ pub fn text(sql: &str) -> Cow<'_, str> {
     let mut last = 0;
     for (start, end, new) in edits {
         if start < last {
-            continue; // inside an edit already made: a FINAL call in a PATTERN is read as the pattern, a clause in a hoisted subquery as its own text
+            continue; // inside an edit already made: a FINAL call in a PATTERN is read as the pattern
         }
         out.push_str(&sql[last..start]);
         out.push_str(&new);
@@ -119,7 +130,7 @@ pub fn refused(sql: &str) -> Result<()> {
         return Err(coded("0A000", "MATCH_RECOGNIZE: SUBSET isn't supported yet: write a measure per symbol, as LAST(b.price) and LAST(c.price), or one symbol whose DEFINE ORs the two conditions"));
     }
     if VIEW.is_match(sql) && crate::once::emit_final(sql).is_none() {
-        let what = if !hoists(sql, &code).is_empty() {
+        let what = if hoistable(sql, &code) {
             "subquery"
         } else if reads_cte(sql, &code) {
             "CTE"
@@ -147,7 +158,7 @@ fn reads_cte(sql: &str, code: &[bool]) -> bool {
 
 /// The reverse of `text`, for showing a stored view as it was written: each `PATTERN ("__mr_pattern_<hex>")` reads
 /// `PATTERN (<text>)`, with its WITHIN after the `)` when the name carries one, and each `pondra_final(…)` and
-/// `pondra_running(…)` reads `FINAL …` and `RUNNING …`. A subquery written as a CTE for a clause (`hoists`) reads as the
+/// `pondra_running(…)` reads `FINAL …` and `RUNNING …`. A subquery written as a CTE for a clause (`hoist`) reads as the
 /// subquery it was, with the text between it and the clause as written. A name written before WITHIN reads as it did.
 /// Text with none of these is borrowed.
 pub fn shown(sql: &str) -> Cow<'_, str> {
@@ -276,34 +287,76 @@ fn patterns(sql: &str, code: &[bool]) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Each subquery that a MATCH_RECOGNIZE reads, written as a CTE in a derived table: `(<inner>)<between>MATCH_RECOGNIZE
-/// (<clause>)` becomes `(WITH __mr_input AS (<inner>) SELECT * FROM __mr_input<between>MATCH_RECOGNIZE (<clause>))`. sqlparser
-/// reads the clause only after a table's name, and a CTE is one, so the clause reads the subquery as it reads a table. Each
-/// part is written by `text` on its own, so the clauses inside it are written too; this edit covers them, and `text` skips
-/// their edits. A `(` that opens a parenthesised join is not a subquery, so it is left for the parser to refuse. `text` does
-/// not call this for an EMIT FINAL view, whose subquery `write` refuses with its own words.
-fn hoists(sql: &str, code: &[bool]) -> Vec<(usize, usize, String)> {
+/// Whether a subquery stands before a MATCH_RECOGNIZE in `sql`, `(SELECT …) [AS] [x] MATCH_RECOGNIZE (…)`, which `hoist`
+/// reads as a CTE: a materialized view over one is refused (`refused`).
+fn hoistable(sql: &str, code: &[bool]) -> bool {
     static CLAUSE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\)(\s+(?:as\s+)?(?:[a-z_][a-z0-9_]*\s+)?)match_recognize\b").expect("a regex"));
-    let mut out = vec![];
-    for c in CLAUSE.captures_iter(sql) {
-        let whole = c.get(0).expect("a whole match");
-        let between = c.get(1).expect("the text between");
-        let close = whole.start();
-        if !code[close] {
-            continue;
-        }
-        let Some(open) = open_of(sql, code, close) else { continue };
-        if !is_query(sql, code, open) {
-            continue;
-        }
-        let Some(clause_open) = (whole.end()..sql.len()).find(|&i| code[i] && sql.as_bytes()[i] == b'(') else { continue };
-        let Some(clause_close) = crate::text::close_of(sql, code, clause_open) else { continue };
-        let inner = text(&sql[open + 1..close]);
-        let clause = text(&sql[between.end()..=clause_close]);
-        out.push((open, clause_close + 1, format!("(WITH __mr_input AS ({inner}) SELECT * FROM __mr_input{}{clause})", between.as_str())));
+    CLAUSE.captures_iter(sql).any(|c| {
+        let close = c.get(0).expect("a whole match").start();
+        code[close] && open_of(sql, code, close).is_some_and(|open| is_query(sql, code, open))
+    })
+}
+
+/// A subquery before a MATCH_RECOGNIZE, `(SELECT …) [AS] [x] MATCH_RECOGNIZE (…)`, read as a CTE in a derived table,
+/// `(WITH __mr_input AS (SELECT …) SELECT * FROM __mr_input [AS] [x] MATCH_RECOGNIZE (…))`, so the clause reads it as a
+/// table: sqlparser takes MATCH_RECOGNIZE after a table's name only. A hook of the fallback dialect, from the statement's
+/// tokens (`dialect::spliced`); a subquery in the subquery is read when the statement is read again. An EMIT FINAL view's
+/// stays as it is: `write` refuses it, in its words.
+fn hoist(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    let r = Rest::of(p);
+    let n = r.len();
+    let view = r.is(0, Keyword::CREATE) && (r.is(1, Keyword::MATERIALIZED) || r.is(1, Keyword::OR) && r.is(2, Keyword::REPLACE) && r.is(3, Keyword::MATERIALIZED));
+    if view && n >= 2 && r.named(n - 2, "emit") && r.is(n - 1, Keyword::FINAL) {
+        return None;
     }
-    out
+    let bracket = |from: usize, step: fn(usize) -> Option<usize>, into: Token, out: Token| {
+        let (mut depth, mut k) = (0, from);
+        loop {
+            match r.token(k) {
+                t if *t == into => depth += 1,
+                t if *t == out => depth -= 1,
+                Token::EOF => return None,
+                _ => {}
+            }
+            if depth == 0 {
+                return Some(k);
+            }
+            k = step(k)?;
+        }
+    };
+    let opening = |close: usize| bracket(close, |k| k.checked_sub(1), Token::RParen, Token::LParen);
+    let closing = |open: usize| bracket(open, |k| Some(k + 1), Token::LParen, Token::RParen);
+    // (a query's `(`: SELECT, WITH or VALUES after it, or another `(` that is one, as `((SELECT 1) UNION (SELECT 2))`)
+    let query = |mut open: usize| loop {
+        match r.token(open + 1) {
+            Token::LParen => open += 1,
+            _ => return r.is(open + 1, Keyword::SELECT) || r.is(open + 1, Keyword::WITH) || r.is(open + 1, Keyword::VALUES),
+        }
+    };
+    let alias = |k: usize| matches!(r.token(k), Token::Word(w) if w.quote_style.is_none() && w.keyword != Keyword::AS);
+    let mut edits = Vec::new();
+    for m in (1..n).filter(|&m| r.is(m, Keyword::MATCH_RECOGNIZE) && matches!(r.token(m + 1), Token::LParen)) {
+        // (the subquery's `)`, then nothing, an alias, or AS and an alias)
+        let close = match () {
+            _ if matches!(r.token(m - 1), Token::RParen) => m - 1,
+            _ if m >= 2 && alias(m - 1) && matches!(r.token(m - 2), Token::RParen) => m - 2,
+            _ if m >= 3 && alias(m - 1) && r.is(m - 2, Keyword::AS) && matches!(r.token(m - 3), Token::RParen) => m - 3,
+            _ => continue,
+        };
+        let (Some(open), Some(clause)) = (opening(close), closing(m + 1)) else { continue };
+        if !query(open) {
+            continue;
+        }
+        edits.push(r.splice(open, clause + 1, vec![
+            Piece::Text("(WITH __mr_input AS (".into()),
+            Piece::Same(open + 1, close),
+            Piece::Text(") SELECT * FROM __mr_input".into()),
+            Piece::Same(close + 1, clause + 1),
+            Piece::Text(")".into()),
+        ]));
+    }
+    spliced(d, p, edits)
 }
 
 /// Whether the `(` at `open` opens a query: its content starts (past spaces and comments) with SELECT, WITH or VALUES, or
