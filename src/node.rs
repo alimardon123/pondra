@@ -3456,6 +3456,25 @@ mod tests {
         emit_until(app, node, "SELECT count(*) AS c FROM per1", "3").await;
     }
 
+    /// A view that ends in EMIT FINAL takes the forms only a parse hook reads, as any view does: a column's inline settings
+    /// (`front::expand_front` hands it to `write` as written, which reads it without those words).
+    #[tokio::test]
+    async fn an_emit_final_view_takes_a_columns_inline_settings() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::format::require(&app.lake, crate::format::LISTS, "a view's label").await.unwrap(); // (a label is a table's meaning: format 6)
+            run_sql(&app, &node, "CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW per1 WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n WITH (label = 'Count') FROM clicks GROUP BY 1, 2 EMIT FINAL").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO clicks VALUES ('a', '2026-01-01 10:00:10'), ('b', '2026-01-01 10:00:20'), ('a', '2026-01-01 10:01:05'), ('c', '2026-01-01 10:02:30')").await.unwrap();
+            emit_until(&app, &node, "SELECT count(*) AS c FROM per1", "3").await;
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("per1")).await.unwrap().unwrap();
+            assert!(meta.output_about("n").is_some_and(|a| a.get("label") == Some(&serde_json::json!("Count"))), "its label");
+            marks.abort();
+        })
+        .await
+    }
+
     /// 12-09 audit H1: a replace refused by its topic's trial (its options, its columns, its key facts or its inline settings)
     /// leaves the materialized view it replaces as it was: the trial is made before the drop, a topic's too.
     #[tokio::test]
