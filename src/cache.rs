@@ -226,18 +226,26 @@ struct Outside {
     ranges: ByteLru<String, Entry>,                          // store|location|version|range -> bytes
 }
 
-static OUTSIDE: std::sync::LazyLock<Arc<Mutex<Outside>>> = std::sync::LazyLock::new(|| {
+static OUTSIDE: std::sync::LazyLock<Arc<OutsideCell>> = std::sync::LazyLock::new(|| {
     let seen = lru::LruCache::new(std::num::NonZeroUsize::new(100_000).expect("nonzero"));
-    Arc::new(Mutex::new(Outside { seen, ranges: ByteLru::new(files_cache_bytes()) }))
+    Arc::new(OutsideCell(Mutex::new(Outside { seen, ranges: ByteLru::new(files_cache_bytes()) })))
 });
 
 /// The ranges of files outside the lakes, as the node's line counts them (`cache_bytes{cache="files"}`, 11-07 audit M4).
 pub fn outside() -> Arc<dyn Charged> { OUTSIDE.clone() }
 
-impl Charged for Mutex<Outside> {
+/// `Outside` under its `Mutex`, newtyped so the line's charge (base's `Charged`) can be implemented for it: the orphan rule.
+struct OutsideCell(Mutex<Outside>);
+
+impl std::ops::Deref for OutsideCell {
+    type Target = Mutex<Outside>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl Charged for OutsideCell {
     fn held(&self) -> usize { self.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ranges.bytes() }
 
-    fn give_back(&self, bytes: usize) -> usize { crate::ledger::give_back_from(self, |o| &mut o.ranges, bytes) }
+    fn give_back(&self, bytes: usize) -> usize { crate::ledger::give_back_from(&self.0, |o| &mut o.ranges, bytes) }
 
     fn gives_back(&self) -> bool { true }
 

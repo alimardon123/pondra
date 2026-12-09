@@ -808,6 +808,53 @@ pub fn typed(v: &Value) -> Option<datafusion::scalar::ScalarValue> {
     }
 }
 
+/// Row `at` of `row` as a request's parameters, by position (`$1` is its first column, whatever its name: ADBC names them
+/// `0`, `1`, …), each value the JSON a client sends `POST /sql` for it, so it is bound as that one is, the one way (`typed`
+/// where it binds typed, else into the text: `bind_as`). A boolean, a number and a string are JSON's own; a NaN or an
+/// infinity (JSON has none), a date, a time, a decimal, bytes, an interval or a list is `{"sql": …}`, the literal
+/// DataFusion writes for it, bound into the text: a duration as its interval, a Date64 as its date (written `DATETIME`
+/// else), and a zoned timestamp cast to TIMESTAMPTZ (DataFusion writes its offset, then a cast to TIMESTAMP, which would
+/// drop it). One with no literal (a struct, a map) is refused as every door refuses a value it can't bind (`unbound`).
+#[cfg(feature = "doors")]
+pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Value>> {
+    use datafusion::arrow::datatypes::{DataType as T, IntervalUnit};
+    use datafusion::scalar::ScalarValue as S;
+    let mut out = HashMap::new();
+    for (i, column) in row.columns().iter().enumerate() {
+        let column = match column.data_type() {
+            T::Duration(_) => datafusion::arrow::compute::cast(column, &T::Interval(IntervalUnit::MonthDayNano))?,
+            T::Date64 => datafusion::arrow::compute::cast(column, &T::Date32)?,
+            _ => column.clone(),
+        };
+        let (name, v) = ((i + 1).to_string(), S::try_from_array(&column, at)?);
+        let value = match &v {
+            v if v.is_null() => Value::Null,
+            S::Boolean(Some(b)) => Value::Bool(*b),
+            S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s)) => Value::String(s.clone()),
+            v if v.data_type().is_integer() => serde_json::from_str::<Value>(&v.to_string())?,
+            v if v.data_type().is_floating() => match v.to_string().parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+                Some(n) => Value::Number(n),
+                None => j!({"sql": format!("CAST('{}' AS DOUBLE)", v.to_string().to_lowercase())}),
+            },
+            v => match datafusion::sql::unparser::expr_to_sql(&datafusion::logical_expr::lit(v.clone())) {
+                Ok(sql) => {
+                    let one = match v.data_type() {
+                        T::List(f) | T::LargeList(f) | T::FixedSizeList(f, _) => f.data_type().clone(),
+                        t => t,
+                    };
+                    match one {
+                        T::Timestamp(_, Some(_)) => j!({"sql": sql.to_string().replace(" AS TIMESTAMP)", " AS TIMESTAMPTZ)")}),
+                        _ => j!({"sql": sql.to_string()}),
+                    }
+                }
+                Err(_) => return Err(unbound(&[format!("${name}")], Some(format!("a {} has no literal to bind it by: send it as text, and cast it in the statement", v.data_type())))),
+            },
+        };
+        out.insert(name, value);
+    }
+    Ok(out)
+}
+
 /// Whether each placeholder of `sql` (`$1`, `$name`) stands where its value bound typed answers as it does bound into the
 /// text: an operand of a comparison, a BETWEEN, an IN list or a LIKE with no ESCAPE (the front reads that one's pattern,
 /// `friendly::like_escape`), in parentheses or not. Never one in a select list (text binding names its column as written,
@@ -1912,6 +1959,39 @@ mod tests {
         assert_eq!(crate::codes::of(&bad), "22P02");
         assert!(bad.to_string().starts_with("$x: "), "{bad}");
         assert_eq!(unbound(&["$1".into()], None).to_string(), "no value for $1 (give it one)", "a request's own, never declared");
+    }
+
+    /// A row of Arrow values (a Flight SQL client's, bound to a prepared statement) is the JSON a client sends `POST /sql`
+    /// for each value, by position, so each binds the one way a request's parameters bind (`typed`, or into the text): an
+    /// Int32 3 is the literal 3, an Int64. A value JSON has no word for is the literal DataFusion writes for it (a zoned
+    /// timestamp's as a TIMESTAMPTZ, keeping its offset); one with none is refused in every door's words (22P02).
+    #[cfg(feature = "doors")]
+    #[test]
+    fn a_row_of_arrow_values_binds_as_the_json_a_client_sends_for_it() {
+        use datafusion::arrow::array::{self as a, ArrayRef};
+        use datafusion::arrow::datatypes::DataType as T;
+        let one = |column: ArrayRef| arrow_params(&RecordBatch::try_from_iter([("0", column)]).unwrap(), 0).map(|p| p["1"].clone());
+        assert_eq!(one(Arc::new(a::Int32Array::from(vec![3]))).unwrap(), j!(3));
+        assert_eq!(typed(&one(Arc::new(a::Int32Array::from(vec![3]))).unwrap()), Some(datafusion::scalar::ScalarValue::Int64(Some(3))));
+        assert_eq!(one(Arc::new(a::Float64Array::from(vec![1.5]))).unwrap(), j!(1.5));
+        assert_eq!(one(Arc::new(a::Float32Array::from(vec![0.1]))).unwrap(), j!(0.1), "as written, not 0.10000000149011612");
+        assert_eq!(one(Arc::new(a::Float64Array::from(vec![f64::NAN]))).unwrap(), j!({"sql": "CAST('nan' AS DOUBLE)"}));
+        assert_eq!(one(Arc::new(a::StringArray::from(vec!["it's"]))).unwrap(), j!("it's"));
+        assert_eq!(one(Arc::new(a::BooleanArray::from(vec![true]))).unwrap(), j!(true));
+        assert_eq!(one(Arc::new(a::Int32Array::from(vec![None]))).unwrap(), j!(null));
+        assert_eq!(one(Arc::new(a::Date32Array::from(vec![20795]))).unwrap(), j!({"sql": "CAST('2026-12-08' AS DATE)"}));
+        assert_eq!(one(Arc::new(a::TimestampMicrosecondArray::from(vec![1_790_071_200_000_000]))).unwrap(), j!({"sql": "CAST('2026-09-22 10:00:00' AS TIMESTAMP)"}));
+        assert_eq!(one(Arc::new(a::Decimal128Array::from(vec![1230]).with_precision_and_scale(10, 2).unwrap())).unwrap(), j!({"sql": "12.30"}));
+        let zoned = a::TimestampMicrosecondArray::from(vec![1_790_071_200_000_000]).with_timezone("+02:00");
+        assert_eq!(one(Arc::new(zoned)).unwrap(), j!({"sql": "CAST('2026-09-22T12:00:00+02:00' AS TIMESTAMPTZ)"}), "its offset kept");
+        assert_eq!(one(Arc::new(a::DurationMicrosecondArray::from(vec![5_400_000_000]))).unwrap(), j!({"sql": "INTERVAL '1 HOURS 30 MINS'"}));
+        assert_eq!(one(Arc::new(a::Date64Array::from(vec![1_796_688_000_000]))).unwrap(), j!({"sql": "CAST('2026-12-08' AS DATE)"}));
+        let fields = datafusion::arrow::datatypes::Fields::from(vec![datafusion::arrow::datatypes::Field::new("a", T::Int32, false)]);
+        let Err(none) = one(Arc::new(a::StructArray::new(fields, vec![Arc::new(a::Int32Array::from(vec![1])) as ArrayRef], None))) else { panic!("a struct bound") };
+        assert_eq!(crate::codes::of(&none), "22P02");
+        assert!(none.to_string().starts_with("$1: "), "{none}");
+        let two = RecordBatch::try_from_iter([("x", Arc::new(a::Int64Array::from(vec![1])) as ArrayRef), ("y", Arc::new(a::StringArray::from(vec!["b"])) as ArrayRef)]).unwrap();
+        assert_eq!(arrow_params(&two, 0).unwrap(), HashMap::from([("1".to_string(), j!(1)), ("2".to_string(), j!("b"))]), "by position, not by name");
     }
 
     /// A session's search path is written in by the door (`path::door`), and the door keeps its print's parse, so the

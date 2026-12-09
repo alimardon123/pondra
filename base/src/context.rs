@@ -18,7 +18,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 /// A text's parse, as `Parser::parse_sql` gives it (`parsed::generic`).
-pub(crate) type Parsed = Arc<Result<Vec<Statement>, ParserError>>;
+pub type Parsed = Arc<Result<Vec<Statement>, ParserError>>;
 /// A text's tokens, None where the tokenizer refuses it (`text::tokens`).
 pub(crate) type Tokened = Option<Arc<crate::text::Tokens>>;
 
@@ -39,7 +39,7 @@ tokio::task_local! {
 /// reader after the front needs one. For places (local-cloud C1, design only): each object it reads or writes with its
 /// place and the version read there, and the places the request has passed.
 #[derive(Default)]
-pub(crate) struct Context {
+pub struct Context {
     /// The statement it runs inside (a script's or a procedure's statement inside the request that sent it): what that one
     /// read, this one finds too, and what this one reads stays its own. A one-statement request run as a script reads its
     /// text once, not once at its door and again as the script's statement.
@@ -58,7 +58,7 @@ pub(crate) type Handed = Arc<dyn std::any::Any + Send + Sync>;
 
 impl Context {
     /// A context for a statement about to run, on its own (a prepared statement's).
-    pub(crate) fn new() -> Arc<Context> { Arc::default() }
+    pub fn new() -> Arc<Context> { Arc::default() }
 
     /// A context for a statement about to run inside the one running here, if any (`scope`).
     fn within_current() -> Arc<Context> { Arc::new(Context { within: current(), ..Default::default() }) }
@@ -69,15 +69,15 @@ impl Context {
 
 /// `go`, run as one statement: what it reads, it reads in a context of its own (a statement inside it, a script's or a
 /// procedure's, in its own again).
-pub(crate) fn scope<F: Future>(go: F) -> impl Future<Output = F::Output> { THIS.scope(Context::within_current(), go) }
+pub fn scope<F: Future>(go: F) -> impl Future<Output = F::Output> { THIS.scope(Context::within_current(), go) }
 
 /// `go` run in `context`: a statement's, made before (a prepared statement's, for each message that works on it), or the
 /// one running here (`current`), for a task it hands work to.
-pub(crate) fn carried<F: Future>(context: Arc<Context>, go: F) -> impl Future<Output = F::Output> { THIS.scope(context, go) }
+pub fn carried<F: Future>(context: Arc<Context>, go: F) -> impl Future<Output = F::Output> { THIS.scope(context, go) }
 
 /// `f` run as one statement, for a caller that isn't async (a test's look at a text).
-#[cfg(test)]
-pub(crate) fn sync_scope<R>(f: impl FnOnce() -> R) -> R { THIS.sync_scope(Context::within_current(), f) }
+#[cfg(any(test, feature = "testing"))]
+pub fn sync_scope<R>(f: impl FnOnce() -> R) -> R { THIS.sync_scope(Context::within_current(), f) }
 
 /// The context of the statement this task runs, if one does.
 pub(crate) fn current() -> Option<Arc<Context>> { THIS.try_with(Arc::clone).ok() }
@@ -100,7 +100,7 @@ pub(crate) fn tokens(sql: &str, make: impl FnOnce(&str) -> Tokened) -> Tokened {
 }
 
 /// `sql`'s parse when the running statement made one (`parse`, `keep`), and None when it didn't: nothing is parsed here.
-pub(crate) fn already(sql: &str) -> Option<Parsed> {
+pub fn already(sql: &str) -> Option<Parsed> {
     THIS.try_with(|c| found(c, |c| &c.parses, sql)).ok().flatten()
 }
 
@@ -118,7 +118,7 @@ fn found<T: Clone>(context: &Context, ring: impl Fn(&Context) -> &Ring<T>, sql: 
 
 /// `thing` kept in the running statement's context under a new id, for its plan to find (`handed`): None where no statement
 /// runs, as nothing would keep it.
-pub(crate) fn hand(thing: Handed) -> Option<String> {
+pub fn hand(thing: Handed) -> Option<String> {
     let c = current()?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     c.handed.lock().unwrap_or_else(|e| e.into_inner()).push((id.clone(), thing));
@@ -126,7 +126,7 @@ pub(crate) fn hand(thing: Handed) -> Option<String> {
 }
 
 /// What the front handed under `id` in the running statement or one it runs inside (`hand`).
-pub(crate) fn handed(id: &str) -> Option<Handed> {
+pub fn handed(id: &str) -> Option<Handed> {
     let c = current()?;
     let found = c.chain().find_map(|c| c.handed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(i, _)| i == id).map(|(_, t)| t.clone()));
     found

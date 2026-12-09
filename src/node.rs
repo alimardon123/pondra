@@ -1642,6 +1642,124 @@ mod tests {
         .await
     }
 
+    /// G1c: the join rule against a whole run: seeded random writes to both sides of an inner join keep a GROUP BY view of the
+    /// join and a row view of it equal to their queries after every write and tiering round, and neither is ever worked out
+    /// whole (in `cargo test`; tools/random_views.py checks the same shapes against a node, with more of them).
+    #[tokio::test]
+    async fn the_join_rule_equals_a_whole_run() {
+        fn next(x: &mut u64) -> u64 {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            *x
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE o (id BIGINT, g VARCHAR, v BIGINT)".into()).await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)".into()).await;
+            run("INSERT INTO o VALUES (1,'a',1),(2,'b',2),(3,'c',3),(4,'a',4)".into()).await; // (rows the views fill from)
+            run("INSERT INTO m VALUES ('a','p'),('b','q'),('c','r')".into()).await;
+            // (name, the columns compared, their ORDER BY, the query)
+            let views = [
+                ("jn", "who, n, s, hi", "who", "SELECT m.who, count(*) AS n, sum(o.v) AS s, max(o.v) AS hi FROM o JOIN m ON o.g = m.g GROUP BY m.who"),
+                ("jr", "id, v, who", "id, v, who", "SELECT o.id, o.v, m.who FROM o JOIN m ON o.g = m.g"),
+            ];
+            for (name, _, _, sql) in &views {
+                run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.inline() && !v.looks_up.is_empty(), "{name}: kept from each write, following the tables it joins");
+            }
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+            let gs = ["a", "b", "c", "d"];
+            let mgs = ["a", "b", "c", "d", "e"]; // (`e` matches nothing)
+            let whos = ["p", "q", "r"];
+            let mut counter: u64 = 5; // (the next unused id)
+            for i in 0..200 {
+                let sql = match next(&mut x) % 7 {
+                    0 => {
+                        let n = 1 + next(&mut x) % 3;
+                        let mut vals = vec![];
+                        for _ in 0..n {
+                            let g = gs[next(&mut x) as usize % gs.len()];
+                            let v = next(&mut x) % 10;
+                            vals.push(format!("({counter}, '{g}', {v})"));
+                            counter += 1;
+                        }
+                        format!("INSERT INTO o VALUES {}", vals.join(", "))
+                    }
+                    1 => {
+                        let g = mgs[next(&mut x) as usize % mgs.len()];
+                        let who = whos[next(&mut x) as usize % whos.len()];
+                        format!("INSERT INTO m VALUES ('{g}', '{who}')")
+                    }
+                    2 => {
+                        let id = 1 + next(&mut x) % (counter - 1);
+                        let g = gs[next(&mut x) as usize % gs.len()];
+                        format!("UPDATE o SET g = '{g}' WHERE id = {id}")
+                    }
+                    3 => {
+                        let v = next(&mut x) % 10;
+                        let g = gs[next(&mut x) as usize % gs.len()];
+                        format!("UPDATE o SET v = {v} WHERE g = '{g}'")
+                    }
+                    4 => {
+                        let who = whos[next(&mut x) as usize % whos.len()];
+                        let g = mgs[next(&mut x) as usize % mgs.len()];
+                        format!("UPDATE m SET who = '{who}' WHERE g = '{g}'")
+                    }
+                    5 => {
+                        let id = 1 + next(&mut x) % (counter - 1);
+                        format!("DELETE FROM o WHERE id = {id}")
+                    }
+                    _ => {
+                        let g = mgs[next(&mut x) as usize % mgs.len()];
+                        let who = whos[next(&mut x) as usize % whos.len()];
+                        format!("DELETE FROM m WHERE g = '{g}' AND who = '{who}'")
+                    }
+                };
+                run(sql.clone()).await;
+                let mut checks = vec![format!("after step {i}: {sql}")];
+                if (i + 1) % 50 == 0 {
+                    app.tier_all(0).await.unwrap();
+                    checks.push(format!("tier after step {i}"));
+                }
+                for at in &checks {
+                    for (name, cols, order, query) in &views {
+                        assert_eq!(rows(format!("SELECT {cols} FROM {name} ORDER BY {order}")).await, rows(format!("SELECT * FROM ({query}) ORDER BY {order}")).await, "{name}, {at}");
+                    }
+                }
+            }
+            // (each write's touched groups or rows worked out, never the whole view: `rerun::shape`, `plain_joins`)
+            let whole = crate::rerun::WHOLE.lock().unwrap().clone();
+            for name in ["jn", "jr"] {
+                assert!(!whole.contains(&format!("{}/{name}", lake.url)), "{name} was worked out whole: {whole:?}");
+            }
+            for name in ["jn", "jr"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M10a: a materialized view with a key and no SCD type (type 1, the default) keeps each key's newest row of its query:
     /// by `sequence_by` (a late row stays behind), else by the commit that changed it; a key whose newest row `delete_when`
     /// holds for is gone; over a join too. After every write each equals its query ranked so; while rows are only added the

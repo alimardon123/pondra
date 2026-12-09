@@ -31,8 +31,10 @@ PLATFORMS = {
 
 
 def version():
+    """The first `version = "…"` line of Cargo.toml: the workspace's (`[workspace.package]`), which the root crate and
+    pondra-base take as `version.workspace = true`."""
     for line in open(os.path.join(ROOT, "Cargo.toml")):
-        if line.startswith("version"):
+        if line.startswith('version = "'):
             return line.split('"')[1]
 
 

@@ -36,14 +36,14 @@ pub fn wall_us() -> u64 {
 
 /// How far paused time has run past the machine's own: what its sleeps skipped, less the time they took. Tokio's clock
 /// is read first, so time that isn't paused is never ahead (it reads no later than std's read after it).
-#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "sim")))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing", feature = "sim")))]
 fn ahead() -> std::time::Duration {
     let paused = Instant::now().into_std();
     paused.saturating_duration_since(std::time::Instant::now())
 }
 
 /// (a release build pauses no time)
-#[cfg(all(not(target_arch = "wasm32"), not(any(test, feature = "sim"))))]
+#[cfg(all(not(target_arch = "wasm32"), not(any(test, feature = "testing", feature = "sim"))))]
 fn ahead() -> std::time::Duration {
     std::time::Duration::ZERO
 }
