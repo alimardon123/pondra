@@ -1152,6 +1152,9 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // (the tables it joins: their INSERTs carried out as changes, under the lake's lock; a keyed table it follows: its changes
     // carried out on the leader, which hands the view the rows they replace)
     let keyed = matches!(crate::rerun::unfollow(&src), Some(crate::rerun::Unfollow::Keyed)) && upstream.is_none();
+    if keyed && !src.taken_back {
+        crate::format::require(lake, crate::format::TAKEN_BACK, "a view of a keyed table kept from each change").await?;
+    }
     let flagged: std::collections::BTreeSet<&String> = looks_up.iter().chain(keyed.then_some(&source)).collect();
     for t in flagged {
         let mut m: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;

@@ -1793,6 +1793,12 @@ mod tests {
                 ("kr", "id, g, w", "SELECT id, g, v * 2 AS w FROM kt WHERE v > 2"),
                 ("kc", "id, w", "SELECT id, w + 1 AS w FROM kr WHERE g <> 'r'"),
             ];
+            // (a node from before would drop kt's flag as it writes kt's entry again: the first such view waits for every node to know it)
+            crate::format::as_if_a_node_knew(&lake, crate::format::TAKEN_BACK - 1);
+            let e = run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW kg AS {}", views[0].2)).await.unwrap_err();
+            assert!(format!("{e:#}").contains(&format!("format {}", crate::format::TAKEN_BACK)), "{e:#}");
+            assert!(lake.cat.get::<crate::views::View>(&crate::views::view_key("kg")).await.unwrap().is_none(), "refused whole");
+            crate::format::as_if_a_node_knew(&lake, crate::format::TAKEN_BACK);
             for (name, _, sql) in &views {
                 run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
                 let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
@@ -1807,6 +1813,7 @@ mod tests {
                 async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap().taken_back }
             };
             assert!(flagged("kt").await, "kt's changes go to the leader, which hands its views the rows they replace");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::TAKEN_BACK);
             let steps = [
                 "INSERT INTO kt VALUES (6, 'q', 6)",
                 "DELETE FROM kt WHERE id = 1",

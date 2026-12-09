@@ -924,7 +924,7 @@ pub struct TableMeta {
     /// A keyed table that views kept from each change follow (`views::made`): its UPDATE, DELETE and upserts are carried out
     /// on the leader, which hands those views the rows each replaces (`write::changes_in`, `change::appends`,
     /// `log::Append::followed`), and refuses a node's change that carries none (`log::Part::replaces`). Plain INSERTs and
-    /// loaders' rows go as before.
+    /// loaders' rows go as before. Set only once the lake is at `format::TAKEN_BACK`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken_back: bool,
     /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
