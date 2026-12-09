@@ -260,6 +260,7 @@ impl Node {
         let store = store::counted(store::open_store(&dir, Some(&here.reaches))?.1, &here.metrics); // (its terms, marks and members' requests the node's: `Counted`)
         let tr = |what: &str| here.trace(what); // (timed from this start: `NodeState::trace`)
         let addr = advertise.unwrap_or_else(|| listen.clone()); // (how others reach it: its cluster name)
+        crate::tls::advertised(&addr); // (where a renewal of the certificate it shows must name too)
         if let Some(at) = dir.strip_prefix("pondra://") {
             // (a lake whose node is away, or not up yet: wait for it, as a follower waits for its leader; a guest waits 10 s at most)
             let at = at.trim_end_matches('/');
