@@ -5,7 +5,10 @@ gold) — each run on a fresh lake, the same producers for the same time. Report
 append latency (an acknowledged append has every stage committed with it), and whether every stage
 equals its query over the source at the moment the producers stop: no waiting, no lag.
 
-  flow.py [--bin target/release/pondra] [--secs 15] [--producers 4] [--batch 1000]
+  flow.py [--bin target/release/pondra] [--secs 15] [--producers 4] [--batch 1000] [--keyed 100000]
+
+--keyed N: events is keyed (id BIGINT PRIMARY KEY), the producers upsert ids drawn from N (a batch replaces rows, a key may come
+twice in one), and the one stage is a GROUP BY view of it, which takes back the rows each batch replaces (keyed views B3).
 """
 import argparse, json, os, random, shutil, statistics, subprocess, sys, tempfile, threading, time, urllib.request
 
@@ -16,6 +19,7 @@ ap.add_argument("--secs", type=int, default=15)
 ap.add_argument("--producers", type=int, default=4)
 ap.add_argument("--batch", type=int, default=1000)
 ap.add_argument("--port", type=int, default=9640)
+ap.add_argument("--keyed", type=int, default=0)
 A = ap.parse_args()
 
 STAGES = [
@@ -32,6 +36,9 @@ WANT = {  # (each stage, and its query over events)
              "SELECT count(*) AS g, sum(n) AS n, sum(t) AS t FROM (SELECT region, user_id, count(*) AS n, sum(amount) AS t FROM events WHERE kind <> 'test' AND amount > 0 GROUP BY region, user_id)"),
     "platinum": ("SELECT region, n, total FROM platinum ORDER BY region", "SELECT region, count(*) AS n, sum(amount) AS total FROM events WHERE kind <> 'test' AND amount > 0 GROUP BY region ORDER BY region"),
 }
+if A.keyed:
+    STAGES = [("by_region", "CREATE MATERIALIZED VIEW by_region AS SELECT region, count(*) AS n, sum(amount) AS total FROM events GROUP BY region")]
+    WANT = {"by_region": ("SELECT region, n, total FROM by_region ORDER BY region", "SELECT region, count(*) AS n, sum(amount) AS total FROM events GROUP BY region ORDER BY region")}
 
 
 def run(stages):
@@ -47,7 +54,7 @@ def run(stages):
                 break
             except Exception:
                 time.sleep(0.1)
-        q("CREATE TABLE events (id BIGINT, user_id VARCHAR, region VARCHAR, amount BIGINT, kind VARCHAR)")
+        q(f"CREATE TABLE events (id BIGINT{' PRIMARY KEY' if A.keyed else ''}, user_id VARCHAR, region VARCHAR, amount BIGINT, kind VARCHAR)")
         for _, sql in STAGES[:stages]:
             q(sql)
         stop, rows, lat = time.time() + A.secs, [0] * A.producers, [[] for _ in range(A.producers)]
@@ -55,7 +62,7 @@ def run(stages):
             rng, seq = random.Random(k), 0
             while time.time() < stop:
                 seq += 1
-                body = "".join(json.dumps({"id": (k << 40) + seq * A.batch + i, "user_id": None if rng.random() < 0.02 else f"u{rng.randrange(1000)}", "region": f"r{rng.randrange(8)}",
+                body = "".join(json.dumps({"id": rng.randrange(A.keyed) if A.keyed else (k << 40) + seq * A.batch + i, "user_id": None if rng.random() < 0.02 else f"u{rng.randrange(1000)}", "region": f"r{rng.randrange(8)}",
                                            "amount": rng.randrange(-20, 1000), "kind": "test" if rng.random() < 0.05 else "sale"}) + "\n" for i in range(A.batch)).encode()
                 t = time.perf_counter()
                 call(f"/append/events?producer=p{k}&seq={seq}", body)
@@ -80,5 +87,5 @@ out = [run(n) for n in range(len(STAGES) + 1)]
 for r in out:
     print(json.dumps(r), file=sys.stderr)
 base = out[0]["rows_per_s"]
-print(json.dumps({"producers": A.producers, "batch": A.batch, "secs": A.secs, "runs": out, "cost_vs_no_view": [round(1 - r["rows_per_s"] / base, 3) for r in out]}))
+print(json.dumps({"producers": A.producers, "batch": A.batch, "secs": A.secs, "keyed": A.keyed, "runs": out, "cost_vs_no_view": [round(1 - r["rows_per_s"] / base, 3) for r in out]}))
 sys.exit(0 if all(r["every_stage_right_when_acknowledged"] for r in out) else 1)

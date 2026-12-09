@@ -715,7 +715,8 @@ fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
     found
 }
 
-/// An append a loading door queues, for a table with an enforced UNIQUE, or one GROUP BY views join (`Log::queued` calls
+/// An append a loading door queues, for a table with an enforced UNIQUE, one GROUP BY views join, or a keyed table views kept from
+/// each change follow (`log::routed`; `Log::queued` calls
 /// this in place of its own path, which such a table's rows never take, once it has checked the rows). The future answers once the leader has
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
@@ -784,10 +785,22 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
         }
     }
+    // (a keyed table views kept from each change follow: the rows of its batch's keys, looked up once under the lock, which its
+    // rows replace and the views take back, `change::appends`: keyed views B3)
+    let mut old = vec![];
+    if meta.taken_back && !meta.key.is_empty() && batch.num_rows() > 0 {
+        old = crate::txn::replaced_by(lake, table, &meta.logical_ref(), &batch, lake.visible()).await?;
+        if old.iter().any(|b| b.num_rows() > 0) {
+            crate::views::can_follow(lake, table).await?;
+            if let Some(v) = crate::views::filling(lake, table).await? {
+                return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
+            }
+        }
+    }
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)
     let mut pending = match batch.num_rows() {
-        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false }],
-        _ => crate::change::appends(lake, seq, table, &meta, vec![], vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
+        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
+        _ => crate::change::appends(lake, seq, table, &meta, old, vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
     };
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
     table_append.src = src;
