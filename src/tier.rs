@@ -20,25 +20,7 @@ use datafusion::parquet::file::properties::WriterProperties;
 use futures::StreamExt;
 use std::collections::BTreeMap;
 
-/// Rows per table in log segments (after, upto] (`None`: to the end), from segment metadata only.
-pub async fn backlog(lake: &Lake, after: u64, upto: Option<u64>) -> Result<BTreeMap<String, u64>> {
-    waiting(lake, after, upto, |_| None).await
-}
-
-/// `backlog`, each table's from its own mark (`mark`: its `tiered`, the segment its files hold the log to): the rows
-/// still to tier. A table's rows at or below its mark are in its files already, so a table whose mark is above `after`
-/// isn't counted for them; one with no mark counts from `after`.
-pub async fn waiting(lake: &Lake, after: u64, upto: Option<u64>, mark: impl Fn(&str) -> Option<u64>) -> Result<BTreeMap<String, u64>> {
-    let mut rows = BTreeMap::new();
-    let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1));
-    for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
-        let n = key[2..].parse::<u64>()?;
-        for (table, parts) in seg.parts.iter().filter(|(t, _)| mark(t).is_none_or(|m| n > m)) {
-            *rows.entry(table.clone()).or_default() += parts.iter().map(|p| p.2).sum::<u64>();
-        }
-    }
-    Ok(rows)
-}
+pub use crate::log::{backlog, waiting};
 
 /// What the last `LogPass::waiting` pass found, so the next reads only the log after it: an idle table keeps an old mark
 /// (`expire`), and reading the log from the least mark every round read every segment kept since (65,000 records
@@ -1679,7 +1661,7 @@ use crate::answer::storable;
 pub async fn write_file(lake: &Lake, table: &str, batches: &[RecordBatch], keys: &[String]) -> Result<Option<DataFile>> {
     let Some(first) = batches.iter().find(|b| b.num_rows() > 0) else { return Ok(None) };
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    let hot = lake.hot().columns(meta.as_ref().map_or(table, |m| m.folder(table)), &first.schema());
+    let hot = crate::hot::of(lake).columns(meta.as_ref().map_or(table, |m| m.folder(table)), &first.schema());
     let mut file = Encoding::new(meta.as_ref(), first, keys, hot)?;
     let batches = batches.to_vec();
     let file = blocking(move || {
@@ -1821,7 +1803,7 @@ impl Encoding {
         };
         maybe_crash("after_parquet_put", &lake.node);
         if !hot.is_empty() {
-            let cache = lake.hot();
+            let cache = crate::hot::of(lake);
             let (room, held) = (cache.room_for(lake), path.clone());
             blocking(move || Ok(cache.put(&held, &hot, kept, room))).await?;
         }
@@ -1930,7 +1912,7 @@ async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut str
             Some(file) => file,
             None => {
                 // (a file's hot columns are the table's held ones when it is opened)
-                let hot = lake.hot().columns(meta.map_or(table, |m| m.folder(table)), &b.schema());
+                let hot = crate::hot::of(lake).columns(meta.map_or(table, |m| m.folder(table)), &b.schema());
                 Encoding::new(meta, &b, keys, hot)?
             }
         };
@@ -2013,7 +1995,7 @@ pub(crate) fn let_files_go(lake: &Lake, files: Vec<(String, u64)>) {
     if files.is_empty() {
         return;
     }
-    lake.hot().forget(&files);
+    crate::hot::of(lake).forget(&files);
     lake.delete_later(files.into_iter().map(|(p, _)| p).collect());
 }
 
