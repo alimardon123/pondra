@@ -377,7 +377,7 @@ FORMS = {
     "a REAL stays a REAL beside a DECIMAL in coalesce, CASE and UNION": "SELECT typeof(coalesce(CAST(0.1 AS REAL), 1.5)) AS a, CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR) AS b, (SELECT typeof(x) FROM (SELECT CAST(0.1 AS REAL) AS x UNION ALL SELECT 1.5) LIMIT 1) AS c",
     # (a window frame's EXCLUDE, read by `friendly::excluded_frame` and `window_exclude`)
     "window EXCLUDE CURRENT ROW": "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM t ORDER BY id",
-    "window EXCLUDE GROUP, TIES, NO OTHERS": "SELECT id, sum(x) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS a, count(*) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) AS b, first_value(id) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS c, string_agg(g, '') OVER (ORDER BY id ROWS 2 PRECEDING EXCLUDE NO OTHERS) AS d FROM t ORDER BY id",
+    "window EXCLUDE GROUP, TIES, NO OTHERS": "SELECT id, sum(x) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS a, count(*) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) AS b, first_value(id) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS c, sum(id) OVER (ORDER BY id ROWS 2 PRECEDING EXCLUDE NO OTHERS) AS d FROM t ORDER BY id",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -409,6 +409,7 @@ GAPS = {
     "-> and ->> json": ("SELECT '{\"a\": {\"b\": 1}}'::JSON -> '$.a' AS a, '{\"a\": 2}'::JSON ->> 'a' AS b", "2027-06-01", "differs", "JSON written with a space after ':' and ',' as Postgres's jsonb writes it; DuckDB's without"),
     "INTERVAL 3 DAYS plural": ("SELECT DATE '2026-12-01' + INTERVAL 3 DAYS AS a", "2027-06-01", "differs", "a DATE plus days stays a DATE here (friendly's pairs); DuckDB and Postgres make a TIMESTAMP"),
     "VALUES alone": ("VALUES (1, 'a'), (2, 'b')", "2027-06-01", "named", "VALUES' columns are column1, column2 as Postgres names them; DuckDB's col0, col1"),
+    "string_agg over a frame whose start moves": ("SELECT id, string_agg(g, '') OVER (ORDER BY id ROWS 2 PRECEDING) AS d FROM t ORDER BY id", "2027-01-15", "refused", "DataFusion's string_agg can't take a row back out of a frame whose start moves (it has no retract_batch), so it is refused; a frame from UNBOUNDED PRECEDING answers as DuckDB's"),
     "DESCRIBE a NOT NULL column": (["CREATE TABLE dsn (a INTEGER NOT NULL)", "DESCRIBE SELECT a FROM dsn"], "2027-01-15", "differs", "a query's column read from a NOT NULL column says null YES: the table's NOT NULL is a rule its writes keep, not its answer's schema"),
     "PRAGMA table_info": ("PRAGMA table_info('u')", "2027-06-01", "refused", "refused by name, saying DESCRIBE u"),
     "quantile_cont of a DECIMAL": ("SELECT quantile_cont(x, 0.5) AS q FROM t", "2027-06-01", "differs", "a DECIMAL's continuous quantile is a DOUBLE, as Postgres's percentile_cont gives (8.25); DuckDB's keeps the column's scale (8.2)"),
