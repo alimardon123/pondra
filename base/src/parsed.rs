@@ -21,7 +21,21 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
     if sql.len() > LONGEST {
         return Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
     }
-    let parsed = crate::context::parse(sql, |sql| {
+    (*kept_generic(sql)).clone() // (copied outside the lock: another statement's look waits for no copy)
+}
+
+/// Whether GenericDialect refuses `sql`: `generic`'s parse, kept as it keeps it, without a copy of its statements (a
+/// hook's trigger fired, `passes::Wants`).
+pub fn refuses(sql: &str) -> bool {
+    match sql.len() > LONGEST {
+        true => Parser::parse_sql(&GenericDialect {}, sql).is_err(),
+        false => kept_generic(sql).is_err(),
+    }
+}
+
+/// `generic`'s parse of `sql`, kept in the statement's context.
+fn kept_generic(sql: &str) -> Parsed {
+    crate::context::parse(sql, |sql| {
         let parsed = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
         if let (Ok(stmts), true) = (&parsed, checked()) {
             // (a panic: a request's is answered as an error, so a gate's run names the text)
@@ -30,8 +44,7 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
             }
         }
         Arc::new(parsed)
-    });
-    (*parsed).clone() // (copied outside the lock: another statement's look waits for no copy)
+    })
 }
 
 /// A minus before anything printed with a minus first (`- -3`, or `- $x` once -3 is bound to `$x`) with that operand in
@@ -107,25 +120,9 @@ fn statements(sql: &str) -> anyhow::Result<Vec<Statement>> {
     Ok(pondra(sql)?)
 }
 
-/// `sql` as Pondra's SQL: as `read` reads it, and DuckDB's FROM first with clauses after it (`FROM t WHERE …`) as
-/// `SELECT * FROM t WHERE …`; `read`'s error when neither reads it.
-pub fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> {
-    read(sql).or_else(|e| match from_first(sql) {
-        true => {
-            let all = format!("SELECT * {sql}");
-            Parser::parse_sql(&GenericDialect {}, &all).or_else(|_| crate::dialect::parse(&all).0).map_err(|_| e)
-        }
-        false => Err(e),
-    })
-}
-
-/// Whether `sql` begins with FROM (after any comments), which `pondra` reads as `SELECT * FROM …` where `read` can't:
-/// a place in that parse is then one in a longer text (E1, `codes::Places`).
-pub fn from_first(sql: &str) -> bool {
-    static LEADING_FROM: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b").expect("a regex"));
-    LEADING_FROM.is_match(sql)
-}
+/// `sql` as Pondra's SQL: as `read` reads it (DuckDB's FROM first with a WHERE and no SELECT is a hook's,
+/// `friendly::from_first`).
+pub fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> { read(sql) }
 
 /// Where in the text a parse error stood, as sqlparser says it (`at Line: l, Column: c`; the text's end for `found:
 /// EOF`), to compare two errors: (0, 0) when it says nowhere.
