@@ -103,6 +103,7 @@ impl std::fmt::Debug for Split {
 }
 
 /// The lake's own table's files as splits, each whole: its scan reads its files whole (`scan::own`).
+#[cfg(test)]
 pub fn whole(meta: &TableMeta) -> Vec<Split> { meta.files.iter().map(|f| Split { file: f.clone(), range: None }).collect() }
 
 /// The files of a table read through `scan::read` (another engine's, of table format `format`, or a file table's, of
