@@ -2012,9 +2012,11 @@ pub(crate) struct Written {
 }
 
 /// A write to tables a GROUP BY view reads besides its source alone (the tables it joins: M18b): the groups it touches
-/// and those groups' rows after it, as of commit `at`. The groups: the view's `keys` over its query with each written
-/// table read as its written rows (old and new) and every other table as of `at` (another written one with its new rows
-/// too). Right when each output row a write changes holds a written row: inner joins only, no subquery (`rules_of_change::plain_joins`); else
+/// and those groups' rows after it, as of commit `at`. The groups: the view's `keys` over the rows its query gives or
+/// loses as each written table, in turn, goes from its rows as of `at` to its rows after (the tables before it read as
+/// they are after, those after it as of `at`, every other one as of `at`: one table's write each step), the join rule's
+/// (`rules_of_change::delta`, outer joins' NULL-padded rows too). Right for inner and outer joins with no subquery and no
+/// table read on both sides of a join (`rules_of_change::plain_joins`; `delta` says None for the last); else
 /// `whole`: every group the view (`target`) holds as of `at` and every group it would. Their rows: the query
 /// over the tables after the write (each written one as of `at` without its old rows, plus its new ones), cut to those
 /// groups. `carried`: system columns of the view's source that its query carries through (a row view of the tables it
@@ -2045,7 +2047,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             None => a,
         })
     };
-    let mut after = vec![]; // (each written table after the write; as of `at` with its new rows; its old rows and new)
+    let mut after = vec![]; // (each written table: as it is after the write (`kept`), as it was (`was`, as of `at`); its old rows and new)
     for w in writes {
         let schema = columns(w)?;
         // (the table as of `at`, with its system columns: the ids its old rows are matched by)
@@ -2089,9 +2091,9 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
                 then.clone().join_on(ids, JoinType::LeftAnti, on(&by, "__old"))?
             }
         };
-        let both = union(shaped(then.into_unoptimized_plan(), &schema)?, new_plan.clone())?;
+        let was = shaped(then.into_unoptimized_plan(), &schema)?;
         let kept = union(shaped(kept.into_unoptimized_plan(), &schema)?, new_plan)?;
-        after.push((w, schema, kept, both, old, new));
+        after.push((w, schema, kept, was, old, new));
     }
     // (a session for the view's query with tables read as `read` gives them)
     let with = |read: Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)>| {
@@ -2113,31 +2115,41 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     let view = |p: &LogicalPlan| -> Arc<dyn datafusion::catalog::TableProvider> { Arc::new(ViewTable::new(p.clone(), None)) };
     let now = with(after.iter().map(|(w, _, a, ..)| (w.table.clone(), view(a))).collect()).await?;
     // (read off the view's own shape: `now`'s plan holds each written table's rows then and now inlined, a union)
-    let plain = match shape(lake, &sql, &v.source, Some(at), scope).await? {
+    let mut plain = match shape(lake, &sql, &v.source, Some(at), scope).await? {
         Some(p) => crate::rules_of_change::plain_joins(&p, (!carried.is_empty()).then_some(v.source.as_str())),
         None => false,
     };
-    #[cfg(test)]
-    if !plain {
-        WHOLE.lock().unwrap().insert(format!("{}/{target}", lake.url));
-    }
     let mut touched: Vec<RecordBatch> = vec![];
     if plain {
-        for (w, schema, _, _, old, new) in &after {
+        // (each written table in turn: the ones before it as they are now, the ones after it as they were: one table's
+        // write each step, which the join rule takes exactly, `rules_of_change::delta`)
+        let as_of = |i: usize, rows: Arc<dyn datafusion::catalog::TableProvider>| -> Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> {
+            after.iter().enumerate().map(|(j, (o, _, kept, was, ..))| (o.table.clone(), match j.cmp(&i) {
+                std::cmp::Ordering::Equal => rows.clone(),
+                std::cmp::Ordering::Less => view(kept),
+                std::cmp::Ordering::Greater => view(was),
+            })).collect()
+        };
+        for (i, (w, schema, kept, was, old, new)) in after.iter().enumerate() {
             let rows: Vec<RecordBatch> = old.iter().chain(new).map(|b| crate::query::conform(b, schema)).collect::<Result<_>>()?;
             if rows.is_empty() {
                 continue; // (a table read as it was, written by none of these rows: a row view's source, always listed)
             }
-            let mut read: Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> = vec![(w.table.clone(), Arc::new(MemTable::try_new(schema.clone(), vec![rows])?))];
-            read.extend(after.iter().filter(|(o, ..)| o.table != w.table).map(|(o, _, _, both, ..)| (o.table.clone(), view(both))));
-            let mut df = with(read).await?;
-            if !carried.is_empty() && w.table != v.source {
-                let (state, plan) = df.into_parts();
-                df = DataFrame::new(state, crate::rules_of_change::matched_through(plan, &w.table)?.0);
-            }
-            touched.extend(df.select(keys.iter().map(|k| ident(k)).collect::<Vec<_>>())?.distinct()?.collect().await?);
+            let written: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(schema.clone(), vec![rows])?);
+            let (state, plan) = with(as_of(i, written.clone())).await?.into_parts();
+            let Some(plan) = crate::rules_of_change::delta(plan, &w.table, &written, &view(was), &view(kept))? else {
+                plain = false; // (its rows meet themselves: every group, below)
+                touched.clear();
+                break;
+            };
+            touched.extend(DataFrame::new(state, plan).select(keys.iter().map(|k| ident(k)).collect::<Vec<_>>())?.distinct()?.collect().await?);
         }
-    } else {
+    }
+    #[cfg(test)]
+    if !plain {
+        WHOLE.lock().unwrap().insert(format!("{}/{target}", lake.url));
+    }
+    if !plain {
         // (every group: the ones it holds, and the ones its query gives now)
         let named = keys.iter().map(|k| format!("\"{}\"", k.replace('"', "\"\""))).collect::<Vec<_>>().join(", ");
         let held = format!("SELECT {named} FROM {}", crate::write::sql_name(target));
@@ -2350,6 +2362,8 @@ mod tests {
         let asof = crate::asof::as_of("SELECT t.id, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym")?.into_owned();
         assert!(!crate::rules_of_change::plain_joins(&plan(asof).await?, Some("trades")), "an as-of join keeps its lookup");
         assert!(crate::rules_of_change::plain_joins(&plan("SELECT t.id, p.price FROM trades t LEFT JOIN prices p ON t.sym = p.sym".into()).await?, Some("trades")), "a LEFT JOIN to the source is plain (M18d)");
+        assert!(!crate::rules_of_change::plain_joins(&plan("SELECT t.id, p.price FROM trades t RIGHT JOIN prices p ON t.sym = p.sym".into()).await?, Some("trades")), "a row view's source on a RIGHT JOIN's NULL side is not");
+        assert!(crate::rules_of_change::plain_joins(&plan("SELECT p.sym, count(t.id) FROM trades t FULL JOIN prices p ON t.sym = p.sym GROUP BY p.sym".into()).await?, None), "a GROUP BY over a FULL JOIN is (F2)");
         Ok(())
     }
 

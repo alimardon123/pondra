@@ -722,10 +722,14 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     }
     // CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL: each group once, when it's over.
     if let Some(rest) = crate::once::emit_final(sql) {
-        let wrong = || match crate::pattern::wanted(&rest) {
-            true => Stmt::Invalid("EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name, CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL".into()),
-            false => Stmt::Invalid("EMIT FINAL ends a materialized view's query: CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL".into()),
+        let matched = crate::pattern::under_emit_final(&rest);
+        let wrong = || match matched {
+            Some(_) => Stmt::Invalid("EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name, CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL".into()),
+            None => Stmt::Invalid("EMIT FINAL ends a materialized view's query: CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL".into()),
         };
+        if matched == Some(true) {
+            return Some(wrong()); // (a subquery before MATCH_RECOGNIZE, which the fallback dialect reads as a CTE: the view's words)
+        }
         return Some(match parse(&rest) {
             Some(Stmt::Ddl(mut d)) if d.len() == 1 => match crate::once::mark(&mut d[0]) {
                 true => Stmt::Ddl(d),
@@ -2720,7 +2724,16 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
-        crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await
+        // (what its columns come from, in its table's entry before its rows; a CREATE TABLE … AS's once its table is there: Q3)
+        if let Some(w) = crate::column_lineage::write_of(&stmt) {
+            Box::pin(crate::column_lineage::note(app, w)).await;
+        }
+        let made = crate::column_lineage::made_by(&stmt);
+        let out = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?;
+        if let Some(w) = made {
+            Box::pin(crate::column_lineage::note(app, w)).await;
+        }
+        Ok(out)
     })
 }
 
