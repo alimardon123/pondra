@@ -269,7 +269,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::store::OpenHooks>().add("branch bases", |lake| Box::pin(crate::branch::load(lake)));
         #[cfg(feature = "lake")] // (a lake's sessions, and the memory watch it tells of its caches: `store::EngineHooks`)
         {
-            *r.section_mut::<crate::store::EngineHooks>() = crate::store::EngineHooks { session: Some(session), on_a_page: Some(crate::in_task::planned), roots: Some(crate::oom::roots), wake: Some(crate::oom::wake) };
+            *r.section_mut::<crate::store::EngineHooks>() = crate::store::EngineHooks { session: Some(session), on_a_page: Some(crate::in_task::planned), roots: Some(crate::oom::roots), wake: Some(crate::oom::wake), sessions: Some(sessions) };
+            *r.section_mut::<crate::log::Checks>() = crate::log::Checks { rows: Some(crate::rules::logged), routed: Some(crate::constraints::routed) };
         }
         #[cfg(feature = "lake")] // (what a lake keeps for the engine's modules, `lake_state.rs`: each says what its state holds, `LakeState::ABOUT`)
         {
@@ -875,50 +876,27 @@ fn analyze_output(exec: &AnalyzeExec, schema: &SchemaRef, rows: usize, duration:
 /// A lake's sessions: the catalog keeps the lake (`store::Lake`), and the engine makes the sessions that query it, with
 /// the lake's own functions in each.
 #[cfg(feature = "lake")]
-type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
-
-#[cfg(feature = "lake")]
-impl crate::store::Lake {
-    /// A fresh SQL session on the shared runtime, in its node's partitions (`Lake::partitions`), or a share of them in a
-    /// slice of background work beside the foreground (`pace::partitions`).
-    pub fn session(&self) -> SessionContext {
-        self.session_with(crate::pace::partitions(self.partitions()))
-    }
-
-    /// A session with a fixed number of partitions: 1 for point lookups, where splitting the work
-    /// costs more than it saves and many queries run at once. Its functions, planners and rules
-    /// are the same for every query, so they are made once (`made`) and copied; each copy gets
-    /// catalogs of its own, so the tables a query registers are its alone.
-    pub fn session_with(&self, partitions: usize) -> SessionContext { self.session_on(partitions, None) }
-
-    /// `session_with`, its statements' memory going through the pool `over` makes over the lake's when given: a
-    /// principal's under `MAX_MEMORY` (`users::capped_session`, `query::session_for`). Only the pool differs: the caches, the
-    /// object stores and the spill disk are the lake's.
-    ///
-    /// The functions are the registry's by their tier (`Tier`): the process's and the lake's are in the session the lake
-    /// keeps, so a statement copies them, and only each statement's own are added to the copy.
-    pub fn session_on(&self, partitions: usize, over: Option<&dyn Fn(Pool) -> Pool>) -> SessionContext {
-        crate::store::spill_room(); // (the spill disk's room as it is now: `Spills` looked at it once, when the first spill made the disk)
-        let sets = crate::registry::get().section::<Functions>();
-        let kept = || {
-            let ctx = self.made(partitions);
-            for add in sets.of_lake() {
-                add(&ctx, Arc::downgrade(&self.arc()));
-            }
-            ctx.state()
-        };
-        let mut state = self.sessions.lock().unwrap().entry(partitions).or_insert_with(kept).clone();
-        if let Some(over) = over {
-            let rt = Arc::new(RuntimeEnv { memory_pool: over(state.runtime_env().memory_pool.clone()), ..(**state.runtime_env()).clone() });
-            state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
+fn sessions(lake: &crate::store::Lake, partitions: usize, over: Option<&dyn Fn(crate::store::Pool) -> crate::store::Pool>) -> SessionContext {
+    crate::store::spill_room(); // (the spill disk's room as it is now: `Spills` looked at it once, when the first spill made the disk)
+    let sets = crate::registry::get().section::<Functions>();
+    let kept = || {
+        let ctx = lake.made(partitions);
+        for add in sets.of_lake() {
+            add(&ctx, Arc::downgrade(&lake.arc()));
         }
-        let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
-        let ctx = with_catalog(state, Arc::new(catalog));
-        for add in sets.of_session() {
-            add(&ctx, self.arc());
-        }
-        ctx
+        ctx.state()
+    };
+    let mut state = lake.sessions.lock().unwrap().entry(partitions).or_insert_with(kept).clone();
+    if let Some(over) = over {
+        let rt = Arc::new(RuntimeEnv { memory_pool: over(state.runtime_env().memory_pool.clone()), ..(**state.runtime_env()).clone() });
+        state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
     }
+    let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
+    let ctx = with_catalog(state, Arc::new(catalog));
+    for add in sets.of_session() {
+        add(&ctx, lake.arc());
+    }
+    ctx
 }
 
 #[cfg(test)]
@@ -926,6 +904,37 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::util::display::array_value_to_string;
+
+    /// A lake's caches are charged to its line as it opens, so the node's memory watch takes memory back from them all:
+    /// here the tables' tails, after the hot columns and the lookups' row groups, which hold nothing yet.
+    #[cfg(feature = "lake")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lakes_caches_are_charged_to_its_line_and_give_memory_back() -> anyhow::Result<()> {
+        use crate::ledger::Charged;
+        let dir = std::env::temp_dir().join(format!("pondra-charged-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let ledger = lake.rt.memory_pool.downcast_ref::<crate::ledger::LakePool>().expect("a lake's pool is its share of the line").ledger().clone();
+        let names: Vec<&str> = lake.caches().iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["hot", "lookups", "tails", "manifests", "log", "catalog_blocks", "footers", "statistics", "catalog_entries", "catalog_segments"], "a local lake has no cache of a bucket's ranges");
+        let _ = crate::query::tails_of(&lake).lock().unwrap().put("t".into(), vec![], 4096);
+        // (other tests' lakes may be charged to the same line meanwhile: what this lake holds is the least it reads)
+        assert!(ledger.held() >= 4096, "the line counts the tails");
+        // (taken back from this lake's caches alone, in the line's order: from the whole line, other tests' would go too)
+        let mut freed = 0;
+        for (_, cache) in lake.caches() {
+            freed += if freed < 4096 { cache.give_back(4096 - freed) } else { 0 };
+        }
+        assert!(freed >= 4096 && crate::query::tails_of(&lake).held() == 0, "the tails give their memory back");
+        assert!(!lake.cached_bytes().iter().any(|(name, _)| *name == "hot"), "the hot columns are `hot_bytes`");
+        // (`/metrics` reads the line's list by name: the lake's caches, its manifests among them, and the process's files; a
+        // lake's state is charged as it is made, and a node's start makes its planning facts, kept pages and outside tables'
+        // logs and manifests, `node::start_app`)
+        let metrics: Vec<&str> = lake.cached_bytes().iter().map(|(name, _)| *name).collect();
+        assert!(["lookups", "tails", "log", "catalog_blocks", "footers", "statistics", "catalog_entries", "catalog_segments", "manifests", "files"].iter().all(|n| metrics.contains(n)), "{metrics:?}");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     /// A plan's placeholders take their values typed, by name (`$1`'s is "1"), before the analyzer types the plan (`bound`):
     /// its rows are those of the same values written in. One given no value is refused in text binding's words (42P02).

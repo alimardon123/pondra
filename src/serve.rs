@@ -55,10 +55,6 @@ impl crate::lake_state::LakeState for Groups {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self) }
 }
 
-impl Lake {
-    /// This lake's row groups for lookups (`Groups`).
-    pub fn groups(&self) -> Arc<Groups> { self.state::<Groups>().expect("the engine keeps a lake's lookups (`engine::ENGINE`)") }
-}
 
 /// The newest row of `key` (comma-separated values, in key order) in upsert table `meta`, if it
 /// exists, isn't deleted and isn't past the table's TTL. Table metadata first, then the log: one consistent snapshot.
@@ -585,13 +581,13 @@ fn first(n: usize, before: impl Fn(usize) -> bool) -> usize {
 
 /// A file's index, read once per node (files never change), by its format's own index.
 async fn index(lake: &Lake, f: &DataFile) -> Result<Arc<dyn BlockIndex>> {
-    if let Some(m) = lake.groups().indexes.lock().unwrap().get(&f.path) {
+    if let Some(m) = groups(lake).indexes.lock().unwrap().get(&f.path) {
         return Ok(m.clone());
     }
     let format = crate::file_formats::of(f)?;
     let blocks = format.blocks().with_context(|| format!("{}: a key lookup reads a file by its blocks, which the {} format's can't be", f.path, format.name()))?;
     let m = blocks.index(&stored(lake, f)?).await?;
-    lake.groups().indexes.lock().unwrap().insert(f.path.clone(), m.clone());
+    groups(lake).indexes.lock().unwrap().insert(f.path.clone(), m.clone());
     Ok(m)
 }
 
@@ -600,7 +596,7 @@ async fn index(lake: &Lake, f: &DataFile) -> Result<Arc<dyn BlockIndex>> {
 /// ones may not be); and whether it is whole.
 async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &[&str]) -> Result<(RecordBatch, bool, bool)> {
     let id = (f.path.clone(), g);
-    if let Some(b) = lake.groups().rows.lock().unwrap().get(&id) {
+    if let Some(b) = groups(lake).rows.lock().unwrap().get(&id) {
         return Ok(b.clone());
     }
     let whole = index.decoded(g).is_none_or(|b| b <= WHOLE);
@@ -612,7 +608,7 @@ async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key:
     let n = col.len();
     let sorted = n < 2 || lt_eq(&col.slice(0, n - 1), &col.slice(1, n - 1))?.true_count() == n - 1;
     let bytes = batch.get_array_memory_size();
-    let left = lake.groups().rows.lock().unwrap().put(id, (batch.clone(), sorted, whole), bytes);
+    let left = groups(lake).rows.lock().unwrap().put(id, (batch.clone(), sorted, whole), bytes);
     drop(left); // (let go of outside the lock)
     Ok((batch, sorted, whole))
 }
@@ -629,7 +625,7 @@ async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: 
     let n = index.rows(g).zip(index.decoded(g)).map_or(1, |(rows, bytes)| (SLAB * rows as u64 / bytes.max(1)).clamp(1, rows.max(1) as u64) as usize);
     let from = i - i % n;
     let id = (f.path.clone(), g, from);
-    let kept = lake.groups().found.lock().unwrap().get(&id).cloned();
+    let kept = groups(lake).found.lock().unwrap().get(&id).cloned();
     let slab = match kept {
         Some(slab) => slab,
         None => {
@@ -637,7 +633,7 @@ async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: 
             // (in buffers of its own: rows decoded from their pages hold theirs, a MB a column of P1's spans)
             let slab = datafusion::arrow::compute::take_record_batch(&read, &datafusion::arrow::array::UInt32Array::from_iter_values(0..read.num_rows() as u32))?;
             let bytes = slab.get_array_memory_size();
-            let left = lake.groups().found.lock().unwrap().put(id, slab.clone(), bytes);
+            let left = groups(lake).found.lock().unwrap().put(id, slab.clone(), bytes);
             drop(left); // (let go of outside the lock)
             slab
         }
@@ -730,11 +726,11 @@ mod tests {
                 assert_eq!(row.column_by_name("body").unwrap().as_string::<i32>().value(0), body(k, width), "{}: {k}'s body", f.path);
             }
             assert!(newest_in_files(&lake, &meta, &[("id", ScalarValue::Int64(Some(last + 1)))]).await?.is_none(), "a key not there");
-            let (kept, sorted, kept_whole) = lake.groups().rows.lock().unwrap().get(&(f.path.clone(), 0)).cloned().expect("its block kept");
+            let (kept, sorted, kept_whole) = groups(&lake).rows.lock().unwrap().get(&(f.path.clone(), 0)).cloned().expect("its block kept");
             assert!(sorted && kept_whole == whole, "{}: whole {kept_whole}", f.path);
             assert_eq!(kept.num_columns(), if whole { 2 } else { 1 }, "{}: a big block's key alone is kept", f.path);
             // (a big block's rows around one read by its place are kept: about SLAB's bytes, 52 of these 5 KB rows)
-            let found = lake.groups().found.lock().unwrap().get(&(f.path.clone(), 0, 0)).cloned();
+            let found = groups(&lake).found.lock().unwrap().get(&(f.path.clone(), 0, 0)).cloned();
             assert_eq!(found.is_some(), !whole, "{}: rows read by their place are kept, a whole block's aren't", f.path);
             if let Some(slab) = found {
                 assert_eq!(slab.num_rows(), 52, "the rows around 37, from the first: about SLAB's bytes");
@@ -793,3 +789,6 @@ mod tests {
         assert_eq!(key_where(&ttl, "a = 1 AND b = 'x'"), None, "a TTL's table: SQL answers it");
     }
 }
+
+/// This lake's row groups for lookups (`Groups`).
+pub fn groups(lake: &Lake) -> Arc<Groups> { lake.state::<Groups>().expect("the engine keeps a lake's lookups (`engine::ENGINE`)") }

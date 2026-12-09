@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 1_000_001, 1_000_002, 1_000_003, 1_000_004]);
 
         // What a written file of the same rows, stamped, reads as.
-        let stamped: Vec<RecordBatch> = [0i64, 1000, 2000].iter().map(|&from| crate::sys::stamp_new(&batch(from), sys.first + from, reserved).unwrap()).collect();
+        let stamped: Vec<RecordBatch> = [0i64, 1000, 2000].iter().map(|&from| crate::row_stamps::stamp_new(&batch(from), sys.first + from, reserved).unwrap()).collect();
         let mut w = crate::file_formats::parquet::writer(stamped[0].schema(), &[]).unwrap();
         for b in &stamped {
             w.write(b).unwrap();

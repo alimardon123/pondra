@@ -43,15 +43,6 @@ pub struct Type {
 
 pub use crate::table_record::Enum;
 
-impl Enum {
-    /// The column's type as SQL writes it: its type's name, or `ENUM('a', 'b')`.
-    pub fn sql(&self) -> String {
-        match &self.of {
-            Some(t) => crate::objects::name_sql(t),
-            None => format!("ENUM({})", quoted(&self.labels)),
-        }
-    }
-}
 
 /// `CREATE [OR REPLACE] TYPE`, `ALTER TYPE` and `DROP TYPE`: the statements section's entries' reader (`core_statements.rs`,
 /// step 8 PR 8c2).

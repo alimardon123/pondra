@@ -8,9 +8,8 @@
 //!   numbers every flush as a log segment and commits them all, with the producers' seqs, in ONE
 //!   catalog write. Producers are acked only after that.
 use crate::calls;
-use crate::rules::Shaped;
 use crate::store::*;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures::future::Either;
 use datafusion::arrow::datatypes::DataType;
@@ -105,6 +104,25 @@ fn refused(e: &anyhow::Error) -> bool {
     hooks().iter().any(|h| (h.refused)(e))
 }
 
+/// What the engine does to a door's rows on their way into the log, whichever door they came by (redesign step 16): the
+/// engine registers both (`engine::ENGINE`), and the log calls them without knowing the rules.
+#[derive(Default)]
+pub struct Checks {
+    /// Rows as the table (its rules, its name) holds them, checked: NOT NULL, CHECK, a held type in its own form (`rules::logged`).
+    pub rows: Option<fn(&crate::table_record::Table, &str, RecordBatch) -> Result<RecordBatch>>,
+    /// A write the leader checks (`routed`), queued there (`constraints::routed`).
+    pub routed: Option<fn(Arc<Lake>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
+}
+
+impl crate::registry::Section for Checks {
+    const NAME: &'static str = "log checks";
+}
+
+/// The engine's checks (`Checks`), or why there are none: a registry without the engine.
+fn checks<F>(which: fn(&Checks) -> Option<F>) -> Result<F> {
+    crate::registry::get().find::<Checks>().and_then(which).context("this build has no engine to check a write's rows with")
+}
+
 /// Who sent a batch: its producer and sequence number (and, optionally, the seq it expects to
 /// follow: a compare-and-swap that streaming tasks use).
 #[derive(Serialize, Deserialize, Clone)]
@@ -177,7 +195,7 @@ pub struct Flush {
     pub filed: Vec<Filing>,
     /// No rows: a sequence's counter to move (`seq.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<crate::seq::Op>,
+    pub sequence: Option<crate::sequencer::Op>,
     /// Made by the leader's change path (`change::submit`), which checked its rows against the
     /// tables' UNIQUE constraints under the lake's lock. Never sent: a flush from another node is
     /// never checked.
@@ -280,7 +298,18 @@ pub enum Outcome {
 /// plain queue? An enforced UNIQUE's are checked there (`constraints.rs`); a table GROUP BY views join has their groups
 /// worked out again there, as an INSERT's are (M18b2). The one rule: this lake's queue (`Log::queued`) and a row door's
 /// batch into another database's table (`write::flush_there`) both ask it.
-pub fn routed(meta: &TableMeta) -> bool { crate::constraints::checked(meta) || meta.looked_up }
+pub fn routed(meta: &TableMeta) -> bool { meta.enforced() || meta.looked_up }
+
+/// Rows `shape` made for a table's rules (the engine's `rules::Shaped`), with the rules they were shaped for: the log takes them
+/// without checking them again while the table's rules are the same (R9), and commits the rows their checks derived with them.
+pub trait ShapedRows: Clone + Send + Sync + 'static {
+    /// The table's rules, as the rows were shaped for them.
+    fn made_for(&self) -> &Arc<crate::table_record::Table>;
+    /// The rows their checks' findings make, committed with them (`Append::also`).
+    fn derived(&self) -> &[(String, RecordBatch)];
+    /// The rows, and whether their checks found anything (then `derived` must hold the rows it makes).
+    fn into_rows(self) -> (RecordBatch, bool);
+}
 
 pub struct Append {
     pub table: String,
@@ -352,7 +381,7 @@ impl To {
     pub async fn block(&self) -> Result<u64> { Ok(self.ask(Flush { block: true, ..Default::default() }).await?.block) }
 
     /// Move a sequence's counter (`seq.rs`): the sequencer's ack, or why not.
-    pub async fn sequence(&self, op: crate::seq::Op) -> Result<Ack> {
+    pub async fn sequence(&self, op: crate::sequencer::Op) -> Result<Ack> {
         match self.outcome(Flush { sequence: Some(op), ..Default::default() }).await? {
             Outcome::Acks(a) if !a.is_empty() => Ok(a[0]),
             Outcome::Refused(e) => Err(anyhow!("{e}")),
@@ -399,7 +428,7 @@ pub async fn ids(lake: &Lake, to: &To, rows: u64) -> Result<i64> {
 /// Every row of these appends with its `_row_id`, as they go into the log (`sys.rs`).
 async fn stamp(lake: &Lake, to: &To, pending: &mut [Append]) -> Result<()> {
     for a in pending.iter_mut().filter(|a| a.batch.num_rows() > 0) {
-        a.batch = crate::sys::stamp(&a.batch, ids(lake, to, a.batch.num_rows() as u64).await?)?;
+        a.batch = crate::row_stamps::stamp(&a.batch, ids(lake, to, a.batch.num_rows() as u64).await?)?;
     }
     Ok(())
 }
@@ -440,7 +469,7 @@ impl Log {
     }
 
     /// `append`, for rows `shape` made (`queue_shaped`), with the rows their checks derived.
-    pub async fn append_shaped(&self, table: String, src: Src, rows: Shaped) -> Result<Ack> {
+    pub async fn append_shaped(&self, table: String, src: Src, rows: impl ShapedRows) -> Result<Ack> {
         self.queue_shaped(table, src, rows).await?.await
     }
 
@@ -449,7 +478,7 @@ impl Log {
     /// this answer is read, so it goes through at once. A conflict that stays is a real gap, tried again for
     /// at most 5 s with a pause that doubles from 10 ms, so it costs a dozen flushes (each over 64 KB writes
     /// a segment), never a hundred. The doors that pipeline (Kafka's, Flight's) read their answers in order.
-    pub async fn sent_again(&self, mut ack: Result<Ack>, table: &str, src: &Src, rows: &Shaped) -> Result<Ack> {
+    pub async fn sent_again<R: ShapedRows>(&self, mut ack: Result<Ack>, table: &str, src: &Src, rows: &R) -> Result<Ack> {
         let (mut pause, until) = (Duration::ZERO, Instant::now() + Duration::from_secs(5));
         while matches!(&ack, Ok(a) if a.conflict) && Instant::now() < until {
             tokio::time::sleep(pause).await;
@@ -469,16 +498,16 @@ impl Log {
     /// the same (a commit since makes a new entry, whose `Table` is equal when nothing a write checks has changed). They are
     /// when the table changed between the door and this queue (R9).
     /// The rows their checks derived (`Shaped::derived`) go with them.
-    pub async fn queue_shaped(&self, table: String, src: Src, rows: Shaped) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
-        let (made_for, also) = (rows.table().clone(), rows.derived().to_vec());
-        let (batch, found) = rows.into_parts();
-        anyhow::ensure!(found.is_empty() == also.is_empty(), "{table}: a write's checks' findings weren't made into rows (`Writer::queue`)");
+    pub async fn queue_shaped<R: ShapedRows>(&self, table: String, src: Src, rows: R) -> Result<impl std::future::Future<Output = Result<Ack>> + use<R>> {
+        let (made_for, also) = (rows.made_for().clone(), rows.derived().to_vec());
+        let (batch, found) = rows.into_rows();
+        anyhow::ensure!(found != also.is_empty(), "{table}: a write's checks' findings weren't made into rows (`Writer::queue`)");
         self.queued(table, src, batch, Some(made_for), also).await
     }
 
     /// The queue both doors use. `made_for` is the table the rows were shaped for, if they were: the rows are checked again
     /// (held forms, then the rules) only when the table is not that one.
-    async fn queued(&self, table: String, src: Src, batch: RecordBatch, made_for: Option<Arc<crate::rules::Table>>, also: Vec<(String, RecordBatch)>) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
+    async fn queued(&self, table: String, src: Src, batch: RecordBatch, made_for: Option<Arc<crate::table_record::Table>>, also: Vec<(String, RecordBatch)>) -> Result<impl std::future::Future<Output = Result<Ack>> + use<>> {
         if crate::frozen::frozen(&self.lake) {
             return Err(crate::frozen::refused(Some(&self.lake.url))); // (every door's rows: HTTP, Kafka, Flight, COPY)
         }
@@ -487,18 +516,18 @@ impl Log {
             Some(m) => {
                 let rules = m.rules()?;
                 let batch = match &made_for {
-                    Some(t) if crate::rules::Table::same(t, &rules) => batch,
+                    Some(t) if crate::table_record::Table::same(t, &rules) => batch,
                     // (checks that keep or leave out a row changed: what they found is the old ones'. Sent again, they are shaped anew)
                     Some(t) if t.expect != rules.expect || t.links != rules.links => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
                     // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
-                    _ => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
+                    _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
                 let ids: Vec<String> = m.rule_ids().map(str::to_string).collect();
                 if routed(&m) {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2)
-                    return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch, also, Some(ids))?));
+                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), table, src, batch, also, Some(ids))?));
                 }
                 (batch, ids)
             }
@@ -674,7 +703,7 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
     let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>, rules: Option<Vec<String>>| -> Result<()> {
         let off = data.len() as u64;
         if batch.num_rows() > 0 {
-            data.extend(encode_ipc(&[crate::sys::compact(batch)?])?);
+            data.extend(encode_ipc(&[crate::row_stamps::compact(batch)?])?);
         }
         parts.push(Part { table: table.into(), off, len: data.len() as u64 - off, rows: batch.num_rows() as u64, src, placed, rules });
         Ok(())
@@ -806,7 +835,7 @@ impl Sequencer {
         let mut producers = Producers::start(&lake, now_ms).await?;
         let node = lake.node.clone();
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-            let mut sequences = crate::seq::Held::default(); // (the counters it moved: it alone writes them)
+            let mut sequences = crate::sequencer::Held::default(); // (the counters it moved: it alone writes them)
             let mut written = Written { since: next, ..Default::default() };
             let in_flight = Arc::new(tokio::sync::Semaphore::new(COMMITS_IN_FLIGHT));
             let disk = (!lake.url.contains("://")).then(|| std::path::PathBuf::from(&lake.url)); // (a lake on local disk)
@@ -1173,7 +1202,7 @@ struct Acked {
 /// Sequence a batch of flushes and write them as one catalog commit. Without waiting for it to
 /// be committed, the next batch can follow; acks go out once this one is.
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::seq::Held, held: &Held, written: &mut Written, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::sequencer::Held, held: &Held, written: &mut Written, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
     let start = Instant::now();
     if crate::frozen::frozen(lake) {
         // (a backup takes no rows, blocks or sequences' values: only its runs write it, ADR-070)
@@ -1222,7 +1251,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
     let mut takes = None; // (only numbers taken, sequences' blocks, row ids' blocks, a bulk write's commit: a commit no read sees)
     for (mut f, reply) in batch {
         if let Some(op) = f.sequence.take() {
-            takes = Some(takes.unwrap_or(true) && matches!(op, crate::seq::Op::Take { .. }));
+            takes = Some(takes.unwrap_or(true) && matches!(op, crate::sequencer::Op::Take { .. }));
             replies.push((reply, sequences.apply(lake, op, *next).await?)); // (answered once this commit is durable)
             *next += 1; // (a number of its own, as a reserve's: a node tells a block from before a change by it)
             continue;
@@ -1297,7 +1326,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             };
             match meta {
                 None => acks[i].gone = true,
-                Some(m) if !f.checked && crate::constraints::checked(&m) => acks[i].refused = true,
+                Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
                 Some(m) if !f.checked && p.rules.as_ref().is_some_and(|r| !r.iter().map(String::as_str).eq(m.rule_ids())) => acks[i].stale = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
                 Some(m) => {
@@ -1470,7 +1499,7 @@ fn stamp_file(d: &mut DataFile, seg: u64, ms: u64) {
     if let Some(l) = d.lineage.as_mut().filter(|l| l.version == 0) {
         (l.version, l.ms) = (seg, ms);
         // (in the form the file keeps its other ranges: typed only where the lake already is, format 8)
-        let (stats, bounds) = crate::bounds::kept(&crate::adopt::system_stats(l, d.rows), !d.bounds.is_empty());
+        let (stats, bounds) = crate::bounds::kept(&crate::row_stamps::system_stats(l, d.rows), !d.bounds.is_empty());
         d.stats.extend(stats);
         d.bounds.extend(bounds);
     }
@@ -1611,7 +1640,7 @@ pub fn decode_part(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
     let mut at = 0i64;
     decode(ipc)?.into_iter().map(|b| {
         let n = b.num_rows() as i64;
-        let b = crate::sys::expand(b, at);
+        let b = crate::row_stamps::expand(b, at);
         at += n;
         b
     }).collect()
@@ -1765,8 +1794,8 @@ mod tests {
         // each slice's ids run on from the slices before it, not each from the first: Nexmark's q18 lost rows to the repeats)
         let n = 1003i64;
         let b = mixed(n);
-        let b = crate::sys::stamp(&b, 7 << 32).unwrap();
-        let logged = crate::sys::compact(&b).unwrap();
+        let b = crate::row_stamps::stamp(&b, 7 << 32).unwrap();
+        let logged = crate::row_stamps::compact(&b).unwrap();
         assert!(logged.column_by_name(crate::text::ROW_ID).is_none(), "fresh ids are one number in the log");
         for k in [1usize, 2, 4] {
             let parts = decode_part(&encode_sliced(std::slice::from_ref(&logged), |_| k).unwrap()).unwrap();
@@ -1870,7 +1899,7 @@ mod tests {
         next: u64,
         block: u64,
         producers: Producers,
-        sequences: crate::seq::Held,
+        sequences: crate::sequencer::Held,
         held: Held,
         written: Written,
         ms: Arc<Mutex<Vec<f64>>>,
@@ -2018,7 +2047,7 @@ mod tests {
     #[test]
     fn kept_ms_is_by_kind_and_job() {
         let (named, retry) = (crate::store::retention_ms(), retry_ms());
-        assert_eq!(retry, 2 * crate::locks::lease().as_secs().max(60) * 1000, "twice the lease, at least a minute");
+        assert_eq!(retry, 2 * crate::store::lock_lease().as_secs().max(60) * 1000, "twice the lease, at least a minute");
         assert!(auto_job().starts_with("auto-"));
         assert_eq!(kept_ms(&format!("sql:{}", auto_job()), 0), retry, "a client's own id (log::auto_job)");
         for (producer, kept) in [
