@@ -3559,6 +3559,8 @@ mod tests {
         .await
     }
 
+    /// Audit 12-09 L2: a view whose WHERE calls now() runs whole, on a timer (`rerun::deciding`): kept from each change, a row
+    /// recent when it came stayed for good. A now() in its projection stamps each row as it arrives, and stays kept from each change.
     #[tokio::test]
     async fn a_view_filtered_by_now_runs_whole() {
         crate::auth::as_node(async {
