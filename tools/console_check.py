@@ -214,7 +214,7 @@ def node_checks(browser, port, show):
     kinds = {r.locator(".nm").inner_text(): r.get_attribute("data-kind") for r in tree.locator(".row[data-kind]").all() if r.get_attribute("data-kind") not in ("database", "schema", "group")}
     checks["a new notebook, nothing typed, has nothing to save: no dot on its tab or its row in the Workspace's notebooks folder"] = fresh == (("untitled.ipynb", False), 0)
     checks["the Data tree lists schemas, tables and views (each kind its icon), columns with SQL types and coloured type marks, a key marked, no bare numbers"] = \
-        kinds == {"people": "table", "grown": "view", "orders": "table"} and names == ["id", "name", "born", "at", "amt"] and types[4] == "DECIMAL(10, 2)" and types[3] == "TIMESTAMP" \
+        kinds == {"people": "table", "grown": "view", "orders": "table"} and names == ["id", "name", "born", "at", "amt"] and types[4] == "numeric(10,2)" and types[3] == "timestamp without time zone" \
         and tree.locator(".row.col:visible .ty-i").count() == 5 and tree.locator(".row.col:visible .kk").count() == 1 \
         and not [t for t in tree.locator(".row:visible .nm").all_inner_texts() if any(w.isdigit() for w in t.split())]
     people.click()
@@ -237,7 +237,7 @@ def node_checks(browser, port, show):
     c = pg.run(0, "SELECT id, name, born, at, amt FROM people ORDER BY id")
     heads, rows = pg.grid(c)
     c.locator("thead th", has_text="id").hover()
-    card = until(lambda: p.locator(".hcard").is_visible() and "BIGINT" in p.locator(".hcard").inner_text(), True)
+    card = until(lambda: p.locator(".hcard").is_visible() and "bigint" in p.locator(".hcard").inner_text(), True)
     p.mouse.move(5, 5)
     checks["a SQL cell shows the rows, each column's type a mark and its card on hover; timestamps and decimals as written"] = heads == ["id", "name", "born", "at", "amt"] \
         and rows[0] == ["1", "Ann", "1990-01-02", "2024-01-01 10:00:00", "1.50"] and rows[1][2] == "NULL" and c.locator(".n-rows").inner_text() == "3 rows" and re.fullmatch(r"[\d.]+ m?s", c.locator(".bar .st").inner_text()) \
