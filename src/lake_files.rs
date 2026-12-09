@@ -26,7 +26,7 @@ pub fn leaves(path: &str) -> bool {
 /// did. A name that leaves its folder is refused: a file is read where the caller is, and never outside `files/`. A blob URL
 /// (`blob:nodedata:x`, which has no `://`) is a tab's own file, never a lake's, so it is none of these names.
 pub fn relative(root: &str, name: &str) -> Option<anyhow::Result<String>> {
-    if name.contains("://") || crate::ext_names::is_blob(name) || is_absolute(name) {
+    if name.contains("://") || is_blob(name) || is_absolute(name) {
         return None;
     }
     let name = name.strip_prefix("./").unwrap_or(name);
@@ -103,6 +103,10 @@ impl Filed {
         Filed { status, content_type: "text/plain; charset=utf-8", etag: None, body: words.into() }
     }
 }
+
+/// A `blob:` URL: a browser tab's own file (`blob:https://o/uuid` in Chromium, `blob:nodedata:uuid` in Node). Only the
+/// tab that made it reads it: it is never a path, a lake's file, or a secret's (`ext.rs`, `off_page`).
+pub fn is_blob(url: &str) -> bool { url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("blob:")) } // (a scheme in any case, as URLs read it)
 
 #[cfg(test)]
 mod tests {
