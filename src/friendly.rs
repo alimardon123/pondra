@@ -1178,7 +1178,7 @@ fn filter_where(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
 /// out again: `WHERE pondra_sample('10%') [AND …]`. A count or a method's call follows SAMPLE, so Postgres's `DELETE FROM t
 /// USING sample WHERE …` (a table named sample) is not one. A statement hook (`friendly.sample`).
 fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
-    const ENDS: [Keyword; 12] = [Keyword::WHERE, Keyword::GROUP, Keyword::HAVING, Keyword::QUALIFY, Keyword::WINDOW, Keyword::ORDER, Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH, Keyword::UNION, Keyword::EXCEPT, Keyword::INTERSECT];
+    const ENDS: [Keyword; 13] = [Keyword::WHERE, Keyword::GROUP, Keyword::HAVING, Keyword::QUALIFY, Keyword::WINDOW, Keyword::ORDER, Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH, Keyword::UNION, Keyword::EXCEPT, Keyword::INTERSECT, Keyword::FOR];
     let r = Rest::of(p);
     let mut edits = Vec::new();
     for i in (0..r.len()).filter(|&i| r.is(i, Keyword::USING) && r.is(i + 1, Keyword::SAMPLE)) {
