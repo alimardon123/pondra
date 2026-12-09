@@ -1047,6 +1047,13 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
     Ok(())
 }
 
+/// Whether a run of `view` is going here: taken by `run_all` and not yet ended (a test that counts what a later write
+/// leaves to its next run waits for it: a run works out the commits up to the one visible as it starts).
+#[cfg(test)]
+pub(crate) fn running(lake: &Lake, view: &str) -> bool {
+    lake.state::<Kept>().is_ok_and(|k| k.pace.with(view, |runs| runs.running).unwrap_or(false))
+}
+
 /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name`: the name, or why the words are wrong (M17).
 pub fn refresh_of(sql: &str) -> Option<Result<String>> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};

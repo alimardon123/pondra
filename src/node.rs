@@ -2120,6 +2120,14 @@ mod tests {
                         }
                         assert!(got == want, "{name} after {after}: {got} != {want}");
                     }
+                    // (and no run of either still going: one `run_tasks` took that starts after the next write would take it in)
+                    for _ in 0..400 {
+                        if !views.iter().any(|(name, _)| crate::rerun::running(&app.lake, name)) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    assert!(!views.iter().any(|(name, _)| crate::rerun::running(&app.lake, name)), "a run still going after {after}");
                 }
             };
             // (a view's producer's mark: its last run's `done`)
