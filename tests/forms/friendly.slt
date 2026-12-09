@@ -161,7 +161,7 @@ query TTTTTT
 -- note
 DESCRIBE lt
 ----
-total INTEGER YES NULL NULL NULL
+total integer YES NULL NULL NULL
 
 # DuckDB's `* LIKE`, `* ILIKE`, `* SIMILAR TO` and their NOT: the select's columns by name. Snowflake's `* ILIKE` was read
 # and ignored before (every column)

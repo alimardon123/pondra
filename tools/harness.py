@@ -2678,7 +2678,7 @@ def serverless_guest(port):
     cut = as_("agent", "SELECT value AS n FROM generate_series(1, 20000) AS g(value)")  # (past the 32 KiB an agent answer takes)
     cut_said = json.loads(cut.stdout) if cut.returncode == 0 and cut.stdout.startswith(b"{") else {}
     checks["h pondra sql --format: the agent format alone on stdout (columns once, rows as arrays, what it printed on stderr), a cut one naming no pages (its node ends with it); a Parquet answer's bytes read back; an unknown format refused, naming agent"] = \
-        said.get("columns") == [{"name": "n", "type": "BIGINT"}] and said.get("rows") == [[1], [2], [3]] and said.get("total") == 3 \
+        said.get("columns") == [{"name": "n", "type": "bigint"}] and said.get("rows") == [[1], [2], [3]] and said.get("total") == 3 \
         and cut_said.get("total") == 20000 and isinstance(cut_said.get("next"), int) and "pages" not in cut_said \
         and b"hello" in agent.stderr and pq.returncode == 0 and pq.stdout.endswith(b"PAR1") and back.stdout.split() == ["s", "15"] \
         and wrong.returncode != 0 and b"agent" in wrong.stderr or (agent.stdout[:300], agent.stderr[-300:], {k: v for k, v in cut_said.items() if k != "rows"}, back.stdout[-200:], wrong.stderr[-300:])
@@ -3015,7 +3015,7 @@ def clients():
     abouts = [listed["docs"].get("about"), listed["sales.orders"].get("about", "missing")]
     unparsed = mcp("r-tok", "tools/call", {"name": "query", "arguments": {"sql": "SELEC 1"}})["content"][0]["text"]
     checks["MCP for agents: a NULL said as null; list_tables types as SHOW CREATE does, with each table's comment as its about; Postgres's dialect named; a parse error said once, 42601"] = \
-        with_null == [{"a": 1, "b": None}] and docs_types == ["BIGINT", "VARCHAR", "REAL[]"] and abouts == ["one row per document", None] and "PostgreSQL's" in init["instructions"] \
+        with_null == [{"a": 1, "b": None}] and docs_types == ["bigint", "text", "real[]"] and abouts == ["one row per document", None] and "PostgreSQL's" in init["instructions"] \
         and "DataFusion" not in init["instructions"] and unparsed.startswith("SQLSTATE 42601: syntax error: Expected: ") and unparsed.count("Expected") == 1
     # Raw MCP calls, with the status and headers: (status, headers, the JSON answer or its text)
     def mcp_raw(token, method, params=None, sid=None, verb="POST", port=None):
@@ -4715,7 +4715,7 @@ def schemas():
     q("CREATE TABLE dbo.named (a INT, b VARCHAR) AS VALUES (1, 'x'), (2, NULL)")
     named = q("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'named' ORDER BY ordinal_position")
     checks["CREATE TABLE … AS: the query's rows and columns, or the ones it names"] = (n("dbo.big") == 120000 and [c["column_name"] for c in cols] == ["id", "k", "v"]
-        and [c["column_name"] for c in named] == ["a", "b"] and named[0]["data_type"] == "INT" and q("SELECT a, b FROM dbo.named ORDER BY a") == [{"a": 1, "b": "x"}, {"a": 2}]
+        and [c["column_name"] for c in named] == ["a", "b"] and named[0]["data_type"] == "integer" and q("SELECT a, b FROM dbo.named ORDER BY a") == [{"a": 1, "b": "x"}, {"a": 2}]
         and err("CREATE TABLE dbo.wrong (a INT) AS VALUES (1, 2)") is not None)
     q("CREATE TABLE dbo.cols (a INT, b VARCHAR, c DOUBLE)")
     q("INSERT INTO dbo.cols (c, a) VALUES (1.5, 1), (2.5, 2)")
@@ -23193,9 +23193,9 @@ def sqla():
     info["catalog_postgres"] = [a[:2] + (a[2] if a[0] == 200 else a[2][:120],) for a in asked] + [port_rel, port_typ]
     # (pg_catalog.pg_class means only Postgres's catalog, so every request reads it; information_schema is DataFusion's
     # unless the request speaks Postgres)
-    checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (SQL's type names), each asked twice; catalog=x 22023"] = \
+    checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (the one type names), each asked twice; catalog=x 22023"] = \
         all(a[0] == 200 and [list(r.values()) for r in a[2]] == port_rel for a in asked[:3]) and port_rel == [["dv", "r"]] \
-        and asked[3][2] == asked[5][2] == [{"data_type": "INT"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
+        and asked[3][2] == asked[5][2] == [{"data_type": "integer"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
         and asked[6][:2] == (400, "22023")
 
     # VARCHAR(n) in Postgres's catalog, as Postgres 16 shows it: format_type with the length (atttypmod n + 4),
@@ -29842,7 +29842,7 @@ def measures():
         and by_label == [{"object": "meant", "name": "revenue", "matched": "label"}] \
         and in_parts == [{"object": "meant", "name": "revenue", "label": "Net revenue", "synonyms": "sales, turnover", "unit": "USD"}, {"object": "meant_t", "name": "territory", "synonyms": "area"}] \
         and listed["meant"].get("columns") == [{"name": "revenue", "label": "Net revenue", "synonyms": ["sales", "turnover"], "unit": "USD"}] \
-        and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
+        and {"name": "territory", "type": "text", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
         ("ALTER VIEW meant ALTER COLUMN revenue SET (private = 'true')", "private takes true or false"),
@@ -30062,7 +30062,7 @@ def measures():
                      {"kind": "view", "object": "tag_v", "column_name": "email", "tag": "pii"}] \
         and pg_tag_rows == [{"object": "tag_t", "column_name": "email", "tag": "pii", "value": None}, {"object": "tag_v", "column_name": "email", "tag": "pii", "value": None}] \
         and told["tag_t"].get("tags") == {"certified": None} and told["tag_v"].get("tags") == {"deprecated": None} \
-        and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
+        and email == {"name": "email", "type": "text", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
         and (told_s or {}).get("tags") == {"certified": None}
 
     # 15h2. tags follow the values (Q3): a view's column and a column an INSERT … SELECT filled take the tags of the column
@@ -35627,12 +35627,12 @@ def friendly():
         plain = ours("SELECT CAST(x AS BIGINT) AS a, CAST(x AS DOUBLE) AS b, x::DECIMAL(10,2) AS c, CAST(x AS DECIMAL(38,0)) AS d, CAST(k AS TINYINT) AS e FROM t WHERE id < 50")
         sql(A.port, "CREATE TABLE spelled (id INT64, amount NUMBER(10,2), n NUMBER, f FLOAT64)")
         cols = {r["column_name"]: r["data_type"] for r in sql(A.port, "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'spelled'")}
-        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: BIGINT, DOUBLE, DECIMAL(10,2), DECIMAL(38,0), TINYINT"] = \
-            typed == plain and len(plain[1]) > 0 and cols == {"id": "BIGINT", "amount": "DECIMAL(10, 2)", "n": "DECIMAL(38, 0)", "f": "DOUBLE"}
+        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: bigint, double precision, numeric(10,2), numeric(38,0), tinyint"] = \
+            typed == plain and len(plain[1]) > 0 and cols == {"id": "bigint", "amount": "numeric(10,2)", "n": "numeric(38,0)", "f": "double precision"}
         if typed != plain or len(cols) != 4:
             failed["spelled types"] = {"ours": [typed[0], typed[1][:3]], "plain": [plain[0], plain[1][:3]], "cols": cols}
     except Exception as e:
-        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: BIGINT, DOUBLE, DECIMAL(10,2), DECIMAL(38,0), TINYINT"] = False
+        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: bigint, double precision, numeric(10,2), numeric(38,0), tinyint"] = False
         failed["spelled types"] = str(e)[:400]
     # DuckDB's own names for types Pondra has (friendly.rs DUCKDB_TYPES): the same table, made and filled in both, answers
     # as DuckDB's does; a function's parameter and RETURNS take them too (routines.rs); a type Pondra hasn't is refused by
@@ -35793,8 +35793,11 @@ def friendly():
     # SUMMARIZE: the exact columns (approximate ones and the mean's and spread's text aside)
     cn, got = ours("SUMMARIZE t")
     dn, want = theirs("SUMMARIZE t")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from duckdb_forms import one_name  # (a column's type by its one name, Postgres's, as every door gives it: DuckDB's word read as it)
+    want = [(r[0], one_name(r[1])) + tuple(r[2:]) for r in want]
     pick = lambda names, rows: sorted((r[0], r[1], r[names.index("count")], r[names.index("null_percentage")]) + ((r[2], r[3]) if r[0] in ("id", "k", "g") else ()) for r in rows)
-    checks["SUMMARIZE: each column's name, type, count, NULLs and (whole and text columns) min and max == DuckDB's"] = cn == dn and pick(cn, got) == pick(dn, want)
+    checks["SUMMARIZE: each column's name, type (DuckDB's word read as its one name), count, NULLs and (whole and text columns) min and max == DuckDB's"] = cn == dn and pick(cn, got) == pick(dn, want)
     if not checks[list(checks)[-1]]:
         failed["SUMMARIZE"] = {"ours": [cn, pick(cn, got)], "duckdb": [dn, pick(dn, want)]}
     count = lambda q: sql(A.port, q)[0]["n"]
@@ -35960,7 +35963,11 @@ def duckdb_forms():
             for s_ in pre:
                 duck.execute(s_)
             r = duck.execute(q)
-            theirs = ([c[0] for c in r.description], sorted((tuple(norm(v) for v in x) for x in r.fetchall()), key=repr))
+            names, rows = [c[0] for c in r.description], [tuple(norm(v) for v in x) for x in r.fetchall()]
+            if "column_type" in names:  # (a column's type by its one name, Postgres's, as every door gives it: DuckDB's word read as it, d1.one_name)
+                i = names.index("column_type")
+                rows = [x[:i] + (d1.one_name(x[i]) if isinstance(x[i], str) else x[i],) + x[i + 1:] for x in rows]
+            theirs = (names, sorted(rows, key=repr))
         except Exception as e:
             theirs = ("ERR", str(e)[:300])
         return ours, theirs

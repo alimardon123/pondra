@@ -457,13 +457,13 @@ SELECT kind, object, name, type, comment FROM pondra.parts WHERE object = 'sales
 ```
 
 ```text
-+--------+--------+--------+---------+-----------------------+
-| kind   | object | name   | type    | comment               |
-+--------+--------+--------+---------+-----------------------+
-| column | sales  | id     | BIGINT  |                       |
-| column | sales  | net    | DOUBLE  | revenue after refunds |
-| column | sales  | region | VARCHAR |                       |
-+--------+--------+--------+---------+-----------------------+
++--------+--------+--------+------------------+-----------------------+
+| kind   | object | name   | type             | comment               |
++--------+--------+--------+------------------+-----------------------+
+| column | sales  | id     | bigint           |                       |
+| column | sales  | net    | double precision | revenue after refunds |
+| column | sales  | region | text             |                       |
++--------+--------+--------+------------------+-----------------------+
 ```
 
 The word is in the column's comment, not its name:

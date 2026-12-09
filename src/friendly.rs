@@ -1664,7 +1664,7 @@ async fn answered<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<
             datafusion::arrow::datatypes::DataType::Struct(fs) => fs.iter().map(|f| f.name().clone()).collect(),
             _ => Vec::new(),
         };
-        return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: sql_type(f.data_type()), nullable: f.is_nullable(), fields: fields(f.data_type()) }).collect());
+        return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: crate::type_names::name(f.data_type()), nullable: f.is_nullable(), fields: fields(f.data_type()) }).collect());
     }
     let mut out = Vec::new();
     for b in host.collect(df).await? {
@@ -1674,47 +1674,6 @@ async fn answered<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<
         ensure!(out.len() <= 1000, "PIVOT: more than 1,000 values; name them with IN (…)");
     }
     Ok(out)
-}
-
-/// A type as SQL names it.
-fn sql_type(t: &datafusion::arrow::datatypes::DataType) -> String {
-    use datafusion::arrow::datatypes::DataType as D;
-    match t {
-        D::Int8 => "TINYINT".into(),
-        D::Int16 => "SMALLINT".into(),
-        D::Int32 => "INTEGER".into(),
-        D::Int64 => "BIGINT".into(),
-        D::UInt8 => "UTINYINT".into(),
-        D::UInt16 => "USMALLINT".into(),
-        D::UInt32 => "UINTEGER".into(),
-        D::UInt64 => "UBIGINT".into(),
-        D::Float32 => "FLOAT".into(),
-        D::Float64 => "DOUBLE".into(),
-        D::Utf8 | D::LargeUtf8 | D::Utf8View => "VARCHAR".into(),
-        D::Boolean => "BOOLEAN".into(),
-        D::Date32 | D::Date64 => "DATE".into(),
-        D::Timestamp(_, None) => "TIMESTAMP".into(),
-        D::Timestamp(_, Some(_)) => "TIMESTAMP WITH TIME ZONE".into(),
-        D::Decimal128(p, s) | D::Decimal256(p, s) => format!("DECIMAL({p},{s})"),
-        D::Binary | D::LargeBinary | D::BinaryView => "BLOB".into(),
-        D::List(f) | D::LargeList(f) | D::ListView(f) => format!("{}[]", sql_type(f.data_type())),
-        D::FixedSizeList(f, n) => format!("{}[{n}]", sql_type(f.data_type())),
-        D::Struct(fs) => {
-            let field = |n: &str| match crate::text::plain(n) {
-                true => n.to_string(),
-                false => name(n),
-            };
-            format!("STRUCT({})", fs.iter().map(|f| format!("{} {}", field(f.name()), sql_type(f.data_type()))).collect::<Vec<_>>().join(", "))
-        }
-        D::Map(f, _) => match f.data_type() {
-            D::Struct(kv) if kv.len() == 2 => format!("MAP({}, {})", sql_type(kv[0].data_type()), sql_type(kv[1].data_type())),
-            t => t.to_string(),
-        },
-        D::Time32(_) | D::Time64(_) => "TIME".into(),
-        D::Interval(_) | D::Duration(_) => "INTERVAL".into(),
-        D::Null => "\"NULL\"".into(),
-        t => t.to_string(),
-    }
 }
 
 impl Friendly {
@@ -5329,16 +5288,6 @@ mod tests {
         assert_eq!(named("SELECT * FROM generate_series(1, 2) t(v)"), "SELECT * FROM generate_series(1, 2) t (v)");
         assert_eq!(named("SELECT a.value FROM range(1, 4) a"), "SELECT a.value FROM range(1, 4) a");
         assert_eq!(named("SELECT value FROM generate_series(1, 3)"), "SELECT value FROM generate_series(1, 3)");
-    }
-
-    #[test]
-    fn types_as_duckdb_names_them() {
-        use datafusion::arrow::datatypes::{DataType as D, Field, Fields};
-        use std::sync::Arc;
-        let s = D::Struct(Fields::from(vec![Field::new("a", D::Int32, true), Field::new("B c", D::Utf8View, true)]));
-        assert_eq!(sql_type(&s), "STRUCT(a INTEGER, \"B c\" VARCHAR)");
-        assert_eq!(sql_type(&D::FixedSizeList(Arc::new(Field::new_list_field(D::Float32, true)), 3)), "FLOAT[3]");
-        assert_eq!(sql_type(&D::List(Arc::new(Field::new_list_field(D::Int64, true)))), "BIGINT[]");
     }
 
     #[test]

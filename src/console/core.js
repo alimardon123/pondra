@@ -121,28 +121,28 @@ export const ICONS = {
 export const icon = (name, cls = 'ic', size = { tg: 13, kk: 12 }[cls] || 16) => h('span', { class: cls, 'aria-hidden': 'true', html: svg(name, size) });
 export const svg = (name, size = 16, sw = 1.7) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.t_other}</svg>`;
 /** A column type's kind — text, number, decimal, date, time, true/false, JSON-like, list, bytes —
- * and its icon, coloured by the kind (`--t-text`, …). `t` is a type as the node names it, read by its SQL name
- * (`sqlType`): the catalog's (`information_schema`, `DESCRIBE`: `BIGINT`, `VARCHAR[]`), or Arrow's in an answer's
- * columns (`Int64`). */
+ * and its icon, coloured by the kind (`--t-text`, …). `t` is a type as the node names it, read by its one name
+ * (`sqlType`): the catalog's (`information_schema`, `DESCRIBE`: `bigint`, `text[]`), or Arrow's in an answer's
+ * columns (`Int64`); an older node's `BIGINT`, `VARCHAR` read as well. */
 export function typeKind(t = '') {
-  t = sqlType(t);
-  return /\]$|^VECTOR/.test(t) ? 'list' : /^(STRUCT|MAP)/.test(t) ? 'json' : /INT\b/.test(t) ? 'num' : /^(DEC|DOUBLE|REAL)/.test(t) ? 'dec' : /^VARCHAR/.test(t) ? 'text'
-    : /^DATE/.test(t) ? 'date' : /^(TIME|INTERVAL)/.test(t) ? 'time' : t == 'BOOLEAN' ? 'bool' : t == 'BYTEA' ? 'bin' : 'other';
+  t = sqlType(t).toUpperCase();
+  return /\]$|^VECTOR/.test(t) ? 'list' : /^(STRUCT|MAP)/.test(t) ? 'json' : /INT(EGER)?\b/.test(t) ? 'num' : /^(DEC|NUMERIC|DOUBLE|REAL)/.test(t) ? 'dec'
+    : /^(VARCHAR|TEXT)/.test(t) ? 'text' : /^DATE/.test(t) ? 'date' : /^(TIME|INTERVAL)/.test(t) ? 'time' : /^BOOL/.test(t) ? 'bool' : t == 'BYTEA' ? 'bin' : 'other';
 }
 export const typeIcon = t => 't_' + typeKind(t);
 export const typeMark = t => h('span', { class: 'ty-i k-' + typeKind(t), 'aria-hidden': 'true', html: svg(typeIcon(t), 13, 2) });
 
-/** A type by its SQL name, as the node names it (`answer::sql_name`): Arrow's (an answer's columns) turned to it, and
- * a SQL name (the catalog's) as it is. */
+/** A type by its one name, as every door of the node names it (`type_names::name`, Postgres's words): Arrow's (an
+ * answer's columns) turned to it, and a name the catalog gave as it is. */
 export function sqlType(t = '') {
   const b = (t.match(/^\w+/) || [t])[0];
   if (t.endsWith('[]')) return sqlType(t.slice(0, -2)) + '[]';
-  if (b === 'Timestamp') return 'TIMESTAMP' + (/,/.test(t) && !/None\)/.test(t) ? ' WITH TIME ZONE' : '');
-  if (/^Decimal/.test(b)) { const p = t.match(/\((\d+),\s*(-?\d+)\)/); return p ? `DECIMAL(${p[1]}, ${p[2]})` : 'DECIMAL'; }
+  if (b === 'Timestamp') return `timestamp ${/,/.test(t) && !/None\)/.test(t) ? 'with' : 'without'} time zone`;
+  if (/^Decimal/.test(b)) { const p = t.match(/\((\d+),\s*(-?\d+)\)/); return p ? `numeric(${p[1]},${p[2]})` : 'numeric'; }
   if (/^(Large|FixedSize)?List/.test(b)) { const i = t.match(/\((?:nullable |non-null )?(?:Field \{[^}]*data_type: )?(\w+[^,)]*)/); return (i ? sqlType(i[1]) : '') + '[]'; }
-  if (b.startsWith('UInt')) return sqlType(b.slice(1)) + ' UNSIGNED';
-  return { Int8: 'TINYINT', Int16: 'SMALLINT', Int32: 'INT', Int64: 'BIGINT', Float64: 'DOUBLE', Boolean: 'BOOLEAN', Null: 'NULL', Struct: 'STRUCT', Map: 'MAP' }[b]
-    || [[/Utf8|^Dict/, 'VARCHAR'], [/Binary/, 'BYTEA'], [/^Float/, 'REAL'], [/^Date/, 'DATE'], [/^Time/, 'TIME'], [/^(Interval|Duration)/, 'INTERVAL']].find(([r]) => r.test(b))?.[1] || t;
+  if (b.startsWith('UInt')) return 'u' + sqlType(b.slice(1));
+  return { Int8: 'tinyint', Int16: 'smallint', Int32: 'integer', Int64: 'bigint', Float64: 'double precision', Boolean: 'boolean', Null: 'unknown', Struct: 'struct', Map: 'map' }[b]
+    || [[/Utf8|^Dict/, 'text'], [/Binary/, 'bytea'], [/^Float/, 'real'], [/^Date/, 'date'], [/^Time/, 'time without time zone'], [/^(Interval|Duration)/, 'interval']].find(([r]) => r.test(b))?.[1] || t;
 }
 export const numeric = t => /^(num|dec)$/.test(typeKind(t || ''));
 
