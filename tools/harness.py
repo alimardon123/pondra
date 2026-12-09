@@ -10157,6 +10157,9 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        # the columns each query named (step 12, Q4: who reads a column), as table.column; count(*) names none, a failed one none
+        checks["a query's columns, as table.column: count(*) names none, a failed statement none"] = \
+            [r.get("columns") for r in pgr] == [["t.k"]] and h.get("columns") == [] and [r.get("columns") for r in failed] == [None]
         # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
         # stopped at it (57014), as Postgres stops one, even while its client sends nothing (`pg::stop_copy_at`), and written failed
         idle = []
@@ -10201,6 +10204,25 @@ def history():
         checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros"] = \
             (used.get("copy_t", {}).get("writes"), used.get("copy_t", {}).get("kind")) == (1, "table") \
             and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0}
+        # Q4 (step 12): in a protected database, a column the history saw read is neither dropped nor renamed (2BP01, naming
+        # who read it); one no one read goes; once a deprecated date on it has passed, it goes
+        db = (q("SELECT current_database() AS d") or [{}])[0].get("d")
+        q("CREATE TABLE q4 (x BIGINT, y BIGINT, z BIGINT)")
+        q("SELECT x FROM q4 WHERE y > 0 -- h-q4")
+        read_q4 = until("h-q4")
+        q(f"ALTER DATABASE {db} SET (protected = true)")
+        try:
+            dropped = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN x"))
+            renamed = _raises_text(lambda: q("ALTER TABLE q4 RENAME COLUMN y TO y2"))
+            unread = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN z"))
+            q("ALTER TABLE q4 ALTER COLUMN x SET TAG deprecated = '2000-01-01'")
+            passed = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN x"))
+        finally:
+            q(f"ALTER DATABASE {db} SET (protected = false)")
+        seen["q4"] = dict(read=read_q4, dropped=dropped, renamed=renamed, unread=unread, passed=passed)
+        checks["Q4: in a protected database a column the history saw read is neither dropped nor renamed (2BP01, who read it named); one no one read goes; a passed deprecated date lets it go"] = \
+            [r.get("columns") for r in read_q4] == [["q4.x", "q4.y"]] and "2BP01" in dropped and "x of q4 was read in the last 7 days by" in dropped \
+            and "2BP01" in renamed and "y of q4 was read" in renamed and unread == "" and passed == ""
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
         except OSError:

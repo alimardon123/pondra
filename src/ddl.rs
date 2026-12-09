@@ -2987,6 +2987,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
     if !carries && !readers.is_empty() {
         return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &columns, &readers).await?, drop));
     }
+    Box::pin(crate::read_by::check(lake, name, m, column, &change)).await?; // (and who the history saw read it: Q4, in a protected database)
     // (its own links, the ones naming its own table (a self-reference): a DROP or TYPE of one of their parent keys refuses as
     // another table's link does; their own columns go as any child's do, `constraints::without_column`)
     if matches!(change, Change::Drop { .. } | Change::Type(_)) {

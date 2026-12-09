@@ -32,6 +32,7 @@ node node/run.rs 4
 node once.rs 2
 node page.rs 1
 node replica.rs 1
+node read_by.rs 1  # (read_by::readers: who read a column, from every row of the history whoever drops it, as learned.rs reads its facts)
 node rerun.rs 4
 node rights.rs 2
 node runs.rs 6
