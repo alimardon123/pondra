@@ -46,9 +46,6 @@ pub fn merged(kind: &str, col: &str, t: &str) -> String {
     }
 }
 
-/// The change rules' table of the aggregates a view keeps as rows arrive (`rules_of_change::AGGREGATES`).
-fn rules() -> &'static ChangeRules { crate::registry::get().section::<ChangeRules>() }
-
 /// A GROUP BY query, split in two: `partial`, a GROUP BY of counts, sums, mins, maxes and moments,
 /// which the view's table keeps; and its finish, a SELECT over that table.
 pub struct Split {
@@ -108,7 +105,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
         }
     }
     let plain = |e: &ast::Expr| match e {
-        ast::Expr::Function(f) => matches!(rules().aggregate(&lower(&f.name)).map(|a| a.kept), Some(Partial::Merged(_))) && f.over.is_none() && f.within_group.is_empty() && !distinct(f),
+        ast::Expr::Function(f) => matches!(ChangeRules::get().aggregate(&lower(&f.name)).map(|a| a.kept), Some(Partial::Merged(_))) && f.over.is_none() && f.within_group.is_empty() && !distinct(f),
         _ => false,
     };
     let needed = s.having.is_some() || s.qualify.is_some() || q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || !hidden.is_empty()
@@ -270,7 +267,7 @@ impl Parts {
     fn of(&mut self, f: &ast::Function) -> Result<ast::Expr> {
         let fname = lower(&f.name);
         if distinct(f) || !f.within_group.is_empty() {
-            bail!("{fname}(DISTINCT …) needs every row, not a running total: keep {} in a view, and work it out when you read (a stored view)", rules().kept());
+            bail!("{fname}(DISTINCT …) needs every row, not a running total: keep {} in a view, and work it out when you read (a stored view)", ChangeRules::get().kept());
         }
         let renamed = |to: &str| {
             let mut g = f.clone();
@@ -278,8 +275,8 @@ impl Parts {
             ast::Expr::Function(g)
         };
         let col = |n: String| ast::Expr::Identifier(ast::Ident::with_quote('"', n));
-        let needs = || anyhow::anyhow!("{fname}() needs every row, not a running total: a view keeps {} as rows arrive. Work {fname}() out when you read (a stored view), or keep what it needs here", rules().kept());
-        Ok(match rules().aggregate(&fname).map(|a| a.kept).ok_or_else(needs)? {
+        let needs = || anyhow::anyhow!("{fname}() needs every row, not a running total: a view keeps {} as rows arrive. Work {fname}() out when you read (a stored view), or keep what it needs here", ChangeRules::get().kept());
+        Ok(match ChangeRules::get().aggregate(&fname).map(|a| a.kept).ok_or_else(needs)? {
             Partial::Merged(kind) => col(self.column(ast::Expr::Function(f.clone()), kind)),
             Partial::As(kind) => col(self.column(renamed(kind), kind)),
             // (the query's own state, answered as the query answers it; in parentheses, so `avg(a) / avg(b)` divides by

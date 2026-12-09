@@ -14,6 +14,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+use crate::rules_of_change::ChangeRules;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -95,10 +96,8 @@ pub fn format(rules: &[Expect]) -> u32 {
     }
 }
 
-/// The change rules' table, whose `totals` a rule's running total keeps (`rules_of_change::Partial::totals`).
-fn rules() -> &'static crate::rules_of_change::ChangeRules { crate::registry::get().section::<crate::rules_of_change::ChangeRules>() }
-/// Whether aggregate `name` is kept as a rule's running total.
-fn kept(name: &str) -> bool { rules().aggregate(name).is_some_and(|a| a.kept.totals()) }
+/// Whether aggregate `name` is kept as a rule's running total (`rules_of_change::Partial::totals`).
+fn kept(name: &str) -> bool { ChangeRules::get().aggregate(name).is_some_and(|a| a.kept.totals()) }
 
 /// The session's aggregate functions' names (`finish::split` takes them as a set).
 fn aggregates(base: &SessionContext) -> HashSet<String> { base.state_ref().read().aggregate_functions().keys().cloned().collect() }
@@ -119,10 +118,10 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
             ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in a rule (a rule reading another table comes with step 9 Q1c)")),
             ast::Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in a rule")),
             ast::Expr::Function(f) if is_aggregate(f) && matches!(&f.args, ast::FunctionArguments::List(l) if l.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct)) => {
-                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: {} are kept", lower(&f.name), rules().totals())))
+                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: {} are kept", lower(&f.name), ChangeRules::get().totals())))
             }
             ast::Expr::Function(f) if is_aggregate(f) && !kept(&lower(&f.name)) => {
-                Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: {} are", lower(&f.name), rules().totals())))
+                Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: {} are", lower(&f.name), ChangeRules::get().totals())))
             }
             ast::Expr::Function(f) if is_aggregate(f) => {
                 any = true;
@@ -191,7 +190,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
         Err(e) => return Err(crate::codes::coded("0A000", format!("EXPECT ({check}): {e:#}"))),
     };
     if let Some((call, _, _)) = split.columns.iter().find(|(_, _, kind)| !matches!(*kind, "count" | "sum" | "min" | "max")) {
-        return Err(crate::codes::coded("0A000", format!("{call} isn't kept as a rule's running total: {} are", rules().totals())));
+        return Err(crate::codes::coded("0A000", format!("{call} isn't kept as a rule's running total: {} are", ChangeRules::get().totals())));
     }
     let picks = split.columns.iter().any(|(_, _, kind)| matches!(*kind, "min" | "max"));
     Ok(Some(Whole { split, picks }))

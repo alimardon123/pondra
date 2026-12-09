@@ -108,6 +108,8 @@ impl Section for ChangeRules {
 }
 
 impl ChangeRules {
+    /// The registry's change rules: the one table every reader of an aggregate's rule reads.
+    pub fn get() -> &'static ChangeRules { crate::registry::get().section::<ChangeRules>() }
     /// One more node kind's rule.
     pub fn add_node(&mut self, n: &'static NodeRule) { self.nodes.push(n) }
     /// One more aggregate that adds up.
@@ -201,7 +203,7 @@ static AGGREGATES: &[AggregateRule] = &[
 /// Each node of `plan`, top down, subqueries included (`apply_with_subqueries`, as `across` walks), with its rule; `of`
 /// is the view's source, which `Node::reads` marks.
 fn walk(plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
-    let rules = crate::registry::get().section::<ChangeRules>();
+    let rules = ChangeRules::get();
     let mut nodes = vec![];
     let _ = plan.apply_with_subqueries(|n| {
         nodes.push(ruled(n, rules, of));
@@ -531,7 +533,7 @@ pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
 /// out with NULLs: a LEFT JOIN's right, a RIGHT JOIN's left, either of a FULL JOIN's), None when no join does (F2).
 pub(crate) fn null_side(plan: &LogicalPlan, table: &str) -> Option<&'static str> {
     use datafusion::common::tree_node::TreeNode;
-    let rules = crate::registry::get().section::<ChangeRules>();
+    let rules = ChangeRules::get();
     let mut words = None;
     let _ = plan.apply(|n| {
         if let LogicalPlan::Join(j) = n {
@@ -766,7 +768,7 @@ mod tests {
                 }
             }
         }
-        let rules = crate::registry::get().section::<ChangeRules>();
+        let rules = ChangeRules::get();
         assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and and bool_or");
         assert_eq!(rules.totals(), "count, sum, avg, min, max, bool_and and bool_or");
         assert!(rules.aggregate("var_samp").is_some() && rules.aggregate("median").is_none());

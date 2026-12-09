@@ -3189,7 +3189,7 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
         };
         // (its column as the change rules' table keeps it: an average or a variance is a split's, `finish::split`, whose
         // partial query keeps its states, each merged under its own name)
-        let rules = crate::registry::get().section::<crate::rules_of_change::ChangeRules>();
+        let rules = crate::rules_of_change::ChangeRules::get();
         let mut m = match rules.aggregate(a.func.name()).map(|r| (r.names[0], r.kept)) {
             Some((_, crate::rules_of_change::Partial::Merged("count"))) if !rows => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
             Some((_, crate::rules_of_change::Partial::Merged(kind))) => kind, // (count(*) added up like a sum; a group whose count is 0 is gone: a change emptied it)
