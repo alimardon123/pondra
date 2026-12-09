@@ -419,7 +419,7 @@ impl Merge {
         }
         let plain = |c: &str| c != "_deleted" && !crate::text::NAMES.contains(&c) && stored.columns().any(|(n, _)| n == c);
         let distinct = |cs: &[String]| cs.iter().enumerate().all(|(i, c)| !cs[..i].contains(c));
-        if !crate::txn::point_table(name, stored) || stored.ttl.is_some() || !stored.ids || crate::constraints::checked(stored) || !scope.whole() {
+        if !crate::txn::point_table(name, stored) || stored.ttl.is_some() || !stored.ids || stored.enforced() || !scope.whole() {
             return None;
         }
         let width = u.row?;
@@ -802,7 +802,7 @@ async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate
 /// totals too, in `found` (`rules::Table::taken`).
 pub(crate) fn kept_back(meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, found: &mut Expected) -> Result<Vec<RecordBatch>> {
     let old = left(meta, old, found)?;
-    rules.taken(&old, crate::defaults::base(), found)?;
+    crate::rules::taken(&rules, &old, crate::defaults::base(), found)?;
     Ok(old)
 }
 
@@ -1623,8 +1623,8 @@ pub async fn taken_out(lake: &Lake, table: &str, after: u64, upto: Option<u64>) 
     for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
         if seg.files.get(table).is_some_and(|f| !f.removed.is_empty() || !f.deleted.is_empty()) {
             let n: u64 = key[2..].parse()?;
-            let mut rows = lake.filed_rows(&seg, table, true, 0, u64::MAX).await?;
-            rows.extend(lake.deleted_rows(&seg, table).await?);
+            let mut rows = crate::query::filed_rows(lake, &seg, table, true, 0, u64::MAX).await?;
+            rows.extend(crate::query::deleted_rows(lake, &seg, table).await?);
             for b in rows {
                 out.push(sys::at_commit(&b, n, seg.ts_ms)?);
             }

@@ -388,6 +388,14 @@ pub fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// A SHA-256 any floor can take: a manifest's name is its body's (`manifest::named_by`), so the catalog hashes with this,
+/// and it is the same digest a page's `crypto::sha256` gives. A credential's hashing stays crypto.rs's (`users::sha256`).
+#[cfg(feature = "lake")]
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
 /// A `MEASURE(`, `AGG(` or `AGGREGATE(` call in a text, looked for before any view is read (`measures::wanted`) and in a
 /// question's query (`questions`): the semantic layer's words, read here so the engine needs nothing of the extension.
 pub fn calls_measure(sql: &str) -> bool {

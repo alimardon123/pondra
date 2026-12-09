@@ -1,6 +1,6 @@
 //! The registry (designs/redesign/redesign.md §6): the one place a feature says what it adds.
 //!
-//! A section is a typed table (`objects::Kinds`, …), defined by the module that reads it, so this
+//! A section is a typed table (`kinds::Kinds`, …), defined by the module that reads it, so this
 //! module knows no section and depends on nothing. Every extension, ours built in or one installed,
 //! adds its entries through `Extension::register`, and no other list names them. The registry is
 //! built once, from the extensions the build has (the root crate's `built_in`, which the linker finds: `get`), and read as a frozen snapshot
@@ -58,7 +58,7 @@ pub trait Extension: Sync {
 }
 
 /// An extension compiled into the binary: its name, what it builds on, and what it adds. Each built-in one is a
-/// `static` of this beside the code it adds (`objects::CATALOG`, `engine::ENGINE`, …).
+/// `static` of this beside the code it adds (`kinds::CATALOG`, `engine::ENGINE`, …).
 pub struct BuiltIn {
     pub name: &'static str,
     pub requires: &'static [&'static str],

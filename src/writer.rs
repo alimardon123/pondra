@@ -525,6 +525,9 @@ impl Writer {
     /// The table's rules: its columns under SQL's names (ADR-022), for a door's decoding.
     pub fn rules(&self) -> &Arc<crate::rules::Table> { &self.rules }
 
+    /// The columns rows that give only `given` leave out, which take their DEFAULT (`rules::left_out`): a door's batch's.
+    pub fn left_out(&self, given: &[String]) -> crate::rules::LeftOut { crate::rules::left_out(&self.rules, given) }
+
     /// Does the table reference itself through a FOREIGN KEY (`rules::Table::self_linked`, by the name it has where the rows go)?
     pub fn self_linked(&self) -> bool { self.rules.self_linked(self.placed().1) }
 
@@ -545,7 +548,7 @@ impl Writer {
     /// A batch a door was sent (`/append`'s body), read as the table's rows: an Arrow IPC stream (`arrow`), its columns by
     /// name, cast to the table's types (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL
     /// writes them: invariant 293); and the columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g.
-    /// `_deleted`, or one added since: an Arrow batch's by its columns (`rules().left_out`), a JSON row's key by row. Rows
+    /// `_deleted`, or one added since: an Arrow batch's by its columns (`left_out`), a JSON row's key by row. Rows
     /// that can't be read as the table's are the sender's: 22P02, never the node's 500. What `put_sent` takes.
     #[cfg(feature = "doors")]
     pub fn read_sent(&self, body: &[u8], arrow: bool) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
@@ -563,7 +566,7 @@ impl Writer {
         let (batches, given) = read().map_err(|e| crate::codes::coded("22P02", format!("the rows can't be read as {}'s: {}", self.table, crate::codes::said(&e))))?;
         let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
         let left_out = match given {
-            Some(given) => self.rules.left_out(&given),
+            Some(given) => crate::rules::left_out(&self.rules, &given),
             None if self.rules.fills() => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, body)?), // (a JSON row without the key)
             None => crate::rules::LeftOut::None,
         };
@@ -571,7 +574,7 @@ impl Writer {
     }
 
     /// `put`, for a batch a door was sent (Flight's DoPut, `/append`): its columns by name, those it leaves out
-    /// (`left_out`, as `rules().left_out` finds them) taking their DEFAULT, as seq `seq` of its client's producer (none:
+    /// (`left_out`, as `Writer::left_out` finds them) taking their DEFAULT, as seq `seq` of its client's producer (none:
     /// ""), after `prev`: a door's producer, whose mark is the table's (`log::Src::door`).
     #[cfg(feature = "doors")]
     pub async fn put_sent(&self, batch: datafusion::arrow::record_batch::RecordBatch, left_out: crate::rules::LeftOut, producer: String, seq: u64, prev: Option<u64>) -> Result<Queued, Refused> {
