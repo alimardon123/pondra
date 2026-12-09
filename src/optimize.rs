@@ -162,7 +162,8 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let readers = crate::registry::get().find::<crate::casts::CastReaders>().map(|r| r.0.clone()).unwrap_or_default();
     rules.insert(at, Arc::new(crate::casts::TextCasts(readers))); // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(rules.len(), |i| i + 1);
-    for rule in crate::registry::get().section::<Analyzers>().0.iter().rev() {
+    let added = crate::registry::get().find::<Analyzers>().map_or(&[][..], |a| &a.0[..]); // (none in a build without Spark SQL, the one that adds them)
+    for rule in added.iter().rev() {
         rules.insert(at, rule.clone()); // (just after type coercion, in the order they were added: what reads the casts it makes)
     }
     rules.push(Arc::new(crate::casts::Rounds)); // (after type coercion: the casts it adds round too)
