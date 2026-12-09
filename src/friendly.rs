@@ -1447,6 +1447,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         if let Statement::CreateView(CreateView { materialized: true, query, .. }) = s {
             unparen(query);
         }
+        names_twice(s)?; // (a name given twice: refused where it is read, before `distinct_aliases` names the later one)
         unalias(s)?; // (`DELETE FROM t AS d`: `d.col` is `t.col` in the rows' query, which names the table)
         series_names(s);
     }
@@ -1846,7 +1847,7 @@ fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(Control
 /// Two items of a SELECT list named alike where one of them is named with AS (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
 /// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
-/// read from the statement as written (`pg_names`); a reference to the name reads the first.
+/// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
 fn distinct_aliases(s: &mut Select) {
     let named = |id: &Ident| if id.quote_style.is_some() { id.value.clone() } else { id.value.to_lowercase() };
     let names: Vec<Option<(String, bool)>> = s
@@ -1875,6 +1876,231 @@ fn distinct_aliases(s: &mut Select) {
         let fresh = (1..).map(|k| format!("{name}_{k}")).find(|n| !taken.contains(n)).expect("a free name");
         taken.insert(fresh.clone());
         *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('"', fresh) };
+    }
+}
+
+/// A name given twice in one SELECT list, as Postgres reads it (12-09 audit M6): each output name, a bare column's own or an
+/// AS, is the column a reference to it reads, so a name two items have is refused where it is read, not read as the first
+/// quietly (`distinct_aliases` names the later one only so the planner takes the list):
+/// - a table's, a view's or a materialized view's columns made from the list (`CREATE TABLE … AS`, `CREATE VIEW`): 42701;
+/// - a reference to it, alone or with the subquery's name, from the SELECT whose FROM has a subquery or a CTE that gives it
+///   twice (`SELECT a FROM (SELECT 1 AS a, 2 AS a) s`), or a USING naming it: 42702;
+/// - the query's own ORDER BY naming it where the two items are not one expression (`SELECT x, 1 AS x … ORDER BY x`): 42702.
+/// A query's answer still has both columns; `*` over such a subquery reads both.
+fn names_twice(stmt: &Statement) -> Result<()> {
+    let made = match stmt {
+        Statement::CreateTable(c) if c.columns.is_empty() => c.query.as_deref(),
+        Statement::CreateView(v) if v.columns.is_empty() => Some(&*v.query),
+        _ => None,
+    };
+    if let Some(name) = made.and_then(|q| twice(q).into_iter().next()) {
+        bail!(crate::codes::coded("42701", format!("column \"{name}\" specified more than once")));
+    }
+    let mut v = Twice { ctes: Vec::new() };
+    match crate::walk::visit(stmt, &mut v) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// A SELECT item's output name, as `distinct_aliases` reads it: its AS, or a bare column's name (the last part); a quoted
+/// name as written, any other in lower case. None for any other item (`*`, an expression, which the planner names).
+fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
+    let named = |id: &Ident| if id.quote_style.is_some() { id.value.clone() } else { id.value.to_lowercase() };
+    match i {
+        SelectItem::ExprWithAlias { alias, expr } => Some((named(alias), expr)),
+        SelectItem::UnnamedExpr(e @ Expr::Identifier(id)) => Some((named(id), e)),
+        SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (named(id), e)),
+        _ => None,
+    }
+}
+
+/// The SELECT a query's columns are named by: its own, or a set operation's leftmost.
+fn naming_select(q: &Query) -> Option<&Select> {
+    let mut body = q.body.as_ref();
+    loop {
+        match body {
+            SetExpr::Select(s) => return Some(s),
+            SetExpr::Query(q) => body = q.body.as_ref(),
+            SetExpr::SetOperation { left, .. } => body = left.as_ref(),
+            _ => return None,
+        }
+    }
+}
+
+/// The output names a query's columns have twice (`item_name`), in the order they first come.
+fn twice(q: &Query) -> Vec<String> {
+    let Some(s) = naming_select(q) else { return vec![] };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (name, _) in s.projection.iter().filter_map(item_name) {
+        if !seen.insert(name.clone()) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// The walk `names_twice` makes: each query's CTEs that give a name twice, in scope for the SELECTs inside it.
+struct Twice {
+    ctes: Vec<Vec<(String, Vec<String>)>>,
+}
+
+impl Twice {
+    /// The names each item of a SELECT's FROM gives twice, by the name a reference qualifies them with: a subquery's
+    /// alias, or a CTE's alias or its own name.
+    fn froms(&self, s: &Select) -> Vec<(Option<String>, Vec<String>)> {
+        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+        let mut out = Vec::new();
+        for r in s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
+            let (alias, names) = match r {
+                TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => (alias.as_ref().map(|a| lower(&a.name)), twice(subquery)),
+                TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+                    let Some(called) = name.0[0].as_ident().map(lower) else { continue };
+                    let Some(names) = self.ctes.iter().rev().flatten().find(|(c, _)| *c == called).map(|(_, n)| n.clone()) else { continue };
+                    (Some(alias.as_ref().map_or(called, |a| lower(&a.name))), names)
+                }
+                _ => continue,
+            };
+            if !names.is_empty() {
+                out.push((alias, names));
+            }
+        }
+        out
+    }
+}
+
+impl Visitor for Twice {
+    type Break = anyhow::Error;
+
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<anyhow::Error> {
+        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+        let ctes = q.with.iter().flat_map(|w| &w.cte_tables).filter(|c| c.alias.columns.is_empty()).map(|c| (lower(&c.alias.name), twice(&c.query)));
+        self.ctes.push(ctes.filter(|(_, n)| !n.is_empty()).collect());
+        // (ORDER BY a name two items have that are not one expression)
+        if let (Some(s), Some(OrderBy { kind: OrderByKind::Expressions(by), .. })) = (naming_select(q), &q.order_by) {
+            let items: Vec<(String, &Expr)> = s.projection.iter().filter_map(item_name).collect();
+            for o in by {
+                let Expr::Identifier(id) = &o.expr else { continue };
+                let name = if id.quote_style.is_some() { id.value.clone() } else { id.value.to_lowercase() };
+                let mut given = items.iter().filter(|(n, _)| *n == name).map(|(_, e)| *e);
+                if let Some(first) = given.next() {
+                    if given.any(|e| e != first) {
+                        return ControlFlow::Break(crate::codes::coded("42702", format!("ORDER BY \"{name}\" is ambiguous")).into());
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<anyhow::Error> {
+        self.ctes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<anyhow::Error> {
+        let froms = self.froms(s);
+        if froms.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+        let ambiguous = |name: &str| crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous"));
+        // (a USING that names it)
+        for j in s.from.iter().flat_map(|t| &t.joins) {
+            let (JoinOperator::Join(JoinConstraint::Using(names)) | JoinOperator::Inner(JoinConstraint::Using(names)) | JoinOperator::Left(JoinConstraint::Using(names))
+            | JoinOperator::LeftOuter(JoinConstraint::Using(names)) | JoinOperator::Right(JoinConstraint::Using(names)) | JoinOperator::RightOuter(JoinConstraint::Using(names))
+            | JoinOperator::FullOuter(JoinConstraint::Using(names))) = &j.join_operator else { continue };
+            for n in names.iter().filter_map(|n| n.0.last()?.as_ident().map(lower)) {
+                if froms.iter().any(|(_, twice)| twice.contains(&n)) {
+                    return ControlFlow::Break(ambiguous(&n).into());
+                }
+            }
+        }
+        // (a reference in this SELECT's own expressions, not in a query inside them, which has a FROM of its own)
+        let mut reads = Reads { depth: 0, found: None, froms: &froms, params: Vec::new() };
+        let mut exprs: Vec<&Expr> = s.projection.iter().filter_map(|i| match i {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+            _ => None,
+        }).collect();
+        exprs.extend(s.selection.iter().chain(&s.having).chain(&s.qualify));
+        if let GroupByExpr::Expressions(by, _) = &s.group_by {
+            exprs.extend(by);
+        }
+        for j in s.from.iter().flat_map(|t| &t.joins) {
+            if let JoinOperator::Join(JoinConstraint::On(e)) | JoinOperator::Inner(JoinConstraint::On(e)) | JoinOperator::Left(JoinConstraint::On(e)) | JoinOperator::LeftOuter(JoinConstraint::On(e))
+                | JoinOperator::Right(JoinConstraint::On(e)) | JoinOperator::RightOuter(JoinConstraint::On(e)) | JoinOperator::FullOuter(JoinConstraint::On(e)) = &j.join_operator {
+                exprs.push(e);
+            }
+        }
+        for e in exprs {
+            let _ = crate::walk::visit(e, &mut reads);
+            if let Some(name) = reads.found.take() {
+                return ControlFlow::Break(ambiguous(&name).into());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// A SELECT's expressions read for a name its FROM's items give twice (`Twice::froms`): alone, or after that item's name.
+struct Reads<'a> {
+    depth: usize,
+    found: Option<String>,
+    froms: &'a [(Option<String>, Vec<String>)],
+    /// The parameters of the lambdas the walk is inside (`x -> …`), which a name alone reads first.
+    params: Vec<String>,
+}
+
+/// A lambda's parameters' names, in lower case.
+fn lambda_params(l: &LambdaFunction) -> Vec<String> {
+    let ps: Vec<&LambdaFunctionParameter> = match &l.params {
+        OneOrManyWithParens::One(p) => vec![p],
+        OneOrManyWithParens::Many(ps) => ps.iter().collect(),
+    };
+    ps.iter().map(|p| p.name.value.to_lowercase()).collect()
+}
+
+impl Visitor for Reads<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        if let Expr::Lambda(l) = e {
+            self.params.extend(lambda_params(l));
+        }
+        if self.depth > 0 {
+            return ControlFlow::Continue(());
+        }
+        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+        let (by, name) = match e {
+            Expr::Identifier(id) if self.params.contains(&id.value.to_lowercase()) => return ControlFlow::Continue(()),
+            Expr::Identifier(id) => (None, lower(id)),
+            Expr::CompoundIdentifier(ids) if ids.len() == 2 => (Some(lower(&ids[0])), lower(&ids[1])),
+            _ => return ControlFlow::Continue(()),
+        };
+        if self.froms.iter().any(|(alias, twice)| twice.contains(&name) && (by.is_none() || by == *alias)) {
+            self.found = Some(name);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        if let Expr::Lambda(l) = e {
+            let n = lambda_params(l).len();
+            self.params.truncate(self.params.len().saturating_sub(n));
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -4184,7 +4410,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
 // ---------------------------------------------------------------- lambdas
 
 /// The higher-order functions, by every name they go by: their second argument is a lambda.
-const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "list_reduce", "array_reduce", "reduce", "spark_fold", "pondra_try"];
+const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "list_reduce", "array_reduce", "reduce", "spark_fold", "spark_sort_by", "pondra_try"];
 
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
@@ -4889,6 +5115,46 @@ mod tests {
         assert_eq!(named("SELECT 1 AS \"S LIKE \\abc\", 2 AS \"S LIKE \\abc\""), "SELECT 1 AS \"S LIKE \\abc\", 2 AS \"S LIKE \\abc_1\"");
         assert!(alias_twice("SELECT 1 AS a, 2 AS a") && alias_twice("SELECT x, 1 AS x FROM t") && alias_twice("SELECT 1 AS \"b c\", 2 AS \"b c\""));
         assert!(!alias_twice("SELECT x AS a, y AS b FROM t") && !alias_twice("SELECT 1 AS a UNION SELECT y AS b FROM t"));
+    }
+
+    #[test]
+    fn a_name_given_twice_is_refused_where_it_is_read() {
+        // (12-09 audit M6, as Postgres refuses them: 42701 for a table's or a view's columns, 42702 for a reference to the name)
+        let refused = |sql: &str| {
+            let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            names_twice(&stmts[0]).err().map(|e| (crate::codes::of(&e).to_string(), e.to_string()))
+        };
+        let given = |n: &str| format!("column \"{n}\" specified more than once");
+        let ambiguous = |n: &str| format!("column reference \"{n}\" is ambiguous");
+        for (sql, want) in [
+            ("CREATE TABLE t2 AS SELECT 1 AS a, 2 AS a", ("42701", given("a"))),
+            ("CREATE VIEW v AS SELECT x, 1 AS x FROM t", ("42701", given("x"))),
+            ("CREATE MATERIALIZED VIEW v AS SELECT t.x, u.x FROM t, u", ("42701", given("x"))),
+            ("SELECT a FROM (SELECT 1 AS a, 2 AS a) s", ("42702", ambiguous("a"))),
+            ("SELECT s.a FROM (SELECT 1 AS a, 2 AS A) s", ("42702", ambiguous("a"))),
+            ("SELECT 1 FROM (SELECT 1 AS a, 2 AS a) AS s WHERE a > 0", ("42702", ambiguous("a"))),
+            ("SELECT count(*) FROM (SELECT 1 AS a, 2 AS a) s GROUP BY a", ("42702", ambiguous("a"))),
+            ("WITH c AS (SELECT 1 AS a, 2 AS a) SELECT x.a FROM c AS x", ("42702", ambiguous("a"))),
+            ("SELECT * FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)", ("42702", ambiguous("a"))),
+            ("SELECT x, 1 AS x FROM t ORDER BY x", ("42702", "ORDER BY \"x\" is ambiguous".into())),
+        ] {
+            assert_eq!(refused(sql), Some((want.0.to_string(), want.1)), "{sql}");
+        }
+        // (the answer itself, `*` over it, another column, one expression twice ordered by, another relation's own column, a
+        // query inside with a FROM of its own, a column list naming them, and a write's positions are as they were)
+        for sql in [
+            "SELECT 1 AS a, 2 AS a",
+            "SELECT * FROM (SELECT 1 AS a, 2 AS a) s",
+            "SELECT b FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s",
+            "SELECT x, x FROM t ORDER BY x",
+            "SELECT t.a FROM t, (SELECT 1 AS a, 2 AS a) s",
+            "SELECT (SELECT max(a) FROM u) FROM (SELECT 1 AS a, 2 AS a) s",
+            "CREATE VIEW v (p, q) AS SELECT 1 AS a, 2 AS a",
+            "INSERT INTO t SELECT 1 AS a, 2 AS a",
+            "WITH c (p, q) AS (SELECT 1 AS a, 2 AS a) SELECT p FROM c",
+        ] {
+            assert_eq!(refused(sql), None, "{sql}");
+        }
     }
 
     #[test]

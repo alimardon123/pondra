@@ -133,10 +133,8 @@ impl crate::lake_state::LakeState for Hot {
     fn files_gone(&self, files: &[(String, u64)]) { self.forget(files) }
 }
 
-impl Lake {
-    /// This lake's hot columns (`Hot`).
-    pub fn hot(&self) -> Arc<Hot> { self.state::<Hot>().expect("the engine keeps a lake's hot columns (`engine::ENGINE`)") }
-}
+/// A lake's hot columns (`Hot`).
+pub fn of(lake: &Lake) -> Arc<Hot> { lake.state::<Hot>().expect("the engine keeps a lake's hot columns (`engine::ENGINE`)") }
 
 impl crate::ledger::Charged for Hot {
     fn held(&self) -> usize { self.usage().0 }
@@ -838,7 +836,7 @@ impl TableProvider for HotFiles {
             }
         };
         let (mut held, mut cold) = (vec![], vec![]);
-        let hot = self.lake.hot(); // (once a scan, not once a file)
+        let hot = of(&self.lake); // (once a scan, not once a file)
         // (a share of files by byte ranges: this scan's, or its session's, given to the reader of its files, `query::Pruned`)
         let cuts = self.cuts.clone().or_else(|| state.config().get_extension::<crate::scan::Ranges>());
         if let Some(c) = &cuts {
@@ -1800,12 +1798,12 @@ mod tests {
             assert_eq!(read().await?, cold, "member {m}: read again (the share loads after it)");
             let key = cut_key(&file, &mine);
             let mut waited = 0;
-            while lake.hot().get(&key, &schema).is_none() {
+            while of(&lake).get(&key, &schema).is_none() {
                 assert!(waited < 200, "member {m}: its share loaded under {key}");
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 waited += 1;
             }
-            assert!(lake.hot().get(path, &schema).is_none(), "member {m}: not the whole file");
+            assert!(of(&lake).get(path, &schema).is_none(), "member {m}: not the whole file");
             assert_eq!(read().await?, cold, "member {m}: from memory as from the file");
             all.extend(cold);
         }
@@ -1847,7 +1845,7 @@ mod tests {
         let first = scan(ctx.clone()).await?;
         drop(earlier);
         let mut waited = 0;
-        while lake.hot().get(path, &schema).is_none() {
+        while of(&lake).get(path, &schema).is_none() {
             assert!(waited < 200, "the file loaded once the earlier query was over");
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             waited += 1;
@@ -2055,5 +2053,33 @@ mod tests {
         open_gates(&kept);
         assert!(matches!(wait.try_recv(), Err(TryRecvError::Closed)), "let go with the plan still held");
         drop(kept);
+    }
+
+    /// A lake reads the machine of the node that opened it, not the process's (step 2's gate, and the sim's members):
+    /// of two nodes in one process on machines of 2 and 8 GB, each lake's hot columns may take half its own machine's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lake_is_sized_by_its_own_nodes_machine() -> anyhow::Result<()> {
+        struct Sized(usize);
+        impl crate::machine::Machine for Sized {
+            fn ram(&self) -> Option<usize> { Some(self.0) }
+            fn resident(&self) -> Option<usize> { None }
+            fn cores(&self) -> usize { 2 }
+            fn space(&self, _: &std::path::Path) -> Option<(u64, u64)> { None }
+        }
+        if crate::env::parse::<f64>("PONDRA_HOT_GB").is_some() {
+            return Ok(()); // (a budget the user gave is the hot columns' whatever the machine)
+        }
+        let mut sized = vec![];
+        for ram in [2usize << 30, 8 << 30] {
+            let dir = std::env::temp_dir().join(format!("pondra-machine-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir)?;
+            let node = crate::node_state::NodeState::on(crate::lifecycle::unhosted(), std::sync::Arc::new(Sized(ram)));
+            let lake = crate::store::Lake::open(dir.to_str().expect("a path"), true, false, node).await?;
+            sized.push(of(&lake).usage().1);
+            drop(lake);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(sized, [1 << 30, 4 << 30], "half of each node's own machine");
+        Ok(())
     }
 }
