@@ -19059,6 +19059,16 @@ def flows():
     pipe = {r["name"]: r for r in q("SELECT name, follows, kind, refresh FROM pondra.flows")}
     checks["pondra.flows: orders → silver → gold → platinum, silver → big"] = [pipe.get(n, {}).get("follows") for n in ("silver", "gold", "platinum", "big")] == ["orders", "silver", "gold", "silver"] and pipe["gold"]["kind"] == "aggregate"
     checks["…and gold → the views run whole, so listed"] = all(pipe.get(v, {}).get("follows") == "gold" and pipe[v].get("refresh") == "full" for v in whole)
+    # (G1f: pondra.flows' how, each node of a view's plan top down with its rule and what a changed row costs it, for a
+    # view of each way: row by row, adding up, by key, first rows)
+    q("CREATE MATERIALIZED VIEW tallies_mid AS SELECT id % 2 AS k, median(amount) AS m FROM tallies GROUP BY id % 2")
+    q("CREATE MATERIALIZED VIEW tallies_top AS SELECT id, amount FROM tallies ORDER BY amount DESC LIMIT 2")
+    how = {r["name"]: r.get("how") or [] for r in q("SELECT name, how FROM pondra.flows")}  # (JSON leaves out NULLs)
+    checks["pondra.flows' how: each node's rule, row by row (silver), adding up (gold), by key (a median) and first rows (ORDER BY … LIMIT)"] = \
+        "filter: row by row; per changed row, that row alone" in how.get("silver", []) and "scan of its source: row by row; per changed row, that row alone" in how.get("silver", []) \
+        and "aggregate: adds up; per changed row, one merge into its group's row" in how.get("gold", []) \
+        and "aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again" in how.get("tallies_mid", []) \
+        and any(n.startswith("limit: first rows, ") for n in how.get("tallies_top", []))
     # Changes of orders flow down the flow, in the same commit.
     q("UPDATE orders SET amount = amount + 7 WHERE id % 10 = 0")
     q("UPDATE orders SET amount = -amount WHERE id % 17 = 0")  # (in and out of silver's expectation)
@@ -19112,7 +19122,8 @@ def flows():
         time.sleep(0.3)
     checks["a kept plan keeps no write's count: a task counting each write's new rows adds up to every row"] = until(lambda: q("SELECT sum(n) AS n FROM counted")[0].get("n"), 15, secs=20) == 15
     checks["…nor its time: now() in a view differs from write to write"] = q("SELECT count(DISTINCT seen) AS t FROM stamped")[0]["t"] > 1
-    info = {"sent": sent_all, "refused": (refused or "")[:200], "said": {k: (v or "")[:160] for k, v in say.items()}, "made": made, "expectations": ex}
+    info = {"sent": sent_all, "refused": (refused or "")[:200], "said": {k: (v or "")[:160] for k, v in say.items()}, "made": made, "expectations": ex,
+            "how": {v: how.get(v) for v in ("silver", "gold", "tallies_mid", "tallies_top")}}
     a.kill(); b.kill()
     checks.update(fill_while_tiering())
     ok = all(checks.values())

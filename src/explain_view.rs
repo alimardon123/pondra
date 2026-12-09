@@ -161,7 +161,8 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     Ok(rows.into_iter().map(|(k, v)| (k, said(&v))).collect())
 }
 
-/// How view `v` (its table `meta`) is kept, in words: the way and why, its key, its history.
+/// How view `v` (its table `meta`) is kept, in words: the way and why, its key, its history, and each node of its plan
+/// with its rule (`View::how`).
 fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
     let mut rows = vec![];
     let mut say = |k: &str, t: String| rows.push((k.to_string(), t));
@@ -233,6 +234,9 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
     if v.ids {
         say("follows", "row by row: each row follows its source row's changes".into());
     }
+    for n in &v.how {
+        say("node", n.clone()); // (G1f: each node of its plan, top down, with its rule and its cost per changed row)
+    }
     rows
 }
 
@@ -274,6 +278,8 @@ mod tests {
         let get = |rows: &[(String, String)], k: &str| rows.iter().filter(|(r, _)| r == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
         let sums = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(coalesce(amount, 0)) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
         assert!(get(&sums, "kept")[0].starts_with("from each change") && get(&sums, "key")[0].starts_with("region: one row each") && get(&sums, "refuses").is_empty() && get(&sums, "changes").is_empty(), "{sums:?}");
+        // (G1f: each node of its plan, top down, with its rule and what a changed row costs it)
+        assert_eq!(get(&sums, "node"), ["projection: row by row; per changed row, that row alone", "aggregate: adds up; per changed row, one merge into its group's row", "scan of its source: row by row; per changed row, that row alone"], "{sums:?}");
         // (a sum of what may be NULL doesn't subtract a change: a group whose values all go has the sum NULL, not 0, so its
         // groups are worked out again, `TableMeta::null_sums`)
         let nullable = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
@@ -282,8 +288,10 @@ mod tests {
         assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].ends_with("worked out again in its own commit"), "{most:?}");
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
         assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
+        assert!(get(&median, "node").contains(&"aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again".to_string()), "{median:?}");
         let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
         assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
+        assert!(get(&ranked, "node").iter().any(|n| n.starts_with("limit: first rows, ")) && get(&ranked, "node").iter().any(|n| n.starts_with("sort: first rows, ")), "{ranked:?}");
         let checked = said("CREATE MATERIALIZED VIEW good (CHECK (amount > 0) ON VIOLATION DROP ROW, CHECK (id < 100)) AS SELECT * FROM orders", true).await?;
         assert_eq!(get(&checked, "check"), ["good_amount_check CHECK (amount > 0) ON VIOLATION DROP ROW: drops 0 of the rows there are now", "good_id_check CHECK (id < 100): no row there is now breaks it"], "{checked:?}");
         assert_eq!(get(&checked, "rows"), ["0 from the rows there are now"]);
