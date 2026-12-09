@@ -1101,7 +1101,7 @@ fn layer(t: &TableFactor, lake: &HashMap<String, Vec<String>>, open: bool) -> Re
                 }
                 Some(_) => {}
             }
-            Some(within_interval(interval)?)
+            Some(within_interval(&interval)?)
         }
         None => None,
     };
@@ -2230,7 +2230,7 @@ mod tests {
         assert!(text(sql).contains("PATTERN (a b+ c) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true)"), "{}", text(sql));
         let TableFactor::MatchRecognize { pattern, symbols, .. } = clause(sql) else { panic!("a clause") };
         let (text, within, rest) = clause_of(&pattern, &symbols).expect("a pattern");
-        assert_eq!((text.as_str(), within.map(ToString::to_string).as_deref()), ("a b+ c", Some("INTERVAL '1' HOUR")));
+        assert_eq!((text.as_str(), within.map(|w| w.to_string()).as_deref()), ("a b+ c", Some("INTERVAL '1' HOUR")));
         assert_eq!(rest.iter().map(|d| d.symbol.value.as_str()).collect::<Vec<_>>(), ["b"]);
     }
 
