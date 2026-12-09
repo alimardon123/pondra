@@ -223,9 +223,13 @@ impl Lists {
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
     }
-    /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT).
-    fn narrowed(&self, args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
+    /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT). `inner` is asked for its
+    /// own type (its UInt64), not this one's: a debug build checks that an answer is of the type its call was told.
+    fn narrowed(&self, mut args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
         let n = args.number_rows;
+        let scalars: Vec<Option<&ScalarValue>> = args.args.iter().map(|a| match a { ColumnarValue::Scalar(s) => Some(s), ColumnarValue::Array(_) => None }).collect();
+        let own = self.inner.return_field_from_args(ReturnFieldArgs { arg_fields: &args.arg_fields, scalar_arguments: &scalars })?;
+        args.return_field = own;
         Ok(cast(&self.inner.invoke_with_args(args)?.into_array(n)?, &to)?)
     }
     /// Whether the list holds the item, NULL where the list or the item is NULL (an untyped NULL one is NULL throughout).

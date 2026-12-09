@@ -89,7 +89,8 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkFromCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkSchemaOfCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkCastText::new())); // (a cast to text: a nested value as Spark writes it, `csv::SparkCastText`)
-    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new())); // (`json`: Spark's JSON, as its functions of the text)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new(false))); // (`json`: Spark's JSON, as its functions of the text)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new(true))); // (and under the LAST_WIN map key policy)
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkToJson::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkSchemaOfJson::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkJsonText::new())); // (a JSON value's text as Spark's writer gives it: `json_tuple`, `get_json_object`)
@@ -1550,6 +1551,11 @@ mod tests {
             assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), CASE WHEN 1 = 0 THEN map(2, 'b') END)", policy)?).await?, "NULL");
             assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'))", policy)?).await?, "{1: a}");
         }
+        // (from_json into a MAP: under EXCEPTION a key given twice makes the text a malformed record, NULL, as Spark's
+        // PERMISSIVE reader gives one; under LAST_WIN the key keeps its first place and its last value)
+        let json = r#"SELECT from_json('{"a":1,"b":2,"a":3}', 'MAP<STRING,INT>')"#;
+        assert_eq!(text_of(&ctx, &spark(json, "EXCEPTION")?).await?, "NULL");
+        assert_eq!(text_of(&ctx, &spark(json, "LAST_WIN")?).await?, "{a: 3, b: 2}");
         let refused = spark("SELECT 1", "FIRST_WIN").unwrap_err();
         assert_eq!(crate::codes::of(&refused), "22023", "{refused}");
         Ok(())

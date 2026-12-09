@@ -813,6 +813,10 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
                     f.name = ast::ObjectName::from(vec![ast::Ident::new(functions::last_win(builder))]);
                     None
                 }
+                ("from_json", _) if last_win => {
+                    f.name = ast::ObjectName::from(vec![ast::Ident::new("spark_from_json_last_win")]); // (a MAP's key given twice: `json::Options::last_win`)
+                    None
+                }
                 // (`map_concat`: the maps' entries in one map, built as Spark's map builder builds one, so a key in two raises as
                 // Spark's default does, or keeps its first place and last value under LAST_WIN; NULL where any map is)
                 ("map_concat", []) if plain => Some(expr("map(make_array(), make_array())")?),
