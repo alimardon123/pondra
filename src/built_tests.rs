@@ -183,6 +183,14 @@ mod dialect {
     }
 }
 
+mod machine {
+    /// The program's unit tests are a floor's (`registry::unit_tests`): with no machine installed, theirs is a test's
+    /// fixed one, as base's own are.
+    #[test]
+    fn the_programs_unit_tests_are_a_floors() {
+        assert!(crate::registry::unit_tests());
+    }
+}
 
 mod env {
     use crate::env::*;

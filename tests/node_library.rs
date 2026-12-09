@@ -153,6 +153,13 @@ fn state_name(state: &State) -> &'static str {
     }
 }
 
+/// The integration tests build base's `testing` feature, but link the library as a host does: a process that installed
+/// no machine reads nothing of it (`machine::process`), not a unit test's fixed one (16 GB).
+#[test]
+fn the_library_is_a_hosts_not_a_unit_tests() {
+    assert!(!pondra::registry::unit_tests());
+}
+
 #[test]
 fn a_library_node_takes_over_recovers_and_refuses_by_name() {
     // (the node's own stacks, as the program's: a query's planning needs more than a test thread's 2 MB, invariant 195)
