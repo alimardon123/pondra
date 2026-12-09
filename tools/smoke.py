@@ -58,7 +58,7 @@ def main():
     spark = [one("SELECT * FROM spark_sql('SELECT 1 AS a')"), one("SELECT spark_expr('1 + 1') AS e"), one("SET language = spark; SELECT 1 AS a")]
     if LEAN:
         checks["the lean build refuses Spark SQL's functions and language by name, saying the standard program has it"] = \
-            all(r.returncode != 0 and "leaves out Spark SQL" in r.stderr and STANDARD in r.stderr for r in spark)
+            all(r.returncode != 0 and "this lean build leaves out" in r.stderr and "Spark SQL" in r.stderr and STANDARD in r.stderr for r in spark)
     else:
         checks["Spark SQL's functions and its language answer"] = [json.loads(r.stdout) if r.returncode == 0 else None for r in spark] == [[{"a": 1}], [{"e": 2}], [{"a": 1}]]
     both = []
