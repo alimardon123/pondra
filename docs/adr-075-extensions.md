@@ -271,6 +271,10 @@ SHOW CREATE EXTENSION h3;   -- INSTALL h3 VERSION '2.0.3' SHA256 '…' WITH (…
 | signed by the lake's admin key | in that lake | same page |
 | unsigned | with `allow_unsigned_extensions`, an admin's | app tab only |
 
+A third root, repositories (`CREATE EXTENSION REPOSITORY`, each pinning its keys by fingerprint, the
+signature checked at install and at every load), comes after the redesign (ledger `lnk1209/E1`); the
+record already keeps the signer's fingerprint for it (`signed_by`, shown by `extensions()`).
+
 Wasm parts are sandboxed whatever their level: no files, network or secrets unless granted, a memory
 limit (`PONDRA_EXTENSION_MB`, 256) and a time limit per call (epoch interruption); a runaway call
 fails its query, the node goes on. Python parts are not sandboxed (ADR-027), so they need a signed
