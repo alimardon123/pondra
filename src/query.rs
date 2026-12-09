@@ -238,20 +238,35 @@ pub type Tails = crate::ledger::ByteLru<String, Vec<Arc<Tail>>>;
 /// An empty `Tails`, holding at most `TAILS`.
 pub fn tails() -> Tails { Tails::new(TAILS) }
 
+/// The lake's tables' tails under their `Mutex`, newtyped so base's state trait and charge can be implemented for them here
+/// (the orphan rule: a `Mutex` is foreign to this crate).
+pub struct TailsCell(std::sync::Mutex<Tails>);
+
+impl std::ops::Deref for TailsCell {
+    type Target = std::sync::Mutex<Tails>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl crate::ledger::Charged for TailsCell {
+    fn held(&self) -> usize { crate::ledger::Charged::held(&self.0) }
+    fn give_back(&self, bytes: usize) -> usize { crate::ledger::Charged::give_back(&self.0, bytes) }
+    fn gives_back(&self) -> bool { crate::ledger::Charged::gives_back(&self.0) }
+}
+
 /// A lake's tables' tails, made as it opens (`lake_state::Registered::add_at_open`): its caches give memory back in the
 /// order it lists them (`Lake::caches`), and every query of a table reads them.
-impl crate::lake_state::LakeState for std::sync::Mutex<Tails> {
+impl crate::lake_state::LakeState for TailsCell {
     const NAME: &'static str = "tails";
     const ABOUT: &'static str = "tables' tails as queries read them: by table, one a form";
 
-    fn make() -> Self { std::sync::Mutex::new(tails()) }
+    fn make() -> Self { TailsCell(std::sync::Mutex::new(tails())) }
 
     fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self) }
 }
 
 impl Lake {
     /// This lake's tables' tails as queries read them (`Tails`).
-    pub fn tails(&self) -> Arc<std::sync::Mutex<Tails>> { self.state::<std::sync::Mutex<Tails>>().expect("the engine keeps a lake's tails (`engine::ENGINE`)") }
+    pub fn tails(&self) -> Arc<TailsCell> { self.state::<TailsCell>().expect("the engine keeps a lake's tails (`engine::ENGINE`)") }
 }
 
 /// All rows of a table (files ∪ tail up to `upto`); upsert tables carry `_ord` (0 for files).
@@ -2329,7 +2344,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             ctx.register_catalog(ns.clone(), catalog);
         }
     }
-    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty(); // (a system table: its rows are the node's, not the tables' entries)
+    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty() || crate::lineage::mentioned(&text) || crate::usage::mentioned(&text); // (a system table: its rows are the node's, not the tables' entries)
     if system_read && default.schema("pondra").is_none() {
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
@@ -2351,17 +2366,31 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             };
             system.register_table("audit".into(), audit)?;
         }
-        if text.to_lowercase().contains("pondra.history") || text.to_lowercase().contains("pondra.learned") {
-            // (every statement's row: an admin's all, anyone else's their own: `history.rs`; what they learned, `learned.rs`)
-            let history = match lake.cat.meta(&crate::store::table_key(crate::history::TABLE)).await? {
-                Some(meta) => named(&ctx, table_view(lake, &ctx, crate::history::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
+        let (lineage, usage) = (crate::lineage::mentioned(&text), crate::usage::mentioned(&text));
+        if text.to_lowercase().contains("pondra.history") || text.to_lowercase().contains("pondra.learned") || lineage || usage {
+            // (every statement's row: an admin's all, anyone else's their own: `history.rs`; what they learned, `learned.rs`;
+            // and the edges from what they read to what they wrote, with the catalog's and the measures': `lineage.rs`)
+            let kept = lake.cat.meta(&crate::store::table_key(crate::history::TABLE)).await?;
+            let history = match &kept {
+                Some(meta) => named(&ctx, table_view(lake, &ctx, crate::history::TABLE, meta, named_sys, upto, scope).await?, meta, false)?,
                 None => crate::history::empty()?,
             };
-            let history = crate::history::visible(&ctx, history, scope)?;
-            if text.to_lowercase().contains("pondra.learned") {
-                system.register_table("learned".into(), crate::learned::table(&ctx, history.clone()).await?)?;
+            let history = crate::history::visible(&ctx, history, scope);
+            if lineage {
+                // (a scope that names no one reads no statement: the catalog's and the measures' edges alone)
+                system.register_table("lineage".into(), Box::pin(crate::lineage::table(lake, &ctx, history.as_ref().ok().filter(|_| kept.is_some()).cloned(), scope)).await?)?;
             }
-            system.register_table("history".into(), history)?;
+            if usage {
+                // (the same: no statement, every object 0)
+                system.register_table("usage".into(), Box::pin(crate::usage::table(lake, &ctx, history.as_ref().ok().filter(|_| kept.is_some()).cloned(), scope)).await?)?;
+            }
+            if text.to_lowercase().contains("pondra.history") || text.to_lowercase().contains("pondra.learned") {
+                let history = history?;
+                if text.to_lowercase().contains("pondra.learned") {
+                    system.register_table("learned".into(), crate::learned::table(&ctx, history.clone()).await?)?;
+                }
+                system.register_table("history".into(), history)?;
+            }
         }
         if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)

@@ -936,6 +936,7 @@ pub(crate) async fn made_from(lake: &Lake, name: &str) -> Result<Vec<String>> {
 
 /// `create`'s view, of its query with its CTEs and plain views written in (`sql`); `as_written` is the query as written.
 pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Options, scope: &crate::rights::Scope) -> Result<()> {
+    use crate::rules_of_change::{Rule, Step};
     if o.once {
         return crate::once::create(lake, name, sql, o, scope).await; // (`EMIT FINAL`)
     }
@@ -980,12 +981,6 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // combined as they are read: what follows it must combine them too (`merges`: a rollup).
     let upstream = lake.cat.get::<View>(&view_key(&source)).await?;
     let partial = upstream.is_some() && !src.merge.is_empty();
-    // (what a view can follow only by running its query again, and why)
-    let only_whole = match () {
-        _ if src.finish.is_some() => Some(format!("{source} works its columns out as it is read (avg, HAVING, …), from partial rows a view can't follow")),
-        _ if src.history.is_some() => Some(format!("{source} is a history view, whose __start_at and __end_at are worked out as it is read")),
-        _ => None,
-    };
     ensure!(history.is_none() || (sessions.is_none() && join.is_none() && emit.is_none()), "a history view keeps each version as it comes: not with windows, sessions or a stream join");
     ensure!(expect.is_empty() || (sessions.is_none() && join.is_none() && emit.is_none()), "checks test a view's rows as it writes them: a view that emits windows or sessions, or joins streams, writes them later. Put them on a view before it");
     // (a view kept by key, or one that follows such a view row by row: its rows are replaced as their groups are worked out again)
@@ -1014,15 +1009,10 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // Its query run again (ADR-056, ADR-059) when asked, or when the rows alone can't keep it: by
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
     let plain = emit.is_none() && keep.is_none() && history.is_none() && expect.is_empty();
-    let rerun = |how: crate::rerun::How, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, moves.clone(), from.clone(), query_written.clone(), newest.clone(), versions.clone(), defined.clone(), scope);
-    let whole = |why: String| rerun(crate::rerun::How::Full, Some(format!("{why}: the whole query is run again")));
+    let rerun = |how: Rule, why: Option<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, how, why, lag_secs, moves.clone(), from.clone(), query_written.clone(), newest.clone(), versions.clone(), defined.clone(), scope);
     if let Some(how) = refresh.filter(|r| *r != Refresh::Incremental) {
         ensure!(plain, "a view that runs its query again writes its rows as it works them out: not with windows, EMIT FINAL, history or checks");
-        return rerun(if how == Refresh::Full { crate::rerun::How::Full } else { crate::rerun::How::ByKey }, None).await;
-    }
-    if let Some(why) = only_whole {
-        ensure!(plain && refresh.is_none(), "{why}: make {name} from {source}'s own source, or let it run its query again (no refresh = 'incremental', windows, history or checks)");
-        return whole(why).await;
+        return rerun(if how == Refresh::Full { Rule::Whole } else { Rule::ByKey }, None).await;
     }
     // A GROUP BY whose answers need a last step (avg, HAVING, …): its table keeps the partial
     // query's rows, and reads finish them (`finish.rs`).
@@ -1038,45 +1028,30 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         };
         let (key, merge) = merges(&plan, partial.then_some((source.as_str(), &src)))?;
         Ok::<_, anyhow::Error>((sql, planned, plan, finish, key, merge))
+    }.await;
+    // (its way: from a walk of its plan and what it reads of its source, kept from each change, by key or run whole, and
+    // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
+    let seen = crate::rules_of_change::Source {
+        name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
+        joins: crate::rerun::joins(lake, &plan, written, &source).await.is_ok(),
+        kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
-    // (what `rerun::create` takes by key: else the query runs whole)
-    let fits = crate::rerun::keys(&plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some())
-        && crate::rerun::joins(lake, &plan, written, &source).await.is_ok();
-    let (sql, planned, plan, finish, key, merge) = match kept.await {
+    let way = crate::rules_of_change::way(&plan, &seen);
+    let cause = way.cause.clone().unwrap_or_default();
+    if way.step == Some(Step::Source) {
+        ensure!(plain && refresh.is_none(), "{cause}: make {name} from {source}'s own source, or let it run its query again (no refresh = 'incremental', windows, history or checks)");
+        return rerun(way.view, way.reason).await;
+    }
+    let (sql, planned, plan, finish, key, merge) = match kept {
         Ok(k) => k,
-        // (what the rows alone can't keep: by key, if it can be; else run whole)
-        Err(e) if plain && refresh.is_none() => {
-            let need = crate::rerun::needs(&plan);
-            return match (need, fits) {
-                (Some(need), true) => rerun(crate::rerun::How::ByKey, Some(format!("{need}: the groups a change touches are worked out again"))).await,
-                (Some(need), false) => whole(format!("{need}, and {}", match crate::rerun::keys(&plan) {
-                    _ if !src.key.is_empty() => format!("{source} is keyed (a new row says nothing of the group its key's old row was in)"),
-                    _ if !src.merge.is_empty() || src.finish.is_some() => format!("{source} keeps partial rows"),
-                    _ if src.history.is_some() => format!("{source} is a history view (its versions are worked out as it is read)"),
-                    Err(e) => format!("{e:#}"),
-                    Ok(_) => format!("{source} cuts sessions as they close"),
-                })).await,
-                (None, _) => whole(e.to_string().split(": ").next().unwrap_or_default().to_string()).await,
-            };
-        }
+        // (what the rows alone can't keep: by key, if it can be; else run whole: `way`'s Step::Kept)
+        Err(_) if plain && refresh.is_none() => return rerun(way.view, way.reason).await,
         Err(e) => return Err(e),
     };
     // (a query that looks across its source's rows, which each write's rows alone can't answer)
-    if let Some(what) = crate::rerun::across(&plan, &source) {
-        ensure!(plain && refresh.is_none(), "{what}: a view kept from each write's rows can't answer it, and one that runs its query again (refresh = 'full') can't have windows, EMIT FINAL, history or checks");
-        // (windows within keys it selects: only the keys a change touches; `fits` holds only for them here)
-        // (first rows, each key's or of all: kept from the change while rows are only added, `top.rs`)
-        let top = crate::top::Top::of(&plan).filter(|_| crate::rerun::unfollow(&src).is_none());
-        return match crate::rerun::keys(&plan) {
-            Ok(keys) if fits => rerun(crate::rerun::How::ByKey, Some(match top.filter(|t| t.by == keys) {
-                Some(t) => format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; while rows are only added, {}", keys.join(", "), t.said()),
-                None => format!("{what}, each {}'s apart: the ones a change touches are worked out again", keys.join(", ")),
-            })).await,
-            _ => match top.filter(|t| t.by.is_empty()) {
-                Some(t) => rerun(crate::rerun::How::Full, Some(format!("{what}: the whole query is run again after a delete or an update; while rows are only added, {}", t.said()))).await,
-                None => whole(what).await,
-            },
-        };
+    if way.step == Some(Step::Across) {
+        ensure!(plain && refresh.is_none(), "{cause}: a view kept from each write's rows can't answer it, and one that runs its query again (refresh = 'full') can't have windows, EMIT FINAL, history or checks");
+        return rerun(way.view, way.reason).await;
     }
     ensure!(newest.is_none(), "{name}: a view of each key's newest row ranks its rows, so it is kept by key or run whole");
     if let Some(words) = moves.words(lag_secs) {
@@ -1090,22 +1065,16 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     }
     // (row by row over a table, or over a view that is, or one kept by key, or a row view of the tables it joins (M18c),
     // whose rows change: then a row keeps its first source row's id)
-    let ids = merge.is_empty() && alone(&plan, false) && upstream.as_ref().is_none_or(|u| u.ids || u.rerun.is_some() || by_source(u, &src));
+    let ids = keeps_ids(&plan, &merge, upstream.as_ref(), &src);
+    // (its rows are replaced as their groups are worked out again: what follows must take them back: `way`'s
+    // Step::Replaced when it can't)
     if let Some(k) = &replaced_by {
-        // (its rows are replaced as their groups are worked out again: what follows must take them back)
-        let again = match k == &source {
-            true => format!("{source} runs its query again"),
-            false => format!("{source} follows {k}, which runs its query again"),
-        };
-        let subtracts = !merge.is_empty() && alone(&plan, true) && merge.values().all(|f| ["sum", "count"].contains(&f.as_str()) || crate::finish::parts(f)) && merge.values().any(|f| f == "count");
-        if !(ids || subtracts) && plain && refresh.is_none() {
-            let why = format!("{again}, replacing its rows, and only a view row by row or of sums and counts takes them back");
-            return match fits {
-                true => rerun(crate::rerun::How::ByKey, Some(format!("{why}: the groups a change touches are worked out again"))).await,
-                false => whole(why).await,
-            };
+        let again = crate::rules_of_change::again(&source, k);
+        if way.step == Some(Step::Replaced) && plain && refresh.is_none() {
+            return rerun(way.view, way.reason).await;
         }
-        if !(emit.is_none() && keep.is_none() && history.is_none() && (ids || subtracts)) {
+        // (Step::Replaced is exactly "neither keeps ids nor takes rows back from sums and counts": `chosen`'s check)
+        if way.step == Some(Step::Replaced) || emit.is_some() || keep.is_some() || history.is_some() {
             return Err(coded("0A000", format!("{again}: its rows are replaced as it works them out, so a view of it takes rows back: row by row, or a GROUP BY of sums and counts (with count(*)), or one that runs its query again itself (WITH (refresh = 'full'))")));
         }
     }
@@ -1152,7 +1121,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // (the tables a GROUP BY view joins, or a row view over inner joins: a write to one works the groups, or the source
     // rows, it touches out again, M18b, M18c)
     let rows = meta.merge.is_empty() && match crate::rerun::shape(lake, &planned, &source, None, scope).await? {
-        Some(p) => crate::rerun::plain_joins(&p, Some(&source)),
+        Some(p) => crate::rules_of_change::plain_joins(&p, Some(&source)),
         None => false,
     };
     // (a row view's checks test the rows a change works out again too, as they test its new ones: `derive`'s `by_source`)
@@ -2235,6 +2204,13 @@ async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
     let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, &crate::auth::Principal::node().scope).await?;
     Ok(crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan())
+}
+
+/// Does a view keep each row's source row id (`View::ids`): row by row (`alone`) over a table, over a view that keeps
+/// them, one kept by key, or a row view of the tables it joins (M18c), whose rows change: then a row keeps its first
+/// source row's id. `plan`: the plan its table keeps; `merge`: how its aggregates merge (none: row by row).
+pub(crate) fn keeps_ids(plan: &LogicalPlan, merge: &BTreeMap<String, String>, upstream: Option<&View>, src: &TableMeta) -> bool {
+    merge.is_empty() && alone(plan, false) && upstream.is_none_or(|u| u.ids || u.rerun.is_some() || by_source(u, src))
 }
 
 /// Does a view read its source alone, row by row: projections and filters over one table, no

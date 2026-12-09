@@ -44,7 +44,7 @@ pub enum Run {
 #[derive(Clone, Copy, Debug)]
 pub struct Parse {
     pub claims: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))] // (read by its test: `dialect::tests`)
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))] // (read by its test: `dialect::tests`)
     pub reads: &'static [&'static str],
     pub hook: Hook,
 }
@@ -126,7 +126,7 @@ impl Passes {
     }
 
     /// The passes, in the order the front runs them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn all(&self) -> &[Pass] {
         &self.all
     }
@@ -288,7 +288,7 @@ pub fn get() -> &'static Passes {
 
 /// Whether a pass whose trigger didn't fire is run anyway, and its having something to do refused (`missed`):
 /// `env::front_checked`.
-pub(crate) fn checked() -> bool { crate::env::front_checked() }
+pub fn checked() -> bool { crate::env::front_checked() }
 
 fn missed(p: &Pass, sql: &str) -> String {
     format!("passes: {} had something to do in a text its trigger missed (its words and marks are short of its look): {sql}", p.name)
@@ -384,14 +384,17 @@ fn follows(sql: &str, mut at: usize, rest: &[&str]) -> bool {
     true
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "testing"))]
+pub mod tests {
     use super::*;
 
+    #[cfg_attr(not(test), allow(dead_code))] // (base's own tests read these; the root crate's read `texts`)
     fn refuse_none(_: &str) -> anyhow::Result<()> { Ok(()) }
+    #[cfg_attr(not(test), allow(dead_code))]
     fn text_none(s: &str) -> anyhow::Result<Cow<'_, str>> { Ok(Cow::Borrowed(s)) }
     fn wants_none(_: &str) -> bool { false }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn pass(name: &'static str, phase: Phase, order: u16, words: &[&'static str], marks: &[&'static [&'static str]]) -> Pass {
         let run = match phase {
             Phase::Refuse => Run::Refuse(refuse_none),
@@ -447,62 +450,15 @@ pub(crate) mod tests {
         s.add(Pass { name: "b.two", order: 2, words: vec!["x"], marks: vec![], run: hook("[") });
     }
 
-    /// Every pass of this build is quiet where its trigger is not in the text: a refusal lets the text go, a text pass gives
-    /// it back as it was, a look finds nothing. Over a corpus of the SQL this repository holds (its tests' strings, the
-    /// harness's, the conformance files, the docs' examples, TPC-H, the answers recorded from Postgres), each pass on the
-    /// text as the passes before it left it, as the front runs them.
-    #[test]
-    fn a_pass_whose_trigger_is_not_in_a_text_has_nothing_to_do_there() {
-        let s = get();
-        let quiet = |p: &Pass, sql: &str| match p.run {
-            Run::Refuse(f) => f(sql).is_ok(),
-            Run::Text(f) => f(sql).is_ok_and(|t| t == sql),
-            Run::Wants(f) => !f(sql),
-            Run::Parse(_) => true, // (a hook reads in the parse: `dialect::tests`)
-        };
-        let corpus = corpus();
-        assert!(corpus.len() > 5000, "the corpus is the repository's SQL: {} texts", corpus.len());
-        let mut missed: Vec<String> = vec![];
-        let ran = std::cell::Cell::new(0);
-        for sql in &corpus {
-            let look = |text: &str, phase: Phase, missed: &mut Vec<String>| {
-                let fired = s.fired(text);
-                for (_, p) in s.all().iter().enumerate().filter(|(i, p)| p.phase() == phase && !fired.has(*i)) {
-                    ran.set(ran.get() + 1);
-                    if !quiet(p, text) {
-                        missed.push(format!("{}: {text}", p.name));
-                    }
-                }
-            };
-            look(sql, Phase::Refuse, &mut missed);
-            let mut text = sql.clone();
-            for (i, p) in s.all().iter().enumerate().filter(|(_, p)| p.phase() == Phase::Text) {
-                match s.fired(&text).has(i) {
-                    true => {
-                        if let Run::Text(f) = p.run {
-                            if let Ok(t) = f(&text) {
-                                text = t.into_owned();
-                            }
-                        }
-                    }
-                    false if !quiet(p, &text) => missed.push(format!("{}: {text}", p.name)),
-                    false => ran.set(ran.get() + 1),
-                }
-            }
-            look(&text, Phase::Wants, &mut missed);
-        }
-        assert!(missed.is_empty(), "{} misses over {} texts (a trigger short of its look), the first: {:#?}", missed.len(), corpus.len(), &missed[..missed.len().min(20)]);
-        assert!(ran.get() > corpus.len(), "the passes ran where their triggers were not");
-    }
-
     /// The repository's SQL: string literals that start as a statement does in src/ and tools/harness.py, the records of
     /// tests/forms/*.slt, the docs' sql blocks, TPC-H's queries and the texts recorded from Postgres (tools/pg16).
-    pub(crate) fn corpus() -> Vec<String> { texts("") }
+    pub fn corpus() -> Vec<String> { texts("") }
 
     /// The corpus, with the texts that start with these words too (`|backup|restore`).
-    pub(crate) fn texts(more: &str) -> Vec<String> {
+    pub fn texts(more: &str) -> Vec<String> {
         use std::collections::BTreeSet;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // (the checkout: base is one crate of the workspace, its manifest dir is `base/`)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the checkout");
         let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
         let files = |dir: &str, ext: &str| -> Vec<std::path::PathBuf> {
             let mut out = vec![];
@@ -528,7 +484,8 @@ pub(crate) mod tests {
                 out.insert(t);
             }
         };
-        for p in files("src", "rs").into_iter().chain([root.join("tools/harness.py")]) {
+        // (the root crate's sources and base's: the same corpus as before the cut)
+        for p in files("src", "rs").into_iter().chain(files("base/src", "rs")).chain([root.join("tools/harness.py")]) {
             for c in strings.captures_iter(&read(&p)) {
                 match (c.get(1).or(c.get(2)), c.get(3)) {
                     (Some(raw), _) => take(raw.as_str().to_string()),
@@ -572,53 +529,6 @@ pub(crate) mod tests {
             }
         }
         out.into_iter().collect()
-    }
-
-    /// This build's passes run in the order the front ran them when each was named in `front::expand`: the refusals, the
-    /// text's rewrites, then the tree passes' looks. A new pass takes a place of its own (`Passes::add`).
-    #[test]
-    fn this_builds_passes_run_in_the_fronts_order() {
-        let names = get().all().iter().map(|p| (p.phase(), p.name)).collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            [
-                (Phase::Refuse, "kept.refused"),
-                (Phase::Refuse, "dialect_stmts.refused"),
-                (Phase::Refuse, "dialect_stmts.skip_locked"),
-                (Phase::Refuse, "pattern.refused"),
-                (Phase::Refuse, "create.toast"),
-                (Phase::Text, "past_names.syntax"),
-                (Phase::Text, "friendly.text"),
-                (Phase::Text, "pattern.text"),
-                (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
-                (Phase::Wants, "sparksql.schemas"), // (a tree pass's look: Spark's `schema_of_xml` of a literal, folded to its own)
-                (Phase::Wants, "sparksql.rules"), // (Spark's functions that are Pondra's SQL, `spark_count_if(…)` written out)
-                (Phase::Wants, "sparksql.generators"), // (a tree pass's look: a select's generator, its columns by its source's type)
-                (Phase::Wants, "friendly.forms"),
-                (Phase::Wants, "friendly.marked"),
-                (Phase::Wants, "friendly.aliases"),
-                (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
-                (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
-                (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
-                (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
-                (Phase::Wants, "pattern.wanted"),
-                (Phase::Wants, "pg_casts.names_a_type"),
-                (Phase::Wants, "lateral.implicit"), // (DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item)
-                (Phase::Wants, "grouping.regroups"),
-                (Phase::Parse, "friendly.comprehension"),
-                (Phase::Parse, "friendly.lambda"),
-                (Phase::Parse, "friendly.pivot"),
-                (Phase::Parse, "friendly.unpivot"),
-                (Phase::Parse, "friendly.power"),
-                (Phase::Parse, "about.inline"),
-                (Phase::Parse, "measures.as_measure"),
-                (Phase::Parse, "at.at"),
-                (Phase::Parse, "at.current"),
-                (Phase::Parse, "friendly.in_list"),
-                (Phase::Parse, "friendly.glob"),
-                (Phase::Parse, "friendly.xor"),
-            ]
-        );
     }
 
     /// The section's passes run in their phases' order, and a text pass sees the text the passes before it left: a

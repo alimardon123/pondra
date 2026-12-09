@@ -77,10 +77,10 @@ impl Machine for Unknown {
 /// A unit test's machine, when its test installed none: fixed, so no test depends on the machine it runs on. As CI's
 /// runner is: 16 GB, the cores the standard library sees, and a disk with 64 GB free of 128. It reads no resident
 /// memory, so no memory watch runs beside a test.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 struct Testing;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl Machine for Testing {
     fn ram(&self) -> Option<usize> { Some(16 << 30) }
     fn resident(&self) -> Option<usize> { None }
@@ -101,9 +101,9 @@ pub fn install(machine: Mach) -> Mach { INSTALLED.get_or_init(|| machine).clone(
 pub fn process() -> &'static dyn Machine {
     match INSTALLED.get() {
         Some(m) => m.as_ref(),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         None => &Testing,
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "testing")))]
         None => &Unknown,
     }
 }
@@ -112,9 +112,9 @@ pub fn process() -> &'static dyn Machine {
 pub fn installed() -> Mach {
     match INSTALLED.get() {
         Some(m) => m.clone(),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         None => Arc::new(Testing),
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "testing")))]
         None => Arc::new(Unknown),
     }
 }

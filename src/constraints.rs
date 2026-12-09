@@ -511,9 +511,10 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 puts.extend(crate::views::checked_tables(lake, &found, m.retention_secs, None).await?);
             }
             if c.on == Some(OnViolation::Fail) {
-                // (the rows already there are counted as the node reads them. Known window: a link is checked by the node that
-                // writes (`rules::links`), not refused by the leader for a stale entry as an enforced UNIQUE is (`checked`); a write
-                // that read the old entry and flushes after the block can land an orphan neither counted nor checked. Not fixed here.)
+                // (the rows already there are counted as the node reads them. A node that checked a write's rows against the old
+                // entry has its flush refused by the leader (`log`'s step 2, `Ack::stale`), its checked append (`append`), or its
+                // transaction's COMMIT (`txn::Commit::met`), and the rows are sent again, checked. This covers the rules that keep,
+                // leave out or count a row (EXPECT, links: `rule_ids`), not CHECK or NOT NULL.)
                 puts.push((key.clone(), crate::store::json(&m)));
                 let found = async { kept_then_settled(lake, std::mem::take(&mut puts)).await?; violations(lake, table, &c, lake.visible()).await }.await;
                 if let Ok(None | Some(0)) = found {
@@ -710,15 +711,16 @@ fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
 /// this in place of its own path, which such a table's rows never take, once it has checked the rows). The future answers once the leader has
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
-/// `also`: the rows its checks derived (`log::Append::also`), committed with it.
-pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<impl Future<Output = Result<Ack>> + use<>> {
+/// `also`: the rows its checks derived (`log::Append::also`), committed with it. `rules`: the ids of the rules its node checked
+/// the rows against (`TableMeta::rule_ids`), None from a node from before.
+pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>) -> Result<impl Future<Output = Result<Ack>> + use<>> {
     crate::metrics::add(&lake.node.metrics.rows_in, batch.num_rows() as u64);
     let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;
     Ok(async move {
         let _turn = TURN.lock().await; // (held until the answer)
         match to {
-            To::Local(seq) => leader(lake, seq, table, src, batch, also).await,
-            To::Leader(addr, _, _) => send(&lake.node, &addr, &table, &src, &batch, &also).await,
+            To::Local(seq) => leader(lake, seq, table, src, batch, also, rules).await,
+            To::Leader(addr, _, _) => send(&lake.node, &addr, &table, &src, &batch, &also, rules.as_deref()).await,
         }
     })
 }
@@ -726,14 +728,14 @@ pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also:
 /// Leader: a checked append, under the lake's lock. The work runs in a task of its own, so a request
 /// that goes away mid-way still holds the lock until its commit is in: the next check then sees the
 /// rows (a dropped future would release the lock with the commit still on its way).
-pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<Ack> {
+pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>) -> Result<Ack> {
     // (no lock yet: this process's router isn't made, so the node is still starting; a retry reaches it)
     let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
     let node = lake.node.clone();
     // (the check is the node's own work, whoever's rows: a UNIQUE or a key reads every row, granted or not: `auth::as_node`)
     let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, async move {
         let _one = lock.lock().await;
-        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also)).await // (its views' reworks: `views::derive`)
+        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, rules.as_deref())).await // (its views' reworks: `views::derive`)
     }));
     match task.await {
         Ok(Ok(ack)) => ack,
@@ -747,7 +749,7 @@ pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Sr
 /// doesn't match is a conflict, as the sequencer answers it. Otherwise the rows are checked against
 /// the table (`change::appends` runs `rules::checked` and `constraints::check`) and committed as one flush whose
 /// table append carries the producer's seq, so the sequencer's progress moves with the rows.
-async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>) -> Result<Ack> {
+async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<&[String]>) -> Result<Ack> {
     let meta = lake.cat.meta(&crate::store::table_key(table)).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
     if !src.producer.is_empty() {
         let last = lake.cat.get::<u64>(&crate::store::producer_key(&crate::log::mark_name(&src, &meta))).await?.unwrap_or(0);
@@ -758,6 +760,12 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
             return Ok(Ack { conflict: true, ..Default::default() });
         }
     }
+    // (rows its node checked against other rules than the table has now, as a node that hadn't seen an ALTER yet: what
+    // those checks found is theirs, and a rule added since never met the rows. Refused as the log refuses a stale part,
+    // `log::stale`: the writer sends them again, checked against the table as it is then)
+    if rules.is_some_and(|ids| !meta.rule_ids().eq(ids.iter().map(String::as_str))) {
+        return Err(crate::codes::coded("40001", crate::log::stale(table)));
+    }
     // (a table GROUP BY views join: they work the groups its rows touch out again in its commit, as for an INSERT: M18b2)
     if meta.looked_up && batch.num_rows() > 0 {
         crate::views::can_follow_joined(lake, table).await?;
@@ -767,7 +775,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     }
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)
     let mut pending = match batch.num_rows() {
-        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, also: vec![] }],
+        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] }],
         _ => crate::change::appends(lake, seq, table, &meta, vec![], vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
     };
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
@@ -791,8 +799,8 @@ const ANSWERS: [&str; 6] = ["23505", "23514", "23502", "22P02", "42P01", "40001"
 /// A checked append to the leader over HTTP (`/cluster/checked`). A refusal is the leader's own words
 /// with the SQLSTATE its `x-pondra-sqlstate` header carries (`server::E` writes it), so a client on
 /// this node sees exactly what a client on the leader sees.
-async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)]) -> Result<Ack> {
-    let res = crate::calls::call(node, addr, crate::calls::Call::post("/cluster/checked", encode(table, src, batch, also)?)).await?;
+async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)], rules: Option<&[String]>) -> Result<Ack> {
+    let res = crate::calls::call(node, addr, crate::calls::Call::post("/cluster/checked", encode(table, src, batch, also, rules)?)).await?;
     if res.ok() {
         return Ok(res.json().await?);
     }
@@ -805,17 +813,20 @@ async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src:
 }
 
 /// A checked append as the leader is sent it: u32 header length | JSON (table, src) | Arrow IPC. With rows its checks derived
-/// (`also`), the header is (table, src, [(their table, their IPC's length)]) and their IPC comes before the rows'.
-fn encode(table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)]) -> Result<Vec<u8>> {
+/// (`also`), the header is (table, src, [(their table, their IPC's length)]) and their IPC comes before the rows'. With the
+/// rule ids its node checked against (`rules`), the header is (table, src, [...], [rule ids]).
+fn encode(table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)], rules: Option<&[String]>) -> Result<Vec<u8>> {
     let derived = also.iter().map(|(t, b)| Ok((t.clone(), crate::log::encode_ipc(std::slice::from_ref(b))?))).collect::<Result<Vec<_>>>()?;
-    framed(table, src, &derived, &crate::log::encode_ipc(std::slice::from_ref(batch))?)
+    framed(table, src, &derived, rules, &crate::log::encode_ipc(std::slice::from_ref(batch))?)
 }
 
 /// `encode`'s body around the IPC bytes.
-fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rows: &[u8]) -> Result<Vec<u8>> {
-    let head = match also.is_empty() {
-        true => serde_json::to_vec(&(table, src))?, // (as a node from before sends it)
-        false => serde_json::to_vec(&(table, src, also.iter().map(|(t, b)| (t, b.len())).collect::<Vec<_>>()))?,
+fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rules: Option<&[String]>, rows: &[u8]) -> Result<Vec<u8>> {
+    let lens = || also.iter().map(|(t, b)| (t, b.len())).collect::<Vec<_>>();
+    let head = match (also.is_empty(), rules) {
+        (true, None) => serde_json::to_vec(&(table, src))?, // (as a node from before sends it)
+        (false, None) => serde_json::to_vec(&(table, src, lens()))?,
+        (_, Some(rules)) => serde_json::to_vec(&(table, src, lens(), rules))?,
     };
     let mut body = [&(head.len() as u32).to_le_bytes()[..], &head].concat();
     also.iter().for_each(|(_, b)| body.extend_from_slice(b));
@@ -829,15 +840,17 @@ fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rows: &[u8]) -> Re
 enum Head {
     Plain(String, Src),
     Derived(String, Src, Vec<(String, usize)>),
+    Ruled(String, Src, Vec<(String, usize)>, Vec<String>),
 }
 
 /// `encode`'s body, read back: a body cut short is an error (`tools/fuzz_doors.py` sends such).
-pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(String, RecordBatch)>)> {
+pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>)> {
     let cut = || anyhow::anyhow!("an append cut short");
     let n = u32::from_le_bytes(body.get(..4).ok_or_else(|| anyhow::anyhow!("an empty append"))?.try_into()?) as usize;
-    let (table, src, lens) = match serde_json::from_slice(body.get(4..4usize.saturating_add(n)).ok_or_else(cut)?)? {
-        Head::Plain(t, s) => (t, s, vec![]),
-        Head::Derived(t, s, l) => (t, s, l),
+    let (table, src, lens, rules) = match serde_json::from_slice(body.get(4..4usize.saturating_add(n)).ok_or_else(cut)?)? {
+        Head::Plain(t, s) => (t, s, vec![], None),
+        Head::Derived(t, s, l) => (t, s, l, None),
+        Head::Ruled(t, s, l, r) => (t, s, l, Some(r)),
     };
     let (mut at, mut also) = (4 + n, vec![]);
     for (t, len) in lens {
@@ -852,7 +865,7 @@ pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(Stri
         1 => rows.remove(0),
         _ => datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?,
     };
-    Ok((table, src, batch, also))
+    Ok((table, src, batch, also, rules))
 }
 
 #[cfg(test)]
@@ -897,8 +910,8 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef)])?;
         let src = Src { producer: "p".into(), seq: 1, prev: None, door: false };
         for k in [1, 3] {
-            let body = framed("s.t", &src, &[], &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
-            let (table, back, rows, also) = decode(body.into())?;
+            let body = framed("s.t", &src, &[], None, &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
+            let (table, back, rows, also, _) = decode(body.into())?;
             assert_eq!((table.as_str(), back.seq, &rows, also.len()), ("s.t", 1, &batch, 0), "{k} slices");
         }
         Ok(())
@@ -913,12 +926,41 @@ mod tests {
         let rejects = RecordBatch::try_from_iter([("row", Arc::new(StringArray::from(vec!["{}", "{}"])) as ArrayRef)])?;
         let src = Src { producer: "p".into(), seq: 2, prev: None, door: false };
         let also = vec![("pondra$expectations".to_string(), counts.clone()), ("pondra$rejects".to_string(), rejects.clone())];
-        let body = encode("s.t", &src, &batch, &also)?;
-        let (table, back, rows, got) = decode(body.clone().into())?;
+        let body = encode("s.t", &src, &batch, &also, None)?;
+        let (table, back, rows, got, _) = decode(body.clone().into())?;
         assert_eq!((table.as_str(), back.seq, &rows), ("s.t", 2, &batch));
         assert_eq!(got, also);
         let head = 4 + u32::from_le_bytes(body[..4].try_into()?) as usize;
         assert!(decode(body[..head + 8].to_vec().into()).is_err(), "cut inside the derived rows");
+        Ok(())
+    }
+
+    /// 12-08 audit L5: the ids of the rules a checked append's rows were checked against reach the leader with them, with
+    /// or without derived rows; a node from before sends none.
+    #[test]
+    fn a_checked_appends_rule_ids_reach_the_leader_with_it() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..3)) as ArrayRef)])?;
+        let src = Src { producer: "p".into(), seq: 3, prev: None, door: false };
+        let ids = ["e1".to_string(), "k1".to_string()];
+        let body = encode("s.t", &src, &batch, &[], Some(&ids))?;
+        let (table, back, rows, also, rules) = decode(body.into())?;
+        assert_eq!((table.as_str(), back.seq, &rows, also.len()), ("s.t", 3, &batch, 0));
+        assert_eq!(rules, Some(vec!["e1".to_string(), "k1".to_string()]));
+        // (with derived rows, and no rule ids: the rows and their rows come back, the rules none)
+        let counts = RecordBatch::try_from_iter([("failed", Arc::new(Int64Array::from(vec![3])) as ArrayRef)])?;
+        let also = vec![("pondra$expectations".to_string(), counts.clone())];
+        let (_, _, rows, got, rules) = decode(encode("s.t", &src, &batch, &also, Some(&[]))?.into())?;
+        assert_eq!((&rows, got.len(), rules), (&batch, 1, Some(vec![])));
+        assert_eq!(got, vec![("pondra$expectations".to_string(), counts.clone())]);
+        let (_, _, _, got, rules) = decode(encode("s.t", &src, &batch, &also, None)?.into())?;
+        assert_eq!((got.len(), rules), (1, None));
+        // (a node from before: no rule ids, no derived rows, a 2-element header)
+        let body = encode("s.t", &src, &batch, &[], None)?;
+        let head = 4 + u32::from_le_bytes(body[..4].try_into()?) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&body[4..head])?;
+        assert_eq!(header.as_array().map(Vec::len), Some(2), "{header}");
+        let (_, _, _, _, rules) = decode(body.into())?;
+        assert_eq!(rules, None);
         Ok(())
     }
 

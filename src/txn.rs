@@ -98,22 +98,25 @@ fn names_as(meta: &TableMeta, named: &BTreeSet<(String, String)>) -> bool { name
 /// The table's rules a transaction's new rows of it were shaped for, statement by statement (`Writer::shape`): one set of
 /// rules (`For`), which its COMMIT doesn't check the rows against again while the table's rules are still those
 /// (`change::appends`, as the log's queue skips them: `Writer::queue`), or not one (`Mixed`: the table changed between
-/// statements), which it does.
+/// statements), which it does. `Mixed` keeps the ids of the rules that keep, leave out or count a row that every statement's
+/// rows met (`met`): COMMIT refuses rows that missed one the table has (`write_changes`).
 #[derive(Default, Clone)]
 enum MadeFor {
     #[default]
     Nothing,
     For(Arc<crate::rules::Table>),
-    Mixed,
+    Mixed(Vec<String>),
 }
 
 impl MadeFor {
     /// After a statement whose rows were shaped for `rules`.
     fn and(&mut self, rules: &Arc<crate::rules::Table>) {
+        let met = |ids: Vec<String>| ids.into_iter().filter(|id| rules.rule_ids().any(|r| r == id)).collect();
         *self = match std::mem::take(self) {
             MadeFor::Nothing => MadeFor::For(rules.clone()),
             MadeFor::For(t) if crate::rules::Table::same(&t, rules) => MadeFor::For(t),
-            _ => MadeFor::Mixed,
+            MadeFor::For(t) => MadeFor::Mixed(met(t.rule_ids().map(str::to_string).collect())),
+            MadeFor::Mixed(ids) => MadeFor::Mixed(met(ids)),
         };
     }
 
@@ -121,6 +124,16 @@ impl MadeFor {
         match self {
             MadeFor::For(t) => Some(t.clone()),
             _ => None,
+        }
+    }
+
+    /// The ids of the rules that keep, leave out or count a row (`rules::Table::rule_ids`) which every statement's rows met;
+    /// None when no statement shaped rows.
+    fn met(&self) -> Option<Vec<String>> {
+        match self {
+            MadeFor::Nothing => None,
+            MadeFor::For(t) => Some(t.rule_ids().map(str::to_string).collect()),
+            MadeFor::Mixed(ids) => Some(ids.clone()),
         }
     }
 }
@@ -2961,6 +2974,12 @@ pub struct Commit {
     /// With `rows`, table by table: the rules the new rows were shaped for, if one set (`MadeFor`).
     #[serde(skip)]
     pub made_for: Vec<Option<Arc<crate::rules::Table>>>,
+    /// Per table whose new rows its statements shaped, the ids of the table's rules that keep, leave out or count a row which
+    /// every one of those rows met (`MadeFor::met`): the leader refuses the COMMIT 40001 when the table has one they missed, as
+    /// one another session added while the transaction ran (`write_changes`), as the log refuses a stale part (`log::stale`).
+    /// A table missing here (a node from before) isn't checked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub met: BTreeMap<String, Vec<String>>,
     /// The tables the transaction made, in order (`Made`): each name and its CREATE TABLE's definition, which the leader
     /// makes again under the lake's lock and writes in the commit that appends their rows (`write_changes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2993,6 +3012,10 @@ pub struct Commit {
 /// The fields of a `Commit` a leader before step 10 reads (`Commit::kept`).
 const READ_BEFORE: [&str; 6] = ["id", "job", "reads", "tables", "placed", "named"];
 
+/// The fields a leader from before them drops unread at no cost but a check it skips, as it did then (`met`): a commit
+/// carrying one still goes by the route such a leader takes (`Commit::kept`).
+const SKIPPED_BEFORE: [&str; 1] = ["met"];
+
 impl Commit {
     /// It writes rows alone, no table's definition (none made, dropped, altered or renamed): committed in a turn of the lake's
     /// lock, not the whole lock (`commit_here`).
@@ -3003,7 +3026,7 @@ impl Commit {
     /// definition, a keyed COPY's rows, and whatever field comes next, with no list of them to keep (12-05 audit L1). Such
     /// a commit goes by a route and an inbox kind of its own, which an older leader refuses, rather than committing the
     /// rest and answering that it committed all (ADR-039: a rolling upgrade moves the leader last).
-    pub fn kept(sent: &Value) -> bool { sent.as_object().is_none_or(|m| m.keys().any(|k| !READ_BEFORE.contains(&k.as_str()))) }
+    pub fn kept(sent: &Value) -> bool { sent.as_object().is_none_or(|m| m.keys().any(|k| !READ_BEFORE.contains(&k.as_str()) && !SKIPPED_BEFORE.contains(&k.as_str()))) }
 
     /// The rows of the tables its CREATE TABLEs made under hidden names (`Renamed::made`) that it wrote (T9), taken out of this
     /// commit as one of their own, to those tables by their hidden names: a commit of rows alone (`write_changes`). None: none.
@@ -3021,6 +3044,7 @@ impl Commit {
             named: BTreeMap::new(),
             rows: vec![],
             made_for: vec![],
+            met: BTreeMap::new(),
             made: vec![],
             dropped: vec![],
             altered: vec![],
@@ -3060,6 +3084,7 @@ impl Commit {
             if let Some(f) = self.found.remove(to) {
                 early.found.insert(from.clone(), f);
             }
+            self.met.remove(to); // (a table it made: its rules are its own words', made again there under new ids, which its rows met)
         }
         Some(early)
     }
@@ -3168,8 +3193,9 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let placed = t.tables.iter().filter(|(_, c)| !c.placed.is_empty()).map(|(n, c)| (n.clone(), c.placed.clone())).collect();
     let named = t.tables.iter().filter(|(_, c)| !c.named.is_empty()).map(|(n, c)| (n.clone(), c.named.clone())).collect();
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
+    let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), loads, load_rows, found };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), loads, load_rows, found };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
@@ -3472,6 +3498,14 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         if c.named.get(name).is_some_and(|named| !names_as(&stored, named)) {
             return Err(renamed_meanwhile(name));
         }
+        // (rows that missed a rule the table has now, one another session added while the transaction ran, as an ALTER … ADD
+        // FOREIGN KEY: what its statements' checks found is without it, and the rows never met it. 40001, as the log refuses a
+        // stale part: run again, they meet it. Not a table this commit makes: its rules are its words', made again here under
+        // new ids, which its rows met)
+        let met = c.met.get(name).filter(|_| !c.made.iter().any(|(n, _)| n == name));
+        if met.is_some_and(|met| stored.rule_ids().any(|id| !met.iter().any(|m| m == id))) {
+            return Err(crate::codes::coded("40001", crate::log::stale(name)));
+        }
         let meta = stored.logical_ref();
         let append = meta.key.is_empty();
         // A keyed COPY's rows (`loaded`): written over whatever holds their keys, as the COPY outside a transaction writes them,
@@ -3524,8 +3558,11 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         }
         let producer = format!("txn:{}:{name}", c.job.as_ref().unwrap_or(&c.id));
         // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them,
-        // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows are checked again)
-        let made_for = c.made_for.get(i).cloned().flatten();
+        // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows, and rows shaped for
+        // other rules, are checked again, as `rules::checked` checks any door's: its rules that keep, leave out or count a row
+        // the rows met, above, or one it dropped, as its own ALTER did with a column, or one made again here for a table it made)
+        let rules = stored.rules()?;
+        let made_for = c.made_for.get(i).cloned().flatten().filter(|t| crate::rules::Table::same(t, &rules));
         if loading && stored.key_checked() && new.iter().any(|b| b.num_rows() > 0) {
             // (the rest of its new rows hold keys it didn't take from the table: checked here, as `appends` checks a plain INSERT's)
             let rest = datafusion::arrow::compute::concat_batches(&new[0].schema(), &new)?;
@@ -3905,6 +3942,8 @@ mod tests {
         assert!(!Commit::kept(&serde_json::to_value(&plain)?) && Commit::kept(&serde_json::to_value(&kept)?));
         let loads: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "loads": {"t": ["", ""]}}"#)?;
         assert!(Commit::kept(&serde_json::to_value(&loads)?), "a keyed COPY's rows, and any field a leader before step 10 skips");
+        let met: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]], "met": {"t": ["e1"]}}"#)?;
+        assert!(!Commit::kept(&serde_json::to_value(&met)?), "the ids its rows met: a leader from before skips their check, as it did");
         let (plain, kept) = (crate::write::Request::Txn(plain), crate::write::Request::Txn(kept));
         assert_eq!((plain.http()?.0, plain.inbox()?.0), ("/cluster/txn".to_string(), "txn".to_string()), "as a leader of any release takes it");
         assert_eq!((kept.http()?.0, kept.inbox()?.0), ("/cluster/txn/kept".to_string(), "txn-kept".to_string()));
@@ -4121,7 +4160,7 @@ mod tests {
         let rules = |t: &str| Arc::new(TableMeta::with_columns(vec![("a".into(), t.into())])).rules().expect("rules");
         let (a, b) = (rules("Int64"), rules("Utf8"));
         let mut made = MadeFor::default();
-        assert!(made.rules().is_none(), "no rows: no rules");
+        assert!(made.rules().is_none() && made.met().is_none(), "no rows: no rules");
         made.and(&a);
         made.and(&rules("Int64"));
         assert!(made.rules().is_some_and(|t| crate::rules::Table::same(&t, &a)), "one set, made twice");
@@ -4129,6 +4168,20 @@ mod tests {
         assert!(made.rules().is_none(), "another set: checked again at COMMIT");
         made.and(&a);
         assert!(made.rules().is_none(), "mixed stays mixed");
+        // (the ids every statement's rows met: only those all of them did, mixed or not)
+        let ids = |m: &MadeFor| m.met().map(|ids| ids.join(","));
+        let with = |ids: &[&str]| {
+            let mut t = (*a).clone();
+            t.expect = ids.iter().map(|id| crate::table_record::Expect { name: id.to_string(), check: "a > 0".into(), on: crate::table_record::OnViolation::Keep, id: id.to_string() }).collect();
+            Arc::new(t)
+        };
+        let mut made = MadeFor::default();
+        made.and(&with(&["e1", "e2"]));
+        assert_eq!(ids(&made), Some("e1,e2".into()));
+        made.and(&with(&["e2", "e3"]));
+        assert_eq!(ids(&made), Some("e2".into()), "mixed: the one both met");
+        made.and(&with(&["e3"]));
+        assert_eq!(ids(&made), Some("".into()), "none all of them met");
     }
 
     /// A statement still running when another of its transaction fails (an older one whose lock wait it took over, as when
