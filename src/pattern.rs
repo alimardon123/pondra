@@ -1964,7 +1964,7 @@ fn skip_json(skip: Option<&AfterMatchSkip>, syms: &[String]) -> Result<serde_jso
 #[cfg(test)]
 pub(crate) fn rewritten(sql: &str) -> anyhow::Result<String> {
     let t = text(sql);
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, &t)?;
+    let mut stmts = crate::parsed::read(&t)?; // (as the front reads it: a subquery before a clause is the hook `hoist`'s)
     let mut r = Rewrite { lake: &HashMap::new() };
     for s in stmts.iter_mut() {
         if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut r) {
@@ -2330,17 +2330,27 @@ mod tests {
     const SUBQUERY: &str = "SELECT * FROM (SELECT * FROM ticks WHERE venue = 'x') t MATCH_RECOGNIZE (PARTITION BY sym ORDER BY ts \
                             MEASURES FIRST(a.ts) AS s, LAST(b.ts) AS e ONE ROW PER MATCH PATTERN (a b+) DEFINE b AS b.price > PREV(b.price)) m";
 
+    /// `SUBQUERY` read as the front reads it: its PATTERN written (`text`), then the subquery a CTE (the hook `hoist`).
+    fn hoisted(sql: &str) -> Result<Vec<Statement>, datafusion::sql::sqlparser::parser::ParserError> { crate::parsed::read(&text(sql)) }
+
+    /// The hook's tree is the one generic reads of the text the old text pass wrote; a subquery in the subquery is read
+    /// when the statement is read again, and an EMIT FINAL view's stays as written.
     #[test]
     fn a_subquery_before_match_recognize_is_a_cte_in_a_derived_table() {
-        let written = text(SUBQUERY);
-        assert!(written.contains("(WITH __mr_input AS (SELECT * FROM ticks WHERE venue = 'x') SELECT * FROM __mr_input t MATCH_RECOGNIZE"), "{written}");
-        assert!(written.contains("PATTERN (\"__mr_pattern_6120622b\")"), "{written}");
-        Parser::parse_sql(&GenericDialect {}, &written).expect("the hoisted text parses");
+        let wrote = "SELECT * FROM (WITH __mr_input AS (SELECT * FROM ticks WHERE venue = 'x') SELECT * FROM __mr_input t MATCH_RECOGNIZE (PARTITION BY sym ORDER BY ts \
+                     MEASURES FIRST(a.ts) AS s, LAST(b.ts) AS e ONE ROW PER MATCH PATTERN (\"__mr_pattern_6120622b\") DEFINE b AS b.price > PREV(b.price))) m";
+        assert_eq!(hoisted(SUBQUERY), Parser::parse_sql(&GenericDialect {}, wrote));
+        let nested = "SELECT * FROM (SELECT * FROM (SELECT 1 AS k) MATCH_RECOGNIZE (ORDER BY k PATTERN (a) DEFINE a AS true) AS i) AS x MATCH_RECOGNIZE (ORDER BY k PATTERN (b) DEFINE b AS true) AS m";
+        let wrote = "SELECT * FROM (WITH __mr_input AS (SELECT * FROM (WITH __mr_input AS (SELECT 1 AS k) SELECT * FROM __mr_input MATCH_RECOGNIZE (ORDER BY k PATTERN (a) DEFINE a AS true)) AS i) \
+                     SELECT * FROM __mr_input AS x MATCH_RECOGNIZE (ORDER BY k PATTERN (b) DEFINE b AS true)) AS m";
+        assert_eq!(crate::parsed::read(nested), Parser::parse_sql(&GenericDialect {}, wrote));
+        let emit = "CREATE MATERIALIZED VIEW v AS SELECT * FROM (SELECT * FROM t) MATCH_RECOGNIZE (ORDER BY ts PATTERN (a) DEFINE a AS true) EMIT FINAL";
+        assert!(!crate::dialect::parse(emit).1.contains(&"pattern.hoist"));
     }
 
     #[test]
     fn the_hoisted_input_is_a_cte_not_a_lake_table() {
-        let stmts = Parser::parse_sql(&GenericDialect {}, &text(SUBQUERY)).expect("a query");
+        let stmts = hoisted(SUBQUERY).expect("a query");
         let mut scan = Scan::default();
         for s in &stmts {
             let _ = crate::walk::visit(s, &mut scan);
@@ -2379,7 +2389,7 @@ mod tests {
 
     #[test]
     fn a_subquery_as_sqlparser_stores_it_reads_back_as_written() {
-        let stored = Parser::parse_sql(&GenericDialect {}, &text(SUBQUERY)).expect("a query")[0].to_string();
+        let stored = hoisted(SUBQUERY).expect("a query")[0].to_string();
         let back = shown(&stored);
         assert!(back.contains("(SELECT * FROM ticks WHERE venue = 'x') t MATCH_RECOGNIZE(PARTITION BY sym"), "{back}");
         assert!(back.contains("PATTERN (a b+) DEFINE b AS b.price > PREV(b.price)"), "{back}");

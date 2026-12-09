@@ -2008,7 +2008,7 @@ mod tests {
                 for (sql, want, places) in [
                     ("SELECT a FROM t", "SELECT a FROM crm.t", Places::Tree),
                     ("INSERT INTO t VALUES (1)", "INSERT INTO crm.t VALUES (1)", Places::Tree),
-                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Lost),
+                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Tree),
                     ("SELECT 1 AS a", "SELECT 1 AS a", Places::Sent),
                 ] {
                     crate::context::scope(async {
