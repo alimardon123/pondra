@@ -1,5 +1,6 @@
 //! Every hash, MAC, key derivation, random byte, constant-time comparison, sealing and signature the
-//! lake uses, in one place, so each form gives its own (aws-lc-rs on a node; RustCrypto on a page).
+//! lake uses, in one place, so each form gives its own (aws-lc-rs on a node; RustCrypto on a page). SHA-256 is one on
+//! every form, base's (`text::sha256`), as the catalog names a manifest by its body's with it (`manifest::named_by`).
 //! Callers never name aws-lc-rs.
 
 // A node's bodies: aws-lc-rs, which a page can't build.
@@ -27,10 +28,8 @@ mod native {
         ctx.finish().as_ref().try_into().expect("20 bytes")
     }
 
-    /// SHA-256 of `data`.
-    pub fn sha256(data: &[u8]) -> [u8; 32] {
-        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref().try_into().expect("32 bytes")
-    }
+    /// SHA-256 of `data`: base's, one on every form.
+    pub fn sha256(data: &[u8]) -> [u8; 32] { crate::text::sha256(data) }
 
     /// SHA-512 of `data`.
     pub fn sha512(data: &[u8]) -> [u8; 64] {
@@ -225,10 +224,8 @@ mod page {
         h.finalize().into()
     }
 
-    /// SHA-256 of `data`.
-    pub fn sha256(data: &[u8]) -> [u8; 32] {
-        Sha256::digest(data).into()
-    }
+    /// SHA-256 of `data`: base's, one on every form.
+    pub fn sha256(data: &[u8]) -> [u8; 32] { crate::text::sha256(data) }
 
     /// SHA-512 of `data`.
     pub fn sha512(data: &[u8]) -> [u8; 64] {
@@ -342,13 +339,17 @@ mod tests {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
     }
 
-    /// The catalog's SHA-256 (`text::sha256`, base's) is this module's, on a few inputs.
-    #[cfg(feature = "lake")]
+    /// The one SHA-256 (`text::sha256`, base's, which this module gives) is the standard's, on its own examples (FIPS
+    /// 180-2's "abc" and two-block message, and the empty one).
     #[test]
-    fn the_text_sha256_is_the_crypto_one() {
-        let datas: [&[u8]; 4] = [b"", b"abc", &[7; 65], &[0xa5; 300]];
-        for data in datas {
-            assert_eq!(crate::text::sha256(data), crate::crypto::sha256(data));
+    fn the_sha256_is_the_standards() {
+        let known: [(&[u8], &str); 3] = [
+            (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+        ];
+        for (data, want) in known {
+            assert_eq!(crate::crypto::sha256(data).to_vec(), hex(want));
         }
     }
 
