@@ -12,8 +12,8 @@
 //! owns, as in Postgres: `DEFAULT nextval('{table}_{column}_seq')` and NOT NULL, made with the
 //! table and gone with it (`DROP TABLE … PURGE`; a table kept to be undropped keeps it), and not
 //! an object of its own. `ALWAYS` refuses a value given for it, and an UPDATE of it.
-use crate::log::{Ack, Outcome};
-use crate::store::{json, Lake, TableMeta};
+use crate::log::Ack;
+use crate::store::{Lake, TableMeta};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context};
 use datafusion::arrow::array::{Array, AsArray, Int64Array};
@@ -23,17 +23,16 @@ use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, 
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use crate::clock::Instant;
 use std::time::Duration;
 
 // (the statement-side parts of an identity column and its options: `rules/create.rs`, which the page reads too)
 pub use crate::rules::create::{in_order, options_sql, serial_type, shape, Identity, Opt, Shape};
+pub use crate::sequencer::{key, Op, Sequence};
 
 type Result<T> = anyhow::Result<T>;
-
-pub fn key(name: &str) -> String { format!("sq/{name}") }
 
 /// The options a `CREATE SEQUENCE` statement declares, or None when it isn't one (an apply compares them).
 pub fn declared(sql: &str) -> Option<Vec<Opt>> {
@@ -44,17 +43,6 @@ pub fn declared(sql: &str) -> Option<Vec<Opt>> {
         },
         _ => None,
     }
-}
-
-/// A sequence as the catalog keeps it.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Sequence {
-    pub declared: Vec<Opt>,
-    pub last: i64,    // Postgres's last_value…
-    pub called: bool, // …and is_called: the next value is `last` (false) or the one after it
-    pub version: u64, // the commit that made or last changed it: a node's block from before goes
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owned: Option<String>, // `table.column`: an identity column's
 }
 
 /// `CREATE SEQUENCE` again, as declared.
@@ -336,127 +324,6 @@ async fn used_by(lake: &Lake, name: &str) -> Result<Option<String>> {
 }
 
 // ---------------------------------------------------------------- the sequencer's side
-
-/// What the sequencer is asked to do to the counters.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum Op {
-    Take { name: String, count: u64 },                                      // a block of values
-    Make { name: String, declared: Vec<Opt>, owned: Option<String> },        // made anew (one there replaced)
-    Alter { name: String, declared: Vec<Opt>, restart: Option<Option<i64>> }, // options added; RESTART [WITH n]
-    Set { name: String, value: i64, called: bool },                         // setval
-    Rename { name: String, to: String },
-    Drop { name: String },
-}
-
-/// The sequencer's copy of the counters it has touched (it alone writes `sq/`), and which this
-/// commit changed.
-#[derive(Default)]
-pub struct Held {
-    known: HashMap<String, Option<Sequence>>,
-    touched: BTreeSet<String>,
-}
-
-impl Held {
-    async fn get(&mut self, lake: &Lake, name: &str) -> Result<&mut Option<Sequence>> {
-        if !self.known.contains_key(name) {
-            let s = lake.cat.get::<Sequence>(&key(name)).await?;
-            self.known.insert(name.to_string(), s);
-        }
-        Ok(self.known.get_mut(name).expect("loaded"))
-    }
-
-    /// Carry out one op as commit `version`: its answer (a block's first value, how many and its
-    /// step: `block`), or why not.
-    pub async fn apply(&mut self, lake: &Lake, op: Op, version: u64) -> Result<Outcome> {
-        let refused = |e: String| Ok(Outcome::Refused(e));
-        let name = match &op {
-            Op::Take { name, .. } | Op::Make { name, .. } | Op::Alter { name, .. } | Op::Set { name, .. } | Op::Rename { name, .. } | Op::Drop { name } => name.clone(),
-        };
-        let slot = self.get(lake, &name).await?;
-        let (first, n, step) = match (op, slot.as_mut()) {
-            (Op::Make { declared, owned, .. }, _) => {
-                let start = match shape(&declared) {
-                    Ok(s) => s.start,
-                    Err(e) => return refused(format!("{e:#}")),
-                };
-                *slot = Some(Sequence { declared, last: start, called: false, version, owned });
-                (0, 0, 0)
-            }
-            (_, None) => return refused(format!("relation \"{name}\" does not exist")),
-            (Op::Take { count, .. }, Some(s)) => match take(s, &name, count) {
-                Ok(b) => b,
-                Err(e) => return refused(e),
-            },
-            (Op::Alter { declared, restart, .. }, Some(s)) => {
-                let all = [s.declared.clone(), declared].concat();
-                match shape(&all) {
-                    Ok(shape) => {
-                        if let Some(at) = restart {
-                            (s.last, s.called) = (at.unwrap_or(shape.start), false);
-                        }
-                        (s.declared, s.version) = (all, version);
-                    }
-                    Err(e) => return refused(format!("{e:#}")),
-                }
-                (0, 0, 0)
-            }
-            (Op::Set { value, called, .. }, Some(s)) => {
-                let Ok(shape) = shape(&s.declared) else { return refused(format!("sequence {name}'s options don't hold")) };
-                if !(shape.min..=shape.max).contains(&value) {
-                    return refused(format!("setval: value {value} is out of bounds for sequence \"{name}\" ({}..{})", shape.min, shape.max));
-                }
-                (s.last, s.called, s.version) = (value, called, version);
-                (0, 0, 0)
-            }
-            (Op::Rename { to, .. }, Some(_)) => {
-                let mut s = slot.take().expect("there");
-                s.version = version;
-                self.touched.insert(name);
-                *self.get(lake, &to).await? = Some(s);
-                self.touched.insert(to);
-                return Ok(Outcome::Acks(vec![Ack::default()]));
-            }
-            (Op::Drop { .. }, Some(_)) => {
-                *slot = None;
-                (0, 0, 0)
-            }
-        };
-        self.touched.insert(name);
-        Ok(Outcome::Acks(vec![Ack { block: first as u64, row: n, ms: step as u64, seg: version, ..Default::default() }]))
-    }
-
-    /// What this commit writes: the sequences it changed, and those it dropped.
-    pub fn writes(&mut self) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
-        let (mut puts, mut deletes) = (vec![], vec![]);
-        for name in std::mem::take(&mut self.touched) {
-            match self.known.get(&name).cloned().flatten() {
-                Some(s) => puts.push((key(&name), json(&s))),
-                None => deletes.push(key(&name)),
-            }
-        }
-        (puts, deletes)
-    }
-}
-
-/// Up to `count` values of `s`, from the next on: (the first, how many, the step). Past its
-/// bounds it starts again at the other end if it cycles; otherwise it is used up.
-fn take(s: &mut Sequence, name: &str, count: u64) -> std::result::Result<(i64, u64, i64), String> {
-    let shape = shape(&s.declared).map_err(|e| format!("{e:#}"))?;
-    let (inc, min, max) = (shape.increment, shape.min, shape.max);
-    let next = if s.called { s.last.checked_add(inc) } else { Some(s.last) };
-    let first = match next.filter(|v| (min..=max).contains(v)) {
-        Some(v) => v,
-        None if shape.cycle => if inc > 0 { min } else { max },
-        None if inc > 0 => return Err(format!("nextval: reached maximum value of sequence \"{name}\" ({max})")),
-        None => return Err(format!("nextval: reached minimum value of sequence \"{name}\" ({min})")),
-    };
-    let room = if inc > 0 { (max as i128 - first as i128) / inc as i128 } else { (first as i128 - min as i128) / -(inc as i128) } + 1;
-    let n = (count.max(1) as i128).min(room);
-    s.last = (first as i128 + (n - 1) * inc as i128) as i64; // (within the bounds: no overflow)
-    s.called = true;
-    Ok((first, n as u64, inc))
-}
 
 /// Ask the sequencer (this lake's leader's): its ack.
 async fn submit(lake: &Lake, op: Op) -> Result<Ack> {

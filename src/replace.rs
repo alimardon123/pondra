@@ -256,7 +256,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
         let batch = datafusion::arrow::compute::concat_batches(&schema, &std::mem::take(&mut set))?;
         (bytes, seq, rows) = (0, seq + 1, rows + batch.num_rows() as u64);
         let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: false };
-        writer.put(crate::rules::Rows::Named(batch, writer.rules().left_out(&given)), src).await?.ack.await?;
+        writer.put(crate::rules::Rows::Named(batch, crate::rules::left_out(writer.rules(), &given)), src).await?.ack.await?;
         if end {
             return Ok(rows);
         }
