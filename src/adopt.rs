@@ -308,7 +308,7 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
         lake.ids.refill(seq.block().await?);
     };
     let batch = crate::sys::stamp(&rows, first)?;
-    let append = Append { table: table.into(), src: Src { producer: format!("job:{job, for_table: None }"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false };
+    let append = Append { table: table.into(), src: Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false };
     loop {
         match seq.submit(crate::log::pack(lake, std::slice::from_ref(&append)).await?).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: derive again)
