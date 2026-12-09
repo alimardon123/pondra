@@ -2104,23 +2104,21 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     if plain {
         // (each written table in turn: the ones before it as they are now, the ones after it as they were: one table's
         // write each step, which the join rule takes exactly, `rules_of_change::delta`)
-        let as_of = |i: usize, upto: usize, rows: Option<Arc<dyn datafusion::catalog::TableProvider>>| -> Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> {
-            after.iter().enumerate().map(|(j, (o, _, kept, was, ..))| (o.table.clone(), match &rows {
-                Some(r) if j == i => r.clone(),
-                _ if j < upto => view(kept),
-                _ => view(was),
+        let as_of = |i: usize, rows: Arc<dyn datafusion::catalog::TableProvider>| -> Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> {
+            after.iter().enumerate().map(|(j, (o, _, kept, was, ..))| (o.table.clone(), match j.cmp(&i) {
+                std::cmp::Ordering::Equal => rows.clone(),
+                std::cmp::Ordering::Less => view(kept),
+                std::cmp::Ordering::Greater => view(was),
             })).collect()
         };
-        for (i, (w, schema, _, _, old, new)) in after.iter().enumerate() {
+        for (i, (w, schema, kept, was, old, new)) in after.iter().enumerate() {
             let rows: Vec<RecordBatch> = old.iter().chain(new).map(|b| crate::query::conform(b, schema)).collect::<Result<_>>()?;
             if rows.is_empty() {
                 continue; // (a table read as it was, written by none of these rows: a row view's source, always listed)
             }
             let written: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(schema.clone(), vec![rows])?);
-            let (state, plan) = with(as_of(i, i, Some(written))).await?.into_parts();
-            let before = with(as_of(i, i, None)).await?;
-            let now_i = with(as_of(i, i + 1, None)).await?;
-            let Some(plan) = crate::rules_of_change::delta(plan, &w.table, before.logical_plan(), now_i.logical_plan())? else {
+            let (state, plan) = with(as_of(i, written.clone())).await?.into_parts();
+            let Some(plan) = crate::rules_of_change::delta(plan, &w.table, &written, &view(was), &view(kept))? else {
                 plain = false; // (its rows meet themselves: every group, below)
                 touched.clear();
                 break;

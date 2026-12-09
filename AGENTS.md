@@ -3429,11 +3429,13 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    side's rows whose matches came or went, NULL-padded (`rules_of_change::delta`), several tables' writes taken one at a
    time; a row view whose source an outer join pads with NULLs runs whole, and a GROUP BY view of one follows its source
    as a joined table (its source's appends then take the leader's checked path and its lock, and each reworks the touched
-   groups); a table read on both sides of a join is worked out whole. Whether a view's joins are plain is
+   groups; rows a node packed before a view joined its table are refused as stale, 40001, and sent again that way); the
+   write's table as it was and as it is is its written rows' scan swapped (`rules_of_change::reading`), the small side of
+   each join hashed; a table read on both sides of a join is worked out whole (`Way::note` says both). Whether a view's joins are plain is
    read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
-   joining views' sources held. `cargo test --lib a_row_view_of_a_join the_join_rule_equals a_distinct_is full_join_kept_from_the_change`
+   joining views' sources held. `cargo test --lib a_row_view_of_a_join the_join_rule_equals a_distinct_is full_join_kept_from_the_change outer_joins_of_an_append_and_a_keyed_table`
 492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
    materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
    query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a
