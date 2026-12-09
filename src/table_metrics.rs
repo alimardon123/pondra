@@ -88,7 +88,7 @@ pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn
     aux.register_table("__kept", kept)?;
     aux.register_table("__shown", Arc::new(MemTable::try_new(schema, vec![vec![shown]])?))?;
     let names = |of: &str| columns().iter().map(|(c, _)| format!("{of}\"{c}\"")).collect::<Vec<_>>().join(", ");
-    let shown = format!("SELECT {}, s.until FROM __kept k JOIN __shown s ON k.table_name = s.table_name AND coalesce(k.column_name, '') = s.column_name WHERE k.version >= s.since", names("k."));
+    let shown = format!("SELECT {}, s.until FROM __kept k JOIN __shown s ON k.table_name = s.table_name AND coalesce(k.column_name, '') = s.column_name WHERE k.fact IS NULL AND k.version >= s.since", names("k."));
     let shown = crate::engine::sql(&aux, &shown).await?.into_view();
     aux.register_table("__shown_kept", shown.clone())?;
     let sql = format!("SELECT * FROM __told UNION ALL SELECT {} FROM __shown_kept WHERE until IS NULL OR version < until", names(""));
