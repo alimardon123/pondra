@@ -127,6 +127,41 @@ mod dialect {
         }
     }
 
+    /// The forms a statement hook reads from the statement's tokens (`dialect::spliced`) read as the trees generic reads the
+    /// text their old text passes wrote, so the tree passes and the engine take them as before; each where it stands in a
+    /// longer statement too, and two in one; a word that only looks like one is left to the parse.
+    #[test]
+    fn the_spliced_forms_read_as_their_text_pass_wrote() {
+        for (sql, wrote) in [
+            ("SELECT * FROM a ASOF JOIN b ON a.k = b.k AND a.t >= b.t", "SELECT * FROM a ASOF JOIN b MATCH_CONDITION (pondra_duckdb_asof) ON a.k = b.k AND a.t >= b.t"),
+            ("SELECT * FROM a ASOF LEFT OUTER JOIN b USING (k, t)", "SELECT * FROM a ASOF JOIN b MATCH_CONDITION (pondra_duckdb_asof_left) USING (k, t)"),
+            ("SELECT * FROM (SELECT * FROM a ASOF LEFT JOIN b ON a.t >= b.t) AS s", "SELECT * FROM (SELECT * FROM a ASOF JOIN b MATCH_CONDITION (pondra_duckdb_asof_left) ON a.t >= b.t) AS s"),
+            ("SELECT * FROM t USING SAMPLE 10%", "SELECT * FROM t WHERE pondra_sample('10%')"),
+            ("SELECT x FROM t USING SAMPLE 10 ROWS WHERE x > 1 ORDER BY x", "SELECT x FROM t WHERE pondra_sample('10 ROWS') AND x > 1 ORDER BY x"),
+            ("SELECT * FROM (SELECT * FROM t USING SAMPLE reservoir(5 ROWS)) AS s", "SELECT * FROM (SELECT * FROM t WHERE pondra_sample('reservoir(5 ROWS)')) AS s"),
+            ("SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t FOR UPDATE"),
+            ("SELECT * FROM t WHERE id = 1 for key share nowait", "SELECT * FROM t WHERE id = 1 FOR SHARE NOWAIT"),
+            ("FROM t WHERE x > 1", "SELECT * FROM t WHERE x > 1"),
+            ("FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g", "SELECT * FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g"),
+            ("SELECT * FROM (FROM t WHERE x > 1) AS s, (FROM u QUALIFY 1 = 1) AS v", "SELECT * FROM (SELECT * FROM t WHERE x > 1) AS s, (SELECT * FROM u QUALIFY 1 = 1) AS v"),
+            ("CREATE VIEW v AS FROM t WHERE x > 1", "CREATE VIEW v AS SELECT * FROM t WHERE x > 1"),
+            // (two forms, and a form beside another hook's: each read in turn)
+            ("FROM a ASOF JOIN b ON a.t >= b.t WHERE a.x > 1", "SELECT * FROM a ASOF JOIN b MATCH_CONDITION (pondra_duckdb_asof) ON a.t >= b.t WHERE a.x > 1"),
+            ("SELECT [x FOR x IN l] AS v FROM t USING SAMPLE 1% FOR KEY SHARE", "SELECT array_transform((l), x -> (x)) AS v FROM t WHERE pondra_sample('1%') FOR SHARE"),
+        ] {
+            assert_eq!(crate::parsed::read(sql), generic(wrote), "{sql}");
+        }
+        // (a statement after one: each its own, and the error stands in the text where it is)
+        let two = crate::parsed::read("FROM t WHERE x > 1; SELECT * FROM u FOR NO KEY UPDATE").unwrap();
+        assert_eq!(two, generic("SELECT * FROM t WHERE x > 1; SELECT * FROM u FOR UPDATE").unwrap());
+        let e = crate::parsed::read("SELECT * FROM t USING SAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
+        assert!(e.contains("found: ORDER at Line: 1, Column: 44"), "{e}");
+        // (FROM first that generic reads, a FROM inside a call, a table named sample after Postgres's USING: not the hooks')
+        for sql in ["FROM t ORDER BY x", "SELECT trim(FROM ' a ')", "DELETE FROM t USING sample WHERE t.k = sample.k", "FROM t SELECT x WHERE x > 1"] {
+            assert_eq!(parse(sql).1, Vec::<&str>::new(), "{sql}");
+        }
+    }
+
     /// A bracket is read once (`friendly::comprehends`), so nested ones take time in proportion to the text, with or
     /// without a FOR in each: reading each one's first element twice doubled the time at each, 2^24 steps at 24.
     #[test]
@@ -159,23 +194,19 @@ mod dialect {
         assert_eq!(crate::parsed::read("SELECT 1 +"), generic("SELECT 1 +"));
     }
 
-    /// The forms the front still writes in the text before the parse, where sqlparser has no hook to read them, each with
-    /// its pass and the upstream proposal that would end it; and ALTER COLUMN's place, which a statement entry with two
-    /// names reads by a walk (`write::placed`). A baseline that may only fall: when sqlparser reads one, its example
+    /// The forms the front still writes in the text before the parse, each with its pass and the upstream proposal that
+    /// would end it; and ALTER COLUMN's place, which a statement entry with two names reads by a walk (`write::placed`).
+    /// (A form no hook place reaches is read by a statement hook from the statement's tokens: `dialect::spliced`.) A baseline that may only fall: when sqlparser reads one, its example
     /// parses, this fails, and the pass's part for it is deleted (for ALTER COLUMN's place, the entry is the tree's, with
     /// one name).
     #[test]
     fn the_text_forms_left_are_counted_and_still_refused() {
         const LEFT: &[(&str, &str, &str, &str)] = &[
             ("t AT (VERSION => n)", "past_names.syntax", "SELECT * FROM t AT (VERSION => 3)", "a table-factor hook"),
-            ("DuckDB's ASOF JOIN … ON", "friendly.text", "SELECT * FROM a ASOF JOIN b ON a.k = b.k AND a.t >= b.t", "ASOF JOIN taking ON beside MATCH_CONDITION"),
-            ("USING SAMPLE", "friendly.text", "SELECT * FROM t USING SAMPLE 10%", "DuckDB's USING SAMPLE clause"),
-            ("FOR NO KEY UPDATE, FOR KEY SHARE", "friendly.text", "SELECT * FROM t FOR NO KEY UPDATE", "Postgres's four lock strengths"),
             ("a subquery before MATCH_RECOGNIZE", "pattern.text", "SELECT * FROM (SELECT * FROM t) MATCH_RECOGNIZE (ORDER BY ts PATTERN (a+) DEFINE a AS true)", "MATCH_RECOGNIZE after a derived table"),
-            ("FROM t WHERE … (no SELECT)", "front's SELECT * reading", "FROM t WHERE x > 1", "FromFirstNoSelect reading the clauses after FROM"),
             ("ALTER TABLE t ALTER COLUMN c FIRST | AFTER b", "write::placed", "ALTER TABLE t ALTER COLUMN c AFTER b", "MySQL's column place, which it reads for ADD and MODIFY, in ALTER COLUMN"),
         ];
-        assert!(LEFT.len() <= 7, "the forms left may only fall: {}", LEFT.len());
+        assert!(LEFT.len() <= 3, "the forms left may only fall: {}", LEFT.len());
         for (form, pass, example, upstream) in LEFT {
             assert!(generic(example).is_err(), "sqlparser reads {form} now ({upstream}): delete {pass}'s part for it");
             assert!(parse(example).0.is_err(), "no hook reads {form}: it is {pass}'s");
@@ -407,6 +438,10 @@ mod passes {
                 (Phase::Wants, "pg_casts.names_a_type"),
                 (Phase::Wants, "lateral.implicit"), // (DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item)
                 (Phase::Wants, "grouping.regroups"),
+                (Phase::Parse, "friendly.from_first"),
+                (Phase::Parse, "friendly.asof"),
+                (Phase::Parse, "friendly.sample"),
+                (Phase::Parse, "friendly.locks"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),

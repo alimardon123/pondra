@@ -235,7 +235,7 @@ impl Wants<'_> {
                     anyhow::ensure!(!f(self.sql), "{}", missed(p, self.sql));
                     false
                 }
-                (Run::Parse(_), true) => crate::parsed::generic(self.sql).is_err(),
+                (Run::Parse(_), true) => crate::parsed::refuses(self.sql),
                 _ => false,
             };
             if yes {
@@ -262,7 +262,7 @@ impl Wants<'_> {
                 return Ok(true);
             }
         }
-        if checked() && !wanted && crate::parsed::generic(self.sql).is_err() {
+        if checked() && !wanted && crate::parsed::refuses(self.sql) {
             self.passes.hooks_fired(self.sql, &crate::dialect::parse(self.sql).1)?; // (a hook that would read the text: its trigger fired)
         }
         Ok(wanted)
