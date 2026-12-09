@@ -567,7 +567,7 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<(St
 /// (`rerun::Newest::query`), by `sequence_by`, else by the commit that changed each (`rerun::with_changed`; a query that
 /// can't say it, or its tables can't, ranks none: each of its keys has one row). What it then keeps is chosen as for any
 /// query: by key, its newest rows kept from the change while rows are only added (`top.rs`), or whole.
-async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
+pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
     let planned = crate::sys::planned(sql)?;
     let ctx = session_for(lake, &planned, "", None, scope).await?;
     let columns: Vec<String> = crate::engine::sql(&ctx, &planned).await?.schema().fields().iter().map(|f| f.name().clone()).collect();
@@ -3212,8 +3212,6 @@ fn of_keys(e: &Expr, m: &TableMeta) -> bool {
     e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
 }
 
-/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
-/// limit and filter nodes (aggregates inside joined tables don't count).
 /// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
 /// FILTER, which can leave a group with rows and no value: taken back to 0, its sum would read 0 for SQL's NULL.
 fn null_sums(plan: &LogicalPlan) -> bool {
@@ -3225,7 +3223,9 @@ fn null_sums(plan: &LogicalPlan) -> bool {
     })
 }
 
-fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
+/// limit and filter nodes (aggregates inside joined tables don't count).
+pub(crate) fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     match plan {
         LogicalPlan::Aggregate(_) => Some(plan),
         LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Filter(_) => top_aggregate(plan.inputs()[0]),
