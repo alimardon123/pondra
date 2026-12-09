@@ -5397,6 +5397,63 @@ mod tests {
         .await
     }
 
+    /// Text that names an offset is the instant it names in a Spark session in UTC, where none is given, as in Paris (12-09 audit
+    /// H2): written by INSERT VALUES, INSERT SELECT, a cast, a TIMESTAMP literal and UPDATE's SET, and found by a comparison.
+    /// Text with no offset is wall-clock time in the zone. 2024-01-02 03:04:05+02 is 01:04:05 UTC; 03:04:05 in Paris 02:04:05 UTC.
+    #[tokio::test]
+    async fn offset_text_is_one_instant_in_every_spark_zone() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let query = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let b = app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| { let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap(); (0..c.len()).map(move |i| c.as_string::<i32>().value(i).to_string()).collect::<Vec<_>>() }).collect::<Vec<_>>()
+                }
+            };
+            let o = "'2024-01-02 03:04:05+02'";
+            for (zone, t, local) in [(None, "zu", 1704164645), (Some("Europe/Paris"), "zp", 1704161045)] {
+                let spark = |sql: String| match zone {
+                    Some(z) => crate::sparksql::statements_set(&sql, &[Some(z)]),
+                    None => crate::sparksql::statements(&sql),
+                }
+                .unwrap()
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>();
+                let run = |sql: String| {
+                    let (app, node) = (app.clone(), node.clone());
+                    async move {
+                        let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                        crate::write::on_node(&app, stmt, None, &node).await.map(|_| ()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+                    }
+                };
+                run(format!("CREATE TABLE {t} (id BIGINT, ts TIMESTAMP, s TEXT)")).await;
+                for sql in [
+                    format!("INSERT INTO {t} VALUES (1, {o}, {o}), (6, '2024-01-02 03:04:05', NULL)"),
+                    format!("INSERT INTO {t} SELECT 2, s, s FROM {t} WHERE id = 1"),
+                    format!("INSERT INTO {t} SELECT 3, CAST(s AS TIMESTAMP), s FROM {t} WHERE id = 1"),
+                    format!("INSERT INTO {t} VALUES (4, TIMESTAMP {o}, {o}), (5, NULL, {o})"),
+                    format!("UPDATE {t} SET ts = s WHERE id = 5"),
+                ] {
+                    for each in spark(sql) {
+                        run(each).await;
+                    }
+                }
+                let epochs = query(format!("SELECT CAST(id AS TEXT) || ':' || CAST(CAST(date_part('epoch', ts) AS BIGINT) AS TEXT) AS r FROM {t} ORDER BY id")).await;
+                let instant = |id: u8| format!("{id}:1704157445");
+                assert_eq!(epochs, [instant(1), instant(2), instant(3), instant(4), instant(5), format!("6:{local}")], "{zone:?}");
+                let found = spark(format!("SELECT count(*) AS n FROM {t} WHERE ts = {o}")).remove(0);
+                assert_eq!(query(found).await, ["5"], "{zone:?}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A bulk INSERT … SELECT's rows (`write::write_rows`, which COPY INTO and a member's share of a spread INSERT write through
     /// too) are shaped as every other write's (`rules::shape`, step 9 piece 2d-ii): by position into the table's live columns,
     /// a renamed one's and one added after a drop (stored `a~2`) too, the columns left out taking their DEFAULT, cast as an

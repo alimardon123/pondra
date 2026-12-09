@@ -1179,7 +1179,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
     }
     fn accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::common::Result<Box<dyn datafusion::logical_expr::Accumulator>> {
         if args.expr_fields.first().is_some_and(|f| super::intervals::is_interval(f.data_type())) {
-            return Ok(Box::new(super::intervals::Gathered::new(super::intervals::Of::Mean)));
+            return Ok(Box::new(super::intervals::IntervalMean::default()));
         }
         match (args.expr_fields.first().and_then(|f| decimal128(f.data_type())), args.return_field.data_type()) {
             (Some((p, s)), DataType::Decimal128(rp, rs)) => Ok(Box::new(DecimalMean::new(p, s, (*rp, *rs)))),
@@ -1189,7 +1189,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
     fn state_fields(&self, args: datafusion::logical_expr::function::StateFieldsArgs) -> datafusion::common::Result<Vec<FieldRef>> {
         use datafusion::arrow::datatypes::Field;
         if args.input_fields.first().is_some_and(|f| super::intervals::is_interval(f.data_type())) {
-            return Ok(super::intervals::gathered_fields(args.name, super::intervals::Of::Mean));
+            return Ok(super::intervals::mean_fields(args.name));
         }
         match args.input_fields.first().and_then(|f| decimal128(f.data_type())) {
             Some((_, s)) => Ok(vec![
