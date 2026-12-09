@@ -162,12 +162,12 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
 
 /// Point lookups a key or link check runs at once (`held`, `held_now`), each a read of the log tail and of the files whose
 /// ranges hold its key: a write's keys, up to 1,000, no longer wait one after another (12-08 audit L6).
-const LOOKUPS: usize = 16;
+pub(crate) const LOOKUPS: usize = 16;
 
 /// Can `rows` keys of `meta`'s table be looked up one by one (`serve::lookup_versioned`), each a point read of the log tail
 /// and the files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text, and at
 /// most 1,000 keys (more are one query).
-fn pointable(meta: &TableMeta, rows: usize) -> bool {
+pub(crate) fn pointable(meta: &TableMeta, rows: usize) -> bool {
     meta.ids && meta.order.is_none() && rows <= 1000 && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)))
 }
 

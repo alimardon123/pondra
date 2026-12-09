@@ -8,7 +8,9 @@ equals its query over the source at the moment the producers stop: no waiting, n
   flow.py [--bin target/release/pondra] [--secs 15] [--producers 4] [--batch 1000] [--keyed 100000]
 
 --keyed N: events is keyed (id BIGINT PRIMARY KEY), the producers upsert ids drawn from N (a batch replaces rows, a key may come
-twice in one), and the one stage is a GROUP BY view of it, which takes back the rows each batch replaces (keyed views B3).
+twice in one), and the stages are GROUP BY views of it, which take back the rows each batch replaces (keyed views B3): one whose
+sums subtract what a batch replaces (`views::subtracts`), then one more whose sum of a nullable value works the groups a batch
+touches out again.
 """
 import argparse, json, os, random, shutil, statistics, subprocess, sys, tempfile, threading, time, urllib.request
 
@@ -37,8 +39,10 @@ WANT = {  # (each stage, and its query over events)
     "platinum": ("SELECT region, n, total FROM platinum ORDER BY region", "SELECT region, count(*) AS n, sum(amount) AS total FROM events WHERE kind <> 'test' AND amount > 0 GROUP BY region ORDER BY region"),
 }
 if A.keyed:
-    STAGES = [("by_region", "CREATE MATERIALIZED VIEW by_region AS SELECT region, count(*) AS n, sum(amount) AS total FROM events GROUP BY region")]
-    WANT = {"by_region": ("SELECT region, n, total FROM by_region ORDER BY region", "SELECT region, count(*) AS n, sum(amount) AS total FROM events GROUP BY region ORDER BY region")}
+    STAGES = [("by_region", "CREATE MATERIALIZED VIEW by_region AS SELECT region, count(*) AS n, sum(coalesce(amount, 0)) AS total FROM events GROUP BY region"),
+              ("by_kind", "CREATE MATERIALIZED VIEW by_kind AS SELECT kind, count(*) AS n, sum(amount) AS total FROM events GROUP BY kind")]
+    WANT = {"by_region": ("SELECT region, n, total FROM by_region ORDER BY region", "SELECT region, count(*) AS n, sum(coalesce(amount, 0)) AS total FROM events GROUP BY region ORDER BY region"),
+            "by_kind": ("SELECT kind, n, total FROM by_kind ORDER BY kind", "SELECT kind, count(*) AS n, sum(amount) AS total FROM events GROUP BY kind ORDER BY kind")}
 
 
 def run(stages):
