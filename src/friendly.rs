@@ -1145,7 +1145,10 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   `*` (after SELECT, DISTINCT, ALL or a comma) before a string; one with ESCAPE is left for generic to refuse. A plain
 ///   `* ILIKE 'p'` (Snowflake's too) generic reads: `select_forms` takes it.
 ///
-/// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text.
+/// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
+/// generic reads as its tokens stand is left as generic reads it (`Rest::generic_reads`), whatever the forms in it: that
+/// holds only for forms generic never reads with another meaning, as each one here is. A form generic reads otherwise
+/// (`* ILIKE`, `@@version`, POSITIONAL JOIN) is the tree's to rewrite, not this hook's: check a new form against that.
 fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     use Keyword as K;
     let r = Rest::of(p);
