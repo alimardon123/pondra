@@ -167,9 +167,9 @@ static CORE: &[Metric] = &[
     ),
     gauge("memory_limit_bytes", "query memory limit (spills beyond it)", |l| one(l.memory().1 as f64)),
     gauge("memory_reserved_bytes", "query memory in use", |l| one(l.memory().0 as f64)),
-    gauge("hot_bytes", "decoded columns kept in memory (hot.rs)", |l| one(l.hot().usage().0 as f64)),
-    gauge("hot_limit_bytes", "the most the hot columns may hold (PONDRA_HOT_GB)", |l| one(l.hot().usage().1 as f64)),
-    gauge("hot_loading_files", "files whose columns are being decoded into memory, or wait to be", |l| one(l.hot().usage().2 as f64)),
+    gauge("hot_bytes", "decoded columns kept in memory (hot.rs)", |l| one(crate::hot::of(l).usage().0 as f64)),
+    gauge("hot_limit_bytes", "the most the hot columns may hold (PONDRA_HOT_GB)", |l| one(crate::hot::of(l).usage().1 as f64)),
+    gauge("hot_loading_files", "files whose columns are being decoded into memory, or wait to be", |l| one(crate::hot::of(l).usage().2 as f64)),
     counter("hot_batches_skipped_total", "batches of hot columns scans skipped by their ranges", |l| one(get(&l.node.metrics.hot_skipped))),
     counter(
         "files_planned_from_footers_total",

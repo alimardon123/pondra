@@ -5,6 +5,8 @@
 //!   no value of its type, or that is of another shape, is NULL; a text that is no JSON object (no JSON at all, a number, an
 //!   array: a malformed record) is a struct of NULL fields, a blank text or JSON's `null` a NULL row. A MAP<STRING, T> reads an
 //!   object as a map from its keys to its values as T, and an ARRAY<T> an array's elements as T; anything else is a NULL row.
+//!   A MAP given a key twice makes the text a malformed record, a NULL, as Spark's default map key policy (EXCEPTION) does;
+//!   under LAST_WIN (`spark_from_json_last_win`) the key keeps its first place and its last value.
 //! - `to_json` writes a struct as an object, its NULL fields left out, an array as an array, and a map as an object of its
 //!   keys as text (a struct key as `[1]`, its fields in turn). A timestamp is in ISO form, or its `timestampFormat`.
 //! - `schema_of_json` infers a literal text's schema: whole numbers BIGINT, other numbers DOUBLE, text STRING, true and false
@@ -43,6 +45,9 @@ struct Options {
     unquoted_names: bool,
     /// `dateFormat`, a chrono pattern: a DATE is read and written in it (`yyyy-MM-dd` where None).
     date_pattern: Option<String>,
+    /// The session's map key policy is LAST_WIN (`spark_from_json_last_win`): a MAP given a key twice keeps the key's first
+    /// place and its last value. Under Spark's default, EXCEPTION, such a text is a malformed record (`key_twice`).
+    last_win: bool,
 }
 
 /// A true or false option's value, in any case.
@@ -253,10 +258,34 @@ fn from_one(o: &Options, doc: &str, t: &DataType) -> ScalarValue {
     let doc = if o.leading_zeros { without_leading_zeros(&doc) } else { doc };
     match (t, serde_json::from_str::<Value>(&doc)) {
         (_, Ok(Value::Null)) => null_of(t),
+        (DataType::Map(..), Ok(Value::Object(_))) if !o.last_win && key_twice(&doc) => null_of(t), // (a malformed record: `key_twice`)
         (DataType::Struct(_) | DataType::Map(..), Ok(v @ Value::Object(_))) | (DataType::List(_), Ok(v @ Value::Array(_))) => read(o, &v, t),
         (DataType::Struct(_), _) => read(o, &Value::Object(Default::default()), t),
         _ => null_of(t),
     }
+}
+
+/// Whether a JSON object's text gives a key twice: Spark's map builder raises on it under its default map key policy,
+/// EXCEPTION, and `from_json` then reads the text as a malformed record. (serde_json's `Value` keeps one entry of a key, so
+/// the text is read again here, its keys alone; a MAP is read at the top only, `Ddl::top`, so its keys are the object's.)
+fn key_twice(doc: &str) -> bool {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    struct Keys;
+    impl<'de> Visitor<'de> for Keys {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+            let (mut seen, mut twice) = (std::collections::HashSet::new(), false);
+            while let Some(k) = map.next_key::<String>()? {
+                twice |= !seen.insert(k);
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(twice)
+        }
+    }
+    serde_json::Deserializer::from_str(doc).deserialize_map(Keys).unwrap_or(false)
 }
 
 /// Spark's `from_json(json, schema[, options])`: the schema a DDL string given as a literal, a struct (`a INT, b DOUBLE`, `STRUCT<…>`),
@@ -264,17 +293,18 @@ fn from_one(o: &Options, doc: &str, t: &DataType) -> ScalarValue {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkFromJson {
     signature: Signature,
+    last_win: bool, // (`spark_from_json_last_win`, under the session's LAST_WIN policy: `Options::last_win`)
 }
 
 impl SparkFromJson {
-    pub(super) fn new() -> Self {
-        SparkFromJson { signature: signature() }
+    pub(super) fn new(last_win: bool) -> Self {
+        SparkFromJson { signature: signature(), last_win }
     }
 }
 
 impl ScalarUDFImpl for SparkFromJson {
     fn name(&self) -> &str {
-        "spark_from_json"
+        if self.last_win { "spark_from_json_last_win" } else { "spark_from_json" }
     }
     fn signature(&self) -> &Signature {
         &self.signature
@@ -307,7 +337,7 @@ impl ScalarUDFImpl for SparkFromJson {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let t = args.return_field.data_type().clone();
-        let o = options(args.args.get(2), "from_json")?;
+        let o = Options { last_win: self.last_win, ..options(args.args.get(2), "from_json")? };
         let n = args.number_rows;
         let json = args.args[0].to_array(n)?;
         let json = json.as_string::<i32>();
@@ -765,6 +795,20 @@ mod tests {
         assert_eq!(json_of(&read_one("ARRAY<STRUCT<a: INT>>", r#"[{"a": 1}]"#, &[])), r#"[{"a":1}]"#); // (Spark's {1} per element)
         assert!(read_one("ARRAY<INT>", r#"{"a": 1}"#, &[]).is_null(0));
         assert!(read_one("ARRAY<INT>", "1", &[]).is_null(0));
+    }
+
+    /// A MAP given a key twice makes the text a malformed record under Spark's default map key policy (EXCEPTION: its
+    /// builder raises `DUPLICATED_MAP_KEY`, and the PERMISSIVE reader reads the record as malformed), a NULL; under LAST_WIN
+    /// the key keeps its first place and its last value. A struct's field given twice in a value is no MAP's key.
+    #[test]
+    fn a_map_key_given_twice_is_a_malformed_record() {
+        let twice = r#"{"a":1,"b":2,"a":3}"#;
+        assert!(read_one("MAP<STRING,INT>", twice, &[]).is_null(0));
+        let last = Options { last_win: true, ..Options::default() };
+        let kept = ScalarValue::iter_to_array(vec![from_one(&last, twice, &Ddl::top("MAP<STRING,INT>").unwrap())]).unwrap();
+        assert_eq!(json_of(&kept), r#"{"a":3,"b":2}"#);
+        assert_eq!(json_of(&read_one("MAP<STRING, STRUCT<b: INT>>", r#"{"x": {"b": 1, "b": 2}}"#, &[])), r#"{"x":{"b":2}}"#);
+        assert_eq!(json_of(&read_one("MAP<STRING,INT>", r#"{"b":1,"a":2}"#, &[])), r#"{"b":1,"a":2}"#); // (the text's order)
     }
 
     /// `allowUnquotedFieldNames`: a bare name after `{` or `,` reads as quoted, and without the option it is a malformed record

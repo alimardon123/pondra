@@ -66,6 +66,15 @@ enum Action {
 }
 
 impl Merge {
+    /// What it writes from, for column lineage (`column_lineage::write_of`): an upsert's query and the columns it names
+    /// (none: the table's in order); a MERGE's source read whole, its columns going to the target's of the same name.
+    pub(crate) fn fed_from(&self) -> (String, Option<Vec<String>>) {
+        match &self.upsert {
+            Some(u) => (u.query.clone(), Some(u.columns.clone())),
+            None => (format!("SELECT * FROM {}", self.source), None),
+        }
+    }
+
     /// The columns an INSERT … ON CONFLICT is on, when it is one (`Upsert::on`): its conflict target, whose values the rows it
     /// writes lock on an append table (`txn::conflict_keys`).
     pub fn on_columns(&self) -> Option<&[String]> {

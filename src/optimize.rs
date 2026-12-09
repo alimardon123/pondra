@@ -159,6 +159,7 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(0, |i| i.saturating_sub(1)); // (before Quotients, which is just before type coercion)
     rules.insert(at, Arc::new(crate::column_types::sql::Casts)); // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
     rules.insert(at, Arc::new(crate::similar_to::SimilarTo)); // (before type coercion, which types regexp_like's text and pattern as any text)
+    rules.insert(at, Arc::new(crate::window_exclude::Excluded)); // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)
     let readers = crate::registry::get().find::<crate::casts::CastReaders>().map(|r| r.0.clone()).unwrap_or_default();
     rules.insert(at, Arc::new(crate::casts::TextCasts(readers))); // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
     let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(rules.len(), |i| i + 1);
