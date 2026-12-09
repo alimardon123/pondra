@@ -644,14 +644,14 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
     })
 }
 
-/// Why this build runs no extension's part: a page has no host for one yet (X3 in the plan: after 1.0), and a node built
-/// without the `wasm-host` feature (a lean build, Cargo.toml) leaves the host out.
+/// Why this build runs no extension's part, and where one runs: a page has no host for one yet (X3 in the plan: after
+/// 1.0), and a node built without the `wasm-host` feature (a lean build, Cargo.toml) leaves the host out.
 #[cfg(feature = "lake")]
-fn no_host() -> &'static str {
+fn no_host() -> String {
     if cfg!(target_arch = "wasm32") {
-        "extensions in the page come after 1.0 (X3 in the plan)"
+        "extensions in the page come after 1.0 (X3 in the plan): a node runs them".into()
     } else {
-        "this build leaves out the extension host (built without the wasm-host feature)"
+        format!("this lean build leaves out the extension host (built without the wasm-host feature): {}", crate::codes::IN_THE_STANDARD_BUILD)
     }
 }
 
@@ -832,7 +832,7 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
 #[cfg(all(feature = "lake", not(feature = "wasm-host")))]
 pub async fn functions(lake: &Lake, _: &datafusion::prelude::SessionContext, calls: &(dyn Fn(&str) -> bool + Sync)) -> Result<()> {
     match named(listed(lake).await?, calls).first() {
-        Some((name, _)) => Err(coded("0A000", format!("{name} is an extension, and {}: run its functions on a node that has it", no_host()))),
+        Some((name, _)) => Err(coded("0A000", format!("{name} is an extension, and {}", no_host()))),
         None => Ok(()),
     }
 }

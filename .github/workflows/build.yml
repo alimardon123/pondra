@@ -638,12 +638,14 @@ jobs:
   # The lean build (Cargo.toml: `--no-default-features --features server`, without the extension host and Spark SQL, a
   # tenth of the program), built and run, not only compiled: 12-09's compiled and then panicked on its first query (a
   # registry section only Spark SQL fills, read as one every build has). smoke.py runs it as each platform's program
-  # is run (a shell, a node, SQL), and checks that it refuses INSTALL and Spark SQL's functions and language by name.
-  # On main as the other platforms (a failure is said on the pull request that broke it: `red`), and a pull request's
-  # when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
+  # is run (a shell, a node, SQL), checks that it refuses INSTALL and Spark SQL's functions and language by name, saying
+  # the standard program has them, and with linux-x64's program (the full build) that one lake goes both ways: what the
+  # full build wrote the lean one reads and writes, and the full one reads it all again (a part is had by changing the
+  # program, never the lake). On main as the other platforms (a failure is said on the pull request that broke it:
+  # `red`), and a pull request's when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
   lean:
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' }}
+    needs: [plan, linux]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' && needs.linux.result == 'success' }}
     name: lean build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -663,7 +665,12 @@ jobs:
         run: |
           strip -o pondra-lean target/release/pondra
           echo "The lean program (release profile, stripped): $(stat -c %s pondra-lean) bytes, $(gzip -6 -c pondra-lean | wc -c) gzipped." | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: python3 tools/smoke.py target/release/pondra --lean
+      - uses: actions/download-artifact@v7 # (linux-x64's, this run's own: the full build)
+        with:
+          name: ${{ needs.plan.outputs.packages }}-linux-x64
+          path: dist
+      - run: mkdir -p full && tar xzf dist/pondra-linux-x64.tar.gz -C full
+      - run: python3 tools/smoke.py target/release/pondra --lean --full full/pondra
 
   # The suite, on linux-x64's very binary, in six parts side by side: the quick correctness suite
   # (upserts, split brain, crashes, clients, Kafka, windows, sums, schemas, files on S3, lakes on
