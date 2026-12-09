@@ -386,8 +386,8 @@ mod table_record;
 /// (Flight's, Python's), so a function of theirs keeps its name in a statement that names it. The semantic layer's adds
 /// `AS MEASURE`.
 
-pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
-    static BUILT_IN: &[&dyn registry::Extension] = &[
+pub(crate) fn built_in() -> &'static registry::Built {
+    static BUILT_IN: registry::Built = registry::Built { unit_tests: cfg!(test), extensions: &[
         &settings::SETTINGS,
         &kept::KEPT,
         &dialect_stmts::DIALECT_STMTS,
@@ -445,13 +445,14 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &sharing::SHARING_DOOR,
         #[cfg(feature = "doors")]
         &origins::WEB_ORIGINS,
-    ];
-    BUILT_IN
+    ] };
+    &BUILT_IN
 }
 
-/// What base's registry asks the linker for (`registry::Extensions`): this program's extensions.
+/// What base's registry asks the linker for (`registry::Extensions`): this program's extensions, and whether it is this
+/// crate's unit tests (the integration tests link the library as a host does).
 #[unsafe(no_mangle)]
-fn pondra_built_in() -> &'static [&'static dyn registry::Extension] { built_in() }
+fn pondra_built_in() -> &'static registry::Built { built_in() }
 const _: registry::Extensions = pondra_built_in;
 
 // The base floor's tests that read the whole build's registry (their floors fill it; base's own binary links none).

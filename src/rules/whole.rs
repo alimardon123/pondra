@@ -253,13 +253,19 @@ impl Partials {
     pub fn of(&self, rows: &RecordBatch) -> Result<RecordBatch> {
         let mut columns: Vec<ArrayRef> = vec![Arc::new(BooleanArray::from(vec![true]))];
         for ((agg, filter, _), field) in self.aggs.iter().zip(&self.schema.fields()[1..]) {
-            let mut args = agg.expressions().iter().map(|e| e.evaluate(rows)?.into_array(rows.num_rows())).collect::<datafusion::error::Result<Vec<ArrayRef>>>()?;
-            if let Some(f) = filter {
-                let mask = f.evaluate(rows)?.into_array(rows.num_rows())?;
-                let mask = mask.as_boolean_opt().context("a FILTER that is not a condition")?;
-                let mask = if mask.null_count() > 0 { datafusion::arrow::compute::prep_null_mask_filter(mask) } else { mask.clone() };
-                args = args.iter().map(|a| datafusion::arrow::compute::filter(a, &mask)).collect::<Result<_, _>>()?;
-            }
+            // The FILTER cuts the rows first (a row it drops can't overflow a total): the arguments see only the rows kept.
+            let kept;
+            let batch = match filter {
+                Some(f) => {
+                    let mask = f.evaluate(rows)?.into_array(rows.num_rows())?;
+                    let mask = mask.as_boolean_opt().context("a FILTER that is not a condition")?;
+                    let mask = if mask.null_count() > 0 { datafusion::arrow::compute::prep_null_mask_filter(mask) } else { mask.clone() };
+                    kept = datafusion::arrow::compute::filter_record_batch(rows, &mask)?;
+                    &kept
+                }
+                None => rows,
+            };
+            let args = agg.expressions().iter().map(|e| e.evaluate(batch)?.into_array(batch.num_rows())).collect::<datafusion::error::Result<Vec<ArrayRef>>>()?;
             let mut acc = agg.create_accumulator()?;
             acc.update_batch(&args)?;
             let value = acc.evaluate()?.to_array_of_size(1)?;
@@ -454,5 +460,22 @@ mod tests {
         assert!(format!("{err:#}").to_lowercase().contains("overflow"), "{err:#}");
         let fine = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![Some(5), None]))]).unwrap();
         assert_eq!(p.of(&fine).unwrap().num_rows(), 1, "and a batch within BIGINT adds up as before");
+    }
+
+    /// 12-09 audit M7: a FILTER cuts the rows before a running total adds them, so a row it drops can't overflow the total
+    /// (`a = 2^62` under `sum(a * 2) FILTER (WHERE a < 10)` answers, as its query does); unfiltered, the overflow is refused.
+    #[test]
+    fn a_rules_filter_cuts_rows_before_its_totals_add_them() {
+        let schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Int64, true)]));
+        let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![Some(i64::MAX / 2 + 1), Some(3), None]))]).unwrap();
+        let p = Partials::plan(base(), &schema, &of("sum(amount * 2) FILTER (WHERE amount < 10) >= 0", base()).unwrap().unwrap()).unwrap();
+        let part = p.of(&b).expect("the row the FILTER drops is not added");
+        assert_eq!(part.num_rows(), 1);
+        let sum = p.merges().find(|(_, k)| *k == "sum").map(|(n, _)| n).expect("a sum column");
+        let got = datafusion::arrow::util::display::array_value_to_string(part.column_by_name(&sum).unwrap(), 0).unwrap();
+        assert_eq!(got, "6", "3 * 2: {part:?}");
+        let p = Partials::plan(base(), &schema, &of("sum(amount * 2) >= 0", base()).unwrap().unwrap()).unwrap();
+        let err = p.of(&b).err().expect("unfiltered, the same overflow refused");
+        assert!(format!("{err:#}").to_lowercase().contains("overflow"), "{err:#}");
     }
 }

@@ -80,4 +80,10 @@ linux-x64 182200000 65800000
 # main's own growth over many changes no longer fails the next one (12-05: main's car at 103,317,289 to download, 183 KB
 # under this line, and the next change of 244 KB failed for it). This number is a floor; a change that needs more than
 # 2% over main raises it past main's plus 2%, saying why. The shipped program is still held by linux-x64 above.
-linux-x64-release 359100000 105500000
+# 12-09, the line stopped following main (his yes 12-09 on the card, "Raise it to main plus 2%"): main's newest car that
+# kept size-linux-x64-release is 0d2d63f3 (run 48189372538, 372,823,880 bytes, 110,435,821 to download). The cars after
+# it (#1465, #1478, #1481, #1470) built dist, as their trains' bases were before a Cargo.lock change, and kept none, and a
+# fresh train's first release car meets the same stale line. Main's head 2363fe2e, built in release by #1486's run
+# 48215361274, is 380,902,160 and 112,377,696: 8.1 MB (2.2%) and 1.9 MB (1.8%) past 0d2d63f3, so every pull request on it
+# failed here. This floor is that plus 2%, until a car keeps the artifact again and the line follows main.
+linux-x64-release 388600000 114700000
