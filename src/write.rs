@@ -2645,7 +2645,7 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
     let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
-    let append = Append { table: table.into(), src, batch, ack, placed, rules, also };
+    let append = Append { table: table.into(), src, batch, ack, placed, rules, also, replaced: None };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -3272,7 +3272,11 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     // (a write to a table a GROUP BY view joins is carried out as a change, under the lake's lock, so the view works out the
     // groups it touches again in its commit: a keyed table's UPDATE, DELETE and one-key MERGE too, M18b)
     let joined = meta.as_ref().is_some_and(|m| m.looked_up);
-    if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined) {
+    // (and a keyed table's UPDATE, DELETE and MERGE where views kept from each change follow it: the change hands them the rows
+    // it replaces, `change::appends`. Its plain INSERT only adds keys)
+    let followed = here && !matches!(stmt, Stmt::Insert(..)) && meta.as_ref().is_some_and(|m| !m.key.is_empty())
+        && crate::views::any_followed(lake, &[table.to_string()]).await?;
+    if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined || followed) {
         if m.point_upsert(table, stored, scope).is_some() {
             return Ok(None);
         }
@@ -3285,7 +3289,7 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
         // (a plain INSERT into a keyed table is no change here: `on_node_listed` sends it to `txn::autocommit`, under its locks)
         Stmt::Insert(..) if !checked && !joined => None,
         Stmt::Insert(..) => stmt.change_sql(),
-        _ if append || checked || joined || matches!(stmt, Stmt::Merge(_)) => stmt.change_sql(),
+        _ if append || checked || joined || followed || matches!(stmt, Stmt::Merge(_)) => stmt.change_sql(),
         _ => None,
     })
 }
@@ -3701,7 +3705,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 _ => found.unreached(table).map(|_| vec![])?,
             };
             let rule_ids = Some(stored.as_ref().expect("a table").rule_ids().map(str::to_string).collect()); // (the rules its rows were checked against: `Part::rules`)
-            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also };
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also, replaced: None };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {

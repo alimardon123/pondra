@@ -2072,13 +2072,13 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
 /// a change empties) subtracts them; one that is row by row (`View::ids`) drops their rows. Views
 /// that emit windows or sessions once, or read other tables too without following them (which a
 /// change would find as they are now, not as they were), and streaming tasks can't, so a change is
-/// refused while they follow the table. (`append`: an append table's; a keyed table's changes are
-/// upserts, which its followers already see as new rows.)
+/// refused while they follow the table. A keyed table's change hands them the rows it replaces as an append table's does
+/// (`change::appends`, `log::Append::replaced`).
 /// The GROUP BY views among them that can't subtract what the change takes back (`subtracts`), and those that join the
 /// table (`View::looks_up`), have the groups it touches worked out again in its commit (`rework`): they are marked to take
 /// markers first (`marked`).
-pub async fn can_follow(lake: &Lake, table: &str, append: bool) -> Result<()> {
-    let (not, reworked) = follows(lake, table, append).await?;
+pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
+    let (not, reworked) = follows(lake, table, true).await?;
     ensure!(not.is_empty(), "{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "));
     marked(lake, &reworked).await
 }

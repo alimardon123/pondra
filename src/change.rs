@@ -720,7 +720,7 @@ async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &
         return Ok(j!({"rows": 0}));
     }
     if takes_back {
-        crate::views::can_follow(lake, &table, append).await?;
+        crate::views::can_follow(lake, &table).await?;
     } else if meta.looked_up {
         crate::views::can_follow_joined(lake, &table).await?;
     }
@@ -1424,15 +1424,17 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
     let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false };
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
-    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![] };
+    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], replaced: None };
     let mut pending = vec![];
-    if meta.key.is_empty() {
-        if old.is_some() {
+    if old.is_some() {
+        if meta.key.is_empty() {
             companion(lake, table, meta).await?;
-            for (view, vmeta) in crate::views::row_views(lake, table).await? {
-                companion(lake, &view, &vmeta).await?; // (its rows of the old ones go there: `views::derive`)
-            }
         }
+        for (view, vmeta) in crate::views::row_views(lake, table).await? {
+            companion(lake, &view, &vmeta).await?; // (its rows of the old ones go there: `views::derive`)
+        }
+    }
+    if meta.key.is_empty() {
         pending.push(append(table, new.unwrap_or_else(|| RecordBatch::new_empty(ids)), src(""))); // (empty: its producer's seq still advances)
         if let Some(old) = old {
             pending.push(append(&sys::deleted(table), as_deleted(&old)?, src(":deleted")));
@@ -1441,7 +1443,10 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         let none: &[RecordBatch] = &[];
         let (old, new) = (old.as_ref().map_or(none, std::slice::from_ref), new.as_ref().map_or(none, std::slice::from_ref));
         if let Some(batch) = upserts(meta, old, new)? {
-            pending.push(append(table, batch, src("")));
+            // (the rows it replaces or deletes, which its upserts don't keep: the views that follow it take them back, as an
+            // append table's `$deleted` rows, `Append::replaced`)
+            let replaced = old.first().map(|o| as_deleted(o)).transpose()?;
+            pending.push(Append { replaced, ..append(table, batch, src("")) });
         }
     }
     for a in pending.iter_mut().filter(|a| a.batch.num_rows() > 0) {
@@ -1468,7 +1473,7 @@ pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, pr
         None => {
             let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false };
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also });
+            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also, replaced: None });
         }
     }
     Ok(())
@@ -1536,6 +1541,15 @@ fn mark_deleted(b: &RecordBatch) -> Result<RecordBatch> {
     let mut cols = b.columns().to_vec();
     cols[i] = Arc::new(BooleanArray::from(vec![true; b.num_rows()]));
     Ok(RecordBatch::try_new(b.schema(), cols)?)
+}
+
+/// A keyed table's rows without the ones `mark_deleted` marked (`_deleted` true): what its views take as its new rows, the
+/// marked keys' old rows coming back instead (`log::Append::followed`).
+pub(crate) fn unmarked(b: &RecordBatch) -> Result<RecordBatch> {
+    use datafusion::arrow::array::{Array, AsArray};
+    let Some(marks) = b.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) else { return Ok(b.clone()) };
+    let keep: BooleanArray = (0..marks.len()).map(|i| Some(!(marks.is_valid(i) && marks.value(i)))).collect();
+    Ok(datafusion::arrow::compute::filter_record_batch(b, &keep)?)
 }
 
 fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {
