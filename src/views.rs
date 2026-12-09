@@ -1541,6 +1541,7 @@ pub struct Kept {
     seen: std::sync::Mutex<std::collections::HashMap<String, (u64, BTreeMap<String, i64>)>>, // (by `kept_as|time`)
     since: std::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>, // (by `kept_as|time|part`)
     inline: std::sync::Mutex<Option<std::sync::Arc<Inline>>>,
+    forgotten: std::sync::atomic::AtomicU64, // (how many times `inline` was let go: a list read across one isn't kept)
     bounded: std::sync::Mutex<Vec<String>>, // (the fills its sequencer set `upto` for)
     next: std::sync::atomic::AtomicUsize, // (the member the next run handed out goes to first: `placed`)
     passes: std::sync::Mutex<(Option<crate::clock::Instant>, Option<crate::clock::Instant>)>, // (when the leader's last filling pass began and ended: `fill_all`, for `waits`)
@@ -2550,9 +2551,28 @@ pub(crate) async fn unfilled(lake: &Lake, entry: &str, v: &View) -> Result<bool>
     Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{entry}"))).await?.is_none())
 }
 
+/// Lets go of the inline views (`inline`): a view was made, dropped or changed, so the next commit reads them again.
 pub fn forget(lake: &Lake) {
     if let Ok(k) = lake.state::<Kept>() {
-        *k.inline.lock().unwrap() = None;
+        k.forget();
+    }
+}
+
+impl Kept {
+    fn forget(&self) {
+        let mut cache = self.inline.lock().unwrap();
+        *cache = None;
+        self.forgotten.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `i`, read from the catalog since the `seen`th `forget`, kept for the commits after, unless a `forget` came while it
+    /// was read: a view made then isn't in it, and kept it would stay out for good, its filling never bounded and its
+    /// source's rows never derived into it (a CREATE that waited forever, CI 12-09). The next look reads them again.
+    fn keep(&self, seen: u64, i: &std::sync::Arc<Inline>) {
+        let mut cache = self.inline.lock().unwrap();
+        if self.forgotten.load(std::sync::atomic::Ordering::SeqCst) == seen {
+            *cache = Some(i.clone());
+        }
     }
 }
 
@@ -2567,9 +2587,13 @@ pub(crate) async fn any_followed(lake: &Lake, tables: &[String]) -> Result<bool>
 /// The inline views, as the sequencer holds flushes to them.
 pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
     let kept = lake.state::<Kept>()?;
-    if let Some(i) = kept.inline.lock().unwrap().clone() {
-        return Ok(i);
-    }
+    let seen = {
+        let cache = kept.inline.lock().unwrap();
+        if let Some(i) = cache.clone() {
+            return Ok(i);
+        }
+        kept.forgotten.load(std::sync::atomic::Ordering::SeqCst)
+    };
     let mut i = Inline::default();
     // (a table's checks' counts and the rows they leave out come with its appends, as parts no producer names: `Append::also`)
     i.tables.extend([EXPECTED.to_string(), crate::rejects::TABLE.to_string()]);
@@ -2590,7 +2614,7 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         }
     }
     let i = std::sync::Arc::new(i);
-    *kept.inline.lock().unwrap() = Some(i.clone());
+    kept.keep(seen, &i);
     Ok(i)
 }
 
@@ -3522,6 +3546,21 @@ async fn whole_holds(lake: &Lake, table: &str, e: &Expect, upto: Option<u64>, sc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of the inline views read across a `forget` (a view made while it was read) isn't kept: the next commit's look
+    /// reads them again, so a view made then is bounded and derived into (CI 12-09: a CREATE OR REPLACE waited forever).
+    #[test]
+    fn inline_views_read_across_a_forget_are_read_again() {
+        let k = Kept::default();
+        let read = |k: &Kept| k.forgotten.load(std::sync::atomic::Ordering::SeqCst);
+        let seen = read(&k);
+        k.forget(); // (a view made while the list was read)
+        k.keep(seen, &std::sync::Arc::new(Inline::default()));
+        assert!(k.inline.lock().unwrap().is_none(), "read across a forget: not kept");
+        let seen = read(&k);
+        k.keep(seen, &std::sync::Arc::new(Inline::default()));
+        assert!(k.inline.lock().unwrap().is_some(), "read with no forget meanwhile: kept");
+    }
 
     /// M1: a check given no name is named as Postgres names one, from the view and its condition's first column, with a
     /// number after it when taken; M19: EXPECT takes no ON VIOLATION, which names the CHECK form.
