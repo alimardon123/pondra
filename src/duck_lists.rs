@@ -65,6 +65,7 @@ pub fn with_aliases(inner: Arc<ScalarUDF>, name: &str, aliases: Vec<String>) -> 
 pub fn bigint(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Big, name, vec![]) }
 
 /// `inner`, under its own names, refused past `MOST` before it builds its answer (Spark's `space` and `array_repeat`, `fits`).
+#[cfg(feature = "spark")]
 pub(crate) fn sized(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Sized) }
 
 /// `inner`, under its own names, counting a list's items where it is given one.

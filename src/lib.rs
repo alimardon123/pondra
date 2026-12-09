@@ -66,6 +66,7 @@ mod div;
 mod interval_text;
 mod letter_case;
 mod radix;
+#[cfg(feature = "spark")]
 mod sparksql;
 use pondra_base::parsed;
 use pondra_base::context;
@@ -408,6 +409,7 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &sharing_client::SHARING,
         #[cfg(feature = "lake")]
         &sso::SSO,
+        #[cfg(feature = "spark")]
         &sparksql::SPARK,
         &engine::ENGINE,
         &pg_functions::POSTGRES,

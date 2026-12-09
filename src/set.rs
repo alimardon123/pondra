@@ -595,6 +595,9 @@ fn language_named(value: &str) -> Result<String> {
     let languages = crate::languages::get();
     match languages.named(value) {
         Some(l) => Ok(l.name.to_string()),
+        None if !cfg!(feature = "spark") && ["spark", "databricks"].contains(&value.trim().to_ascii_lowercase().as_str()) => {
+            Err(crate::codes::coded("0A000", format!("language {value}: this build leaves out Spark SQL (built without the spark feature)")))
+        }
         None => Err(crate::codes::coded("22023", format!("invalid value for parameter \"language\": \"{value}\" (the languages are {})", languages.listed()))),
     }
 }
