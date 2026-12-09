@@ -4189,12 +4189,16 @@ const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
 /// arrow, which `->` elsewhere still is), so such a query is planned from this tree (`engine::sql`),
-/// the same way on every node. None for any other text.
-pub fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> {
+/// the same way on every node. Read from `tree`, the query's parse, where its caller hands one down (a door's query:
+/// `engine::planned_from`), else from its text's. None for any other text.
+pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<datafusion::sql::parser::Statement> {
     if !sql.contains("->") {
         return None;
     }
-    let mut stmts = crate::parsed::generic(sql).ok()?; // (the statement's kept parse, its own copy)
+    let mut stmts = match tree {
+        Some(tree) => (**tree).as_ref().ok()?.clone(), // (its own copy of the parse handed down)
+        None => crate::parsed::generic(sql).ok()?, // (the statement's kept parse, its own copy)
+    };
     let [stmt @ Statement::Query(_)] = stmts.as_mut_slice() else { return None };
     let mut found = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
@@ -5169,6 +5173,9 @@ mod tests {
         assert!(s.contains(r#"u.s['a'] AS "a", u.s['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
     }
 
+    /// `lambdas` as a caller with no parse handed down calls it: from its text.
+    fn lambdas(sql: &str) -> Option<datafusion::sql::parser::Statement> { super::lambdas(sql, None) }
+
     #[test]
     fn lambdas_read() {
         let s = lambdas("SELECT array_filter(l, x -> x > 1 AND x < 5), j -> 'a' FROM t").unwrap().to_string();
@@ -5176,6 +5183,10 @@ mod tests {
         assert!(lambdas("SELECT j -> 'a' FROM t").is_none());
         let s = lambdas("SELECT list_filter(l, x -> x.a = 2 AND t.b = x.\"C\".d) FROM t").unwrap().to_string();
         assert!(s.contains("x -> x['a'] = 2 AND t.b = x['C']['d']"), "{s}");
+        // (a door's query: read from the parse handed down, not its text's)
+        let tree = std::sync::Arc::new(crate::parsed::generic("SELECT array_filter(l, x -> x > 2) FROM t"));
+        let s = super::lambdas("SELECT array_filter(l, x -> x > 1) FROM t", Some(&tree)).unwrap().to_string();
+        assert!(s.contains("x -> x > 2"), "{s}");
     }
 
     /// A lambda that takes each element's position too reads the list zipped with its positions, from 1: a transform

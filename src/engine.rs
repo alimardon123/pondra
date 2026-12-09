@@ -689,17 +689,18 @@ pub async fn sql_checked(ctx: &SessionContext, sql: &str, may: impl Fn(&LogicalP
 /// lock across the run, takes the two apart. Planning makes no change; a DDL statement takes effect when it runs.
 pub async fn planned(ctx: &SessionContext, sql: &str) -> anyhow::Result<LogicalPlan> { planned_from(ctx, sql, None).await }
 
-/// `planned`, from `tree` when the caller has the statement's parse (the front's: `App::query_front`), handed down as a
-/// value rather than found again by its text in the statement's context (`parsed::already`, which a caller with none
-/// still goes by). `tree` is `sql`'s parse: the one-parse check holds it to DataFusion's parse of `sql` (`checked`).
+/// `planned`, from `tree` when the caller has the statement's parse (a door's query: `App::query_front`,
+/// `query::session_parsed`), handed down as a value rather than found again by its text in the statement's context
+/// (`parsed::already`, which a caller with none still goes by); its lambdas are read from it too (`friendly::lambdas`).
+/// `tree` is `sql`'s parse: the one-parse check holds it to DataFusion's parse of `sql` (`checked`).
 pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
     let state = ctx.state(); // (one copy of the session's state: each is a clone of all of it, ~80K instructions a query)
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `pattern::reworded`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
-    let as_looks = generic && state.config().options().sql_parser.recursion_limit.get() == LOOKS_DEPTH;
-    let (stmt, kept) = match crate::friendly::lambdas(sql).filter(|_| generic) {
+    let as_looks = parses_as_looks(&state);
+    let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
         Some(stmt) => (Some(stmt), false),
         None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
             Some(stmt) => (Some(stmt), true),
@@ -763,16 +764,46 @@ fn parsed_query(parsed: Option<crate::context::Parsed>) -> Option<datafusion::sq
     }
 }
 
+/// Whether `state` parses a text as the front's looks do: the generic dialect at their depth, so that a parse of theirs is
+/// the statement DataFusion makes of the text (`parsed_query`).
+fn parses_as_looks(state: &datafusion::execution::SessionState) -> bool {
+    let options = &state.config().options().sql_parser;
+    matches!(options.dialect, datafusion::config::Dialect::Generic) && options.recursion_limit.get() == LOOKS_DEPTH
+}
+
+/// Whether `sql` begins as a query does (`SELECT`, `WITH`, `VALUES`, DuckDB's `FROM`): a text DataFusion parses as the
+/// looks do, so a parse made of it here is the one its plan takes.
+fn query_head(sql: &str) -> bool { ["select", "with", "values", "from"].contains(&crate::text::head(sql).as_str()) }
+
+/// A door's query as `state`'s parser reads it (phase 6, step 8), when `state` parses as the looks do: from `parse`, the
+/// statement's parse handed down as a value (the front's, rewritten as a tree: `App::query_front`), or, where none was,
+/// its text's, made here once (`parsed::shared`: its door's, kept) and left in `parse` for its plan (`planned_from`). So
+/// what it names (`query::named_records`) and its plan read one parse. A text that doesn't begin as a query's (`EXPLAIN …`,
+/// `(SELECT …)`) gets no parse made here, which DataFusion might not take: as `kept_query` takes it, its door's parse where
+/// there is one; else None, and DataFusion parses the text itself.
+pub(crate) fn handed_query(state: &datafusion::execution::SessionState, sql: &str, parse: &std::sync::OnceLock<crate::context::Parsed>) -> Option<datafusion::sql::parser::Statement> {
+    if !parses_as_looks(state) {
+        return None;
+    }
+    if parse.get().is_none() {
+        let _ = parse.set(match query_head(sql) {
+            true => crate::parsed::shared(sql),
+            false => crate::parsed::already(sql)?,
+        });
+    }
+    parsed_query(parse.get().cloned())
+}
+
 /// `sql` as `state`'s parser reads it, from the statement's own parse when `state` parses as its looks do (`parsed_query`,
 /// as `planned` takes it): the one its looks made, or, for a query no look parsed (`SELECT 1`, which the front leaves
 /// alone), the one made here and kept for the planner. So what a query names (`query::named_records`) and its plan read
-/// one parse. None: parsed by DataFusion here (another dialect or depth, a statement that isn't one query).
+/// one parse. None: parsed by DataFusion here (another dialect or depth, a statement that isn't one query). A door's
+/// query has its parse handed down instead (`handed_query`).
 pub(crate) fn kept_query(state: &datafusion::execution::SessionState, sql: &str) -> Option<datafusion::sql::parser::Statement> {
-    let options = &state.config().options().sql_parser;
-    if !matches!(options.dialect, datafusion::config::Dialect::Generic) || options.recursion_limit.get() != LOOKS_DEPTH {
+    if !parses_as_looks(state) {
         return None;
     }
-    if crate::parsed::already(sql).is_some() || !["select", "with", "values", "from"].contains(&crate::text::head(sql).as_str()) {
+    if crate::parsed::already(sql).is_some() || !query_head(sql) {
         return parsed_query(crate::parsed::already(sql));
     }
     // (a query's head: DataFusion would parse it as this does; kept in the statement's context for its plan)
