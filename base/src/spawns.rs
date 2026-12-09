@@ -168,6 +168,23 @@ pub fn said(p: &(dyn std::any::Any + Send)) -> String {
     format!("internal error: {}", m.unwrap_or_else(|| "a panic".into()))
 }
 
+/// `f`, the node's own vital work ([`Vital::Stop`]): a panic in it stops the node (its `life`'s `stop`), and unwinds on.
+/// Where it runs (a task of the node's, or a job's run on the queries' runtime) is the caller's.
+pub async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> T {
+    match AssertUnwindSafe(f).catch_unwind().await {
+        Ok(v) => v,
+        Err(p) => {
+            // (a library's node restarting in place unwinds the task that asked for it, and its supervisor has been
+            // told already: that is no stop. Otherwise the node stops; in a library `stop` returns and the panic
+            // unwinds on)
+            if p.downcast_ref::<crate::lifecycle::Restarting>().is_none() {
+                life.stop(format!("a panic in the node's own work: {}", said(&*p)));
+            }
+            std::panic::resume_unwind(p)
+        }
+    }
+}
+
 tokio::task_local! {
     /// Set around the node's own work, which no request asked for ([`as_node`]: a loop of the node's, a task's tick).
     static NODE: ();
@@ -223,20 +240,15 @@ impl Tasks {
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, life) = (as_node(f), self.life.clone());
         self.track(|| tokio::spawn(async move {
-            match AssertUnwindSafe(f).catch_unwind().await {
-                Ok(v) => v,
-                Err(p) => {
-                    // (a library's node restarting in place unwinds the task that asked for it, and its supervisor has been
-                    // told already: that is no stop. Otherwise the node stops; in a library `stop` returns and the panic
-                    // unwinds on)
-                    if vital == Vital::Stop && p.downcast_ref::<crate::lifecycle::Restarting>().is_none() {
-                        life.stop(format!("a panic in the node's own work: {}", said(&*p)));
-                    }
-                    std::panic::resume_unwind(p)
-                }
+            match vital {
+                Vital::Stop => stops_the_node(life, f).await,
+                Vital::Own => f.await,
             }
         }))
     }
+
+    /// The lifecycle a vital task's panic stops the node by (`stops_the_node`).
+    pub fn life(&self) -> crate::lifecycle::Life { self.life.clone() }
 
     /// Start work a request asked for, as `who` (its caller, or a door's connection): its panic is its own, never the
     /// node's.
@@ -253,18 +265,6 @@ impl Tasks {
             Some(q) => q.spawn(f),
             None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
         })
-    }
-
-    /// The node's own work `f` run on the queries' runtime ([`aside`](Tasks::aside)), waited for here: its panic is its
-    /// caller's, so a [`Vital::Stop`] loop stops the node as before. For work that keeps cores busy a while (a tiering
-    /// round's sort and merge of a million rows): on the node's runtime it held back every request it serves, a key
-    /// lookup 20-560 ms for the 3 s after a 2M-row upsert (p99 140-280 ms on GCP), 0.7 ms with tiering off.
-    pub async fn apart<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> T {
-        match self.aside(Node, AssertUnwindSafe(f).catch_unwind()).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(p)) => std::panic::resume_unwind(p),
-            Err(_) => std::future::pending().await, // (ended with its node, as the caller is: `abort_all`)
-        }
     }
 
     /// Starts what `start` spawns, kept to end with the node, unless the list has ended (`abort_all`): then nothing is spawned,

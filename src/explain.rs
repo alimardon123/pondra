@@ -13,13 +13,21 @@ pub fn asked(sql: &str) -> bool {
 
 /// The query of a plain `EXPLAIN ANALYZE <query>` (no VERBOSE, FORMAT or options): the one an EXPLAIN ANALYZE spreads
 /// over the members as the query alone would, answering what each member's steps ran (`spmd::query`, step 11.2). None
-/// for anything else, which runs here as it always has.
-pub fn analyzed(sql: &str) -> Option<String> {
+/// for anything else, which runs here as it always has. Read from `tree`, its parse, where its caller hands one down (a
+/// door's query: `App::query_front`), else from its text.
+pub fn analyzed(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<String> {
     use datafusion::sql::sqlparser::ast::{DescribeAlias, Statement};
     if !crate::text::begins(&crate::text::first_words(sql, 2), &["EXPLAIN", "ANALYZE"]) {
         return None;
     }
-    let stmts = crate::parsed::read(sql).ok()?; // (as the front reads it: our own forms and the dialects' hooks too)
+    let read;
+    let stmts = match tree {
+        Some(tree) => (**tree).as_ref().ok()?, // (only looked at: not copied)
+        None => {
+            read = crate::parsed::read(sql).ok()?; // (as the front reads it: our own forms and the dialects' hooks too)
+            &read
+        }
+    };
     let [Statement::Explain { describe_alias: DescribeAlias::Explain, analyze: true, verbose: false, query_plan: false, estimate: false, statement, format: None, options: None }] = &stmts[..] else { return None };
     if !matches!(**statement, Statement::Query(_)) {
         return None;
@@ -140,6 +148,9 @@ mod tests {
         Ok(())
     }
 
+    /// `analyzed` as a caller with no parse handed down calls it: from its text.
+    fn analyzed(sql: &str) -> Option<String> { super::analyzed(sql, None) }
+
     /// A plain EXPLAIN ANALYZE of a query gives its query, which spreads as it would alone (step 11.2); any other EXPLAIN
     /// runs here as it did.
     #[test]
@@ -149,6 +160,9 @@ mod tests {
         for other in ["EXPLAIN SELECT 1", "EXPLAIN ANALYZE VERBOSE SELECT 1", "EXPLAIN ANALYZE FORMAT JSON SELECT 1", "EXPLAIN ANALYZE INSERT INTO t VALUES (1)", "SELECT 1", "EXPLAIN ANALYZE"] {
             assert_eq!(analyzed(other), None, "{other}");
         }
+        // (a door's query: read from the parse handed down, not its text's)
+        let verbose = Arc::new(crate::parsed::generic("EXPLAIN ANALYZE VERBOSE SELECT 1"));
+        assert_eq!(super::analyzed("EXPLAIN ANALYZE SELECT 1", Some(&verbose)), None);
     }
 
     #[test]

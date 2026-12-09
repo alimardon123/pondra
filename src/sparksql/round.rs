@@ -1,11 +1,10 @@
-//! Spark's `bround(…)`, `mode(…)` and `format_number(…)`, as `spark_bround`, `spark_mode` and `spark_format_number` (Pondra's
-//! own SQL keeps the names free; Spark SQL's and `F.bround`, `F.mode`, `F.format_number` are these, through `Spark::names`).
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, ListArray, StringArray};
+//! Spark's `bround(…)` and `format_number(…)`, as `spark_bround` and `spark_format_number` (Pondra's own SQL keeps the
+//! names free; Spark SQL's and `F.bround`, `F.format_number` are these, through `Spark::names`). Spark's `mode(…)` is
+//! `spark_mode`, which Pondra's SQL's `mode` is too, so it is the core's (`quantiles::Mode`).
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type};
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
-use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility};
-use std::collections::HashMap;
+use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use std::sync::Arc;
 
 /// `v / f` rounded half even: a remainder of exactly half goes to the even quotient.
@@ -737,111 +736,6 @@ fn grouped_by(digits: &str, g: usize) -> String {
         out.push(c);
     }
     out
-}
-
-/// Spark's `mode(x)` as `spark_mode`: the most frequent value of the group, NULLs passed over (NULL where there is none);
-/// a tie goes to the smallest of the tied values, as Spark's `mode(x, true)` picks (its `mode(x)` may pick any of them, so
-/// this one is an answer it may give too). Spark's `mode() WITHIN GROUP (ORDER BY x [DESC])` too: x is its value, and a
-/// tie goes to the largest with DESC (the order is read, not sorted by: `order_sensitivity`).
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct SparkMode {
-    signature: Signature,
-}
-
-impl SparkMode {
-    pub(super) fn udaf() -> datafusion::logical_expr::AggregateUDF {
-        datafusion::logical_expr::AggregateUDF::new_from_impl(SparkMode { signature: Signature::user_defined(Volatility::Immutable) })
-    }
-}
-
-impl AggregateUDFImpl for SparkMode {
-    fn name(&self) -> &str {
-        "spark_mode"
-    }
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        match types {
-            [x] => Ok(vec![x.clone()]),
-            [x, DataType::Boolean | DataType::Null] => Ok(vec![x.clone(), DataType::Boolean]), // (Spark's `deterministic`: the smallest of a tie either way)
-            [_, d] => plan_err!("mode(x, deterministic): deterministic is a boolean, not {}", super::functions::spark_type(d)),
-            _ => plan_err!("mode takes 1 or 2 arguments: mode(x[, deterministic])"),
-        }
-    }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        Ok(types[0].clone())
-    }
-    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let largest = args.order_bys.first().is_some_and(|o| o.options.descending);
-        Ok(Box::new(Counts { of: args.return_field.data_type().clone(), counts: HashMap::new(), largest }))
-    }
-    fn supports_within_group_clause(&self) -> bool {
-        true
-    }
-    fn order_sensitivity(&self) -> datafusion::logical_expr::utils::AggregateOrderSensitivity {
-        datafusion::logical_expr::utils::AggregateOrderSensitivity::Insensitive
-    }
-    // (the state is the values seen and how often, as two lists)
-    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        let of = args.return_field.data_type().clone();
-        let list = |t: DataType| DataType::List(Arc::new(Field::new_list_field(t, true)));
-        Ok(vec![
-            Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, "values"), list(of), true)),
-            Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, "counts"), list(DataType::Int64), true)),
-        ])
-    }
-}
-
-/// Each value seen and how often; `largest`: whether a tie goes to the largest (WITHIN GROUP's DESC), else the smallest.
-#[derive(Debug)]
-struct Counts {
-    of: DataType,
-    counts: HashMap<ScalarValue, i64>,
-    largest: bool,
-}
-
-impl Counts {
-    fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> i64) -> Result<()> {
-        for r in (0..values.len()).filter(|&r| !values.is_null(r)) {
-            *self.counts.entry(ScalarValue::try_from_array(values, r)?).or_insert(0) += times(r);
-        }
-        Ok(())
-    }
-}
-
-impl Accumulator for Counts {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.add(&values[0], |_| 1)
-    }
-    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        let (values, counts): (&ListArray, &ListArray) = (states[0].as_list::<i32>(), states[1].as_list::<i32>());
-        for r in (0..values.len()).filter(|&r| !values.is_null(r)) {
-            let (v, c) = (values.value(r), counts.value(r));
-            let c = c.as_primitive::<Int64Type>();
-            self.add(&v, |i| c.value(i))?;
-        }
-        Ok(())
-    }
-    fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let (values, counts): (Vec<_>, Vec<_>) = self.counts.iter().map(|(v, c)| (v.clone(), ScalarValue::Int64(Some(*c)))).unzip();
-        Ok(vec![
-            ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.of)),
-            ScalarValue::List(ScalarValue::new_list_nullable(&counts, &DataType::Int64)),
-        ])
-    }
-    fn evaluate(&mut self) -> Result<ScalarValue> {
-        let most = self.counts.values().copied().max();
-        let tied = self.counts.iter().filter(|(_, c)| Some(**c) == most).map(|(v, _)| v);
-        let order = |a: &&ScalarValue, b: &&ScalarValue| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
-        match if self.largest { tied.max_by(order) } else { tied.min_by(order) } {
-            Some(v) => Ok(v.clone()),
-            None => ScalarValue::try_from(&self.of),
-        }
-    }
-    fn size(&self) -> usize {
-        std::mem::size_of_val(self) + self.counts.keys().map(ScalarValue::size).sum::<usize>() + self.counts.len() * std::mem::size_of::<i64>()
-    }
 }
 
 #[cfg(test)]
