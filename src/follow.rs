@@ -363,7 +363,7 @@ mod tests {
             let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(k * 1000..k * 1000 + 1000)) as ArrayRef)]).expect("a batch");
             let src = Src { producer: format!("follow-test-{k}"), seq: 1, prev: None, door: false };
             let (ack, _) = tokio::sync::oneshot::channel();
-            let flush = crate::log::pack(&lake, &[Append { table: "t".into(), src, batch, ack, placed: None, rules: None, also: vec![] }]).await.expect("packed");
+            let flush = crate::log::pack(&lake, &[Append { table: "t".into(), src, batch, ack, placed: None, rules: None, also: vec![], followed: None, replaces: false }]).await.expect("packed");
             assert!(matches!(seq.submit(flush).await.expect("committed"), Outcome::Acks(_)), "commit {k}");
         }
         let mut stream = Box::pin(steps(lake.clone(), "t".into(), 0, Kind::Rows));

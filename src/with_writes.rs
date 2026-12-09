@@ -315,7 +315,7 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
 /// A query's rows as `routines::one_of` answers one: with this node's files when its caller may read them (`files`).
 async fn rows_of(app: &App, sql: &str, who: Who) -> Result<Vec<RecordBatch>> {
     match who.files {
-        true => app.query_as(&crate::sys::planned(sql)?, Some("0"), true, &who.scope).await,
+        true => app.query_as(&crate::sys::planned(sql)?, None, Some("0"), true, &who.scope).await,
         false => app.query(sql, None, &who.scope).await,
     }
 }
