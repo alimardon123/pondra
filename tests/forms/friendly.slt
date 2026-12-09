@@ -194,6 +194,28 @@ SELECT * SIMILAR TO 'id|name' FROM sp
 statement error COLUMNS
 SELECT * LIKE 'zz%' FROM sp
 
+# NOT ILIKE, read by the parse's hook; a SIMILAR TO that is no regular expression refused (2201B)
+query T
+SELECT * NOT ILIKE 'ID%' FROM sp
+----
+a
+
+statement error 2201B
+SELECT * SIMILAR TO '(' FROM sp
+
+# DuckDB's POSITIONAL JOIN, which generic reads as `sp AS positional JOIN …` (every row with every row): refused by name
+statement error POSITIONAL JOIN is DuckDB's
+SELECT * FROM sp POSITIONAL JOIN sp
+
+# SQL Server's @@version is version(); another @@x is refused with Pondra's way to a setting
+query B
+SELECT @@version = version()
+----
+true
+
+statement error 0A000
+SELECT @@spid
+
 # DuckDB's COLUMNS(c -> …): the columns whose names the lambda's body holds for; TRY(CAST(…)) is TRY_CAST
 query II
 SELECT COLUMNS(c -> c LIKE 'i%') FROM sp
