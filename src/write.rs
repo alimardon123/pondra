@@ -2645,7 +2645,7 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
     let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
-    let append = Append { table: table.into(), src, batch, ack, placed, rules, also, replaced: None };
+    let append = Append { table: table.into(), src, batch, ack, placed, rules, also, followed: None };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -3705,7 +3705,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 _ => found.unreached(table).map(|_| vec![])?,
             };
             let rule_ids = Some(stored.as_ref().expect("a table").rule_ids().map(str::to_string).collect()); // (the rules its rows were checked against: `Part::rules`)
-            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also, replaced: None };
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also, followed: None };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {

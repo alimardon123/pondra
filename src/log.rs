@@ -324,20 +324,16 @@ pub struct Append {
     /// flush as parts no producer names, packed after every append's part (`pack_seeded`): a duplicate takes them out of the
     /// flush with it (`commit`'s `Retry`), so they commit once, with its rows.
     pub also: Vec<(String, RecordBatch)>,
-    /// A keyed table's rows this append replaces or deletes, as `{t}$deleted` holds an append table's (`change::appends`, from
-    /// the rows its change found): the views that follow the table take them back (`views::derive`). Never stored, so a flush
-    /// sent on carries none.
-    pub replaced: Option<RecordBatch>,
+    /// What the views that follow its table derive from in place of its rows (`views::derive`), by table: a keyed table's
+    /// change gives its rows without their delete markers, and the rows it replaces as `{t}$deleted` holds an append table's
+    /// (`change::appends`, from the rows the change found). Never stored, so a flush sent on carries none.
+    pub followed: Option<Vec<(String, RecordBatch)>>,
 }
 
 impl Append {
-    /// What the views that follow its table derive from (`views::derive`): its rows, and for a keyed table's change the rows it
-    /// replaces under `{t}$deleted`, its rows then without their delete markers (each one's old row comes back instead).
-    fn followed(&self) -> Result<Vec<(String, RecordBatch)>> {
-        Ok(match &self.replaced {
-            None => vec![(self.table.clone(), self.batch.clone())],
-            Some(old) => vec![(self.table.clone(), crate::change::unmarked(&self.batch)?), (crate::sys::deleted(&self.table), old.clone())],
-        })
+    /// What the views that follow its table derive from (`views::derive`): `followed`, else its rows.
+    fn derived_from(&self) -> Vec<(String, RecordBatch)> {
+        self.followed.clone().unwrap_or_else(|| vec![(self.table.clone(), self.batch.clone())])
     }
 }
 
@@ -551,7 +547,7 @@ impl Log {
         let (ack, rx) = oneshot::channel();
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
-        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, replaced: None }).await.map_err(|_| anyhow!("log closed"))?;
+        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
         Ok(Either::Left(async move {
             match rx.await {
                 Ok(answer) => Ok(answer?),
@@ -633,10 +629,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                 let mut kept = vec![];
                 for a in pending.drain(..) {
                     let mut rows: BTreeMap<String, Vec<RecordBatch>> = BTreeMap::new();
-                    match a.followed() {
-                        Ok(followed) => followed.into_iter().for_each(|(t, b)| rows.entry(t).or_default().push(b)),
-                        Err(e) => { drop(a.ack.send(Err(format!("{e:#}").into()))); continue; }
-                    }
+                    a.derived_from().into_iter().for_each(|(t, b)| rows.entry(t).or_default().push(b));
                     match derived(lake, &rows, &BTreeMap::new()).await {
                         Err(e) if refused(&e) => drop(a.ack.send(Err(format!("{e:#}").into()))),
                         _ => kept.push(a),
@@ -740,7 +733,7 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
             None => a.batch.clone(),
         };
         add(&a.table, &stored, Some(a.src.clone()), a.placed, a.rules.clone())?;
-        for (table, batch) in a.followed()? {
+        for (table, batch) in a.derived_from() {
             by_table.entry(table.clone()).or_default().push(batch);
             by.entry(table).or_default().push(a.src.producer.clone());
         }
@@ -2004,7 +1997,7 @@ mod tests {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], replaced: None };
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
         let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
         let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
         assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
@@ -2028,7 +2021,7 @@ mod tests {
     /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
     fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], replaced: None }
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
 
     /// A part checked against rules the table has no longer is refused as stale and not committed; a node from before the
