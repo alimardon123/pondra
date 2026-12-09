@@ -148,12 +148,22 @@ mod dialect {
             // (two forms, and a form beside another hook's: each read in turn)
             ("FROM a ASOF JOIN b ON a.t >= b.t WHERE a.x > 1", "SELECT * FROM a ASOF JOIN b MATCH_CONDITION (pondra_duckdb_asof) ON a.t >= b.t WHERE a.x > 1"),
             ("SELECT [x FOR x IN l] AS v FROM t USING SAMPLE 1% FOR KEY SHARE", "SELECT array_transform((l), x -> (x)) AS v FROM t WHERE pondra_sample('1%') FOR SHARE"),
+            // (a form's words in a string, a quoted name or a comment are no form: only the tokens are read)
+            ("SELECT 'USING SAMPLE 10%', \"asof\" /* FOR KEY SHARE */ FROM t FOR NO KEY UPDATE", "SELECT 'USING SAMPLE 10%', \"asof\" /* FOR KEY SHARE */ FROM t FOR UPDATE"),
+            ("SELECT 'FROM t WHERE x' AS a, \"from\" FROM t -- FROM u WHERE y\nWHERE x > 1 FOR KEY SHARE", "SELECT 'FROM t WHERE x' AS a, \"from\" FROM t WHERE x > 1 FOR SHARE"),
         ] {
             assert_eq!(crate::parsed::read(sql), generic(wrote), "{sql}");
         }
         // (a statement after one: each its own, and the error stands in the text where it is)
         let two = crate::parsed::read("FROM t WHERE x > 1; SELECT * FROM u FOR NO KEY UPDATE").unwrap();
         assert_eq!(two, generic("SELECT * FROM t WHERE x > 1; SELECT * FROM u FOR UPDATE").unwrap());
+        // (a statement read again is read to its `;`; one whose parse reads past its own `;`, a block, with the rest)
+        let many = "SELECT 1 FROM t FOR KEY SHARE; ".repeat(50) + "SELECT 2";
+        assert_eq!(crate::parsed::read(&many).unwrap().len(), 51);
+        let block = "CREATE PROCEDURE p AS BEGIN SELECT x FROM t FOR KEY SHARE; SELECT 1; END";
+        let written = generic(&block.replace("FOR KEY SHARE", "FOR SHARE"));
+        assert!(written.is_ok(), "generic reads a block past its `;`: {written:?}");
+        assert_eq!(crate::parsed::read(block), written, "{block}");
         let e = crate::parsed::read("SELECT * FROM t USING SAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
         assert!(e.contains("found: BY at Line: 1, Column: 50"), "{e}");
         // (FROM first that generic reads, a FROM inside a call, a table named sample after Postgres's USING: not the hooks')
