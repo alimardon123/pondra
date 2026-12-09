@@ -545,7 +545,8 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
     let kept = crate::objects::kept_views(lake).await?;
     for (k, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
         let name = &k[2..];
-        let made = |n: &str| materialized.contains_key(n) || kept.contains_key(n) || n.strip_suffix("_final").is_some_and(|v| materialized.contains_key(v));
+        // (a window view's _final is made with it, views::kept_table: a table named so beside any other view is the project's own)
+        let made = |n: &str| materialized.contains_key(n) || kept.contains_key(n) || n.strip_suffix("_final").is_some_and(|v| materialized.get(v).and_then(|w| crate::views::kept_table(v, w)).as_deref() == Some(n));
         if crate::sys::hidden(name) || made(name) || meta.ext.is_some() || meta.outside.is_some() {
             continue;
         }

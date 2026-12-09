@@ -118,7 +118,7 @@ pub struct Listed {
     pub lake: String,
     pub schema: String,
     pub name: String,
-    /// `table`, `view`, `materialized view` (its `_final` table too) or `external table`.
+    /// `table`, `view`, `materialized view` (a window view's `_final` table too) or `external table`.
     pub kind: &'static str,
     pub meta: Option<TableMeta>, // (a table's, as its users see it)
     pub sql: Option<String>,     // (a view's definition; a materialized view's query: for a caller who may see code, `views::code_for_caller`)
@@ -197,7 +197,16 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
         // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there)
         let about: std::collections::HashMap<String, String> =
             l.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
-        let mut materialized: std::collections::HashMap<String, String> = l.cat.scan::<Value>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default()))).collect();
+        let mut materialized: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (k, v) in l.cat.scan::<Value>("v/", "v0").await? {
+            let sql = crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default());
+            // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
+            // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
+            // attached lake's record this build can't read still lists, as a view keeping none)
+            let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
+            materialized.extend(kept.map(|kept| (kept, sql.clone())));
+            materialized.insert(k[2..].to_string(), sql);
+        }
         materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
         for (k, m) in l.cat.scan::<TableMeta>("t/", "t0").await? {
             let name = &k[2..];
@@ -205,7 +214,7 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
                 continue;
             }
             let (schema, table) = split(name);
-            let found = materialized.get(name).or_else(|| materialized.get(name.trim_end_matches("_final"))).or_else(|| materialized.get(&crate::once::open(name)));
+            let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
             all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
@@ -679,7 +688,9 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                     _ => {}
                 }
             }
-            for t in tables.iter().filter(|t| !views.iter().any(|v| *t == v || **t == format!("{v}_final"))) {
+            // (a window view's `_final` went with its view: its entry is gone, so its drop_table below finds none (if_exists), as an
+            // EMIT FINAL view's groups table already does. A user's `{v}_final` is the schema's own table)
+            for t in tables.iter().filter(|t| !views.iter().any(|v| *t == v)) {
                 let meta = lake.cat.get::<TableMeta>(&table_key(t)).await?;
                 drop_table(lake, t, true, false, None, &tables).await?;
                 if let Some(m) = meta.filter(|m| keeps(t, m, false)) {
@@ -1580,15 +1591,18 @@ impl Dropping {
 }
 
 /// What a statement on a table leaves alone, for `doing` (the verb its refusal names: "dropped", "renamed", "swapped",
-/// "replaced"): a materialized view's own table, its `_final` part, its open table, and a table a topic feeds
+/// "replaced"): a materialized view's own table, a window view's `_final` part (`views::final_of`), its open table, and a table a topic feeds
 /// (`feeds::feed_key`: a feed has no view of its own, so a drop missed it before). Drop, rename, swap and replace all call it.
 pub(crate) async fn table_only(lake: &Lake, name: &str, doing: &str) -> Result<()> {
-    let owner = name.strip_suffix("_final").unwrap_or(name);
     let open = crate::once::open(name);
-    for (key, view) in [(name, name), (owner, owner), (open.as_str(), name)] {
+    for (key, view) in [(name, name), (open.as_str(), name)] {
         if lake.cat.get::<Value>(&crate::views::view_key(key)).await?.is_some() {
             bail!(kept_by(name, view, doing));
         }
+    }
+    // (`{v}_final` is `v`'s part only when `v` keeps it, a window view's: beside any other view it is a table of its own)
+    if let Some(owner) = crate::views::final_of(lake, name).await? {
+        bail!(kept_by(name, &owner, doing));
     }
     ensure!(lake.cat.get::<Value>(&crate::feeds::feed_key(name)).await?.is_none(), "{name} is fed by a topic, so it can't be {doing}: DROP MATERIALIZED VIEW {name}");
     Ok(())
@@ -2148,7 +2162,7 @@ async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate
     }
     let new_tables = view_tables(&new_entry, &renamed);
     // (every name the view's tables take must be free, even one the old view doesn't have: a user's `{to}_final` would otherwise
-    // become part of the view, and a DROP of it would delete it)
+    // become part of a window view, and a DROP of it would delete it. A view that keeps none takes none: `views::kept_table`)
     for new in new_tables.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)]) {
         ensure!(!taken(lake, &new).await?, "{name}'s rename would take {new}, which exists already");
         unclaimed(lake, &new).await?;
@@ -2922,11 +2936,14 @@ pub(crate) async fn column_alterable(lake: &Lake, name: &str, column: &str) -> R
     Ok(())
 }
 
-/// The materialized view whose rows table `name` holds (its own, `{v}_final`, or a run's), if one does: its columns are its query's.
+/// The materialized view whose rows table `name` holds (its own, a window view's `{v}_final`: `views::final_of`, or a run's), if
+/// one does: its columns are its query's.
 pub(crate) async fn query_owned(lake: &Lake, name: &str) -> Result<Option<String>> {
-    let owner = name.strip_suffix("_final").unwrap_or(name);
-    let owned = lake.cat.get::<Value>(&crate::views::view_key(owner)).await?.is_some() || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(name))).await?.is_some();
-    Ok(owned.then(|| owner.to_string()))
+    let owned = lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some() || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(name))).await?.is_some();
+    match owned {
+        true => Ok(Some(name.to_string())),
+        false => crate::views::final_of(lake, name).await,
+    }
 }
 
 async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) -> Result<Value> {
@@ -4052,21 +4069,23 @@ pub(crate) async fn materialized_entry(lake: &Lake, name: &str) -> Result<Option
     Ok(None)
 }
 
-/// The tables a materialized view keeps under its entry: the entry's table, the table its closed groups or windows are kept in
-/// (`once.into` for EMIT FINAL, else `{entry}_final`), and a MATCH_RECOGNIZE's held and resume tables. Each only if it has a
-/// `t/` entry. Not its `$deleted` tables: `move_entry` carries a table's `$deleted` itself.
+/// The tables a materialized view keeps under its entry: the entry's table, the table it keeps beside it (`views::kept_table`:
+/// `once.into` for EMIT FINAL, `{entry}_final` for a window view, none for any other), and a MATCH_RECOGNIZE's held and resume
+/// tables. Each only if it has a `t/` entry. Not its `$deleted` tables: `move_entry` carries a table's `$deleted` itself.
 pub(crate) fn view_tables(entry: &str, view: &crate::views::View) -> Vec<String> {
-    let kept = view.once.as_ref().map_or(format!("{entry}_final"), |o| o.into.clone()); // (what it keeps once)
-    let mut tables = vec![entry.to_string(), kept];
+    let mut tables = vec![entry.to_string()];
+    tables.extend(crate::views::kept_table(entry, view)); // (what it keeps once)
     tables.extend(view.matches.iter().flat_map(|_| crate::matches::tables(entry)));
     tables
 }
 
 /// The followers of a materialized view's entry and of its kept table (`refusing_readers`), as labels: a materialized view
 /// reading it or a task, or a plain view. Its own label (`shown` and `entry`) is left out.
-async fn view_followers(lake: &Lake, entry: &str, shown: &str, kept: &str) -> Result<Vec<String>> {
+async fn view_followers(lake: &Lake, entry: &str, shown: &str, kept: Option<&str>) -> Result<Vec<String>> {
     let mut followers = refusing_readers(lake, entry).await?;
-    followers.extend(refusing_readers(lake, kept).await?);
+    if let Some(kept) = kept {
+        followers.extend(refusing_readers(lake, kept).await?);
+    }
     followers.retain(|r| r != &format!("materialized view {entry}") && r != &format!("materialized view {shown}"));
     Ok(followers)
 }
@@ -4103,17 +4122,17 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
         return Ok((j!({"view": name, "dropped": false}), None));
     };
     let name: &str = &entry;
-    let kept = view_tables(name, &view)[1].clone(); // (what it keeps once)
+    let kept = crate::views::kept_table(name, &view); // (what it keeps once, if it keeps anything)
     // (what follows it by name would be left without rows: a flow is dropped from its end. A schema's DROP takes its
     // plain views with it, and a replace leaves them, as they did: only a user's DROP refuses for a plain view)
-    let mut followers = view_followers(lake, name, shown, &kept).await?;
+    let mut followers = view_followers(lake, name, shown, kept.as_deref()).await?;
     followers.retain(|r| removal == Removal::User || !r.starts_with("view "));
     let cascade = (removal == Removal::User).then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
     ensure!(followers.is_empty(), still_used(shown, "followed", &followers, cascade));
     let producers = crate::views::producers(name);
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(name)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let mut tables: Vec<String> = view_tables(name, &view);
-    tables.insert(2, crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
+    tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
     let mut copies = vec![];
     for table in &tables {
         if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? {
@@ -4123,7 +4142,8 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
         }
     }
     gone.extend(crate::rules::whole::tables_of(&view.expect)); // (its whole-table rules' totals: made again, it works them out again)
-    let (mut unshared, from) = crate::shares::tables_moved(lake, &[(tables[0].as_str(), None), (tables[1].as_str(), None)]).await?;
+    let leaving: Vec<(&str, Option<&str>)> = std::iter::once(name).chain(kept.as_deref()).map(|t| (t, None)).collect(); // (its table and its kept one)
+    let (mut unshared, from) = crate::shares::tables_moved(lake, &leaving).await?;
     unshared.extend(crate::views::unlooked(lake, name, &view).await?); // (the tables it joins: plain appends again, unless another joins them)
     // (kept as the statement that makes it again: its rows are worked out from its sources, as they are when it comes back)
     if keep {
@@ -4163,11 +4183,12 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     ensure!(lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.is_some(), "{name} is not a materialized view");
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none_or(|m| m.finish.is_none()),
         "{name} works its answers out as it is read (avg, HAVING, …), from partial rows only the view keeps: make a table of what it has (CREATE TABLE t AS SELECT * FROM {name}), then drop it");
-    ensure!(lake.cat.get::<TableMeta>(&table_key(&format!("{name}_final"))).await?.is_none(),
+    let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.context("not a materialized view")?;
+    // (a window view's `{name}_final`, `views::kept_table`: a user's table of that name beside a view that keeps none is not its)
+    ensure!(crate::views::kept_table(name, &view).is_none(),
         "{name} keeps windows, and those still open would be left half counted: make a table of what it has (CREATE TABLE t AS SELECT * FROM {name}_final), then drop it");
     let producers = crate::views::producers(name);
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(name)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
-    let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await?.context("not a materialized view")?;
     if view.matches.is_some() {
         gone.extend(crate::matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
     }
