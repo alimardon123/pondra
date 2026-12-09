@@ -444,6 +444,12 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
             };
         }
     }
+    // (a function whose answer changes as time passes, where it decides which rows are in or what they count: what each
+    // write's rows said when they came no longer holds; run whole, on a timer (`rerun::create`'s `Full::timed`))
+    if let Some(f) = crate::rerun::deciding(kept) {
+        let what = format!("{f}() answers otherwise as time passes");
+        return whole(what.clone(), Step::Across, what);
+    }
     (if merge.is_empty() { Rule::OnChange } else { Rule::AddsUp }, None, None, None)
 }
 
@@ -819,6 +825,9 @@ mod tests {
             ("by_total", "SELECT region, buyer, total, sum(n) AS n FROM gold GROUP BY region, buyer, total", "full", w("gold is a GROUP BY view")),
             ("h2", "SELECT id, city FROM customers_history WHERE __end_at IS NULL", "full", w("customers_history is a history view, whose __start_at and __end_at are worked out as it is read")),
             ("stamped", "SELECT id, now() AS seen FROM o", "incremental", None),
+            ("recent_rows", "SELECT id, amount FROM o WHERE ts > now() - INTERVAL '1 day'", "full", w("now() answers otherwise as time passes")),
+            ("recent_counts", "SELECT g, count(*) AS n FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("now() answers otherwise as time passes")),
+            ("recent_flags", "SELECT g, sum(CASE WHEN ts > now() - INTERVAL '1 day' THEN 1 ELSE 0 END) AS n FROM o GROUP BY g", "full", w("now() answers otherwise as time passes")),
             // each other branch of made's tree
             ("ranked", "SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", "full", k("ORDER BY or LIMIT over orders looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),

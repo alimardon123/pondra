@@ -3559,6 +3559,25 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn a_view_filtered_by_now_runs_whole() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ev (id INT, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ev VALUES (1, now()), (2, now() - INTERVAL '2 days')").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW recent AS SELECT id FROM ev WHERE ts > now() - INTERVAL '1 day'").await.unwrap();
+            let flow = run_sql(&app, &node, "SELECT refresh, reason FROM pondra.flows WHERE name = 'recent'").await.unwrap();
+            assert!(flow.starts_with("full ") && flow.contains("now() answers otherwise as time passes"), "{flow}");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM recent").await.unwrap(), "1", "only the row that is recent");
+            // (a now() in a projection stamps each row as it arrives: the view stays kept from each change)
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW seen AS SELECT id, now() AS at FROM ev").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT refresh FROM pondra.flows WHERE name = 'seen'").await.unwrap(), "incremental", "seen stamps its rows");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A table named `{v}_final` is `v`'s only when `v` keeps windows (`views::kept_table`): beside a plain materialized view `x`, a
     /// user's `x_final` is a table of its own. It is listed as a table, renamed as one and its columns altered as one, and `x`'s
     /// RENAME, replace and DROP leave it where it is, with its rows. A plain `z`'s DETACH is not refused by a user's `z_final`, and
