@@ -3655,6 +3655,174 @@ mod tests {
         .await
     }
 
+    /// `pondra.lineage` (step 12, G1) joins up the edges Pondra records, from where the data comes to where it goes: the
+    /// catalog's (a view, a materialized view, a task's source and target; not a share's, an index's or a call's), a view's
+    /// measures defined from others (`how` = `measure`, the measures in the column columns; a private one is no end), and
+    /// the history's statements that read one object and wrote another (an edge per user, the last time, the count and the
+    /// version read; an UPDATE that reads its own table, or a statement that failed, is none). A user granted only SELECT on `t`
+    /// sees the edges whose both ends she may read, and the history as `pondra.history` shows it to her: her own statements.
+    #[tokio::test]
+    async fn lineage_joins_up_the_edges_the_catalog_the_measures_and_the_history_record() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use std::sync::Arc;
+        use datafusion::arrow::util::display::array_value_to_string;
+        fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            run("CREATE TABLE t (x BIGINT, cost BIGINT)").await;
+            run("CREATE TABLE copy_t (x BIGINT)").await;
+            run("CREATE VIEW v AS SELECT * FROM t").await;
+            run("CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+            crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
+            run("CREATE INDEX ix_t ON t (x)").await;
+            run("CREATE VIEW sales AS SELECT x, sum(x) AS MEASURE revenue, sum(cost) AS MEASURE spent, revenue - spent AS MEASURE profit, profit / revenue AS MEASURE margin FROM t").await;
+            // (the history's rows, as `pondra.history` keeps them: ann's INSERT … SELECT twice, bob's once, an UPDATE of t
+            // reading t, and a failed statement)
+            let list = |v: Vec<Vec<&str>>| -> ArrayRef {
+                let mut b = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
+                for l in v {
+                    l.into_iter().for_each(|s| b.values().append_value(s));
+                    b.append(true);
+                }
+                Arc::new(b.finish())
+            };
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("user", DataType::Utf8, true), Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true), Field::new("version", DataType::Int64, true),
+                Field::new("outcome", DataType::Utf8, true), Field::new("reads", DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true), Field::new("writes", DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true),
+            ]));
+            let history = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(StringArray::from(vec!["ann", "ann", "bob", "ann", "ann"])),
+                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000]).with_timezone("UTC")),
+                Arc::new(Int64Array::from(vec![7, 9, 9, 10, 11])),
+                Arc::new(StringArray::from(vec!["ok", "ok", "ok", "ok", "error"])),
+                list(vec![vec!["t"], vec!["t"], vec!["v"], vec!["t"], vec!["t"]]),
+                list(vec![vec!["copy_t"], vec!["copy_t"], vec!["copy_t"], vec!["t"], vec!["copy_t"]]),
+            ]).unwrap();
+            let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
+            let ask = |scope: crate::rights::Scope| {
+                let (lake, history) = (lake.clone(), history.clone());
+                async move {
+                    let ctx = datafusion::prelude::SessionContext::new();
+                    let seen = crate::history::visible(&ctx, history, &scope).ok();
+                    ctx.register_table("lineage", Box::pin(crate::lineage::table(&lake, &ctx, seen, &scope)).await.unwrap()).unwrap();
+                    let sql = "SELECT source, source_kind, source_column, target, target_kind, target_column, how, who, at, statements, version FROM lineage ORDER BY how, source, source_column, target, target_column, who";
+                    rows_of(&ctx.sql(sql).await.unwrap().collect().await.unwrap())
+                }
+            };
+            let all = [
+                "t table - mv materialized view - materialized view - - - -",
+                "sales view profit sales view margin measure - - - -",
+                "sales view revenue sales view margin measure - - - -",
+                "sales view revenue sales view profit measure - - - -",
+                "sales view spent sales view profit measure - - - -",
+                "t table - copy_t table - query ann 1970-01-01T00:00:02Z 2 9",
+                "v view - copy_t table - query bob 1970-01-01T00:00:03Z 1 9",
+                "feed task - feed_out table - task - - - -",
+                "t table - feed task - task - - - -",
+                "t table - sales view - view - - - -",
+                "t table - v view - view - - - -",
+            ];
+            assert_eq!(Box::pin(ask(node.scope.clone())).await, all, "everything, to the node");
+            let grants = Arc::new(Access::granted(vec![
+                Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None },
+                Grant { privilege: "select".into(), on: On::Table("copy_t".into()), columns: vec![], rows: None },
+            ]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            assert_eq!(Box::pin(ask(ann.scope)).await, [all[5], all[8]], "SELECT on t and copy_t: the task's source, her own statements' edge; no view, no target she isn't granted, no measure of a view she can't read, not bob's");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// `pondra.usage` (step 12) counts each table's and view's statements in the history: reads by how many users, the last,
+    /// the top readers, writes and the last; one nobody used has a row of 0s. A failed statement counts for nothing. A user
+    /// granted SELECT on `t` and `copy_t` sees those two, counted from her own statements, as `pondra.history` shows her.
+    #[tokio::test]
+    async fn usage_counts_each_objects_statements_from_the_history() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use datafusion::arrow::util::display::array_value_to_string;
+        use std::sync::Arc;
+        fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" | "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (x BIGINT)", "CREATE TABLE copy_t (x BIGINT)", "CREATE TABLE u (x BIGINT)", "CREATE VIEW v AS SELECT * FROM t"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let list = |v: Vec<Vec<&str>>| -> ArrayRef {
+                let mut b = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
+                for l in v {
+                    l.into_iter().for_each(|s| b.values().append_value(s));
+                    b.append(true);
+                }
+                Arc::new(b.finish())
+            };
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("user", DataType::Utf8, true), Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
+                Field::new("outcome", DataType::Utf8, true), Field::new("reads", DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true), Field::new("writes", DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true),
+                Field::new("class", DataType::Utf8, true),
+            ]));
+            // (ann's INSERT … SELECT twice, bob's from v, ann's UPDATE of t, ann's failed statement, carl's SELECT, and dan's
+            // CREATE VIEW over u, which is no use of u)
+            let history = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(StringArray::from(vec!["ann", "ann", "bob", "ann", "ann", "carl", "dan"])),
+                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000, 7_000_000]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec!["ok", "ok", "ok", "ok", "failed", "ok", "ok"])),
+                list(vec![vec!["t"], vec!["t"], vec!["v"], vec!["t"], vec!["t"], vec!["t"], vec!["u_v", "u"]]),
+                list(vec![vec!["copy_t"], vec!["copy_t"], vec!["copy_t"], vec!["t"], vec!["copy_t"], vec![], vec![]]),
+                Arc::new(StringArray::from(vec!["write", "write", "write", "write", "write", "read", "ddl"])),
+            ]).unwrap();
+            let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
+            let ask = |scope: crate::rights::Scope| {
+                let (lake, history) = (lake.clone(), history.clone());
+                async move {
+                    let ctx = datafusion::prelude::SessionContext::new();
+                    let seen = crate::history::visible(&ctx, history, &scope).ok();
+                    ctx.register_table("usage", Box::pin(crate::usage::table(&lake, &ctx, seen, &scope)).await.unwrap()).unwrap();
+                    rows_of(&ctx.sql("SELECT * FROM usage ORDER BY name").await.unwrap().collect().await.unwrap())
+                }
+            };
+            assert_eq!(ask(node.scope.clone()).await, [
+                "copy_t | table | 0 | 0 | - | - | 3 | 1970-01-01T00:00:03Z",
+                "t | table | 4 | 2 | 1970-01-01T00:00:06Z | ann (3), carl (1) | 1 | 1970-01-01T00:00:04Z",
+                "u | table | 0 | 0 | - | - | 0 | -",
+                "v | view | 1 | 1 | 1970-01-01T00:00:03Z | bob (1) | 0 | -",
+            ], "everything, to the node: u is unused");
+            let grants = Arc::new(Access::granted(vec![
+                Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None },
+                Grant { privilege: "select".into(), on: On::Table("copy_t".into()), columns: vec![], rows: None },
+            ]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            assert_eq!(ask(ann.scope).await, [
+                "copy_t | table | 0 | 0 | - | - | 2 | 1970-01-01T00:00:02Z",
+                "t | table | 3 | 1 | 1970-01-01T00:00:04Z | ann (3) | 1 | 1970-01-01T00:00:04Z",
+            ], "what she may read, from her own statements");
+            assert_eq!(ask(crate::rights::Scope::everything()).await.len(), 4, "a scope that names no one: every object, no statement");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start
