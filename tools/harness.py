@@ -10294,6 +10294,11 @@ def history():
         checks["pondra.table_metrics: a table's versions as its files tell them, rows rising with each file written; a column's range"] = \
             len(tm) >= 6 and [r["rows"] for r in tm] == sorted(r["rows"] for r in tm) and max(r["rows"] for r in tm) >= 60000 \
             and all(r["change"] in ("write", "rewrite") for r in tm) and [r["max"] for r in k] == ["59999"]
+        # pondra.anomalies (step 12, Q2): the seasonal detector says nothing of a table with no weeks behind it, and nothing
+        # was kept of it yet (the monitors' sweep ran as the node started, before it was made)
+        an = q("SELECT kind, what FROM pondra.anomalies WHERE table_name = 't'")
+        seen["anomalies"] = an
+        checks["pondra.anomalies: nothing said of a table with no history"] = an == []
         # Q4 (step 12): in a protected database, a column the history saw read is neither dropped nor renamed (2BP01, naming
         # who read it); one no one read goes; once a deprecated date on it has passed, it goes
         db = (q("SELECT current_database() AS d") or [{}])[0].get("d")

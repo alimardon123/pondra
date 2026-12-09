@@ -4014,6 +4014,65 @@ mod tests {
         .await
     }
 
+    /// `pondra.anomalies` (step 12) finds a column added since the monitors kept the table's last version, as `schema`,
+    /// with nothing set up; a user granted the table's other columns doesn't see it. (Its seasonal findings, which need
+    /// weeks of versions, are `seasonal.rs`'s tests.)
+    #[test]
+    fn anomalies_tell_a_column_added_since_the_version_kept() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(anomalies_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn anomalies_steps() {
+        use crate::users::{Access, Grant, On};
+        use datafusion::arrow::array::{Array, RecordBatch};
+        use datafusion::arrow::util::display::array_value_to_string;
+        fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { Box::pin(crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let ask = |scope: crate::rights::Scope| {
+                let lake = lake.clone();
+                Box::pin(async move {
+                    let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
+                    let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
+                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        None => None,
+                    };
+                    ctx.register_table("anomalies", Box::pin(crate::anomalies::table(&lake, &ctx, kept, &scope)).await.unwrap()).unwrap();
+                    rows_of(&ctx.sql("SELECT table_name, column_name, kind, observed FROM anomalies ORDER BY table_name, column_name").await.unwrap().collect().await.unwrap())
+                })
+            };
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            run("CREATE TABLE t (x BIGINT, y TEXT)").await;
+            run("INSERT INTO t VALUES (1, 'a'), (5, NULL)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            assert_eq!(ask(node.scope.clone()).await, Vec::<String>::new(), "nothing kept, no history: nothing to say");
+            (crate::monitors::KIND.run)(app.clone()).await.unwrap();
+            assert_eq!(ask(node.scope.clone()).await, Vec::<String>::new(), "as it was kept");
+            run("ALTER TABLE t ADD COLUMN z BIGINT").await;
+            assert_eq!(ask(node.scope.clone()).await, ["t z schema added"], "a column added since the version kept");
+            let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec!["x".into(), "y".into()], rows: None }]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            assert_eq!(ask(ann.scope).await, Vec::<String>::new(), "granted x and y: not z, nor that it was added");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start

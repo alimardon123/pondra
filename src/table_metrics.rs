@@ -49,6 +49,12 @@ pub(crate) struct Row {
 /// `pondra.table_metrics` as `scope` may read it: the versions each table's record tells, and before them the ones the
 /// monitors' sweep kept (`kept`: `pondra$monitors` as `query::table_view` reads it, when it is there).
 pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
+    Ok(Box::pin(read(lake, ctx, kept, scope)).await?.0)
+}
+
+/// `table`'s, and beside it every kept row `scope` may read, the ones the record tells too (None: none kept), with the
+/// oldest version its table's record tells (`until`): `pondra.anomalies` reads the columns each kept version had.
+pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<(Arc<dyn TableProvider>, Option<Arc<dyn TableProvider>>)> {
     let me = crate::naming::lake_name(lake);
     let (mut rows, mut shown) = (vec![], vec![]);
     for o in Box::pin(crate::ddl::listed_for(lake, scope)).await? { // (boxed: a big future)
@@ -64,7 +70,7 @@ pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dy
         shown.extend(std::iter::once("").chain(columns).map(|c| (name.clone(), c.to_string(), meta.stamped as i64, until)));
     }
     let told = Arc::new(MemTable::try_new(crate::answer::schema(&columns())?, vec![vec![batch(&rows)?]])?);
-    let Some(kept) = kept else { return Ok(told) };
+    let Some(kept) = kept else { return Ok((told, None)) };
     let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
         datafusion::arrow::datatypes::Field::new("table_name", datafusion::arrow::datatypes::DataType::Utf8, false),
         datafusion::arrow::datatypes::Field::new("column_name", datafusion::arrow::datatypes::DataType::Utf8, false),
@@ -81,10 +87,12 @@ pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dy
     aux.register_table("__told", told)?;
     aux.register_table("__kept", kept)?;
     aux.register_table("__shown", Arc::new(MemTable::try_new(schema, vec![vec![shown]])?))?;
-    let names = columns().iter().map(|(c, _)| format!("k.\"{c}\"")).collect::<Vec<_>>().join(", ");
-    let sql = format!("SELECT * FROM __told UNION ALL SELECT {names} FROM __kept k JOIN __shown s ON k.table_name = s.table_name AND coalesce(k.column_name, '') = s.column_name \
-                       WHERE k.version >= s.since AND (s.until IS NULL OR k.version < s.until)");
-    Ok(crate::engine::sql(&aux, &sql).await?.into_view())
+    let names = |of: &str| columns().iter().map(|(c, _)| format!("{of}\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let shown = format!("SELECT {}, s.until FROM __kept k JOIN __shown s ON k.table_name = s.table_name AND coalesce(k.column_name, '') = s.column_name WHERE k.version >= s.since", names("k."));
+    let shown = crate::engine::sql(&aux, &shown).await?.into_view();
+    aux.register_table("__shown_kept", shown.clone())?;
+    let sql = format!("SELECT * FROM __told UNION ALL SELECT {} FROM __shown_kept WHERE until IS NULL OR version < until", names(""));
+    Ok((crate::engine::sql(&aux, &sql).await?.into_view(), Some(shown)))
 }
 
 /// A table's sealed files: every manifest's (none while it has none).
