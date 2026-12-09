@@ -921,6 +921,12 @@ pub struct TableMeta {
     /// lake's lock, so the view works out the groups it touches again in its commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looked_up: bool,
+    /// A keyed table that views kept from each change follow (`views::made`): its UPDATE, DELETE and upserts are carried out
+    /// on the leader, which hands those views the rows each replaces (`write::changes_in`, `change::appends`,
+    /// `log::Append::followed`), and refuses a node's change that carries none (`log::Part::replaces`). Plain INSERTs and
+    /// loaders' rows go as before. Set only once the lake is at `format::TAKEN_BACK`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_back: bool,
     /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
     /// its rows could leave a group's sum 0 where SQL says NULL (every value it summed gone), so it doesn't subtract one, it
     /// works the groups out again (`views::subtracts`).
