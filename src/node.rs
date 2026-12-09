@@ -4211,6 +4211,76 @@ mod tests {
         .await
     }
 
+    /// Step 12: "at 100,000 tables the monitors' upkeep grows with commits, not tables", K1 included. Among 2,000 tables
+    /// and 100 views, once the first sweep has looked at every one (as the daily one does), a sweep reads under 50 catalog
+    /// records with nothing written, and again after a write to one table and to the one holding a NOT ENFORCED key. A
+    /// write to the table a view with a key reads has the view's key counted: its query planned, which reads each stored
+    /// view's record once as every query's does (`query::stored_views`), and nothing of the 2,000 tables. (The records,
+    /// with --nocapture.)
+    #[test]
+    fn the_monitors_sweep_reads_what_was_written_not_every_table() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(upkeep_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn upkeep_steps() {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { Box::pin(crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            for i in 0..2000 {
+                crate::write::create_table(&lake, &format!("t{i}"), r#"{"columns": [["x", "Int64"]]}"#).await.unwrap();
+            }
+            for i in 0..100 {
+                let sql = format!("CREATE VIEW v{i} AS SELECT x FROM t{i}");
+                Box::pin(crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            run("ALTER VIEW v0 ADD CONSTRAINT v0_x PRIMARY KEY (x) NOT ENFORCED").await;
+            run("CREATE TABLE k (code BIGINT, CONSTRAINT one_code UNIQUE (code) NOT ENFORCED)").await;
+            run("INSERT INTO k VALUES (1), (1)").await;
+            run("INSERT INTO t0 VALUES (1)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            let swept = || {
+                let app = app.clone();
+                async move {
+                    let r = app.lake.node.metrics.catalog_reads.load(Relaxed);
+                    (crate::monitors::KIND.run)(app.clone()).await.unwrap();
+                    app.lake.node.metrics.catalog_reads.load(Relaxed) - r
+                }
+            };
+            let whole = swept().await;
+            assert!(whole >= 2000, "the first sweep looks at every table: read {whole}");
+            let idle = swept().await;
+            run("INSERT INTO t1 VALUES (2)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            let one = swept().await;
+            run("INSERT INTO k VALUES (2)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            let key = swept().await;
+            run("INSERT INTO t0 VALUES (3)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            let view = swept().await;
+            eprintln!("monitors' sweeps among 2,000 tables and 100 views: the first {whole} records, then {idle} idle, {one} after a write, {key} after a write to the key's table, {view} to the keyed view's");
+            for (what, n) in [("nothing written", idle), ("a write to one table", one), ("a write to the key's table", key), ("a write to the keyed view's table", view.saturating_sub(100))] {
+                assert!(n < 50, "a sweep after {what} read {n} catalog records of 2,000 tables (past the 100 views' when it plans); under 50");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start

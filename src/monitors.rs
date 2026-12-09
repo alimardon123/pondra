@@ -50,12 +50,17 @@ pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind {
 /// What the sweep kept last, as its rows say: the version of each table, and the version each key fact was counted at.
 type Marks = (HashMap<String, u64>, HashMap<(String, String), u64>);
 
+/// Objects with key facts to count: each name, its facts, and a stored view's tables (through the views it reads), so
+/// its version is read from those alone (`version_of`).
+type Objects = Vec<(String, Vec<Constraint>, Option<Vec<String>>)>;
+
 /// What the sweep keeps (its state, `lake_state.rs`): what it kept last (None: not read yet from its rows), the tables
 /// with a key fact to count (None: not known, so the next sweep looks at every table), and the producer its rows go in
 /// under, with its last batch's number.
 pub(crate) struct Kept {
     marks: Mutex<Option<Marks>>,
     holders: Mutex<Option<BTreeSet<String>>>,
+    views: Mutex<Option<(u64, Objects)>>,
     producer: String,
     seq: AtomicU64,
 }
@@ -63,7 +68,7 @@ pub(crate) struct Kept {
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "monitors";
     const ABOUT: &'static str = "the version of each table and key fact its monitors' sweep kept last in pondra$monitors, the tables with a key fact to count, and the producer its rows go in under";
-    fn make() -> Self { Kept { marks: Mutex::new(None), holders: Mutex::new(None), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
+    fn make() -> Self { Kept { marks: Mutex::new(None), holders: Mutex::new(None), views: Mutex::new(None), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
 }
 
 /// One sweep: the newest version of each table looked at (`FULL`) whose record tells one newer than the one kept last. A
@@ -112,7 +117,7 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
         rows.extend(of);
         marks.insert(name.clone(), version);
     }
-    let keys = Box::pin(count_keys(lake, &holders, &mut counted)).await?;
+    let keys = Box::pin(count_keys(lake, &kept, &holders, &mut counted)).await?;
     let mut batches = vec![];
     if !rows.is_empty() {
         batches.push(kept_batch(crate::table_metrics::batch(&rows)?, None)?);
@@ -149,22 +154,33 @@ struct Counted {
 
 /// The key facts of `holders` (tables) and of the stored views whose version moved since they were counted (`counted`,
 /// which it moves on), each counted as the node reads it, while `KEY_BUDGET` lasts.
-async fn count_keys(lake: &Lake, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>) -> Result<Vec<Counted>> {
-    let mut objects: Vec<(String, Vec<Constraint>)> = vec![];
+async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>) -> Result<Vec<Counted>> {
+    let mut objects: Objects = vec![];
     for name in holders {
-        objects.extend(crate::facts::key_facts_in(lake, name).await?.map(|facts| (name.clone(), facts)));
+        objects.extend(crate::facts::key_facts_in(lake, name).await?.map(|facts| (name.clone(), facts, None)));
     }
-    for (key, view) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
-        if view.facts.iter().any(countable) {
-            objects.push((key[2..].to_string(), view.facts));
+    // (the stored views with one, read again only once a commit changed more than tables: no scan of every view each hour)
+    let rest = lake.cat.rest();
+    let cached = kept.views.lock().unwrap_or_else(|e| e.into_inner()).take(); // (its guard let go before any await)
+    let views = match cached {
+        Some((seen, views)) if seen == rest => views,
+        _ => {
+            let mut views = vec![];
+            for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await?.into_iter().filter(|(_, v)| v.facts.iter().any(countable)) {
+                let read = Box::pin(crate::spmd::read(lake, &v.sql)).await?.unwrap_or_default();
+                views.push((k[2..].to_string(), v.facts, Some(read)));
+            }
+            views
         }
-    }
+    };
+    objects.extend(views.iter().cloned());
+    *kept.views.lock().unwrap_or_else(|e| e.into_inner()) = Some((rest, views));
     let (deadline, mut out) = (crate::clock::Instant::now() + KEY_BUDGET, vec![]);
-    for (object, facts) in objects {
-        let own = Box::pin(version_of(lake, &object)).await?;
+    for (object, facts, read) in objects {
+        let own = Box::pin(version_of(lake, &object, read.as_deref())).await?;
         for c in facts.iter().filter(|c| countable(c)) {
             let version = match &c.references {
-                Some((parent, _)) => own.max(Box::pin(version_of(lake, parent)).await?),
+                Some((parent, _)) => own.max(Box::pin(version_of(lake, parent, None)).await?),
                 None => own,
             };
             let key = (object.clone(), c.name.clone());
@@ -188,15 +204,21 @@ async fn count_keys(lake: &Lake, holders: &BTreeSet<String>, counted: &mut HashM
 
 /// The version a key fact of `object` is counted at: a table's newest version (a commit that changed its files, as
 /// `pondra.table_metrics` tells them: rows written reach one at the next tier round), a view's the newest of the tables
-/// it reads (through the views it reads). 0: none told (a lake before moments were kept).
-async fn version_of(lake: &Lake, object: &str) -> Result<u64> {
+/// it reads (through the views it reads: `read`, when known already). 0: none told (a lake before moments were kept).
+async fn version_of(lake: &Lake, object: &str, read: Option<&[String]>) -> Result<u64> {
     let newest = |m: &TableMeta| m.moments.last().map_or(0, |&(c, _)| c);
     if let Some(meta) = lake.cat.meta(&table_key(object)).await? {
         return Ok(newest(&meta));
     }
-    let Some(view) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(object)).await? else { return Ok(0) };
+    let tables = match read {
+        Some(read) => read.to_vec(),
+        None => match lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(object)).await? {
+            Some(view) => Box::pin(crate::spmd::read(lake, &view.sql)).await?.unwrap_or_default(), // (planning reads every stored view's record)
+            None => return Ok(0),
+        },
+    };
     let mut version = 0;
-    for t in Box::pin(crate::spmd::read(lake, &view.sql)).await?.unwrap_or_default() {
+    for t in tables {
         if let Some(meta) = lake.cat.meta(&table_key(&t)).await? {
             version = version.max(newest(&meta));
         }
@@ -278,5 +300,6 @@ pub(crate) fn forget(lake: &Lake) {
     if let Ok(k) = lake.state::<Kept>() {
         *k.marks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *k.holders.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *k.views.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
