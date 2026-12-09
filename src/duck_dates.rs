@@ -186,11 +186,25 @@ impl ScalarUDFImpl for Quarters {
 
 /// `timezone(t)`, `timezone_hour(t)` and `timezone_minute(t)`: the offset of t's zone at t's instant, in seconds, in whole
 /// hours or as the minutes past the hour (`of` takes the seconds). A TIMESTAMP without a zone is in UTC, so 0.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct Zone {
     name: &'static str,
     of: fn(i64) -> i64,
     signature: Signature,
+}
+
+// (alike by name: each name has its own `of`, and a function's address tells nothing, the same one at two or two at one)
+impl PartialEq for Zone {
+    fn eq(&self, other: &Self) -> bool { self.name == other.name && self.signature == other.signature }
+}
+
+impl Eq for Zone {}
+
+impl std::hash::Hash for Zone {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.name.hash(h);
+        self.signature.hash(h);
+    }
 }
 
 impl ScalarUDFImpl for Zone {

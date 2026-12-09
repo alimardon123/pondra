@@ -140,13 +140,11 @@ mod pg_json_edit;
 mod pg_json_sets;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 mod pg_text;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the length and category columns are the node's catalog's: a page's pg_typeof reads names)
-mod pg_oids;
 mod pg_casts;
 mod pg_trace;
 pub mod pg_bytea;
 mod lifted;
-mod type_names;
+use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
 mod set_all;
 mod checked;
