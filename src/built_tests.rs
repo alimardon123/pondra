@@ -210,6 +210,13 @@ mod dialect {
             // (two forms in one, and SQL Server's TOP beside a name)
             ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
             ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
+            // (a text's statements each read on their own: one generic reads as it stands is generic's, beside one it refuses;
+            // a remainder in a TABLESAMPLE and an alias `filter (b)` beside a form are no form)
+            ("SELECT id FROM t LIMIT 10%; SELECT 1", "SELECT id FROM t LIMIT pondra_limit_percent(10); SELECT 1"),
+            ("SELECT x AS top FROM t; SELECT 1 FROM t LIMIT 25%", "SELECT x AS top FROM t; SELECT 1 FROM t LIMIT pondra_limit_percent(25)"),
+            ("SELECT * FROM (SELECT 1 AS a) filter (b); SELECT 1 LIMIT 5%", "SELECT * FROM (SELECT 1 AS a) filter (b); SELECT 1 LIMIT pondra_limit_percent(5)"),
+            ("SELECT * FROM (SELECT 1 AS a) filter (b) LIMIT 5%", "SELECT * FROM (SELECT 1 AS a) filter (b) LIMIT pondra_limit_percent(5)"),
+            ("SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3) LIMIT 5%", "SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3) LIMIT pondra_limit_percent(5)"),
             // (a form's words in a string, a quoted name or a comment are no form)
             ("SELECT 'LIMIT 25%', \"struct\" /* STRUCT(a INT) */ FROM t LIMIT 25%", "SELECT 'LIMIT 25%', \"struct\" /* STRUCT(a INT) */ FROM t LIMIT pondra_limit_percent(25)"),
         ] {
@@ -220,6 +227,7 @@ mod dialect {
         for sql in [
             "SELECT id FROM t LIMIT 25 % 7", "SELECT id FROM t LIMIT 10 % abs(-3)", "SELECT TOP 10 PERCENT x FROM t", "SELECT struct(x IS NULL) FROM t",
             "SELECT tblproperties.x FROM tblproperties", "SELECT TOP 3 top.x FROM t AS top", "SELECT x AS top FROM top JOIN u ON top.k = u.k WHERE top.y = 1",
+            "SELECT * FROM (SELECT 1 AS a) filter (b)", "SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3)",
             "SELECT * ILIKE 'a%' FROM t", "SELECT x, * ILIKE 'a%' FROM t", "SELECT * FROM t WHERE y LIKE 'a%' AND z NOT ILIKE 'b'",
         ] {
             assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");

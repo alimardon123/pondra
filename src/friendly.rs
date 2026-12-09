@@ -1149,13 +1149,14 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     use Keyword as K;
     let r = Rest::of(p);
-    let (mut edits, mut tops) = (Vec::new(), 0);
+    let mut edits = Vec::new();
     let word = |i: usize| matches!(r.token(i), Token::Word(w) if w.quote_style.is_none());
+    // (where a `%` ends a share, not a remainder: the statement's end, a bracket's, or a clause after it)
+    let ends = |k: usize, clauses: &[Keyword]| matches!(r.token(k), Token::EOF | Token::SemiColon | Token::RParen) || clauses.iter().any(|&c| r.is(k, c));
     for i in 0..r.len() {
         // (LIMIT n% where the LIMIT ends after it, as DuckDB reads it, and LIMIT n PERCENT)
         if r.is(i, K::LIMIT) && matches!(r.token(i + 1), Token::Number(..)) {
-            let ends = matches!(r.token(i + 3), Token::EOF | Token::SemiColon | Token::RParen)
-                || [K::OFFSET, K::UNION, K::EXCEPT, K::INTERSECT, K::FETCH, K::FOR].iter().any(|&k| r.is(i + 3, k));
+            let ends = ends(i + 3, &[K::OFFSET, K::UNION, K::EXCEPT, K::INTERSECT, K::FETCH, K::FOR]);
             if (matches!(r.token(i + 2), Token::Mod) && ends) || r.is(i + 2, K::PERCENT) {
                 edits.push(r.splice(i + 1, i + 3, vec![Piece::Text("pondra_limit_percent(".into()), Piece::Same(i + 1, i + 2), Piece::Text(")".into())]));
             }
@@ -1169,7 +1170,8 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
             if matches!(r.token(at), Token::LParen) {
                 at += 1;
             }
-            if matches!(r.token(at), Token::Number(..)) && matches!(r.token(at + 1), Token::Mod) {
+            let clauses = [K::REPEATABLE, K::WHERE, K::GROUP, K::HAVING, K::QUALIFY, K::WINDOW, K::ORDER, K::LIMIT, K::OFFSET, K::FETCH, K::UNION, K::EXCEPT, K::INTERSECT, K::JOIN, K::INNER, K::LEFT, K::RIGHT, K::FULL, K::CROSS, K::NATURAL, K::ON, K::USING];
+            if matches!(r.token(at), Token::Number(..)) && matches!(r.token(at + 1), Token::Mod) && (matches!(r.token(at + 2), Token::Comma) || ends(at + 2, &clauses)) {
                 edits.push(r.splice(at + 1, at + 2, vec![Piece::Text("PERCENT".into())]));
             }
         }
@@ -1194,8 +1196,9 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                 edits.push(r.splice(i + 1, j + 1, vec![]));
             }
         }
-        // (an aggregate's `) FILTER (cond)`)
-        if i > 0 && r.named(i, "filter") && matches!(r.token(i - 1), Token::RParen) && matches!(r.token(i + 1), Token::LParen) && !r.is(i + 2, K::WHERE) {
+        // (an aggregate's `) FILTER (cond)`: the `)` closes a call, not a FROM item's subquery, `(…) filter (b)` an alias)
+        let call = |close: usize| r.open_of(close).and_then(|o| o.checked_sub(1)).is_some_and(|n| matches!(r.token(n), Token::Word(w) if ![K::FROM, K::JOIN, K::LATERAL].contains(&w.keyword)));
+        if i > 0 && r.named(i, "filter") && matches!(r.token(i - 1), Token::RParen) && call(i - 1) && matches!(r.token(i + 1), Token::LParen) && !r.is(i + 2, K::WHERE) {
             edits.push(r.splice(i + 2, i + 2, vec![Piece::Text("WHERE".into())]));
         }
         // (TBLPROPERTIES (a.b.c = …, …): each dotted key quoted)
@@ -1247,13 +1250,13 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
             let after_select = i > 0 && matches!(r.token(i - 1), Token::Word(p) if p.quote_style.is_none() && matches!(p.keyword, K::SELECT | K::DISTINCT | K::ALL | K::UPDATE | K::DELETE | K::INSERT));
             if !(after_select && matches!(r.token(i + 1), Token::Number(..) | Token::LParen)) {
                 edits.push(r.splice(i, i + 1, vec![Piece::Text("\"top\"".into())]));
-                tops += 1;
             }
         }
     }
-    // (generic reads `top` as a name in most places (`FROM top`, `AS top`, `WHERE top = 1`): a statement whose only
-    // edits are its tops is the hook's only where generic refuses it as written)
-    if tops > 0 && tops == edits.len() && Parser::parse_sql(&GenericDialect {}, &r.text(0, r.len())).is_ok() {
+    // (a statement generic reads as its tokens stand is generic's, though another statement of the text came here: it
+    // reads `top` as a name in most places (`FROM top`, `AS top`), `(…) filter (b)` as an alias and `(10 % 3)` as a
+    // remainder)
+    if !edits.is_empty() && r.generic_reads() {
         return None;
     }
     spliced(d, p, edits)
@@ -1880,6 +1883,13 @@ impl VisitorMut for Friendly {
             return ControlFlow::Continue(());
         }
         arrays(s); // (after the select's COLUMNS are expanded: `COLUMNS([…])` reads its list as written)
+        // (a share of the rows is a query's: a DELETE's or an UPDATE's LIMIT, MySQL's, takes a number of rows)
+        if let Statement::Delete(Delete { limit: Some(Expr::Function(f)), .. }) | Statement::Update(Update { limit: Some(Expr::Function(f)), .. }) = &*s {
+            if function_name(f) == "pondra_limit_percent" {
+                let share = args(f).first().map(|a| a.to_string()).unwrap_or_default();
+                return ControlFlow::Break(crate::codes::coded("0A000", format!("LIMIT {share}%: a share of the rows is a query's; a DELETE's or an UPDATE's LIMIT takes a number of rows")));
+            }
+        }
         match s {
             Statement::CreateTable(c) => {
                 for col in c.columns.iter_mut() {
@@ -2796,7 +2806,8 @@ fn limit_percent_of(q: &mut Query) -> Result<()> {
     let given = args(f);
     let [share] = given.as_slice() else { bail!("pondra_limit_percent takes the share") };
     let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
-    ensure!(share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
+    // (a NULL share is no rows, as the share's sum makes it)
+    ensure!(share.eq_ignore_ascii_case("null") || share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
     let keys = match q.order_by.take() {
         Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
         Some(_) => bail!(crate::codes::coded("0A000", "LIMIT …%: ORDER BY ALL over * names no column here; order by the columns' names")),
@@ -4820,9 +4831,10 @@ mod tests {
         let generic = |sql: &str| Parser::parse_sql(&GenericDialect {}, sql).unwrap();
         assert_eq!(read("SELECT id FROM t ORDER BY id LIMIT 25%"), generic("SELECT id FROM t ORDER BY id LIMIT pondra_limit_percent(25)"));
         assert!(wanted("SELECT id FROM t ORDER BY id LIMIT pondra_limit_percent(25)")); // (the hook's call is the tree pass's look)
-        // (a remainder: generic reads it, no hook asked)
+        // (a remainder: generic reads it, and the hook leaves it as generic reads it when the fallback dialect is asked)
         for q in ["SELECT id % 3 FROM t LIMIT 2", "SELECT id FROM t LIMIT 25 % 7", "SELECT id FROM t LIMIT 10 % -3", "SELECT id FROM t LIMIT 10 % $1", "SELECT id FROM t LIMIT 10 % +3", "SELECT id FROM t LIMIT 10 % abs(-3)", "SELECT id FROM t LIMIT 10 % '3'", "SELECT * FROM t TABLESAMPLE (10 PERCENT) LIMIT 3"] {
             assert_eq!(read(q), generic(q), "{q}");
+            assert_eq!(crate::dialect::parse(q).0.unwrap(), generic(q), "{q}");
         }
         let shared = |sql: &str| -> Result<String> {
             let mut q = query(sql)?;
@@ -4841,6 +4853,8 @@ mod tests {
             assert_eq!(crate::codes::of(&shared(past).unwrap_err()), "22003", "{past}");
         }
         assert_eq!(shared("SELECT id FROM t LIMIT 3").unwrap(), "SELECT id FROM t LIMIT 3");
+        // (a NULL share is no rows, as it was before the check)
+        assert!(shared("SELECT id FROM t LIMIT pondra_limit_percent(NULL)").unwrap().contains("FLOOR(__pondra_c * NULL / 100.0)"));
     }
 
     /// What generic reads in a select with another meaning, as the rewrite's visitor takes it: DuckDB's POSITIONAL JOIN
