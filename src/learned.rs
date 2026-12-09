@@ -104,7 +104,7 @@ fn rows(p: &dyn ExecutionPlan) -> Option<f64> {
 }
 
 /// A table's name as the planner read it, its parts joined (`history` makes it the lake's own name).
-fn name(t: &TableReference) -> String {
+pub(crate) fn name(t: &TableReference) -> String {
     [t.catalog(), t.schema(), Some(t.table())].into_iter().flatten().collect::<Vec<_>>().join(".")
 }
 
