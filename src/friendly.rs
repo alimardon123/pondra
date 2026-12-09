@@ -90,7 +90,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.from_first",
             order: 1,
-            words: vec!["from"],
+            words: vec!["^from"],
             marks: vec![],
             run: Run::Parse(Parse { claims: "from", reads: &["FROM t WHERE x > 1", "SELECT * FROM (FROM t GROUP BY g) AS s", "CREATE VIEW v AS FROM t WHERE x > 1 ORDER BY x"], hook: Hook::Statement(from_first) }),
         },
@@ -863,16 +863,7 @@ fn asof_on(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserEr
         if !r.is(j, Keyword::JOIN) {
             continue;
         }
-        let mut depth = 0i32;
-        let on = (j + 1..r.len()).find(|&k| {
-            match r.token(k) {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                Token::Word(_) if depth == 0 => return r.is(k, Keyword::ON) || r.is(k, Keyword::MATCH_CONDITION) || r.is(k, Keyword::USING),
-                _ => {}
-            }
-            false
-        });
+        let on = r.level(j + 1).find(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::MATCH_CONDITION) || r.is(k, Keyword::USING));
         let Some(on) = on.filter(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::USING)) else { continue };
         if left {
             edits.push(r.splice(i + 1, j, vec![]));
@@ -1187,21 +1178,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
         if !counted {
             continue;
         }
-        let mut depth = 0;
-        let end = (from..r.len())
-            .find(|&k| match r.token(k) {
-                Token::LParen => {
-                    depth += 1;
-                    false
-                }
-                Token::RParen if depth == 0 => true,
-                Token::RParen => {
-                    depth -= 1;
-                    false
-                }
-                _ => depth == 0 && ENDS.iter().any(|&e| r.is(k, e)),
-            })
-            .unwrap_or(r.len());
+        let end = r.level(from).find(|&k| ENDS.iter().any(|&e| r.is(k, e))).unwrap_or_else(|| r.level_end(from));
         let spec = quote(r.text(from, end).trim());
         edits.push(match r.is(end, Keyword::WHERE) {
             true => r.splice(i, end + 1, vec![Piece::Text(format!("WHERE pondra_sample({spec}) AND"))]),
@@ -1256,19 +1233,10 @@ fn from_first(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parse
     let r = Rest::of(p);
     let mut edits = Vec::new();
     for i in (0..r.len()).filter(|&i| r.is(i, Keyword::FROM) && (i == 0 || matches!(r.token(i - 1), Token::LParen) || r.is(i - 1, Keyword::AS))) {
-        let mut depth = 0usize;
-        for k in i + 1..r.len() {
-            match r.token(k) {
-                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
-                Token::RParen | Token::RBracket | Token::RBrace if depth == 0 => break, // (its parentheses close)
-                Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
-                _ if depth > 0 => {}
-                _ if ENDS.iter().any(|&e| r.is(k, e)) => break, // (it has its SELECT, or ends with no clause)
-                _ if CLAUSES.iter().any(|&c| r.is(k, c)) => {
-                    edits.push(r.splice(i, i, vec![Piece::Text("SELECT *".into())]));
-                    break;
-                }
-                _ => {}
+        // (up to its parentheses' close: it has its SELECT, or ends with no clause, or has a clause a select has)
+        if let Some(k) = r.level(i + 1).find(|&k| ENDS.iter().chain(&CLAUSES).any(|&e| r.is(k, e))) {
+            if CLAUSES.iter().any(|&c| r.is(k, c)) {
+                edits.push(r.splice(i, i, vec![Piece::Text("SELECT *".into())]));
             }
         }
     }
