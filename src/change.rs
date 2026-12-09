@@ -720,7 +720,7 @@ async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &
         return Ok(j!({"rows": 0}));
     }
     if takes_back {
-        crate::views::can_follow(lake, &table).await?;
+        crate::views::can_follow(lake, &table, append).await?;
     } else if meta.looked_up {
         crate::views::can_follow_joined(lake, &table).await?;
     }

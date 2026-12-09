@@ -1760,13 +1760,13 @@ mod tests {
         .await
     }
 
-    /// A view of a keyed table (PRIMARY KEY) kept from each change: its UPDATE, DELETE and upserts hand the views the rows they
-    /// replace (`change::appends`, `log::Append::replaced`), which a GROUP BY view of sums and counts subtracts, one of a max
-    /// works its groups out again from, and a row view drops; their delete markers are no rows of theirs. Each equals its query
-    /// right after a DELETE, an UPDATE of a value and of the group column, upserts of keys it holds, and a transaction that adds
-    /// a key and takes it away again, with no refresh between: still kept from each change.
+    /// A GROUP BY view of a keyed table (PRIMARY KEY) kept from each change: the table's UPDATE, DELETE and upserts hand it the
+    /// rows they replace (`change::appends`, `log::Append::replaced`), which a view of sums and counts subtracts and one of a
+    /// max works its groups out again from; their delete markers are no rows of theirs. Each equals its query right after an
+    /// INSERT, a DELETE, UPDATEs of a value and of the group column, upserts of keys it holds, and transactions, with no refresh
+    /// between: still kept from each change. A view that looks across the table's rows (a window) runs whole (`Step::Keyed`).
     #[tokio::test]
-    async fn a_view_of_a_keyed_table_takes_back_the_rows_its_changes_replace() {
+    async fn a_group_by_view_of_a_keyed_table_takes_back_the_rows_its_changes_replace() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
@@ -1785,13 +1785,15 @@ mod tests {
             let views = [
                 ("kg", "g, s, n", "SELECT g, sum(v) AS s, count(*) AS n FROM kt GROUP BY g"),
                 ("kx", "g, hi", "SELECT g, max(v) AS hi FROM kt GROUP BY g"),
-                ("kr", "id, g, v", "SELECT id, g, v FROM kt WHERE v > 0"),
-                ("krg", "g, n", "SELECT g, count(*) AS n FROM kr GROUP BY g"), // (a view of the row view: its taken-back rows reach it)
+                ("kw", "id, run", "SELECT id, sum(v) OVER (ORDER BY id) AS run FROM kt"),
             ];
             for (name, _, sql) in &views {
                 run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
                 let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
-                assert!(v.rerun.is_none(), "{name}: kept from each change, not {:?}", v.rerun.map(|r| r.reason));
+                match *name {
+                    "kw" => assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some() && r.reason.starts_with("kt is keyed: ")), "kw: run whole, {:?}", v.rerun.map(|r| r.reason)),
+                    _ => assert!(v.rerun.is_none(), "{name}: kept from each change, not {:?}", v.rerun.map(|r| r.reason)),
+                }
             }
             let steps = [
                 "INSERT INTO kt VALUES (6, 'q', 6)",
@@ -1807,7 +1809,10 @@ mod tests {
             for at in steps {
                 run_sql(&app, &node, at).await.unwrap_or_else(|e| panic!("{at}: {e:#}"));
                 for (name, cols, query) in &views {
-                    assert_eq!(rows(format!("SELECT {cols} FROM {name} ORDER BY {cols}")).await, rows(format!("SELECT * FROM ({query}) ORDER BY {cols}")).await, "{name}, right after {at}");
+                    if *name == "kw" {
+                        run_sql(&app, &node, "REFRESH MATERIALIZED VIEW kw").await.unwrap(); // (run whole: no leader loop runs it here)
+                    }
+                    assert_eq!(rows(format!("SELECT {cols} FROM {name} ORDER BY {cols}")).await, rows(format!("SELECT {cols} FROM ({query}) ORDER BY {cols}")).await, "{name}, right after {at}");
                 }
             }
             marks.abort();
