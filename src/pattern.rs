@@ -253,9 +253,7 @@ fn hoistable(sql: &str) -> bool { Parser::new(&GenericDialect {}).try_with_sql(s
 /// stays as it is: `write` refuses it, in its words.
 fn hoist(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
-    let n = r.len();
-    let view = r.is(0, Keyword::CREATE) && (r.is(1, Keyword::MATERIALIZED) || r.is(1, Keyword::OR) && r.is(2, Keyword::REPLACE) && r.is(3, Keyword::MATERIALIZED));
-    if view && n >= 2 && r.named(n - 2, "emit") && r.is(n - 1, Keyword::FINAL) {
+    if emit_final(&r) {
         return None;
     }
     let edits = subqueries(&r).into_iter().map(|(open, close, clause)| {
@@ -268,6 +266,15 @@ fn hoist(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserErro
         ])
     });
     spliced(d, p, edits.collect())
+}
+
+/// Whether a statement's tokens are `CREATE [OR REPLACE] MATERIALIZED VIEW … EMIT FINAL`, which no dialect reads: `write`
+/// reads it without its last two words (`once::emit_final`), through the hooks then. A hook leaves it be, so the text's
+/// error is generic's, and the front hands the text on (`front::expand_front`).
+fn emit_final(r: &Rest) -> bool {
+    let n = r.len();
+    let view = r.is(0, Keyword::CREATE) && (r.is(1, Keyword::MATERIALIZED) || r.is(1, Keyword::OR) && r.is(2, Keyword::REPLACE) && r.is(3, Keyword::MATERIALIZED));
+    view && n >= 2 && r.named(n - 2, "emit") && r.is(n - 1, Keyword::FINAL)
 }
 
 /// Each subquery before a MATCH_RECOGNIZE in a statement's tokens, `(SELECT …) [AS] [x] MATCH_RECOGNIZE (…)`: where it
@@ -311,6 +318,9 @@ fn subqueries(r: &Rest) -> Vec<(usize, usize, usize)> {
 /// A pattern its reader (`Spelled`) can't read is left to sqlparser's error, in the text.
 fn spelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
+    if emit_final(&r) {
+        return None; // (read without its EMIT FINAL, `write`: here then)
+    }
     let mut edits = vec![];
     let clauses = (0..r.len()).filter(|&m| r.is(m, Keyword::MATCH_RECOGNIZE) && matches!(r.token(m + 1), Token::LParen));
     for (m, end) in clauses.filter_map(|m| Some((m, r.close_of(m + 1)?))).collect::<Vec<_>>() {
@@ -569,16 +579,36 @@ fn unhex(s: &str) -> Option<String> {
 const WITHIN: &str = "__mr_within";
 
 /// A clause's PATTERN as the text `matcher::read` reads (sqlparser's own: one reading at every door), its WITHIN's interval
-/// when it has one, and its other DEFINEs. A view an earlier build made holds its pattern as one quoted name of its text in
-/// hex: it is refused, by name (SHOW CREATE still gives it as written: `shown`).
-fn clause_of<'a>(pattern: &MatchRecognizePattern, symbols: &'a [SymbolDefinition]) -> Result<(String, Option<&'a Expr>, &'a [SymbolDefinition])> {
-    if matches!(pattern, MatchRecognizePattern::Symbol(MatchRecognizeSymbol::Named(id)) if id.value.starts_with("__mr_pattern_")) {
-        return Err(coded("0A000", "MATCH_RECOGNIZE: a view an earlier build made keeps its PATTERN as a name this build doesn't read: make the view again, as SHOW CREATE VIEW gives it"));
+/// when it has one, and its other DEFINEs. A view an earlier build made holds its pattern as one quoted name (`earlier`).
+fn clause_of<'a>(pattern: &MatchRecognizePattern, symbols: &'a [SymbolDefinition]) -> Result<(String, Option<Cow<'a, Expr>>, &'a [SymbolDefinition])> {
+    if let MatchRecognizePattern::Symbol(MatchRecognizeSymbol::Named(id)) = pattern {
+        if let Some(hex) = id.value.strip_prefix("__mr_pattern_") {
+            let (text, within) = earlier(hex)?;
+            return Ok((text, within.map(Cow::Owned), symbols));
+        }
     }
     Ok(match symbols.split_first() {
-        Some((w, rest)) if w.symbol.quote_style.is_none() && w.symbol.value == WITHIN => (pattern.to_string(), Some(&w.definition), rest),
+        Some((w, rest)) if w.symbol.quote_style.is_none() && w.symbol.value == WITHIN => (pattern.to_string(), Some(Cow::Borrowed(&w.definition)), rest),
         _ => (pattern.to_string(), None, symbols),
     })
+}
+
+/// A pattern a view an earlier build made keeps as one quoted name: `__mr_pattern_<hex>` of its text as written, then
+/// `__within_<hex>` of its WITHIN's interval when it had one (`shown` writes both back). Read as this build reads that
+/// text, through the hooks (`spelled`): its text as sqlparser's, and its interval, so the view reads as it did.
+fn earlier(hex: &str) -> Result<(String, Option<Expr>)> {
+    let (p, w) = hex.split_once("__within_").map_or((hex, None), |(p, w)| (p, Some(w)));
+    let text = |h: &str| unhex(h).ok_or_else(|| coded("0A000", format!("MATCH_RECOGNIZE: PATTERN (\"__mr_pattern_{hex}\") is no pattern a view kept: make the view again")));
+    let within = w.map(|w| text(w).map(|w| format!(" WITHIN {w}"))).transpose()?.unwrap_or_default();
+    let sql = format!("SELECT * FROM t MATCH_RECOGNIZE (PATTERN ({}){within} DEFINE __mr_earlier AS true)", text(p)?);
+    let read = crate::parsed::read(&sql)?.pop();
+    let Some(Statement::Query(q)) = read else { bail!("MATCH_RECOGNIZE: an earlier build's pattern reads as no query") };
+    let SetExpr::Select(s) = *q.body else { bail!("MATCH_RECOGNIZE: an earlier build's pattern reads as no select") };
+    let Some(TableFactor::MatchRecognize { pattern, symbols, .. }) = s.from.into_iter().next().map(|f| f.relation) else {
+        bail!("MATCH_RECOGNIZE: an earlier build's pattern reads as no clause")
+    };
+    let (text, within, _) = clause_of(&pattern, &symbols)?;
+    Ok((text, within.map(Cow::into_owned)))
 }
 
 /// Every `MATCH_RECOGNIZE` in `stmts`, as the derived table it stands for; whether any was. A stored view keeps its
@@ -2183,6 +2213,17 @@ mod tests {
         }
     }
 
+    /// An EMIT FINAL view is `write`'s, read without its last two words: the hook reads it then, and leaves the whole
+    /// statement's error generic's, so the front hands the text on (a WITHIN, 12-09 CI).
+    #[test]
+    fn an_emit_final_view_is_spelled_without_its_last_words() {
+        let view = "CREATE MATERIALIZED VIEW v AS SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y PATTERN (a b+) WITHIN INTERVAL '1' HOUR DEFINE b AS true) EMIT FINAL";
+        assert_eq!(crate::parsed::read(view).expect_err("no dialect reads it"), crate::parsed::generic(view).expect_err("generic refuses it"));
+        let rest = crate::once::emit_final(view).expect("an EMIT FINAL view");
+        assert!(text(&rest).contains("pondra_final(last(b.x)) AS y PATTERN (a b+) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true"), "{}", text(&rest));
+        assert!(matches!(crate::write::parse(view), Some(crate::write::Stmt::Ddl(_))));
+    }
+
     #[test]
     fn within_is_carried_as_the_first_define() {
         let sql = "SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY ts PATTERN (a b+ c) WITHIN INTERVAL '1' HOUR DEFINE b AS true)";
@@ -2447,17 +2488,22 @@ mod tests {
         assert!(matches!(shown("SELECT 1"), Cow::Borrowed(_)));
     }
 
-    /// A view an earlier build made keeps its pattern as a name of its text in hex: it shows as written, and its reading
-    /// is refused, with what to do.
+    /// A view an earlier build made keeps its pattern as a name of its text in hex (and its WITHIN's): it shows as written,
+    /// and reads as the same view made now reads, so an upgrade needs nothing.
     #[test]
-    fn names_an_earlier_build_wrote_show_and_are_refused() {
+    fn names_an_earlier_build_wrote_show_and_read_as_written() {
         assert_eq!(crate::text::hex(b"a b+"), "6120622b");
         assert_eq!(unhex("6120622b").as_deref(), Some("a b+"));
         let stored = "SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY ts PATTERN (\"__mr_pattern_6120622b\") DEFINE b AS true) AS m";
         assert_eq!(shown(stored).as_ref(), "SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY ts PATTERN (a b+) DEFINE b AS true) AS m");
-        let err = layered(stored).expect_err("a refusal");
+        assert_eq!(layered(stored).expect("read").to_string(), layered(&shown(stored)).expect("read").to_string());
+        // (a form sqlparser refuses, and a WITHIN: the name of `a {- b c+ -} d` and of INTERVAL '1' HOUR)
+        let (p, w) = (crate::text::hex(b"a {- b c+ -} d"), crate::text::hex(b"INTERVAL '1' HOUR"));
+        let stored = format!("SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY ts PATTERN (\"__mr_pattern_{p}__within_{w}\") DEFINE b AS true) AS m");
+        assert_eq!(shown(&stored).as_ref(), "SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY ts PATTERN (a {- b c+ -} d) WITHIN INTERVAL '1' HOUR DEFINE b AS true) AS m");
+        assert_eq!(layered(&stored).expect("read").to_string(), layered(&shown(&stored)).expect("read").to_string());
+        let err = layered("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (\"__mr_pattern_zz\") DEFINE b AS true) AS m").expect_err("a refusal");
         assert_eq!(crate::codes::of(&err), "0A000");
-        assert!(err.to_string().contains("make the view again, as SHOW CREATE VIEW gives it"), "{err}");
     }
 
     #[test]
