@@ -3424,14 +3424,16 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    change of its source, or a write to a table it joins, works the source rows it touches out again in its commit
    (`rework_rows`: `rerun::after_writes` keyed by `_row_id`, the ids carried through the query): the rows it holds of
    them go to `{view}$deleted` by the versions read from its table, never a version guessed from the source's, and
-   their rows now take their place. A row view of it carries those ids on. An outer join or a subquery keeps the lookup
-   as each write arrives (ADR-059 §2), except a LEFT JOIN of other tables to its source (M18d): each row still holds one
-   source row, and a write to the other table works out the source rows its written rows join, before or after
-   (`rules_of_change::matched_through`: that join made inner, the filters above it left out). Whether a view's joins are plain is
+   their rows now take their place. A row view of it carries those ids on. A subquery keeps the lookup as each write
+   arrives (ADR-059 §2). An outer join follows writes to either side (M18d, F2): the written rows' matches, and the other
+   side's rows whose matches came or went, NULL-padded (`rules_of_change::delta`), several tables' writes taken one at a
+   time; a row view whose source an outer join pads with NULLs runs whole, and a GROUP BY view of one follows its source
+   as a joined table (its source's appends then take the leader's checked path and its lock, and each reworks the touched
+   groups); a table read on both sides of a join is worked out whole. Whether a view's joins are plain is
    read off its shape over empty tables (`rerun::shape`): a table's own plan, inlined, is never its view's. `SELECT DISTINCT …` with no GROUP BY is a GROUP BY of what it selects with a
    hidden `__count` (`finish::split`, M18c2), so a change subtracts as any count view's. Files committed into a table
    views join (`adopt::file`: `/cluster/files`, Iceberg REST) rework them in that commit too, under `views::LOCKED`, the
-   joining views' sources held. `cargo test --lib a_row_view_of_a_join the_join_rule_equals a_distinct_is`
+   joining views' sources held. `cargo test --lib a_row_view_of_a_join the_join_rule_equals a_distinct_is full_join_kept_from_the_change`
 492. **A view with a key keeps each key's newest row of its query** (`rerun::Newest`, M10a, SCD type 1, the default once a
    materialized view has a `PRIMARY KEY`). `(PRIMARY KEY (u)) [WITH (sequence_by = ts, delete_when = gone)] AS <any
    query>` is that query ranked within each key, newest first, the first kept (`Newest::query`), and is kept as such a

@@ -18,7 +18,7 @@ from random_sql import bag, pondra
 
 # Known differences from the oracle, each with its evidence and a date: a hit is counted under its id, never skipped
 # silently, and once an entry is past `expires` the run fails (by then it is fixed and gone from here, or dated again).
-KNOWN = {}  # (the lookup join, li1113/F2: a view of a join follows writes to the table it joins since M18b)
+KNOWN = {}  # (none: outer joins follow writes to either side since F2)
 
 GROUPS, CODES = ["east", "west", "north", "south"], ["a", "b", "c", "d", "e"]
 TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP)",
@@ -30,6 +30,12 @@ SHAPES = [
     ("incremental", "SELECT id, g, amount FROM o WHERE amount > {x}"),
     ("incremental", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> '{c}'"),  # (M18c: a write to m or a change of o works the o rows it touches out again)
     ("incremental", "SELECT o.id, o.amount, m.who FROM o LEFT JOIN m ON o.g = m.g WHERE o.amount > {x}"),  # (M18d: a LEFT JOIN to the source)
+    ("incremental", "SELECT o.c, count(*) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o LEFT JOIN m ON o.g = m.g GROUP BY o.c"),  # (F2: outer joins' NULL-padded rows come and go)
+    ("incremental", "SELECT m.who, count(*) AS n, sum(o.amount) AS s FROM o LEFT JOIN m ON o.g = m.g GROUP BY m.who"),
+    ("incremental", "SELECT m.g, m.who, count(o.id) AS n, max(o.amount) AS hi FROM o RIGHT JOIN m ON o.g = m.g GROUP BY m.g, m.who"),
+    ("incremental", "SELECT coalesce(o.g, m.g) AS g, count(o.id) AS n, count(m.who) AS nw, sum(o.amount) AS s FROM o FULL JOIN m ON o.g = m.g GROUP BY coalesce(o.g, m.g)"),
+    ("full", "SELECT o.id, o.amount, m.who FROM o RIGHT JOIN m ON o.g = m.g"),  # (rows without an o row: run whole)
+    ("full", "SELECT o.id, o.c, m.g AS mg, m.who FROM o FULL JOIN m ON o.g = m.g WHERE o.amount > {x} OR o.id IS NULL"),
     ("incremental", "SELECT DISTINCT g, c FROM o WHERE amount > {x}"),  # (M18c2: a GROUP BY of what it selects, with a count)
     ("incremental", "SELECT DISTINCT m.who, o.c FROM o JOIN m ON o.g = m.g"),
     ("incremental", "SELECT g, count(*) AS n, sum(amount) AS s FROM o WHERE c <> '{c}' GROUP BY g"),
