@@ -41,7 +41,7 @@ impl Pacer {
     pub fn due(&self) -> bool { lock(&self.until).is_none_or(|t| crate::clock::now() >= t) }
 
     /// Holds paced work back for `d`, as a slice beside the foreground would (a test's).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn hold(&self, d: Duration) { *lock(&self.until) = Some(crate::clock::now() + d) }
 
     /// Each kind of work, with the seconds it ran and the seconds of rest its slices owed (`slice`).

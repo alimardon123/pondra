@@ -9,8 +9,9 @@ import itertools
 import json as _json_mod
 import re
 
-from . import Column, UserDefinedFunction, _col, _lit, _value_name
+from . import Column, UserDefinedFunction, UserDefinedTableFunction, _col, _lit, _value_name
 from .errors import FALLBACK
+from .types import StructType  # (a table function's analyze builds its schema with it, as PySpark's doctests see it)
 
 
 def col(name):
@@ -462,30 +463,31 @@ def _array_agg(name, c):
     return Column(f"array_agg({x.sql}) FILTER (WHERE {x.sql} IS NOT NULL)", f"{name}({x._name})")
 
 
-def _dedup_asked():
-    """Whether the session asked for a duplicate-key policy the node doesn't follow (LAST_WIN, refused by spark.conf.set): the node
-    raises on a duplicate key, where the policy keeps the last value, so the maps aren't answered here."""
+def _last_win():
+    """Whether the session's map key policy (`spark.sql.mapKeyDedupPolicy`) is LAST_WIN: a map given a key twice keeps the key's
+    first place and its last value, as Spark's does; under EXCEPTION, Spark's default, it raises."""
     from . import SparkSession
     session = SparkSession._active
-    return session is not None and "spark.sql.mapKeyDedupPolicy" in getattr(session, "_refused_conf", ())
+    return session is not None and str(session._conf.get("spark.sql.mapKeyDedupPolicy", "")).upper() == "LAST_WIN"
 
 
-def _dedup_refused(name):
-    if _dedup_asked():
-        raise NotImplementedError(f"{name}: the session asked for the LAST_WIN duplicate-key policy, which the node doesn't follow "
-                                  "(its duplicate keys are an error); leave spark.sql.mapKeyDedupPolicy as it is")
+# The node's functions that build a map as Spark's do: each has a form for the LAST_WIN policy (src/sparksql/functions.rs, `MAP_BUILDERS`).
+_MAP_BUILDERS = ("map_from_arrays", "map_from_entries", "str_to_map")
+
+
+def _built(name):
+    """The node's function `name`, or its LAST_WIN form where it builds a map and the session's policy is LAST_WIN."""
+    return f"spark_{name}_last_win" if name in _MAP_BUILDERS and _last_win() else name
 
 
 def map_keys(col):
     """The map's keys as an array; NULL for a NULL map."""
-    _dedup_refused("map_keys")
     m = _col(col)
     return Column(f"map_keys({m.sql})", f"map_keys({m._name})")
 
 
 def map_entries(col):
     """The map as an array of {key, value} structs (the node's own names for the fields, as PySpark's); NULL for a NULL map."""
-    _dedup_refused("map_entries")
     m = _col(col)
     return Column(f"map_entries({m.sql})", f"map_entries({m._name})")
 
@@ -882,11 +884,14 @@ def _session_zone():
 
 
 def _zoned(text):
-    """Spark SQL text as the node's Spark front reads it (`spark_sql`, `spark_expr`): with the session's zone, where it
-    isn't UTC, as its second string, so the front reads text, parts and fields in it as F's functions do
-    (src/sparksql/zones.rs, `before`)."""
+    """Spark SQL text as the node's Spark front reads it (`spark_sql`, `spark_expr`, `spark_sql_text`): with the session's zone,
+    where it isn't UTC, as its second string, so the front reads text, parts and fields in it as F's functions do
+    (src/sparksql/zones.rs, `before`); and its map key policy where it is LAST_WIN, as its third (`spark_sql('…', NULL,
+    'LAST_WIN')`, NULL for UTC: src/sparksql.rs, `statements_set`)."""
     from ..frame import _literal
     z = _session_zone()
+    if _last_win():
+        return f"{_literal(text)}, {'NULL' if z is None else _literal(z)}, 'LAST_WIN'"
     return _literal(text) if z is None else f"{_literal(text)}, {_literal(z)}"
 
 
@@ -1285,8 +1290,9 @@ def _json_ddl(t):
 
 
 def _json_schema(schema, name):
-    """The type of a from_json schema: a DDL string (`a INT`, or STRUCT<…>/ARRAY<…>), schema_of_json's answer of a literal, or
-    pondra's StructType or ArrayType. A column's values don't give a schema."""
+    """The type of a from_json schema, and its DDL text: a DDL string (`a INT`, or STRUCT<…>/ARRAY<…>/MAP<…>), schema_of_json's
+    answer of a literal, or pondra's StructType, ArrayType or MapType. A column's values don't give a schema. A top-level MAP is
+    ("map", text), which the node reads (`spark_from_json`); a struct or an array is its kind."""
     if isinstance(schema, Column):
         text = getattr(schema, "_json_schema", None)
     elif isinstance(schema, str):
@@ -1299,13 +1305,15 @@ def _json_schema(schema, name):
         raise NotImplementedError(f"{name}(col, schema): the schema is a DDL string (\"a INT\"), a StructType or ArrayType, or "
                                   "schema_of_json of a literal; a column's values don't give a schema")
     t = text.strip()
-    if t.upper().startswith(("STRUCT<", "ARRAY<", "MAP<")) and t.endswith(">"):
+    if t.upper().startswith("MAP<") and t.endswith(">"):
+        return ("map", t), t
+    if t.upper().startswith(("STRUCT<", "ARRAY<")) and t.endswith(">"):
         kind = _json_type(t, name, text)
     else:
         kind = ("struct", _json_fields(t, name, text))
     if kind[0] == "struct" and not kind[1]:
         raise NotImplementedError(f"{name}(col, schema): the schema has no fields")
-    return kind
+    return kind, t
 
 
 def _json_object_gate(x):
@@ -1347,16 +1355,32 @@ def _json_top(kind, x):
             f"array_transform(range(0, json_length({x})), {i} -> {_json_value(kind[1], x, i)}) END)")
 
 
+def _json_options_sql(options, name):
+    """The options as the node's `map('k', 'v', …)`: a str or a bool (true and false as 'true' and 'false') for each key."""
+    parts = []
+    for k, v in options.items():
+        if not isinstance(k, str):
+            raise NotImplementedError(f"{name}(…, options): an option's name is a str, not {k!r}")
+        if isinstance(v, bool):
+            v = "true" if v else "false"
+        if not isinstance(v, str):
+            raise NotImplementedError(f"{name}(…, options): the option {k!r} is a str or a bool, not {v!r}")
+        parts.append(f"{_lit(k).sql}, {_lit(v).sql}")
+    return f"map({', '.join(parts)})"
+
+
 def from_json(col, schema, options=None):
-    """PySpark's from_json: a JSON text read as the schema, a DDL string (`"a INT, b STRUCT<c: STRING>"`), a StructType or
-    ArrayType of pondra's types, or schema_of_json's answer. Each field is read as its type: INT, BIGINT, DOUBLE, BOOLEAN, STRING
+    """PySpark's from_json: a JSON text read as the schema, a DDL string (`"a INT, b STRUCT<c: STRING>"`), a StructType, ArrayType
+    or MapType of pondra's types, or schema_of_json's answer. Each field is read as its type: INT, BIGINT, DOUBLE, BOOLEAN, STRING
     (a number, true or false as its text), a nested STRUCT or ARRAY. A field that is missing or doesn't read as its type is NULL,
-    and a text that isn't an object gives NULL fields. A NULL or blank text is NULL. Options and MAP are refused by name."""
-    if options:
-        raise NotImplementedError("from_json(col, schema, options): the options aren't here (allowUnquotedFieldNames and the rest); "
-                                  "write the JSON in spark.sql")
-    kind = _json_schema(schema, "from_json")
+    and a text that isn't an object gives NULL fields. A NULL or blank text is NULL. A MAP of STRING keys reads an object, an ARRAY
+    reads an array (a text of the other shape is NULL). Options (allowUnquotedFieldNames, dateFormat, …) go to the node; the
+    others are refused there by name."""
+    kind, ddl = _json_schema(schema, "from_json")
     x = _col(col)
+    if options or kind[0] == "map":  # (the node reads a MAP, and the options; its answers are Spark's)
+        args = f"{x.sql}, {_lit(ddl).sql}" + (f", {_json_options_sql(options, 'from_json')}" if options else "")
+        return Column(f"spark_from_json({args})", f"from_json({x._name})")
     return Column(_json_top(kind, x.sql), f"from_json({x._name})")
 
 
@@ -1671,10 +1695,8 @@ def string_agg_distinct(col, delimiter=None):
 
 
 def _distinct_agg(label, col, delimiter):
-    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order. Bytes are
-    refused, as listagg refuses them: the node joins text."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError(f"{label}_distinct(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """`string_agg_distinct` and `listagg_distinct`: the distinct values joined by `delimiter`, in their order; bytes joined
+    by bytes are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg(DISTINCT {x.sql}, {d.sql} ORDER BY {x.sql})",
@@ -1692,10 +1714,14 @@ def levenshtein(left, right, threshold=None):
 
 
 def _like(op, name, src, pattern, escape):
-    if escape is not None:  # (the node takes an ESCAPE only with the pattern written out, not a column)
-        raise NotImplementedError(f"{name}(s, pattern, escape): the node takes an escape only with the pattern written out; write the LIKE in spark.sql")
+    """`src LIKE pattern`, with `escape` (one character, or `lit` of one) as the pattern's escape where it is given."""
     s, p = _col(src), _col(pattern)
-    return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    if escape is None:
+        return Column(f"({s.sql} {op} {p.sql})", f"{name}({s._name}, {p._name})")
+    e = escape if isinstance(escape, Column) else _lit(escape)
+    if not re.fullmatch(r"'([^']|'')'", e.sql):  # (SQL's ESCAPE is written out: one character)
+        raise NotImplementedError(f"{name}(s, pattern, escape): the escape is one character written out ('/' or lit('/')), not a column")
+    return Column(f"({s.sql} {op} {p.sql} ESCAPE {e.sql})", f"{name}({s._name}, {p._name}, {e._name})")
 
 
 def like(src, pattern, escapeChar=None):
@@ -1715,7 +1741,11 @@ def replace(src, search, replace=None):
 
 
 def udtf(cls=None, returnType=None, *, useArrow=None):
-    raise NotImplementedError("udtf: Python table functions aren't on the node; write a SQL table function, or a udf (F.udf) for each row")
+    """PySpark's `udtf`: a class whose `eval` yields rows, as a table function (`udtf(C, returnType=…)`, `@udtf(…)`, `@udtf`).
+    Its call takes values and answers a DataFrame of the rows; `useArrow` changes nothing here."""
+    if cls is None:
+        return lambda c: UserDefinedTableFunction(c, returnType)
+    return UserDefinedTableFunction(cls, returnType)
 
 
 # The node's lambdas take one parameter (array_transform, array_filter, array_any_match), so a Python function of two is
@@ -1812,9 +1842,8 @@ def map_zip_with(map1, map2, f):
 
 
 def map_concat(*cols):
-    """PySpark's map_concat: the entries of the maps in one map. A key in two of them is a duplicate, which the node raises on as
-    Spark's default does (the LAST_WIN setting isn't the node's). NULL where any map is."""
-    _dedup_refused("map_concat")
+    """PySpark's map_concat: the entries of the maps in one map. A key in two of them raises, as Spark's default does, or keeps
+    its first place and its last value where the session's map key policy is LAST_WIN (`_last_win`). NULL where any map is."""
     if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
         cols = tuple(cols[0])
     ms = [_col(c) for c in cols]
@@ -1823,7 +1852,8 @@ def map_concat(*cols):
     nulls = " OR ".join(f"{m.sql} IS NULL" for m in ms)
     # (the keys and the values each in one list: an empty map's, map(), are of no type, which a list of its entries can't be cast from)
     keys, values = (", ".join(f"{part}({m.sql})" for m in ms) for part in ("map_keys", "map_values"))
-    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE map(array_concat({keys}), array_concat({values})) END)",
+    build = _built("map_from_arrays") if _last_win() else "map"
+    return Column(f"(CASE WHEN {nulls} THEN NULL ELSE {build}(array_concat({keys}), array_concat({values})) END)",
                   f"map_concat({', '.join(m._name for m in ms)})")
 
 
@@ -1935,12 +1965,14 @@ def json_object_keys(json):
 
 
 def to_json(col, options=None):
-    if options is not None:
-        raise NotImplementedError("to_json(col, options): the options aren't here; write the JSON in spark.sql")
+    """PySpark's to_json: a struct, an array or a map as JSON text. Options (dateFormat, timestampFormat, timeZone) go to the node,
+    which writes a DATE in dateFormat (`yyyy-MM-dd` where none is given)."""
     x = _col(col)
     if x._name.startswith("parse_json("):  # (the node keeps the JSON text as written, where PySpark's variant is written compact)
         raise NotImplementedError("to_json(parse_json(…)): JSON is text here, and is kept as it is written (its spaces too); "
                                   "write the text itself, or spark.sql")
+    if options:
+        return Column(f"spark_to_json({x.sql}, {_json_options_sql(options, 'to_json')})", f"to_json({x._name})")
     return Column(f"to_json({x.sql})", f"to_json({x._name})")
 
 
@@ -2112,7 +2144,8 @@ def create_map(*cols):
         raise NotImplementedError("create_map: its arguments are keys and values in pairs")
     keys = ", ".join(c.sql for c in cs[0::2])
     values = ", ".join(c.sql for c in cs[1::2])
-    return Column(f"map(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")
+    build = _built("map_from_arrays") if _last_win() else "map"
+    return Column(f"{build}(make_array({keys}), make_array({values}))", f"map({', '.join(c._name for c in cs)})")
 
 
 def map_contains_key(map, key):  # (PySpark's name for the argument)
@@ -2244,22 +2277,20 @@ def timestamp_millis(col):
 
 
 def timestamp_micros(col):
-    raise NotImplementedError("timestamp_micros: the node shows a timestamp's sub-second digits as six, where Spark trims them; "
-                              "write to_timestamp_micros in spark.sql")
+    x = _col(col)
+    return Column(f"spark_timestamp_micros({x.sql})", f"timestamp_micros({x._name})")
 
 
 def listagg(col, delimiter=None):
-    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg. Bytes are refused: the
-    node joins text only."""
-    if isinstance(delimiter, (bytes, bytearray)) or (isinstance(delimiter, Column) and delimiter._name.startswith("X'")):
-        raise NotImplementedError("listagg(col, bytes): the node joins text, not bytes; write the bytes in spark.sql")
+    """The values joined by `delimiter` (none: joined by nothing), NULLs left out, as string_agg; bytes joined by bytes
+    are bytes."""
     x = _col(col)
     d = _lit("") if delimiter is None else delimiter if isinstance(delimiter, Column) else _lit(delimiter)
     return Column(f"spark_listagg({x.sql}, {d.sql})", f"listagg({x._name}, {'NULL' if delimiter is None else _name_of(delimiter)})")
 
 
 def listagg_distinct(col, delimiter=None):
-    """As listagg, of the distinct values, in their order. Bytes are refused, as listagg refuses them."""
+    """As listagg, of the distinct values, in their order."""
     return _distinct_agg("listagg", col, delimiter)
 
 
@@ -2339,5 +2370,5 @@ def __getattr__(name):
     FALLBACK.add(name)  # (a node without it refuses it by name: errors.for_node_error)
     label = name.upper() if name in _UPPER else name
     walls = _WALLS.get(name, ())
-    return lambda *cols: _f(label, *(_walled(c) if i in walls else c for i, c in enumerate(cols)), sql=name, fill=_FILL.get(name, ()),
+    return lambda *cols: _f(label, *(_walled(c) if i in walls else c for i, c in enumerate(cols)), sql=_built(name), fill=_FILL.get(name, ()),
                             shown=_SHOWN.get(name), lits=_LITS.get(name, ()))

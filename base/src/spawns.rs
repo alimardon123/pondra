@@ -29,7 +29,7 @@ pub fn alone<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> 
 
 /// The queries' runtime: made when first asked for, with a thread a core, as [`runtime`] makes them.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn queries() -> &'static tokio::runtime::Runtime {
+pub fn queries() -> &'static tokio::runtime::Runtime {
     static R: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     R.get_or_init(|| {
         runtime().thread_name("pondra-query").build().expect("a runtime")
@@ -55,7 +55,7 @@ fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
 /// its followers took its term (12-02, Google Cloud). Here the OS shares the cores between the two runtimes, as it does
 /// for a request that hopped. A runtime of one thread (a test's, the sim's members', a page's) keeps its work: its time
 /// may be paused.
-pub(crate) fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
+pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
     let Some(queries) = queries_here(true) else { return f };
     struct Ends(tokio::task::AbortHandle); // (the task, ended when its wait is dropped: a stopped query's partitions stop too)
     impl Drop for Ends {
@@ -170,7 +170,7 @@ pub fn said(p: &(dyn std::any::Any + Send)) -> String {
 
 /// `f`, the node's own vital work ([`Vital::Stop`]): a panic in it stops the node (its `life`'s `stop`), and unwinds on.
 /// Where it runs (a task of the node's, or a job's run on the queries' runtime) is the caller's.
-pub(crate) async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> T {
+pub async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> T {
     match AssertUnwindSafe(f).catch_unwind().await {
         Ok(v) => v,
         Err(p) => {
@@ -248,7 +248,7 @@ impl Tasks {
     }
 
     /// The lifecycle a vital task's panic stops the node by (`stops_the_node`).
-    pub(crate) fn life(&self) -> crate::lifecycle::Life { self.life.clone() }
+    pub fn life(&self) -> crate::lifecycle::Life { self.life.clone() }
 
     /// Start work a request asked for, as `who` (its caller, or a door's connection): its panic is its own, never the
     /// node's.

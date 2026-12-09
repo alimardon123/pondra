@@ -616,7 +616,7 @@ def _settings():
     """The settings tables (src/settings.rs's CORE, an extension's SETTINGS beside its code), together every PONDRA_* name a
     node reads: {name: who}."""
     out = {}
-    for base, _, files in os.walk(os.path.join(ROOT, "src")):
+    for base, _, files in [w for d in (os.path.join(ROOT, "src"), os.path.join(ROOT, "base", "src")) for w in os.walk(d)]:  # (the base floor's crate too)
         for f in files:
             if f.endswith(".rs"):
                 text = open(os.path.join(base, f), encoding="utf-8").read()
@@ -629,7 +629,7 @@ def _settings():
 def _was():
     """Every name a setting had (`.was(&["PONDRA_…"])` in a settings table): {old: new}."""
     out = {}
-    for base, _, files in os.walk(os.path.join(ROOT, "src")):
+    for base, _, files in [w for d in (os.path.join(ROOT, "src"), os.path.join(ROOT, "base", "src")) for w in os.walk(d)]:  # (the base floor's crate too)
         for f in files:
             if f.endswith(".rs"):
                 text = open(os.path.join(base, f), encoding="utf-8").read()

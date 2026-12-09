@@ -141,12 +141,12 @@ impl<B> VisitorMut for DynMut<'_, B> {
 }
 
 /// Walks `node` with `v`: the one way a read-only walk of the tree is made.
-pub(crate) fn visit<N: Visit, B>(node: &N, v: &mut dyn Visitor<Break = B>) -> ControlFlow<B> {
+pub fn visit<N: Visit, B>(node: &N, v: &mut dyn Visitor<Break = B>) -> ControlFlow<B> {
     Visit::visit(node, &mut Dyn(v))
 }
 
 /// Walks `node` with `v`, which may change it: the one way a mutable walk of the tree is made.
-pub(crate) fn visit_mut<N: VisitMut, B>(node: &mut N, v: &mut dyn VisitorMut<Break = B>) -> ControlFlow<B> {
+pub fn visit_mut<N: VisitMut, B>(node: &mut N, v: &mut dyn VisitorMut<Break = B>) -> ControlFlow<B> {
     VisitMut::visit(node, &mut DynMut(v))
 }
 
@@ -184,7 +184,7 @@ impl<E> VisitorMut for ExpressionsMut<'_, E> {
 }
 
 /// sqlparser's `visit_relations`: `f` sees each relation (table name) before its children, until it breaks.
-pub(crate) fn visit_relations<V, E, F>(v: &V, mut f: F) -> ControlFlow<E>
+pub fn visit_relations<V, E, F>(v: &V, mut f: F) -> ControlFlow<E>
 where
     V: Visit,
     F: FnMut(&ObjectName) -> ControlFlow<E>,
@@ -193,7 +193,7 @@ where
 }
 
 /// sqlparser's `visit_expressions`: `f` sees each expression before its children, until it breaks.
-pub(crate) fn visit_expressions<V, E, F>(v: &V, mut f: F) -> ControlFlow<E>
+pub fn visit_expressions<V, E, F>(v: &V, mut f: F) -> ControlFlow<E>
 where
     V: Visit,
     F: FnMut(&Expr) -> ControlFlow<E>,
@@ -202,7 +202,7 @@ where
 }
 
 /// sqlparser's `visit_expressions_mut`: `f` may change each expression, after its children, until it breaks.
-pub(crate) fn visit_expressions_mut<V, E, F>(v: &mut V, mut f: F) -> ControlFlow<E>
+pub fn visit_expressions_mut<V, E, F>(v: &mut V, mut f: F) -> ControlFlow<E>
 where
     V: VisitMut,
     F: FnMut(&mut Expr) -> ControlFlow<E>,

@@ -1081,11 +1081,13 @@ def _parses(src):
 def _module_of(f, lambda_name="udf"):
     """A function written in a notebook (or a file) as a module the node can run: the imports,
     helper functions and constants it uses from where it is defined, then its own source (a lambda
-    as a def called `lambda_name`). Anything else it uses from there — a DataFrame, an open file, a
-    connection — is refused, with the fix."""
+    as a def called `lambda_name`). A class (a table function's) goes the same way, its methods' imports,
+    helpers and constants with its own source, but not `analyze`, which runs here. Anything else it uses
+    from there — a DataFrame, an open file, a connection — is refused, with the fix."""
     import ast
     import builtins
     import inspect
+    import linecache
     import textwrap
     import types
     imports, consts, sources, done = [], [], [], set()
@@ -1104,7 +1106,9 @@ def _module_of(f, lambda_name="udf"):
                 names |= used(c)
         return names
 
-    def visit(fn):
+    def visit(fn, own=True):
+        if inspect.isclass(fn):
+            return visit_class(fn)
         if fn.__closure__:
             free = ", ".join(fn.__code__.co_freevars)
             raise TypeError(f"{fn.__name__} uses {free} from the function it is defined in, which can't go with it to the node: define it at the top level, and pass {free} as an argument")
@@ -1139,7 +1143,23 @@ def _module_of(f, lambda_name="udf"):
             elif name not in vars(builtins):
                 raise TypeError(f"{fn.__name__} uses {name}, a {type(v).__name__} from where it is defined, which can't go with it to the node: "
                                 f"pass it as an argument, or keep it in a table and read it there")
-        sources.append("\n".join(src.splitlines()[node.lineno - 1:]))  # (without its decorators)
+        if own:
+            sources.append("\n".join(src.splitlines()[node.lineno - 1:]))  # (without its decorators)
+
+    def visit_class(cls):
+        done.add(cls.__name__)  # (a method that names its class doesn't add it again)
+        fns = [getattr(m, "__func__", m) for m in vars(cls).values()]  # (a staticmethod's or classmethod's function)
+        fns = [m for m in fns if inspect.isfunction(m)]
+        for m in fns:
+            if m.__name__ != "analyze":
+                visit(m, own=False)
+        # (inspect finds a class in a file only, not one a notebook's cell or a doctest made: its ClassDef is read from the
+        # file of one of its methods, the one that holds that method's first line, without its decorators)
+        code = fns[0].__code__
+        lines = linecache.getlines(code.co_filename)
+        node = next(n for n in ast.walk(ast.parse("".join(lines))) if isinstance(n, ast.ClassDef) and n.name == cls.__name__
+                    and n.lineno <= code.co_firstlineno <= n.end_lineno)
+        sources.append(textwrap.dedent("".join(lines[node.lineno - 1:node.end_lineno])))
 
     visit(f)
     head = "from __future__ import annotations  # (its annotations stay text: what they name needn't come along)\n"

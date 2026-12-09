@@ -44,6 +44,33 @@ import argparse, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src")
+BASE_SRC = os.path.join(HERE, "..", "base", "src")  # (the base floor's crate: its files are the floor's, named as before)
+# The files of base/src (its lib.rs only declares modules): a file's name is its rel, as in src/, and shown() says where it is.
+BASE_NAMES = {f for f in os.listdir(BASE_SRC) if f.endswith(".rs") and f != "lib.rs"}
+
+
+def walk_src():
+    """os.walk over src/ and then base/src/, as one tree of files: (dir, dirs, files)."""
+    for top in (SRC, BASE_SRC):
+        for base, dirs, files in os.walk(top):
+            # (built_tests.rs is the base floor's tests that read the whole build: `#[cfg(test)] mod built_tests` in lib.rs)
+            yield base, dirs, [f for f in files if not (top == BASE_SRC and f == "lib.rs") and not (top == SRC and f == "built_tests.rs")]
+
+
+def rel_of(path):
+    """A file's name under its root (src/ or base/src/), with / for the separator."""
+    root = BASE_SRC if os.path.abspath(path).startswith(os.path.abspath(BASE_SRC) + os.sep) else SRC
+    return os.path.relpath(path, root).replace(os.sep, "/")
+
+
+def path_of(rel):
+    """Where a rel's file is: base/src's for a base file, src/'s otherwise."""
+    return os.path.join(BASE_SRC if rel in BASE_NAMES else SRC, rel)
+
+
+def shown(rel):
+    """A file's path from the checkout, for a message."""
+    return ("base/src/" if rel in BASE_NAMES else "src/") + rel
 
 # What outlives a node, by `file:NAME`, each with its reason. One by one, never a pattern (a name
 # twice in one file is one entry for both).
@@ -213,11 +240,12 @@ STD_CLOCK = re.compile(r"\bstd::time::(?:Instant|SystemTime)\b|\bstd::time::\{[^
 
 
 def tests_cut(text):
-    """The source with each `#[cfg(test)]` (or `#[cfg(all(test, …))]`) item blanked (lines kept, so line numbers hold)."""
+    """The source with each `#[cfg(test)]` (or `#[cfg(any(test, feature = "testing"))]`, or `#[cfg(all(test, …))]`) item blanked (lines kept, so line numbers hold)."""
     lines = text.split("\n")
     out, i = [], 0
     while i < len(lines):
-        if lines[i].strip() == "#[cfg(test)]" or lines[i].strip().startswith("#[cfg(all(test, "):
+        # (base's test-only items: `cfg(any(test, feature = "testing"))`, the root crate's tests' cfg(test) there)
+        if lines[i].strip() in ("#[cfg(test)]", '#[cfg(any(test, feature = "testing"))]') or lines[i].strip().startswith("#[cfg(all(test, "):
             depth, seen, j = 0, False, i
             while j < len(lines):
                 depth += lines[j].count("{") - lines[j].count("}")
@@ -263,13 +291,13 @@ def type_of(text, start):
 def statics():
     """Every static outside tests: (file, line, name, type, how it is declared, its value's text)."""
     found = []
-    for base, _, files in os.walk(SRC):
+    for base, _, files in walk_src():
         for f in sorted(files):
             if not f.endswith(".rs"):
                 continue
             path = os.path.join(base, f)
             text = tests_cut(open(path, encoding="utf-8").read())
-            rel = os.path.relpath(path, SRC).replace(os.sep, "/")
+            rel = rel_of(path).replace(os.sep, "/")
             locals_ = [(m.start(), m.end()) for m in re.finditer(r"task_local!\s*\{[^}]*\}", text)]
             named = aliases(text)
             for m in STATIC.finditer(text):
@@ -309,19 +337,19 @@ def verdict(rel, name, ty, how, value):
 def leaks():
     """Tasks started where `Node::stop` can't end them, and the environment set by a node."""
     bad = []
-    for base, _, files in os.walk(SRC):
+    for base, _, files in walk_src():
         for f in sorted(files):
             if not f.endswith(".rs") or f == "spawns.rs":
                 continue
             path = os.path.join(base, f)
             text = tests_cut(open(path, encoding="utf-8").read())
-            rel = os.path.relpath(path, SRC).replace(os.sep, "/")
+            rel = rel_of(path).replace(os.sep, "/")
             for n, line in enumerate(text.split("\n"), 1):
                 code = line.split("//", 1)[0]
                 if SPAWN.search(code):
-                    bad.append(f"src/{rel}:{n}: a task Node::stop can't end: start it on the node's list (node.tasks.spawn_node, or spawn_as for a request's work), or on a state's crate::spawns::Loops for a loop that serves that state")
+                    bad.append(f"{shown(rel)}:{n}: a task Node::stop can't end: start it on the node's list (node.tasks.spawn_node, or spawn_as for a request's work), or on a state's crate::spawns::Loops for a loop that serves that state")
                 if "set_var(" in code:
-                    bad.append(f"src/{rel}:{n}: the environment is the process's, not the node's: give a setting with crate::env::give, keep a node's state in its lake or its NodeState, or pass a child process its environment with Command::env")
+                    bad.append(f"{shown(rel)}:{n}: the environment is the process's, not the node's: give a setting with crate::env::give, keep a node's state in its lake or its NodeState, or pass a child process its environment with Command::env")
     return bad
 
 
@@ -344,41 +372,41 @@ def untabled(text):
 def settings():
     """Settings read past `env.rs`, names no settings table lists, and names a table lists that nothing reads."""
     sources, names, read, bad = {}, {}, set(), []
-    for base, _, files in os.walk(SRC):
+    for base, _, files in walk_src():
         for f in sorted(files):
             if f.endswith(".rs"):
                 path = os.path.join(base, f)
                 sources[path] = tests_cut(open(path, encoding="utf-8").read())
                 for a, b in tables(sources[path]):
                     for name in re.findall(r'\(\s*"(PONDRA_[A-Z0-9_]+)"\s*,', sources[path][a:b]):
-                        names[name] = os.path.relpath(path, SRC).replace(os.sep, "/")
+                        names[name] = rel_of(path).replace(os.sep, "/")
     named = {c: v for text in sources.values() for c, v in CONST.findall(text)}  # (constants that are a setting's name)
-    for base, _, files in os.walk(SRC):
+    for base, _, files in walk_src():
         for f in sorted(files):
-            if not f.endswith(".rs") or (base == SRC and f in ("env.rs", "settings.rs")):
+            if not f.endswith(".rs") or (base == BASE_SRC and f in ("env.rs", "settings.rs")):
                 continue
             path = os.path.join(base, f)
-            rel = os.path.relpath(path, SRC).replace(os.sep, "/")
+            rel = rel_of(path).replace(os.sep, "/")
             for n, line in enumerate(untabled(sources[path]).split("\n"), 1):
                 code = line.split("//", 1)[0]
                 if READ.search(code) or any(c in named for c in READ_BY.findall(code)):
-                    bad.append(f"src/{rel}:{n}: a setting read past env.rs: read it with crate::env::value (or text, get, os, parse, secs, flag, is_set)")
+                    bad.append(f"{shown(rel)}:{n}: a setting read past env.rs: read it with crate::env::value (or text, get, os, parse, secs, flag, is_set)")
                 for name in NAME.findall(line):
                     read.add(name)
                     if name not in names and f not in NOT_READ:
-                        bad.append(f"src/{rel}:{n}: {name} isn't in a settings table: add it to settings.rs's CORE, or its extension's SETTINGS, with who it is for and its kind (or the file to NOT_READ in tools/per_node_check.py with why)")
+                        bad.append(f"{shown(rel)}:{n}: {name} isn't in a settings table: add it to settings.rs's CORE, or its extension's SETTINGS, with who it is for and its kind (or the file to NOT_READ in tools/per_node_check.py with why)")
     # (a rule env.rs keeps itself, the same in every form, reads its setting too, as does a default the table works out)
-    read |= set(NAME.findall(untabled(sources[os.path.join(SRC, "env.rs")] + sources[os.path.join(SRC, "settings.rs")])))
-    return bad + [f"src/{names[name]}: its settings table lists {name}, which nothing reads: take it out" for name in sorted(set(names) - read)]
+    read |= set(NAME.findall(untabled(sources[os.path.join(BASE_SRC, "env.rs")] + sources[os.path.join(BASE_SRC, "settings.rs")])))
+    return bad + [f"{shown(names[name])}: its settings table lists {name}, which nothing reads: take it out" for name in sorted(set(names) - read)]
 
 
 def clocks():
     """Every module reads the time through crate::clock: a std, datafusion, chrono or web_time clock fails (CLOCKS names a file that may)."""
     sources = {}
-    for base, _, files in os.walk(SRC):
+    for base, _, files in walk_src():
         for f in sorted(files):
             if f.endswith(".rs"):
-                rel = os.path.relpath(os.path.join(base, f), SRC).replace(os.sep, "/")
+                rel = rel_of(os.path.join(base, f)).replace(os.sep, "/")
                 sources[rel] = open(os.path.join(base, f), encoding="utf-8").read()
     bad = []
     for rel, text in sorted(sources.items()):
@@ -386,7 +414,7 @@ def clocks():
             continue
         for n, line in enumerate(tests_cut(text).split("\n"), 1):
             if STD_CLOCK.search(line.split("//", 1)[0]):
-                bad.append(f"src/{rel}:{n}: read the time through crate::clock (its Instant, which a test's paused time moves, or wall_us / wall_ms) (or add the file to CLOCKS in tools/per_node_check.py with why)")
+                bad.append(f"{shown(rel)}:{n}: read the time through crate::clock (its Instant, which a test's paused time moves, or wall_us / wall_ms) (or add the file to CLOCKS in tools/per_node_check.py with why)")
     return bad
 
 
@@ -401,12 +429,12 @@ WALK_WHY = "walk the SQL tree through crate::walk (one compiled walk; sqlparser'
 def walks():
     """Walks of the SQL tree outside src/walk.rs: a `use` of Visit or VisitMut, or a free walk not through `walk::`."""
     bad = []
-    for base, _, files in os.walk(SRC):
+    for base, _, files in walk_src():
         for f in sorted(files):
             if not f.endswith(".rs"):
                 continue
             path = os.path.join(base, f)
-            rel = os.path.relpath(path, SRC).replace(os.sep, "/")
+            rel = rel_of(path).replace(os.sep, "/")
             if rel == "walk.rs":
                 continue
             text = open(path, encoding="utf-8").read()
@@ -414,11 +442,11 @@ def walks():
                 trait = WALK_TRAIT.search(m.group(0))
                 if trait:
                     line = text.count("\n", 0, m.start() + trait.start()) + 1
-                    bad.append(f"src/{rel}:{line}: {WALK_WHY}")
+                    bad.append(f"{shown(rel)}:{line}: {WALK_WHY}")
             for m in WALK_CALL.finditer(text):
                 if not m.group(1).endswith("walk::"):
                     line = text.count("\n", 0, m.start(2)) + 1
-                    bad.append(f"src/{rel}:{line}: {WALK_WHY}")
+                    bad.append(f"{shown(rel)}:{line}: {WALK_WHY}")
     return bad
 
 
@@ -428,18 +456,18 @@ DIALED = re.compile(r"(?<!fn )(?<![\w:])http\((?:&|node\b)|\bdial::http\(")
 def dialed():
     """A call between members around the node's dial: the nodes' HTTP client used outside `dial::send_call`."""
     bad = []
-    for base, _, files in os.walk(SRC):
+    for base, _, files in walk_src():
         for f in sorted(files):
             if not f.endswith(".rs"):
                 continue
             path = os.path.join(base, f)
-            rel = os.path.relpath(path, SRC).replace(os.sep, "/")
+            rel = rel_of(path).replace(os.sep, "/")
             text = tests_cut(open(path, encoding="utf-8").read())
             # (dial.rs's own `send_call`, the `Http` dial, is the one place that sends with it)
             allowed = range(*span(text, "async fn send_call(")) if rel == "dial.rs" else range(0)
             for n, line in enumerate(text.split("\n"), 1):
                 if DIALED.search(line.split("//", 1)[0]) and n not in allowed:
-                    bad.append(f"src/{rel}:{n}: a call between members goes through the node's dial (crate::dial::call), not the nodes' HTTP client: the sim's members reach each other only by their dial")
+                    bad.append(f"{shown(rel)}:{n}: a call between members goes through the node's dial (crate::dial::call), not the nodes' HTTP client: the sim's members reach each other only by their dial")
     return bad
 
 
@@ -461,10 +489,10 @@ def poisoned(found):
     for rel, line, name, ty, how, value in found:
         if how != "static" or f"{rel.rsplit('/', 1)[-1]}:{name}" not in PROCESS or not re.search(r"(?<!tokio::sync::)\b(Mutex|RwLock)<", ty):
             continue
-        text = tests_cut(open(os.path.join(SRC, rel), encoding="utf-8").read())
+        text = tests_cut(open(path_of(rel), encoding="utf-8").read())
         for m in re.finditer(rf"\b{name}\s*\.\s*(?:lock|read|write)\(\)\s*\.\s*unwrap\(\)", text):
             n = text.count("\n", 0, m.start()) + 1
-            bad.append(f"src/{rel}:{n}: {name} is the process's and may be poisoned by a restart in place: read it with .unwrap_or_else(PoisonError::into_inner)")
+            bad.append(f"{shown(rel)}:{n}: {name} is the process's and may be poisoned by a restart in place: read it with .unwrap_or_else(PoisonError::into_inner)")
     return bad
 
 
@@ -478,9 +506,9 @@ def main():
         keys.add(f"{rel.rsplit('/', 1)[-1]}:{name}")
         ok, why = verdict(rel, name, ty, how, value)
         if args.list:
-            print(f"{'ok  ' if ok else 'FAIL'} src/{rel}:{line} {name}: {ty}  ({ok or why})")
+            print(f"{'ok  ' if ok else 'FAIL'} {shown(rel)}:{line} {name}: {ty}  ({ok or why})")
         if not ok:
-            bad.append(f"src/{rel}:{line} {name} ({ty}): {why}")
+            bad.append(f"{shown(rel)}:{line} {name} ({ty}): {why}")
     stale = sorted(k for k in PROCESS if k not in keys)
     more = [f"PROCESS names {k}, which src/ no longer has: take it out" for k in stale] + leaks() + settings() + clocks() + poisoned(found) + walks() + dialed()
     bad += more

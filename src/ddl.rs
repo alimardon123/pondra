@@ -2821,15 +2821,20 @@ async fn kind_of(lake: &Lake, name: Option<&str>, space: Space) -> Result<Option
     Ok(None)
 }
 
-/// `pondra.depends`, as it is now (when `text` names it): the edges `edges` gives, each as `kind_of` names it, and only those
-/// `scope` may see (`depends_seen`).
-pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
-    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
-    use datafusion::datasource::MemTable;
-    if !crate::find::names(text, "pondra", "depends") {
-        return Ok(vec![]);
-    }
-    let mut rows: Vec<[Option<String>; 5]> = vec![];
+/// An edge as `pondra.depends` shows it (`seen_edges`): `name` (of `kind`, where this lake has one) read by `reader`, an
+/// entry of `reader_kind`, as `how`.
+pub(crate) struct SeenEdge {
+    pub(crate) name: Option<String>,
+    pub(crate) kind: Option<&'static str>,
+    pub(crate) reader: String,
+    pub(crate) reader_kind: &'static str,
+    pub(crate) how: String,
+}
+
+/// The edges `edges` gives, each as `kind_of` names it, and only those `scope` may see (`depends_seen`): `pondra.depends`' rows,
+/// and the catalog's part of `pondra.lineage` (`lineage.rs`).
+pub(crate) async fn seen_edges(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<SeenEdge>> {
+    let mut rows = vec![];
     let mut kinds: std::collections::HashMap<(Option<String>, Space), Option<&'static str>> = std::collections::HashMap::new(); // (a name read by many: looked up once)
     for e in edges(lake).await? {
         let Some((reader_kind, reader)) = READER_LABELS.iter().copied().find(|(p, _)| e.entry.starts_with(*p)).map(|(p, what)| (what, &e.entry[p.len()..])) else { continue };
@@ -2844,8 +2849,19 @@ pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scop
         if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) {
             continue;
         }
-        rows.push([e.name, kind.map(str::to_string), Some(reader.to_string()), Some(reader_kind.to_string()), Some(e.how)]);
+        rows.push(SeenEdge { name: e.name, kind, reader: reader.to_string(), reader_kind, how: e.how });
     }
+    Ok(rows)
+}
+
+/// `pondra.depends`, as it is now (when `text` names it): the edges `seen_edges` gives.
+pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
+    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+    use datafusion::datasource::MemTable;
+    if !crate::find::names(text, "pondra", "depends") {
+        return Ok(vec![]);
+    }
+    let rows: Vec<[Option<String>; 5]> = seen_edges(lake, scope).await?.into_iter().map(|e| [e.name, e.kind.map(str::to_string), Some(e.reader), Some(e.reader_kind.to_string()), Some(e.how)]).collect();
     let col = |i: usize| Arc::new(rows.iter().map(|r| r[i].clone()).collect::<StringArray>()) as ArrayRef;
     let batch = RecordBatch::try_from_iter(["name", "kind", "reader", "reader_kind", "how"].into_iter().enumerate().map(|(i, n)| (n.to_string(), col(i))))?;
     let table: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?);
@@ -2859,13 +2875,7 @@ pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scop
 /// tables to the lake's admin; an index is its table's, which the name is).
 fn depends_seen(lake: &Lake, scope: &crate::rights::Scope, name: Option<&str>, kind: Option<&str>, reader: &str, reader_kind: &str) -> bool {
     use crate::rights::Object;
-    let name_seen = match (name, kind) {
-        (None, _) | (Some(_), Some("function" | "task")) => true,
-        (Some(n), _) => match local_in(&lake_name(lake), n) {
-            Some(local) => scope.sees(Object::Table(&local)),
-            None => scope.sees_named(n),
-        },
-    };
+    let name_seen = name.is_none_or(|n| seen_by(lake, scope, n, kind));
     let reader_seen = match reader_kind {
         "view" | "materialized view" | "table" => scope.sees(Object::Table(reader)),
         "share" => scope.sees(Object::Lake),
@@ -2873,6 +2883,21 @@ fn depends_seen(lake: &Lake, scope: &crate::rights::Scope, name: Option<&str>, k
     };
     name_seen && reader_seen
 }
+
+/// Does `scope` see `name`, an object of `kind` (`relation_kind`), as `pondra.depends` shows an edge's end (`depends_seen`)?
+pub(crate) fn seen_by(lake: &Lake, scope: &crate::rights::Scope, name: &str, kind: Option<&str>) -> bool {
+    match kind {
+        Some("function" | "task") => true,
+        _ => match local_in(&lake_name(lake), name) {
+            Some(local) => scope.sees(crate::rights::Object::Table(&local)),
+            None => scope.sees_named(name),
+        },
+    }
+}
+
+/// What relation `name` (a stored name) is in this lake, as `pondra.depends`' `kind` says: a materialized view, table, view or
+/// function, or none.
+pub(crate) async fn relation_kind(lake: &Lake, name: &str) -> Result<Option<&'static str>> { kind_of(lake, Some(name), Space::Relation).await }
 
 /// Why a column that isn't held as `t` (uuid, json or jsonb) can't become one: its rows were never
 /// checked as `t`. A uuid's words are as they were; JSON's name the type.
@@ -4420,7 +4445,7 @@ mod tests {
         let fill = made.fill.clone().map(|f| crate::views::Fill { upto: Some(0), ..f }); // (as the sequencer sets it: `views::bound`)
         lake.cat.commit(vec![(crate::views::view_key("v"), json(&crate::views::View { fill, ..made }))], &[]).await?;
         let mover = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
-        let at_a_door = crate::auth::Principal { name: "mover".into(), role: crate::auth::Role::Read, scope: mover.clone(), door: "test", from: None, operator: false, epoch: 0, until: None, reads: false };
+        let at_a_door = crate::auth::Principal { name: "mover".into(), role: crate::auth::Role::Read, scope: mover.clone(), door: "test", from: None, operator: false, epoch: 0, until: None, reads: false, provider: None };
         let stmt = crate::write::parse("ALTER TABLE t ALTER COLUMN b FIRST").expect("an ALTER");
         let refused = crate::auth::WHO.scope(at_a_door.clone(), async { crate::rights::may_run(crate::auth::Role::Read, &stmt) }).await.expect_err("a SELECT-only mover is refused at a door");
         assert!(refused.to_string().contains("it needs an admin token, or a superuser"), "{refused}");

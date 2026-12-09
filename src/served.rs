@@ -83,6 +83,15 @@ pub fn files_door(store: Store) -> Router {
     door(store).layer(middleware::from_fn_with_state(turns, lake_files_only))
 }
 
+/// The page's store door on every node's port: `/store`, a page's reads of the lake's files and log and its staged
+/// creates (`files_door`; an admin's sign-in, `Auth::needed`), added to the node's routes by the store itself
+/// (`statement::Routes`), so the HTTP door names nothing of it (step 13-10).
+pub static PAGE_STORE: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "page store",
+    requires: &[],
+    register: |r| r.section_mut::<crate::statement::Routes>().add("page store", |app| Router::new().nest_service("/store", files_door(app.lake.store.clone()))),
+};
+
 /// Passes a page's request only when it reads one of the lake's files (GET or HEAD of an object), lists one of its
 /// folders, or creates a file of its own staged rows (`auth::page_creates`: a PUT with `If-None-Match: *`, which the store
 /// refuses when it is there). A create takes one of the `turns`, and waits `STAGE_WAIT` for it at most (503 past that: a

@@ -406,6 +406,31 @@ impl Ddl {
         Ok(fields)
     }
 
+    /// A whole schema as `from_json` takes it: a MAP<K, V> or an ARRAY<T>, or else a struct's fields (or STRUCT<…>). A MAP's
+    /// key is typed as any other (the caller refuses a key that isn't STRING); a MAP inside is refused as `data_type` refuses it.
+    pub(super) fn top(text: &str) -> Fallible<DataType> {
+        let mut p = Ddl { toks: ddl_tokens(text)?, at: 0, depth: 0 };
+        let opens = |p: &Ddl, w: &str| matches!(p.toks.get(p.at), Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w)) && p.toks.get(p.at + 1) == Some(&Tok::Sym('<'));
+        let t = if opens(&p, "map") {
+            p.next();
+            p.expect('<')?;
+            let key = p.data_type()?;
+            p.expect(',')?;
+            let value = p.data_type()?;
+            p.expect('>')?;
+            let entry = Field::new("entries", DataType::Struct(vec![Field::new("key", key, false), Field::new("value", value, true)].into()), false);
+            DataType::Map(Arc::new(entry), false)
+        } else if opens(&p, "array") {
+            p.data_type()?
+        } else {
+            return Ok(DataType::Struct(Self::parse(text)?));
+        };
+        if p.at < p.toks.len() {
+            return Err(format!("the schema goes on past its end: {text}"));
+        }
+        Ok(t)
+    }
+
     fn next(&mut self) -> Option<Tok> {
         let t = self.toks.get(self.at).cloned();
         self.at += 1;

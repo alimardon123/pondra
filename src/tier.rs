@@ -2034,11 +2034,18 @@ impl<'a> Putting<'a> {
 impl Drop for Putting<'_> {
     fn drop(&mut self) {
         let gone: Vec<(String, u64)> = std::mem::take(&mut *self.files.lock().unwrap()).into_iter().map(|f| (f.path, f.bytes)).collect();
-        if !gone.is_empty() {
-            self.lake.hot().forget(&gone);
-            self.lake.delete_later(gone.into_iter().map(|(p, _)| p).collect());
-        }
+        let_files_go(self.lake, gone);
     }
+}
+
+/// Lets go of files no commit names (a write that failed, a file a bulk write's check rewrote): the hot cache forgets them, and
+/// the sweep deletes them later. `files`: each one's path and bytes.
+pub(crate) fn let_files_go(lake: &Lake, files: Vec<(String, u64)>) {
+    if files.is_empty() {
+        return;
+    }
+    lake.hot().forget(&files);
+    lake.delete_later(files.into_iter().map(|(p, _)| p).collect());
 }
 
 /// `batches` with each column of a type whose storage isn't its text marked as that type (`column_types::parsing`), so
