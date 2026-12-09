@@ -326,11 +326,18 @@ pub fn mark_every(tasks: &crate::spawns::Tasks, store: Store, n: u64) -> tokio::
     })
 }
 
+pub const BELL: &str = "inbox/bell";
+
+/// Ring the bell (`id`, the body, tells one ring from the next): did it ring? R2 takes one write a second to a key: a
+/// ring refused (429) means another just rang, so a request in the inbox is answered (and the leader looks every 30 s
+/// anyway: C5); but the leader may hear nothing new, so no writer waits for its answer to this one (`terms::Ear`).
+pub async fn ring(store: &Store, id: &str) -> bool { store.put(&Path::from(BELL), id.as_bytes().to_vec().into()).await.is_ok() }
+
 /// A claimer's ear: has the inbox's bell rung since the last look (`heard`)? One HEAD a second, a cheap request class
 /// on S3 and R2, and its own turns of the bucket (`budget::urgent`), so a node busy with a scan still hears it. A first
 /// look counts as a ring: one may have come while the claimer started, and the writer that rang waits for its mark.
 pub(crate) async fn listen(store: &Store, heard: &mut Option<Option<(chrono::DateTime<chrono::Utc>, Option<String>)>>) -> bool {
-    let bell = store.head(&Path::from(crate::inbox::BELL)).await.ok().map(|m| (m.last_modified, m.e_tag));
+    let bell = store.head(&Path::from(BELL)).await.ok().map(|m| (m.last_modified, m.e_tag));
     heard.replace(bell.clone()) != Some(bell)
 }
 
@@ -380,7 +387,7 @@ impl Ear {
         if watch.is_none() && how != Ring::Always {
             return None;
         }
-        let rung = crate::inbox::ring(store, id).await;
+        let rung = ring(store, id).await;
         let (key, mark, before) = watch.filter(|_| rung)?;
         Some(Ear { key, mark, before, rang: tokio::time::Instant::now() })
     }
@@ -649,7 +656,7 @@ mod tests {
     }
 
     /// The bell's last ring (its body), if it rang.
-    async fn bell(store: &Store) -> Option<bytes::Bytes> { Some(store.get(&Path::from(crate::inbox::BELL)).await.ok()?.bytes().await.unwrap()) }
+    async fn bell(store: &Store) -> Option<bytes::Bytes> { Some(store.get(&Path::from(BELL)).await.ok()?.bytes().await.unwrap()) }
 
     #[test]
     fn a_replicating_node_s_silence_isnt_its_end() {

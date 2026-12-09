@@ -342,6 +342,16 @@ mod tests {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
     }
 
+    /// The catalog's SHA-256 (`text::sha256`, base's) is this module's, on a few inputs.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn the_text_sha256_is_the_crypto_one() {
+        let datas: [&[u8]; 4] = [b"", b"abc", &[7; 65], &[0xa5; 300]];
+        for data in datas {
+            assert_eq!(crate::text::sha256(data), crate::crypto::sha256(data));
+        }
+    }
+
     #[test]
     fn page_digests_macs_and_compare_match_the_node() {
         let datas: [&[u8]; 5] = [b"", b"abc", &[7; 65], &[1; 127], &[0xa5; 300]];
