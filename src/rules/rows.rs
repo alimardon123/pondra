@@ -223,9 +223,10 @@ mod tests {
                 })
                 .fold(f64::MAX, f64::min)
         };
-        let helpers: [(&str, fn(&TableMeta) -> usize); 2] = [
+        let helpers: [(&str, fn(&TableMeta) -> usize); 3] = [
             ("types::shown(), each column", |m| m.list().columns.iter().filter_map(|c| m.col(c.stored_name())).map(|c| crate::types::shown(c).len()).sum()),
             ("default_sql(), each column", |m| m.live().filter_map(|(_, n, _)| default_sql(m, n)).count()),
+            ("table_sql()", |m| crate::objects::table_sql("t", m).len()),
         ];
         let (wide, small) = (json(&wide_entry().as_list()), small_entries().iter().map(|m| json(&m.clone().as_list())).collect::<Vec<_>>());
         for (what, raws, rounds) in [("wide", vec![wide], 2000), ("small", small, 20)] {

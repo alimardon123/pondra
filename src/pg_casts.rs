@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-pub(crate) fn quoted(labels: &[String]) -> String { labels.iter().map(|l| format!("'{}'", l.replace('\'', "''"))).collect::<Vec<_>>().join(", ") }
+pub(crate) use crate::table_record::quoted;
 
 /// Any spelling of a uuid Postgres takes (upper case, braces, no hyphens), written the one way;
 /// refused as Postgres refuses it (22P02).
