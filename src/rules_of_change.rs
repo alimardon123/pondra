@@ -27,6 +27,11 @@ pub enum Rule {
     Join,
     /// By key: the keys a change touches worked out again (a window, an aggregate that needs every row of its group).
     ByKey,
+    /// First rows (`top.rs`): each key's first n, or the first n of all, kept from the change while rows are only added; a
+    /// delete or an update works the keys it touches out again, or the whole query. A node's rule only: the ORDER BY and
+    /// LIMIT, or the ranking window, of a view `way` finds keeps first rows (`topped`, why `Top::said`); such a view's own
+    /// rule is ByKey or Whole.
+    Top,
     /// Whole: the query run again (ORDER BY, LIMIT, a subquery, DISTINCT ON).
     Whole,
 }
@@ -162,8 +167,7 @@ static AGGREGATES: &[AggregateRule] = &[
 
 /// Each node of `plan`, top down, subqueries included (`apply_with_subqueries`, as `across` walks), with its rule; `of`
 /// is the view's source, which `Node::reads` marks.
-fn walk(plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
-    let rules = crate::registry::get().section::<ChangeRules>();
+fn walk(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
     let mut nodes = vec![];
     let _ = plan.apply_with_subqueries(|n| {
         nodes.push(ruled(n, rules, of));
@@ -179,7 +183,7 @@ pub struct Node {
     pub kind: String,
     pub rule: Rule,
     /// Why its rule isn't its kind's, in today's words: an aggregate that needs every row ("median() needs every row
-    /// of a group").
+    /// of a group"), or first rows kept from the change (`Top::said`).
     pub why: Option<String>,
     /// How a reason names it: its entry's `words`, or its kind when it has none.
     pub words: String,
@@ -200,9 +204,9 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
 }
 
 /// What makes a view look across rows of its source `of` that each write's rows alone can't answer (`chosen` asks
-/// this): reading it twice, or below the view's own GROUP BY if it has one, the first node that reads it and
+/// this): reading it twice, or below the view's own GROUP BY if it has one (`views::top_aggregate`), the first node that reads it and
 /// whose rule isn't row by row or the join's ("a window function over o looks across its rows").
-pub fn across(plan: &LogicalPlan, of: &TableReference) -> Option<String> {
+pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Option<String> {
     let mut scans = 0;
     let _ = plan.apply_with_subqueries(|n| {
         scans += matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(of)) as usize;
@@ -211,7 +215,7 @@ pub fn across(plan: &LogicalPlan, of: &TableReference) -> Option<String> {
     if scans > 1 {
         return Some(format!("it reads {of} twice"));
     }
-    walk(own_group_by(plan).unwrap_or(plan), of).into_iter().find(|n| n.reads && !matches!(n.rule, Rule::OnChange | Rule::Join)).map(|n| format!("{} over {of} looks across its rows", n.words))
+    walk(rules, crate::views::top_aggregate(plan).map_or(plan, |a| a.inputs()[0]), of).into_iter().find(|n| n.reads && !matches!(n.rule, Rule::OnChange | Rule::Join)).map(|n| format!("{} over {of} looks across its rows", n.words))
 }
 
 /// Does `n` read table `of`: a scan of it, `n` or under it, subqueries included (`across`' test)?
@@ -222,16 +226,6 @@ fn reads(n: &LogicalPlan, of: &TableReference) -> bool {
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
-}
-
-/// The rows under the view's own GROUP BY (under its SELECT, HAVING, ORDER BY and LIMIT); None without one
-/// (`across`' `below`).
-fn own_group_by(p: &LogicalPlan) -> Option<&LogicalPlan> {
-    match p {
-        LogicalPlan::Aggregate(a) => Some(&a.input),
-        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => own_group_by(p.inputs()[0]),
-        _ => None,
-    }
 }
 
 /// A node's kind, as the section names it: an extension's node by its own name.
@@ -304,10 +298,11 @@ pub enum Step {
 /// How a view is kept (`way`): its plan's nodes with their rules, and the view's.
 #[derive(Debug)]
 pub struct Way {
-    /// Each node of the plan its table keeps (its partial query's, when reads finish it), top down, subqueries included.
+    /// Each node of the plan its table keeps (its partial query's, when reads finish it), top down, subqueries included; a
+    /// first-rows view's ORDER BY and LIMIT, or ranking window, Top.
     #[cfg_attr(not(test), allow(dead_code))] // (G1f prints the nodes: EXPLAIN and pondra.flows)
     pub nodes: Vec<Node>,
-    /// The view's rule: OnChange or AddsUp (kept from each change, in its commit), ByKey or Whole (its query run again).
+    /// The view's rule: OnChange or AddsUp (kept from each change, in its commit), ByKey or Whole (its query run again); never Top, which is its nodes'.
     pub view: Rule,
     /// Why it runs its query again, as `pondra.flows.reason` says it (`Rerun::reason`); None when kept from each change.
     pub reason: Option<String>,
@@ -336,16 +331,30 @@ impl Way {
 /// its own GROUP BY that reads the source and isn't row by row, or the source read twice: by key, first rows (`top.rs`)
 /// or whole; a source kept by key whose replaced rows it can't take back: by key or whole; else kept from each change.
 pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
+    way_in(crate::registry::get().section::<ChangeRules>(), plan, source)
+}
+
+/// `way` by the rules in `rules` (the registry's, or a test's own: an extension's node with its entry or without).
+pub fn way_in(rules: &ChangeRules, plan: &LogicalPlan, source: &Source) -> Way {
     let kept = source.kept.as_ref().map_or(plan, |(k, _)| k);
     let of = crate::query::table_ref(&source.name);
-    let nodes = walk(kept, &of);
-    let (view, reason, step, cause) = chosen(plan, kept, source, &nodes, &of);
+    let mut nodes = walk(rules, kept, &of);
+    let (view, reason, step, cause) = chosen(rules, plan, kept, source, &mut nodes, &of);
     Way { nodes, view, reason, step, cause }
 }
 
+/// The nodes a view of first rows keeps from the change while rows are only added (`top.rs`): its ORDER BY and LIMIT, or
+/// its ranking window, over its source (on a plan `Top::of` takes, the only sort, limit or window nodes that read it).
+/// Their rule is Top, and their why `said` (`Top::said`).
+fn topped(nodes: &mut [Node], said: String) {
+    for n in nodes.iter_mut().filter(|n| n.reads && matches!(n.kind.as_str(), "sort" | "limit" | "window")) {
+        (n.rule, n.why) = (Rule::Top, Some(said.clone()));
+    }
+}
+
 /// `way`'s choice: the view's rule, why, the check that picked it and its words (made's checks, in made's order and words:
-/// made asks it).
-fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node], of: &TableReference) -> (Rule, Option<String>, Option<Step>, Option<String>) {
+/// made asks it); a first-rows view's nodes it marks Top (`topped`).
+fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &mut [Node], of: &TableReference) -> (Rule, Option<String>, Option<Step>, Option<String>) {
     let name = source.name.as_str();
     let src = &source.meta;
     let whole = |why: String, step: Step, cause: String| (Rule::Whole, Some(format!("{why}: the whole query is run again")), Some(step), Some(cause));
@@ -379,17 +388,23 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
         }
     };
     // (a query that looks across its source's rows, which each write's rows alone can't answer)
-    if let Some(what) = across(kept, of) {
+    if let Some(what) = across(rules, kept, of) {
         // (windows within keys it selects: only the keys a change touches; `fits` holds only for them here)
         // (first rows, each key's or of all: kept from the change while rows are only added, `top.rs`)
         let top = crate::top::Top::of(kept).filter(|_| crate::rerun::unfollow(src).is_none());
         return match crate::rerun::keys(kept) {
             Ok(keys) if fits => (Rule::ByKey, Some(match top.filter(|t| t.by == keys) {
-                Some(t) => format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; while rows are only added, {}", keys.join(", "), t.said()),
+                Some(t) => {
+                    topped(nodes, t.said());
+                    format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; while rows are only added, {}", keys.join(", "), t.said())
+                }
                 None => format!("{what}, each {}'s apart: the ones a change touches are worked out again", keys.join(", ")),
             }), Some(Step::Across), Some(what)),
             _ => match top.filter(|t| t.by.is_empty()) {
-                Some(t) => (Rule::Whole, Some(format!("{what}: the whole query is run again after a delete or an update; while rows are only added, {}", t.said())), Some(Step::Across), Some(what)),
+                Some(t) => {
+                    topped(nodes, t.said());
+                    (Rule::Whole, Some(format!("{what}: the whole query is run again after a delete or an update; while rows are only added, {}", t.said())), Some(Step::Across), Some(what))
+                }
                 None => whole(what.clone(), Step::Across, what),
             },
         };
@@ -488,6 +503,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use datafusion::prelude::SessionContext;
     use std::sync::Arc;
+    use crate::registry::BuiltIn;
 
     /// `sql`'s plan as a view's query is planned, over `o` (id, g, c, amount, ts) and `m` (g, who), both empty.
     async fn planned(sql: &str) -> datafusion::common::Result<LogicalPlan> {
@@ -500,9 +516,14 @@ mod tests {
         Ok(ctx.sql(sql).await?.into_unoptimized_plan())
     }
 
+    /// The registry's rules, as `way` reads them.
+    fn rules() -> &'static ChangeRules {
+        crate::registry::get().section::<ChangeRules>()
+    }
+
     /// Each node's (kind, rule, reads) as `walk` gives them, top down.
     fn shape(plan: &LogicalPlan, of: &TableReference) -> Vec<(String, Rule, bool)> {
-        walk(plan, of).into_iter().map(|n| (n.kind, n.rule, n.reads)).collect()
+        walk(rules(), plan, of).into_iter().map(|n| (n.kind, n.rule, n.reads)).collect()
     }
 
     #[tokio::test]
@@ -512,7 +533,7 @@ mod tests {
 
         let p = planned("SELECT g, median(amount) AS m FROM o WHERE amount > 0 GROUP BY g").await?;
         assert_eq!(shape(&p, &of), vec![s("projection", Rule::OnChange, true), s("aggregate", Rule::ByKey, true), s("filter", Rule::OnChange, true), s("scan", Rule::OnChange, true)]);
-        let agg = walk(&p, &of).into_iter().find(|n| n.kind == "aggregate").unwrap();
+        let agg = walk(rules(), &p, &of).into_iter().find(|n| n.kind == "aggregate").unwrap();
         assert_eq!(agg.why.as_deref(), Some("median() needs every row of a group"));
 
         let p = planned("SELECT id, sum(amount) OVER (PARTITION BY g) AS s FROM o ORDER BY id").await?;
@@ -528,11 +549,15 @@ mod tests {
 
         let p = planned("SELECT id, g FROM o DISTRIBUTE BY g").await?;
         assert_eq!(shape(&p, &of), vec![s("repartition", Rule::OnChange, true), s("projection", Rule::OnChange, true), s("scan", Rule::OnChange, true)]);
-        assert_eq!(across(&p, &of), None);
-        assert_eq!(across(&planned("SELECT id, sum(amount) OVER (PARTITION BY g) AS s FROM o").await?, &of), Some("a window function over o looks across its rows".to_string())); // (with its ORDER BY, the sort above it is named first, as made's check always did)
-        assert_eq!(across(&planned("SELECT id FROM o ORDER BY id LIMIT 3").await?, &of), Some("ORDER BY or LIMIT over o looks across its rows".to_string()));
-        assert_eq!(across(&planned("SELECT id FROM o WHERE amount > (SELECT avg(amount) FROM o)").await?, &of), Some("it reads o twice".to_string()));
-        assert_eq!(across(&planned("SELECT o.id, m.who FROM o JOIN m ON o.g = m.g").await?, &of), None);
+        assert_eq!(across(rules(), &p, &of), None);
+        assert_eq!(across(rules(), &planned("SELECT id, sum(amount) OVER (PARTITION BY g) AS s FROM o").await?, &of), Some("a window function over o looks across its rows".to_string())); // (with its ORDER BY, the sort above it is named first, as made's check always did)
+        assert_eq!(across(rules(), &planned("SELECT id FROM o ORDER BY id LIMIT 3").await?, &of), Some("ORDER BY or LIMIT over o looks across its rows".to_string()));
+        assert_eq!(across(rules(), &planned("SELECT id FROM o WHERE amount > (SELECT avg(amount) FROM o)").await?, &of), Some("it reads o twice".to_string()));
+        assert_eq!(across(rules(), &planned("SELECT o.id, m.who FROM o JOIN m ON o.g = m.g").await?, &of), None);
+        let p = planned("SELECT g FROM o UNION ALL SELECT g FROM m").await?; // (a view whose FROM is a UNION ALL is refused before planning, `query::first_table`, so the union's rule is pinned on the walk)
+        assert!(shape(&p, &of).contains(&s("union", Rule::OnChange, true)), "{:?}", shape(&p, &of));
+        assert!(shape(&p, &of).contains(&s("scan", Rule::OnChange, false)), "m's scan reads not o");
+        assert_eq!(across(rules(), &p, &of), None);
         Ok(())
     }
 
@@ -542,6 +567,63 @@ mod tests {
         rules.add_aggregate(&AggregateRule { name: "x", extension: "ext" });
         let err = rules.check(&Registry::build(&[])).unwrap_err();
         assert!(err.starts_with("x() from ext: a view's table can't merge an extension's aggregate yet"), "{err}");
+    }
+
+    #[test]
+    #[should_panic(expected = "the registry's change rules section: filter has two rules (engine and twice)")]
+    fn two_rules_for_one_kind_are_refused() {
+        let engine = BuiltIn { name: "engine", requires: &[], register };
+        let twice = BuiltIn { name: "twice", requires: &[], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "filter", rule: Rule::Whole, words: "WHERE", extension: "twice" }) };
+        Registry::build(&[&engine, &twice]);
+    }
+
+    /// A test extension's node over its input's rows (what it does with them is its own): `kind` names it "Doubled".
+    #[derive(Debug, Hash, PartialEq, Eq, PartialOrd)]
+    struct Doubled {
+        input: LogicalPlan,
+    }
+
+    impl datafusion::logical_expr::UserDefinedLogicalNodeCore for Doubled {
+        fn name(&self) -> &str {
+            "Doubled"
+        }
+        fn inputs(&self) -> Vec<&LogicalPlan> {
+            vec![&self.input]
+        }
+        fn schema(&self) -> &datafusion::common::DFSchemaRef {
+            self.input.schema()
+        }
+        fn expressions(&self) -> Vec<Expr> {
+            vec![]
+        }
+        fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "Doubled")
+        }
+        fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, mut inputs: Vec<LogicalPlan>) -> datafusion::common::Result<Self> {
+            Ok(Doubled { input: inputs.swap_remove(0) })
+        }
+    }
+
+    /// An extension's node brings its rule: with no entry it is run whole, named by its kind; with its entry (row by row)
+    /// its view is kept from each change. `views::alone` and `rerun::keys` don't read the table yet: such a view keeps no
+    /// row ids and a delete or an update of its source is refused (`views::unfollowable`) until they do.
+    #[tokio::test]
+    async fn an_extensions_node_brings_its_rule() -> datafusion::common::Result<()> {
+        let engine = BuiltIn { name: "engine", requires: &[], register };
+        let doubling = BuiltIn { name: "doubling", requires: &["engine"], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "Doubled", rule: Rule::OnChange, words: "doubled rows", extension: "doubling" }) };
+        let (bare, with) = (Registry::build(&[&engine]), Registry::build(&[&engine, &doubling]));
+        let plan = LogicalPlan::Extension(datafusion::logical_expr::Extension { node: Arc::new(Doubled { input: planned("SELECT id, g FROM o").await? }) });
+        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: true, kept: Ok((plan.clone(), BTreeMap::new())) };
+
+        let way = way_in(bare.section::<ChangeRules>(), &plan, &source);
+        assert_eq!((way.refresh(), way.reason.as_deref()), ("full", Some("Doubled over o looks across its rows: the whole query is run again")));
+        assert_eq!((way.nodes[0].kind.as_str(), way.nodes[0].rule, way.nodes[0].words.as_str()), ("Doubled", Rule::Whole, "Doubled"));
+
+        let way = way_in(with.section::<ChangeRules>(), &plan, &source);
+        assert_eq!((way.refresh(), way.reason.as_deref()), ("incremental", None));
+        assert_eq!((way.nodes[0].kind.as_str(), way.nodes[0].rule, way.nodes[0].words.as_str()), ("Doubled", Rule::OnChange, "doubled rows"));
+        assert!(!crate::views::alone(&plan, false) && crate::rerun::keys(&plan).is_err(), "views::alone and rerun::keys don't read the table yet");
+        Ok(())
     }
 
     /// What `views::made` reads before it decides, for a view's query as its CREATE carries it: the plan and the
@@ -573,7 +655,7 @@ mod tests {
     }
 
     /// `way` picks what `views::made` picks, for each shape of the Nexmark and random_views.py queries, the harness's
-    /// flows, and each branch of made's tree: made's own record (the refresh and reason it gives the view) is pinned, and
+    /// flows, and each branch of made's tree, and the joins and keyed views G1a-2 adds: made's own record (the refresh and reason it gives the view) is pinned, and
     /// the walk's choice is held to it; each step's own words are pinned on one shape.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn way_matches_todays_choice() -> Result<()> {
@@ -585,13 +667,17 @@ mod tests {
             ("orders", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["buyer", "Utf8"], ["amount", "Int64"], ["status", "Utf8"]]}"#),
             ("customer_changes", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["city", "Utf8"], ["op", "Utf8"], ["at", "Int64"]]}"#),
             ("k", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["v", "Int64"]], "key": ["id"]}"#),
+            ("person", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["email_address", "Utf8"], ["credit_card", "Utf8"], ["city", "Utf8"], ["state", "Utf8"], ["extra", "Utf8"], ["date_time", "Timestamp(Microsecond, None)"]]}"#),
+            ("auction", r#"{"columns": [["id", "Int64"], ["item_name", "Utf8"], ["description", "Utf8"], ["initial_bid", "Int64"], ["reserve", "Int64"], ["expires", "Timestamp(Microsecond, None)"], ["seller", "Int64"], ["category", "Int64"], ["extra", "Utf8"], ["date_time", "Timestamp(Microsecond, None)"]]}"#),
+            ("side_input", r#"{"columns": [["id", "Int64"], ["label", "Utf8"]]}"#), // (tools/bench/nexmark.py's columns)
         ];
         for (name, spec) in tables {
             crate::write::create_table(&lake, name, spec).await?;
         }
-        let setup = "CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes";
-        let Some(Stmt::Ddl(ds)) = crate::write::parse(setup) else { panic!("{setup}") };
-        crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
+        for setup in ["CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes", "CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL"] {
+            let Some(Stmt::Ddl(ds)) = crate::write::parse(setup) else { panic!("{setup}") };
+            crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
+        }
 
         // (name, query, made's refresh, made's reason: `None` when kept from each change)
         let w = |why: &str| Some(format!("{why}: the whole query is run again"));
@@ -649,13 +735,42 @@ mod tests {
             ("distributed", "SELECT id, g FROM o DISTRIBUTE BY g", "incremental", None),
             ("rec_const", "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT o.id, r.n FROM o JOIN r ON o.amount = r.n", "incremental", None),
             ("rec_twice", "WITH RECURSIVE r AS (SELECT id AS n FROM o UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT o.id FROM o JOIN r ON o.id = r.n", "full", w("it reads o twice")),
+            // Nexmark's joins (tools/bench/nexmark.py's `pondra` queries; q5 over q5_counts, made above)
+            ("q4", "SELECT q.category, avg(q.final) AS avg_final FROM (SELECT max(b.price) AS final, a.category FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires GROUP BY a.id, a.category) q GROUP BY q.category", "full", w("a GROUP BY under it over auction looks across its rows")),
+            ("q5", "SELECT c.w, c.auction, c.num FROM q5_counts c JOIN (SELECT w, max(num) AS maxn FROM q5_counts GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn", "full", w("it reads q5_counts twice")),
+            ("q8", "SELECT p.id, p.name, p.w AS starttime FROM (SELECT id, name, date_bin(INTERVAL '10 seconds', date_time) AS w FROM person GROUP BY 1, 2, 3) p JOIN (SELECT seller, date_bin(INTERVAL '10 seconds', date_time) AS w FROM auction GROUP BY 1, 2) a ON p.id = a.seller AND p.w = a.w", "full", w("a GROUP BY under it over person looks across its rows")),
+            ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a change touches are worked out again")),
+            ("q13", "SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON b.auction % 10000 = s.id", "incremental", None),
+            // random_views.py's joins (`{x}` = 50, `{c}` = 'a'; its "full" label on the join's GROUP BY is stale: M18b keeps it)
+            ("j_rows", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> 'a'", "incremental", None),
+            ("j_left", "SELECT o.id, o.amount, m.who FROM o LEFT JOIN m ON o.g = m.g WHERE o.amount > 50", "incremental", None),
+            ("j_distinct", "SELECT DISTINCT m.who, o.c FROM o JOIN m ON o.g = m.g", "incremental", None),
+            ("j_ranked", "SELECT g, amount, who FROM (SELECT o.g, o.amount, m.who, row_number() OVER (PARTITION BY o.g ORDER BY o.amount DESC NULLS LAST, o.id, m.who) AS place FROM o JOIN m ON o.g = m.g) WHERE place <= 2", "by key", k("a window function over o looks across its rows, each g's apart: the ones a change touches are worked out again")),
+            ("j_sums", "SELECT o.c, count(*) AS n, sum(o.amount) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c", "incremental", None),
+            // M10a's keyed views (random_views.py's, harness.py flows()' `newest`): their options in `keyed` above
+            ("rv_keyed", "SELECT g, c, id, amount FROM o WHERE amount > 50", "by key", k("a window function over o looks across its rows, each g, c's apart: the ones a delete or an update touches are worked out again; while rows are only added, each key's first row is kept from the change (an added row goes in only ahead of its key's first)")),
+            ("newest", "SELECT id, city, at FROM customer_changes", "by key", k("a window function over customer_changes looks across its rows, each id's apart: the ones a delete or an update touches are worked out again; while rows are only added, each key's newest row is kept from the change (an added row takes its key's place)")),
         ];
+        let node = crate::auth::Principal::node();
+        // (M10a: a view of each key's newest row, what goes before its AS)
+        let keyed = |name: &str| match name {
+            "rv_keyed" => " (PRIMARY KEY (g, c)) WITH (sequence_by = id)",
+            "newest" => " (PRIMARY KEY (id))",
+            _ => "",
+        };
         for (name, sql, refresh, reason) in shapes {
-            let create = format!("CREATE MATERIALIZED VIEW {name} AS {sql}");
+            let create = format!("CREATE MATERIALIZED VIEW {name}{} AS {sql}", keyed(name));
             let Some(Stmt::Ddl(ds)) = crate::write::parse(&create) else { panic!("{create}") };
             let d = ds.into_iter().next().unwrap();
-            let Ddl::CreateMaterialized { sql: query, .. } = &d else { panic!("{create}") };
+            let Ddl::CreateMaterialized { sql: query, options, .. } = &d else { panic!("{create}") };
             let query = query.clone();
+            // (a keyed view's query as made decides on it: wrapped by `views::newest_query`, from the options `ddl::apply`
+            // hands `views::create`)
+            let o = crate::views::options(options)?;
+            let query = match &o.newest {
+                Some(n) => crate::views::newest_query(&lake, &query, n, o.versions.as_ref(), &node.scope).await?,
+                None => query,
+            };
             let (plan, source) = seen(&lake, &query).await?;
             crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
             let v = lake.cat.get::<View>(&crate::views::view_key(name)).await?.with_context(|| format!("no view {name}"))?;
@@ -669,6 +784,16 @@ mod tests {
                 "counted" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Kept), source.kept.as_ref().err().cloned())),
                 "ranked" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Across), Some("ORDER BY or LIMIT over orders looks across its rows".to_string()))),
                 "med_top" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Replaced), Some("med_o runs its query again".to_string()))),
+                _ => {}
+            }
+            // (Top marks exactly a first-rows view's nodes: those of a view whose reason keeps first rows from the change)
+            let topped: Vec<(String, Option<String>)> = got.nodes.iter().filter(|n| n.rule == Rule::Top).map(|n| (n.kind.clone(), n.why.clone())).collect();
+            assert_eq!(!topped.is_empty(), got.reason.as_deref().is_some_and(|r| r.contains("while rows are only added")), "{name}: Top marks a first-rows view's nodes\n{:#?}", got.nodes);
+            let first = |kind: &str, said: &str| (kind.to_string(), Some(said.to_string()));
+            match name {
+                "q18" => assert_eq!(topped, vec![first("window", "each key's first row is kept from the change (an added row goes in only ahead of its key's first)")]),
+                "ranked" => assert_eq!(topped, vec![first("limit", "the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)"), first("sort", "the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")]),
+                "newest" => assert_eq!(topped, vec![first("window", "each key's newest row is kept from the change (an added row takes its key's place)")]),
                 _ => {}
             }
         }
