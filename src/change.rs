@@ -1433,9 +1433,10 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
     let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false };
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
-    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None };
+    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None, replaces: false };
     let mut pending = vec![];
-    if old.is_some() {
+    // (a keyed table's change hands its views the rows it replaces only once views that take them back follow it, `taken_back`)
+    if old.is_some() && (meta.key.is_empty() || meta.taken_back) {
         if meta.key.is_empty() {
             companion(lake, table, meta).await?;
         }
@@ -1454,7 +1455,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         let (old, new) = (old.as_ref().map_or(none, std::slice::from_ref), new.as_ref().map_or(none, std::slice::from_ref));
         if let Some(batch) = upserts(meta, old, new)? {
             pending.push(append(table, batch, src("")));
-            taken = old.first().map(|o| as_deleted(o)).transpose()?;
+            taken = old.first().filter(|_| meta.taken_back).map(|o| as_deleted(o)).transpose()?;
         }
     }
     for a in pending.iter_mut().filter(|a| a.batch.num_rows() > 0) {
@@ -1486,7 +1487,7 @@ pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, pr
         None => {
             let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false };
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also, followed: None });
+            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also, followed: None, replaces: false });
         }
     }
     Ok(())

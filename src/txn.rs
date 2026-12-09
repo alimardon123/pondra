@@ -2428,11 +2428,6 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
     let meta = stored.logical_ref();
-    // (views kept from each change follow it: its change goes to the leader, which hands them the rows it replaces
-    // (`write::changes_in`). One made since the statement was sent here: sent again, it goes there)
-    if crate::views::any_followed(lake, std::slice::from_ref(&name)).await? {
-        return Err(crate::codes::coded("40001", format!("could not serialize access: a view kept from each change follows {name} now: send the statement again")));
-    }
     // (a one-row upsert of one key is checked as an INSERT's job is, and as `change::run` checks a MERGE: its view refused by
     // that name, and what follows the table asked once its rows are known, `change::run`'s order)
     let upsert = matches!(stmt, Stmt::Merge(_));
@@ -2451,6 +2446,12 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
     let ((old, new, _, _), found) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
+    // (views kept from each change follow it (`TableMeta::taken_back`): its change goes to the leader, which hands them the rows it
+    // replaces (`write::changes_in`). One made before its key locks brought this node up to the leader: sent again, it goes there;
+    // one made since, the leader refuses its rows for (`log::Part::replaces`))
+    if stored_table(lake, &name).await?.taken_back {
+        return Err(crate::codes::coded("40001", format!("could not serialize access: a view kept from each change follows {name} now: send the statement again")));
+    }
     if stored.key_checked() && sets_key(&meta, stmt) {
         moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
     }

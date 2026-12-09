@@ -1149,10 +1149,15 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         deleted = Some((table_key(&crate::sys::deleted(name)), json(&d)));
     }
     let mut puts: Vec<_> = std::iter::once((table_key(name), json(&meta))).chain(deleted).collect();
-    for t in &looks_up {
+    // (the tables it joins: their INSERTs carried out as changes, under the lake's lock; a keyed table it follows: its changes
+    // carried out on the leader, which hands the view the rows they replace)
+    let keyed = matches!(crate::rerun::unfollow(&src), Some(crate::rerun::Unfollow::Keyed)) && upstream.is_none();
+    let flagged: std::collections::BTreeSet<&String> = looks_up.iter().chain(keyed.then_some(&source)).collect();
+    for t in flagged {
         let mut m: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-        if !m.looked_up {
-            m.looked_up = true; // (its INSERTs carried out as changes, under the lake's lock)
+        let (joins, follows) = (looks_up.contains(t), keyed && *t == source);
+        if (joins && !m.looked_up) || (follows && !m.taken_back) {
+            (m.looked_up, m.taken_back) = (m.looked_up || joins, m.taken_back || follows);
             puts.push((table_key(t), json(&m)));
         }
     }
@@ -1237,19 +1242,30 @@ pub(crate) async fn followable_tables(lake: &Lake, sql: &str, source: &str, name
     Ok(joined)
 }
 
-/// The entries of the tables view `name` joined (`View::looks_up`) that no other view joins, once it is dropped or detached:
-/// their INSERTs are plain appends again.
+/// The entries of the tables view `name` joined (`View::looks_up`) that no other view joins, and of the keyed table it followed
+/// (`TableMeta::taken_back`) if no other view kept from each change follows it, once it is dropped or detached: their INSERTs,
+/// and that table's changes, are plain appends again.
 pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(String, Vec<u8>)>> {
-    if v.looks_up.is_empty() {
+    let source: Option<TableMeta> = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.filter(|m| m.taken_back);
+    if v.looks_up.is_empty() && source.is_none() {
         return Ok(vec![]);
     }
     let views = lake.cat.scan::<View>("v/", "v0").await?;
+    let others = || views.iter().filter(|(k, _)| k[2..] != *name).map(|(_, o)| o);
     let mut puts = vec![];
-    for t in v.looks_up.iter().filter(|t| !views.iter().any(|(k, o)| k[2..] != *name && o.looks_up.contains(t))) {
+    for t in v.looks_up.iter().filter(|t| !others().any(|o| o.looks_up.contains(t))) {
         if let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(t)).await? {
             m.looked_up = false;
             puts.push((table_key(t), json(&m)));
         }
+    }
+    if let Some(mut m) = source.filter(|_| !others().any(|o| o.inline() && o.source == v.source)) {
+        if let Some(at) = puts.iter().position(|(k, _)| *k == table_key(&v.source)) {
+            m.looked_up = false; // (it joined it too: one entry)
+            puts.remove(at);
+        }
+        m.taken_back = false;
+        puts.push((table_key(&v.source), json(&m)));
     }
     Ok(puts)
 }
