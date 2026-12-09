@@ -75,6 +75,16 @@ impl<'p, 'd> Rest<'p, 'd> {
     /// How many tokens the statement has.
     pub fn len(&self) -> usize { self.solid.len() }
 
+    /// Whether GenericDialect reads the statement from its own tokens as they stand, the text's other statements aside:
+    /// a hook leaves such a statement as generic reads it, though another statement of the text sent it here.
+    pub fn generic_reads(&self) -> bool {
+        let mut toks: Vec<TokenWithSpan> = (self.p.index()..self.end).map(|at| self.p.token_at(at).clone()).collect();
+        toks.push(TokenWithSpan::wrap(Token::EOF));
+        let generic = GenericDialect {};
+        let mut read = Parser::new(&generic).with_tokens_with_locations(toks);
+        read.parse_statement().is_ok() && read.peek_token_ref().token == Token::EOF
+    }
+
     /// Whether it has none.
     pub fn is_empty(&self) -> bool { self.solid.is_empty() }
 
