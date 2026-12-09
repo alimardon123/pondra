@@ -477,6 +477,57 @@ pub(crate) fn matched_through(plan: LogicalPlan, table: &str) -> datafusion::com
     Ok((plan.recompute_schema()?, below))
 }
 
+// ---------------------------------------------------------------- each run's pick (G1d)
+
+/// What a run of a view kept by key reads, in rows, from the lake's records without reading a file (`rerun::sized`): what
+/// commits since its last run wrote to the tables it follows and took out of them, and what those tables and the view's
+/// own table hold now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    /// Rows written: the log's, and those of files committed.
+    pub wrote: u64,
+    /// Rows taken out: old versions (a changed table's `{t}$deleted`), and the rows of files taken out or deleted from.
+    pub took: u64,
+    /// Rows the tables hold: in their files (sealed ones too) and in the log past them, a changed table's old versions too.
+    pub tables: u64,
+    /// Rows the view's table holds, counted alike.
+    pub view: u64,
+    /// A row written may touch no key: a WHERE (or an unnest) under the view's keys, through which `rerun::touched` reads
+    /// them, may leave it out, so the touched keys' rows needn't hold it (`rerun::cuts_keys`).
+    pub cut: bool,
+}
+
+impl Change {
+    /// What a run from the change reads at least: the change (`rerun::touched`), then the touched keys' rows, among them
+    /// each row written that is still there (at least `wrote - took`), unless a row written may touch no key (`cut`).
+    pub fn from_change(&self) -> u64 { self.wrote + self.took + if self.cut { 0 } else { self.wrote.saturating_sub(self.took) } }
+
+    /// What a whole run reads at most: every row of the tables, and of the view (`rerun::old_rows`, every key).
+    pub fn whole(&self) -> u64 { self.tables + self.view }
+}
+
+/// How a run of a view kept by key goes (`pick`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// From the change: the keys it touches worked out again (`rerun::Work::Keys`).
+    Change,
+    /// Whole: every key worked out again (`rerun::Work::Every`).
+    Whole,
+}
+
+/// How a run of a view kept by key goes, by what it reads (`Change`), and why, as the run says it: from the change, or
+/// whole when the change's reads pass a whole run's (a change that is most of its tables), so no run reads more than a
+/// whole one; a tie stays with the change. `rerun::to_run` asks it when the change keeps no first rows (`rerun::added`:
+/// those read the change and the view's rows, never more than whole). No session, no read, as `way`.
+pub fn pick(c: &Change) -> (Pick, String) {
+    let (change, whole) = (c.from_change(), c.whole());
+    let said = format!("{} rows written and {} taken out since its last run", c.wrote, c.took);
+    match change > whole {
+        true => (Pick::Whole, format!("{said}, most of what it reads: run whole (at most {whole} rows read; from the change, at least {change})")),
+        false => (Pick::Change, format!("{said}: the keys they touch are worked out again (at least {change} rows read; whole, at most {whole})")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +724,22 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// G1d: from the change a run reads at least the change and its written rows again (once, when a WHERE under the view's
+    /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes the second.
+    #[test]
+    fn pick_runs_whole_when_the_change_is_most_of_the_table() {
+        let c = |wrote, took, tables, view| Change { wrote, took, tables, view, cut: false };
+        let (p, why) = pick(&c(900, 0, 1_000, 10));
+        assert_eq!((p, why.as_str()), (Pick::Whole, "900 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 1010 rows read; from the change, at least 1800)"));
+        let (p, why) = pick(&c(100, 0, 1_000, 10));
+        assert_eq!((p, why.as_str()), (Pick::Change, "100 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 200 rows read; whole, at most 1010)"));
+        let (p, why) = pick(&Change { cut: true, ..c(900, 0, 1_000, 10) });
+        assert_eq!((p, why.as_str()), (Pick::Change, "900 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 900 rows read; whole, at most 1010)"), "a WHERE under its keys: the rows written count once");
+        assert_eq!(pick(&c(1_000, 1_000, 1_000, 10)).0, Pick::Whole, "another engine rewrote every file: each taken out and put in again");
+        assert_eq!(pick(&c(200, 200, 1_000, 100)).0, Pick::Change, "a fifth of its rows replaced");
+        assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Change, "a tie stays with the change");
+        assert_eq!(pick(&c(0, 1_000, 0, 10)).0, Pick::Whole, "another engine took every file out: the view's rows go, read whole");
     }
 }
