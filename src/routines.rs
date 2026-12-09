@@ -2023,6 +2023,14 @@ mod tests {
                     assert!(front.text.contains("crm.t") || front.text.contains("\"at:") || places == Places::Sent, "{sql}: {}", front.text);
                     assert_eq!(front.sent, places, "{sql}: the door's places, then the front's");
                 }
+                // (a CTE read at a moment with a comment in its AT, which only the fallback's hook reads: the CTE's query as it
+                // was, never the lake's c, as with no comment)
+                for sql in ["WITH c AS (SELECT 1 AS x) SELECT * FROM c AT (VERSION => 3)", "WITH c AS (SELECT 1 AS x) SELECT * FROM c AT /*x*/ (VERSION => 3)"] {
+                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?;
+                    let at = front.text.split('"').find(|p| p.starts_with("at:")).ok_or_else(|| anyhow::anyhow!("{sql}: {}", front.text))?;
+                    let spec = crate::past_names::Spec::of(at)?;
+                    assert!(spec.query.as_deref().is_some_and(|q| q.contains("SELECT 1 AS x")), "{sql}: {}", front.text);
+                }
                 crate::context::scope(async {
                     let current = crate::path::currents(&lake, "SELECT current_schema() AS s");
                     assert_eq!(current, "SELECT 'crm' AS s");

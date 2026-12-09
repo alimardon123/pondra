@@ -299,7 +299,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let formats = Host::formats(host).await?;
     let named = |n: &String| crate::text::mentions(sql, n);
     let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::expander::FROM_FIRST.is_match(sql) || crate::ext_names::mentions(sql)
-        || outside.iter().any(|(n, _)| named(n)) || crate::past_names::wanted(sql) || crate::change_feed::mentioned(sql) || formats.iter().any(|f| named(&format!("read_{}", f.name)));
+        || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql) || formats.iter().any(|f| named(&format!("read_{}", f.name)));
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
             Some(apart) => Expanded::of_text(apart),
@@ -322,6 +322,8 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     };
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::refuses(sql);
+    // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
+    let expands = expands || (read_apart && crate::past_names::read_at(&stmts));
     // (a view's `sum(x) AS MEASURE revenue`, which the fallback dialect reads as an alias, ADR-065 §3: `measures::passes`)
     let measured = measured || (read_apart && crate::measures::marked(&stmts));
     // (Postgres's grouping where generic groups otherwise, `grouping.rs`: here, on the tree whichever dialect read, so a

@@ -33,11 +33,25 @@ impl Spec {
     pub(crate) fn name(&self) -> Result<String> { Ok(format!("at:{}", B64.encode(serde_json::to_vec(self)?))) }
 }
 
-/// The text reads a table as it was: `pondra_at(…)` written, or a form the hook `at` reads (`t AT (VERSION => …)`, `AS OF`).
-/// The front's expander then runs, and `named` reads `pondra_at` as a table (`front.rs`, `expander.rs`).
-pub(crate) fn wanted(sql: &str) -> bool {
-    static FORMS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*(VERSION|TIMESTAMP|OFFSET)\s*=>|\b(VERSION|TIMESTAMP|SYSTEM_TIME)\s+AS\s+OF\b").expect("a regex"));
-    sql.contains("pondra_at(") || FORMS.is_match(sql)
+/// A statement may read a table as it was: `pondra_at(…)` written, or a tree the fallback dialect read (`read_apart`),
+/// where the hook `at` may have read `t AT (…)` or `AS OF`, with comments or not. The expander's `ctes` and `queries` run
+/// only then (`expander.rs`).
+pub(crate) fn wanted(facts: &crate::front::Facts<'_>) -> bool { facts.sql.contains("pondra_at(") || facts.read_apart }
+
+/// A tree the fallback dialect read holds a `pondra_at(…)` in a FROM (the hook `at`'s), which the text may not say: the
+/// front then expands, so `named` reads it as a table (`front.rs`).
+pub(crate) fn read_at(stmts: &[ast::Statement]) -> bool {
+    struct At;
+    impl ast::Visitor for At {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, t: &ast::TableFactor) -> std::ops::ControlFlow<()> {
+            match t {
+                ast::TableFactor::Table { name, args: Some(_), .. } if crate::text::object(name) == "pondra_at" => std::ops::ControlFlow::Break(()),
+                _ => std::ops::ControlFlow::Continue(()),
+            }
+        }
+    }
+    stmts.iter().any(|s| crate::walk::visit(s, &mut At).is_break())
 }
 
 /// The front's pass of this module (`passes.rs`): `t AT (…)` and other engines' `AS OF`, read by a hook of the fallback
@@ -66,29 +80,6 @@ fn at(d: &dyn Dialect, p: &mut Parser) -> Option<Result<ast::Statement, ParserEr
     }
     let word = |k: usize| matches!(r.token(k), Token::Word(_));
     let placed = |k: usize| r.is(k, Keyword::FROM) || r.is(k, Keyword::JOIN) || matches!(r.token(k), Token::Comma);
-    // (where the bracket opened at `open` closes, and where the one that closes at `close` opened)
-    let closing = |open: usize| {
-        let mut depth = 0;
-        (open..r.len()).find(|&k| {
-            depth += match r.token(k) {
-                Token::LParen => 1,
-                Token::RParen => -1,
-                _ => 0,
-            };
-            depth == 0
-        })
-    };
-    let opening = |close: usize| {
-        let mut depth = 0;
-        (0..=close).rev().find(|&k| {
-            depth += match r.token(k) {
-                Token::RParen => 1,
-                Token::LParen => -1,
-                _ => 0,
-            };
-            depth == 0
-        })
-    };
     // (the first token of the table's name that ends at `last`: `t`, `s.t`, `lake.s.t`, quoted or not)
     let first_of = |last: usize| {
         let mut first = last;
@@ -99,8 +90,10 @@ fn at(d: &dyn Dialect, p: &mut Parser) -> Option<Result<ast::Statement, ParserEr
     };
     // (an alias after it: its own, else the table's name's last part, as the table was read)
     let aliased = |k: usize| matches!(r.token(k), Token::Word(w) if w.keyword == Keyword::AS || w.quote_style.is_some() || !RESERVED_FOR_TABLE_ALIAS.contains(&w.keyword));
-    let read = |first: usize, last: usize, when: &str, expr: (usize, usize), after: usize| {
-        let mut with = vec![Piece::Text("pondra_at(".into()), Piece::Same(first, last + 1), Piece::Text(format!(", {when} =>")), Piece::Same(expr.0, expr.1), Piece::Text(")".into())];
+    // (`pondra_at(t` and the moment's pieces: the text's own `=> … )` where it says them, so an error in them points there)
+    let read = |first: usize, last: usize, moment: Vec<Piece>, after: usize| {
+        let mut with = vec![Piece::Text("pondra_at(".into()), Piece::Same(first, last + 1)];
+        with.extend(moment);
         if !aliased(after) {
             with.extend([Piece::Text("AS".into()), Piece::Same(last, last + 1)]);
         }
@@ -114,20 +107,21 @@ fn at(d: &dyn Dialect, p: &mut Parser) -> Option<Result<ast::Statement, ParserEr
         if let (Some(when), true) = (when, shaped) {
             // (a subquery in a FROM that the `)` before AT closes: after FROM, JOIN or a comma, its query a SELECT or a WITH)
             let query = match r.token(i - 1) {
-                Token::RParen => opening(i - 1).filter(|&open| (r.is(open + 1, Keyword::SELECT) || r.is(open + 1, Keyword::WITH)) && open >= 1 && placed(open - 1)),
+                Token::RParen => r.open_of(i - 1).filter(|&open| (r.is(open + 1, Keyword::SELECT) || r.is(open + 1, Keyword::WITH)) && open >= 1 && placed(open - 1)),
                 _ => None,
             };
             if word(i - 1) || query.is_some() {
-                let Some(close) = closing(i + 1) else { break };
+                let Some(close) = r.close_of(i + 1) else { break };
+                let moment = vec![Piece::Text(format!(", {when}")), Piece::Same(i + 3, close + 1)];
                 match query {
                     Some(open) => {
                         // (its own tables' `AT (…)`, inside it, are edits between these two)
                         edits.push(r.splice(open, open, vec![Piece::Text("pondra_at(".into())]));
-                        edits.push(r.splice(i, close + 1, vec![Piece::Text(format!(", {when} =>")), Piece::Same(i + 4, close), Piece::Text(")".into())]));
+                        edits.push(r.splice(i, close + 1, moment));
                     }
                     None => {
                         let first = first_of(i - 1);
-                        edits.push(r.splice(first, close + 1, read(first, i - 1, when, (i + 4, close), close + 1)));
+                        edits.push(r.splice(first, close + 1, read(first, i - 1, moment, close + 1)));
                     }
                 }
                 i = close + 1;
@@ -145,12 +139,13 @@ fn at(d: &dyn Dialect, p: &mut Parser) -> Option<Result<ast::Statement, ParserEr
             let end = match (r.token(at), r.token(at + 1)) {
                 (Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_), _) => Some(at),
                 (Token::Word(_), Token::SingleQuotedString(_)) => Some(at + 1), // (TIMESTAMP '…')
-                (Token::LParen, _) => closing(at),
-                (Token::Word(_), Token::LParen) => closing(at + 1), // (a call: BigQuery's `FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(…)`, `now()`)
+                (Token::LParen, _) => r.close_of(at),
+                (Token::Word(_), Token::LParen) => r.close_of(at + 1), // (a call: BigQuery's `FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(…)`, `now()`)
                 _ => None,
             };
             if let Some(end) = end {
-                edits.push(r.splice(first, end + 1, read(first, i - 1, when, (at, end + 1), end + 1)));
+                let moment = vec![Piece::Text(format!(", {when} =>")), Piece::Same(at, end + 1), Piece::Text(")".into())];
+                edits.push(r.splice(first, end + 1, read(first, i - 1, moment, end + 1)));
                 i = end + 1;
                 continue;
             }
@@ -407,7 +402,7 @@ fn queries<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::
         }
     }
     Box::pin(async move {
-        if !wanted(facts.sql) {
+        if !wanted(facts) {
             return Ok(false);
         }
         let mut put = Put(false);
@@ -550,6 +545,36 @@ mod tests {
         }
         for sql in ["SELECT * FROM t WHERE id IN (SELECT id FROM u) AT (VERSION => 1)", "SELECT * FROM (a JOIN b ON true) AT (VERSION => 1)", "ATTACH shop AS s AT (VERSION => 3)"] {
             assert!(!crate::dialect::parse(sql).1.contains(&"past_names.at"), "{sql}");
+        }
+        // (the text's own `=> … )` kept: an error in them points into the text, at its `=>` (sqlparser reads a named argument
+        // that fails as an unnamed one, which ends before `=>`), not at the table's name
+        for (sql, at) in [("SELECT * FROM t AT (VERSION => 1 +)", "Line: 1, Column: 29"), ("SELECT * FROM (SELECT 1) AT (VERSION => 1 +) q", "Line: 1, Column: 38")] {
+            let (read, used) = crate::dialect::parse(sql);
+            assert!(used.contains(&"past_names.at") && read.as_ref().is_err_and(|e| e.to_string().contains(at)), "{sql}: {read:?}");
+        }
+    }
+
+    /// Wherever the hook `at` reads a statement, comments between its words too, the gate of `ctes` and `queries` holds
+    /// (the text says `pondra_at(` or generic refuses it), the tree says `pondra_at` (`read_at`, so the front expands),
+    /// and the pass's trigger fired, so the front parses it at all.
+    #[test]
+    fn where_the_hook_reads_the_gate_holds() {
+        for sql in [
+            "SELECT * FROM t AT (VERSION => 3)",
+            "SELECT * FROM t AT /*x*/ (VERSION => 3)",
+            "SELECT * FROM t AT ( /* v */ VERSION -- one\n => 3)",
+            "WITH c AS (SELECT 1 AS x) SELECT * FROM c AT /*x*/ (VERSION => 3)",
+            "SELECT * FROM t /*c*/ VERSION AS OF 3",
+            "SELECT * FROM t VERSION /*c*/ AS -- c\n OF 3",
+            "SELECT * FROM t FOR /**/ SYSTEM_TIME AS /* /* nested */ */ OF now()",
+            "SELECT * FROM (SELECT 1) /*q*/ AT (OFFSET => -5)",
+        ] {
+            let (read, used) = crate::dialect::parse(sql);
+            assert!(used.contains(&"past_names.at"), "{sql}");
+            assert!(sql.contains("pondra_at(") || crate::parsed::refuses(sql), "{sql}");
+            assert!(read_at(&read.unwrap()), "{sql}");
+            let mut wants = crate::passes::get().wants(sql);
+            assert!(wants.any().unwrap(), "{sql}: the trigger fires");
         }
     }
 

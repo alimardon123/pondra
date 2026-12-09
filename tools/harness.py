@@ -7814,6 +7814,8 @@ $$""")
         smtp.send_message(msg)
     print(f"sent to {len(recipients)}")
 $$""")
+    # (the third node follows the leader's catalog: it is called once it has the procedure, not before)
+    until(lambda: [r["name"] for r in q("SHOW PROCEDURES LIKE 'send_report'", port=A.port + 2)], ["send_report"], 30)
     status, heard, out = told("CALL send_report(DATE '2026-09-27', ['ann@example.com', 'bo@example.com'])", port=A.port + 2, token="r-tok")
     top = q("SELECT user, sum(qty) AS sold FROM orders WHERE id <= 1000 GROUP BY user ORDER BY sold DESC, user LIMIT 3")
     sent = box.mail[-1] if box.mail else ("", [], "")
@@ -19357,7 +19359,8 @@ def begin():
     checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == want_at and py_at == 15
     # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
     # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
-    # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
+    # statement in that session; and a form a hook of the fallback dialect reads from the text's own tokens (`AT (VERSION =>
+    # …)`), there too (E1)
     def stood_in(stmt, session=None):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode(), {"x-pondra-session": session} if session else {})
@@ -19368,10 +19371,10 @@ def begin():
     stood_in("SET search_path = public", pathed)
     trees = {"view": stood_in("SELECT nope FROM e1_accounts"), "path": stood_in("SELECT nope FROM accounts", pathed),
              "path script": stood_in("SELECT 1; SELECT nope FROM accounts", pathed), "path table": stood_in("SELECT 1 FROM nope_t", pathed),
-             "text pass": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
+             "at": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
     stood_info.append(trees)
-    checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
-        "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
+    checks["…and where the door or the front changed it only as a tree (a view, a search path, AT (…) read by a hook), at its name"] = trees == {
+        "view": "8", "path": "8", "path script": "18", "path table": "15", "at": "8"}
     # …and at the Postgres port, as Postgres's P (psycopg's diag.statement_position, psql's caret): the same spots, a
     # statement's counted from the start of the query it came in (the port splits a script itself); none for a query
     # with values bound in (the extended protocol's, which the port still writes into its text: E1)
@@ -19387,10 +19390,10 @@ def begin():
     pg_places = {s: pg_stood(s) for s in places}
     pg_trees = {"view": pg_stood("SELECT nope FROM e1_accounts"), "path": pg_stood("SELECT nope FROM accounts", "SET search_path = public"),
                 "path script": pg_stood("SELECT 1; SELECT nope FROM accounts", "SET search_path = public"),
-                "text pass": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
+                "at": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
     caret = subprocess.run(["psql", f"host=127.0.0.1 port={pga} user=u dbname=lake", "-X", "-c", "SELECT 1; SELECT nope FROM accounts"], capture_output=True, text=True, timeout=60)
     stood_info.append({"pg": pg_places, "pg trees": pg_trees, "psql": caret.stderr[-300:]})
-    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "text pass": None, "bound": None} and \
+    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "at": "8", "bound": None} and \
         "LINE 1: SELECT 1; SELECT nope FROM accounts\n" + " " * 25 + "^" in caret.stderr
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
