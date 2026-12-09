@@ -1029,19 +1029,11 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         let (key, merge) = merges(&plan, partial.then_some((source.as_str(), &src)))?;
         Ok::<_, anyhow::Error>((sql, planned, plan, finish, key, merge))
     }.await;
-    // (the tables it looks up as writes arrive, worked out once here: `way` reads them, and the view keeps them. A row view
-    // of inner joins and a GROUP BY view of any joins (M18b, M18c); its source too when an outer join pads it (F2))
-    let can = !partial && src.finish.is_none() && src.history.is_none() && replaced_by.is_none() && newest.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && history.is_none();
-    let (rows, looks_up) = match &kept {
-        Ok((_, planned, _, _, _, merge)) => looks_up_of(lake, Some(name), written, planned, &source, merge, can, !expect.is_empty(), scope).await?,
-        Err(_) => (false, vec![]), // (made stops at `kept`'s error below, or runs the query again)
-    };
     // (its way: from a walk of its plan and what it reads of its source, kept from each change, by key or run whole, and
     // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
     let seen = crate::rules_of_change::Source {
         name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
         joins: crate::rerun::joins(lake, &plan, written, &source).await.is_ok(),
-        looks_up: looks_up.clone(),
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
     let way = crate::rules_of_change::way(&plan, &seen);
@@ -1126,6 +1118,10 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         }
         crate::format::require(lake, crate::rules::whole::format(&expect), "a view's EXPECT or ON VIOLATION DROP ROW checks").await?;
     }
+    // (the tables it looks up as writes arrive, once `way` keeps it from each change: a row view of joins and a GROUP BY
+    // view of any joins, M18b, M18c, F2. Never read before: a view run again may read what no plan of its tables holds)
+    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && meta.history.is_none();
+    let (rows, looks_up) = looks_up_of(lake, Some(name), written, &planned, &source, &meta.merge, can, !expect.is_empty(), scope).await?;
     if !looks_up.is_empty() {
         crate::format::require(lake, crate::format::RESETS, "a view that joins tables").await?;
         meta.resets = !rows;
@@ -1186,11 +1182,12 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     lake.cat.commit(puts, &[]).await
 }
 
-/// The tables view `name` (its query as written, `written`, as `planned` plans it, and the columns `merge` adds up) looks up as each write arrives (`View::looks_up`, M18b), with `rows`: whether it is a row view over inner joins
-/// (M18c). Else none: `can` is false when something else stops it (a source of partial rows or worked out as it is read,
-/// a view kept by key, one of each key's newest row, a view without ids, windows, EMIT FINAL or history), and `checks`
-/// says it has EXPECT checks, which only a row view's rows can test. Each of this lake, not a view's, read whole
-/// (`followable_tables`).
+/// The tables view `name` (its query as written, `written`, as `planned` plans it, and the columns `merge` adds up) looks
+/// up as each write arrives (`View::looks_up`, M18b), with `rows`: whether it is a row view of joins (M18c,
+/// `rules_of_change::plain_joins`). Else none: `can` is false when something else stops it (a source of partial rows or
+/// worked out as it is read, a view kept by key, one of each key's newest row, a view without ids, windows, EMIT FINAL or
+/// history: never a view run again, whose query's shape this reads), and `checks` says it has EXPECT checks, which only a
+/// row view's rows can test. Each of this lake, not a view's, read whole (`followable_tables`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn looks_up_of(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope) -> Result<(bool, Vec<String>)> {
     if !can {

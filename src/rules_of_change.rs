@@ -283,8 +283,6 @@ pub struct Source {
     pub replaced_by: Option<String>,
     /// The tables its windows join can be followed by key (`rerun::joins` is Ok).
     pub joins: bool,
-    /// The tables made follows as it joins them (`View::looks_up`, `views::looks_up_of`).
-    pub looks_up: Vec<String>,
     /// What the view's table keeps as rows come (`views::finished`, then `views::merges`): the plan it keeps (its partial
     /// query's, when reads finish it) and how each aggregate column merges; or why it can't, as made words it (a reason
     /// takes the words to their first colon).
@@ -319,10 +317,6 @@ pub struct Way {
     /// That check's own words, as made's refusals start: the source check's why, `Source::kept`'s error whole, `across`'
     /// what, the replaced branch's `again`. None when kept from each change.
     pub cause: Option<String>,
-    /// What of a view kept from each change isn't kept from each write's rows alone (EXPLAIN and `pondra.flows` will say it,
-    /// G1f); None otherwise. `reason` stays the rerun's reason only.
-    #[cfg_attr(not(test), allow(dead_code))] // (G1f says it in EXPLAIN and pondra.flows)
-    pub note: Option<String>,
 }
 
 impl Way {
@@ -347,14 +341,16 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
     let of = crate::query::table_ref(&source.name);
     let nodes = walk(kept, &of);
     let (view, reason, step, cause) = chosen(plan, kept, source, &nodes, &of);
-    let note = matches!(view, Rule::OnChange | Rule::AddsUp).then(|| note(kept, source)).flatten();
-    Way { nodes, view, reason, step, cause, note }
+    Way { nodes, view, reason, step, cause }
 }
 
-/// What of a view kept from each change isn't kept from each write's rows alone (`Way::note`): a table one join reads on
-/// both sides works the whole query out again. Joined with "; ".
-fn note(kept: &LogicalPlan, source: &Source) -> Option<String> {
-    let notes: Vec<String> = source.looks_up.iter().filter(|t| read_on_both_sides(kept, t)).map(|t| format!("{t} is read on both sides of a join, so a write to {t} works the whole query out again")).collect();
+/// What of a view kept from each change (`Rule::OnChange`, `Rule::AddsUp`) isn't kept from each write's rows alone, of
+/// `kept` (the plan its table keeps, `Source::kept`) and the tables it looks up as writes arrive (`views::looks_up_of`,
+/// worked out once `way` keeps it from each change): a table one join reads on both sides works the whole query out
+/// again. Joined with "; "; None when nothing does. `Way::reason` stays the rerun's reason only.
+#[cfg_attr(not(test), allow(dead_code))] // (G1f says it in EXPLAIN and pondra.flows)
+pub(crate) fn note(kept: &LogicalPlan, looks_up: &[String]) -> Option<String> {
+    let notes: Vec<String> = looks_up.iter().filter(|t| read_on_both_sides(kept, t)).map(|t| format!("{t} is read on both sides of a join, so a write to {t} works the whole query out again")).collect();
     (!notes.is_empty()).then(|| notes.join("; "))
 }
 
@@ -730,8 +726,8 @@ mod tests {
 
     /// What `views::made` reads before it decides, for a view's query as its CREATE carries it: the plan and the
     /// `Source`, read as made reads them (the test's own reading: a change to made's reads that `way` doesn't follow
-    /// shows here).
-    async fn seen(lake: &Lake, sql: &str) -> Result<(LogicalPlan, Source)> {
+    /// shows here), and the tables it would look up, kept from each change (`note`'s).
+    async fn seen(lake: &Lake, sql: &str) -> Result<(LogicalPlan, Source, Vec<String>)> {
         let node = crate::auth::Principal::node();
         let scope = &node.scope;
         let sql = crate::views::written_in(lake, sql, scope).await?;
@@ -760,7 +756,7 @@ mod tests {
             Err(_) => vec![],
         };
         let kept = kept.map(|(k, _, m)| (k, m));
-        Ok((plan, Source { name, meta, upstream, replaced_by, joins, looks_up, kept }))
+        Ok((plan, Source { name, meta, upstream, replaced_by, joins, kept }, looks_up))
     }
 
     /// `way` picks what `views::made` picks, for each shape of the Nexmark and random_views.py queries, the harness's
@@ -857,23 +853,24 @@ mod tests {
             let d = ds.into_iter().next().unwrap();
             let Ddl::CreateMaterialized { sql: query, .. } = &d else { panic!("{create}") };
             let query = query.clone();
-            let (plan, source) = seen(&lake, &query).await?;
+            let (plan, source, looks_up) = seen(&lake, &query).await?;
             crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
             let v = lake.cat.get::<View>(&crate::views::view_key(name)).await?.with_context(|| format!("no view {name}"))?;
             let today = (v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string(), v.rerun.as_ref().map(|r| r.reason.clone()));
             assert_eq!(today, (refresh.to_string(), reason), "{name}: made's way, as G1a pinned it: {sql}");
             let got = way(&plan, &source);
+            let noted = || note(source.kept.as_ref().map_or(&plan, |(k, _)| k), &looks_up);
             assert_eq!((got.refresh().to_string(), got.reason.clone()), today, "{name}: the walk picks what made picked: {sql}\n{:#?}", got.nodes);
             match name {
-                "q0" => assert_eq!((got.step, got.cause.clone(), got.note.clone()), (None, None, None)),
+                "q0" => assert_eq!((got.step, got.cause.clone(), noted()), (None, None, None)),
                 "h2" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Source), Some("customers_history is a history view, whose __start_at and __end_at are worked out as it is read".to_string()))),
                 "counted" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Kept), source.kept.as_ref().err().cloned())),
                 "ranked" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Across), Some("ORDER BY or LIMIT over orders looks across its rows".to_string()))),
                 "med_top" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Replaced), Some("med_o runs its query again".to_string()))),
                 "rv_full_rows" => assert_eq!((got.step, got.cause.clone()), (Some(Step::Across), Some("a FULL JOIN gives rows without one of o's rows".to_string()))),
                 // (the notes: what a view kept from each change works out again beyond its own write's rows)
-                "rv_left_null_groups" => assert_eq!(got.note, None),
-                "twice" => assert_eq!(got.note.as_deref(), Some("m is read on both sides of a join, so a write to m works the whole query out again")),
+                "rv_left_null_groups" => assert_eq!(noted(), None),
+                "twice" => assert_eq!(noted().as_deref(), Some("m is read on both sides of a join, so a write to m works the whole query out again")),
                 _ => {}
             }
         }
