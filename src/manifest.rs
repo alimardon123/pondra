@@ -227,8 +227,8 @@ pub async fn list(lake: &Lake, meta: &TableMeta) -> Result<Vec<Manifest>> {
     match &meta.sealed {
         Some(s) => {
             let mut all: Vec<Manifest> = serde_json::from_slice(&object(lake, &s.list).await?)?;
-            if let Some(id) = crate::branch::base_of(&s.list) {
-                all.iter_mut().for_each(|m| m.path = crate::branch::rebase(&m.path, id)); // (a branch's base's list names its paths: ADR-047)
+            if let Some(id) = crate::store::base_of(&s.list) {
+                all.iter_mut().for_each(|m| m.path = crate::store::rebase(&m.path, id)); // (a branch's base's list names its paths: ADR-047)
             }
             Ok(all)
         }
@@ -239,8 +239,8 @@ pub async fn list(lake: &Lake, meta: &TableMeta) -> Result<Vec<Manifest>> {
 /// The files in one manifest.
 pub async fn files(lake: &Lake, m: &Manifest) -> Result<Vec<DataFile>> {
     let mut all: Vec<DataFile> = serde_json::from_slice(&object(lake, &m.path).await?)?;
-    if let Some(id) = crate::branch::base_of(&m.path) {
-        all.iter_mut().for_each(|f| crate::branch::rebase_file(f, id));
+    if let Some(id) = crate::store::base_of(&m.path) {
+        all.iter_mut().for_each(|f| crate::store::rebase_file(f, id));
     }
     Ok(all)
 }
@@ -336,7 +336,7 @@ pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool
     if taking.is_empty() {
         return Ok(false);
     }
-    let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::sys::with_sys(meta).schema()?);
+    let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::row_stamps::with_sys(meta).schema()?);
     let (mut sealing, kept): (Vec<DataFile>, Vec<DataFile>) = std::mem::take(&mut meta.files).into_iter().partition(|f| taking.contains(&f.path));
     meta.files = kept;
     meta.files.sort_by_key(|f| f.ord);
@@ -367,7 +367,7 @@ pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool
 /// Sixteen bytes that name `body` by what it holds, the first half of its SHA-256: a sealed manifest's file name
 /// (`sealed_into`) and an Avro file's sync marker (`iceberg::ocf`), so the same contents make the same bytes.
 pub fn named_by(body: &[u8]) -> [u8; 16] {
-    crate::crypto::sha256(body)[..16].try_into().expect("a SHA-256 has 32 bytes")
+    crate::text::sha256(body)[..16].try_into().expect("a SHA-256 has 32 bytes")
 }
 
 /// `files` sealed under `dir` of another lake's `store` (a backup's: ADR-070), as `seal` keeps them:

@@ -15,7 +15,7 @@ doctest = false # (the modules' docs are prose and SQL, not Rust examples)
 # build without the lake never compiled; CI checks `--features lake`.)
 default = ["lake"]
 # What a node's base floor needs beyond the core: the lake's bucket clients and the libc calls (the root's `lake`).
-lake = ["tokio/full", "dep:http", "dep:reqwest", "dep:object_store", "dep:object_store_df", "dep:libc"] # (`tokio/full`: spawns.rs builds the multi-thread runtime)
+lake = ["tokio/full", "dep:http", "dep:reqwest", "dep:object_store", "dep:object_store_df", "dep:libc", "dep:sha2"] # (`tokio/full`: spawns.rs builds the multi-thread runtime)
 # The doors' deps the base floor uses (the root's `doors`).
 doors = ["lake", "dep:axum", "dep:http-body-util", "dep:log"]
 # The sim (redesign step 3): the root's `sim` gates base's `any(test, feature = "sim")` items.
@@ -45,6 +45,7 @@ http-body-util = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 object_store_df = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio.workspace = true
