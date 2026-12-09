@@ -219,15 +219,16 @@ struct Counter {
 
 /// `approx_top_k`'s accumulator: a space-saving table of at most `cap` values, `k`, `seen` (the non-NULL values so far: the row
 /// number each entry's `last` takes), `next_id` (the next entry's id), `order` (the same entries keyed by (count, last, id), so the
-/// smallest is the first key), x's type `ty`, and the answer's type `out` for an empty input.
+/// smallest is the first key), x's type `ty`, and the answer's type `out` for an empty input. Each value is held once, shared by
+/// the table and `order` (12-09 audit L8).
 #[derive(Debug)]
 struct TopK {
     k: usize,
     cap: usize,
     seen: u64,
     next_id: u64,
-    table: HashMap<ScalarValue, Counter>,
-    order: BTreeMap<(u64, u64, u64), ScalarValue>,
+    table: HashMap<Arc<ScalarValue>, Counter>,
+    order: BTreeMap<(u64, u64, u64), Arc<ScalarValue>>,
     ty: DataType,
     out: DataType,
 }
@@ -240,16 +241,19 @@ impl TopK {
     /// Puts `v` in the table with these numbers, and in `order`.
     fn insert(&mut self, v: ScalarValue, count: u64, error: u64, last: u64) {
         self.next_id += 1;
-        let c = Counter { count, error, last, id: self.next_id };
+        let (c, v) = (Counter { count, error, last, id: self.next_id }, Arc::new(v));
         self.order.insert((c.count, c.last, c.id), v.clone());
         self.table.insert(v, c);
     }
 
-    /// Takes `v` out of the table and out of `order`, giving back its entry.
-    fn remove(&mut self, v: &ScalarValue) -> Option<Counter> {
-        let c = self.table.remove(v)?;
-        self.order.remove(&(c.count, c.last, c.id));
-        Some(c)
+    /// Adds `count` and `error` to `v`'s entry where the table has it, its last appearance now `last`: its numbers changed
+    /// in place and only its key in `order` moved. Whether it had one.
+    fn add(&mut self, v: &ScalarValue, count: u64, error: u64, last: u64) -> bool {
+        let Some(c) = self.table.get_mut(v) else { return false };
+        let held = self.order.remove(&(c.count, c.last, c.id)).expect("an entry of the table is in its order");
+        (c.count, c.error, c.last) = (c.count + count, c.error + error, last);
+        self.order.insert((c.count, c.last, c.id), held);
+        true
     }
 
     /// Counts one more `v`: a value not in a full table takes the place of the smallest count (the oldest on a tie), and
@@ -257,12 +261,13 @@ impl TopK {
     fn offer(&mut self, v: ScalarValue) {
         self.seen += 1;
         let last = self.seen;
-        if let Some(old) = self.remove(&v) {
-            self.insert(v, old.count + 1, old.error, last);
-        } else if self.table.len() < self.cap {
+        if self.add(&v, 1, 0, last) {
+            return;
+        }
+        if self.table.len() < self.cap {
             self.insert(v, 1, 0, last);
         } else if let Some(((count, _, _), evicted)) = self.order.pop_first() {
-            self.table.remove(&evicted);
+            self.table.remove(&*evicted);
             self.insert(v, count + 1, count, last);
         }
     }
@@ -272,7 +277,7 @@ impl TopK {
         if self.table.len() <= self.cap {
             return;
         }
-        let mut all: Vec<(ScalarValue, Counter)> = self.table.drain().collect();
+        let mut all: Vec<(Arc<ScalarValue>, Counter)> = self.table.drain().collect();
         all.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.1.last.cmp(&b.1.last)));
         all.truncate(self.cap);
         self.order.clear();
@@ -300,9 +305,8 @@ impl Accumulator for TopK {
                 self.seen += 1;
                 let (count, error, last) = (cs.value(i), es.value(i), self.seen);
                 let v = ScalarValue::try_from_array(&vs, i)?;
-                match self.remove(&v) {
-                    Some(c) => self.insert(v, c.count + count, c.error + error, last),
-                    None => self.insert(v, count, error, last),
+                if !self.add(&v, count, error, last) {
+                    self.insert(v, count, error, last);
                 }
             }
             self.trim();
@@ -310,7 +314,7 @@ impl Accumulator for TopK {
         Ok(())
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let mut entries: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (v, *c)).collect();
+        let mut entries: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (&**v, *c)).collect();
         entries.sort_by_key(|(_, c)| c.last);
         let values: Vec<ScalarValue> = entries.iter().map(|(v, _)| (*v).clone()).collect();
         let counts: Vec<ScalarValue> = entries.iter().map(|(_, c)| ScalarValue::UInt64(Some(c.count))).collect();
@@ -326,15 +330,15 @@ impl Accumulator for TopK {
             return ScalarValue::try_from(&self.out);
         }
         // The most frequent first; ties by the last appearance, the earliest first.
-        let mut ranked: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (v, *c)).collect();
+        let mut ranked: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (&**v, *c)).collect();
         ranked.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.1.last.cmp(&b.1.last)));
         let top: Vec<ScalarValue> = ranked.into_iter().take(self.k).map(|(v, _)| v.clone()).collect();
         Ok(ScalarValue::List(ScalarValue::new_list_nullable(&top, &self.ty)))
     }
     fn size(&self) -> usize {
-        // The two maps' allocations, and each value's heap (its inline size is in the allocations); each value is held twice.
-        let heap: usize = self.table.keys().chain(self.order.values()).map(|v| v.size() - size_of::<ScalarValue>()).sum();
-        size_of::<Self>() + self.table.capacity() * size_of::<(ScalarValue, Counter)>() + self.order.len() * size_of::<((u64, u64, u64), ScalarValue)>() + heap
+        // The two maps' allocations, and each value once, in its shared allocation (its size and the Arc's two counts).
+        let held: usize = self.table.keys().map(|v| v.size() + 2 * size_of::<usize>()).sum();
+        size_of::<Self>() + self.table.capacity() * size_of::<(Arc<ScalarValue>, Counter)>() + self.order.len() * size_of::<((u64, u64, u64), Arc<ScalarValue>)>() + held
     }
 }
 
@@ -774,6 +778,7 @@ mod tests {
         top.update_batch(&[col]).unwrap();
         assert_eq!(top.table.len(), 4);
         assert_eq!(top.order.len(), 4);
+        assert!(top.table.keys().all(|v| Arc::strong_count(v) == 2), "(each value held once, by the table and its order: 12-09 audit L8)");
         assert_eq!(top.evaluate().unwrap(), ints(&[5, 7]));
     }
 
