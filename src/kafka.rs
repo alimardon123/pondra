@@ -1418,7 +1418,7 @@ async fn read(app: &App, table: &str, meta: &TableMeta, offset: u64, visible: u6
             let (from, piece) = (start.saturating_sub(logged), (limit as u64 / 64).clamp(1_000, 1_000_000));
             let partial = held - logged > from + piece;
             if held > logged {
-                rows.extend(app.lake.filed_rows(&seg, table, false, from, piece).await?.iter().map(|b| crate::query::conform(b, &s)).collect::<Result<Vec<_>>>()?);
+                rows.extend(crate::query::filed_rows(&app.lake, &seg, table, false, from, piece).await?.iter().map(|b| crate::query::conform(b, &s)).collect::<Result<Vec<_>>>()?);
             }
             let rows = concat_batches(&s, &rows)?;
             if rows.num_rows() > 0 {
