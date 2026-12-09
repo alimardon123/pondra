@@ -677,8 +677,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     }
     crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`: binding prints the text back without it, 11-07 audit M2)
     let sql = &crate::languages::inline(sql)?; // (a parameter of Spark SQL's is in its text: bound once it is Pondra's)
-    let sql = &crate::past_names::syntax(sql); // (`t AT (VERSION => $v)`)
-    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`)
+    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`)
     let values = params.iter().map(|(k, v)| Ok((k.clone(), literal(v).map_err(|e| unbound(&[format!("${k}")], Some(format!("{e:#}"))))?))).collect::<Result<HashMap<_, _>>>()?;
     let bound = |p: &str| numbered || p.trim_start_matches('$').starts_with(|c: char| c.is_alphabetic() || c == '_');
     named_as_written(&mut stmts, |e| {
@@ -1173,6 +1172,7 @@ pub fn split(text: &str) -> Vec<String> {
 /// One statement that another statement answered with, as a procedure's body is run: here, as its caller, one deeper
 /// (`Who::depth`, which a procedure's CALL counts too). An installed extension's statement answers with these
 /// (`extension::answered`, step 15-5).
+#[cfg(feature = "wasm-host")]
 pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
     ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");
     one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
@@ -1337,7 +1337,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
     let answer = crate::app::answering(async {
         match who.files {
-            true => app.query_as(&crate::sys::planned(sql)?, Some("0"), true, &who.scope).await, // (a file here: this node only)
+            true => app.query_as(&crate::sys::planned(sql)?, None, Some("0"), true, &who.scope).await, // (a file here: this node only)
             false => app.query(sql, None, &who.scope).await,
         }
     });
@@ -1850,7 +1850,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
 /// Does `sql` call a Python function that may answer differently each time (so its result mustn't
 /// be remembered)? In a view it reads too.
 pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "wasm-host")]
     if crate::extension::calls(lake, sql, |_, f| f.volatile, scope).await {
         return true; // (an extension's function that says it may answer the same arguments differently: `extension.rs`)
     }
@@ -1862,7 +1862,7 @@ pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
 /// each would call it. So does a query that calls a function of an extension that reads files: they are read as its caller
 /// may, whose scope only the node it was asked of has (another node runs its share as itself).
 pub async fn pinned(lake: &Lake, sql: &str, scope: &Scope) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "wasm-host")]
     if crate::extension::calls(lake, sql, |r, f| !f.columns.is_empty() || !r.files.is_empty(), scope).await {
         return true; // (an extension's table function, as a Python one, and one that reads files as its caller: `extension.rs`)
     }
@@ -2009,7 +2009,7 @@ mod tests {
                 for (sql, want, places) in [
                     ("SELECT a FROM t", "SELECT a FROM crm.t", Places::Tree),
                     ("INSERT INTO t VALUES (1)", "INSERT INTO crm.t VALUES (1)", Places::Tree),
-                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Lost),
+                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Tree),
                     ("SELECT 1 AS a", "SELECT 1 AS a", Places::Sent),
                 ] {
                     crate::context::scope(async {
@@ -2023,6 +2023,14 @@ mod tests {
                     let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?;
                     assert!(front.text.contains("crm.t") || front.text.contains("\"at:") || places == Places::Sent, "{sql}: {}", front.text);
                     assert_eq!(front.sent, places, "{sql}: the door's places, then the front's");
+                }
+                // (a CTE read at a moment with a comment in its AT, which only the fallback's hook reads: the CTE's query as it
+                // was, never the lake's c, as with no comment)
+                for sql in ["WITH c AS (SELECT 1 AS x) SELECT * FROM c AT (VERSION => 3)", "WITH c AS (SELECT 1 AS x) SELECT * FROM c AT /*x*/ (VERSION => 3)"] {
+                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?;
+                    let at = front.text.split('"').find(|p| p.starts_with("at:")).ok_or_else(|| anyhow::anyhow!("{sql}: {}", front.text))?;
+                    let spec = crate::past_names::Spec::of(at)?;
+                    assert!(spec.query.as_deref().is_some_and(|q| q.contains("SELECT 1 AS x")), "{sql}: {}", front.text);
                 }
                 crate::context::scope(async {
                     let current = crate::path::currents(&lake, "SELECT current_schema() AS s");

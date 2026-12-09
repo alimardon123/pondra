@@ -662,8 +662,22 @@ fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
 /// The first function in `plan` whose answer may change with nothing else changing (`now()`,
 /// `random()`, a Python function not declared IMMUTABLE).
 fn changing(plan: &LogicalPlan) -> Option<String> {
+    first_changing(plan, |_| false)
+}
+
+/// The first function in `plan` whose answer may change with nothing else changing (`changing`), in what decides which rows
+/// are in and what they count: every node's expressions but a projection's (`now() AS seen` stamps a row as it arrives).
+pub(crate) fn deciding(plan: &LogicalPlan) -> Option<String> {
+    first_changing(plan, |n| matches!(n, LogicalPlan::Projection(_)))
+}
+
+/// The walk `changing` and `deciding` share: the expressions of each node `skip` doesn't pass over.
+fn first_changing(plan: &LogicalPlan, skip: fn(&LogicalPlan) -> bool) -> Option<String> {
     let mut found = None;
     let _ = plan.apply_with_subqueries(|node| {
+        if skip(node) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
         for e in node.expressions() {
             let _ = e.apply(|x| {
                 if let Expr::ScalarFunction(f) = x {

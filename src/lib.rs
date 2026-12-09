@@ -66,6 +66,7 @@ mod div;
 mod interval_text;
 mod letter_case;
 mod radix;
+#[cfg(feature = "spark")]
 mod sparksql;
 use pondra_base::parsed;
 use pondra_base::context;
@@ -307,7 +308,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod txn;
 #[cfg(feature = "lake")] mod returning;
 #[cfg(feature = "lake")] mod with_writes;
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1)
+#[cfg(feature = "wasm-host")] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1, a lean build none)
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
 #[cfg(feature = "lake")] mod past;
@@ -331,6 +332,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod python;
 #[cfg(feature = "lake")] mod runs;
 #[cfg(feature = "lake")] mod join_filters;
+#[cfg(feature = "lake")] #[cfg_attr(not(test), allow(dead_code))] mod place; // (its callers: the exchange by key, J8, and by-key runs)
 #[cfg(feature = "lake")] mod skew;
 #[cfg(feature = "lake")] mod replace;
 #[cfg(feature = "lake")] mod routines;
@@ -413,6 +415,7 @@ pub(crate) fn built_in() -> &'static registry::Built {
         &sharing_client::SHARING,
         #[cfg(feature = "lake")]
         &sso::SSO,
+        #[cfg(feature = "spark")]
         &sparksql::SPARK,
         &engine::ENGINE,
         &pg_functions::POSTGRES,

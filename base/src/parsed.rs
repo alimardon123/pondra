@@ -18,10 +18,16 @@ type Parsed = crate::context::Parsed;
 /// for `signed`'s parentheses. Under the one-parse check (`checked`) each query is held to its print: it reads back as
 /// it means (`reads_back`).
 pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    Arc::try_unwrap(shared(sql)).unwrap_or_else(|kept| (*kept).clone()) // (a kept parse copied outside the lock: another statement's look waits for no copy)
+}
+
+/// `generic`'s parse of `sql`, kept as `generic` keeps it and not copied: for a caller that hands it on as it is (a door's
+/// query: `engine::handed_query`) or copies it only to change it (`sys::planned_front`).
+pub fn shared(sql: &str) -> Parsed {
     if sql.len() > LONGEST {
-        return Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
+        return Arc::new(Parser::parse_sql(&GenericDialect {}, sql).map(signed_all));
     }
-    (*kept_generic(sql)).clone() // (copied outside the lock: another statement's look waits for no copy)
+    kept_generic(sql)
 }
 
 /// Whether GenericDialect refuses `sql`: `generic`'s parse, kept as it keeps it, without a copy of its statements (a
@@ -175,12 +181,19 @@ pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
     if sql.len() > LONGEST {
         return;
     }
-    if checked() {
-        let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
-        // (a panic: a request's is answered as an error, so a gate's run names the text; keep says nothing to its caller)
-        assert!(theirs.as_ref().is_ok_and(|t| *t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
-    }
+    held(sql, &stmts);
     crate::context::keep(sql, stmts);
+}
+
+/// Under the one-parse check (`checked`), that `stmts` is `sql`'s own parse: a tree kept as its text's (`keep`), or handed
+/// down as a value with the text that the nodes a query spreads to are sent (`text::text_held`), is the tree they plan.
+/// A text past `LONGEST` is neither kept nor held.
+pub(crate) fn held(sql: &str, stmts: &[Statement]) {
+    if checked() && sql.len() <= LONGEST {
+        let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
+        // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
+        assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
+    }
 }
 
 /// Whether the front's trees are checked against the parse of their text (`keep`, `engine::datafusions_parse`):

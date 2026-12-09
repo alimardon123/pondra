@@ -814,6 +814,7 @@ pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
 /// Changes the session it runs in, in any of `sql`'s statements: a setting (SET, RESET, USE, DISCARD, PREPARE…), a
 /// `$name`'s value or a cursor's statement. `is_write` lets each through, as a read door runs them in its own session; a
 /// statement's query (an extension's `request@1`) runs in its caller's, so it refuses them too (audit 12-08 L1's review).
+#[cfg(feature = "wasm-host")]
 pub(crate) fn changes_session(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some())
 }
@@ -874,7 +875,13 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
         let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);
         crate::app::answering(async {
             match files {
-                true => app.query_as(&crate::sys::planned(&front.text)?, Some("0"), true, scope).await, // (a file here: this node only)
+                true => {
+                    // (a file here: this node only; planned from its tree, rewritten as `query_front` rewrites it, but with
+                    // no second try without the system-column rewrite when the plan fails with an `excluded` error, as
+                    // `query_front` makes one: there is none here)
+                    let planned = crate::sys::planned_front(front, true)?;
+                    app.query_as(&planned.text, planned.tree.as_ref(), Some("0"), true, scope).await
+                }
                 false => app.query_front(front, params, how.spread, scope).await, // (phase 6, step 8)
             }
         })
