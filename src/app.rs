@@ -303,17 +303,9 @@ impl App {
             let over = if spread == Some("0") || !params.is_empty() || self.here_only_for(spread_sql, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
             // (boxed, and only with nodes to spread over: its future is 300 KB, which every query on one node carried)
             let spread_out = match over.live > 1 {
-                true => {
-                    // (its own share and the log tail are planned here from its text (`spmd::plan`): its tree kept as that
-                    // text's parse, so neither parses it again; an EXPLAIN ANALYZE's spreads its query, another text)
-                    // (copied only when the text has none kept yet: a tree the front kept as this very text's is found as it is)
-                    if let (Some(Ok(stmts)), None) = (tree.map(|t| &**t), &analyzed) {
-                        if crate::parsed::already(query).is_none() {
-                            crate::parsed::keep(query, stmts.clone());
-                        }
-                    }
-                    Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, spread == Some("1"), analyzed.is_some(), scope)).await
-                }
+                // (the parse goes along for the parts planned here (`spmd::Slice::tree`); an EXPLAIN ANALYZE spreads
+                // its query, another text, parsed where it is planned)
+                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, tree.filter(|_| analyzed.is_none()), spread == Some("1"), analyzed.is_some(), scope)).await,
                 false => Ok(None),
             };
             match spread_out {

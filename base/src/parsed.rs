@@ -179,7 +179,7 @@ pub fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
 /// asks for `sql`'s parse takes them, and the text is not parsed again. It parses back to the same statements (sqlparser's
 /// `Display`). Under the one-parse check (`checked`) each tree kept is held to the text's own parse here, and the one the
 /// engine plans from to DataFusion's parse of the text too (`engine::datafusions_parse`).
-pub fn keep(sql: &str, stmts: Vec<Statement>) {
+pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
     if sql.len() > LONGEST {
         return;
     }
