@@ -436,7 +436,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
-        return crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await;
+        return crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await;
     }
     use datafusion::prelude::{ident, lit};
     let g = ident(&o.column);
@@ -445,7 +445,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
         rows = rows.filter(g.clone().gt_eq(lit(lo)))?;
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
-    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await
+    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await
 }
 
 /// A sliding window's query (`Once::hop`) over its panes (`__open`): each window that starts on a pane is the panes it

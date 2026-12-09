@@ -134,6 +134,12 @@ pub struct Src {
     /// from before sends none, and its producers' marks are the lake's, as they were.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub door: bool,
+    /// The table its rows were made for, by that table's own id (`TableMeta::marks`): the leader takes them only into it,
+    /// not into another table that took its name since (`Ack::gone`): a streaming task's run across its target's RENAME and
+    /// a CREATE under the old name (audit 12-09 M3). None: whichever table has the name, as before (a node from before, a
+    /// door, a table made before 12-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_table: Option<String>,
 }
 
 /// The name a producer's mark is kept under (`p/{name}`), on the leader, with the table its batch goes to as the leader has
@@ -1317,7 +1323,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // a node checked against the rules that keep or leave out a row (EXPECT, FOREIGN KEY) are refused, as stale,
         // when the table's rules are other ones now (`Part::rules`): the node that wrote them checks them again. Rows a node
         // packed before views joined the table (it was not `looked_up` then) are stale too: sent again, they go through the
-        // leader's lock (`routed`), where the views see their groups.
+        // leader's lock (`routed`), where the views see their groups. Rows made for one table (`Src::for_table`) go into no other that took its name since.
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
         // (a table this flush makes is its own entry: `defined`)
@@ -1329,6 +1335,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             };
             match meta {
                 None => acks[i].gone = true,
+                Some(m) if p.src.as_ref().and_then(|s| s.for_table.as_deref()).is_some_and(|id| m.marks.as_deref() != Some(id)) => acks[i].gone = true, // (made for another table that had the name: `Src::for_table`)
                 Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
                 Some(m) if !f.checked && m.looked_up => acks[i].stale = true,
                 Some(m) if !f.checked && p.rules.as_ref().is_some_and(|r| !r.iter().map(String::as_str).eq(m.rule_ids())) => acks[i].stale = true,
@@ -1942,7 +1949,7 @@ mod tests {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door }), placed: None, rules: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None }), placed: None, rules: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -2007,7 +2014,7 @@ mod tests {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))] };
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))] };
         let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
         let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
         assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
@@ -2031,7 +2038,7 @@ mod tests {
     /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
     fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![] }
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![] }
     }
 
     /// A part checked against rules the table has no longer is refused as stale and not committed; a node from before the
@@ -2062,6 +2069,40 @@ mod tests {
         // the derived rows never commit without their append, whichever step refuses them)
         assert!(matches!(s.commit(pack(&lake, &[derived]).await?).await, Outcome::Retry(_)), "a flush with a derived part and a stale append goes back to be packed again");
         assert_eq!(mark(&lake, "derived").await, None);
+        done(lake, dir).await
+    }
+
+    /// Audit 12-09 M3: rows made for one table (`Src::for_table`, its `TableMeta::marks`) go into no other that took its name
+    /// since (`Ack::gone`, not committed, its producer's mark stays); the table they were made for takes them, and so does
+    /// whichever table has the name when they name none (a node from before).
+    #[tokio::test]
+    async fn rows_made_for_a_table_go_into_no_other_under_its_name() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let made = |marks: &str| {
+            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+            m.marks = Some(marks.into());
+            (table_key("t"), json(&m))
+        };
+        lake.cat.commit(vec![made("one")], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let batch = |src: Src| {
+            let mut a = one_row("t", "task:x", None);
+            a.src = src;
+            a
+        };
+        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from) };
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
+        assert_eq!(mark(&lake, "task:x").await, Some(1));
+        lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)
+        match s.commit(pack(&lake, &[batch(src(2, Some(1), Some("one")))]).await?).await {
+            Outcome::Acks(a) => assert!(a[0].gone, "made for the table renamed away: not taken into the new one"),
+            _ => panic!("a flush whose part is gone is answered per part"),
+        }
+        assert_eq!(mark(&lake, "task:x").await, Some(1), "its mark does not move");
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(2, Some(1), Some("two")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for the new table: committed");
+        assert_eq!(mark(&lake, "task:x").await, Some(2));
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(3, Some(2), None))]).await?).await, Outcome::Acks(a) if !a[0].gone), "no table named: whichever has the name");
+        assert_eq!(mark(&lake, "task:x").await, Some(3));
         done(lake, dir).await
     }
 
