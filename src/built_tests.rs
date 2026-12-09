@@ -247,6 +247,14 @@ mod dialect {
             ("CREATE TABLE t (x INT) TBLPROPERTIES (write.format.default = 'parquet', k = 1)", "CREATE TABLE t (x INT) TBLPROPERTIES ('write.format.default' = 'parquet', k = 1)"),
             ("SELECT top.x FROM t AS top", "SELECT \"top\".x FROM t AS \"top\""),
             ("SELECT top FROM t", "SELECT \"top\" FROM t"),
+            // (DuckDB's star before a pattern: COLUMNS over the names, NOT's through pondra_unlike; one that is no regular
+            // expression is written as it is, for the tree pass to refuse, 2201B: `friendly::select_forms`)
+            ("SELECT * LIKE 'i%' FROM t", "SELECT COLUMNS('^(?s:i.*)$') FROM t"),
+            ("SELECT x, * NOT LIKE 'a.b%' FROM t", "SELECT x, COLUMNS(pondra_unlike('^(?s:a\\.b.*)$')) FROM t"),
+            ("SELECT DISTINCT * NOT ILIKE 'A_' FROM t", "SELECT DISTINCT COLUMNS(pondra_unlike('(?i)^(?s:A.)$')) FROM t"),
+            ("SELECT * SIMILAR TO '(id|k)' FROM t", "SELECT COLUMNS('(?:(id|k))') FROM t"),
+            ("SELECT x, * NOT SIMILAR TO 'id' FROM t", "SELECT x, COLUMNS(pondra_unlike('(?:id)')) FROM t"),
+            ("SELECT * SIMILAR TO '(' FROM t", "SELECT COLUMNS('(?:()') FROM t"),
             // (two forms in one, and SQL Server's TOP beside a name)
             ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
             ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
@@ -268,10 +276,12 @@ mod dialect {
             "SELECT id FROM t LIMIT 25 % 7", "SELECT id FROM t LIMIT 10 % abs(-3)", "SELECT TOP 10 PERCENT x FROM t", "SELECT struct(x IS NULL) FROM t",
             "SELECT tblproperties.x FROM tblproperties", "SELECT TOP 3 top.x FROM t AS top", "SELECT x AS top FROM top JOIN u ON top.k = u.k WHERE top.y = 1",
             "SELECT * FROM (SELECT 1 AS a) filter (b)", "SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3)",
+            "SELECT * ILIKE 'a%' FROM t", "SELECT x, * ILIKE 'a%' FROM t", "SELECT * FROM t WHERE y LIKE 'a%' AND z NOT ILIKE 'b'",
         ] {
             assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");
         }
         assert!(parse("ALTER TABLE t SET TBLPROPERTIES (a. b = 1)").0.is_err(), "a key with a space in it is no dotted key");
+        assert!(parse("SELECT * LIKE 'a!%' ESCAPE '!' FROM t").0.is_err(), "a star's pattern with an ESCAPE is left for generic to refuse");
         // (an error stands in the text as sent: its BY at column 49, not 56 where the written `10 PERCENT` would put it)
         let e = crate::parsed::read("SELECT x FROM t TABLESAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
         assert!(e.contains("found: BY at Line: 1, Column: 49"), "{e}");
@@ -324,6 +334,28 @@ mod dialect {
             assert!(generic(example).is_err(), "sqlparser reads {form} now ({upstream}): delete {pass}'s part for it");
             assert!(parse(example).0.is_err(), "no hook reads {form}: it is {pass}'s");
         }
+    }
+}
+
+/// The forms generic's tokenizer reads otherwise, which only the text pass `friendly.text` (`friendly::text`) writes before
+/// the parse: digit groups (generic reads `1_000` as `1 AS _000`), `0x`, `0o` and `0b` numbers (`0x1F` as MySQL's
+/// `X'1F'`), `^` as Postgres's power (generic's XOR) and DuckDB's prefix alias `d: id`. A hook reads tokens, so these
+/// stay one text pass until after 1.0, in the order they are read now (step 8, 12-09); a count that may only fall.
+mod lexed {
+    #[test]
+    fn the_lexer_forms_are_one_counted_text_pass() {
+        const LEXED: &[(&str, &str, &str)] = &[
+            ("digit groups", "SELECT 1_000_000 AS n", "SELECT 1000000 AS n"),
+            ("0x, 0o and 0b numbers", "SELECT 0x1F", "SELECT 31"),
+            ("^ as a power", "SELECT 2 ^ 10 FROM t", "SELECT 2 ** 10 FROM t"),
+            ("a prefix alias", "SELECT d: id * 2 FROM u", "SELECT id * 2 AS d FROM u"),
+        ];
+        assert!(LEXED.len() <= 4, "the lexer forms may only fall: {}", LEXED.len());
+        for (form, sql, wrote) in LEXED {
+            assert_eq!(crate::friendly::text(sql).unwrap(), *wrote, "{form}");
+        }
+        let text: Vec<_> = crate::passes::get().all().iter().filter(|p| matches!(p.run, crate::passes::Run::Text(_)) && p.name.starts_with("friendly.")).map(|p| p.name).collect();
+        assert_eq!(text, ["friendly.text"], "friendly's one text pass");
     }
 }
 
