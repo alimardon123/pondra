@@ -83,7 +83,7 @@ pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dy
     aux.register_table("__shown", Arc::new(MemTable::try_new(schema, vec![vec![shown]])?))?;
     let names = columns().iter().map(|(c, _)| format!("k.\"{c}\"")).collect::<Vec<_>>().join(", ");
     let sql = format!("SELECT * FROM __told UNION ALL SELECT {names} FROM __kept k JOIN __shown s ON k.table_name = s.table_name AND coalesce(k.column_name, '') = s.column_name \
-                       WHERE k.version >= s.since AND (s.until IS NULL OR k.version < s.until)");
+                       WHERE k.fact IS NULL AND k.version >= s.since AND (s.until IS NULL OR k.version < s.until)");
     Ok(crate::engine::sql(&aux, &sql).await?.into_view())
 }
 
