@@ -65,6 +65,8 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize) -> Result<datafu
         (true, false) => Arc::new(f.as_ref().clone().with_data_type(DataType::Float64)),
         // (a type whose storage isn't its text, INET, is given as its text: `whole_batch` reads it; a struct, FILE, as its object)
         (false, _) if !f.data_type().is_nested() && crate::column_types::of(f).is_some_and(|t| t.parse.is_some()) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)),
+        // (a TIMESTAMP's or an INTERVAL's, as its text: `whole_batch` reads it as INSERT does)
+        (false, _) if as_inserted(f.data_type()) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)),
         (false, _) => f.clone(),
     });
     let read = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
@@ -80,6 +82,7 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool]) -> Re
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
+            (false, _) if as_inserted(t) && c.data_type() == &DataType::Utf8 => inserted(c, f)?,
             (false, _) => crate::column_types::parsed(c, f).transpose()?.unwrap_or_else(|| c.clone()), // (an INET's text: its bytes)
             (true, true) => text_column(c.as_string_view(), t)?,
             (true, false) => match doubles(c.as_primitive::<Float64Type>(), t) {
@@ -97,6 +100,27 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool]) -> Re
         return Ok(None);
     }
     Ok(Some(RecordBatch::try_new(schema.clone(), columns)?))
+}
+
+/// A column type whose text JSON gives is read as INSERT reads it (12-09 audit M5), not by arrow's rules: a TIMESTAMP with no
+/// zone, its text the wall-clock time it writes (arrow kept an offset's instant), and an INTERVAL, as Postgres reads one.
+fn as_inserted(t: &DataType) -> bool {
+    matches!(t, DataType::Timestamp(_, None) | DataType::Interval(_))
+}
+
+/// Text JSON gave for a column `as_inserted` names, as INSERT reads it (`fit::strict_to`). A JSON number for a TIMESTAMP is the
+/// count of its unit since 1970, as arrow reads it (Kafka's rows: their microseconds).
+fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
+    let texts = c.as_string::<i32>();
+    let number = |s: &str| s.parse::<i64>().ok();
+    if !matches!(f.data_type(), DataType::Timestamp(..)) || !texts.iter().flatten().any(|s| number(s).is_some()) {
+        return crate::rules::fit::strict_to(c, f);
+    }
+    let counts: ArrayRef = Arc::new(texts.iter().map(|s| s.and_then(number)).collect::<datafusion::arrow::array::Int64Array>());
+    let rest: ArrayRef = Arc::new(texts.iter().map(|s| s.filter(|s| number(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
+    let counts = datafusion::arrow::compute::cast(&counts, f.data_type())?;
+    let read = crate::rules::fit::strict_to(&rest, f)?;
+    Ok(datafusion::arrow::compute::kernels::zip::zip(&datafusion::arrow::compute::is_not_null(&counts)?, &counts, &read)?)
 }
 
 /// Doubles at and above 2^52 are not all whole, and below it a double holds a whole number exactly (`exact_whole`).
@@ -302,6 +326,21 @@ mod tests {
         assert_eq!(b.column(0).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(5), None, None]);
         assert_eq!(b.column(1).as_primitive::<Int64Type>().iter().collect::<Vec<_>>(), [Some(9007199254740993), None, None]);
         assert_eq!(b.column(2).as_string::<i32>().iter().collect::<Vec<_>>(), [None, Some("x"), None]);
+    }
+
+    #[test]
+    fn json_timestamp_and_interval_text_reads_as_insert_does() {
+        // (12-09 audit M5: a TIMESTAMP's text is the wall-clock time it writes, an offset dropped, as INSERT's; a JSON number its
+        // microseconds; an INTERVAL's text as Postgres reads it)
+        use datafusion::arrow::datatypes::{IntervalUnit, TimeUnit};
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let iv = DataType::Interval(IntervalUnit::MonthDayNano);
+        let s = Arc::new(Schema::new(vec![Field::new("ts", ts.clone(), true), Field::new("i", iv.clone(), true)]));
+        let b = from_json(b"{\"ts\":\"2024-01-02 03:04:05+02\",\"i\":\"1 day 02:00:00\"}\n{\"ts\":1704164645000000,\"i\":\"1 mon 2 days\"}\n{\"ts\":null,\"i\":null}\n", &s).unwrap();
+        let micros = b.column(0).as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
+        assert_eq!((micros.value(0), micros.value(1), micros.is_null(2)), (1704164645000000, 1704164645000000, true));
+        let text: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![Some("1 day 02:00:00"), Some("1 mon 2 days"), None]));
+        assert_eq!(b.column(1).as_ref(), crate::rules::fit::strict(&text, &iv).unwrap().as_ref(), "as INSERT reads them");
     }
 
     #[test]

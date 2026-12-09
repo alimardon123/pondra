@@ -212,6 +212,7 @@ PLAIN = {"std", "sync", "collections", "time", "path", "num", "borrow", "regex",
          "i128", "isize", "f32", "f64", "Duration", "PathBuf", "Path", "Regex", "Value", "Bytes", "Cow",
          "NonZeroUsize", "static",
          "crate", "registry", "BuiltIn",  # (a built-in extension's `registry::BuiltIn`: its names and a function, nothing to change)
+         "Built",  # (what the program is built with, `registry::Built`: its extensions and whether it is a unit test's)
          "languages", "Language",  # (a language of the registry's, `languages::Language`: its names and a function too)
          "node_metrics", "Metric",  # (a metric of the registry's, `node_metrics::Metric`: its words and how to read it, as well)
          "Refused",  # (a refused statement of the registry's, `refusals::Refused`: its words and what it says)

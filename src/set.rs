@@ -201,6 +201,7 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String) -> Re
 
 /// The settings the current session set for the installed extension `of` (`SET of.name = …`), by their own names: what its
 /// calls read (`pondra:settings`, `extension::functions`).
+#[cfg(feature = "wasm-host")]
 pub fn of_extension(of: &str) -> Vec<(String, String)> {
     let Some(s) = crate::temp::current() else { return vec![] };
     let prefix = format!("{of}.");

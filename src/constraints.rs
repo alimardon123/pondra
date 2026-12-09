@@ -427,8 +427,8 @@ pub(crate) async fn may_reference(lake: &Lake, table: &str, c: &Constraint, scop
 }
 
 /// Each FOREIGN KEY a statement adds, CREATE TABLE's and ALTER TABLE … ADD CONSTRAINT's, asked of its maker (`may_reference`);
-/// CREATE OR ALTER TABLE's, every link it names, kept or new. A CREATE whose constraints don't read is left to its own
-/// refusal, later.
+/// CREATE OR ALTER TABLE's, every link it names, kept or new; CREATE TABLE … CLONE's, every link its source has (the clone
+/// takes them whole: 12-09 audit M10). A CREATE whose constraints don't read is left to its own refusal, later.
 pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
     match stmt {
         crate::write::Stmt::Create(c) => {
@@ -443,6 +443,17 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
             for d in ds {
                 match d {
                     crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => may_reference(lake, table, k, scope).await?,
+                    // (CREATE TABLE … CLONE: the source's constraints come with the copy, so each link it has is asked of the clone)
+                    crate::ddl::Ddl::Clone { name, from } => {
+                        let (elsewhere, source) = crate::ddl::resolve(lake, from).await?;
+                        let meta = match elsewhere {
+                            Some(_) => None, // (an attached lake's: `clone` refuses it)
+                            None => lake.cat.get::<TableMeta>(&crate::store::table_key(&source)).await?, // (no table: `clone` refuses it)
+                        };
+                        for k in meta.iter().flat_map(|m| &m.constraints) {
+                            may_reference(lake, name, k, scope).await?;
+                        }
+                    }
                     // (CREATE OR ALTER TABLE: the table it says, as a CREATE TABLE, every link it names asked)
                     crate::ddl::Ddl::Object(crate::objects::Op::OrAlterTable { sql, .. }) => {
                         if let Some(made @ crate::write::Stmt::Create(_)) = crate::write::parse(sql) {
@@ -814,7 +825,7 @@ async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src:
 
 /// A checked append as the leader is sent it: u32 header length | JSON (table, src) | Arrow IPC. With rows its checks derived
 /// (`also`), the header is (table, src, [(their table, their IPC's length)]) and their IPC comes before the rows'. With the
-/// rule ids its node checked against (`rules`), the header is (table, src, [...], [rule ids]).
+/// rule ids its node checked against (`rules`), they are a field of src's object (`Sent`): never a fourth element.
 fn encode(table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)], rules: Option<&[String]>) -> Result<Vec<u8>> {
     let derived = also.iter().map(|(t, b)| Ok((t.clone(), crate::log::encode_ipc(std::slice::from_ref(b))?))).collect::<Result<Vec<_>>>()?;
     framed(table, src, &derived, rules, &crate::log::encode_ipc(std::slice::from_ref(batch))?)
@@ -823,10 +834,11 @@ fn encode(table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBa
 /// `encode`'s body around the IPC bytes.
 fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rules: Option<&[String]>, rows: &[u8]) -> Result<Vec<u8>> {
     let lens = || also.iter().map(|(t, b)| (t, b.len())).collect::<Vec<_>>();
-    let head = match (also.is_empty(), rules) {
-        (true, None) => serde_json::to_vec(&(table, src))?, // (as a node from before sends it)
-        (false, None) => serde_json::to_vec(&(table, src, lens()))?,
-        (_, Some(rules)) => serde_json::to_vec(&(table, src, lens(), rules))?,
+    // (the rule ids ride inside src: a leader from before reads the header as it always did, its `Src` skipping them)
+    let sent = Sent { src, rules: rules.map(<[String]>::to_vec) };
+    let head = match also.is_empty() {
+        true => serde_json::to_vec(&(table, sent))?,
+        false => serde_json::to_vec(&(table, sent, lens()))?,
     };
     let mut body = [&(head.len() as u32).to_le_bytes()[..], &head].concat();
     also.iter().for_each(|(_, b)| body.extend_from_slice(b));
@@ -834,24 +846,33 @@ fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rules: Option<&[St
     Ok(body)
 }
 
+/// A checked append's source and the rule ids it was checked against, as one object: the ids are a field beside `Src`'s,
+/// which an older leader's `Src` skips (12-09 audit L11).
+#[derive(Serialize, Deserialize)]
+struct Sent<S> {
+    #[serde(flatten)]
+    src: S,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<String>>,
+}
+
 /// The header of a checked append (`framed`): without derived rows or with them.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Head {
-    Plain(String, Src),
-    Derived(String, Src, Vec<(String, usize)>),
-    Ruled(String, Src, Vec<(String, usize)>, Vec<String>),
+    Plain(String, Sent<Src>),
+    Derived(String, Sent<Src>, Vec<(String, usize)>),
 }
 
 /// `encode`'s body, read back: a body cut short is an error (`tools/fuzz_doors.py` sends such).
 pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>)> {
     let cut = || anyhow::anyhow!("an append cut short");
     let n = u32::from_le_bytes(body.get(..4).ok_or_else(|| anyhow::anyhow!("an empty append"))?.try_into()?) as usize;
-    let (table, src, lens, rules) = match serde_json::from_slice(body.get(4..4usize.saturating_add(n)).ok_or_else(cut)?)? {
-        Head::Plain(t, s) => (t, s, vec![], None),
-        Head::Derived(t, s, l) => (t, s, l, None),
-        Head::Ruled(t, s, l, r) => (t, s, l, Some(r)),
+    let (table, sent, lens) = match serde_json::from_slice(body.get(4..4usize.saturating_add(n)).ok_or_else(cut)?)? {
+        Head::Plain(t, s) => (t, s, vec![]),
+        Head::Derived(t, s, l) => (t, s, l),
     };
+    let (src, rules) = (sent.src, sent.rules);
     let (mut at, mut also) = (4 + n, vec![]);
     for (t, len) in lens {
         let ipc = body.get(at..at.checked_add(len).ok_or_else(cut)?).ok_or_else(cut)?;
@@ -954,11 +975,30 @@ mod tests {
         assert_eq!(got, vec![("pondra$expectations".to_string(), counts.clone())]);
         let (_, _, _, got, rules) = decode(encode("s.t", &src, &batch, &also, None)?.into())?;
         assert_eq!((got.len(), rules), (1, None));
-        // (a node from before: no rule ids, no derived rows, a 2-element header)
+        // (a leader from before 12-08 reads a header of 2 or 3 elements, never 4: the ids ride inside src, which its `Src` skips)
+        let header = |body: &[u8]| -> Result<Vec<u8>> {
+            let head = 4 + u32::from_le_bytes(body[..4].try_into()?) as usize;
+            Ok(body[4..head].to_vec())
+        };
+        for (body, len) in [
+            (encode("s.t", &src, &batch, &[], Some(&ids))?, 2),
+            (encode("s.t", &src, &batch, &also, Some(&ids))?, 3),
+            (encode("s.t", &src, &batch, &also, Some(&[]))?, 3),
+            (encode("s.t", &src, &batch, &[], None)?, 2),
+        ] {
+            let value: serde_json::Value = serde_json::from_slice(&header(&body)?)?;
+            assert_eq!(value.as_array().map(Vec::len), Some(len), "{value}");
+        }
+        // (an older leader's reading of a plain header: its `Src` is read, the rule ids beside it are not)
+        let body = encode("s.t", &src, &batch, &[], Some(&ids))?;
+        let (table, old): (String, crate::log::Src) = serde_json::from_slice(&header(&body)?)?;
+        assert_eq!((table.as_str(), old.seq), ("s.t", 3));
+        let (_, _, _, _, rules) = decode(body.into())?;
+        assert_eq!(rules, Some(ids.to_vec()));
+        // (a node from before: no rule ids, a 2-element header)
         let body = encode("s.t", &src, &batch, &[], None)?;
-        let head = 4 + u32::from_le_bytes(body[..4].try_into()?) as usize;
-        let header: serde_json::Value = serde_json::from_slice(&body[4..head])?;
-        assert_eq!(header.as_array().map(Vec::len), Some(2), "{header}");
+        let value: serde_json::Value = serde_json::from_slice(&header(&body)?)?;
+        assert_eq!(value.as_array().map(Vec::len), Some(2));
         let (_, _, _, _, rules) = decode(body.into())?;
         assert_eq!(rules, None);
         Ok(())
@@ -1058,6 +1098,17 @@ mod tests {
             assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
             may_reference_in(&lake, &stmt, &crate::rights::Scope::everything()).await?;
         }
+        // (12-09 audit M10: CREATE TABLE … CLONE copies the source's links, so the clone's maker reads the parent too)
+        let put = |name: &'static str, meta: TableMeta| (crate::store::table_key(name), crate::store::json(&meta));
+        let mut customers = TableMeta::with_columns(vec![("id".into(), "Int64".into())]);
+        customers.key = vec!["id".into()];
+        let mut orders = TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
+        orders.constraints = vec![link("customers", keep)];
+        lake.cat.commit(vec![put("customers", customers), put("orders", orders)], &[]).await?;
+        let clone = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Clone { name: "orders2".into(), from: "orders".into() }]);
+        let err = may_reference_in(&lake, &clone, &none).await.expect_err("a clone's maker that doesn't read the parent");
+        assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
+        may_reference_in(&lake, &clone, &crate::rights::Scope::everything()).await?;
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

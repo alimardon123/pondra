@@ -292,8 +292,14 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
 /// Whether they went in now (else they were in already).
 pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows: RecordBatch, job: &str) -> Result<bool> {
     use crate::log::{Append, Outcome, Src};
-    if lake.cat.meta(&table_key(table)).await?.is_some_and(|m| !m.expect.is_empty() || m.links().next().is_some()) {
-        return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach another engine's change to a keyed table yet")));
+    if let Some(m) = lake.cat.meta(&table_key(table)).await? {
+        // (a looked-up table's rows packed by another engine's change would come back stale, `log::commit`, and be dropped)
+        if m.looked_up {
+            return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));
+        }
+        if !m.expect.is_empty() || m.links().next().is_some() {
+            return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach another engine's change to a keyed table yet")));
+        }
     }
     let first = loop {
         if let Some(first) = lake.ids.take(rows.num_rows() as u64) {
@@ -307,6 +313,7 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
         match seq.submit(crate::log::pack(lake, std::slice::from_ref(&append)).await?).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: derive again)
             Outcome::Acks(a) if a.iter().any(|a| a.refused) => anyhow::bail!("{table} has a UNIQUE constraint: another engine's change to it isn't checked"),
+            Outcome::Acks(a) if a.iter().any(|a| a.stale) => anyhow::bail!("GROUP BY views joined {table} while another engine's change to it was written: run it again"),
             Outcome::Acks(a) => return Ok(a.iter().all(|a| !a.duplicate)),
             Outcome::Retry(_) => return Ok(false),
             Outcome::Refused(why) => anyhow::bail!(why),

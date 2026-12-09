@@ -7,6 +7,7 @@ node branch.rs 3
 node cache.rs 1
 node cli.rs 1
 node cluster.rs 7
+node column_lineage.rs 2  # (column_lineage: a write's sources are the data's, not its asker's, so its query is planned and its table's entry noted as the node, as lineage needs every name)
 node constraints.rs 2
 node dbserver.rs 2
 node ddl.rs 7
@@ -32,6 +33,7 @@ node node/run.rs 4
 node once.rs 2
 node page.rs 1
 node replica.rs 1
+node read_by.rs 1  # (read_by::readers: who read a column, from every row of the history whoever drops it, as learned.rs reads its facts)
 node rerun.rs 4
 node rights.rs 2
 node runs.rs 6

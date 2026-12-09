@@ -1026,7 +1026,7 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
         // Every table this branch took from its base that the base still has; views (and a
         // window's `_final`) come with the tables they read, hidden tables with theirs.
         let here = lake.cat.scan::<serde_json::Value>("t/", "t0").await?;
-        let made = |n: &str| view(n).is_some() || n.strip_suffix("_final").is_some_and(|v| view(v).is_some());
+        let made = |n: &str| view(n).is_some() || n.strip_suffix("_final").is_some_and(|v| view(v).and_then(|w| crate::views::kept_table(v, w)).as_deref() == Some(n));
         set = here.into_iter().map(|(k, _)| k[2..].to_string()).filter(|n| !n.contains('$') && !made(n) && snap.contains_key(&table_key(n)) && took(&me.schemas, n)).collect();
     }
     for t in &tables {

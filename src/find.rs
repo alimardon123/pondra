@@ -644,30 +644,51 @@ pub async fn batches(lake: &Lake, all: &[Object], (parts, tags): (bool, bool), s
             out.push(("parts", parts_batch(&rows)?));
         }
         if tags {
-            out.push(("tags", tags_batch(all, &rows)?));
+            let taken = crate::column_lineage::inherited(lake).await?; // (the tags columns take from their values' columns: Q3)
+            out.push(("tags", tags_batch(all, &rows, &taken, &crate::ddl::lake_name(lake), scope)?));
         }
     }
     Ok(out)
 }
 
 /// `pondra.tags` as a batch: one row per tag (`store::tags`) of an object, its `column_name` null, then of a column or a
-/// measure of one; `kind` is the object's, and `value` null for a tag that has none.
-fn tags_batch(all: &[Object], parts: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
-    use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+/// measure of one; `kind` is the object's, and `value` null for a tag that has none. Then each tag a column of this lake
+/// (`here`) takes from the columns its values come from (`taken`, `column_lineage::inherited`), `inherited` true, with
+/// `source`, the column it is set on, where the asker may see that column's object.
+fn tags_batch(all: &[Object], parts: &[PartRow], taken: &HashMap<(String, String), std::collections::BTreeSet<crate::column_lineage::Taken>>, here: &str, scope: &crate::rights::Scope) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
     let tagged = |about: Option<&crate::store::About>| about.into_iter().flat_map(crate::store::tags).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect::<Vec<_>>();
-    let mut rows: Vec<[Option<String>; 7]> = vec![];
+    let mut rows: Vec<[Option<String>; 8]> = vec![];
     for o in all {
-        rows.extend(tagged(o.about.as_ref()).into_iter().map(|(t, v)| [Some(o.kind.to_string()), Some(o.lake.clone()), o.schema.clone(), Some(o.name.clone()), None, Some(t), v]));
+        rows.extend(tagged(o.about.as_ref()).into_iter().map(|(t, v)| [Some(o.kind.to_string()), Some(o.lake.clone()), o.schema.clone(), Some(o.name.clone()), None, Some(t), v, None]));
     }
     for p in parts {
-        rows.extend(tagged(p.about.as_ref()).into_iter().map(|(t, v)| [Some(p.object_kind.to_string()), Some(p.lake.clone()), p.schema.clone(), Some(p.object.clone()), Some(p.name.clone()), Some(t), v]));
+        rows.extend(tagged(p.about.as_ref()).into_iter().map(|(t, v)| [Some(p.object_kind.to_string()), Some(p.lake.clone()), p.schema.clone(), Some(p.object.clone()), Some(p.name.clone()), Some(t), v, None]));
+    }
+    let set = rows.len();
+    let seen: HashSet<String> = all.iter().filter(|o| o.lake == here).map(Object::local).collect();
+    let mut by_object: HashMap<&str, Vec<(&String, &crate::column_lineage::Taken)>> = HashMap::new();
+    for ((object, column), ts) in taken {
+        by_object.entry(object.as_str()).or_default().extend(ts.iter().map(|t| (column, t)));
+    }
+    for o in all.iter().filter(|o| o.lake == here) {
+        let partial = partial_columns(scope, o, here);
+        let mut mine = by_object.remove(o.local().as_str()).unwrap_or_default();
+        mine.sort();
+        for (column, t) in mine.into_iter().filter(|(c, _)| partial.as_ref().is_none_or(|cols| cols.contains(*c))) {
+            let source = seen.contains(&t.from.0).then(|| format!("{}.{}", t.from.0, t.from.1));
+            rows.push([Some(o.kind.to_string()), Some(o.lake.clone()), o.schema.clone(), Some(o.name.clone()), Some(column.clone()), Some(t.tag.clone()), t.value.clone(), source]);
+        }
     }
     let column = |i: usize| Arc::new(rows.iter().map(|r| r[i].clone()).collect::<StringArray>()) as ArrayRef;
-    Ok(RecordBatch::try_from_iter(TAGS_COLUMNS.iter().enumerate().map(|(i, n)| (n.to_string(), column(i))))?)
+    let mut columns: Vec<(String, ArrayRef)> = TAGS_COLUMNS[..7].iter().enumerate().map(|(i, n)| (n.to_string(), column(i))).collect();
+    columns.push(("inherited".into(), Arc::new((0..rows.len()).map(|r| Some(r >= set)).collect::<BooleanArray>())));
+    columns.push(("source".into(), column(7)));
+    Ok(RecordBatch::try_from_iter(columns)?)
 }
 
 /// `pondra.tags`' columns, in order.
-const TAGS_COLUMNS: [&str; 7] = ["kind", "lake", "schema", "object", "column_name", "tag", "value"]; // (`column_name`, as information_schema has it: `column` is a word Postgres keeps)
+const TAGS_COLUMNS: [&str; 9] = ["kind", "lake", "schema", "object", "column_name", "tag", "value", "inherited", "source"]; // (`column_name`, as information_schema has it: `column` is a word Postgres keeps)
 
 /// The registry's keys of what `part` may say it means, now (`about.rs`): a column of `pondra.objects` or `parts` each.
 pub(crate) fn meant_keys(part: crate::about::Part) -> Vec<&'static str> {
@@ -730,20 +751,29 @@ mod tests {
     }
 
     /// `pondra.tags`: a row per tag, an object's own with no column_name, a column's with its object's kind, a value
-    /// null where the tag has none; an object or a column with none has no row.
+    /// null where the tag has none; an object or a column with none has no row. Then a tag a column takes from another
+    /// (Q3), `inherited`, its `source` named where the asker sees that object.
     #[test]
     fn tags_are_a_row_each() {
         use datafusion::arrow::array::{Array, AsArray};
         let tagged = |t: &[(&str, Option<&str>)]| Some(crate::store::About::from([(crate::store::TAGS.to_string(), serde_json::Value::Object(t.iter().map(|(n, v)| (n.to_string(), serde_json::json!(v))).collect()))]));
-        let objects = [Object { about: tagged(&[("certified", None)]), ..object("table", "sales", None) }, object("table", "plain", None)];
+        let objects = [Object { about: tagged(&[("certified", None)]), ..object("table", "sales", None) }, object("table", "plain", None), object("view", "copy", None)];
         let parts = [PartRow { about: tagged(&[("domain", Some("sales")), ("pii", None)]), ..column("email", None) }, column("amount", None)];
-        let b = tags_batch(&objects, &parts).unwrap();
-        let cell = |c: &str, r: usize| { let a = b.column_by_name(c).unwrap().as_string::<i32>(); a.is_valid(r).then(|| a.value(r).to_string()) };
+        let taken = |from: &str| crate::column_lineage::Taken { tag: "pii".into(), value: None, from: (from.into(), "email".into()) };
+        let taken = HashMap::from([(("copy".to_string(), "mail".to_string()), std::collections::BTreeSet::from([taken("sales"), taken("hidden")]))]);
+        let b = tags_batch(&objects, &parts, &taken, "lake", &crate::rights::Scope::everything()).unwrap();
+        let cell = |c: &str, r: usize| match c {
+            "inherited" => Some(b.column_by_name(c).unwrap().as_boolean().value(r).to_string()),
+            _ => { let a = b.column_by_name(c).unwrap().as_string::<i32>(); a.is_valid(r).then(|| a.value(r).to_string()) }
+        };
         let rows: Vec<Vec<Option<String>>> = (0..b.num_rows()).map(|r| TAGS_COLUMNS.iter().map(|c| cell(c, r)).collect()).collect();
-        let row = |v: [Option<&str>; 7]| v.map(|c| c.map(str::to_string)).to_vec();
-        assert_eq!(rows, [row([Some("table"), Some("lake"), None, Some("sales"), None, Some("certified"), None]),
-                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("domain"), Some("sales")]),
-                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("pii"), None])]);
+        let row = |v: [Option<&str>; 9]| v.map(|c| c.map(str::to_string)).to_vec();
+        assert_eq!(rows, [row([Some("table"), Some("lake"), None, Some("sales"), None, Some("certified"), None, Some("false"), None]),
+                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("domain"), Some("sales"), Some("false"), None]),
+                          row([Some("table"), Some("lake"), None, Some("sales"), Some("email"), Some("pii"), None, Some("false"), None]),
+                          row([Some("view"), Some("lake"), None, Some("copy"), Some("mail"), Some("pii"), None, Some("true"), None]),
+                          row([Some("view"), Some("lake"), None, Some("copy"), Some("mail"), Some("pii"), None, Some("true"), Some("sales.email")])],
+                   "a source the asker doesn't see is left unnamed");
     }
 
     #[test]
