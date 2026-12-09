@@ -3166,10 +3166,10 @@ mod tests {
                 on_topic(&app, &node, &sql).await.expect_err(&sql);
                 v_stands(&app, &node, &sql).await;
             }
-            // (EMIT FINAL: per1's replace is refused by its own privacy, and its count stands)
+            // (EMIT FINAL: per1's replace is refused by its trial, and its count stands)
             per1_made(&app, &node).await;
-            let e = run_sql(&app, &node, "CREATE OR REPLACE MATERIALIZED VIEW per1 WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n WITH (private = true) FROM clicks GROUP BY 1, 2 EMIT FINAL").await.expect_err("private");
-            assert_eq!(crate::codes::of(&e), "42809", "{e:#}");
+            let e = run_sql(&app, &node, "CREATE OR REPLACE MATERIALIZED VIEW per1 WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(nope) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL").await.expect_err("an unknown column");
+            assert_eq!(crate::codes::of(&e), "42703", "{e:#}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS c FROM per1").await.unwrap(), "3", "per1's count stands");
             on_topic(&app, &node, &format!("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT key, value {K}")).await.expect("a topic's view replaces v");
             marks.abort();
