@@ -2043,6 +2043,7 @@ mod tests {
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&c).1);
+            let three_why = pick(&c).1;
             // (the same three, in files now)
             app.tier_all(0).await.unwrap();
             assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "in files now");
@@ -2059,6 +2060,7 @@ mod tests {
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Every), "{why}");
             assert_eq!(why, pick(&c).1);
+            let thirty_why = pick(&c).1;
             // (none of the thirty is 'c': they touch no key of `low`, whose WHERE may leave them out of every key)
             let d = mark(&lake, "low").await;
             let (_, l) = crate::rerun::sized(&lake, "low", &tables, d, now).await.unwrap();
@@ -2066,6 +2068,19 @@ mod tests {
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&Change { cut: true, ..l }).1);
             caught_up("thirty rows").await;
+            // (G1d-2: each view.rerun run's record says why it went its way: the small change by key, the thirty rows whole)
+            let whys = "SELECT why FROM pondra.runs WHERE kind = 'view.rerun' AND routine = 'med' AND why IS NOT NULL ORDER BY started";
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut got = vec![];
+            while std::time::Instant::now() < deadline {
+                got = run_log_texts(&app, whys).await.unwrap();
+                if got.len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            let at = |want: &str| got.iter().position(|g| g.as_deref() == Some(want));
+            assert!(matches!((at(&three_why), at(&thirty_why)), (Some(a), Some(b)) if a < b), "{three_why} then {thirty_why}: {got:?}");
             for name in ["med", "low"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
@@ -7436,9 +7451,9 @@ mod tests {
             let (app, marks) = lake_app().await;
             let how = || Started { by: Some("asked".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
-            ran(&app, how(), "idle", "rerun:idle", began, &Ok(Did::Nothing));
-            ran(&app, how(), "busy", "rerun:busy", began, &Ok(Did::Wrote(5)));
-            ran(&app, how(), "broken", "rerun:broken", began, &Err(anyhow::anyhow!("boom")));
+            ran(&app, how(), "idle", "rerun:idle", began, &Ok(Did::Nothing), None);
+            ran(&app, how(), "busy", "rerun:busy", began, &Ok(Did::Wrote(5)), None);
+            ran(&app, how(), "broken", "rerun:broken", began, &Err(anyhow::anyhow!("boom")), None);
             let sql = "SELECT routine || ' ' || status || ' ' || job || ' ' || coalesce(notices, error) FROM pondra.runs WHERE kind = 'view.rerun' ORDER BY routine";
             let want = vec![Some("broken failed rerun:broken boom".to_string()), Some("busy ok rerun:busy 5 rows written".to_string())];
             let mut got = vec![];
@@ -7465,10 +7480,10 @@ mod tests {
             let (app, marks) = lake_app().await;
             let how = || Started { by: Some("commit 1".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
-            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(2)));
-            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Ran));
-            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(3)));
-            ran(&app, how(), "folded", "rerun:folded", began, &Err(anyhow::anyhow!("boom")));
+            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(2)), None);
+            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Ran), None);
+            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(3)), None);
+            ran(&app, how(), "folded", "rerun:folded", began, &Err(anyhow::anyhow!("boom")), None);
             crate::history::end_writers(&app.lake).await;
             let sql = "SELECT status || ' ' || job || ' ' || coalesce(notices, error) FROM pondra.runs WHERE kind = 'view.rerun' AND routine = 'folded' ORDER BY status";
             let want = vec![Some("failed rerun:folded boom".to_string()), Some("ok rerun:folded 3 runs, 5 rows written".to_string())];
