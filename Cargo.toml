@@ -71,6 +71,7 @@ object_store_df = { package = "object_store", version = "0.13", default-features
 tokio = { version = "1", features = ["sync", "rt", "time", "test-util"] }
 object_store = { version = "0.14", features = ["aws", "gcp", "azure", "http"] } # (files outside the lake too: ADR-026)
 libc = { version = "0.2" } # (free disk space: statvfs)
+sha2 = "0.11" # (a manifest's name, `text::sha256`, on the base floor; a page's crypto bodies, `crypto.rs`)
 pondra-tokio-web = { path = "web/tokio" } # (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`)
 
 [lib]
@@ -165,7 +166,7 @@ pondra-tokio-web.workspace = true
 object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "azure-base", "http-base", "reqwest"], optional = true } # (the bucket clients over the browser's fetch, without the TLS and aws-lc-rs a page can't build: their crypto is crypto.rs's)
 # (a page's crypto: crypto.rs's page bodies, RustCrypto and getrandom in a browser; a node's are aws-lc-rs)
 sha1 = { version = "0.11", optional = true }
-sha2 = { version = "0.11", optional = true }
+sha2 = { workspace = true, optional = true }
 hmac = { version = "0.13", optional = true }
 subtle = { version = "2.6", optional = true }
 getrandom = { version = "0.3", optional = true }
@@ -187,7 +188,7 @@ windows-service = { version = "0.8", optional = true } # (`pondra server` on Win
 [dev-dependencies]
 pondra-base = { path = "base", features = ["testing"] } # (the cfg(test) the base floor has in the root crate's tests)
 sha1 = "0.11"
-sha2 = "0.11"
+sha2.workspace = true
 hmac = "0.13"
 subtle = "2.6"
 getrandom = "0.3"

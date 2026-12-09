@@ -2180,8 +2180,32 @@ impl crate::registry::Section for Published {
 pub fn published(path: &str) -> bool { crate::registry::get().find::<Published>().is_some_and(|p| p.0.iter().any(|(_, is)| is(path))) }
 
 /// `_base/<id>/rest` as (id, rest): a branch's path to a file of its base, which the lake reads there (`Lake::full`,
-/// ADR-047; `branch::rebase` makes one).
+/// ADR-047; `rebase` makes one).
 pub fn base_path(path: &str) -> Option<(&str, &str)> { path.strip_prefix("_base/")?.split_once('/') }
+
+/// A base's path as the branch names it: its own files under the base's prefix; a path that
+/// names a lake already (`_base/…`, a URL) stays as it is.
+pub fn rebase(path: &str, id: &str) -> String {
+    match path.is_empty() || path.contains("://") || path.starts_with("_base/") {
+        true => path.to_string(),
+        false => format!("_base/{id}/{path}"),
+    }
+}
+
+/// The id of the base an object a branch read belongs to (its paths are that base's).
+pub fn base_of(path: &str) -> Option<&str> { base_path(path).map(|(id, _)| id) }
+
+/// A base's file record as the branch keeps it.
+pub fn rebase_file(f: &mut DataFile, id: &str) {
+    use crate::scan::Delete;
+    f.path = rebase(&f.path, id);
+    for d in &mut f.deletes {
+        match d {
+            Delete::Positions { path, .. } | Delete::Vector { path, .. } | Delete::Blob { path, .. } | Delete::Equality { path, .. } => *path = rebase(path, id),
+            Delete::Inline { .. } => {}
+        }
+    }
+}
 
 /// A block of row ids reserved from the leader: `(block << 32) + n`, n counting up. A node takes a
 /// new block when one runs out (or after a restart: ids are never reused). The log stamps a commit's

@@ -223,29 +223,7 @@ fn took(schemas: &[String], name: &str) -> bool {
 /// `_base/<id>/rest` as (id, rest): the lake reads such a path in the base (`store::base_path`).
 pub use crate::store::base_path as split;
 
-/// A base's path as the branch names it: its own files under the base's prefix; a path that
-/// names a lake already (`_base/…`, a URL) stays as it is.
-pub fn rebase(path: &str, id: &str) -> String {
-    match path.is_empty() || path.contains("://") || path.starts_with("_base/") {
-        true => path.to_string(),
-        false => format!("_base/{id}/{path}"),
-    }
-}
-
-/// The id of the base an object a branch read belongs to (its paths are that base's).
-pub fn base_of(path: &str) -> Option<&str> { split(path).map(|(id, _)| id) }
-
-/// A base's file record as the branch keeps it.
-pub fn rebase_file(f: &mut crate::store::DataFile, id: &str) {
-    use crate::scan::Delete;
-    f.path = rebase(&f.path, id);
-    for d in &mut f.deletes {
-        match d {
-            Delete::Positions { path, .. } | Delete::Vector { path, .. } | Delete::Blob { path, .. } | Delete::Equality { path, .. } => *path = rebase(path, id),
-            Delete::Inline { .. } => {}
-        }
-    }
-}
+use crate::store::{rebase, rebase_file};
 
 /// Whether `lake` was made by CLONE (it has bases): a clone keeps only what signs in as itself, so it never holds the
 /// server's own cloud identity (`ext::not_in_clone`), and an apply in one plans as a branch's (`apply`).

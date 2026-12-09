@@ -63,9 +63,9 @@ bridge catalog
 data_file catalog
 format catalog
 hilbert catalog
-inbox catalog
-keep_load catalog
-keep_parquet catalog
+inbox engine
+keep_load engine
+keep_parquet engine
 kv catalog
 lake_files catalog
 lake_scan catalog
@@ -89,7 +89,7 @@ naming catalog
 pins catalog
 table_record catalog
 terms catalog
-files catalog
+files engine
 sequencer catalog
 row_stamps catalog
 
