@@ -1230,10 +1230,11 @@ mod tests {
             let node = crate::auth::Principal::node();
             let run = |sql: String| crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node);
             // (each type as a CREATE writes it, and its one name; `VECTOR(3)` is the SQL door's word for `REAL[3]`,
-            // `friendly::spell`, which a statement here doesn't pass through)
+            // `friendly::spell`, which a statement here doesn't pass through; no TIMESTAMP(3): a table's column of it holds
+            // microseconds, so it is described as TIMESTAMP is)
             let types = [("INT", "integer"), ("BIGINT", "bigint"), ("SMALLINT", "smallint"), ("TINYINT", "tinyint"), ("VARCHAR", "text"),
                 ("DOUBLE", "double precision"), ("REAL", "real"), ("DECIMAL(10, 2)", "numeric(10,2)"), ("DATE", "date"), ("TIME", "time without time zone"),
-                ("TIMESTAMP", "timestamp without time zone"), ("TIMESTAMP(3)", "timestamp(3) without time zone"), ("TIMESTAMP WITH TIME ZONE", "timestamp with time zone"),
+                ("TIMESTAMP", "timestamp without time zone"), ("TIMESTAMP WITH TIME ZONE", "timestamp with time zone"),
                 ("BOOLEAN", "boolean"), ("BYTEA", "bytea"), ("INTERVAL", "interval"), ("INT[]", "integer[]"), ("VARCHAR[]", "text[]"), ("REAL[3]", "vector(3)"),
                 ("STRUCT<a INT, \"B\" VARCHAR>", "struct(a integer, \"B\" text)")];
             let named = |i: usize| format!("c{i}");
@@ -1243,18 +1244,23 @@ mod tests {
             let pairs = |b: Vec<datafusion::arrow::array::RecordBatch>, n: usize, t: usize| -> Vec<(String, String)> {
                 b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (b.column(n).as_string::<i32>().value(i).to_string(), b.column(t).as_string::<i32>().value(i).to_string()))).collect()
             };
-            let ask = |sql: String| async move { app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            let (app, scope) = (&app, &node.scope);
+            let ask = |sql: String| async move { app.query(&sql, Some("0"), scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
             assert_eq!(pairs(ask("DESCRIBE every".into()).await, 0, 1), expected, "DESCRIBE");
             assert_eq!(pairs(ask("SHOW COLUMNS FROM every".into()).await, 3, 4), expected, "SHOW COLUMNS");
             let listed = ask("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'every' ORDER BY ordinal_position".into()).await;
             assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
-            let casts = |name: &dyn Fn(usize) -> String| (0..types.len()).map(|i| format!("CAST({} AS {}) AS {}", named(i), name(i), named(i))).collect::<Vec<_>>().join(", ");
-            let written = casts(&|i| types[i].0.to_string());
+            let written = types.iter().enumerate().map(|(i, (t, _))| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
             run(format!("CREATE VIEW cast_back AS SELECT {written} FROM every")).await.unwrap_or_else(|e| panic!("{written}: {e:#}"));
             // (a query's bare TIMESTAMP is microseconds, as a table's column: `friendly::spell`, so each name casts back to itself)
             assert_eq!(pairs(ask("DESCRIBE cast_back".into()).await, 0, 1), expected, "each written type cast back");
-            let one = casts(&|i| types[i].1.to_string());
-            assert_eq!(pairs(ask(format!("DESCRIBE SELECT {one} FROM every")).await, 0, 1), expected, "each one name cast back, at the SQL door");
+            // (and each one name is a type the SQL door casts to, the same type again: an answer's columns named as DESCRIBE named them)
+            let one = (0..types.len()).map(|i| format!("CAST(NULL AS {}) AS {}", types[i].1, named(i))).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT {one}");
+            let front = crate::routines::expand_front(&app.lake, &sql, scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let answer = app.query_front(&front, &[], Some("0"), scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let header: Vec<(String, String)> = answer[0].schema().fields().iter().map(|f| (f.name().clone(), crate::type_names::name(f.data_type()))).collect();
+            assert_eq!(header, expected, "each one name cast to, at the SQL door");
         })
         .await;
     }
