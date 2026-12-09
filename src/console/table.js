@@ -2,7 +2,7 @@
 // to pick them, edited in place (a cell, a paste, rows added and deleted, undone and done again)
 // and saved as one transaction; a view's, read only. Its details stay at the right. Loaded when
 // one first opens, not with the page.
-import { h, icon, count, S, R, emit, run, ident, quote, toast, colType, typeKind, sessionOf, moreStyle } from './core.js';
+import { h, icon, count, S, R, emit, run, ident, quote, toast, sqlType, typeKind, sessionOf, moreStyle } from './core.js';
 import { grid, copyText } from './grid.js';
 import { Edits, addRow, history } from './gridmore.js';
 import { btn, moreBtn } from './files.js';
@@ -12,7 +12,7 @@ await moreStyle();
 const ICON = { table: 'table', view: 'view', 'materialized view': 'matview', files: 'files' };
 const CAST = /^(bigint|int|integer|smallint|tinyint|double( precision)?|real|decimal.*|numeric.*|date|timestamp.*|timestamptz|time.*|boolean)$/i; // (a one name, or an older node's word)
 /** A value as SQL writes it into its column: text cast to the column's type, so the node reads it as typed. */
-const lit = (v, c) => { if (v == null) return 'NULL'; const t = colType(c), s = quote(typeof v === 'object' ? JSON.stringify(v) : String(v)); return CAST.test(t) ? `CAST(${s} AS ${t})` : s; };
+const lit = (v, c) => { if (v == null) return 'NULL'; const t = sqlType(c), s = quote(typeof v === 'object' ? JSON.stringify(v) : String(v)); return CAST.test(t) ? `CAST(${s} AS ${t})` : s; };
 /** What a column of a kind takes (what can't be is refused before anything is sent). */
 const TAKES = { num: [/^\s*[-+]?\d+\s*$/, 'a whole number'], dec: [/^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$|^\s*-?(inf|infinity|nan)\s*$/i, 'a number'], bool: [/^\s*(true|false|t|f|yes|no|on|off|1|0)\s*$/i, 'true or false'] };
 const wait = ms => new Promise(r => setTimeout(r, ms));
