@@ -1062,6 +1062,10 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         ensure!(plain && refresh.is_none(), "{cause}: make {name} from {source}'s own source, or let it run its query again (no refresh = 'incremental', windows, history or checks)");
         return rerun(way.view, way.reason).await;
     }
+    if way.step == Some(Step::Keyed) {
+        ensure!(plain && refresh.is_none(), "{cause}: let {name} run its query again (no refresh = 'incremental', windows, history or checks)");
+        return rerun(way.view, way.reason).await;
+    }
     let (sql, planned, plan, finish, key, merge) = match kept {
         Ok(k) => k,
         // (what the rows alone can't keep: by key, if it can be; else run whole: `way`'s Step::Kept)
@@ -1084,8 +1088,17 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         bail!("{c} is a system column of the view's own table: name it something else ({c} AS source{c})");
     }
     // (row by row over a table, or over a view that is, or one kept by key, or a row view of the tables it joins (M18c),
-    // whose rows change: then a row keeps its first source row's id)
-    let ids = keeps_ids(&plan, &merge, upstream.as_ref(), &src);
+    // whose rows change: then a row keeps its first source row's id. A keyed table's read folds each key's rows into its
+    // newest (`query::upsert_view`), which is the table's own: read off the query over its rows as they are, B2)
+    let plain_read;
+    let read = match crate::rerun::unfollow(&src) {
+        Some(crate::rerun::Unfollow::Keyed) if upstream.is_none() && merge.is_empty() => {
+            plain_read = over_plain(lake, sql, &source, &src, scope).await?;
+            &plain_read
+        }
+        _ => &plan,
+    };
+    let ids = keeps_ids(read, &merge, upstream.as_ref(), &src);
     // (its rows are replaced as their groups are worked out again: what follows must take them back: `way`'s
     // Step::Replaced when it can't)
     if let Some(k) = &replaced_by {
@@ -1156,10 +1169,18 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         deleted = Some((table_key(&crate::sys::deleted(name)), json(&d)));
     }
     let mut puts: Vec<_> = std::iter::once((table_key(name), json(&meta))).chain(deleted).collect();
-    for t in &looks_up {
+    // (the tables it joins: their INSERTs carried out as changes, under the lake's lock; a keyed table it follows: its changes
+    // carried out on the leader, which hands the view the rows they replace)
+    let keyed = matches!(crate::rerun::unfollow(&src), Some(crate::rerun::Unfollow::Keyed)) && upstream.is_none();
+    if keyed && !src.taken_back {
+        crate::format::require(lake, crate::format::TAKEN_BACK, "a view of a keyed table kept from each change").await?;
+    }
+    let flagged: std::collections::BTreeSet<&String> = looks_up.iter().chain(keyed.then_some(&source)).collect();
+    for t in flagged {
         let mut m: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-        if !m.looked_up {
-            m.looked_up = true; // (its INSERTs carried out as changes, under the lake's lock)
+        let (joins, follows) = (looks_up.contains(t), keyed && *t == source);
+        if (joins && !m.looked_up) || (follows && !m.taken_back) {
+            (m.looked_up, m.taken_back) = (m.looked_up || joins, m.taken_back || follows);
             puts.push((table_key(t), json(&m)));
         }
     }
@@ -1244,19 +1265,30 @@ pub(crate) async fn followable_tables(lake: &Lake, sql: &str, source: &str, name
     Ok(joined)
 }
 
-/// The entries of the tables view `name` joined (`View::looks_up`) that no other view joins, once it is dropped or detached:
-/// their INSERTs are plain appends again.
+/// The entries of the tables view `name` joined (`View::looks_up`) that no other view joins, and of the keyed table it followed
+/// (`TableMeta::taken_back`) if no other view kept from each change follows it, once it is dropped or detached: their INSERTs,
+/// and that table's changes, are plain appends again.
 pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(String, Vec<u8>)>> {
-    if v.looks_up.is_empty() {
+    let source: Option<TableMeta> = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.filter(|m| m.taken_back);
+    if v.looks_up.is_empty() && source.is_none() {
         return Ok(vec![]);
     }
     let views = lake.cat.scan::<View>("v/", "v0").await?;
+    let others = || views.iter().filter(|(k, _)| k[2..] != *name).map(|(_, o)| o);
     let mut puts = vec![];
-    for t in v.looks_up.iter().filter(|t| !views.iter().any(|(k, o)| k[2..] != *name && o.looks_up.contains(t))) {
+    for t in v.looks_up.iter().filter(|t| !others().any(|o| o.looks_up.contains(t))) {
         if let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(t)).await? {
             m.looked_up = false;
             puts.push((table_key(t), json(&m)));
         }
+    }
+    if let Some(mut m) = source.filter(|_| !others().any(|o| o.inline() && o.source == v.source)) {
+        if let Some(at) = puts.iter().position(|(k, _)| *k == table_key(&v.source)) {
+            m.looked_up = false; // (it joined it too: one entry)
+            puts.remove(at);
+        }
+        m.taken_back = false;
+        puts.push((table_key(&v.source), json(&m)));
     }
     Ok(puts)
 }
@@ -2102,13 +2134,13 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
 /// a change empties) subtracts them; one that is row by row (`View::ids`) drops their rows. Views
 /// that emit windows or sessions once, or read other tables too without following them (which a
 /// change would find as they are now, not as they were), and streaming tasks can't, so a change is
-/// refused while they follow the table. (`append`: an append table's; a keyed table's changes are
-/// upserts, which its followers already see as new rows.)
+/// refused while they follow the table. (A keyed table's change hands them the rows it replaces as an append table's does,
+/// its upserts' new rows and the old rows as `{t}$deleted`'s: `change::appends`, `Append::followed`.)
 /// The GROUP BY views among them that can't subtract what the change takes back (`subtracts`), and those that join the
 /// table (`View::looks_up`), have the groups it touches worked out again in its commit (`rework`): they are marked to take
 /// markers first (`marked`).
-pub async fn can_follow(lake: &Lake, table: &str, append: bool) -> Result<()> {
-    let (not, reworked) = follows(lake, table, append).await?;
+pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
+    let (not, reworked) = follows(lake, table, true, true).await?;
     ensure!(not.is_empty(), "{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "));
     marked(lake, &reworked).await
 }
@@ -2118,7 +2150,7 @@ pub async fn can_follow(lake: &Lake, table: &str, append: bool) -> Result<()> {
 pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
     let (mut not, mut reworked) = (vec![], vec![]);
     for (k, _) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.looks_up.iter().any(|t| t == table)) {
-        let (n, r) = follows(lake, &k[2..], true).await?;
+        let (n, r) = follows(lake, &k[2..], true, true).await?;
         not.extend(n);
         reworked.extend(r);
     }
@@ -2130,11 +2162,14 @@ pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
 /// (a flow: a row-by-row view's rows change as its source's do; a GROUP BY view's partial rows
 /// taken back arrive as new ones), and its tasks.
 #[cfg(test)]
-pub(crate) async fn cannot_follow(lake: &Lake, table: &str, append: bool) -> Result<Vec<String>> { Ok(follows(lake, table, append).await?.0) }
+pub(crate) async fn cannot_follow(lake: &Lake, table: &str) -> Result<Vec<String>> { Ok(follows(lake, table, true, true).await?.0) }
 
 /// `cannot_follow`'s list, and the GROUP BY views a change of `table`'s rows works groups of out again (`rework`), with
 /// what follows them: a view of such a view takes those groups' rows as they were and as they are now, a change of rows.
-async fn follows(lake: &Lake, table: &str, append: bool) -> Result<(Vec<String>, Vec<String>)> {
+/// `append`: `table` keeps rows as they come (a table's; a view's that isn't a GROUP BY's partial rows, or that works the groups a
+/// change touches out again); `old`: the change hands its followers the rows it takes back (a table's `$deleted`, a
+/// keyed table's as `Append::followed` gives them; a view's, as `append`).
+async fn follows(lake: &Lake, table: &str, append: bool, old: bool) -> Result<(Vec<String>, Vec<String>)> {
     let (mut not, mut reworked) = (vec![], vec![]);
     for (k, v) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.follows(table)) {
         let name = &k[2..];
@@ -2142,11 +2177,12 @@ async fn follows(lake: &Lake, table: &str, append: bool) -> Result<(Vec<String>,
         match unfollowable(lake, &v, &meta, append).await? {
             Some(w) => not.push(format!("view {} ({w})", v.shown(name))),
             None => {
-                let rework = v.inline() && !meta.merge.is_empty() && (v.looks_up.iter().any(|t| t == table) || (append && !subtracts(&meta)));
+                let rework = v.inline() && !meta.merge.is_empty() && (v.looks_up.iter().any(|t| t == table) || (old && !subtracts(&meta)));
                 if rework {
                     reworked.push(name.to_string());
                 }
-                let (n, r) = Box::pin(follows(lake, name, rework || meta.merge.is_empty())).await?;
+                let followed = rework || meta.merge.is_empty();
+                let (n, r) = Box::pin(follows(lake, name, followed, followed)).await?;
                 not.extend(n);
                 reworked.extend(r);
             }
@@ -2230,9 +2266,15 @@ pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMet
 /// combining read with its markers, is the source's own): what it reads is its definition's, whoever asks (the node's
 /// own scope).
 async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
-    let planned = crate::sys::planned(&v.sql)?;
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
-    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, &crate::auth::Principal::node().scope).await?;
+    over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope).await
+}
+
+/// Query `sql` planned over its source `source` (`src`) read as a plain table of its columns, the other tables it reads as
+/// they are (`plan`'s reading).
+async fn over_plain(lake: &Lake, sql: &str, source: &str, src: &TableMeta, scope: &crate::rights::Scope) -> Result<LogicalPlan> {
+    let planned = crate::sys::planned(sql)?;
+    let ctx = crate::query::over_ctx(lake, source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
     Ok(crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan())
 }
 

@@ -294,6 +294,8 @@ pub struct Source {
 pub enum Step {
     /// Its source is worked out as it is read (a last step, history): made's first check, of its source.
     Source,
+    /// Its source is a keyed table, whose changes it can't take back (made's first check too).
+    Keyed,
     /// Its table can't keep its rows as they come (`Source::kept` is Err).
     Kept,
     /// A node looks across its source's rows, or it reads its source twice (`across`).
@@ -332,7 +334,8 @@ impl Way {
 }
 
 /// A view's way, from a walk of its plan (`plan`, its query as `views::made` plans it) and what made reads of its source,
-/// in made's order and words: a source worked out as it is read (a last step, history): whole; rows its table can't keep
+/// in made's order and words: a source worked out as it is read (a last step, history), or a keyed table read other than
+/// row by row or by one GROUP BY of its rows alone: whole; rows its table can't keep
 /// as they come (`Source::kept`): by key when an aggregate needs every row and the view can be, else whole; a node below
 /// its own GROUP BY that reads the source and isn't row by row, or the source read twice: by key, first rows (`top.rs`)
 /// or whole; a source kept by key whose replaced rows it can't take back: by key or whole; else kept from each change.
@@ -384,6 +387,12 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
     if src.history.is_some() {
         let why = format!("{name} is a history view, whose __start_at and __end_at are worked out as it is read");
         return whole(why.clone(), Step::Source, why);
+    }
+    // (a keyed table's change hands its views the rows it replaces (`change::appends`): only a view of its rows alone, row by
+    // row or one GROUP BY, takes them back as it does an append table's; any other view of it runs whole)
+    if source.upstream.is_none() && matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) && !crate::views::alone(kept, true) {
+        let why = format!("{name} is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY of its rows alone");
+        return whole(why.clone(), Step::Keyed, why);
     }
     // (what `rerun::create` takes by key: else the query runs whole)
     let fits = crate::rerun::keys(plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins;
@@ -443,6 +452,12 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
                 false => whole(why, Step::Replaced, again),
             };
         }
+    }
+    // (a function whose answer changes as time passes, where it decides which rows are in or what they count: what each
+    // write's rows said when they came no longer holds; run whole, on a timer (`rerun::create`'s `Full::timed`))
+    if let Some(f) = crate::rerun::deciding(kept) {
+        let what = format!("{f}() answers otherwise as time passes");
+        return whole(what.clone(), Step::Across, what);
     }
     (if merge.is_empty() { Rule::OnChange } else { Rule::AddsUp }, None, None, None)
 }
@@ -819,6 +834,9 @@ mod tests {
             ("by_total", "SELECT region, buyer, total, sum(n) AS n FROM gold GROUP BY region, buyer, total", "full", w("gold is a GROUP BY view")),
             ("h2", "SELECT id, city FROM customers_history WHERE __end_at IS NULL", "full", w("customers_history is a history view, whose __start_at and __end_at are worked out as it is read")),
             ("stamped", "SELECT id, now() AS seen FROM o", "incremental", None),
+            ("recent_rows", "SELECT id, amount FROM o WHERE ts > now() - INTERVAL '1 day'", "full", w("now() answers otherwise as time passes")),
+            ("recent_counts", "SELECT g, count(*) AS n FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("now() answers otherwise as time passes")),
+            ("recent_flags", "SELECT g, sum(CASE WHEN ts > now() - INTERVAL '1 day' THEN 1 ELSE 0 END) AS n FROM o GROUP BY g", "full", w("now() answers otherwise as time passes")),
             // each other branch of made's tree
             ("ranked", "SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", "full", k("ORDER BY or LIMIT over orders looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),
@@ -830,6 +848,10 @@ mod tests {
             ("top_groups", "SELECT g, count(*) AS n FROM o GROUP BY g HAVING count(*) > 2 ORDER BY n DESC LIMIT 3", "incremental", None),
             ("recent_med", "SELECT g, median(amount) AS med FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("median() needs every row of a group, and now() answers otherwise as time passes")),
             ("keyed_med", "SELECT g, median(v) AS med FROM k GROUP BY g", "full", w("median() needs every row of a group, and k is keyed (a new row says nothing of the group its key's old row was in)")),
+            // (a keyed table's changes hand its views the rows they replace: taken back row by row or by one GROUP BY alone)
+            ("keyed_sum", "SELECT g, sum(v) AS s, count(*) AS n FROM k GROUP BY g", "incremental", None),
+            ("keyed_rows", "SELECT id, v FROM k WHERE v > 0", "incremental", None),
+            ("keyed_run", "SELECT id, v, sum(v) OVER (ORDER BY id) AS run FROM k", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY of its rows alone")),
             ("med_rows", "SELECT g, med FROM med_o WHERE med > 5", "incremental", None),
             ("med_top", "SELECT g, max(med) AS top FROM med_o GROUP BY g", "by key", k("med_o runs its query again, replacing its rows, and only a view row by row or of sums and counts takes them back: the groups a change touches are worked out again")),
             ("med_sums", "SELECT g, count(*) AS n, sum(med) AS s FROM med_o GROUP BY g", "incremental", None),
