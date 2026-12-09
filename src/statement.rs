@@ -875,7 +875,9 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
         crate::app::answering(async {
             match files {
                 true => {
-                    // (a file here: this node only; planned from its tree, rewritten as `query_front` rewrites it)
+                    // (a file here: this node only; planned from its tree, rewritten as `query_front` rewrites it, but with
+                    // no second try without the system-column rewrite when the plan fails with an `excluded` error, as
+                    // `query_front` makes one: there is none here)
                     let planned = crate::sys::planned_front(front, true)?;
                     app.query_as(&planned.text, planned.tree.as_ref(), Some("0"), true, scope).await
                 }

@@ -40,11 +40,27 @@ fn rewritten(sql: &str, tree: Option<&crate::context::Parsed>, hide: bool) -> an
     if !asof && !hide {
         return Ok(Rewrite::None);
     }
-    let parse = tree.cloned().unwrap_or_else(|| crate::parsed::shared(sql));
+    // (a parse nobody else holds is rewritten in place, as `parsed::generic` takes it; the caller's tree, or one the
+    // statement's context keeps, is copied)
+    let rewrite = |stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>| -> anyhow::Result<bool> {
+        Ok((asof && crate::asof::as_of_tree(stmts)?) | (hide && hide_tree(stmts, system, deleted)))
+    };
+    let parse = match tree {
+        Some(tree) => tree.clone(),
+        None => match std::sync::Arc::try_unwrap(crate::parsed::shared(sql)) {
+            Ok(Ok(mut stmts)) => {
+                return Ok(match rewrite(&mut stmts)? {
+                    true => Rewrite::Changed(stmts),
+                    false => Rewrite::Same(std::sync::Arc::new(Ok(stmts))),
+                })
+            }
+            Ok(Err(_)) => return Ok(Rewrite::None),
+            Err(kept) => kept,
+        },
+    };
     let Ok(stmts) = &*parse else { return Ok(Rewrite::None) };
     let mut stmts = stmts.clone();
-    let changed = (asof && crate::asof::as_of_tree(&mut stmts)?) | (hide && hide_tree(&mut stmts, system, deleted));
-    Ok(match changed {
+    Ok(match rewrite(&mut stmts)? {
         true => Rewrite::Changed(stmts),
         false => Rewrite::Same(parse),
     })

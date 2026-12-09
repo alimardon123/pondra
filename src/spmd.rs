@@ -888,14 +888,14 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
     ensure!(lake.visible() >= s.upto, "this node is behind the lake ({} < {})", lake.visible(), s.upto);
     let views = crate::query::stored_views(lake, &s.sql, false, node).await?;
     let text = views.iter().fold(s.sql.clone(), |t, (_, v)| format!("{t} {v}"));
-    let (sys_cols, deleted) = crate::mentioned::columns(&text); // (as `session_parsed` decides: a query naming `_row_id`, its tables get their system columns)
+    let (sys_cols, deleted) = crate::mentioned::columns(&text); // (as `session_for` decides: a query naming `_row_id`, its tables get their system columns)
     let sys = |m: TableMeta| if sys_cols { crate::sys::with_sys(&m) } else { m };
     {
         for (t, meta) in &s.whole {
             let meta = Arc::new(sys(meta.clone()));
             let mut inner = crate::query::named(&ctx, crate::query::table_view_once(lake, &ctx, t, meta.clone(), Some(s.upto), scope).await?, &meta, deleted)?;
             if let Some(h) = &meta.history {
-                inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_parsed` reads it)
+                inner = crate::views::history_view(&ctx, inner, h, sys_cols).await?; // (as `session_for` reads it)
             }
             ctx.deregister_table(table_ref(t))?;
             ctx.register_table(table_ref(t), Arc::new(WholeTable { inner, name: t.clone(), rows: totals(&meta).0 }))?;
@@ -1007,7 +1007,7 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Optio
 /// comes, as it would have.
 fn open_early_everywhere(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice]) {
     for (n, s) in nodes.iter().zip(slices).enumerate().filter(|&(i, _)| i != mine).map(|(_, p)| p) {
-        let (node, host, s) = (lake.node.clone(), n.clone(), s.clone());
+        let (node, host, s) = (lake.node.clone(), n.clone(), Slice { tree: None, ..s.clone() }); // (its tree is never sent: no task holds it)
         let _ = lake.node.tasks.aside(crate::auth::caller(), async move { tokio::time::timeout(OPENS_WITHIN, ask::<_, ()>(&node, &host, "shuffle/open", &s)).await });
     }
 }
