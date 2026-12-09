@@ -517,18 +517,3 @@ async fn with_ids(lake: &Lake, seq: &crate::log::Sequencer, files: &[DataFile]) 
     }
     Ok(out)
 }
-
-/// The system columns' ranges a file's lineage gives (a purge finds changed rows by them).
-pub fn system_stats(l: &Lineage, rows: u64) -> crate::bounds::Values {
-    let at = ScalarValue::TimestampMicrosecond(Some(l.ms as i64 * 1000), Some("UTC".into()));
-    let (version, last) = (ScalarValue::Int64(Some(l.version as i64)), l.first + rows.saturating_sub(1) as i64);
-    [
-        (crate::text::ROW_ID, (ScalarValue::Int64(Some(l.first)), ScalarValue::Int64(Some(last)))),
-        (crate::text::VERSION, (version.clone(), version)),
-        (crate::text::CREATED, (at.clone(), at.clone())),
-        (crate::text::UPDATED, (at.clone(), at)),
-    ]
-    .into_iter()
-    .map(|(c, r)| (c.to_string(), r))
-    .collect()
-}
