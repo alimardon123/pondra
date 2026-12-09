@@ -4134,6 +4134,83 @@ mod tests {
         .await
     }
 
+    /// K1: the monitors' sweep counts the rows breaking each NOT ENFORCED key fact, a table's UNIQUE and a view's PRIMARY
+    /// KEY and FOREIGN KEY, and `pondra.health` shows each with its count and the query that shows the rows; a fact is
+    /// counted again only once its object's version moved (a view's: the table it reads), also by a node that starts to
+    /// lead, which reads what was counted from the rows.
+    #[test]
+    fn the_monitors_count_the_rows_breaking_a_not_enforced_key() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(key_counts_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn key_counts_steps() {
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let ask = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move { json(Box::pin(app.query(&sql, None, &scope)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"))) }
+            };
+            let keys = "SELECT table_name, name, rows, ok FROM pondra.health WHERE fact = 'key' ORDER BY table_name, name".to_string();
+            // (the counts kept: a row each)
+            let counts = || {
+                let lake = lake.clone();
+                async move {
+                    let node = crate::auth::Principal::node().scope;
+                    let ctx = crate::query::session_for(&lake, "", "", None, &node).await.unwrap();
+                    let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
+                    ctx.register_table("kept", crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node).await.unwrap(), &meta, false).unwrap()).unwrap();
+                    ctx.sql("SELECT * FROM kept WHERE fact IS NOT NULL").await.unwrap().count().await.unwrap()
+                }
+            };
+            let sweep = || (crate::monitors::KIND.run)(app.clone());
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1)",
+                "CREATE TABLE c (id BIGINT, code BIGINT, CONSTRAINT one_code UNIQUE (code) NOT ENFORCED)", "INSERT INTO c VALUES (1, 5), (2, 5), (3, NULL), (4, 6)",
+                "CREATE TABLE o (id BIGINT, customer BIGINT)", "INSERT INTO o VALUES (1, 1), (2, 1), (3, 9)", "CREATE VIEW v AS SELECT * FROM o",
+                "ALTER VIEW v ADD CONSTRAINT v_pk PRIMARY KEY (id) NOT ENFORCED", "ALTER VIEW v ADD CONSTRAINT v_p FOREIGN KEY (customer) REFERENCES p (id) NOT ENFORCED"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            Box::pin(app.tier_all(0)).await.unwrap(); // (each table's first version)
+            let before = ask("SELECT name, rows, ok, detail FROM pondra.health WHERE fact = 'key' AND table_name = 'c'".into()).await;
+            assert_eq!(before, j!([{"name": "one_code", "detail": "UNIQUE (code) NOT ENFORCED: not counted yet (the monitors count it within the hour)"}]));
+            sweep().await.unwrap();
+            assert_eq!(ask(keys.clone()).await, j!([
+                {"table_name": "c", "name": "one_code", "rows": 1, "ok": false},
+                {"table_name": "v", "name": "v_p", "rows": 1, "ok": false},
+                {"table_name": "v", "name": "v_pk", "rows": 0, "ok": true},
+            ]), "p's own enforced key isn't counted: its writes hold it");
+            // (each broken fact's next query shows its rows)
+            let next = |table: &str, name: &str| format!("SELECT next_action FROM pondra.health WHERE table_name = '{table}' AND name = '{name}'");
+            let shown = |v: serde_json::Value| v[0]["next_action"].as_str().unwrap().to_string();
+            assert_eq!(ask(shown(ask(next("c", "one_code")).await)).await, j!([{"code": 5, "n": 2}]));
+            assert_eq!(ask(shown(ask(next("v", "v_p")).await)).await, j!([{"id": 3, "customer": 9}]));
+            assert_eq!(counts().await, 3);
+            sweep().await.unwrap();
+            assert_eq!(counts().await, 3, "nothing moved: nothing counted again");
+            Box::pin(in_session(&app, "s", "INSERT INTO o VALUES (3, 1)")).await.unwrap();
+            Box::pin(app.tier_all(0)).await.unwrap(); // (a new version of o: its rows in a file, as the next tier round writes them)
+            sweep().await.unwrap();
+            assert_eq!(counts().await, 5, "v's table moved: its two facts counted again, c's not");
+            assert_eq!(ask(keys.clone()).await[2], j!({"table_name": "v", "name": "v_pk", "rows": 1, "ok": false}));
+            crate::monitors::forget(&lake);
+            sweep().await.unwrap();
+            assert_eq!(counts().await, 5, "a node that starts to lead reads what was counted from the rows");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// The folder records the catalog keeps (`ddl::folder_hook`, step 5 piece 10c) say what every table says
     /// (`ddl::folder_users`) after each statement that moves a folder's use: a rename (the folder stays), a new table under
     /// the old name (`a__2`), a drop (kept), an undrop, a clone (a share), a clone's source dropped, a purge. A leader's start

@@ -3375,7 +3375,7 @@ impl ExecutionPlan for ExchangeExec {
 
 /// The tables of this lake a single query reads, by their names in it, through the stored views
 /// it reads too (whose tables every node's share must stand for as well).
-async fn read(lake: &Lake, sql: &str) -> Result<Option<Vec<String>>> {
+pub(crate) async fn read(lake: &Lake, sql: &str) -> Result<Option<Vec<String>>> {
     let Some(named) = tables(sql) else { return Ok(None) };
     let mut out = vec![];
     for (_, v) in crate::query::stored_views(lake, sql, false, &crate::auth::Principal::node().scope).await? { // (the node's own, as `shared`: names, never rows)

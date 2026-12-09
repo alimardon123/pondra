@@ -2394,6 +2394,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
         }
         let (metrics, anomalies) = (crate::table_metrics::mentioned(&text), crate::anomalies::mentioned(&text));
+        let mut monitored = None; // (the monitors' rows as this query reads them: `pondra.health` reads the key facts' counts)
         if metrics || anomalies {
             let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await? {
                 Some(meta) => Some(named(&ctx, table_view(lake, &ctx, crate::monitors::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?),
@@ -2405,8 +2406,9 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             }
             if anomalies {
                 // (what looks unusual in them now: `seasonal.rs`)
-                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, &ctx, kept, scope)).await?)?;
+                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, &ctx, kept.clone(), scope)).await?)?;
             }
+            monitored = kept;
         }
         if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
@@ -2431,7 +2433,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
         default.register_schema("pondra", system.clone())?;
         if crate::health::mentioned(&text) {
             // (a view over the tables just registered: planned once they are there)
-            system.register_table("health".into(), Box::pin(crate::health::table(&ctx, &crate::naming::lake_name(lake))).await?)?;
+            system.register_table("health".into(), Box::pin(crate::health::table(lake, &ctx, monitored, scope)).await?)?;
         }
     }
     if let Ok(sent) = SENT.try_with(|t| t.clone()) {

@@ -10,9 +10,18 @@
 //! the node was told. Which version of each table it kept last is in memory, read again from its own rows by a node that
 //! starts to lead, so a version is kept once whichever node kept it. Its rows go in as the history's do (`history::writer`'s way: a
 //! producer of its own, the table made by the leader the first time), and a commit of them alone is quiet (`store::quiet`).
+//!
+//! The sweep also counts the rows that break each key fact said NOT ENFORCED (K1): a table's or a view's UNIQUE and
+//! PRIMARY KEY, and a view's FOREIGN KEY, through `constraints::violations`, as the node reads them. Only the objects that
+//! declare one are counted (the tables among the ones it looks at, `Kept::holders`, and the stored views), and a fact
+//! only when its object's version moved (a view's: the tables it reads; a FOREIGN KEY's: its parent's too), so this
+//! upkeep follows the commits as well. It spends at most `KEY_BUDGET` a sweep; a fact it doesn't reach waits for the
+//! next, and one whose count runs past `KEY_CAP` is kept as not counted at its version, never guessed. Each count is a
+//! row of its own, `fact` naming it, which `pondra.health` reads.
+use crate::constraints::{Constraint, Kind};
 use crate::store::{json, table_key, Lake, TableMeta};
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -21,6 +30,12 @@ pub const TABLE: &str = crate::records::MONITORS;
 
 /// How often a sweep looks at every table, not only the ones committed since (a table it missed waits at most that).
 const FULL: Duration = Duration::from_secs(24 * 3600);
+
+/// The most time a sweep spends counting key facts' rows.
+const KEY_BUDGET: Duration = Duration::from_secs(300);
+
+/// The most time one key fact's count may take: past it, it is not counted at that version (`count_keys`).
+pub(crate) const KEY_CAP: Duration = Duration::from_secs(60);
 
 /// The sweep, every hour on the node that leads the lake.
 pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind {
@@ -32,18 +47,23 @@ pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind {
     extension: "engine",
 };
 
-/// What the sweep keeps (its state, `lake_state.rs`): the version of each table it kept last (None: not read yet from its
-/// rows), and the producer its rows go in under, with its last batch's number.
+/// What the sweep kept last, as its rows say: the version of each table, and the version each key fact was counted at.
+type Marks = (HashMap<String, u64>, HashMap<(String, String), u64>);
+
+/// What the sweep keeps (its state, `lake_state.rs`): what it kept last (None: not read yet from its rows), the tables
+/// with a key fact to count (None: not known, so the next sweep looks at every table), and the producer its rows go in
+/// under, with its last batch's number.
 pub(crate) struct Kept {
-    marks: Mutex<Option<HashMap<String, u64>>>,
+    marks: Mutex<Option<Marks>>,
+    holders: Mutex<Option<BTreeSet<String>>>,
     producer: String,
     seq: AtomicU64,
 }
 
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "monitors";
-    const ABOUT: &'static str = "the version of each table its monitors' sweep kept last in pondra$monitors, and the producer its rows go in under";
-    fn make() -> Self { Kept { marks: Mutex::new(None), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
+    const ABOUT: &'static str = "the version of each table and key fact its monitors' sweep kept last in pondra$monitors, the tables with a key fact to count, and the producer its rows go in under";
+    fn make() -> Self { Kept { marks: Mutex::new(None), holders: Mutex::new(None), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
 }
 
 /// One sweep: the newest version of each table looked at (`FULL`) whose record tells one newer than the one kept last. A
@@ -60,17 +80,27 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
     let lake = &app.lake;
     let kept = lake.state::<Kept>()?;
     let taken = kept.marks.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut marks = match taken {
+    let (mut marks, mut counted) = match taken {
         Some(m) => m,
         None => Box::pin(marks(lake)).await?,
     };
-    let names: Vec<String> = match lake.cat.written(KIND.name, FULL) {
-        Some(written) => written.into_iter().collect(),
-        None => lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).collect(),
+    // (the tables it looks at: the ones committed since, else every one, which also learns which hold a key fact)
+    let written = lake.cat.written(KIND.name, FULL);
+    let held = kept.holders.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let (names, mut holders): (Vec<String>, BTreeSet<String>) = match (written, held) {
+        (Some(written), Some(held)) => (written.into_iter().collect(), held),
+        _ => (lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).collect(), BTreeSet::new()),
     };
     let mut rows = vec![];
     for name in names.iter().filter(|n| !crate::sys::hidden(n)) { // (Pondra's own: not a table of its users)
-        let Some(meta) = lake.cat.meta(&table_key(name)).await? else { continue }; // (dropped since)
+        let Some(meta) = lake.cat.meta(&table_key(name)).await? else {
+            holders.remove(name); // (dropped since)
+            continue;
+        };
+        match meta.constraints.iter().any(countable) {
+            true => holders.insert(name.clone()),
+            false => holders.remove(name),
+        };
         let last = marks.get(name).copied();
         if meta.moments.last().is_none_or(|&(c, _)| last.is_some_and(|m| c <= m)) {
             continue; // (no version told, or none since the one kept last: no manifest read)
@@ -82,32 +112,135 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
         rows.extend(of);
         marks.insert(name.clone(), version);
     }
+    let keys = Box::pin(count_keys(lake, &holders, &mut counted)).await?;
+    let mut batches = vec![];
     if !rows.is_empty() {
-        let batch = kept_batch(crate::table_metrics::batch(&rows)?, None)?;
+        batches.push(kept_batch(crate::table_metrics::batch(&rows)?, None)?);
+    }
+    if !keys.is_empty() {
+        batches.push(key_batch(&keys)?);
+    }
+    if let Some(first) = batches.first() {
+        let batch = datafusion::arrow::compute::concat_batches(&first.schema(), &batches)?;
         if lake.cat.meta(&table_key(TABLE)).await?.is_none() {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
         let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false };
         Box::pin(app.log()?.append(TABLE.into(), src, batch)).await?;
     }
-    *kept.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some(marks);
+    *kept.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some((marks, counted));
+    *kept.holders.lock().unwrap_or_else(|e| e.into_inner()) = Some(holders);
     Ok(())
 }
 
-/// The version of each table the sweep kept last, as its rows say (a node that starts to lead: another kept them).
-async fn marks(lake: &Lake) -> Result<HashMap<String, u64>> {
+/// A key fact the sweep counts: said NOT ENFORCED (an enforced one, the write path holds), and a FOREIGN KEY only as a
+/// fact (a view's, or one made before links): a table's link is checked as its rows are written (step 9).
+pub(crate) fn countable(c: &Constraint) -> bool { !c.enforced && (c.kind != Kind::ForeignKey || c.on.is_none()) }
+
+/// One key fact's count: its object, its name, the version it was counted at, when (µs), and the rows that break it
+/// (None: not counted, its count ran past `KEY_CAP`).
+struct Counted {
+    object: String,
+    fact: String,
+    version: u64,
+    at: i64,
+    rows: Option<u64>,
+}
+
+/// The key facts of `holders` (tables) and of the stored views whose version moved since they were counted (`counted`,
+/// which it moves on), each counted as the node reads it, while `KEY_BUDGET` lasts.
+async fn count_keys(lake: &Lake, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>) -> Result<Vec<Counted>> {
+    let mut objects: Vec<(String, Vec<Constraint>)> = vec![];
+    for name in holders {
+        objects.extend(crate::facts::key_facts_in(lake, name).await?.map(|facts| (name.clone(), facts)));
+    }
+    for (key, view) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
+        if view.facts.iter().any(countable) {
+            objects.push((key[2..].to_string(), view.facts));
+        }
+    }
+    let (deadline, mut out) = (crate::clock::Instant::now() + KEY_BUDGET, vec![]);
+    for (object, facts) in objects {
+        let own = Box::pin(version_of(lake, &object)).await?;
+        for c in facts.iter().filter(|c| countable(c)) {
+            let version = match &c.references {
+                Some((parent, _)) => own.max(Box::pin(version_of(lake, parent)).await?),
+                None => own,
+            };
+            let key = (object.clone(), c.name.clone());
+            if counted.get(&key).is_some_and(|&k| version <= k) {
+                continue; // (counted at this version already)
+            }
+            if deadline.saturating_duration_since(crate::clock::Instant::now()) < KEY_CAP {
+                return Ok(out); // (the rest wait for the next sweep)
+            }
+            let rows = match tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, c, lake.visible()))).await {
+                Ok(Ok(Some(n))) => Some(n),
+                Ok(Ok(None) | Err(_)) => continue, // (a fact with no columns, or one that can't be read now, its parent gone: nothing said)
+                Err(_) => None,
+            };
+            counted.insert(key, version);
+            out.push(Counted { object: object.clone(), fact: c.name.clone(), version, at: crate::clock::wall_us() as i64, rows });
+        }
+    }
+    Ok(out)
+}
+
+/// The version a key fact of `object` is counted at: a table's newest version (a commit that changed its files, as
+/// `pondra.table_metrics` tells them: rows written reach one at the next tier round), a view's the newest of the tables
+/// it reads (through the views it reads). 0: none told (a lake before moments were kept).
+async fn version_of(lake: &Lake, object: &str) -> Result<u64> {
+    let newest = |m: &TableMeta| m.moments.last().map_or(0, |&(c, _)| c);
+    if let Some(meta) = lake.cat.meta(&table_key(object)).await? {
+        return Ok(newest(&meta));
+    }
+    let Some(view) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(object)).await? else { return Ok(0) };
+    let mut version = 0;
+    for t in Box::pin(crate::spmd::read(lake, &view.sql)).await?.unwrap_or_default() {
+        if let Some(meta) = lake.cat.meta(&table_key(&t)).await? {
+            version = version.max(newest(&meta));
+        }
+    }
+    Ok(version)
+}
+
+/// The key facts' counts as `pondra$monitors` keeps them: a row each, `fact` its name, the other columns null.
+fn key_batch(counted: &[Counted]) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{new_null_array, ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
+    let schema = crate::answer::schema(&columns())?;
+    let column = |name: &str, ty: &datafusion::arrow::datatypes::DataType| -> ArrayRef {
+        match name {
+            "table_name" => std::sync::Arc::new(counted.iter().map(|c| Some(c.object.as_str())).collect::<StringArray>()),
+            "fact" => std::sync::Arc::new(counted.iter().map(|c| Some(c.fact.as_str())).collect::<StringArray>()),
+            "version" => std::sync::Arc::new(counted.iter().map(|c| Some(c.version as i64)).collect::<Int64Array>()),
+            "rows" => std::sync::Arc::new(counted.iter().map(|c| c.rows.map(|n| n as i64)).collect::<Int64Array>()),
+            "at" => std::sync::Arc::new(counted.iter().map(|c| Some(c.at)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")),
+            _ => new_null_array(ty, counted.len()),
+        }
+    };
+    let columns = schema.fields().iter().map(|f| column(f.name(), f.data_type())).collect();
+    Ok(datafusion::arrow::array::RecordBatch::try_new(schema, columns)?)
+}
+
+/// What the sweep kept last, as its rows say (a node that starts to lead: another kept them).
+async fn marks(lake: &Lake) -> Result<Marks> {
     use datafusion::arrow::array::{Array, AsArray};
     use datafusion::arrow::datatypes::{DataType, Int64Type};
-    let Some(meta) = lake.cat.meta(&table_key(TABLE)).await? else { return Ok(HashMap::new()) };
+    let Some(meta) = lake.cat.meta(&table_key(TABLE)).await? else { return Ok(Marks::default()) };
     let node = crate::auth::Principal::node().scope; // (the node's own records)
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
     ctx.register_table("__kept", crate::query::named(&ctx, crate::query::table_view(lake, &ctx, TABLE, &meta, false, None, &node).await?, &meta, false)?)?;
-    let mut marks = HashMap::new();
-    for b in crate::engine::sql(&ctx, "SELECT table_name, max(version) FROM __kept WHERE fact IS NULL GROUP BY table_name").await?.collect().await? {
-        let names = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?; // (text is read as views)
-        let (names, versions) = (names.as_string::<i32>(), b.column(1).as_primitive::<Int64Type>());
+    let mut marks = Marks::default();
+    for b in crate::engine::sql(&ctx, "SELECT table_name, fact, max(version) FROM __kept GROUP BY table_name, fact").await?.collect().await? {
+        let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8); // (text is read as views)
+        let (names, facts) = (text(0)?, text(1)?);
+        let (names, facts, versions) = (names.as_string::<i32>(), facts.as_string::<i32>(), b.column(2).as_primitive::<Int64Type>());
         for i in (0..b.num_rows()).filter(|&i| !names.is_null(i) && !versions.is_null(i)) {
-            marks.insert(names.value(i).to_string(), versions.value(i) as u64);
+            let (name, version) = (names.value(i).to_string(), versions.value(i) as u64);
+            match facts.is_null(i) {
+                true => marks.0.insert(name, version),
+                false => marks.1.insert((name, facts.value(i).to_string()), version),
+            };
         }
     }
     Ok(marks)
@@ -144,5 +277,6 @@ pub async fn create_log(lake: &Lake) -> Result<serde_json::Value> {
 pub(crate) fn forget(lake: &Lake) {
     if let Ok(k) = lake.state::<Kept>() {
         *k.marks.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *k.holders.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
