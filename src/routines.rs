@@ -1173,6 +1173,7 @@ pub fn split(text: &str) -> Vec<String> {
 /// One statement that another statement answered with, as a procedure's body is run: here, as its caller, one deeper
 /// (`Who::depth`, which a procedure's CALL counts too). An installed extension's statement answers with these
 /// (`extension::answered`, step 15-5).
+#[cfg(feature = "wasm-host")]
 pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
     ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");
     one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
@@ -1850,7 +1851,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
 /// Does `sql` call a Python function that may answer differently each time (so its result mustn't
 /// be remembered)? In a view it reads too.
 pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "wasm-host")]
     if crate::extension::calls(lake, sql, |_, f| f.volatile, scope).await {
         return true; // (an extension's function that says it may answer the same arguments differently: `extension.rs`)
     }
@@ -1862,7 +1863,7 @@ pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
 /// each would call it. So does a query that calls a function of an extension that reads files: they are read as its caller
 /// may, whose scope only the node it was asked of has (another node runs its share as itself).
 pub async fn pinned(lake: &Lake, sql: &str, scope: &Scope) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "wasm-host")]
     if crate::extension::calls(lake, sql, |r, f| !f.columns.is_empty() || !r.files.is_empty(), scope).await {
         return true; // (an extension's table function, as a Python one, and one that reads files as its caller: `extension.rs`)
     }
