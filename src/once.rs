@@ -416,11 +416,11 @@ fn marks(p: &Planned, us: &[i64]) -> Result<Vec<ScalarValue>> {
 /// round whose watermark moved within the same bucket commits nothing.
 pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &Once) -> Result<crate::runs::Did> {
     use crate::runs::Did;
-    if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{view}"))).await?.is_none() {
+    if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", crate::views::job_id(view, v)))).await?.is_none() {
         return Ok(Did::Nothing); // (a view made over rows has its groups only once its fill commits: kept before, they'd be empty, and never again)
     }
     let Some(wm) = crate::views::watermark(lake, &v.source, &o.time, o.lateness_secs, o.idle_secs).await? else { return Ok(Did::Nothing) };
-    let producer = format!("emit:{view}");
+    let producer = format!("emit:{}", crate::views::job_id(view, v));
     let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
     if wm <= done as i64 {
         return Ok(Did::Nothing);
@@ -488,7 +488,7 @@ fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&Scalar
 /// view. Only a row older than that watermark can be one, so most flushes cost a min().
 pub async fn late(lake: &Lake, view: &str, v: &View, o: &Once, rows: &[RecordBatch]) -> Result<Option<RecordBatch>> {
     use datafusion::arrow::array::BooleanArray;
-    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{view}"))).await?.unwrap_or(0);
+    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{}", crate::views::job_id(view, v)))).await?.unwrap_or(0);
     if done == 0 {
         return Ok(None);
     }

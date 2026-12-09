@@ -203,8 +203,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
   so data is queryable the moment it commits.
 - **The catalog** is a SlateDB key-value store inside the same bucket: `t/` tables, `s/` segments,
   `d/` inline segment data, `p/` producer progress (also Kafka producers, consumer-group offsets
-  and window emission), `g/` the expiry of producers' marks (`g/{due}/{producer}` → its seq; `g/~old` the pass that
-  keyed marks from before expiries), `v/` views, `w/` session views' bounds, `k/` tasks, `x/` Delta and `i/`
+  and window emission; a view's marks are `{kind}:{its id}` (`views::job_id`), so a rename moves none), `g/` the expiry of producers' marks (`g/{due}/{producer}` → its seq; `g/~old` the pass that
+  keyed marks from before expiries), `v/` views, `w/` session views' bounds (by id), `k/` tasks, `x/` Delta and `i/`
   Iceberg publish state, `a/` lakes attached, `f/` functions, `r/` macros and procedures, `e/`
   secrets (sealed), `o/` catalogs attached from outside and `fd/` feeds (round 23), `sq/` sequences
   (round 34: only the sequencer writes them), `ix/` indexes (round 34), `ty/` types (round 34), `sh/` shares and `sr/` recipients (ADR-046), `m` members

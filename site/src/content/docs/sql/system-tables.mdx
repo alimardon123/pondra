@@ -141,7 +141,7 @@ that a commit started are one row a minute for the job, its notices saying how m
 | `routine` | `VARCHAR` | the procedure's name, or the view or streaming task a job's run was for |
 | `caller` | `VARCHAR` | who called: the token's role (`admin`, `write`, `read`), `task:NAME` for a scheduled task, `fill` for a view's filling, or, for the node's own jobs, their kind |
 | `node` | `VARCHAR` | the address of the node that ran it |
-| `job` | `VARCHAR` | the job id the call was given, or null; a filling's is `fill:VIEW`; a job's run's is its producer: `rerun:VIEW`, `join:VIEW`, `emit:VIEW`, `match:VIEW`, `task:NAME` |
+| `job` | `VARCHAR` | the job id the call was given, or null; a filling's is `fill:ID`; a job's run's is its producer: `rerun:ID`, `join:ID`, `emit:ID`, `match:ID` (`ID`: the view's id, which a rename keeps; a view made before ids has its name there), `task:NAME` |
 | `args` | `VARCHAR` | the arguments as JSON, `{"day": "2026-09-27"}`; a filling's, the commit it filled to: `{"upto": 412}` |
 | `started` | `TIMESTAMP` (UTC) | when it started |
 | `ended` | `TIMESTAMP` (UTC) | when it ended. Null while it runs |

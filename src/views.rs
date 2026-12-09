@@ -86,6 +86,11 @@ pub struct View {
     /// BY): SHOW CREATE and the listings show it, and the extension reads it back (its measures).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined: Option<String>,
+    /// Its id (step 11 J5): its positions are keyed by it (`job_id`), so a rename moves none. The id its kind made
+    /// (`Rerun::id`, `Matches::id`, `Fill::id`), or a fresh one; None for a view made before (or while a node from before runs:
+    /// `format::JOB_IDS`), whose entry's name stands in until its first rename writes it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// A view that keeps each group once, when it's over (`EMIT FINAL`). Its GROUP BY has one
@@ -93,7 +98,7 @@ pub struct View {
 /// column written `"time"`, which is its table's column `column`. A group is over once the bucket
 /// of the watermark is past it, so any such expression works, not a list of window functions. The
 /// view's entry and its partial rows are `{into}$open`; the groups that are over go to `into`, the
-/// name it was given, once (producer `emit:{into}$open`, its seq the watermark they were cut at).
+/// name it was given, once (producer `emit:{id}`, its seq the watermark they were cut at).
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Once {
     pub into: String,
@@ -144,7 +149,7 @@ pub async fn history_view(ctx: &datafusion::prelude::SessionContext, base: std::
 pub const EXPECTED: &str = "pondra$expectations";
 
 /// A view's filling (ADR-022). Its rows are its source's rows up to commit `upto`, run through
-/// its SQL once (by the leader: `fill_all`, producer `fill:{view}`), and the rows every flush
+/// its SQL once (by the leader: `fill_all`, producer `fill:{id}`), and the rows every flush
 /// after it derives as it is packed. `upto` is set by the sequencer, in the first commit from
 /// which it holds every flush to the view (`inline`), so no row counts twice or never.
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -267,13 +272,13 @@ pub fn shown(sql: &str) -> String { crate::pattern::shown(&crate::measures::writ
 /// that keep rows out, so a user granted only the view is not shown them, as a routine's code is not (S27).
 pub fn code_for_caller<T>(scope: &crate::rights::Scope, text: impl FnOnce() -> T) -> Option<T> { scope.shows_code().then(text) }
 
-/// The producers a view's rows are written under (what goes when it is dropped or detached): its filling's counts and
-/// rejects too (`fill_one`), or a view made again under the name would have them refused as the earlier one's, sent again.
-pub fn producers(name: &str) -> Vec<String> {
-    let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{name}")).collect();
-    p.extend(["expect", "rejects"].map(|kept| format!("fill:{name}:{kept}")));
-    p.extend([crate::rerun::producer(name), format!("{}:deleted", crate::rerun::producer(name))]);
-    p.extend(crate::matches::producers(name));
+/// The producers a view's rows are written under by its id (`job_id`; what goes when it is dropped or detached): its filling's
+/// counts and rejects too (`fill_one`), or a view made again under the name would have them refused as the earlier one's, sent again.
+pub fn producers(job: &str) -> Vec<String> {
+    let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
+    p.extend(["expect", "rejects"].map(|kept| format!("fill:{job}:{kept}")));
+    p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job))]);
+    p.extend(crate::matches::producers(job));
     p
 }
 
@@ -708,8 +713,8 @@ pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>, Option<Vec<
     Ok(Some((format!("{}{list}{rest}", text(0, open - 1)), expect, key)))
 }
 
-/// A session view's bound: no session still open starts before this (µs).
-pub(crate) fn open_key(name: &str) -> String { format!("w/{name}") }
+/// A session view's bound (by its id, `job_id`): no session still open starts before this (µs).
+pub(crate) fn open_key(job: &str) -> String { format!("w/{job}") }
 
 /// The views' own records beside their kind's `v/` (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "w/", owner: "views", holds: "a session view's bound: no open session starts before it (open_key)" }];
@@ -1177,13 +1182,15 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             puts.push((table_key(EXPECTED), json(&expected_table(lake))));
         }
     }
-    let fill = Some(Fill { id: uuid::Uuid::new_v4().to_string(), upto: None }); // (from the rows already there)
+    let made_id = uuid::Uuid::new_v4().to_string();
+    let id = new_id(lake, &made_id).await?;
+    let fill = Some(Fill { id: made_id.clone(), upto: None }); // (from the rows already there)
     // (a plain view keeps its query as written, as `as_written` sets it; a view that finishes its answers as it reads them keeps the whole query)
     let written = match query_written {
         Some(w) if keep.is_none() => Some(w),
         _ => finish.is_some().then(|| written.to_string()),
     };
-    puts.push((view_key(name), json(&View { source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None, looks_up, defined })));
+    puts.push((view_key(name), json(&View { source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None, looks_up, defined, id })));
     lake.cat.commit(puts, &[]).await
 }
 
@@ -1454,7 +1461,8 @@ async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src
     let mut sql_types = crate::write::query_types(lake, &with, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(out.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
-    let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None };
+    let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
+    let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id };
     lake.cat.commit(vec![(view_key(name), json(&view)), (table_key(name), json(&meta))], &[]).await
 }
 
@@ -1546,6 +1554,20 @@ fn turn(lake: &Lake, view: &str, of: &str, what: &'static str) -> Option<Turn> {
     turn_of(&kept, view, of, what)
 }
 
+/// Holds view `view`'s runs here (`of`: its identity) while a RENAME moves it (`ddl::rename_view`): waits up to 5 s for a run
+/// of it to end, and none starts until the hold is dropped. Its positions stay under its id, so a run that began under the old
+/// name must not append after the rename: its rows would land in a table made under that name meanwhile. None: still running.
+pub(crate) async fn hold_runs(lake: &Lake, view: &str, of: &str) -> Result<Option<crate::jobs::Turn<Option<crate::clock::Instant>>>> {
+    let kept = lake.state::<Kept>()?;
+    for _ in 0..200 {
+        if let Some(t) = kept.runs.take(view, of, |_| None, |_| true) {
+            return Ok(Some(t));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Ok(None)
+}
+
 impl Kept {
     /// How long `view`'s run on a member may take before the leader asks whether the member still beats, and tries it
     /// elsewhere if not (`placed`): twice its last there, at least 30 s. Up to `WAITS` of them while it beats.
@@ -1596,6 +1618,16 @@ const FILL_HOLD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// query, which may keep the old one's failures.
 pub(crate) fn identity(v: &View) -> &str {
     v.rerun.as_ref().map(|r| r.id.as_str()).or(v.matches.as_ref().map(|m| m.id.as_str())).or(v.fill.as_ref().map(|f| f.id.as_str())).unwrap_or(v.sql.as_str())
+}
+
+/// The id a view's positions are keyed by (`View::id`; for a view made before, `entry`, the name its marks were made under).
+pub(crate) fn job_id<'a>(entry: &'a str, v: &'a View) -> &'a str { v.id.as_deref().unwrap_or(entry) }
+
+/// A new view's id (`View::id`), `made` being the one its kind made (or a fresh one): kept once the lake is at
+/// `format::JOB_IDS`, else None (its positions keyed by its name, as a node from before reads them). Never None at `JOB_IDS`:
+/// a view renamed away from a name keeps that name as its id, and a new one under it must not share its marks.
+pub(crate) async fn new_id(lake: &Lake, made: &str) -> Result<Option<String>> {
+    Ok(crate::format::reached_now(lake, crate::format::JOB_IDS).await?.then(|| made.to_string()))
 }
 
 /// Why view `view` (the view `of`: its `identity`) isn't filled yet, as far as this node knows: when the leader's last
@@ -1711,12 +1743,12 @@ pub async fn emit_all(app: &crate::app::App) -> Result<()> {
     for (key, v) in views {
         if v.matches.is_none() && v.once.is_none() {
             if v.emit.is_some() || v.sessions.is_some() {
-                hand_out_away(app, &key[2..], identity(&v));
+                hand_out_away(app, &key[2..], identity(&v), format!("emit:{}", job_id(&key[2..], &v)));
             }
             continue;
         }
         let (log, seq, lock) = (log.clone(), seq.clone(), app.lock.clone());
-        let job = format!("{}:{}", if v.matches.is_some() { "match" } else { "emit" }, &key[2..]);
+        let job = format!("{}:{}", if v.matches.is_some() { "match" } else { "emit" }, job_id(&key[2..], &v));
         hand_out(app, &key[2..], identity(&v), "emission of", "view.emit", job, move |lake, name, v| async move {
             match (&v.matches, &v.once) {
                 (Some(m), _) => crate::matches::run(&lake, &log, &seq, &lock, &name, &v, m).await,
@@ -1771,13 +1803,12 @@ pub struct Ran {
 
 /// Start `name`'s run if it is its turn, as `hand_out` does: what it emits worked out here (`due`), then run where a slot
 /// is free (`placed`), and a session view's bound written here after.
-fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
+fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
     let Some(turn) = turn(&app.lake, name, of, "emission of") else { return };
     let how = crate::runs::Started { by: Some(format!("commit {}", app.lake.visible())), ..crate::runs::Started::of("view.emit") };
     let (held, name) = (app.clone(), name.to_string());
     aside(&app.lake, turn, async move {
         let app = held;
-        let job = format!("emit:{name}");
         crate::runs::recorded(&app, how, &name, &job, bounded(async {
             let lake = &app.lake;
             let Some(v) = lake.cat.get::<View>(&view_key(&name)).await? else { return Ok(crate::runs::Did::Nothing) }; // (dropped meanwhile: nothing)
@@ -1792,7 +1823,7 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
                 }
             };
             if let Some(reach) = ran.open {
-                lake.cat.commit(vec![(open_key(&name), json(&reach))], &[]).await?; // (a lower bound: stale is safe, only slower)
+                lake.cat.commit(vec![(open_key(job_id(&name, &v)), json(&reach))], &[]).await?; // (a lower bound: stale is safe, only slower)
             }
             // (the rows it appended; an emission that appended none and moved no watermark wrote nothing: no row)
             anyhow::Ok(match (ran.rows, ran.open) {
@@ -1869,7 +1900,7 @@ pub async fn taken(app: &crate::app::App, a: Away) -> Result<Ran> {
 async fn run_here(lake: &Lake, log: &crate::log::Log, a: &Away) -> Result<Ran> {
     let Some(v) = lake.cat.get::<View>(&view_key(&a.view)).await?.filter(|v| identity(v) == a.of) else { return Ok(Ran::default()) };
     match (&a.run, &v.emit, &v.sessions) {
-        (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, e, upto, done).await?, ..Default::default() }),
+        (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, job_id(&a.view, &v), e, upto, done).await?, ..Default::default() }),
         (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done).await.map(|(rows, reach)| Ran { rows, open: Some(reach), ..Default::default() }),
         (&Run::Rerun { done, now, due }, _, _) => {
             let changed = crate::rerun::worked(lake, &a.view, &v, done, now, due).await?;
@@ -1881,7 +1912,7 @@ async fn run_here(lake: &Lake, log: &crate::log::Log, a: &Away) -> Result<Ran> {
 
 /// What `view`'s next run emits, worked out where its turn is (`hand_out_away`): its watermark (a window view's with the
 /// window's size and lateness as its lateness: a window starting at or before it has ended), and how far it has emitted
-/// (`emit:{view}`'s seq). None when nothing new has ended since.
+/// (`emit:{id}`'s seq). None when nothing new has ended since.
 async fn due(lake: &Lake, view: &str, v: &View) -> Result<Option<(i64, u64)>> {
     let upto = match (&v.emit, &v.sessions) {
         (Some(e), _) => {
@@ -1895,7 +1926,7 @@ async fn due(lake: &Lake, view: &str, v: &View) -> Result<Option<(i64, u64)>> {
         _ => None,
     };
     let Some(upto) = upto else { return Ok(None) };
-    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{view}"))).await?.unwrap_or(0);
+    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{}", job_id(view, v)))).await?.unwrap_or(0);
     Ok((upto > done as i64).then_some((upto, done)))
 }
 
@@ -2001,8 +2032,8 @@ fn quoted(c: &str) -> String { format!("\"{}\"", c.replace('"', "\"\"")) }
 /// The windows of `view` that ended in (`done`, `upto`] (µs: `due`), appended to `{view}_final` with `upto` as the
 /// producer's seq (`prev`: `done`), so each window is emitted exactly once, whichever node runs it (`Away`). The rows
 /// appended.
-async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, e: &Emit, upto: i64, done: u64) -> Result<usize> {
-    let (producer, final_table) = (format!("emit:{view}"), format!("{view}_final"));
+async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, job: &str, e: &Emit, upto: i64, done: u64) -> Result<usize> {
+    let (producer, final_table) = (format!("emit:{job}"), format!("{view}_final"));
     let w = quoted(&e.window);
     let sql = match e.slide_secs {
         None => format!("SELECT * FROM {} WHERE {w} > to_timestamp_micros({done}) AND {w} <= to_timestamp_micros({upto}) ORDER BY {w}", quoted(view)),
@@ -2044,8 +2075,9 @@ pub(crate) async fn append(lake: &Lake, log: &crate::log::Log, table: &str, src:
 /// the producer's seq (`prev`: `done`), as windows are. The rows appended, and where its next
 /// run reads from (`open_key`).
 async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &Sessions, wm: i64, done: u64) -> Result<(usize, i64)> {
-    let producer = format!("emit:{view}");
-    let from: Option<i64> = lake.cat.get(&open_key(view)).await?;
+    let job = job_id(view, v);
+    let producer = format!("emit:{job}");
+    let from: Option<i64> = lake.cat.get(&open_key(job)).await?;
     let (t, by, at) = (quoted(&s.time), s.keys.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", "), |us: i64| format!("to_timestamp_micros({us})"));
     let on = s.keys.iter().map(|k| format!("(e.{0} IS NOT DISTINCT FROM l.{0})", quoted(k))).collect::<Vec<_>>().join(" AND ");
     let gap = format!("INTERVAL '{} seconds'", s.gap_secs);
@@ -2527,10 +2559,10 @@ pub struct Inline {
     pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins and their `$deleted`s (M18b)
 }
 
-/// Is a view still being filled from its source's rows (`fill`, no `fill:{entry}` mark yet)? A fill reads its source by name
+/// Is a view still being filled from its source's rows (`fill`, no `fill:{id}` mark yet)? A fill reads its source by name
 /// (`fill_all`), so a RENAME of that source would have it read under a name that's gone: `ddl::carried_readers` waits for it.
 pub(crate) async fn unfilled(lake: &Lake, entry: &str, v: &View) -> Result<bool> {
-    Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{entry}"))).await?.is_none())
+    Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(entry, v)))).await?.is_none())
 }
 
 pub fn forget(lake: &Lake) {
@@ -2649,7 +2681,7 @@ pub async fn holding(lake: &Lake, seq: &crate::log::Sequencer, pending: &[crate:
 /// A view still filling from its source's rows, if one follows `table` (changes of it wait).
 pub async fn filling(lake: &Lake, table: &str) -> Result<Option<String>> {
     for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
-        if (v.source == table || v.looks_up.iter().any(|t| t == table)) && v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", &key[2..]))).await?.is_none() {
+        if (v.source == table || v.looks_up.iter().any(|t| t == table)) && v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(&key[2..], &v)))).await?.is_none() {
             return Ok(Some(key[2..].to_string()));
         }
     }
@@ -2671,7 +2703,7 @@ pub async fn fill_end(lake: &Lake, table: &str) -> Result<Option<(String, u64)>>
     for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
         let Some(upto) = v.fill.as_ref().and_then(|f| f.upto) else { continue }; // (one whose end isn't set: it is set past every commit there is)
         let name = &key[2..];
-        if v.source == table && end.as_ref().is_none_or(|e| upto < e.1) && !failing_longer_than(lake, name, identity(&v), FILL_HOLD) && lake.cat.get::<u64>(&producer_key(&format!("fill:{name}"))).await?.is_none() {
+        if v.source == table && end.as_ref().is_none_or(|e| upto < e.1) && !failing_longer_than(lake, name, identity(&v), FILL_HOLD) && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(name, &v)))).await?.is_none() {
             end = Some((name.to_string(), upto));
         }
     }
@@ -2684,10 +2716,10 @@ pub async fn fill_end(lake: &Lake, table: &str) -> Result<Option<(String, u64)>>
 static FILL_PAUSE: std::sync::LazyLock<Option<std::time::Duration>> = std::sync::LazyLock::new(|| crate::env::parse::<u64>("PONDRA_TEST_FILL_PAUSE_MS").map(std::time::Duration::from_millis));
 
 /// Leader: fill the views made since, from their sources' rows up to where their filling ends,
-/// once each (producer `fill:{view}`, seq 1). One whose end isn't set yet gets a commit to set it.
+/// once each (producer `fill:{id}`, seq 1). One whose end isn't set yet gets a commit to set it.
 /// Under the lake's lock: a view dropped (and made again) meanwhile would get another's rows. A filling that streams
 /// (`Streamed`) runs on its own, off this loop and outside the lock, which it takes again only to record its files. Each
-/// filling is a run in `pondra.runs` (`runs::Run::job`): the view its routine, `fill` its caller, `fill:{view}` its job,
+/// filling is a run in `pondra.runs` (`runs::Run::job`): the view its routine, `fill` its caller, `fill:{id}` its job,
 /// what it wrote its notice (rows, files, bytes), or its error.
 pub async fn fill_all(app: &crate::app::App) -> Result<()> {
     let kept = app.lake.state::<Kept>().ok();
@@ -2707,7 +2739,7 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
     let (Some(seq), Some(log)) = (&app.seq, &app.log) else { return Ok(()) }; // (the leader's)
     let (mut waiting, mut ended) = (vec![], false);
     for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
-        if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", &key[2..]))).await?.is_none() {
+        if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(&key[2..], &v)))).await?.is_none() {
             ended |= v.fill.as_ref().is_some_and(|f| f.upto.is_some());
             waiting.push(key[2..].to_string());
         }
@@ -2720,8 +2752,9 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
     }
     let _guard = lock.lock().await;
     for name in &waiting {
-        let producer = format!("fill:{name}");
-        let (Some(v), None) = (lake.cat.get::<View>(&view_key(name)).await?, lake.cat.get::<u64>(&producer_key(&producer)).await?) else { continue }; // (dropped, or filled, meanwhile)
+        let Some(v) = lake.cat.get::<View>(&view_key(name)).await? else { continue }; // (dropped meanwhile)
+        let producer = format!("fill:{}", job_id(name, &v));
+        if lake.cat.get::<u64>(&producer_key(&producer)).await?.is_some() { continue } // (filled meanwhile)
         let Some(fill) = &v.fill else { continue };
         let Some(upto) = fill.upto else {
             seq.number().await?; // (a commit: the sequencer sets `upto` in it)
@@ -2778,7 +2811,7 @@ enum Filling {
     Streams(Streamed),
 }
 
-/// Fills view `name` (`v`) from its source's rows up to `upto`, once: its rows appended under `producer` (`fill:{name}`),
+/// Fills view `name` (`v`) from its source's rows up to `upto`, once: its rows appended under `producer` (`fill:{id}`),
 /// seq 1, the counts of the rows its expectations refused under `{producer}:expect`, and those rows under `{producer}:rejects`.
 /// One that streams (`streams`) is given back to run (`Streamed::run`).
 async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto: u64, producer: String) -> Result<Filling> {
@@ -2831,7 +2864,7 @@ async fn streams(lake: &Lake, name: &str, v: &View, meta: &TableMeta) -> Result<
 }
 
 /// A view's filling that streams (`streams`), as `fill_one` gives it to run: the view, its table, the source's rows to
-/// read (`sql`, to `upto`) and the producer its record goes under (`fill:{name}`).
+/// read (`sql`, to `upto`) and the producer its record goes under (`fill:{id}`).
 struct Streamed {
     name: String,
     v: View,
@@ -3247,8 +3280,9 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
     let mut sql_types = crate::write::query_types(lake, sql, &names, scope).await;
     sql_types.extend(crate::column_types::held_in(planned.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(now, crate::log::now_ms()); entry };
-    let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None };
-    lake.cat.commit(vec![(table_key(name), json(&meta)), (view_key(name), json(&view)), (producer_key(&format!("join:{name}")), json(&now))], &[]).await
+    let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
+    let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id };
+    lake.cat.commit(vec![(table_key(name), json(&meta)), (view_key(name), json(&view)), (producer_key(&format!("join:{}", job_id(name, &view))), json(&now))], &[]).await
 }
 
 /// Leader, right after commits: every stream join view brought up to date, each whose turn it is in a task of its own
@@ -3262,7 +3296,7 @@ pub async fn join_all(app: &crate::app::App) -> Result<()> {
             continue;
         }
         let log = log.clone();
-        let job = format!("join:{}", &key[2..]);
+        let job = format!("join:{}", job_id(&key[2..], &v));
         hand_out(app, &key[2..], identity(&v), "stream join", "view.join", job, move |lake, name, v| async move {
             match &v.join {
                 Some(j) => join(&lake, &log, &name, &v, j).await,
@@ -3276,11 +3310,11 @@ pub async fn join_all(app: &crate::app::App) -> Result<()> {
 /// The pairs commits (done, now] made: the new rows of one table against the other's as of now,
 /// and the other's new rows against the first's as of `done` — Δa ⋈ b ∪ a(done) ⋈ Δb, so each pair
 /// comes once. `_version` (the commit that wrote a row, `sys.rs`) tells new rows from old. The
-/// pairs and the progress (`join:{view}`) commit together: none lost, none twice.
+/// pairs and the progress (`join:{id}`) commit together: none lost, none twice.
 async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join) -> Result<crate::runs::Did> {
     use crate::text::VERSION;
     use datafusion::prelude::{col, lit};
-    let producer = format!("join:{view}");
+    let producer = format!("join:{}", job_id(view, v));
     let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
     let now = lake.visible();
     if now <= done {
@@ -3634,7 +3668,7 @@ mod tests {
     fn a_views_whole_rule_adds_up_the_rows_it_keeps_and_takes_them_back() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         let e = |name: &str, check: &str, on, id: &str| Expect { name: name.into(), check: check.into(), on, id: id.into() };
-        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None,
+        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None,
             expect: vec![e("positive", "amount > 0", OnViolation::Drop, ""), e("balanced", "sum(amount) < 100", OnViolation::Keep, "w1")] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50])) as ArrayRef)])?;
         let (kept, also, _) = expected("v", &v, rows, false, "")?;
@@ -3659,7 +3693,7 @@ mod tests {
     fn a_dropped_row_is_kept_naming_its_first_rule_and_its_run() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         let e = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
-        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None,
+        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None,
             expect: vec![e("positive", "amount > 0", OnViolation::Drop), e("small", "amount < 10", OnViolation::Drop), e("seen", "amount <> 5", OnViolation::Keep)] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50, 2])) as ArrayRef)])?;
         let (kept, counts, rejected) = expected("v", &v, rows.clone(), false, "load-1")?;
@@ -3845,7 +3879,7 @@ mod tests {
             once: Some(Once { into: "w".into(), column: "ts".into(), time: "ts".into(), bucket: "b".into(), lateness_secs: 0, idle_secs: None, hop: Some(Hop { slide_secs: 60, size_secs: 300, end: "e".into(), written: "SELECT k FROM src_t".into() }) }),
             written: Some(sql.into()),
             rerun: Some(crate::rerun::Rerun { id: "r1".into(), keys: vec![], full: Some(crate::rerun::Full { reads: vec!["src_t".into()], timed: false }), reason: String::new(), asked: false, lag_secs: None, moves: Default::default(), suspended: false, joins: vec!["src_t".into()], newest: None, versions: None, top: None, renamed: None }),
-            matches: None, from: vec![], authored: None, looks_up: vec!["src_t".into()], defined: Some(sql.into()),
+            matches: None, from: vec![], authored: None, looks_up: vec!["src_t".into()], defined: Some(sql.into()), id: None,
         };
         let r = v.tables_renamed(&edit, &name_of).expect("every text is moved");
         assert_eq!(r.source, "src_u");

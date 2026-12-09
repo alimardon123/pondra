@@ -1927,7 +1927,10 @@ mod tests {
             };
             let progress = |name: &'static str| {
                 let lake = lake.clone();
-                async move { lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(name))).await.unwrap().unwrap_or(0) }
+                async move {
+                    let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                    lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(crate::views::job_id(name, &v)))).await.unwrap().unwrap_or(0)
+                }
             };
             let views = ["hist", "moves", "first", "lived"];
             // (each view's runs up to the last commit that moved its tables: customers', or for lived either's)
@@ -3168,6 +3171,132 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES ('a')").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT v, n FROM x ORDER BY v").await.unwrap(), "a 3\nb 2\nc 1", "an insert shows in x");
             assert_eq!(run_sql(&app, &node, "SELECT v, s FROM m2 ORDER BY v").await.unwrap(), "a 3\nb 2\nc 1", "and through m2");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A materialized view's positions are keyed by its id (`View::id`, step 11 J5): a rename moves none. Its runs go on under one
+    /// job across the rename, and a drop takes its marks by that id.
+    #[tokio::test]
+    async fn a_rename_moves_no_position() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE src_p (id INT, v VARCHAR)", "INSERT INTO src_p VALUES (1, 'a'), (2, 'a'), (3, 'b')",
+                "CREATE MATERIALIZED VIEW byk WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM src_p GROUP BY v",
+                "ALTER MATERIALIZED VIEW byk SUSPEND", "REFRESH MATERIALIZED VIEW byk", "INSERT INTO src_p VALUES (4, 'c'), (5, 'c')",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let id = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("byk")).await.unwrap().unwrap().id;
+            let id = id.expect("a view made now has an id");
+            let mark = |job: String| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(&job))).await.unwrap() }
+            };
+            let before = mark(id.clone()).await.expect("its first run's mark");
+            run_sql(&app, &node, "ALTER MATERIALIZED VIEW byk RENAME TO byk2").await.unwrap();
+            let v2 = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("byk2")).await.unwrap().unwrap();
+            assert_eq!(v2.id.as_deref(), Some(id.as_str()), "v/byk2's id is the same");
+            assert_eq!(mark(id.clone()).await, Some(before), "the rename moved no position");
+            assert_eq!(keys_naming(&app, "byk").await, Vec::<String>::new(), "no catalog key names byk");
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW byk2").await.unwrap();
+            let want = "a 2\nb 1\nc 2";
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM byk2 ORDER BY v").await.unwrap(), want, "each row once");
+            assert!(mark(id.clone()).await.unwrap() > before, "the mark is past the rename's");
+            run_sql(&app, &node, "INSERT INTO src_p VALUES (6, 'a')").await.unwrap();
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW byk2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM byk2 ORDER BY v").await.unwrap(), "a 3\nb 1\nc 2", "the next run goes on by key");
+            let want_job = vec![Some(format!("rerun:{id}"))];
+            let jobs = "SELECT DISTINCT job FROM pondra.runs WHERE kind = 'view.rerun' AND routine IN ('byk', 'byk2')";
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while run_log_texts(&app, jobs).await.unwrap() != want_job && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(run_log_texts(&app, jobs).await.unwrap(), want_job, "its runs under one job across the rename");
+            run_sql(&app, &node, "DROP MATERIALIZED VIEW byk2").await.unwrap();
+            assert_eq!(mark(id.clone()).await, None, "a drop takes its marks by its id");
+            let deleted = crate::store::producer_key(&format!("{}:deleted", crate::rerun::producer(&id)));
+            assert!(app.lake.cat.get::<u64>(&deleted).await.unwrap().is_none(), "and its deleted rows' mark");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A view made before step 11 J5 keeps its marks by its name (`format::JOB_IDS`): a node from before reads them under the name,
+    /// so a rename is refused until every node knows the format, and then its name is its id, and its marks stay where they are.
+    #[tokio::test]
+    async fn a_view_made_before_keeps_its_marks_by_name() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::format::as_if_a_node_knew(&app.lake, crate::format::JOB_IDS - 1);
+            for sql in [
+                "CREATE TABLE src_o (id INT, v VARCHAR)", "INSERT INTO src_o VALUES (1, 'a'), (2, 'a'), (3, 'b')",
+                "CREATE MATERIALIZED VIEW old_v WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM src_o GROUP BY v",
+                "ALTER MATERIALIZED VIEW old_v SUSPEND", "REFRESH MATERIALIZED VIEW old_v",
+                "CREATE TABLE clicks_o (u VARCHAR, ts TIMESTAMP)",
+                "CREATE MATERIALIZED VIEW per_o WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks_o GROUP BY 1, 2 EMIT FINAL",
+                "INSERT INTO clicks_o VALUES ('a', '2026-01-01 10:00:10'), ('b', '2026-01-01 10:00:20'), ('a', '2026-01-01 10:01:05'), ('c', '2026-01-01 10:02:30')",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            emit_until(&app, &node, "SELECT count(*) AS c FROM per_o", "3").await;
+            let view = |name: &'static str| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap() }
+            };
+            let mark = |producer: &'static str| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<u64>(&crate::store::producer_key(producer)).await.unwrap() }
+            };
+            let old = view("old_v").await;
+            assert!(old.id.is_none(), "a view made now, at a format below JOB_IDS, has no id");
+            assert!(crate::format::of(&app.lake.cat).await.unwrap().format < crate::format::JOB_IDS);
+            let before = mark("rerun:old_v").await;
+            assert!(before.is_some(), "its mark is by its name");
+            let e0 = mark("emit:per_o$open").await.expect("its emission's mark");
+            assert!(view("per_o$open").await.id.is_none(), "an EMIT FINAL view made before has no id either");
+            run_sql(&app, &node, "INSERT INTO src_o VALUES (4, 'c')").await.unwrap();
+            // (refused while a node from before may run: a rename takes the view's name as its id, which only the new format keeps)
+            let e = run_sql(&app, &node, "ALTER MATERIALIZED VIEW old_v RENAME TO new_v").await.expect_err("a node from before knows only the format before");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("format {}", crate::format::JOB_IDS)), "{e:#}");
+            crate::format::as_if_a_node_knew(&app.lake, crate::format::JOB_IDS);
+            run_sql(&app, &node, "ALTER MATERIALIZED VIEW old_v RENAME TO new_v").await.unwrap();
+            let new = view("new_v").await;
+            assert_eq!(new.id.as_deref(), Some("old_v"), "its old name is its id");
+            assert!(crate::format::of(&app.lake.cat).await.unwrap().format >= crate::format::JOB_IDS);
+            assert_eq!(mark("rerun:old_v").await, before, "the rename moved no mark");
+            assert_eq!(mark("rerun:new_v").await, None, "and none is under the new name");
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW new_v").await.unwrap();
+            let by_v = "SELECT v, count(*) AS n FROM src_o GROUP BY v ORDER BY v";
+            let want = run_sql(&app, &node, by_v).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM new_v ORDER BY v").await.unwrap(), want, "its rows are the source's groups");
+            assert!(mark("rerun:old_v").await > before, "its run moved the mark");
+            // (a new view under the old name is its own: it has an id that is not the old name, and its marks are its own)
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW old_v WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM src_o GROUP BY v").await.unwrap();
+            run_sql(&app, &node, "ALTER MATERIALIZED VIEW old_v SUSPEND").await.unwrap();
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW old_v").await.unwrap();
+            let again = view("old_v").await;
+            assert!(again.id.is_some() && again.id.as_deref() != Some("old_v"), "{:?}", again.id);
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM old_v ORDER BY v").await.unwrap(), want, "the new view's rows");
+            assert_eq!(run_sql(&app, &node, "SELECT v, n FROM new_v ORDER BY v").await.unwrap(), want, "and the renamed one's");
+            // (an EMIT FINAL view made before keeps its groups once across its rename: its id is its entry's name `{name}$open`)
+            run_sql(&app, &node, "ALTER MATERIALIZED VIEW per_o RENAME TO per_n").await.unwrap();
+            let per_n = view("per_n$open").await;
+            assert_eq!(per_n.id.as_deref(), Some("per_o$open"), "its entry's name is its id");
+            assert_eq!(mark("emit:per_o$open").await, Some(e0), "its emission's mark stays");
+            assert_eq!(mark("emit:per_n$open").await, None, "none under the new name");
+            run_sql(&app, &node, "INSERT INTO clicks_o VALUES ('d', '2026-01-01 10:05:00')").await.unwrap();
+            emit_until(&app, &node, "SELECT count(*) AS c FROM per_n", "4").await;
+            for _ in 0..3 {
+                crate::views::emit_all(&app).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT u FROM per_n ORDER BY u").await.unwrap(), "a\na\nb\nc", "each group once across its first rename");
             marks.abort();
         })
         .await

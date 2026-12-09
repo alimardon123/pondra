@@ -176,7 +176,7 @@ pub struct FileCommit {
     pub removed: Vec<String>,
     pub deleted: Vec<(String, crate::scan::Delete, u64)>,
     pub new: Option<TableMeta>,
-    /// The producer its commit is recorded under, once: `job:{job}` if None (a view's filling names its own, `fill:{view}`,
+    /// The producer its commit is recorded under, once: `job:{job}` if None (a view's filling names its own, `fill:{id}`,
     /// which says the view is filled: `views::Streamed`).
     pub producer: Option<String>,
     /// Another engine's own id for the version its commit makes, and its summary's keys (ADR-028, `stamps::name`).
