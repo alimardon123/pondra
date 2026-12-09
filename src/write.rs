@@ -3470,15 +3470,19 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
-        out = match &d {
-            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,
-            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await?,
-            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await?,
+        let done = match &d {
+            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await,
+            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await,
+            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
             _ => match &app.seq {
-                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await?,
-                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await?,
+                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await,
+                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await,
             },
         };
+        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
+            let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
+        }
+        out = done?;
         app.settle(&d).await?;
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
