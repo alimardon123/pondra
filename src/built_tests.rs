@@ -172,6 +172,63 @@ mod dialect {
         }
     }
 
+    /// The forms other bases spell their own way, read by the hook `friendly.spelled` (`friendly::respelled`) from the statement's
+    /// tokens as the trees generic reads the text their old text passes wrote; two in one statement, beside SQL Server's TOP,
+    /// and a word that only looks like one (in a string, a quoted name, a comment, a remainder) left as generic reads it.
+    #[test]
+    fn the_spelled_forms_read_as_their_text_pass_wrote() {
+        for (sql, wrote) in [
+            ("SELECT id FROM t ORDER BY id LIMIT 25%", "SELECT id FROM t ORDER BY id LIMIT pondra_limit_percent(25)"),
+            ("SELECT id FROM t LIMIT 12.5 PERCENT OFFSET 2", "SELECT id FROM t LIMIT pondra_limit_percent(12.5) OFFSET 2"),
+            ("SELECT * FROM (SELECT id FROM t LIMIT 10%) s", "SELECT * FROM (SELECT id FROM t LIMIT pondra_limit_percent(10)) s"),
+            ("SELECT id FROM t LIMIT 10% OFFSET 1", "SELECT id FROM t LIMIT pondra_limit_percent(10) OFFSET 1"),
+            ("SELECT id FROM t LIMIT 150%", "SELECT id FROM t LIMIT pondra_limit_percent(150)"), // (22003 at the tree pass, `limit_percent_of`)
+            ("SELECT x FROM t TABLESAMPLE 10%", "SELECT x FROM t TABLESAMPLE 10 PERCENT"),
+            ("SELECT x FROM t TABLESAMPLE BERNOULLI (10%)", "SELECT x FROM t TABLESAMPLE BERNOULLI (10 PERCENT)"),
+            ("CREATE TABLE st (s STRUCT(a INTEGER, b VARCHAR(3)), n STRUCT(\"in\" STRUCT(c INT)))", "CREATE TABLE st (s STRUCT<a INTEGER, b VARCHAR(3)>, n STRUCT<\"in\" STRUCT<c INT>>)"),
+            ("SELECT struct(a, b), CAST(x AS STRUCT(a INT)) FROM t", "SELECT struct(a, b), CAST(x AS STRUCT<a INT>) FROM t"),
+            ("SELECT CAST(x AS STRUCT(key INTEGER, m mood, u UUID))", "SELECT CAST(x AS STRUCT<key INTEGER, m mood, u UUID>)"),
+            // (a value that goes on, or begins, with a keyword is the function's, not a field's name: 12-05 audit L5)
+            (
+                "SELECT struct(a AS x), struct(x IS NULL), struct(CASE WHEN x > 1 THEN 1 END), struct(ts AT TIME ZONE 'UTC'), struct(NOT b), struct(y LIKE 'p%'), CAST(z AS STRUCT(a INT)) FROM t",
+                "SELECT struct(a AS x), struct(x IS NULL), struct(CASE WHEN x > 1 THEN 1 END), struct(ts AT TIME ZONE 'UTC'), struct(NOT b), struct(y LIKE 'p%'), CAST(z AS STRUCT<a INT>) FROM t",
+            ),
+            ("WITH m AS MATERIALIZED (SELECT 1), n AS NOT MATERIALIZED (SELECT 2) SELECT 1", "WITH m AS (SELECT 1), n AS (SELECT 2) SELECT 1"),
+            ("SELECT count(*) FILTER (k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t", "SELECT count(*) FILTER (WHERE k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t"),
+            ("ALTER TABLE t SET TBLPROPERTIES (write.delete.mode = 'merge-on-read', 'a.b' = '1', c = 2)", "ALTER TABLE t SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read', 'a.b' = '1', c = 2)"),
+            ("CREATE TABLE t (x INT) TBLPROPERTIES (write.format.default = 'parquet', k = 1)", "CREATE TABLE t (x INT) TBLPROPERTIES ('write.format.default' = 'parquet', k = 1)"),
+            ("SELECT top.x FROM t AS top", "SELECT \"top\".x FROM t AS \"top\""),
+            ("SELECT top FROM t", "SELECT \"top\" FROM t"),
+            // (two forms in one, and SQL Server's TOP beside a name)
+            ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
+            ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
+            // (a text's statements each read on their own: one generic reads as it stands is generic's, beside one it refuses;
+            // a remainder in a TABLESAMPLE and an alias `filter (b)` beside a form are no form)
+            ("SELECT id FROM t LIMIT 10%; SELECT 1", "SELECT id FROM t LIMIT pondra_limit_percent(10); SELECT 1"),
+            ("SELECT x AS top FROM t; SELECT 1 FROM t LIMIT 25%", "SELECT x AS top FROM t; SELECT 1 FROM t LIMIT pondra_limit_percent(25)"),
+            ("SELECT * FROM (SELECT 1 AS a) filter (b); SELECT 1 LIMIT 5%", "SELECT * FROM (SELECT 1 AS a) filter (b); SELECT 1 LIMIT pondra_limit_percent(5)"),
+            ("SELECT * FROM (SELECT 1 AS a) filter (b) LIMIT 5%", "SELECT * FROM (SELECT 1 AS a) filter (b) LIMIT pondra_limit_percent(5)"),
+            ("SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3) LIMIT 5%", "SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3) LIMIT pondra_limit_percent(5)"),
+            // (a form's words in a string, a quoted name or a comment are no form)
+            ("SELECT 'LIMIT 25%', \"struct\" /* STRUCT(a INT) */ FROM t LIMIT 25%", "SELECT 'LIMIT 25%', \"struct\" /* STRUCT(a INT) */ FROM t LIMIT pondra_limit_percent(25)"),
+        ] {
+            assert_eq!(crate::parsed::read(sql), generic(wrote), "{sql}");
+        }
+        // (what generic reads is generic's, no hook asked: a remainder, SQL Server's TOP, a function named struct, `top` where
+        // generic reads it as a name)
+        for sql in [
+            "SELECT id FROM t LIMIT 25 % 7", "SELECT id FROM t LIMIT 10 % abs(-3)", "SELECT TOP 10 PERCENT x FROM t", "SELECT struct(x IS NULL) FROM t",
+            "SELECT tblproperties.x FROM tblproperties", "SELECT TOP 3 top.x FROM t AS top", "SELECT x AS top FROM top JOIN u ON top.k = u.k WHERE top.y = 1",
+            "SELECT * FROM (SELECT 1 AS a) filter (b)", "SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3)",
+        ] {
+            assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");
+        }
+        assert!(parse("ALTER TABLE t SET TBLPROPERTIES (a. b = 1)").0.is_err(), "a key with a space in it is no dotted key");
+        // (an error stands in the text as sent: its BY at column 49, not 56 where the written `10 PERCENT` would put it)
+        let e = crate::parsed::read("SELECT x FROM t TABLESAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
+        assert!(e.contains("found: BY at Line: 1, Column: 49"), "{e}");
+    }
+
     /// A bracket is read once (`friendly::comprehends`), so nested ones take time in proportion to the text, with or
     /// without a FOR in each: reading each one's first element twice doubled the time at each, 2^24 steps at 24.
     #[test]
@@ -459,6 +516,7 @@ mod passes {
                 (Phase::Parse, "friendly.locks"),
                 (Phase::Parse, "past_names.at"),
                 (Phase::Parse, "pattern.hoist"),
+                (Phase::Parse, "friendly.spelled"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),

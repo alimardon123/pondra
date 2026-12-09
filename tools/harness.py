@@ -2134,6 +2134,8 @@ def upkeep():
         print(f"upkeep: {name}: {'OK' if good else 'FAIL'}")
     print(f"upkeep: {said}; errors {errors[:3]}; unread {unread[:3]}")
     print(f"upkeep: reads before/after compaction (median ms): {read_said}")
+    if not checks["the log's untiered rows stay level (60,000 at most), and drain once the writer stops"]:  # (a rare CI failure: say what it saw)
+        print(f"upkeep: untiered by second: {[(round(s['t']), int(s['untiered'])) for s in samples]}; drained {drained}")
     if os.environ.get("UPKEEP_OUT"):
         with open(os.environ["UPKEEP_OUT"], "w") as f:
             json.dump({"checks": checks, "said": said, "reads": read_said, "samples": samples, "errors": errors[:20], "unread": unread[:20]}, f, indent=1)
@@ -4516,7 +4518,8 @@ def asof():
     import datetime
     import psycopg
     lake = new_lake()
-    node = Node(lake, A.port, tier_secs=1, pg=f"127.0.0.1:{A.port + 10}").start()
+    # (PONDRA_TEST_CHECKS: the front's one-parse checks run in this release node too, as in debug builds)
+    node = Node(lake, A.port, env={"PONDRA_TEST_CHECKS": "1"}, tier_secs=1, pg=f"127.0.0.1:{A.port + 10}").start()
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE prices (sym VARCHAR, ts TIMESTAMP, price DOUBLE, venue VARCHAR)")
     q("CREATE TABLE trades (id BIGINT, sym VARCHAR, ts TIMESTAMP, qty BIGINT)")
@@ -4541,6 +4544,9 @@ def asof():
     adhoc = {r["id"]: r.get("price") for r in q(view + " ORDER BY t.id")}
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=pondra dbname=pondra", autocommit=True) as c:  # (the extended protocol: described, then run)
         postgres = dict(c.execute("SELECT t.id, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym WHERE t.qty >= %s ORDER BY t.id", (0,)).fetchall())
+    # (`*` leaves the system columns out, a named one is kept once, and an as-of join's `t.*` too)
+    shown = [list(r) for r in q("SELECT *, _row_id FROM trades WHERE id = 1") + q("SELECT t.*, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym WHERE t.id = 2")]
+    starred = {r["id"]: r.get("price") for r in q("SELECT t.*, p.* FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym ORDER BY t.id")}
     refused = [_raises(lambda s=s: q(s)) for s in (
         "SELECT * FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts = p.ts) ON t.sym = p.sym",
         "SELECT * FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) USING (sym)",
@@ -4549,12 +4555,13 @@ def asof():
     checks = {
         "each trade priced as of its own time, in the stream": derived == want and values[2] == 22.0 and values[3] is None and venues == {1: "x", 2: "y", 3: None, 4: "z", 5: None, 6: "y", 7: "y"},
         "the same query ad hoc agrees, over HTTP and Postgres (described, then run)": adhoc == want and postgres == want,
+        "`*` hides the system columns, named ones are kept, an as-of join's stars too": shown == [["id", "sym", "ts", "qty", "_row_id"], ["id", "sym", "ts", "qty", "price"]] and starred == want,
         "what isn't an as-of join is refused": all(refused),
     }
     ok = all(checks.values())
     print(json.dumps({"asof": checks, "ok": ok}, indent=1))
     if not ok:
-        print(derived, values, adhoc, postgres, refused)
+        print(derived, values, adhoc, postgres, shown, starred, refused)
         sys.exit(1)
     return "point-in-time joins: each streamed trade priced as of its own time, late ones too; ad hoc queries agree; non-as-of conditions refused"
 
@@ -24466,7 +24473,8 @@ def extensions():
         installed = installed[0] if isinstance(installed, list) and installed else installed
         checks["INSTALL keeps it, its version the file's own"] = isinstance(installed, dict) and installed.get("version") == "0.1"
         shown = q("SHOW EXTENSIONS")
-        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64
+        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash, unsigned"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64 \
+            and q("SELECT signed_by IS NULL AS unsigned FROM extensions() WHERE name = 'words'") == [{"unsigned": True}]
         checks["every node has its functions at once"] = all(until(lambda i=i: q("SELECT word_count('a b c') AS n", i), [{"n": 3}], 15) for i in range(3))
         agg = "SELECT sum(word_count(body)) AS words, count(*) FILTER (WHERE shout(body) = upper(body)) AS same FROM notes"
         # (a program's own requests run on their node alone, so the spread is asked with a reader's token, as `outside` asks it)
@@ -35128,7 +35136,7 @@ def doors():
     lake = new_lake()
     lake_db = os.path.basename(lake.rstrip("/")).lower()  # (the database's name: its folder's last part, as `lake_name` makes it)
     pgp, fp = A.port + 2000, A.port + 30
-    node = Node(lake, A.port, pg=f"127.0.0.1:{pgp}", flight=f"127.0.0.1:{fp}", tier_secs=0.5).start()
+    node = Node(lake, A.port, env={"PONDRA_TEST_CHECKS": "1"}, pg=f"127.0.0.1:{pgp}", flight=f"127.0.0.1:{fp}", tier_secs=0.5).start()  # (the front's one-parse checks on)
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE d_items (id BIGINT PRIMARY KEY, qty BIGINT CHECK (qty >= 0))")
     q("CREATE TABLE d_log (door VARCHAR, n BIGINT)")
