@@ -494,12 +494,13 @@ impl Log {
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => crate::rules::checked(&rules, &table, batch, true, crate::defaults::base())?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
+                let ids: Vec<String> = m.rule_ids().map(str::to_string).collect();
                 if routed(&m) {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2)
-                    return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch, also)?));
+                    return Ok(Either::Right(crate::constraints::queue(self.lake.clone(), table, src, batch, also, Some(ids))?));
                 }
-                (batch, m.rule_ids().map(str::to_string).collect())
+                (batch, ids)
             }
             None => (batch, vec![]),
         };

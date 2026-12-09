@@ -4362,6 +4362,7 @@ dependencies = [
  "parquet",
  "percent-encoding",
  "pgwire",
+ "pondra-base",
  "pondra-tokio-web",
  "postgres-types",
  "prost",
@@ -4396,6 +4397,36 @@ dependencies = [
  "wasmtime",
  "windows-service",
  "zstd 0.13.3",
+]
+
+[[package]]
+name = "pondra-base"
+version = "0.34.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures",
+ "http",
+ "http-body-util",
+ "libc",
+ "log",
+ "lru",
+ "object_store 0.13.2",
+ "object_store 0.14.2",
+ "parquet",
+ "pondra-tokio-web",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

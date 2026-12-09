@@ -27,7 +27,7 @@ pub struct Format {
     pub content_type: &'static str,
     /// How a piece of it is written (`Encoding`); none for a format rendered whole: a text table, a typed answer, a
     /// Parquet or an Excel file is one thing to its reader.
-    shape: Option<Shape>,
+    pub shape: Option<Shape>,
     /// The whole answer's bytes, from its parts.
     whole: Encode,
 }
@@ -71,7 +71,7 @@ impl Formats {
 }
 
 /// Every format: the built-in ones, then the extensions' (`Formats`).
-fn all() -> impl Iterator<Item = &'static Format> {
+pub fn all() -> impl Iterator<Item = &'static Format> {
     FORMATS.iter().chain(crate::registry::get().find::<Formats>().map_or(&[][..], |f| &f.0[..]))
 }
 
@@ -153,7 +153,7 @@ pub struct Encoding {
 }
 
 #[derive(Clone, Copy)]
-enum Shape {
+pub enum Shape {
     Json,
     Lines,
     Csv(u8),
@@ -1094,7 +1094,7 @@ pub fn arrow_schema(schema: &Schema) -> Schema {
 fn sent_field(f: &Field) -> Field { Field::new(f.name(), sent_type(f.data_type()), f.is_nullable()).with_metadata(f.metadata().clone()) }
 
 /// A type as the encoder sends it (`sent_field`'s). It is also how the Postgres door types a column (`pg::pg_type`).
-pub(crate) fn sent_type(t: &DataType) -> DataType {
+pub fn sent_type(t: &DataType) -> DataType {
     match t {
         DataType::Dictionary(_, values) => sent_type(values),
         DataType::Utf8View => DataType::Utf8,
@@ -1540,24 +1540,6 @@ mod tests {
         assert_eq!(Kind::new("BEGIN").tag(None), "BEGIN");
         assert_eq!(Kind::new(String::from("INSERT")).prefix(), "INSERT 0");
         assert_eq!(Kind::new("FETCH").prefix(), "FETCH");
-    }
-
-    #[test]
-    fn each_format_is_one_entry_and_json_is_the_default() {
-        let names: Vec<&str> = all().map(|f| f.name).collect();
-        assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)), "a name twice: {names:?}");
-        assert!(names.contains(&"xlsx"), "an extension's format is one too: {names:?}");
-        assert_eq!(format(None).name, "json");
-        assert_eq!(format(Some("nope")).name, "json", "a format this build doesn't have is JSON, as before");
-        let streamed: Vec<&str> = all().filter(|f| f.shape.is_some()).map(|f| f.name).collect();
-        assert_eq!(streamed, ["json", "arrow", "csv", "tsv", "ndjson"]);
-        assert_eq!(content_type(Some("typed")), "application/json");
-        assert_eq!(content_type(Some("csv")), "text/csv; charset=utf-8");
-        // (every format writes an answer with no rows, and one with rows)
-        for f in all() {
-            render(&[], Some(f.name), &|_| None).unwrap_or_else(|e| panic!("{}: no rows: {e}", f.name));
-            assert!(!render(&[sample(3)], Some(f.name), &|_| None).unwrap().is_empty(), "{}", f.name);
-        }
     }
 
     #[test]

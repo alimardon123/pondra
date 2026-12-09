@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
+BASE_SRC = os.path.join(ROOT, "base", "src")  # (the base floor's crate: its lib.rs only declares modules)
 MAP = os.path.join(ROOT, "tools", "layers.txt")
 BASELINE = os.path.join(ROOT, "tools", "layers-baseline.txt")
 ORDER = {"base": 0, "catalog": 1, "engine": 2, "extensions": 3, "hosts": 4}
@@ -67,15 +68,18 @@ def door_calls(name, dst, floors):
 
 
 def modules():
-    """Each top-level module and the files it is made of."""
+    """Each top-level module and the files it is made of: src/'s, and base/src/'s (the base floor's crate)."""
     out = {}
-    for entry in sorted(os.listdir(SRC)):
-        path = os.path.join(SRC, entry)
-        if entry.endswith(".rs"):
-            out.setdefault(entry[:-3], []).append(path)
-        elif os.path.isdir(path):
-            for dirpath, _, names in os.walk(path):
-                out.setdefault(entry, []).extend(os.path.join(dirpath, n) for n in names if n.endswith(".rs"))
+    for src in (SRC, BASE_SRC):
+        for entry in sorted(os.listdir(src)):
+            path = os.path.join(src, entry)
+            if entry.endswith(".rs"):
+                if src == BASE_SRC and entry == "lib.rs":
+                    continue
+                out.setdefault(entry[:-3], []).append(path)
+            elif os.path.isdir(path):
+                for dirpath, _, names in os.walk(path):
+                    out.setdefault(entry, []).extend(os.path.join(dirpath, n) for n in names if n.endswith(".rs"))
     return out
 
 
