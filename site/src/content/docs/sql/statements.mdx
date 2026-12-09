@@ -238,6 +238,22 @@ SELECT id, * FROM orders WHERE id = 1;
 [{"id_1":1,"id":1,"item":"tea","qty":2,"amount":7.0}]
 ```
 
+A window's frame can leave rows out, as in Postgres and DuckDB: `EXCLUDE CURRENT ROW` (the row
+itself), `EXCLUDE GROUP` (the row and the rows that sort alongside it), `EXCLUDE TIES` (those rows
+but not the row itself) or `EXCLUDE NO OTHERS` (none), written after the frame in the call's
+`OVER (…)`, not in a `WINDOW` clause. An aggregate,
+`first_value`, `last_value` and `nth_value` read the frame without those rows; a function that
+reads no frame (`rank()`, `lag(x)`) is as it was. Each row's frame is then worked out on its own,
+so a frame of many rows costs as much again for each row.
+
+```sql
+SELECT id, amount, avg(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS neighbours FROM orders ORDER BY id;
+```
+
+```text
+[{"id":1,"amount":7.0,"neighbours":4.5},{"id":2,"amount":4.5,"neighbours":5.25},{"id":3,"amount":3.5,"neighbours":4.5}]
+```
+
 A parameter goes with the request, in JSON. The Python and JavaScript clients do this for you:
 
 <Tabs syncKey="lang">

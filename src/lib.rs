@@ -381,6 +381,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod keep_load;
 #[cfg(feature = "lake")] mod write_outside;
 #[cfg(feature = "lake")] mod workspace;
+mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
 
 /// The extensions this build has, in the order the registry adds them (`registry::get`): the host decides, so the
 /// floors below never name one. The node's own settings come first, so an extension's may build on them. A session gets

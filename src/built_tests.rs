@@ -472,6 +472,7 @@ mod passes {
                 (Phase::Parse, "friendly.in_list"),
                 (Phase::Parse, "friendly.glob"),
                 (Phase::Parse, "friendly.xor"),
+                (Phase::Parse, "friendly.exclude"),
             ]
         );
     }
