@@ -27,82 +27,46 @@ use std::sync::Arc;
 
 pub use crate::table_record::{Column, Expect, Link, OnViolation, Planned, PlannedRules, Table};
 
-impl Planned {
-    /// The plans of `checks` (in this order) for `schema`, made in `base` at the first call. None for a CHECK planned at each
-    /// write (`fit::breaking`): one whose plan wouldn't hold for later rows (`fit::plan`), one that doesn't plan (its write
-    /// says why), and every one in a session other than the one they were made in.
-    fn of(&self, base: &SessionContext, schema: &SchemaRef, checks: &[&str]) -> Vec<Option<Arc<dyn PhysicalExpr>>> {
-        let made = self.0.get_or_init(|| (base.session_id(), checks.iter().map(|c| fit::plan(base, schema, c).ok().filter(|p| p.1).map(|p| p.0)).collect()));
-        match made.0 == base.session_id() && made.1.len() == checks.len() {
-            true => made.1.clone(),
-            false => vec![None; checks.len()],
-        }
+
+
+/// The plans of `checks` (in this order) for `schema`, made in `base` at the first call. None for a CHECK planned at each
+/// write (`fit::breaking`): one whose plan wouldn't hold for later rows (`fit::plan`), one that doesn't plan (its write
+/// says why), and every one in a session other than the one they were made in.
+fn planned_of(p: &Planned, base: &SessionContext, schema: &SchemaRef, checks: &[&str]) -> Vec<Option<Arc<dyn PhysicalExpr>>> {
+    let made = p.0.get_or_init(|| (base.session_id(), checks.iter().map(|c| fit::plan(base, schema, c).ok().filter(|p| p.1).map(|p| p.0)).collect()));
+    match made.0 == base.session_id() && made.1.len() == checks.len() {
+        true => made.1.clone(),
+        false => vec![None; checks.len()],
     }
 }
 
-impl Table {
-    /// The columns but the delete marker, as `write::by_position` counts them: the values a row fills.
-    pub fn width(&self) -> usize { self.columns.iter().filter(|c| c.name != "_deleted").count() }
+/// `rows`, as the table holds them, through its checks that keep or leave out a row (`expected`, planned once): the rows
+/// kept, and what the checks found. `shape` decides with it, and so does a change whose new rows were shaped as an
+/// upsert's proposal (`How::Proposed`).
+pub fn decide(t: &Table, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
+    expected(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.schema)))
+}
 
-    /// The column SQL calls `name`, if the table has one.
-    pub fn column(&self, name: &str) -> Option<&Column> { self.columns.iter().find(|c| c.name == name) }
-
-    /// Is `name` a keyed table's delete marker (`_deleted`, as `TableMeta::marker` says)?
-    pub fn marker(&self, name: &str) -> bool { name == "_deleted" && !self.key.is_empty() }
-
-    /// Does the table enforce a UNIQUE constraint (`constraints::checked`)?
-    pub fn checked(&self) -> bool { !self.unique.is_empty() }
-
-    /// Does any column have a DEFAULT? Only then does a loading door work out which rows left a column out.
-    pub fn fills(&self) -> bool { self.columns.iter().any(|c| c.default.is_some()) }
-
-    /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum, a held type or a FOREIGN KEY (`links`)? Otherwise `checked` has nothing to do.
-    pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || !self.links.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }
-
-    /// `rows`, as the table holds them, through its checks that keep or leave out a row (`expected`, planned once): the rows
-    /// kept, and what the checks found. `shape` decides with it, and so does a change whose new rows were shaped as an
-    /// upsert's proposal (`How::Proposed`).
-    pub fn decide(&self, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
-        expected(&self.expect, name, rows, false, base, Some((&self.planned_expect, &self.schema)))
+/// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
+/// (`whole::Partials::taken`), added to `found`: committed with the change, as its new rows' are.
+pub fn taken(t: &Table, old: &[RecordBatch], base: &SessionContext, found: &mut Expected) -> Result<()> {
+    if !t.expect.iter().any(|e| e.on == OnViolation::Keep) || old.iter().all(|b| b.num_rows() == 0) {
+        return Ok(());
     }
-
-    /// Does the table have rules that keep, leave out or count a row (EXPECT, DROP ROW, a checked FOREIGN KEY): only then are
-    /// a write's rows decided (`decided`).
-    pub fn decides(&self) -> bool { !self.expect.is_empty() || !self.links.is_empty() }
-
-    /// Does `name` (this table's name) reference itself through a FOREIGN KEY: then a write's rows of its own are checked
-    /// together, or, for a bulk write, at its end (`write::settled`).
-    pub fn self_linked(&self, name: &str) -> bool { self.links.iter().any(|l| l.parent == name) }
-
-    /// The ids of the rules that keep, leave out or count a row, as a write's rows went through them: EXPECT's, then each
-    /// link's (`TableMeta::rule_ids` says the same over the catalog's record).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())) }
-
-    /// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
-    /// (`whole::Partials::taken`), added to `found`: committed with the change, as its new rows' are.
-    pub fn taken(&self, old: &[RecordBatch], base: &SessionContext, found: &mut Expected) -> Result<()> {
-        if !self.expect.iter().any(|e| e.on == OnViolation::Keep) || old.iter().all(|b| b.num_rows() == 0) {
-            return Ok(());
-        }
-        let plans = whole::planned(&self.expect, base, &self.schema, &self.planned_expect.whole)?;
-        for b in old.iter().filter(|b| b.num_rows() > 0) {
-            whole::add(found, &self.expect, &plans, &fit::conform(b, &self.schema)?, true)?;
-        }
-        Ok(())
+    let plans = whole::planned(&t.expect, base, &t.schema, &t.planned_expect.whole)?;
+    for b in old.iter().filter(|b| b.num_rows() > 0) {
+        whole::add(found, &t.expect, &plans, &fit::conform(b, &t.schema)?, true)?;
     }
+    Ok(())
+}
 
-    /// The columns a loading door's rows left out, for `shape`: none when no column has a DEFAULT (`fills`), else each column
-    /// with a DEFAULT that `given` doesn't name (by SQL's name).
-    pub fn left_out(&self, given: &[String]) -> LeftOut {
-        match self.fills() {
-            true => LeftOut::Columns(self.columns.iter().filter(|c| c.default.is_some() && !given.contains(&c.name)).map(|c| c.name.clone()).collect()),
-            false => LeftOut::None,
-        }
+/// The columns a loading door's rows left out, for `shape`: none when no column has a DEFAULT (`fills`), else each column
+/// with a DEFAULT that `given` doesn't name (by SQL's name).
+pub fn left_out(t: &Table, given: &[String]) -> LeftOut {
+    match t.fills() {
+        true => LeftOut::Columns(t.columns.iter().filter(|c| c.default.is_some() && !given.contains(&c.name)).map(|c| c.name.clone()).collect()),
+        false => LeftOut::None,
     }
-
-    /// Do rows `shape` made for `a` meet `b`'s rules as they are? The same `Arc` does, and so does an equal `Table` built
-    /// apart. `Table` is `PartialEq`, not `Eq`, so the pointer test is explicit.
-    pub fn same(a: &Arc<Table>, b: &Arc<Table>) -> bool { Arc::ptr_eq(a, b) || **a == **b }
 }
 
 /// A write's rows as they come: by position (`INSERT INTO t VALUES …`), by name with the columns or rows that left a column
@@ -182,6 +146,13 @@ impl Shaped {
     pub fn table(&self) -> &Arc<Table> { &self.table }
 }
 
+#[cfg(feature = "lake")] // (the log takes shaped rows: `log::ShapedRows`)
+impl crate::log::ShapedRows for Shaped {
+    fn made_for(&self) -> &Arc<Table> { &self.table }
+    fn derived(&self) -> &[(String, RecordBatch)] { &self.derived }
+    fn into_rows(self) -> (RecordBatch, bool) { (self.rows, !self.expected.is_empty()) }
+}
+
 /// What a form gives the rules that only it has: the session a CHECK is planned in, and a DEFAULT's values.
 pub trait Host: Sync {
     /// The session a CHECK is planned in (a node's `defaults::BASE`).
@@ -223,7 +194,7 @@ pub(crate) fn concat_conformed(batches: &[RecordBatch]) -> Result<Option<RecordB
 /// asks `host` once), then whole-table totals over the rows kept. A table with no links is `decide`, as it was.
 pub async fn decided<H: Host>(t: &Table, name: &str, rows: RecordBatch, host: &H) -> Result<(RecordBatch, Expected)> {
     if t.links.is_empty() {
-        return t.decide(name, rows, host.base());
+        return decide(t, name, rows, host.base());
     }
     let base = host.base();
     let wholes = match t.expect.is_empty() {
@@ -309,7 +280,7 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
             }
         };
         let all = fit::conform(&named, &t.schema)?;
-        let plans = t.planned.of(base, &t.schema, &ordered.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>());
+        let plans = planned_of(&t.planned, base, &t.schema, &ordered.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>());
         for ((check, condition), planned) in ordered.into_iter().zip(plans) {
             let bad = match planned {
                 Some(p) => fit::refused(&p, &all, condition)?,
@@ -347,6 +318,10 @@ pub fn checked(t: &Table, name: &str, rows: RecordBatch, sql_names: bool, base: 
     checks(t, name, &rows, sql_names, base)?;
     Ok(rows)
 }
+
+/// `checked`, as the log checks a door's rows (`log::Checks::rows`): by SQL's names, in the base session.
+#[cfg(feature = "lake")]
+pub fn logged(t: &Table, name: &str, rows: RecordBatch) -> Result<RecordBatch> { checked(t, name, rows, true, crate::defaults::base()) }
 
 /// What a write's checks that keep or leave out a row found (`expected`): plain data, no storage, so the rules run alike in
 /// every form. The caller that knows the write's producer makes it the rows `pondra$expectations` and `pondra$rejects`
@@ -544,7 +519,7 @@ fn row_rules(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, bas
         _ => datafusion::arrow::compute::prep_null_mask_filter(d), // (which takes a NULL as false, and wants some)
     });
     let plans = match planned {
-        Some((p, schema)) => Some((p.rows.of(base, schema, &row_rules.iter().map(|&r| rules[r].check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
+        Some((p, schema)) => Some((planned_of(&p.rows, base, schema, &row_rules.iter().map(|&r| rules[r].check.as_str()).collect::<Vec<_>>()), fit::conform(&rows, schema)?)),
         None => None,
     };
     let n = rows.num_rows();
@@ -905,7 +880,7 @@ mod tests {
         assert_eq!(column_ints(&kept, "id"), vec![Some(1), Some(2)]);
         let mut alone = t.clone();
         alone.links = vec![];
-        let (_, plain_found) = alone.decide("s.t", kept, crate::defaults::base()).unwrap();
+        let (_, plain_found) = decide(&alone, "s.t", kept, crate::defaults::base()).unwrap();
         let totals = |f: &Expected| f.wholes.iter().map(|(e, b)| (e.name.clone(), pretty(b))).collect::<Vec<_>>();
         assert!(!found.wholes.is_empty(), "the whole-table rule has totals");
         assert_eq!(totals(&found), totals(&plain_found), "the totals of the kept rows alone");
@@ -1004,7 +979,7 @@ mod tests {
         let rows = batch(vec![("id", ints(&[Some(1), Some(2)])), ("v", ints(&[Some(500), Some(5)])), ("_deleted", bools(&[false, false]))]);
         let host = parents(vec![]);
         let (a, fa) = decided(&t, "s.t", rows.clone(), &host).await.unwrap();
-        let (b, fb) = t.decide("s.t", rows, &SessionContext::new()).unwrap();
+        let (b, fb) = decide(&t, "s.t", rows, &SessionContext::new()).unwrap();
         assert!(host.asked.lock().unwrap().is_empty(), "no link, nothing asked");
         assert_eq!(pretty(&a), pretty(&b));
         assert_eq!(counted(&fa), counted(&fb));
@@ -1081,10 +1056,10 @@ mod tests {
 
     #[test]
     fn left_out_names_the_defaults_a_write_leaves_out() {
-        assert!(matches!(guarded().left_out(&["id".to_string()]), LeftOut::None), "no DEFAULT: nothing to fill");
+        assert!(matches!(left_out(&guarded(), &["id".to_string()]), LeftOut::None), "no DEFAULT: nothing to fill");
         let t = keyed(); // (v's DEFAULT is 7)
-        assert!(matches!(t.left_out(&["id".to_string()]), LeftOut::Columns(c) if c == vec!["v".to_string()]), "left out: listed");
-        assert!(matches!(t.left_out(&["id".to_string(), "v".to_string()]), LeftOut::Columns(c) if c.is_empty()), "given: not listed");
+        assert!(matches!(left_out(&t, &["id".to_string()]), LeftOut::Columns(c) if c == vec!["v".to_string()]), "left out: listed");
+        assert!(matches!(left_out(&t, &["id".to_string(), "v".to_string()]), LeftOut::Columns(c) if c.is_empty()), "given: not listed");
     }
 
     #[test]
