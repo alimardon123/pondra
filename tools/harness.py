@@ -10204,6 +10204,14 @@ def history():
         checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros"] = \
             (used.get("copy_t", {}).get("writes"), used.get("copy_t", {}).get("kind")) == (1, "table") \
             and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0}
+        # pondra.table_metrics (step 12, Q2): t's versions as its files tell them: six bulk INSERTs, each a file of its own,
+        # its rows only rising (nothing deleted), and each column's range in the files then
+        tm = q("SELECT version, change, rows, files FROM pondra.table_metrics WHERE table_name = 't' AND column_name IS NULL ORDER BY version")
+        k = q("SELECT max FROM pondra.table_metrics WHERE table_name = 't' AND column_name = 'k' ORDER BY version DESC LIMIT 1")
+        seen["table_metrics"] = dict(versions=tm, k=k)
+        checks["pondra.table_metrics: a table's versions as its files tell them, rows rising with each file written; a column's range"] = \
+            len(tm) >= 6 and [r["rows"] for r in tm] == sorted(r["rows"] for r in tm) and max(r["rows"] for r in tm) >= 60000 \
+            and all(r["change"] in ("write", "rewrite") for r in tm) and [r["max"] for r in k] == ["59999"]
         # Q4 (step 12): in a protected database, a column the history saw read is neither dropped nor renamed (2BP01, naming
         # who read it); one no one read goes; once a deprecated date on it has passed, it goes
         db = (q("SELECT current_database() AS d") or [{}])[0].get("d")
