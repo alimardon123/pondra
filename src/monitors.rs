@@ -5,8 +5,10 @@
 //! anomaly checks learn a table's usual hour of the week.
 //!
 //! A job kind (`jobs.rs`), run every hour and once as its node starts to lead (an `Every` kind that never ran is due at
-//! once). Which version of each table it kept last is in memory, read again from its own rows by a node that starts to
-//! lead, so a version is kept once whichever node kept it. Its rows go in as the history's do (`history::writer`'s way: a
+//! once). Its upkeep follows the commits, not the tables: a sweep looks only at the tables committed since the last one
+//! (`Catalog::written`), and at every table once a day (`FULL`), as it first runs, and after a failure or a gap in what
+//! the node was told. Which version of each table it kept last is in memory, read again from its own rows by a node that
+//! starts to lead, so a version is kept once whichever node kept it. Its rows go in as the history's do (`history::writer`'s way: a
 //! producer of its own, the table made by the leader the first time), and a commit of them alone is quiet (`store::quiet`).
 use crate::store::{json, table_key, Lake, TableMeta};
 use anyhow::Result;
@@ -16,6 +18,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub const TABLE: &str = crate::records::MONITORS;
+
+/// How often a sweep looks at every table, not only the ones committed since (a table it missed waits at most that).
+const FULL: Duration = Duration::from_secs(24 * 3600);
 
 /// The sweep, every hour on the node that leads the lake.
 pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind {
@@ -41,9 +46,17 @@ impl crate::lake_state::LakeState for Kept {
     fn make() -> Self { Kept { marks: Mutex::new(None), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
 }
 
-/// One sweep: the newest version of each table whose record tells one newer than the one kept last. A failure keeps
-/// nothing, and the next sweep reads which versions were kept from the rows again.
+/// One sweep: the newest version of each table looked at (`FULL`) whose record tells one newer than the one kept last. A
+/// failure keeps nothing, and the next sweep looks at every table and reads which versions were kept from the rows again.
 async fn sweep(app: crate::app::App) -> Result<()> {
+    let done = Box::pin(sweep_tables(&app)).await;
+    if done.is_err() {
+        app.lake.cat.missed(KIND.name); // (what the failed sweep took isn't looked at again: the next one looks at every table)
+    }
+    done
+}
+
+async fn sweep_tables(app: &crate::app::App) -> Result<()> {
     let lake = &app.lake;
     let kept = lake.state::<Kept>()?;
     let taken = kept.marks.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -51,24 +64,28 @@ async fn sweep(app: crate::app::App) -> Result<()> {
         Some(m) => m,
         None => Box::pin(marks(lake)).await?,
     };
+    let names: Vec<String> = match lake.cat.written(KIND.name, FULL) {
+        Some(written) => written.into_iter().collect(),
+        None => lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).collect(),
+    };
     let mut rows = vec![];
-    for (key, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = &key[2..];
+    for name in names.iter().filter(|n| !crate::sys::hidden(n)) { // (Pondra's own: not a table of its users)
+        let Some(meta) = lake.cat.meta(&table_key(name)).await? else { continue }; // (dropped since)
         let last = marks.get(name).copied();
-        if crate::sys::hidden(name) || meta.moments.last().is_none_or(|&(c, _)| last.is_some_and(|m| c <= m)) {
-            continue; // (Pondra's own; or changed by no commit since the version kept last: no manifest read)
+        if meta.moments.last().is_none_or(|&(c, _)| last.is_some_and(|m| c <= m)) {
+            continue; // (no version told, or none since the one kept last: no manifest read)
         }
         let Some((version, of)) = crate::table_metrics::newest(name, &meta, &crate::table_metrics::sealed(lake, &meta).await?) else { continue };
         if last.is_some_and(|m| version <= m) {
             continue; // (its newest moments' files can't be told: the one kept last is still its newest told)
         }
         rows.extend(of);
-        marks.insert(name.to_string(), version);
+        marks.insert(name.clone(), version);
     }
     if !rows.is_empty() {
         let batch = crate::table_metrics::batch(&rows)?;
         if lake.cat.meta(&table_key(TABLE)).await?.is_none() {
-            Box::pin(crate::write::on_node_as(&app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
+            Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
         let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false };
         Box::pin(app.log()?.append(TABLE.into(), src, batch)).await?;
