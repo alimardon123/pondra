@@ -7,6 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use datafusion::arrow::record_batch::RecordBatch;
 
 /// How a job's runs have gone on this node: how many failed in a row, and the last one's error.
 #[derive(Default)]
@@ -375,6 +376,106 @@ fn next_due(wakes: Wakes, d: &Due, paces: &Paces) -> Option<crate::clock::Instan
         _ => d.last.map(|last| last + period(wakes, paces))?,
     };
     Some(d.after.map_or(at, |a| a.max(at)))
+}
+
+// ---------------------------------------------------------------- a job's input (J6)
+
+/// What a job reads (step 11, J6): `table`'s rows the commits (after, upto] wrote, and what woke the job to read them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Input {
+    pub(crate) table: String,
+    pub(crate) after: u64,
+    pub(crate) upto: u64,
+    pub(crate) by: By,
+}
+
+/// What woke a job to read its input: its source's commits (a view's run, a streaming task's shard).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum By {
+    Commits,
+}
+
+impl Input {
+    /// `table`'s rows its commits (after, upto] wrote.
+    pub(crate) fn commits(table: &str, after: u64, upto: u64) -> Input { Input { table: table.to_string(), after, upto, by: By::Commits } }
+}
+
+/// The rows an input's commits wrote, each once, under the names SQL knows, with their system columns (the commit that
+/// wrote each: `_version`): `added`, what they wrote (the log's rows, the files file commits added), and `gone`, what they
+/// took away (the old versions they put in `{table}$deleted`, the rows of the files file commits took out: ADR-029 §7).
+/// Read from the commits themselves, never from the table's files, where a compacted file holds many commits' rows and
+/// one commit's read them all; both in the table's columns now (a column added since is NULL in older rows). A row written
+/// and taken away within the range is on both sides: a run that reads keys touches its key once more, and one that takes
+/// the added rows as they are (`rerun::added`) only does so when nothing was taken away.
+pub(crate) struct Wrote {
+    pub(crate) added: Vec<RecordBatch>,
+    pub(crate) gone: Vec<RecordBatch>,
+    /// Their columns, as SQL names them: the table's, then its system columns.
+    pub(crate) schema: datafusion::arrow::datatypes::SchemaRef,
+    meta: crate::store::TableMeta,
+}
+
+/// `wrote`'s `added` alone, without the system columns, for a job that reads a table's new rows only (a streaming task's
+/// shard): the log's rows and file commits' rows, as the log's readers take them (`query::tail`); what the commits took
+/// away isn't read.
+pub(crate) async fn added(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<Vec<RecordBatch>> {
+    let Input { table, after, upto, by: By::Commits } = input;
+    crate::query::tail(lake, table, *after, Some(*upto), false).await
+}
+
+/// What `input`'s commits wrote (`Wrote`).
+pub(crate) async fn wrote(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<Wrote> {
+    use crate::store::{table_key, TableMeta};
+    use anyhow::Context;
+    let Input { table, after, upto, by: By::Commits } = input;
+    let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
+    let stored = crate::sys::with_sys(&meta).schema()?;
+    let schema = meta.to_logical(&RecordBatch::new_empty(stored.clone()))?.schema();
+    let fit = |m: &TableMeta, b: &RecordBatch| crate::query::conform(&m.to_logical(b)?, &schema);
+    let mut added = vec![];
+    for b in crate::query::tail_of(lake, table, *after, Some(*upto), false, true, true).await? {
+        added.push(fit(&meta, &b)?);
+    }
+    let mut gone = vec![];
+    let deleted = crate::sys::deleted(table);
+    if let (true, Some(d)) = (meta.changed, lake.cat.get::<TableMeta>(&table_key(&deleted)).await?) {
+        for b in crate::query::tail_of(lake, &deleted, *after, Some(*upto), false, true, false).await? {
+            gone.push(fit(&d, &b)?);
+        }
+    }
+    for b in crate::change::taken_out(lake, table, *after, Some(*upto)).await? {
+        gone.push(fit(&meta, &crate::query::conform(&b, &stored)?)?);
+    }
+    Ok(Wrote { added, gone, schema, meta })
+}
+
+/// `wrote` as one frame (`change`'s two in one).
+pub(crate) async fn changed(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<datafusion::prelude::DataFrame> {
+    let (wrote, gone) = change(lake, input).await?;
+    Ok(match gone {
+        Some(g) => wrote.union(g)?,
+        None => wrote,
+    })
+}
+
+/// `wrote` as frames for a view's run (`rerun`): the rows its commits wrote, and those they took away (None: none), each in
+/// the table's columns and the commit that wrote it (`_version`, which a view of each key's newest row orders them by:
+/// `rerun::CHANGED`).
+pub(crate) async fn change(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<(datafusion::prelude::DataFrame, Option<datafusion::prelude::DataFrame>)> {
+    use datafusion::prelude::{cast, ident};
+    let Wrote { added, gone, schema, meta } = wrote(lake, input).await?;
+    let ctx = datafusion::prelude::SessionContext::new();
+    let mut columns: Vec<_> = meta.logical_columns().iter().map(|(c, _)| ident(c)).collect();
+    columns.push(cast(ident(crate::text::VERSION), datafusion::arrow::datatypes::DataType::Int64).alias(crate::text::VERSION));
+    let frame = |rows: Vec<RecordBatch>| -> anyhow::Result<datafusion::prelude::DataFrame> {
+        let rows = datafusion::datasource::MemTable::try_new(schema.clone(), vec![rows])?;
+        Ok(ctx.read_table(Arc::new(rows))?.select(columns.clone())?)
+    };
+    let gone = match gone.is_empty() {
+        true => None,
+        false => Some(frame(gone)?),
+    };
+    Ok((frame(added)?, gone))
 }
 
 #[cfg(test)]

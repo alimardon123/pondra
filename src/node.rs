@@ -924,6 +924,68 @@ mod tests {
         (app, marks)
     }
 
+    /// J6: a job's input is read from the commits that wrote it, each row once over two runs: what the first two commits
+    /// added; then an UPDATE's new version and the old one it replaced, and a DELETE's row. None of the other rows the
+    /// table's tiered file holds is read beside them, and the rows a streaming task takes have no system columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wrote_reads_each_row_once() {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::compute::cast;
+        use datafusion::arrow::datatypes::{DataType, Int64Type};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let mut at = 0;
+            for sql in ["CREATE TABLE t (id BIGINT, v TEXT)", "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", "INSERT INTO t VALUES (4, 'd'), (5, 'e')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                at = app.lake.visible();
+            }
+            let first = at;
+            app.tier_all(0).await.unwrap(); // (the five rows in a file of the table's now)
+            let mut versions = vec![];
+            for sql in ["UPDATE t SET v = 'x' WHERE id = 2", "DELETE FROM t WHERE id = 5"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                versions.push(app.lake.visible());
+            }
+            let second = app.lake.visible();
+            let rows = |bs: &[datafusion::arrow::record_batch::RecordBatch]| {
+                let mut rows = vec![];
+                for b in bs {
+                    let v = cast(b.column_by_name("v").expect("v"), &DataType::Utf8).unwrap();
+                    let at = b.column_by_name(crate::text::VERSION).map(|c| cast(c, &DataType::Int64).unwrap());
+                    for i in 0..b.num_rows() {
+                        let at = at.as_ref().map_or(0, |c| c.as_primitive::<Int64Type>().value(i) as u64);
+                        rows.push((b.column_by_name("id").expect("id").as_primitive::<Int64Type>().value(i), v.as_string::<i32>().value(i).to_string(), at));
+                    }
+                }
+                rows.sort();
+                rows
+            };
+            let one = crate::jobs::wrote(&app.lake, &crate::jobs::Input::commits("t", 0, first)).await.unwrap();
+            let ids = |rows: Vec<(i64, String, u64)>| rows.into_iter().map(|(id, v, _)| (id, v)).collect::<Vec<_>>();
+            let pairs = |r: &[(i64, &str)]| r.iter().map(|(i, v)| (*i, v.to_string())).collect::<Vec<_>>();
+            assert_eq!(ids(rows(&one.added)), pairs(&[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")]), "the first run: what the inserts wrote");
+            assert!(rows(&one.gone).is_empty(), "nothing taken away yet");
+            let two = crate::jobs::wrote(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
+            let (put, gone) = (rows(&two.added), rows(&two.gone));
+            assert_eq!(put, [(2, "x".to_string(), versions[0])], "the second run: the update's new version, with its commit");
+            assert_eq!(gone, [(2, "b".to_string(), versions[0]), (5, "e".to_string(), versions[1])], "the old version it replaced, and the deleted row, each with the commit that took it away");
+            assert_eq!(two.added.iter().chain(&two.gone).map(|b| b.num_rows()).sum::<usize>(), 3, "no other row of the tiered file is read");
+            // (a view's run reads the same rows as frames, in the table's columns and their commit)
+            let (frame, taken) = crate::jobs::change(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
+            let frame = frame.collect().await.unwrap();
+            assert_eq!(frame[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["id", "v", crate::text::VERSION]);
+            assert_eq!(rows(&frame), put);
+            assert_eq!(rows(&taken.expect("rows taken away").collect().await.unwrap()), gone);
+            // (a streaming task's shard reads the new rows alone, as the log's readers take them)
+            let new = crate::jobs::added(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
+            assert_eq!(new.iter().flat_map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>(), ["id".to_string(), "v".to_string()].into());
+            assert_eq!(ids(rows(&new)), pairs(&[(2, "x")]));
+            assert!(new.iter().all(|b| b.column_by_name("v").is_some_and(|c| c.null_count() == 0)));
+        })
+        .await
+    }
+
     /// A remembered answer is kept by the versions of the tables it reads (sqlp1205/R1): a commit to another table keeps it;
     /// one to a table it reads, to a view over one (through a view over a view too), to a view's definition, to a grant or
     /// to a schema's table doesn't. A point plan is kept by its table's entry: a commit to another table or a row's change
