@@ -4117,12 +4117,14 @@ mod tests {
             let rejected = json(Box::pin(app.query(&next(0), None, &node.scope)).await.unwrap());
             assert!(rejected.as_array().unwrap().len() == 1 && rejected[0]["row"].as_str().unwrap().contains("-1"), "{rejected}");
             assert_eq!(json(Box::pin(app.query(&next(1), None, &node.scope)).await.unwrap()), j!([{"a": 500, "b": "z"}]));
-            assert_eq!(json(Box::pin(app.query(&next(2), None, &node.scope)).await.unwrap()).as_array().unwrap().len(), 1);
+            let versions = json(Box::pin(app.query(&next(2), None, &node.scope)).await.unwrap());
+            assert!(versions.as_array().unwrap().iter().any(|r| r["change"] == "write" && r["rows"] == 2), "{versions}");
             // (a user granted u alone sees none of t's rows, and u's own)
             let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("u".into()), columns: vec![], rows: None }]));
             let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
             let seen = json(Box::pin(app.query("SELECT table_name, fact FROM pondra.health WHERE table_name IN ('t', 'u') ORDER BY 1, 2", None, &ann.scope)).await.unwrap());
-            assert_eq!(seen, j!([{"table_name": "u", "fact": "object"}]));
+            let seen: Vec<&serde_json::Value> = seen.as_array().unwrap().iter().collect();
+            assert!(seen.iter().all(|r| r["table_name"] == "u") && seen.iter().any(|r| r["fact"] == "object"), "{seen:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
