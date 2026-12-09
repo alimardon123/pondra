@@ -213,7 +213,12 @@ query:
   column itself), it is named as written, `ts::DATE`, as Snowflake and DuckDB name every cast;
 - a column the `SELECT` has twice (`SELECT id, *`, `SELECT id, id`) is named `id_1` where it is
   named in the `SELECT`, as DuckDB names the second in a frame. Name it yourself with `AS` for
-  another name.
+  another name. As Postgres does, a name given twice can't name a table's or a view's columns
+  (`CREATE TABLE t2 AS SELECT 1 AS a, 2 AS a`: `column "a" specified more than once`, 42701), and
+  a reference to it is refused rather than read as the first: from outside a subquery or a CTE
+  that gives it twice (`SELECT a FROM (SELECT 1 AS a, 2 AS a) s`), a `USING` naming it, and the
+  query's own `ORDER BY` where the two are different expressions (`SELECT x, 1 AS x … ORDER BY x`)
+  are `column reference "a" is ambiguous`, 42702.
 
 A cast with no name, and a column named twice:
 

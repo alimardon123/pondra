@@ -31995,6 +31995,43 @@ def sparksql():
             SparkSession._active = was
     got["session zone"] = tried(zoned)
     sz = got["session zone"]
+    # (text that names an offset is the instant it names in every session zone, UTC's where none is set as any other's, however
+    # a write, a cast or a comparison reads it, as Spark's: 12-09 audit H2)
+    def offsets():
+        import datetime
+        was, SparkSession._active = SparkSession._active, spark
+        out, o = {}, "2024-01-02 03:04:05+02:00"
+        try:
+            for zone in (None, "Europe/Paris"):
+                if zone:
+                    spark.conf.set("spark.sql.session.timeZone", zone)
+                spark.sql("DROP TABLE IF EXISTS zone_offsets")
+                spark.sql("CREATE TABLE zone_offsets (id INT, ts TIMESTAMP, s STRING)")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (1, '{o}', '{o}')")
+                spark.sql("INSERT INTO zone_offsets SELECT 2, s, s FROM zone_offsets WHERE id = 1")
+                spark.sql("INSERT INTO zone_offsets SELECT 3, CAST(s AS TIMESTAMP), s FROM zone_offsets WHERE id = 1")
+                spark.createDataFrame([(4, o, o)], "id INT, x STRING, s STRING").write.insertInto("zone_offsets")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (5, TIMESTAMP '{o}', '{o}')")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (6, NULL, '{o}')")
+                spark.sql("UPDATE zone_offsets SET ts = s WHERE id = 6")
+                t = spark.table("zone_offsets")
+                aware = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+                out[zone or "UTC"] = {
+                    "written": [r[0] for r in spark.sql("SELECT unix_seconds(ts) FROM zone_offsets ORDER BY id").collect()],
+                    "cast": [r[0] for r in t.where("id = 1").select(F.unix_seconds(F.col("s").cast("timestamp"))).collect()],
+                    "compared": [t.filter(f"ts = '{o}'").count(), t.filter(F.col("ts") == o).count()],
+                    "aware": spark.range(1).select(F.unix_seconds(F.lit(aware))).collect()[0][0],
+                }
+                spark.conf.unset("spark.sql.session.timeZone")
+            return out
+        finally:
+            spark.sql("DROP TABLE IF EXISTS zone_offsets")
+            spark.conf.unset("spark.sql.session.timeZone")
+            SparkSession._active = was
+    got["offsets"] = tried(offsets)
+    so, one = got["offsets"], {"written": [1704157445] * 6, "cast": [1704157445], "compared": [6, 6], "aware": 1704157445}
+    checks["text that names an offset (2024-01-02 03:04:05+02:00) is the instant it names, 01:04:05 UTC, in a Spark session in UTC as in Paris: written by INSERT VALUES, INSERT SELECT, a cast, a DataFrame's insertInto, a TIMESTAMP literal and UPDATE's SET, cast by F, compared in a filter's text and by F, and a datetime with a tzinfo in F.lit (12-09 audit H2)"] = \
+        isinstance(so, dict) and so == {"UTC": one, "Europe/Paris": one}
     checks["in the session's time zone (America/Los_Angeles) to_timestamp reads text, make_timestamp its parts and unix_timestamp a pattern there, an instant's hour, day, format, date, date_trunc and row are its wall-clock time there, and its epoch seconds its own; 02:30 in the spring gap is 03:30, 01:30 in the autumn overlap the earlier, as Spark's"] = \
         isinstance(sz, dict) and sz["epoch"] == [1437584400, 1615717800, 1636273800] \
         and sz["rows"] == ["2015-07-22 10:00:00", "2021-03-14 03:30:00", "2021-11-07 01:30:00"] \
