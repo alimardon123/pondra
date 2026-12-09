@@ -8,7 +8,7 @@ repository = "https://github.com/alimardon123/pondra"
 publish = false # (not on crates.io yet: pip and npm carry the binary)
 
 [features]
-default = ["server"]
+default = ["server", "wasm-host"]
 # A node: the lake and its doors. Without it the library is the parts a browser build shares (`src/lib.rs`).
 # DataFusion's decoders and encoders for compressed CSV and JSON (gzip, zstd, bzip2, xz) are a node's: a page has none,
 # and refuses a compressed file by name (`ext_names::compression`).
@@ -20,11 +20,15 @@ server = ["lake", "doors", "datafusion/compression"]
 lake = ["pondra-base/lake", "dep:http", "dep:slatedb", "dep:slatedb-common", "dep:reqwest", "tokio/full", "dep:toml", "dep:serde_yaml", "dep:chrono-tz", "dep:postgres-types",
         "dep:zstd", "dep:object_store", "dep:object_store_df", "dep:aws-lc-rs", "dep:sysinfo", "dep:libc", "dep:moka",
         "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:tokio-rustls", "dep:rustls-platform-verifier",
-        "dep:sha1", "dep:sha2", "dep:hmac", "dep:subtle", "dep:getrandom", "dep:wasmtime"]
+        "dep:sha1", "dep:sha2", "dep:hmac", "dep:subtle", "dep:getrandom"]
 # What listens and how a node is run: the HTTP, Postgres, Kafka and Flight doors, the cluster's own calls, the command
 # line and the service. A module is `lake` unless it is one of these; what reaches outside to answer a statement (Python,
 # Git, another Kafka cluster, a function's Flight server) is lake, and on a page it is the platform's or refused by name.
 doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log"]
+# The extension host: an installed extension's WebAssembly part runs in wasmtime (`wasm.rs`, ADR-075 §2). A build without
+# it (`--no-default-features --features server`, a lean one) refuses such a part by name, as a page does (`extension.rs`):
+# wasmtime and Cranelift are 6.5% of the shipped program's code (12-09, step 16's lean pass).
+wasm-host = ["lake", "dep:wasmtime"]
 # jemalloc's heap profiling and statistics built in (Linux), for a soak whose nodes dump their
 # heaps: soak.yml's `binary: heap`, read by tools/heap_report.py. Off unless asked: a node built
 # with it profiles nothing until `_RJEM_MALLOC_CONF` says `prof:true`.

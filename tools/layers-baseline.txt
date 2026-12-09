@@ -35,7 +35,7 @@ ext -> read_delta  1
 ext -> sharing_client  2
 ext -> wasm32  6
 extension -> crypto  3
-extension -> wasm32  27
+extension -> wasm32  1
 facts -> measures  2
 fetch -> unsafe  5
 fetch -> wasm32  15
@@ -59,7 +59,7 @@ kafka_client -> crypto  7
 kafka_client -> wasm32  2
 kv -> wasm32  6
 lib -> unsafe  1
-lib -> wasm32  2
+lib -> wasm32  1
 log -> tier  1
 log -> wasm32  2
 machine -> wasm32  2
@@ -97,7 +97,6 @@ routines -> extension  3
 routines -> git  3
 routines -> pyfn  2
 routines -> python  8
-routines -> wasm32  2
 routines -> workspace  6
 rules -> pg_bytea  1
 rules -> pg_casts  1
