@@ -192,9 +192,9 @@ pub(crate) struct Kind {
     pub(crate) run: Run,
     /// The extension that adds it.
     pub(crate) extension: &'static str,
-    /// Runs on a backup too (`gated`): its run does a backup's part itself (`App::tier_all`: `backup::tend`).
+    /// Runs on a backup too (`gated`): its run does a backup's part itself (`App::tier_step`: `backup::tend`).
     pub(crate) backups: bool,
-    /// A panic in its run stops the node, as a `Vital::Stop` loop's did (the tiering round's crash points: tier.rs
+    /// A panic in its run stops the node, as a `Vital::Stop` loop's did (tiering's and compaction's crash points: tier.rs
     /// `maybe_crash`, which the sim's crash test relies on).
     pub(crate) vital: bool,
 }
