@@ -860,12 +860,12 @@ pub fn cut_heard(heard: &[Notice]) -> Option<u64> {
 pub const SHOWN: usize = 10_000;
 pub const MOST: usize = 100_000;
 
-/// The console's answer (`?format=typed`, `console/console.js`): the columns with their types, the
-/// first `shown` rows as lists in the columns' order (two columns may share a name: a join's), how
-/// many rows there were, and the id it is kept under (`pages.rs`): its other pages, and every row
-/// downloaded, are read from there (`page`), not run again.
+/// The console's answer (`?format=typed`, `console/console.js`): the columns with their types (Arrow's, and the one name
+/// every door gives, `type_names::name`, which the console shows), the first `shown` rows as lists in the columns' order
+/// (two columns may share a name: a join's), how many rows there were, and the id it is kept under (`pages.rs`): its other
+/// pages, and every row downloaded, are read from there (`page`), not run again.
 pub fn typed(batches: &[RecordBatch], shown: usize, keep: Keep<'_>) -> anyhow::Result<Vec<u8>> {
-    let columns: Vec<Value> = batches.first().map(|b| b.schema().fields().iter().map(|f| j!({"name": f.name(), "type": type_name(f.data_type())})).collect()).unwrap_or_default();
+    let columns: Vec<Value> = batches.first().map(|b| b.schema().fields().iter().map(|f| j!({"name": f.name(), "type": type_name(f.data_type()), "sql": crate::type_names::name(f.data_type())})).collect()).unwrap_or_default();
     let mut left = shown;
     let mut written = vec![];
     for b in batches.iter().filter(|b| b.num_rows() > 0) {
@@ -1492,6 +1492,16 @@ mod tests {
         assert!(cut_said(4).to_string().starts_with("WARNING: the answer is cut at 4 rows"), "the line HTTP and MCP show");
         assert_eq!(Notice::printed("WARNING: low on disk".into()), Notice::warning("low on disk"), "a printed line can warn");
         assert_eq!(Notice::printed("said 1".into()).to_string(), "said 1");
+        Ok(())
+    }
+
+    /// The console's answer names each column's type twice: Arrow's (what its values are read as) and its one name, the
+    /// words every door gives (`type_names::name`), which the console shows.
+    #[test]
+    fn the_consoles_answer_names_each_type_by_its_one_name() -> Result<()> {
+        let typed: Value = serde_json::from_slice(&typed(&[sample(2)], SHOWN, &|_| None)?)?;
+        let columns: Vec<(&str, &str, &str)> = typed["columns"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["type"].as_str().unwrap(), c["sql"].as_str().unwrap())).collect();
+        assert_eq!(columns, vec![("n", "Int64", "bigint"), ("s", "Utf8", "text"), ("f", "Float64", "double precision")]);
         Ok(())
     }
 

@@ -144,6 +144,9 @@ export function sqlType(t = '') {
   return { Int8: 'tinyint', Int16: 'smallint', Int32: 'integer', Int64: 'bigint', Float64: 'double precision', Boolean: 'boolean', Null: 'unknown', Struct: 'struct', Map: 'map' }[b]
     || [[/Utf8|^Dict/, 'text'], [/Binary/, 'bytea'], [/^Float/, 'real'], [/^Date/, 'date'], [/^Time/, 'time without time zone'], [/^(Interval|Duration)/, 'interval']].find(([r]) => r.test(b))?.[1] || t;
 }
+/** An answer's column's type by its one name: the node's (`sql`, `answer::typed`), else its Arrow type's turned to it
+ * (`sqlType`: an older node's answer, a notebook's kept output, a local table's). */
+export const colType = c => c.sql || sqlType(c.type);
 export const numeric = t => /^(num|dec)$/.test(typeKind(t || ''));
 
 // ------------------------------------------------------------------ the API: registries and events
