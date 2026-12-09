@@ -179,9 +179,20 @@ pub fn text_kept(stmts: Vec<Statement>) -> String {
     text
 }
 
+/// `stmts` as SQL text, and whether each prints as itself, for a tree handed down with its print rather than kept as its
+/// parse (`sys::planned_front`): one that does is held to it as `text_kept` holds a tree it keeps (`parsed::held`, under
+/// the one-parse check), so the tree it plans is the one the nodes it is sent to read in the text.
+pub fn text_held(stmts: &[Statement]) -> (String, bool) {
+    let (text, itself) = text_itself(stmts);
+    if itself {
+        crate::parsed::held(&text, stmts);
+    }
+    (text, itself)
+}
+
 /// `stmts` as SQL text (`text`), and whether each prints as itself (`printed`): only then does the text parse back to
-/// `stmts`, so that a tree handed on with it is the one the text's reader makes (`text_kept`, `sys::planned_front`).
-pub fn text_itself(stmts: &[Statement]) -> (String, bool) {
+/// `stmts`, so that a tree kept or handed on with it is the one the text's reader makes (`text_kept`, `text_held`).
+fn text_itself(stmts: &[Statement]) -> (String, bool) {
     let parts = stmts.iter().map(printed).collect::<Vec<_>>();
     (parts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(";\n"), parts.iter().all(|(_, itself)| *itself))
 }

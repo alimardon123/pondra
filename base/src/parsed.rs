@@ -188,9 +188,10 @@ pub fn keep(sql: &str, stmts: Vec<Statement>) {
 }
 
 /// Under the one-parse check (`checked`), that `stmts` is `sql`'s own parse: a tree kept as its text's (`keep`), or handed
-/// down as a value with the text that the nodes a query spreads to are sent (`sys::planned_front`), is the tree they plan.
-pub fn held(sql: &str, stmts: &[Statement]) {
-    if checked() {
+/// down as a value with the text that the nodes a query spreads to are sent (`text::text_held`), is the tree they plan.
+/// A text past `LONGEST` is neither kept nor held.
+pub(crate) fn held(sql: &str, stmts: &[Statement]) {
+    if checked() && sql.len() <= LONGEST {
         let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
         // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
         assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");

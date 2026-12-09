@@ -779,17 +779,22 @@ fn query_head(sql: &str) -> bool { ["select", "with", "values", "from"].contains
 /// statement's parse handed down as a value (the front's, rewritten as a tree: `App::query_front`), or, where none was,
 /// its text's, made here once (`parsed::shared`: its door's, kept) and left in `parse` for its plan (`planned_from`). So
 /// what it names (`query::named_records`) and its plan read one parse. A text that doesn't begin as a query's (`EXPLAIN …`,
-/// `(SELECT …)`) gets no parse made here, which DataFusion might not take: as `kept_query` takes it, its door's parse where
-/// there is one; else None, and DataFusion parses the text itself.
+/// `(SELECT …)`) gets no parse made here, which DataFusion might not take: its door's parse where there is one; else None,
+/// and DataFusion parses the text itself. A text past `parsed::LONGEST` is held no longer than this look, as
+/// `parsed::keep` holds none: its parse is not left in `parse`, and its plan parses the text again, as before.
 pub(crate) fn handed_query(state: &datafusion::execution::SessionState, sql: &str, parse: &std::sync::OnceLock<crate::context::Parsed>) -> Option<datafusion::sql::parser::Statement> {
     if !parses_as_looks(state) {
         return None;
     }
     if parse.get().is_none() {
-        let _ = parse.set(match query_head(sql) {
+        let made = match query_head(sql) {
             true => crate::parsed::shared(sql),
             false => crate::parsed::already(sql)?,
-        });
+        };
+        if sql.len() > crate::parsed::LONGEST {
+            return parsed_query(Some(made));
+        }
+        let _ = parse.set(made);
     }
     parsed_query(parse.get().cloned())
 }
@@ -798,21 +803,9 @@ pub(crate) fn handed_query(state: &datafusion::execution::SessionState, sql: &st
 /// as `planned` takes it): the one its looks made, or, for a query no look parsed (`SELECT 1`, which the front leaves
 /// alone), the one made here and kept for the planner. So what a query names (`query::named_records`) and its plan read
 /// one parse. None: parsed by DataFusion here (another dialect or depth, a statement that isn't one query). A door's
-/// query has its parse handed down instead (`handed_query`).
+/// query has its parse handed down instead (`handed_query`); this is that look with none handed.
 pub(crate) fn kept_query(state: &datafusion::execution::SessionState, sql: &str) -> Option<datafusion::sql::parser::Statement> {
-    if !parses_as_looks(state) {
-        return None;
-    }
-    if crate::parsed::already(sql).is_some() || !query_head(sql) {
-        return parsed_query(crate::parsed::already(sql));
-    }
-    // (a query's head: DataFusion would parse it as this does; kept in the statement's context for its plan)
-    match crate::parsed::generic(sql) {
-        Ok(mut stmts) if stmts.len() == 1 && matches!(stmts[0], datafusion::sql::sqlparser::ast::Statement::Query(_)) => {
-            stmts.pop().map(|q| datafusion::sql::parser::Statement::Statement(Box::new(q)))
-        }
-        _ => None,
-    }
+    handed_query(state, sql, &std::sync::OnceLock::new())
 }
 
 /// A planned statement run, as `sql_checked` runs it: the frame of its rows. A DDL statement takes effect here.

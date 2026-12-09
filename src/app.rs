@@ -212,8 +212,9 @@ impl App {
     /// bound to `params` once planned (`engine::bound`; here only, as the nodes a spread query is sent to get its text),
     /// planned and run. It is planned from its parse, handed down as a value: `front.tree`, the front's, rewritten as a tree
     /// (`sys::planned_front`), or with none its text's, parsed once where its session plans from a parse
-    /// (`query::session_parsed`, `engine::planned_from`). Nothing finds it by its text. The text goes along for what reads
-    /// it as text: its history, the nodes a spread query is sent to, the checks of what it reads (`here_only_for`).
+    /// (`query::session_parsed`, `engine::planned_from`). A rewritten print is kept as no text's parse, so nothing finds the
+    /// tree by that print. The text goes along for what reads it as text: its history, the nodes a spread query is sent to,
+    /// the checks of what it reads (`here_only_for`).
     pub async fn query_front(&self, front: &crate::front::Expanded, params: &crate::engine::Params, spread: Option<&str>, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
         match self.query_planned(&crate::sys::planned_front(front, true)?, params, spread, scope).await {
             // (as `query`: `*` left as it is when `sys::hide`'s EXCLUDE names a column its table lacks, the tree rewritten
@@ -305,8 +306,11 @@ impl App {
                 true => {
                     // (its own share and the log tail are planned here from its text (`spmd::plan`): its tree kept as that
                     // text's parse, so neither parses it again; an EXPLAIN ANALYZE's spreads its query, another text)
+                    // (copied only when the text has none kept yet: a tree the front kept as this very text's is found as it is)
                     if let (Some(Ok(stmts)), None) = (tree.map(|t| &**t), &analyzed) {
-                        crate::parsed::keep(query, stmts.clone());
+                        if crate::parsed::already(query).is_none() {
+                            crate::parsed::keep(query, stmts.clone());
+                        }
                     }
                     Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, spread == Some("1"), analyzed.is_some(), scope)).await
                 }

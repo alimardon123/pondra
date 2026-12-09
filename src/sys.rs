@@ -130,23 +130,20 @@ pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Resu
     if !asof && !hide {
         return Ok(crate::front::Expanded { sent, ..front.clone() });
     }
+    // (a text past `parsed::LONGEST` that the front didn't parse: its parse held no longer than this rewrite, as
+    // `parsed::keep` holds none, and the text goes down alone, parsed again by its plan, as before)
+    let long = front.tree.is_none() && front.text.len() > crate::parsed::LONGEST;
     let tree = front.tree.clone().unwrap_or_else(|| crate::parsed::shared(&front.text));
     let Ok(stmts) = &*tree else { return Ok(crate::front::Expanded { sent, ..front.clone() }) };
     let mut stmts = stmts.clone();
     let changed = (asof && crate::asof::as_of_tree(&mut stmts)?) | (hide && hide_tree(&mut stmts, system, deleted));
     Ok(match changed {
         true => {
-            let (text, itself) = crate::text::text_itself(&stmts);
-            let tree = match itself {
-                true => {
-                    crate::parsed::held(&text, &stmts); // (as `text_kept` held it: the tree a spread query's nodes plan)
-                    Some(Arc::new(Ok(stmts)))
-                }
-                false => None,
-            };
+            let (text, itself) = crate::text::text_held(&stmts); // (held to its print, as `text_kept` holds a tree it keeps)
+            let tree = (itself && !long).then(|| Arc::new(Ok(stmts)));
             crate::front::Expanded { text, tree, sent: sent.and(crate::codes::Places::Tree) }
         }
-        false => crate::front::Expanded { text: front.text.clone(), tree: Some(tree), sent }, // (its parse goes down all the same: none is made again)
+        false => crate::front::Expanded { text: front.text.clone(), tree: (!long).then_some(tree), sent }, // (its parse goes down all the same: none is made again)
     })
 }
 
