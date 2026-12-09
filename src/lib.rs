@@ -282,6 +282,7 @@ mod table_record;
 #[cfg(feature = "lake")] pub mod members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] mod jemalloc;
 #[cfg(feature = "lake")] mod once;
@@ -332,6 +333,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod host;
 #[cfg(feature = "lake")] mod script;
 #[cfg(feature = "lake")] mod seq;
+#[cfg(feature = "lake")] mod sequencer;
 #[cfg(feature = "doors")] mod server;
 #[cfg(feature = "doors")] mod peers;
 #[cfg(feature = "doors")] mod prometheus;
@@ -348,6 +350,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod pins;
 #[cfg(feature = "lake")] use pondra_base::store_wire;
 #[cfg(feature = "doors")] mod sync;
+#[cfg(feature = "lake")] mod row_stamps;
 #[cfg(feature = "lake")] mod sys;
 #[cfg(feature = "lake")] mod signin;
 #[cfg(feature = "lake")] mod tasks;
@@ -390,7 +393,7 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &dialect_stmts::DIALECT_STMTS,
         &xlsx::XLSX,
         #[cfg(feature = "lake")]
-        &objects::CATALOG,
+        &kinds::CATALOG,
         #[cfg(feature = "lake")]
         &core_statements::CORE_STATEMENTS,
         #[cfg(feature = "lake")]
