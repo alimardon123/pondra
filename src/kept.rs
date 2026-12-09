@@ -38,11 +38,11 @@ static FUNCTIONS: &[RefusedName] = &[
         "ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server",
     ),
     #[cfg(not(feature = "spark"))]
-    spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this build leaves out (built without the spark feature): run it on a node that has it"),
+    spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this lean build leaves out (built without the spark feature): the standard pondra program has it, and opens the same lake and settings as they are"),
     #[cfg(not(feature = "spark"))]
-    spark_absent("spark_expr", "spark_expr(…) reads a Spark SQL expression, and this build leaves out Spark SQL (built without the spark feature)"),
+    spark_absent("spark_expr", "spark_expr(…) reads a Spark SQL expression, and this lean build leaves out Spark SQL (built without the spark feature): the standard pondra program has it, and opens the same lake and settings as they are"),
     #[cfg(not(feature = "spark"))]
-    spark_absent("spark_sql_text", "spark_sql_text(…) reads Spark SQL, which this build leaves out (built without the spark feature)"),
+    spark_absent("spark_sql_text", "spark_sql_text(…) reads Spark SQL, which this lean build leaves out (built without the spark feature): the standard pondra program has it, and opens the same lake and settings as they are"),
 ];
 
 /// A function of Spark SQL's, refused by name where the build leaves Spark SQL out (`FUNCTIONS`).
