@@ -204,7 +204,7 @@ impl Lists {
         let mut offsets = vec![0i32];
         for i in 0..n {
             if a.is_valid(i) && b.is_valid(i) {
-                out.extend(0, res.value_offsets()[i] as usize, res.value_offsets()[i + 1] as usize);
+                out.try_extend(0, res.value_offsets()[i] as usize, res.value_offsets()[i + 1] as usize)?;
             }
             offsets.push(out.len() as i32);
         }
@@ -283,7 +283,7 @@ impl Lists {
             let (s, e) = (l.value_offsets()[i] as usize, l.value_offsets()[i + 1] as usize);
             let m = if l.is_valid(i) { times(i) } else { None };
             for _ in 0..m.filter(|_| e > s).unwrap_or(0) {
-                out.extend(0, s, e);
+                out.try_extend(0, s, e)?;
             }
             offsets.push(out.len() as i32);
             valid.push(m.is_some());

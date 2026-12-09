@@ -2806,7 +2806,7 @@ fn whole_keys<'a>(ctx: &'a SessionContext, p: Arc<dyn ExecutionPlan>, done: &'a 
         let new = replace_children_if_necessary(p.clone(), kids)?;
         let new = match new.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>() {
             Some(j) => match whole_keys_offered(ctx, j).await? {
-                Some(probe) => new.clone().with_new_children(vec![j.left().clone(), probe])?,
+                Some(probe) => new.clone().replace_children(vec![j.left().clone(), probe], datafusion::physical_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::ChildrenPropertiesMode::Recompute))?,
                 None => new,
             },
             None => new,
@@ -3859,7 +3859,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let path = dir.join("f.parquet");
-        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_size(1000).build();
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
         let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
         w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
         w.close()?;

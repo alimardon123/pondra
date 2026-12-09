@@ -2157,6 +2157,7 @@ pub type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 pub struct EngineHooks {
     pub session: Option<fn(datafusion::prelude::SessionConfig, Arc<RuntimeEnv>) -> datafusion::prelude::SessionContext>,
     pub sessions: Option<fn(&Lake, usize, Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext>,
+    #[allow(dead_code)] // (read on a page alone: `made`)
     pub on_a_page: Option<fn(datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext>,
     pub roots: Option<fn() -> (Option<usize>, Option<usize>)>,
     pub wake: Option<fn()>,
@@ -3645,7 +3646,7 @@ pub struct Catalog {
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
     metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
     segs: Arc<ParsedCell<Segment>>,    // log segments' entries as parsed (`segments`)
-    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`backup::may_write`)
+    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`frozen::may_write`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence

@@ -10,7 +10,7 @@
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::Result;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
@@ -78,6 +78,7 @@ fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::physical_plan::FileSource;
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
     use datafusion::datasource::physical_plan::{ArrowSource, CsvSource, ParquetSource};

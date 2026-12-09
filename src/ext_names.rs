@@ -935,7 +935,6 @@ mod tests {
     async fn a_files_footer_is_parsed_once_for_its_queries() {
         use datafusion::arrow::array::Int64Array;
         use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion::execution::cache::Cache;
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
         let ctx = SessionContext::new();

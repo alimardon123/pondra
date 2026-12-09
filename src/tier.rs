@@ -1374,6 +1374,7 @@ pub async fn refresh(lake: &Lake, tables: &tokio::sync::Mutex<Tables>) -> Result
 /// files replaced by compaction, once older than `grace_ms` (readers holding an older snapshot
 /// may still use them). Catalog first, then the objects: a crash leaves only unreferenced objects.
 /// Over every table's entry: `expire_with` over a round's briefs reads only those with garbage due.
+#[cfg(test)]
 pub async fn expire(lake: &Lake, grace_ms: u64) -> Result<()> {
     let tables: Tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.iter().map(|(k, m)| (k[2..].to_string(), Brief::of(m))).collect();
     expire_with(lake, grace_ms, &tables, None).await
