@@ -166,7 +166,7 @@ impl crate::lake_state::LakeState for MeasureViews {
 
 /// The views with measures a lake holds, by local name (`sales`, or `crm.sales`). Read again only after a commit, as
 /// `routines::listed` is: every query asks.
-async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
+pub(crate) async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
     let seen = lake.state::<MeasureViews>()?;
     let version = lake.cat.version();
     if let (Some(v), Some((at, all))) = (version, seen.0.lock().unwrap().as_ref()) {
