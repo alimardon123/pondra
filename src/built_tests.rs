@@ -172,6 +172,54 @@ mod dialect {
         }
     }
 
+    /// MATCH_RECOGNIZE's forms sqlparser refuses read, from the statement's tokens (`pattern::spelled`), as the trees
+    /// generic reads of forms it takes: FINAL and RUNNING as calls, WITHIN as the first DEFINE, and in the PATTERN an
+    /// exclusion of more than a symbol or after another part, and PERMUTE of more than symbols; all at once beside the
+    /// hook `hoist`. A form's words in a string or a comment are none, and an error stands where it is in the text.
+    #[test]
+    fn the_pattern_forms_read_as_forms_generic_reads() {
+        for (sql, reads) in [
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y, RUNNING count(*) AS n PATTERN (a b+) DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES pondra_final(last(b.x)) AS y, pondra_running(count(*)) AS n PATTERN (a b+) DEFINE b AS true)",
+            ),
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a b+) WITHIN INTERVAL '1' HOUR DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a b+) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true)",
+            ),
+            ("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a {- b -} c) DEFINE b AS true)", "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a ({- b -}) c) DEFINE b AS true)"),
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a {- b c+ -}* d) DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a (({- b -}) ({- c -})+)* d) DEFINE b AS true)",
+            ),
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (PERMUTE(a | b, c)) DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (((a | b) (c) | (c) (a | b))) DEFINE b AS true)",
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM t) x MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y PATTERN (a {- b -}) WITHIN INTERVAL '1' HOUR DEFINE b AS true) m",
+                "SELECT * FROM (WITH __mr_input AS (SELECT * FROM t) SELECT * FROM __mr_input x MATCH_RECOGNIZE (ORDER BY ts MEASURES pondra_final(last(b.x)) AS y PATTERN (a ({- b -})) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true)) m",
+            ),
+            (
+                "SELECT 'FINAL f(x)' AS s FROM t MATCH_RECOGNIZE (ORDER BY ts /* WITHIN x */ MEASURES FINAL f(x) AS y -- {- a b -}\n PATTERN (a {- b c -}) DEFINE b AS true)",
+                "SELECT 'FINAL f(x)' AS s FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES pondra_final(f(x)) AS y PATTERN (a (({- b -}) ({- c -}))) DEFINE b AS true)",
+            ),
+        ] {
+            assert_eq!(crate::parsed::read(sql), generic(reads), "{sql}");
+        }
+        // (an error in a statement read again stands in the text: here at the DEFINE's last `)`)
+        let bad = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y PATTERN (a {- b c -}) DEFINE b AS )";
+        let e = crate::parsed::read(bad).unwrap_err().to_string();
+        assert!(e.contains(&format!("Line: 1, Column: {}", bad.len())), "{e}");
+        // (forms generic reads are its own: a hook never meets them)
+        for sql in [
+            "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN ({- a -}+ b | PERMUTE(c, d)) DEFINE b AS true)",
+            "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES last(b.x) AS final PATTERN (a b*?) DEFINE b AS true)",
+        ] {
+            assert!(generic(sql).is_ok(), "{sql}");
+        }
+    }
+
     /// A bracket is read once (`friendly::comprehends`), so nested ones take time in proportion to the text, with or
     /// without a FOR in each: reading each one's first element twice doubled the time at each, 2^24 steps at 24.
     #[test]
@@ -437,7 +485,6 @@ mod passes {
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
                 (Phase::Text, "friendly.text"),
-                (Phase::Text, "pattern.text"),
                 (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
                 (Phase::Wants, "sparksql.schemas"), // (a tree pass's look: Spark's `schema_of_xml` of a literal, folded to its own)
                 (Phase::Wants, "sparksql.rules"), // (Spark's functions that are Pondra's SQL, `spark_count_if(…)` written out)
@@ -459,6 +506,7 @@ mod passes {
                 (Phase::Parse, "friendly.locks"),
                 (Phase::Parse, "past_names.at"),
                 (Phase::Parse, "pattern.hoist"),
+                (Phase::Parse, "pattern.spelled"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),
