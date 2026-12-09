@@ -7439,10 +7439,10 @@ mod tests {
             let how = || Started { by: Some("asked".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
             ran(&app, how(), "idle", "rerun:idle", began, &Ok(Did::Nothing), None);
-            ran(&app, how(), "busy", "rerun:busy", began, &Ok(Did::Wrote(5)), None);
+            ran(&app, how(), "busy", "rerun:busy", began, &Ok(Did::Wrote(5)), Some("every group"));
             ran(&app, how(), "broken", "rerun:broken", began, &Err(anyhow::anyhow!("boom")), None);
-            let sql = "SELECT routine || ' ' || status || ' ' || job || ' ' || coalesce(notices, error) FROM pondra.runs WHERE kind = 'view.rerun' ORDER BY routine";
-            let want = vec![Some("broken failed rerun:broken boom".to_string()), Some("busy ok rerun:busy 5 rows written".to_string())];
+            let sql = "SELECT routine || ' ' || status || ' ' || job || ' ' || coalesce(notices, error) || ' / ' || coalesce(why, '-') FROM pondra.runs WHERE kind = 'view.rerun' ORDER BY routine";
+            let want = vec![Some("broken failed rerun:broken boom / -".to_string()), Some("busy ok rerun:busy 5 rows written / every group".to_string())];
             let mut got = vec![];
             for _ in 0..34 {
                 got = run_log_texts(&app, sql).await?;
