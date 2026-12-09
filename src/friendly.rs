@@ -4404,16 +4404,56 @@ impl VisitorMut for Put<'_> {
 /// `DESCRIBE EXTENDED t`) is left to whoever reads it.
 pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
     let Some(from) = described(sql) else { return Ok(None) };
-    let cols = SHOWING.scope((), Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))))).await?; // (the columns its asker may read: `showing`)
+    let cols = described_columns(host, &from).await?;
     if cols.is_empty() {
         return Ok(None);
     }
     let none = "CAST(NULL AS VARCHAR)";
-    let rows = cols.iter().enumerate().map(|(i, c)| format!("({i}, {}, {}, '{}', {none}, {none}, {none})", quote(&c.name), quote(&c.sql_type), if c.nullable { "YES" } else { "NO" }));
+    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, '{}', {none}, {none}, {none})", quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
     Ok(Some(format!(
         "SELECT column_name, column_type, \"null\", \"key\", \"default\", extra FROM (VALUES {}) AS __describe(n, column_name, column_type, \"null\", \"key\", \"default\", extra) ORDER BY n",
         rows.collect::<Vec<_>>().join(", ")
     )))
+}
+
+/// `SHOW COLUMNS FROM t` (`IN t`) as DESCRIBE answers it, in DataFusion's six columns: the lake, the table's schema and name,
+/// and each column its asker may read, with its one name (`described_columns`) and whether it takes a NULL. (DataFusion
+/// planned it over `information_schema.columns`, whose words are Postgres's catalog's: `character varying`, `ARRAY`.)
+/// `SHOW FULL COLUMNS` and another form are left to DataFusion.
+pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
+    static SHOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
+    let Some(m) = SHOW.captures(crate::text::first_word(sql)) else { return Ok(None) };
+    let from = m[1].to_string();
+    let cols = described_columns(host, &from).await?;
+    if cols.is_empty() {
+        return Ok(None); // (no table, or none of its columns the asker's: DataFusion's own answer, or its refusal)
+    }
+    let named = crate::text::object_of(&from);
+    let (catalog, schema, table) = match named.split('.').collect::<Vec<_>>()[..] {
+        [c, s, t] => (c.to_string(), s.to_string(), t.to_string()),
+        [s, t] => (host.name(), s.to_string(), t.to_string()),
+        _ => (host.name(), "public".to_string(), named.clone()),
+    };
+    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, {}, {}, {}, '{}')", quote(&catalog), quote(&schema), quote(&table), quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
+    Ok(Some(format!(
+        "SELECT table_catalog, table_schema, table_name, column_name, data_type, is_nullable FROM (VALUES {}) AS __columns(n, table_catalog, table_schema, table_name, column_name, data_type, is_nullable) ORDER BY n",
+        rows.collect::<Vec<_>>().join(", ")
+    )))
+}
+
+/// The columns DESCRIBE and SHOW COLUMNS name for `from` (a table's name, a quoted file name or a query in parentheses), in
+/// order, each its asker may read (`showing`): its name, its one name (a table's column by the type it was declared as
+/// where its Arrow type doesn't say it, `Host::declared`, from the catalog; else `type_names::name`) and whether it takes a NULL.
+async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str) -> Result<Vec<(String, String, bool)>> {
+    let cols = SHOWING.scope((), Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))))).await?; // (the columns its asker may read: `showing`)
+    let declared = match from.starts_with(['(', '\'']) {
+        true => Default::default(),
+        false => host.declared(&crate::text::object_of(from)).await,
+    };
+    Ok(cols.into_iter().map(|c| {
+        let t = declared.get(&c.name).cloned().unwrap_or(c.sql_type);
+        (c.name, t, c.nullable)
+    }).collect())
 }
 
 /// What a DESCRIBE reads, as the FROM its columns are asked of: a table's name, a quoted file name (as a FROM reads it), or a query
