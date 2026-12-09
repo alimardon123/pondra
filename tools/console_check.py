@@ -1152,7 +1152,7 @@ def grid_checks(browser, port, show):
     down = until(lambda: pg.grid(c)[1][0][0], "9")
     th = c.locator("thead th", has_text="s")
     th.hover()
-    card = until(lambda: p.locator(".hcard").is_visible() and "VARCHAR" in p.locator(".hcard").inner_text(), True)
+    card = until(lambda: p.locator(".hcard").is_visible() and re.search(r"\btext\b", p.locator(".hcard").inner_text()) is not None, True)
     hb, cb = th.bounding_box(), p.locator(".hcard").bounding_box()
     above = cb is not None and cb["y"] + cb["height"] <= hb["y"] + hb["height"] / 2  # (the pointer is at the header's middle)
     checks["a header's button sorts (again: the other way); its card tells its type, above the pointer (it hides no rows)"] = down == "9" and card is True and above
