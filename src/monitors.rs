@@ -83,7 +83,7 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
         marks.insert(name.clone(), version);
     }
     if !rows.is_empty() {
-        let batch = crate::table_metrics::batch(&rows)?;
+        let batch = kept_batch(crate::table_metrics::batch(&rows)?, None)?;
         if lake.cat.meta(&table_key(TABLE)).await?.is_none() {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
@@ -103,7 +103,7 @@ async fn marks(lake: &Lake) -> Result<HashMap<String, u64>> {
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
     ctx.register_table("__kept", crate::query::named(&ctx, crate::query::table_view(lake, &ctx, TABLE, &meta, false, None, &node).await?, &meta, false)?)?;
     let mut marks = HashMap::new();
-    for b in crate::engine::sql(&ctx, "SELECT table_name, max(version) FROM __kept GROUP BY table_name").await?.collect().await? {
+    for b in crate::engine::sql(&ctx, "SELECT table_name, max(version) FROM __kept WHERE fact IS NULL GROUP BY table_name").await?.collect().await? {
         let names = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?; // (text is read as views)
         let (names, versions) = (names.as_string::<i32>(), b.column(1).as_primitive::<Int64Type>());
         for i in (0..b.num_rows()).filter(|&i| !names.is_null(i) && !versions.is_null(i)) {
@@ -113,11 +113,26 @@ async fn marks(lake: &Lake) -> Result<HashMap<String, u64>> {
     Ok(marks)
 }
 
+/// `pondra$monitors`' columns: `pondra.table_metrics`' (a version's row and its columns'), then `fact`, null on those:
+/// on a row of its own, the key fact of `table_name` (a NOT ENFORCED UNIQUE, PRIMARY KEY or a view's FOREIGN KEY) its
+/// `rows` break, counted at `version` and `at`.
+fn columns() -> Vec<(String, String)> {
+    let mut all = crate::table_metrics::columns();
+    all.push(("fact".into(), "Utf8".into()));
+    all
+}
+
+/// Rows of `pondra.table_metrics`' shape as the monitors keep them: each with `fact` (None: a version's or a column's).
+fn kept_batch(rows: datafusion::arrow::array::RecordBatch, fact: Option<&str>) -> Result<datafusion::arrow::array::RecordBatch> {
+    let facts = std::sync::Arc::new(std::iter::repeat_n(fact, rows.num_rows()).collect::<datafusion::arrow::array::StringArray>());
+    Ok(datafusion::arrow::array::RecordBatch::try_new(crate::answer::schema(&columns())?, [rows.columns(), &[facts]].concat())?)
+}
+
 /// Leader: the table, made the first time the sweep has rows for it (`Ddl::MonitorsLog`).
 pub async fn create_log(lake: &Lake) -> Result<serde_json::Value> {
     if lake.cat.get::<TableMeta>(&table_key(TABLE)).await?.is_none() {
         let days: u64 = crate::env::value("PONDRA_MONITOR_DAYS");
-        let mut meta = TableMeta::with_columns(crate::table_metrics::columns());
+        let mut meta = TableMeta::with_columns(columns());
         (meta.ttl, meta.tiered) = (Some(("at".into(), days * 86400)), lake.visible());
         lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
     }
