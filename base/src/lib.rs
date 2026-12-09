@@ -26,6 +26,8 @@ pub mod settings;
 // A section read as a table: every `pondra.*` list the registry gives (`pondra.settings`, `pondra.kinds`, …).
 pub mod lists;
 pub mod answer;
+// One name for each type at every door, Postgres's as the base: one table, `NAMES`, and Postgres's own (`TYPES`).
+pub mod type_names;
 pub mod text;
 // A statement's words as its reader takes them (`words.rs`).
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its readers are the lake's)
