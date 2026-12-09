@@ -419,9 +419,19 @@ a column of one you may read, a row a tag:
 | `column_name` | the column or measure the tag is on, or null for the object itself |
 | `tag` | its name |
 | `value` | its value, or null when it has none |
+| `inherited` | true for a tag the column takes from the columns its values come from |
+| `source` | for an inherited tag, the column it is set on (`object.column`), or null where you may not see that object |
+
+A column's tags follow its values. A view's column made from a tagged column takes its tags, and so does a view of
+that view. So does a table's column filled from one by `INSERT … SELECT`, `CREATE TABLE … AS`, `MERGE` (by name), or
+a task's statement. A copy of an email stays `pii` after the statement that made it is gone from the history. A count
+of a tagged column takes none. A tag set on the column itself wins over one it would take. An object's own tags
+(`domain`, `steward`) stay on the object. There is no setting: this is the one rule. A view's columns follow its query as
+it is now. A table's follow every write that filled it from another, kept in its entry by column, so renaming the column keeps
+them.
 
 ```sql
-SELECT kind, object, column_name, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object, column_name;
+SELECT kind, object, column_name, value, inherited, source FROM pondra.tags WHERE tag = 'pii' ORDER BY object, column_name;
 ```
 
 `pondra.find('words')` searches objects, parts and Pondra's own concepts at once. A row matches when

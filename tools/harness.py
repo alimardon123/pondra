@@ -30028,8 +30028,8 @@ def measures():
     # 15h. SQL and agents read the tags (S1-5b): pondra.tags at both doors, a row a tag, an object's own with no column_name;
     # MCP's list_tables gives a table's, a view's, a column's and a schema's under `tags`, beside what it means
     q("ALTER TABLE tag_t ALTER COLUMN email SET (label = 'Email')")
-    tag_rows = q("SELECT kind, object, column_name, tag, value FROM pondra.tags WHERE object IN ('tag_t', 'tag_v', 'meant_s') ORDER BY object, column_name NULLS FIRST, tag")
-    _, pg_tag_rows = over_pg("SELECT object, column_name, tag, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object")
+    tag_rows = q("SELECT kind, object, column_name, tag, value FROM pondra.tags WHERE object IN ('tag_t', 'tag_v', 'meant_s') AND NOT inherited ORDER BY object, column_name NULLS FIRST, tag")
+    _, pg_tag_rows = over_pg("SELECT object, column_name, tag, value FROM pondra.tags WHERE tag = 'pii' AND NOT inherited ORDER BY object")
     listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
                   headers={"content-type": "application/json"})
     listed = json.loads(listed["result"]["content"][0]["text"])
@@ -30049,6 +30049,21 @@ def measures():
         and told["tag_t"].get("tags") == {"certified": None} and told["tag_v"].get("tags") == {"deprecated": None} \
         and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
         and (told_s or {}).get("tags") == {"certified": None}
+
+    # 15h2. tags follow the values (Q3): a view's column and a column an INSERT … SELECT filled take the tags of the column
+    # they come from, at both doors, `inherited` with its `source`; a tag the column sets itself wins (tag_v.email's pii)
+    q("CREATE TABLE tag_copy (id BIGINT, e TEXT)")
+    q("INSERT INTO tag_copy SELECT 1, email FROM tag_t")
+    taken = "SELECT object, column_name, tag, value, source FROM pondra.tags WHERE object IN ('tag_v', 'tag_copy') AND inherited ORDER BY object, column_name, tag"
+    taken_rows = q(taken)
+    _, pg_taken_rows = over_pg(taken)
+    info["tags_taken"] = [taken_rows, pg_taken_rows]
+    checks["tags follow the values: a view's and an INSERT … SELECT's columns take the tags of the columns they come from, inherited, with their source, at both doors; a tag a column sets itself wins"] = \
+        taken_rows == [{"object": "tag_copy", "column_name": "e", "tag": "domain", "value": "sales", "source": "tag_t.email"},
+                       {"object": "tag_copy", "column_name": "e", "tag": "pii", "source": "tag_t.email"},
+                       {"object": "tag_v", "column_name": "email", "tag": "domain", "value": "sales", "source": "tag_t.email"},
+                       {"object": "tag_v", "column_name": "region", "tag": "Geo", "value": "country", "source": "tag_t.region"}] \
+        and pg_taken_rows == [{**r, "value": r.get("value")} for r in taken_rows]
 
     # 15i. verified questions (S1-6): ADD QUESTION on a view and a schema at both doors, IF NOT EXISTS keeping the one there;
     # pondra.parts lists each (its words as its comment, its query as its definition) and find finds it by its words; SHOW

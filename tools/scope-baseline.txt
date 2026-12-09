@@ -7,6 +7,7 @@ node branch.rs 3
 node cache.rs 1
 node cli.rs 1
 node cluster.rs 7
+node column_lineage.rs 2  # (column_lineage: a write's sources are the data's, not its asker's, so its query is planned and its table's entry noted as the node, as lineage needs every name)
 node constraints.rs 2
 node dbserver.rs 2
 node ddl.rs 7
