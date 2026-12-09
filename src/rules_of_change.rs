@@ -884,12 +884,15 @@ mod tests {
         }.await.map_err(|e| e.to_string());
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
+        let source = Source { name, meta, upstream, replaced_by, joins, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        // (made reads what it looks up only once `way` keeps the view from each change: a view run again, a keyed one's
+        // wrapped query among them, may read what no plan of its tables holds)
+        let changes = matches!(way(&plan, &source).view, Rule::OnChange | Rule::AddsUp | Rule::Join);
         let looks_up = match &kept {
-            Ok((_, planned, merge)) => crate::views::looks_up_of(lake, None, &sql, planned, &name, merge, can, false, scope).await?.1,
+            Ok((_, planned, merge)) => crate::views::looks_up_of(lake, None, &sql, planned, &source.name, merge, can && changes, false, scope).await?.1,
             Err(_) => vec![],
         };
-        let kept = kept.map(|(k, _, m)| (k, m));
-        Ok((plan, Source { name, meta, upstream, replaced_by, joins, kept }, looks_up))
+        Ok((plan, source, looks_up))
     }
 
     /// `way` picks what `views::made` picks, for each shape of the Nexmark and random_views.py queries, the harness's
