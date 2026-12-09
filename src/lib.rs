@@ -66,6 +66,7 @@ mod div;
 mod interval_text;
 mod letter_case;
 mod radix;
+#[cfg(feature = "spark")]
 mod sparksql;
 use pondra_base::parsed;
 use pondra_base::context;
@@ -307,7 +308,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod txn;
 #[cfg(feature = "lake")] mod returning;
 #[cfg(feature = "lake")] mod with_writes;
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1)
+#[cfg(feature = "wasm-host")] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1, a lean build none)
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
 #[cfg(feature = "lake")] mod past;
@@ -381,6 +382,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod keep_load;
 #[cfg(feature = "lake")] mod write_outside;
 #[cfg(feature = "lake")] mod workspace;
+mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
 
 /// The extensions this build has, in the order the registry adds them (`registry::get`): the host decides, so the
 /// floors below never name one. The node's own settings come first, so an extension's may build on them. A session gets
@@ -412,6 +414,7 @@ pub(crate) fn built_in() -> &'static registry::Built {
         &sharing_client::SHARING,
         #[cfg(feature = "lake")]
         &sso::SSO,
+        #[cfg(feature = "spark")]
         &sparksql::SPARK,
         &engine::ENGINE,
         &pg_functions::POSTGRES,

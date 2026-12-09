@@ -2211,7 +2211,7 @@ def memory():
     levels off at 120–130 MB by the third, and mimalloc fails the memory check. Its own memory is
     RssAnon less what its bounded caches hold (`pondra_hot_bytes`, `pondra_cache_bytes`). And jemalloc
     keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit.
-    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::apart`),
+    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::aside`),
     so that one is made here too, though no query runs, and each keeps to the cap."""
     SECS_RUN = 240  # how long the producers run; the node's memory is sampled every 10 s meanwhile
     lake = new_lake()
@@ -7819,6 +7819,8 @@ $$""")
         smtp.send_message(msg)
     print(f"sent to {len(recipients)}")
 $$""")
+    # (the third node follows the leader's catalog: it is called once it has the procedure, not before)
+    until(lambda: [r["name"] for r in q("SHOW PROCEDURES LIKE 'send_report'", port=A.port + 2)], ["send_report"], 30)
     status, heard, out = told("CALL send_report(DATE '2026-09-27', ['ann@example.com', 'bo@example.com'])", port=A.port + 2, token="r-tok")
     top = q("SELECT user, sum(qty) AS sold FROM orders WHERE id <= 1000 GROUP BY user ORDER BY sold DESC, user LIMIT 3")
     sent = box.mail[-1] if box.mail else ("", [], "")
@@ -13912,6 +13914,10 @@ def row_filters():
                 "append in": as_(dee, '{"id": 43, "region": "eu", "v": 0}\n', path="/append/w?producer=dee-in&seq=1"),
                 # (/insert takes a query's rows as files, unread one by one: a filter on the rows its writer may insert refuses it)
                 "files": as_(dee, "SELECT 44, 'eu', 0", path="/insert/w?job=dee-files"),
+                # (the Iceberg REST commits of files refuse it the same way: a table's, and a transaction's with one table)
+                "rest table": as_(dee, '{"requirements": [], "updates": []}', path="/v1/namespaces/default/tables/w"),
+                "rest transaction": as_(dee, '{"table-changes": [{"identifier": {"namespace": ["default"], "name": "w"}, "requirements": [], "updates": []}]}',
+                                        path="/v1/transactions/commit"),
                 "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
     # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
@@ -13920,12 +13926,12 @@ def row_filters():
     unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
               "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
-    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
+    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing; /insert and the Iceberg REST commits refuse it too"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
         and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and refusal in inserted["load"] \
         and inserted["load in"] == "copied" and str(inserted["append"]).startswith("ERROR 403") and refusal in str(inserted["append"]) \
         and "ERROR" not in str(inserted["append in"]) and inserted["after"] == [1, 3, 5, 10, 11, 12, 41, 43] \
-        and str(inserted["files"]).startswith("ERROR 403") and "lets dee insert some rows only" in str(inserted["files"]) \
+        and all(str(inserted[k]).startswith("ERROR 403") and "lets dee insert some rows only" in str(inserted[k]) for k in ("files", "rest table", "rest transaction")) \
         and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
@@ -19392,7 +19398,8 @@ def begin():
     checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == want_at and py_at == 15
     # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
     # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
-    # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
+    # statement in that session; and a form a hook of the fallback dialect reads from the text's own tokens (`AT (VERSION =>
+    # …)`), there too (E1)
     def stood_in(stmt, session=None):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode(), {"x-pondra-session": session} if session else {})
@@ -19403,10 +19410,10 @@ def begin():
     stood_in("SET search_path = public", pathed)
     trees = {"view": stood_in("SELECT nope FROM e1_accounts"), "path": stood_in("SELECT nope FROM accounts", pathed),
              "path script": stood_in("SELECT 1; SELECT nope FROM accounts", pathed), "path table": stood_in("SELECT 1 FROM nope_t", pathed),
-             "text pass": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
+             "at": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
     stood_info.append(trees)
-    checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
-        "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
+    checks["…and where the door or the front changed it only as a tree (a view, a search path, AT (…) read by a hook), at its name"] = trees == {
+        "view": "8", "path": "8", "path script": "18", "path table": "15", "at": "8"}
     # …and at the Postgres port, as Postgres's P (psycopg's diag.statement_position, psql's caret): the same spots, a
     # statement's counted from the start of the query it came in (the port splits a script itself); none for a query
     # with values bound in (the extended protocol's, which the port still writes into its text: E1)
@@ -19422,10 +19429,10 @@ def begin():
     pg_places = {s: pg_stood(s) for s in places}
     pg_trees = {"view": pg_stood("SELECT nope FROM e1_accounts"), "path": pg_stood("SELECT nope FROM accounts", "SET search_path = public"),
                 "path script": pg_stood("SELECT 1; SELECT nope FROM accounts", "SET search_path = public"),
-                "text pass": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
+                "at": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
     caret = subprocess.run(["psql", f"host=127.0.0.1 port={pga} user=u dbname=lake", "-X", "-c", "SELECT 1; SELECT nope FROM accounts"], capture_output=True, text=True, timeout=60)
     stood_info.append({"pg": pg_places, "pg trees": pg_trees, "psql": caret.stderr[-300:]})
-    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "text pass": None, "bound": None} and \
+    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "at": "8", "bound": None} and \
         "LINE 1: SELECT 1; SELECT nope FROM accounts\n" + " " * 25 + "^" in caret.stderr
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]

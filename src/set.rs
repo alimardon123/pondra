@@ -201,6 +201,7 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String) -> Re
 
 /// The settings the current session set for the installed extension `of` (`SET of.name = …`), by their own names: what its
 /// calls read (`pondra:settings`, `extension::functions`).
+#[cfg(feature = "wasm-host")]
 pub fn of_extension(of: &str) -> Vec<(String, String)> {
     let Some(s) = crate::temp::current() else { return vec![] };
     let prefix = format!("{of}.");
@@ -594,6 +595,9 @@ fn language_named(value: &str) -> Result<String> {
     let languages = crate::languages::get();
     match languages.named(value) {
         Some(l) => Ok(l.name.to_string()),
+        None if !cfg!(feature = "spark") && ["spark", "databricks"].contains(&value.trim().to_ascii_lowercase().as_str()) => {
+            Err(crate::codes::coded("0A000", format!("language {value}: this build leaves out Spark SQL (built without the spark feature)")))
+        }
         None => Err(crate::codes::coded("22023", format!("invalid value for parameter \"language\": \"{value}\" (the languages are {})", languages.listed()))),
     }
 }

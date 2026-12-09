@@ -1,11 +1,11 @@
-//! `t AT (…)` as text (ADR-043): its syntax, the table name `"at:…"` it becomes, reading that name back, and
-//! `RESTORE`'s words. Reading the table as it was is the node's (`past.rs`).
+//! `t AT (…)` (ADR-043): its syntax, read by a hook of the fallback dialect, the table name `"at:…"` it becomes, reading
+//! that name back, and `RESTORE`'s words. Reading the table as it was is the node's (`past.rs`).
 
 use anyhow::{anyhow, bail, ensure, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use datafusion::sql::sqlparser::{ast, keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS}, tokenizer::Token};
+use datafusion::sql::sqlparser::{ast, dialect::Dialect, keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS}, parser::{Parser, ParserError}, tokenizer::Token};
+use pondra_base::dialect::{spliced, Piece, Rest};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 /// What a query asked for: a table, and when.
 #[derive(Serialize, Deserialize)]
@@ -33,165 +33,126 @@ impl Spec {
     pub(crate) fn name(&self) -> Result<String> { Ok(format!("at:{}", B64.encode(serde_json::to_vec(self)?))) }
 }
 
-/// The front's pass of this module (`passes.rs`): `syntax`, triggered by `AS OF` and `=>`.
+/// A statement may read a table as it was: `pondra_at(…)` written, or a tree the fallback dialect read (`read_apart`),
+/// where the hook `at` may have read `t AT (…)` or `AS OF`, with comments or not. The expander's `ctes` and `queries` run
+/// only then (`expander.rs`).
+pub(crate) fn wanted(facts: &crate::front::Facts<'_>) -> bool { facts.sql.contains("pondra_at(") || facts.read_apart }
+
+/// A tree the fallback dialect read holds a `pondra_at(…)` in a FROM (the hook `at`'s), which the text may not say: the
+/// front then expands, so `named` reads it as a table (`front.rs`).
+pub(crate) fn read_at(stmts: &[ast::Statement]) -> bool {
+    struct At;
+    impl ast::Visitor for At {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, t: &ast::TableFactor) -> std::ops::ControlFlow<()> {
+            match t {
+                ast::TableFactor::Table { name, args: Some(_), .. } if crate::text::object(name) == "pondra_at" => std::ops::ControlFlow::Break(()),
+                _ => std::ops::ControlFlow::Continue(()),
+            }
+        }
+    }
+    stmts.iter().any(|s| crate::walk::visit(s, &mut At).is_break())
+}
+
+/// The front's pass of this module (`passes.rs`): `t AT (…)` and other engines' `AS OF`, read by a hook of the fallback
+/// dialect (`at`), triggered by `AS OF` and `=>`.
 pub(crate) fn pass() -> crate::passes::Pass {
-    fn run(sql: &str) -> anyhow::Result<Cow<'_, str>> { Ok(syntax(sql)) }
-    crate::passes::Pass { name: "past_names.syntax", order: 30, words: vec![], marks: vec![&["as", "of"], &["=>"]], run: crate::passes::Run::Text(run) }
+    use crate::passes::{Hook, Parse, Pass, Run};
+    let reads = &[
+        "SELECT * FROM t AT (VERSION => 3)",
+        "SELECT * FROM s.t AT (TIMESTAMP => now() - INTERVAL '1 hour') AS x JOIN u AT (OFFSET => -60) ON x.k = u.k",
+        "SELECT * FROM (SELECT a FROM t) AT (VERSION => 2) q",
+        "SELECT * FROM t VERSION AS OF 3, u FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00'",
+    ];
+    Pass { name: "past_names.at", order: 5, words: vec![], marks: vec![&["as", "of"], &["=>"]], run: Run::Parse(Parse { claims: "at (version =>", reads, hook: Hook::Statement(at) }) }
 }
 
-/// `t AT (VERSION => …)` → `pondra_at(t, version => …) AS t`, and a subquery's `(SELECT …) AT (…)` in a FROM →
-/// `pondra_at((SELECT …), version => …)`, outside strings and comments: the parser takes no `AT` after a table (only
-/// Snowflake's and Databricks' dialects do).
-pub fn syntax(sql: &str) -> Cow<'_, str> {
-    if let Cow::Owned(at) = as_of(sql) {
-        return Cow::Owned(syntax(&at).into_owned());
+/// `t AT (VERSION => …)` read as `pondra_at(t, version => …) AS t`, and a subquery's `(SELECT …) AT (…)` in a FROM as
+/// `pondra_at((SELECT …), version => …)`; and other engines' words for it after a table in a FROM or a JOIN, Delta's and
+/// Spark's `t VERSION AS OF n` and `t TIMESTAMP AS OF '…'`, SQL:2011's and BigQuery's `t FOR SYSTEM_TIME AS OF '…'`, where
+/// what follows is a number, a string, `TIMESTAMP '…'`, a `$variable`, `(an expression)` or a call (`now()`). sqlparser
+/// takes no `AT` after a table (only Snowflake's and Databricks' dialects do), so a hook of the fallback dialect reads them
+/// from the statement's tokens (`dialect::spliced`). `ATTACH shop AS s AT (…)` is its own (`attach_at.rs`).
+fn at(d: &dyn Dialect, p: &mut Parser) -> Option<Result<ast::Statement, ParserError>> {
+    let r = Rest::of(p);
+    if r.is(0, Keyword::ATTACH) {
+        return None;
     }
-    static AT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*(VERSION|TIMESTAMP|OFFSET)\s*=>").expect("a regex"));
-    if !AT.is_match(sql) {
-        return Cow::Borrowed(sql);
-    }
-    let Some(tokens) = crate::text::tokens(sql) else { return Cow::Borrowed(sql) };
-    let solid = tokens.solid();
-    let word = |k: usize| match solid.get(k).map(|t| &t.token) {
-        Some(Token::Word(w)) => Some(w),
-        _ => None,
-    };
-    let is = |k: usize, kw: Keyword| word(k).is_some_and(|w| w.quote_style.is_none() && w.keyword == kw);
-    if is(0, Keyword::ATTACH) {
-        return Cow::Borrowed(sql); // (`ATTACH shop AS shop_nov1 AT (…)` is its own: `attach_at.rs`)
-    }
-    // (the `(` of a subquery in a FROM that the `)` at `k` closes: after FROM, JOIN or a comma, before SELECT or WITH)
-    let opening = |k: usize| {
-        let mut depth = 0;
-        let open = (0..=k).rev().find(|&j| {
-            depth += match solid[j].token {
-                Token::RParen => 1,
-                Token::LParen => -1,
-                _ => 0,
-            };
-            depth == 0
-        })?;
-        let query = is(open + 1, Keyword::SELECT) || is(open + 1, Keyword::WITH);
-        let placed = open >= 1 && (is(open - 1, Keyword::FROM) || is(open - 1, Keyword::JOIN) || matches!(solid[open - 1].token, Token::Comma));
-        (query && placed).then_some(open)
-    };
-    let (mut edits, mut i) = (Vec::<(usize, usize, String)>::new(), 1); // (each a span of `sql` and what takes its place)
-    while i < solid.len() {
-        let when = [Keyword::VERSION, Keyword::TIMESTAMP, Keyword::OFFSET].into_iter().find(|k| is(i + 2, *k));
-        let shaped = is(i, Keyword::AT) && matches!(solid.get(i + 1).map(|t| &t.token), Some(Token::LParen)) && matches!(solid.get(i + 3).map(|t| &t.token), Some(Token::RArrow));
-        let query = match solid[i - 1].token {
-            Token::RParen if shaped => opening(i - 1),
-            _ => None,
-        };
-        let (Some(when), true, true) = (when, shaped, word(i - 1).is_some() || query.is_some()) else {
-            i += 1;
-            continue;
-        };
-        let mut depth = 0;
-        let Some(close) = (i + 1..solid.len()).find(|&k| {
-            depth += match solid[k].token {
-                Token::LParen => 1,
-                Token::RParen => -1,
-                _ => 0,
-            };
-            depth == 0
-        }) else { break };
-        let at = format!("{} => {}", format!("{when:?}").to_lowercase(), &sql[solid[i + 3].end..solid[close].start]);
-        match query {
-            Some(open) => {
-                // (its own `t AT (…)`s, inside it, are edits between these two)
-                edits.push((solid[open].start, solid[open].start, "pondra_at(".into()));
-                edits.push((solid[i - 1].end, solid[close].end, format!(", {at})")));
-            }
-            None => {
-                let mut first = i - 1; // (the table's name: `t`, `s.t`, `lake.s.t`, quoted or not)
-                while first >= 2 && matches!(solid[first - 1].token, Token::Period) && word(first - 2).is_some() {
-                    first -= 2;
-                }
-                let name = &sql[solid[first].start..solid[i - 1].end];
-                let aliased = word(close + 1).is_some_and(|w| w.keyword == Keyword::AS || w.quote_style.is_some() || !RESERVED_FOR_TABLE_ALIAS.contains(&w.keyword));
-                let alias = if aliased { String::new() } else { format!(" AS {}", word(i - 1).expect("a name")) };
-                edits.push((solid[first].start, solid[close].end, format!("pondra_at({name}, {at}){alias}")));
-            }
-        }
-        i = close + 1;
-    }
-    if edits.is_empty() {
-        return Cow::Borrowed(sql);
-    }
-    edits.sort_by_key(|e| e.0);
-    let (mut out, mut copied) = (String::new(), 0);
-    for (from, to, put) in edits {
-        out.push_str(&sql[copied..from]);
-        out.push_str(&put);
-        copied = to;
-    }
-    out.push_str(&sql[copied..]);
-    Cow::Owned(out)
-}
-
-/// Other engines' words for `AT (…)`: Delta's and Spark's `t VERSION AS OF n` and `t TIMESTAMP AS
-/// OF '…'`, and SQL:2011's and BigQuery's `t FOR SYSTEM_TIME AS OF '…'`, after a table in a FROM or
-/// a JOIN. What follows is a number, a string, `TIMESTAMP '…'`, a `$variable`, `(an expression)` or a call (`now()`).
-fn as_of(sql: &str) -> Cow<'_, str> {
-    static AS_OF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(VERSION|TIMESTAMP|SYSTEM_TIME)\s+AS\s+OF\b").expect("a regex"));
-    if !AS_OF.is_match(sql) {
-        return Cow::Borrowed(sql);
-    }
-    let Some(tokens) = crate::text::tokens(sql) else { return Cow::Borrowed(sql) };
-    let solid = tokens.solid();
-    let is = |k: usize, kw: Keyword| matches!(solid.get(k).map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.keyword == kw);
-    let named = |k: usize| matches!(solid.get(k).map(|t| &t.token), Some(Token::Word(_)));
-    let (mut out, mut copied, mut next) = (String::new(), 0, 1);
-    for i in 1..solid.len() {
-        if i < next {
-            continue;
-        }
-        let (when, at) = match () {
-            _ if is(i, Keyword::VERSION) && is(i + 1, Keyword::AS) && is(i + 2, Keyword::OF) => ("VERSION", i + 3),
-            _ if is(i, Keyword::TIMESTAMP) && is(i + 1, Keyword::AS) && is(i + 2, Keyword::OF) => ("TIMESTAMP", i + 3),
-            _ if is(i, Keyword::FOR) && is(i + 1, Keyword::SYSTEM_TIME) && is(i + 2, Keyword::AS) && is(i + 3, Keyword::OF) => ("TIMESTAMP", i + 4),
-            _ => continue,
-        };
-        let mut first = i - 1; // (the table's name, after FROM, JOIN or a comma)
-        while first >= 2 && matches!(solid[first - 1].token, Token::Period) && named(first - 2) {
+    let word = |k: usize| matches!(r.token(k), Token::Word(_));
+    let placed = |k: usize| r.is(k, Keyword::FROM) || r.is(k, Keyword::JOIN) || matches!(r.token(k), Token::Comma);
+    // (the first token of the table's name that ends at `last`: `t`, `s.t`, `lake.s.t`, quoted or not)
+    let first_of = |last: usize| {
+        let mut first = last;
+        while first >= 2 && matches!(r.token(first - 1), Token::Period) && word(first - 2) {
             first -= 2;
         }
-        let after = first.checked_sub(1).is_some_and(|k| is(k, Keyword::FROM) || is(k, Keyword::JOIN) || matches!(solid[k].token, Token::Comma));
-        if !named(i - 1) || !after {
-            continue;
+        first
+    };
+    // (an alias after it: its own, else the table's name's last part, as the table was read)
+    let aliased = |k: usize| matches!(r.token(k), Token::Word(w) if w.keyword == Keyword::AS || w.quote_style.is_some() || !RESERVED_FOR_TABLE_ALIAS.contains(&w.keyword));
+    // (`pondra_at(t` and the moment's pieces: the text's own `=> … )` where it says them, so an error in them points there)
+    let read = |first: usize, last: usize, moment: Vec<Piece>, after: usize| {
+        let mut with = vec![Piece::Text("pondra_at(".into()), Piece::Same(first, last + 1)];
+        with.extend(moment);
+        if !aliased(after) {
+            with.extend([Piece::Text("AS".into()), Piece::Same(last, last + 1)]);
         }
-        let end = match solid.get(at).map(|t| &t.token) {
-            Some(Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_)) => at,
-            Some(Token::Word(_)) if matches!(solid.get(at + 1).map(|t| &t.token), Some(Token::SingleQuotedString(_))) => at + 1, // (TIMESTAMP '…')
-            // (`(an expression)`, or a call: BigQuery's `FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(…)`, `… AS OF now()`)
-            Some(Token::LParen) | Some(Token::Word(_)) if matches!(solid[at].token, Token::LParen) || matches!(solid.get(at + 1).map(|t| &t.token), Some(Token::LParen)) => {
-                let open = if matches!(solid[at].token, Token::LParen) { at } else { at + 1 };
-                let mut depth = 0;
-                match (open..solid.len()).find(|&k| {
-                    depth += match solid[k].token {
-                        Token::LParen => 1,
-                        Token::RParen => -1,
-                        _ => 0,
-                    };
-                    depth == 0
-                }) {
-                    Some(k) => k,
-                    None => continue,
+        with
+    };
+    let mut edits = Vec::new();
+    let mut i = 1;
+    while i < r.len() {
+        let when = [(Keyword::VERSION, "version"), (Keyword::TIMESTAMP, "timestamp"), (Keyword::OFFSET, "offset")].into_iter().find(|(k, _)| r.is(i + 2, *k)).map(|(_, w)| w);
+        let shaped = r.is(i, Keyword::AT) && matches!(r.token(i + 1), Token::LParen) && matches!(r.token(i + 3), Token::RArrow);
+        if let (Some(when), true) = (when, shaped) {
+            // (a subquery in a FROM that the `)` before AT closes: after FROM, JOIN or a comma, its query a SELECT or a WITH)
+            let query = match r.token(i - 1) {
+                Token::RParen => r.open_of(i - 1).filter(|&open| (r.is(open + 1, Keyword::SELECT) || r.is(open + 1, Keyword::WITH)) && open >= 1 && placed(open - 1)),
+                _ => None,
+            };
+            if word(i - 1) || query.is_some() {
+                let Some(close) = r.close_of(i + 1) else { break };
+                let moment = vec![Piece::Text(format!(", {when}")), Piece::Same(i + 3, close + 1)];
+                match query {
+                    Some(open) => {
+                        // (its own tables' `AT (…)`, inside it, are edits between these two)
+                        edits.push(r.splice(open, open, vec![Piece::Text("pondra_at(".into())]));
+                        edits.push(r.splice(i, close + 1, moment));
+                    }
+                    None => {
+                        let first = first_of(i - 1);
+                        edits.push(r.splice(first, close + 1, read(first, i - 1, moment, close + 1)));
+                    }
                 }
+                i = close + 1;
+                continue;
             }
-            _ => continue,
+        }
+        let as_of = match () {
+            _ if r.is(i, Keyword::VERSION) && r.is(i + 1, Keyword::AS) && r.is(i + 2, Keyword::OF) => Some(("version", i + 3)),
+            _ if r.is(i, Keyword::TIMESTAMP) && r.is(i + 1, Keyword::AS) && r.is(i + 2, Keyword::OF) => Some(("timestamp", i + 3)),
+            _ if r.is(i, Keyword::FOR) && r.is(i + 1, Keyword::SYSTEM_TIME) && r.is(i + 2, Keyword::AS) && r.is(i + 3, Keyword::OF) => Some(("timestamp", i + 4)),
+            _ => None,
         };
-        let (start, stop) = (solid[i].start, solid[end].end);
-        let expr = &sql[solid[at].start..stop];
-        out.push_str(&sql[copied..start]);
-        out.push_str(&format!("AT ({when} => {expr})"));
-        (copied, next) = (stop, end + 1);
+        let first = first_of(i - 1);
+        if let (Some((when, at)), true) = (as_of, word(i - 1) && first >= 1 && placed(first - 1)) {
+            let end = match (r.token(at), r.token(at + 1)) {
+                (Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_), _) => Some(at),
+                (Token::Word(_), Token::SingleQuotedString(_)) => Some(at + 1), // (TIMESTAMP '…')
+                (Token::LParen, _) => r.close_of(at),
+                (Token::Word(_), Token::LParen) => r.close_of(at + 1), // (a call: BigQuery's `FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(…)`, `now()`)
+                _ => None,
+            };
+            if let Some(end) = end {
+                let moment = vec![Piece::Text(format!(", {when} =>")), Piece::Same(at, end + 1), Piece::Text(")".into())];
+                edits.push(r.splice(first, end + 1, read(first, i - 1, moment, end + 1)));
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
-    match copied {
-        0 => Cow::Borrowed(sql),
-        _ => Cow::Owned(out + &sql[copied..]),
-    }
+    spliced(d, p, edits)
 }
 
 /// `pondra_at(t, version => …)` in a FROM: the table of `t` as it was, by its own name. Ok(false): not one, or a
@@ -441,7 +402,7 @@ fn queries<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::
         }
     }
     Box::pin(async move {
-        if !facts.sql.contains("pondra_at(") {
+        if !wanted(facts) {
             return Ok(false);
         }
         let mut put = Put(false);
@@ -566,13 +527,54 @@ mod tests {
     use super::*;
 
     /// A subquery read at a moment in a FROM, after FROM, JOIN or a comma, its own tables' AT (…) in it: `pondra_at((…),
-    /// …)`, its alias as written; one anywhere else, as written.
+    /// …)`, its alias as written; one anywhere else is not this hook's. A table's, as `pondra_at(t, …) AS t`, and other
+    /// engines' `AS OF`: each read as the tree generic reads the text the old text pass wrote.
     #[test]
     fn a_subquerys_at_is_its_first_argument() {
-        assert_eq!(syntax("SELECT * FROM (SELECT a FROM t AT (VERSION => 1)) AT (VERSION => 2) x"), "SELECT * FROM pondra_at((SELECT a FROM pondra_at(t, version =>  1) AS t), version =>  2) x");
-        assert_eq!(syntax("SELECT * FROM a JOIN (WITH w AS (SELECT 1 AS id) SELECT id FROM w) AT (TIMESTAMP => now()) AS q ON true, (SELECT 1) AT (OFFSET => -5)"), "SELECT * FROM a JOIN pondra_at((WITH w AS (SELECT 1 AS id) SELECT id FROM w), timestamp =>  now()) AS q ON true, pondra_at((SELECT 1), offset =>  -5)");
-        for sql in ["SELECT * FROM t WHERE id IN (SELECT id FROM u) AT (VERSION => 1)", "SELECT * FROM (a JOIN b ON true) AT (VERSION => 1)"] {
-            assert_eq!(syntax(sql), sql);
+        let generic = |sql: &str| datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql);
+        for (sql, wrote) in [
+            ("SELECT * FROM (SELECT a FROM t AT (VERSION => 1)) AT (VERSION => 2) x", "SELECT * FROM pondra_at((SELECT a FROM pondra_at(t, version => 1) AS t), version => 2) x"),
+            ("SELECT * FROM a JOIN (WITH w AS (SELECT 1 AS id) SELECT id FROM w) AT (TIMESTAMP => now()) AS q ON true, (SELECT 1) AT (OFFSET => -5)", "SELECT * FROM a JOIN pondra_at((WITH w AS (SELECT 1 AS id) SELECT id FROM w), timestamp => now()) AS q ON true, pondra_at((SELECT 1), offset => -5)"),
+            ("SELECT * FROM lake.s.\"T\" AT (VERSION => $v) WHERE k = 1", "SELECT * FROM pondra_at(lake.s.\"T\", version => $v) AS \"T\" WHERE k = 1"),
+            ("SELECT * FROM t at (offset => -60) AS old JOIN t ON old.k = t.k", "SELECT * FROM pondra_at(t, offset => -60) AS old JOIN t ON old.k = t.k"),
+            ("SELECT * FROM t VERSION AS OF 3", "SELECT * FROM pondra_at(t, version => 3) AS t"),
+            ("SELECT * FROM s.t TIMESTAMP AS OF TIMESTAMP '2026-12-01' u, w FOR SYSTEM_TIME AS OF now()", "SELECT * FROM pondra_at(s.t, timestamp => TIMESTAMP '2026-12-01') u, pondra_at(w, timestamp => now()) AS w"),
+            ("SELECT * FROM a JOIN b FOR SYSTEM_TIME AS OF (now() - INTERVAL '1 day') ON a.k = b.k", "SELECT * FROM a JOIN pondra_at(b, timestamp => (now() - INTERVAL '1 day')) AS b ON a.k = b.k"),
+        ] {
+            assert_eq!(crate::parsed::read(sql), generic(wrote), "{sql}");
+        }
+        for sql in ["SELECT * FROM t WHERE id IN (SELECT id FROM u) AT (VERSION => 1)", "SELECT * FROM (a JOIN b ON true) AT (VERSION => 1)", "ATTACH shop AS s AT (VERSION => 3)"] {
+            assert!(!crate::dialect::parse(sql).1.contains(&"past_names.at"), "{sql}");
+        }
+        // (the text's own `=> … )` kept: an error in them points into the text, at its `=>` (sqlparser reads a named argument
+        // that fails as an unnamed one, which ends before `=>`), not at the table's name
+        for (sql, at) in [("SELECT * FROM t AT (VERSION => 1 +)", "Line: 1, Column: 29"), ("SELECT * FROM (SELECT 1) AT (VERSION => 1 +) q", "Line: 1, Column: 38")] {
+            let (read, used) = crate::dialect::parse(sql);
+            assert!(used.contains(&"past_names.at") && read.as_ref().is_err_and(|e| e.to_string().contains(at)), "{sql}: {read:?}");
+        }
+    }
+
+    /// Wherever the hook `at` reads a statement, comments between its words too, the gate of `ctes` and `queries` holds
+    /// (the text says `pondra_at(` or generic refuses it), the tree says `pondra_at` (`read_at`, so the front expands),
+    /// and the pass's trigger fired, so the front parses it at all.
+    #[test]
+    fn where_the_hook_reads_the_gate_holds() {
+        for sql in [
+            "SELECT * FROM t AT (VERSION => 3)",
+            "SELECT * FROM t AT /*x*/ (VERSION => 3)",
+            "SELECT * FROM t AT ( /* v */ VERSION -- one\n => 3)",
+            "WITH c AS (SELECT 1 AS x) SELECT * FROM c AT /*x*/ (VERSION => 3)",
+            "SELECT * FROM t /*c*/ VERSION AS OF 3",
+            "SELECT * FROM t VERSION /*c*/ AS -- c\n OF 3",
+            "SELECT * FROM t FOR /**/ SYSTEM_TIME AS /* /* nested */ */ OF now()",
+            "SELECT * FROM (SELECT 1) /*q*/ AT (OFFSET => -5)",
+        ] {
+            let (read, used) = crate::dialect::parse(sql);
+            assert!(used.contains(&"past_names.at"), "{sql}");
+            assert!(sql.contains("pondra_at(") || crate::parsed::refuses(sql), "{sql}");
+            assert!(read_at(&read.unwrap()), "{sql}");
+            let mut wants = crate::passes::get().wants(sql);
+            assert!(wants.any().unwrap(), "{sql}: the trigger fires");
         }
     }
 

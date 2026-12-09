@@ -399,6 +399,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     datafusion_functions_json::register_all(&mut ctx).expect("JSON functions register"); // json_get(…), ->, ->>
     ctx.register_udf(JSON_TEXT.as_ref().clone()); // pondra_json_text(x): a union (json_get's answer) as its text
     crate::asof::register(&ctx); // (ASOF JOIN's marker)
+    crate::window_exclude::register(&ctx); // (a window frame's EXCLUDE: its marker, pondra_excluding)
     crate::diff_steps::register(&ctx); // pondra_diff_steps_counted(id): a pondra.diff_steps call's counts, counted as its plan runs
     crate::fsum::register(&ctx); // sum(DOUBLE): the same answer in any order
     crate::fvar::register(&ctx); // var, stddev (and avg, below) over DOUBLE: the same answer in any order
