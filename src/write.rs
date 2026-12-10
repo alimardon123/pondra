@@ -602,14 +602,14 @@ fn expect_in(d: &mut crate::ddl::Ddl, key: &str, value: &str) -> bool {
 fn view_sql(v: &ast::CreateView) -> String {
     let names: Vec<ast::Ident> = v.columns.iter().map(|c| c.name.clone()).collect();
     if names.is_empty() {
-        return v.query.to_string();
+        return crate::text::print(&*v.query);
     }
     let mut q = (*v.query).clone();
     if renamed(&mut q.body, &names) {
-        return q.to_string();
+        return crate::text::print(&q);
     }
     let names = names.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-    format!("SELECT * FROM ({}) AS pondra_view ({names})", v.query)
+    format!("SELECT * FROM ({}) AS pondra_view ({names})", crate::text::print(&*v.query))
 }
 
 /// A query's outputs renamed in place (a set operation's are its first branch's), if each is one.
@@ -636,10 +636,10 @@ fn renamed(body: &mut ast::SetExpr, names: &[ast::Ident]) -> bool {
 pub fn partition_text(e: &ast::Expr) -> String {
     let column = |e: &ast::Expr| match e {
         ast::Expr::Identifier(i) => ident(i),
-        e => e.to_string(),
+        e => crate::text::print(e),
     };
     let ast::Expr::Function(f) = e else { return column(e) };
-    let ast::FunctionArguments::List(l) = &f.args else { return e.to_string() };
+    let ast::FunctionArguments::List(l) = &f.args else { return crate::text::print(e) };
     let args: Vec<&ast::Expr> = l.args.iter().filter_map(|a| match a {
         ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
         _ => None,
@@ -647,9 +647,9 @@ pub fn partition_text(e: &ast::Expr) -> String {
     let name = object(&f.name);
     let (unit, col) = match (name.as_str(), &args[..]) {
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a @ ast::Expr::Value(_), b]) => (option_text(a), *b),
-        ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (b.to_string(), *a),
+        ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (crate::text::print(*b), *a),
         (_, [a]) => (name.clone(), *a),
-        _ => return e.to_string(),
+        _ => return crate::text::print(e),
     };
     let unit = unit.to_lowercase();
     format!("{}({})", match unit.trim_end_matches('s') { "date" => "day", u => u }, column(col))
@@ -661,7 +661,7 @@ pub fn cluster_names(e: &ast::Expr) -> Vec<String> {
         ast::Expr::Tuple(t) => t.iter().flat_map(cluster_names).collect(),
         ast::Expr::Nested(e) => cluster_names(e),
         ast::Expr::Identifier(i) => vec![ident(i)],
-        e => vec![e.to_string()],
+        e => vec![crate::text::print(e)],
     }
 }
 
@@ -683,7 +683,7 @@ const ON_THE_GRANT: &str = "a filter on rows is kept on the grant here: GRANT SE
 pub fn parse(sql: &str) -> Option<Stmt> {
     use datafusion::sql::sqlparser::parser::Parser;
     use crate::ddl::{Change, Ddl};
-    let where_ = |e: &Option<ast::Expr>| e.as_ref().map(|e| e.to_string());
+    let where_ = |e: &Option<ast::Expr>| e.as_ref().map(crate::text::print);
     let alter = |a: &ast::AlterTable, c: &ast::Ident, change: Change| Stmt::Ddl(vec![Ddl::AlterColumn { table: object(&a.name), column: ident(c), change }]);
     let relation = |r: &ast::TableFactor| match r {
         ast::TableFactor::Table { name, .. } => Some(object(name)),
@@ -888,7 +888,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 (ast::SqliteOnConflict::Replace, None) => Some((vec![], None)), // (an empty SET: every column the rows give, `Upsert::merge`)
                 (other, None) => return Some(Stmt::Invalid(format!("INSERT {other}: Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …"))),
             };
-            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: q.to_string(), on: vec![], update };
+            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on: vec![], update };
             Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
         }
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, on: Some(on), .. }) => match on {
@@ -901,23 +901,23 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 let update = match oc.action {
                     ast::OnConflictAction::DoNothing => None,
                     ast::OnConflictAction::DoUpdate(u) => Some((u.assignments.iter().map(|a| match &a.target {
-                        ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, a.value.to_string())),
+                        ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, crate::text::print(&a.value))),
                         _ => None,
-                    }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| w.to_string()))),
+                    }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| crate::text::print(&w)))),
                 };
-                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: q.to_string(), on, update };
+                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on, update };
                 Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
             }
             _ => Stmt::Invalid("ON DUPLICATE KEY UPDATE is MySQL's: write INSERT … ON CONFLICT (…) DO UPDATE SET …, or MERGE".into()),
         },
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(mut q), columns, .. }) => match (distinct_names(&mut q), columns.is_empty()).1 {
-            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], q.to_string()),
-            true => Stmt::Insert(object(&t), q.to_string()),
-            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), q.to_string()),
+            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], crate::text::print(&*q)),
+            true => Stmt::Insert(object(&t), crate::text::print(&*q)),
+            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), crate::text::print(&*q)),
         },
         Statement::Update(u) if u.from.is_some() => {
             let (Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)), true) = (&u.from, u.table.joins.is_empty()) else { return None };
-            let set = u.assignments.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+            let set = u.assignments.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
             match one(f, "UPDATE … FROM") {
                 Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&u.table.relation, &src, u.selection.as_ref(), &format!("UPDATE SET {set}"), false, text)?)),
                 Err(e) => e,
@@ -925,7 +925,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         Statement::Update(u) => {
             let set = u.assignments.iter().filter_map(|a| match &a.target {
-                ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, a.value.to_string())),
+                ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, crate::text::print(&a.value))),
                 _ => None,
             });
             Stmt::Update(relation(&u.table.relation)?, set.collect(), where_(&u.selection))
@@ -949,7 +949,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDataType { data_type, .. } }] => alter(&a, c, Change::Type(data_type.to_string())),
             // (defaults and NOT NULL: `defaults.rs`; `SET DEFAULT NULL` is no default, as `DEFAULT NULL` in ADD COLUMN)
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] if crate::defaults::is_null(value) => alter(&a, c, Change::Default(None)),
-            [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] => alter(&a, c, Change::Default(Some(value.to_string()))),
+            [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] => alter(&a, c, Change::Default(Some(crate::text::print(value)))),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::DropDefault }] => alter(&a, c, Change::Default(None)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetNotNull }] => alter(&a, c, Change::NotNull(true)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::DropNotNull }] => alter(&a, c, Change::NotNull(false)),
@@ -1052,7 +1052,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             // `SELECT … INTO t FROM …`: CREATE TABLE t AS SELECT … FROM …
             let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
             let into = s.into.take()?;
-            return parse(&format!("CREATE {}TABLE {} AS {q}", if into.temporary { "TEMP " } else { "" }, into.name));
+            return parse(&format!("CREATE {}TABLE {} AS {}", if into.temporary { "TEMP " } else { "" }, into.name, crate::text::print(&*q)));
         }
         Statement::CreateMacro { or_replace, temporary: true, name, args, definition } => Stmt::TempRoutine(object(&name), Box::new(crate::routines::of_macro(&args, &definition)), or_replace, false), // (the session's: `temp.rs`)
         Statement::CreateMacro { or_replace, name, args, definition, .. } => Stmt::Ddl(vec![Ddl::CreateRoutine { name: object(&name), routine: crate::routines::of_macro(&args, &definition), replace: or_replace }]),
@@ -1138,7 +1138,7 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
             crate::engine::sql(&session_for(from, &sql, "", None, scope).await?, &sql).await?.schema().fields().iter().cloned().collect::<Vec<_>>()
         }
         (None, Some(q)) => {
-            let sql = q.to_string();
+            let sql = crate::text::print(&**q);
             let ctx = session_for(from, &sql, "", None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             let df = crate::engine::sql(&ctx, &sql).await?;
@@ -2340,7 +2340,7 @@ where
 {
     // (a leader alone writes a plain table with its files, `in_one_commit`: the commit number its rows are stamped with is
     // reserved while the query's columns are worked out, a commit off the statement's path)
-    let alone = alone.zip(c.query.as_ref()).filter(|((app, _), q)| writes_alone(app, &q.to_string()) && plain(c)).map(|((app, by), q)| (app, by, q.to_string()));
+    let alone = alone.zip(c.query.as_ref()).filter(|((app, _), q)| writes_alone(app, &crate::text::print(&**q)) && plain(c)).map(|((app, by), q)| (app, by, crate::text::print(&**q)));
     let (spec, reserved) = futures::future::join(spec_planned(c, lake, files, scope), async {
         match &alone {
             Some((app, ..)) => Some(app.to().reserve().await),
@@ -2365,7 +2365,7 @@ where
     }
     armed(name);
     let Some(q) = &c.query else { return defined };
-    let out = run(Stmt::Insert(name.to_string(), q.to_string())).await;
+    let out = run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await;
     if out.is_err() {
         undo_made(run, name, job).await;
     }

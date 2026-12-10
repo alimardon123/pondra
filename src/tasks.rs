@@ -149,7 +149,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                     Ok(crate::runs::Did::of(&ack, rows_out))
                 })
                 .await;
-                crate::runs::ran(app, how, &name, &job, began, peak.max(shaped_peak), &out);
+                crate::runs::ran(app, how, &name, &job, began, peak.max(shaped_peak), &out, None);
                 out.map(|_| ()) // (output, its checks' findings and progress in one commit; a run whose rows a check refuses fails alone, as before)
             });
         }
