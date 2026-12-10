@@ -438,7 +438,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
         let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
-        let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await?;
+        let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await?;
         return Ok(Did::of(&ack, n));
     }
     use datafusion::prelude::{ident, lit};
@@ -449,7 +449,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
     let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
-    let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await?;
+    let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await?;
     Ok(Did::of(&ack, n))
 }
 
@@ -465,7 +465,7 @@ fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&Scalar
     };
     let back = (h.size_secs - h.slide_secs) as i64 * 1_000_000; // (from a window's start to its last pane)
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-    let (w, e) = (q(&o.column), q(&h.end));
+    let w = q(&o.column);
     let offsets = (0..h.size_secs / h.slide_secs).map(|i| format!("(INTERVAL '{} seconds')", i * h.slide_secs)).collect::<Vec<_>>().join(", ");
     let cols = meta.columns().filter(|(c, _)| *c != "_deleted").map(|(c, _)| match (meta.key.iter().any(|k| k == c), meta.merge.get(c).map(String::as_str)) {
         (true, _) if *c == o.column || *c == h.end => format!("{0} - __o AS {0}", q(c)),

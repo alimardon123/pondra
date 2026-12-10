@@ -243,7 +243,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(made_marked("pondra_json", cast_sig(), "json", |a, _| cast_each(a, json_text)));
     ctx.register_udf(made_marked("pondra_jsonb", cast_sig(), "jsonb", |a, _| cast_each(a, crate::pg_json_make::jsonb_text)));
     ctx.register_udf(made("pg_typeof", Signature::any(1, Volatility::Immutable), |a, n| {
-        let name = crate::pg_oids::type_of(a[0].data_type());
+        let name = crate::type_names::type_of(a[0].data_type());
         Ok(std::sync::Arc::new(datafusion::arrow::array::StringArray::from_iter_values((0..n).map(|_| name.clone()))))
     }));
 }

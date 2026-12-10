@@ -708,9 +708,9 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
                 // its first batches would be taken for the old epoch's and acknowledged unwritten.
                 let (base, count) = (b.base_seq as u64, b.recs.len() as u64);
                 let id = if b.epoch == 0 { b.producer_id.to_string() } else { format!("{}/{}", b.producer_id, b.epoch) };
-                Src { producer: format!("kafka:{id}:{table}"), seq: base + count, prev: Some(base), door: false }
+                Src { producer: format!("kafka:{id}:{table}"), seq: base + count, prev: Some(base), door: false, for_table: None }
             }
-            false => Src { producer: String::new(), seq: 0, prev: None, door: false }, // at-least-once, as in Kafka
+            false => Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None }, // at-least-once, as in Kafka
         };
         // (NOT NULL, a CHECK, a held form: said as a bad record, which a producer doesn't retry; a UNIQUE's duplicate is the leader's to find, and `failed` says it the same way)
         match writer.put(crate::rules::Rows::Named(batch, left_out), src).await {
@@ -1966,7 +1966,7 @@ async fn offset_commit(app: &App, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
             let code = match (&meta, error) {
                 (_, e) if e != 0 => e,
                 (Some(meta), _) if index == 0 && offset >= 0 => {
-                    let src = Src { producer: offsets_key(&group, &name), seq: offset as u64 + 1, prev: None, door: false };
+                    let src = Src { producer: offsets_key(&group, &name), seq: offset as u64 + 1, prev: None, door: false, for_table: None };
                     match app.log()?.append(name.clone(), src, RecordBatch::new_empty(schema(&meta.logical_columns())?)).await {
                         Ok(_) => 0,
                         Err(e) => {

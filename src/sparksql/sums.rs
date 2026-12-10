@@ -7,7 +7,7 @@ use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::type_coercion::functions::fields_with_aggregate_udf;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Expr, GroupsAccumulator, Operator, ReversedUDAF, SetMonotonicity, Signature, StatisticsArgs, Volatility};
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ impl AggregateUDFImpl for NullSum {
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         let fields = Self::doubled(types).into_iter().map(|t| Arc::new(Field::new("", t, true))).collect::<Vec<FieldRef>>();
-        Ok(fields_with_aggregate_udf(&fields, &self.sum)?.iter().map(|f| f.data_type().clone()).collect())
+        Ok(fields_with_udf(&fields, &self.sum)?.iter().map(|f| f.data_type().clone()).collect())
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         self.sum.inner().return_type(&Self::doubled(types))

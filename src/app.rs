@@ -236,23 +236,24 @@ impl App {
     /// Run a query for `scope` (its asker's: `routines::Who`): across the cluster when the tables are big (`spread`: "1"
     /// always, "0" never).
     pub async fn query(&self, query: &str, spread: Option<&str>, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
-        match self.query_as(&crate::sys::planned(query)?, spread, false, scope).await {
+        match self.query_as(&crate::sys::planned(query)?, None, spread, false, scope).await {
             // (`*` left as it is when `sys::hide`'s EXCLUDE names a column its table lacks: a
             // stored view's, say)
-            Err(e) if crate::query::handed().is_none() && excluded(query, &format!("{e:#}")) => self.query_as(&crate::asof::as_of(query)?, spread, false, scope).await, // (an answer half sent is never run again)
+            Err(e) if crate::query::handed().is_none() && excluded(query, &format!("{e:#}")) => self.query_as(&crate::asof::as_of(query)?, None, spread, false, scope).await, // (an answer half sent is never run again)
             r => r,
         }
     }
 
-    /// Run a query as rewritten (`sys::planned`: ASOF JOIN as DataFusion can plan it); `files`:
-    /// it may read files on this machine (`owner`). Its work — over 100 KB of it, planning and
-    /// running a query — is made on the heap, here: a caller waiting for it holds a pointer, so
+    /// Run a query as rewritten (`sys::planned`: ASOF JOIN as DataFusion can plan it), planned from `tree`, its parse,
+    /// where its caller has one (`sys::planned_front`'s, for the door whose SQL may read files here:
+    /// `statement::run_once`); `files`: it may read files on this machine (`owner`). Its work — over 100 KB of it,
+    /// planning and running a query — is made on the heap, here: a caller waiting for it holds a pointer, so
     /// procedures calling procedures 16 deep don't run out of stack.
     #[inline(never)]
-    pub fn query_as<'a>(&'a self, query: &'a str, spread: Option<&'a str>, files: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<RecordBatch>>> {
+    pub fn query_as<'a>(&'a self, query: &'a str, tree: Option<&'a crate::context::Parsed>, spread: Option<&'a str>, files: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<RecordBatch>>> {
         Box::pin(async move {
             // (every door: files listed once a statement; a plan's spot is one in `query`, which a script's door may say: E1)
-            crate::ext::listing(self.query_listed(query, None, &[], spread, files, scope)).await.map_err(|e| spot_within(e, query))
+            crate::ext::listing(self.query_listed(query, tree, &[], spread, files, scope)).await.map_err(|e| spot_within(e, query))
         })
     }
 
@@ -303,17 +304,9 @@ impl App {
             let over = if spread == Some("0") || !params.is_empty() || self.here_only_for(spread_sql, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
             // (boxed, and only with nodes to spread over: its future is 300 KB, which every query on one node carried)
             let spread_out = match over.live > 1 {
-                true => {
-                    // (its own share and the log tail are planned here from its text (`spmd::plan`): its tree kept as that
-                    // text's parse, so neither parses it again; an EXPLAIN ANALYZE's spreads its query, another text)
-                    // (copied only when the text has none kept yet: a tree the front kept as this very text's is found as it is)
-                    if let (Some(Ok(stmts)), None) = (tree.map(|t| &**t), &analyzed) {
-                        if crate::parsed::already(query).is_none() {
-                            crate::parsed::keep(query, stmts.clone());
-                        }
-                    }
-                    Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, spread == Some("1"), analyzed.is_some(), scope)).await
-                }
+                // (the parse goes along for the parts planned here (`spmd::Slice::tree`); an EXPLAIN ANALYZE spreads
+                // its query, another text, parsed where it is planned)
+                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, tree.filter(|_| analyzed.is_none()), spread == Some("1"), analyzed.is_some(), scope)).await,
                 false => Ok(None),
             };
             match spread_out {
