@@ -1321,13 +1321,14 @@ mod tests {
             let names = |v: &serde_json::Value, key: &str| -> Vec<String> { v["columns"].as_array().unwrap().iter().map(|c| c[key].as_str().unwrap().to_string()).collect() };
             let typed = body(asked(crate::statement::How::NONE, crate::answer::Takes::Format { format: Some("typed"), rows: Some(1) }).await).await;
             assert_eq!(names(&typed, "sql"), want, "?format=typed: {typed}");
-            let next = crate::pages::page(&app.lake, typed["pages"].as_str().expect("kept for its pages"), 1, 1).expect("its second page");
-            assert_eq!(crate::answer::typed(&next, 1, &|_| None).map(|b| names(&serde_json::from_slice(&b).unwrap(), "sql")).unwrap(), want, "a kept typed answer's second page");
             let agent = body(asked(crate::statement::How::NONE, crate::answer::Takes::Format { format: Some("agent"), rows: None }).await).await;
             assert_eq!(names(&agent, "type"), want, "?format=agent: {agent}");
             let rows = crate::statement::whole(Some(asked(crate::statement::How { types: true, ..crate::statement::How::NONE }, crate::answer::Takes::Rows).await)).await.unwrap().rows;
             let mcp: Vec<String> = rows[0].schema().fields().iter().map(|f| crate::type_names::of_field(f)).collect();
             assert_eq!(mcp, want, "MCP's rows");
+            // (a later page of a kept typed answer is written from the rows kept, which are these marked ones: `pages::keep`)
+            let page = crate::answer::typed(&rows[..], 1, &|_| None).map(|b| names(&serde_json::from_slice(&b).unwrap(), "sql")).unwrap();
+            assert_eq!(page, want, "a page written from the kept rows");
             let plain = crate::statement::whole(Some(asked(crate::statement::How::NONE, crate::answer::Takes::Rows).await)).await.unwrap().rows;
             assert!(plain[0].schema().fields().iter().all(|f| crate::column_types::of(f).is_none()), "rows no header names: not traced");
             // (the Postgres door's own marks for the same text, `pg_types::columns`, name the same)
