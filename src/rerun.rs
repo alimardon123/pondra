@@ -1646,7 +1646,9 @@ fn read_batch(s: &str) -> Result<RecordBatch> {
 /// A by-key run whose touched keys are at least this many splits by key range over the members that work runs
 /// (`split`): under it nothing changes, the run is worked out whole on the member that took it. `PONDRA_SPLIT_KEYS` (a
 /// test setting) sets another line.
-pub(crate) const SPLIT_KEYS: usize = 50_000;
+/// Off (out of reach) until a measure shows a gain: on 3 nodes on one box, a 200,000-key run took 0.71 s split against
+/// 0.57 s whole (12-10, #1584).
+pub(crate) const SPLIT_KEYS: usize = usize::MAX;
 
 fn split_line() -> usize { crate::env::parse::<usize>("PONDRA_SPLIT_KEYS").unwrap_or(SPLIT_KEYS) }
 
