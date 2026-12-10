@@ -763,7 +763,8 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                     drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
                     return Err(e);
                 }
-                return Ok(j!({"view": name, "feed": true}));
+                let way = crate::explain_view::notice(&name, None); // (how it is kept, in EXPLAIN's words for a topic's view, M17)
+                return Ok(j!({"view": name, "feed": true, "notice": way}));
             }
             crate::views::followable(&sql)?;
             crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key, as a view's: ADR-065 §3)
@@ -781,11 +782,20 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
                 return Err(e);
             }
-            let mut out = j!({"view": name, "materialized": true});
+            // (how it is kept and why, in EXPLAIN's words, M17: an EMIT FINAL view's entry is its open groups')
+            let view = match lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await? {
+                Some(v) => Some(v),
+                None => lake.cat.get::<crate::views::View>(&crate::views::view_key(&crate::once::open(&name))).await?,
+            };
+            let mut notes: Vec<String> = view.iter().map(|v| crate::explain_view::notice(&name, Some(v))).collect();
             if let Some(n) = lake.cat.get::<TableMeta>(&table_key(&name)).await?.and_then(|m| crate::outside::left_out(&name, &m)) {
-                out["notice"] = n.into();
+                notes.push(n);
             } else if unwritten {
-                out["notice"] = crate::authored::UNKEPT.into();
+                notes.push(crate::authored::UNKEPT.into());
+            }
+            let mut out = j!({"view": name, "materialized": true});
+            if !notes.is_empty() {
+                out["notice"] = notes.join("; ").into(); // (one notice: `write::told` says it at the door)
             }
             Ok(out)
         }
@@ -3823,12 +3833,15 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     }
     crate::about::said_fits(lake, name, m.clone(), said).await?; // (what its outputs say, asked before its columns move: 12-09 audit H1)
     let first = order.iter().enumerate().find(|(i, &p)| *i != p).map_or(names[0].clone(), |(i, _)| now[i].0.clone());
+    let way = crate::explain_view::notice(name, Some(&v)); // (how it is kept, as CREATE says it: its query and steps are the same, M17)
     // (made again, it is its statement's text that is kept, or none: not its old one moved)
     let (notice, readers) = reorder_materialized(lake, name, v, m, &was, &order, written, &first, Some(text.unwrap_or_default())).await?;
     let mut out = j!({"view": name, "materialized": true, "rows": "kept, its columns in the new order"});
-    if let Some(n) = notice {
-        out["notice"] = n.into();
+    out["notice"] = match notice {
+        Some(n) => format!("{way}; {n}"),
+        None => way,
     }
+    .into();
     if !readers.is_empty() {
         out["readers"] = j!(readers);
     }

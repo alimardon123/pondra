@@ -193,7 +193,8 @@ ann   cart      3
 A row that comes out the same stays as it is, so the view's [change feed](/pondra/guides/change-rows/)
 shows only what moved. `pondra.flows` says how each view is kept (`refresh`: `incremental`,
 `by key` or `full`), why (`reason`), and which tables it follows. Pondra picks the way from the query, and
-[`EXPLAIN CREATE MATERIALIZED VIEW`](#see-how-it-would-be-kept) says which before the view is made.
+[`EXPLAIN CREATE MATERIALIZED VIEW`](#see-how-it-would-be-kept) says which before the view is made, and
+`CREATE` says it again in a notice, in the same words.
 `WITH (refresh = '…')`, which asked for one, is retired and refused (`0A000`); a view made with it keeps its way, and
 `SHOW CREATE` gives it without the option.
 

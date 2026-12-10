@@ -790,6 +790,10 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
     }
 }
 
+/// The test `pondra init` writes: each materialized view that runs its whole query again as its tables change fails it,
+/// by name and why; one on a SCHEDULE or AFTER a task runs when that says, and is left out (M17).
+const KEPT_TEST: (&str, &str) = ("views_kept_from_the_change.sql", "-- Fails on each materialized view that runs its whole query again as its tables change, rather than being kept from each change, naming it and why (pondra.flows). One on a SCHEDULE or AFTER a task runs when that says, so it is left out. To allow one that has to run whole, delete this file.\nSELECT name, reason FROM pondra.flows WHERE refresh = 'full' AND moves IS NULL\n");
+
 fn init(dir: &str, name: Option<String>) -> Result<String> {
     let dir = Path::new(dir);
     ensure!(!dir.join("pondra.toml").exists(), "{} is a project already (pondra.toml)", dir.display());
@@ -807,6 +811,10 @@ fn init(dir: &str, name: Option<String>) -> Result<String> {
             std::fs::write(readme, keep)?;
         }
     }
+    let kept = dir.join("tests").join(KEPT_TEST.0);
+    if !kept.exists() {
+        std::fs::write(kept, KEPT_TEST.1)?;
+    }
     // (`pondra apply local` makes this machine's database in lake/: rows, never the project's files)
     let ignore = dir.join(".gitignore");
     let had = std::fs::read_to_string(&ignore).unwrap_or_default();
@@ -814,7 +822,7 @@ fn init(dir: &str, name: Option<String>) -> Result<String> {
         let gap = if had.is_empty() || had.ends_with('\n') { "" } else { "\n" };
         std::fs::write(&ignore, format!("{had}{gap}/lake/\n"))?;
     }
-    Ok(format!("a project in {}: pondra.toml, objects/, migrations/, seeds/, tests/, .gitignore\n", dir.display()))
+    Ok(format!("a project in {}: pondra.toml, objects/, migrations/, seeds/, tests/{}, .gitignore\n", dir.display(), KEPT_TEST.0))
 }
 
 // ---------------------------------------------------------------- branches
@@ -1407,6 +1415,19 @@ mod tests {
         assert!(on_main.contains("pondra apply prod") && on_main.contains("declares dev, prod"), "{on_main}");
         git_do(&dir, &["switch", "-q", "-c", "add-discounts"]).unwrap();
         assert_eq!(env_of(&at(Some("https://x.acme.com/db/prod")), &t, &dir).unwrap(), "add_discounts");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M17c: pondra init writes the test that fails on a view that runs whole (one comment line, then its query), and
+    /// its answer names it.
+    #[test]
+    fn init_writes_the_test_of_how_views_are_kept() {
+        let dir = std::env::temp_dir().join(format!("pondra-init-{}", uuid::Uuid::new_v4().simple()));
+        let said = init(dir.to_str().unwrap(), Some("shop".into())).unwrap();
+        assert!(said.contains(&format!("tests/{}", KEPT_TEST.0)), "{said}");
+        let test = std::fs::read_to_string(dir.join("tests").join(KEPT_TEST.0)).unwrap();
+        assert!(test.starts_with("-- ") && test.contains("delete this file") && test.ends_with("SELECT name, reason FROM pondra.flows WHERE refresh = 'full' AND moves IS NULL\n"), "{test}");
+        assert_eq!(test.lines().count(), 2, "one comment line, then its query");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
