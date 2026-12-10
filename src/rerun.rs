@@ -1523,7 +1523,7 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     if unfollow(&src).is_some() {
         return Ok(None);
     }
-    let (rows, gone) = change(lake, &v.source, done, now).await?;
+    let (rows, gone) = crate::jobs::change(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?;
     if let Some(g) = gone {
         if g.count().await? > 0 {
             return Ok(None); // (a row deleted or replaced: the next one up is in the table alone)
@@ -1934,7 +1934,7 @@ async fn touched_in(lake: &Lake, v: &View, done: u64, now: u64, spanned: bool) -
         for (t, cols) in tables {
             let name = scanned(&t).and_then(|t| named(t, joins)).context("its windows join a table the view doesn't follow")?;
             let k = cols.iter().zip(&by).enumerate().map(|(i, (c, k))| Ok(cast(ident(&c.name), input.schema().qualified_field_from_column(k)?.1.data_type().clone()).alias(format!("__k{i}"))));
-            let k = changed(lake, name, done, now).await?.select(k.collect::<Result<Vec<_>>>()?)?;
+            let k = crate::jobs::changed(lake, &crate::jobs::Input::commits(name, done, now)).await?.select(k.collect::<Result<Vec<_>>>()?)?;
             keys = Some(match keys {
                 Some(all) => all.union(k)?,
                 None => k,
@@ -1946,7 +1946,7 @@ async fn touched_in(lake: &Lake, v: &View, done: u64, now: u64, spanned: bool) -
     // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
     // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
     let k = keyed(&plan).context("a view kept by key is a GROUP BY or windows within keys")?;
-    let rows = changed(lake, &v.source, done, now).await?.into_unoptimized_plan();
+    let rows = crate::jobs::changed(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?.into_unoptimized_plan();
     let low = cut_scan(&k.low, &|scan: &LogicalPlan| in_place_of(scan, &rows))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
     let Some(f) = spanned.then(|| Frame::of(&plan)).flatten() else {
@@ -2152,61 +2152,6 @@ fn in_place_of(scan: &LogicalPlan, rows: &LogicalPlan) -> Result<LogicalPlan> {
         false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
     }));
     Ok(LogicalPlanBuilder::from(rows.clone()).project(columns.collect::<Result<Vec<_>>>()?)?.alias(t.table_name.clone())?.build()?)
-}
-
-/// `source`'s rows commits (after, upto] changed, its columns as SQL names them: what they wrote
-/// (`_version` says which commit wrote a row, `sys.rs`), the old versions they put in
-/// `{source}$deleted`, and the rows file commits took out.
-async fn changed(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<DataFrame> {
-    let (wrote, gone) = change(lake, source, after, upto).await?;
-    Ok(match gone {
-        Some(g) => wrote.union(g)?,
-        None => wrote,
-    })
-}
-
-/// `changed` in two: the rows commits (after, upto] wrote, and those they took away (old versions, rows taken out of
-/// files), when the table may have any.
-async fn change(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<(DataFrame, Option<DataFrame>)> {
-    let meta: TableMeta = lake.cat.get(&table_key(source)).await?.with_context(|| format!("no table {source}"))?;
-    let node = crate::auth::Principal::node().scope; // (the node's own work)
-    let ctx = session_for(lake, &format!("SELECT {VERSION} FROM {}", crate::write::sql_name(source)), "", Some(upto), &node).await?;
-    let within = |df: DataFrame| df.filter(ident(VERSION).gt(lit(after as i64)).and(ident(VERSION).lt_eq(lit(upto as i64))));
-    let new = within(ctx.table(table_ref(source)).await?)?;
-    let columns: Vec<(String, DataType)> = meta.logical_columns().iter().map(|(c, _)| Ok((c.clone(), new.schema().field_with_unqualified_name(c)?.data_type().clone()))).collect::<Result<_>>()?;
-    let pick = |df: DataFrame| -> Result<DataFrame> {
-        let mut exprs = columns.iter().map(|(c, t)| match df.schema().has_column_with_unqualified_name(c) {
-            true => Ok(cast(ident(c), t.clone()).alias(c)),
-            false => Ok(lit(ScalarValue::try_from(t)?).alias(c)), // (a column added since)
-        }).collect::<Result<Vec<_>>>()?;
-        // (the commit that wrote each row, which a view of each key's newest row orders them by: `CHANGED`)
-        exprs.push(match df.schema().has_column_with_unqualified_name(VERSION) {
-            true => cast(ident(VERSION), DataType::Int64).alias(VERSION),
-            false => lit(ScalarValue::Int64(None)).alias(VERSION),
-        });
-        Ok(df.select(exprs)?)
-    };
-    let wrote = pick(new)?;
-    let mut gone: Option<DataFrame> = None;
-    let mut add = |df: DataFrame| -> Result<()> {
-        gone = Some(match gone.take() {
-            Some(g) => g.union(df)?,
-            None => df,
-        });
-        Ok(())
-    };
-    let deleted = crate::sys::deleted(source);
-    if let (true, Some(dmeta)) = (meta.changed, lake.cat.get::<TableMeta>(&table_key(&deleted)).await?) {
-        let t = crate::query::table_view_once(lake, &ctx, &deleted, Arc::new(crate::sys::with_sys(&dmeta)), Some(upto), &node).await?;
-        add(pick(within(ctx.read_table(crate::query::named(&ctx, t, &dmeta, false)?)?)?)?)?;
-    }
-    let out = crate::change::taken_out(lake, source, after, Some(upto)).await?;
-    if out.iter().any(|b| b.num_rows() > 0) {
-        let stored = crate::sys::with_sys(&meta).schema()?;
-        let out = out.iter().map(|b| meta.to_logical(&crate::query::conform(b, &stored)?)).collect::<Result<Vec<_>>>()?;
-        add(pick(ctx.read_batches(out)?)?)?;
-    }
-    Ok((wrote, gone))
 }
 
 /// The keys a run works out again: a table of them to join with, and each key's least and
