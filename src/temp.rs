@@ -577,7 +577,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     let rules = Arc::new(meta.to_rules()?);
     with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], next: 1, version: 0 })))?;
     let rows = match &c.query {
-        Some(q) => insert(app, s, &name, None, &q.to_string(), files, scope).await?["rows"].clone(),
+        Some(q) => insert(app, s, &name, None, &crate::text::print(&**q), files, scope).await?["rows"].clone(),
         None => j!(0),
     };
     Ok(j!({"table": name, "temporary": true, "rows": rows}))
