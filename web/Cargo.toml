@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # The core's lake is the page: every page is a member on it (`Page::claim`, `Page::open_lake`), so the core's lake-less engine is not built here.
-pondra = { path = "..", default-features = false, features = ["lake"] }
+pondra = { path = "..", default-features = false, features = ["lake", "spark"] }
 wasm-bindgen = "=0.2.128" # (the same version as the wasm-bindgen command line that binds it: tools/web_build.sh checks)
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

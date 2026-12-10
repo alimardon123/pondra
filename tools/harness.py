@@ -52,6 +52,7 @@
 """
 import http.client as http_client
 import argparse, atexit, glob as glob_, http.client, io, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
+import cover  # (tools/cover.py: what each section runs, for the impact map)
 
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 A = None  # parsed args
@@ -2134,6 +2135,8 @@ def upkeep():
         print(f"upkeep: {name}: {'OK' if good else 'FAIL'}")
     print(f"upkeep: {said}; errors {errors[:3]}; unread {unread[:3]}")
     print(f"upkeep: reads before/after compaction (median ms): {read_said}")
+    if not checks["the log's untiered rows stay level (60,000 at most), and drain once the writer stops"]:  # (a rare CI failure: say what it saw)
+        print(f"upkeep: untiered by second: {[(round(s['t']), int(s['untiered'])) for s in samples]}; drained {drained}")
     if os.environ.get("UPKEEP_OUT"):
         with open(os.environ["UPKEEP_OUT"], "w") as f:
             json.dump({"checks": checks, "said": said, "reads": read_said, "samples": samples, "errors": errors[:20], "unread": unread[:20]}, f, indent=1)
@@ -4524,7 +4527,8 @@ def asof():
     import datetime
     import psycopg
     lake = new_lake()
-    node = Node(lake, A.port, tier_secs=1, pg=f"127.0.0.1:{A.port + 10}").start()
+    # (PONDRA_TEST_CHECKS: the front's one-parse checks run in this release node too, as in debug builds)
+    node = Node(lake, A.port, env={"PONDRA_TEST_CHECKS": "1"}, tier_secs=1, pg=f"127.0.0.1:{A.port + 10}").start()
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE prices (sym VARCHAR, ts TIMESTAMP, price DOUBLE, venue VARCHAR)")
     q("CREATE TABLE trades (id BIGINT, sym VARCHAR, ts TIMESTAMP, qty BIGINT)")
@@ -4549,6 +4553,9 @@ def asof():
     adhoc = {r["id"]: r.get("price") for r in q(view + " ORDER BY t.id")}
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=pondra dbname=pondra", autocommit=True) as c:  # (the extended protocol: described, then run)
         postgres = dict(c.execute("SELECT t.id, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym WHERE t.qty >= %s ORDER BY t.id", (0,)).fetchall())
+    # (`*` leaves the system columns out, a named one is kept once, and an as-of join's `t.*` too)
+    shown = [list(r) for r in q("SELECT *, _row_id FROM trades WHERE id = 1") + q("SELECT t.*, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym WHERE t.id = 2")]
+    starred = {r["id"]: r.get("price") for r in q("SELECT t.*, p.* FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym ORDER BY t.id")}
     refused = [_raises(lambda s=s: q(s)) for s in (
         "SELECT * FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts = p.ts) ON t.sym = p.sym",
         "SELECT * FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) USING (sym)",
@@ -4557,12 +4564,13 @@ def asof():
     checks = {
         "each trade priced as of its own time, in the stream": derived == want and values[2] == 22.0 and values[3] is None and venues == {1: "x", 2: "y", 3: None, 4: "z", 5: None, 6: "y", 7: "y"},
         "the same query ad hoc agrees, over HTTP and Postgres (described, then run)": adhoc == want and postgres == want,
+        "`*` hides the system columns, named ones are kept, an as-of join's stars too": shown == [["id", "sym", "ts", "qty", "_row_id"], ["id", "sym", "ts", "qty", "price"]] and starred == want,
         "what isn't an as-of join is refused": all(refused),
     }
     ok = all(checks.values())
     print(json.dumps({"asof": checks, "ok": ok}, indent=1))
     if not ok:
-        print(derived, values, adhoc, postgres, refused)
+        print(derived, values, adhoc, postgres, shown, starred, refused)
         sys.exit(1)
     return "point-in-time joins: each streamed trade priced as of its own time, late ones too; ad hoc queries agree; non-as-of conditions refused"
 
@@ -24474,7 +24482,8 @@ def extensions():
         installed = installed[0] if isinstance(installed, list) and installed else installed
         checks["INSTALL keeps it, its version the file's own"] = isinstance(installed, dict) and installed.get("version") == "0.1"
         shown = q("SHOW EXTENSIONS")
-        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64
+        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash, unsigned"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64 \
+            and q("SELECT signed_by IS NULL AS unsigned FROM extensions() WHERE name = 'words'") == [{"unsigned": True}]
         checks["every node has its functions at once"] = all(until(lambda i=i: q("SELECT word_count('a b c') AS n", i), [{"n": 3}], 15) for i in range(3))
         agg = "SELECT sum(word_count(body)) AS words, count(*) FILTER (WHERE shout(body) = upper(body)) AS same FROM notes"
         # (a program's own requests run on their node alone, so the spread is asked with a reader's token, as `outside` asks it)
@@ -35136,7 +35145,7 @@ def doors():
     lake = new_lake()
     lake_db = os.path.basename(lake.rstrip("/")).lower()  # (the database's name: its folder's last part, as `lake_name` makes it)
     pgp, fp = A.port + 2000, A.port + 30
-    node = Node(lake, A.port, pg=f"127.0.0.1:{pgp}", flight=f"127.0.0.1:{fp}", tier_secs=0.5).start()
+    node = Node(lake, A.port, env={"PONDRA_TEST_CHECKS": "1"}, pg=f"127.0.0.1:{pgp}", flight=f"127.0.0.1:{fp}", tier_secs=0.5).start()  # (the front's one-parse checks on)
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE d_items (id BIGINT PRIMARY KEY, qty BIGINT CHECK (qty >= 0))")
     q("CREATE TABLE d_log (door VARCHAR, n BIGINT)")
@@ -39559,17 +39568,31 @@ def all_tests():
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
+    if A.only is not None:
+        # (a pull request's run: the sections what it changes can reach, tools/impact.py; dealt out as the whole suite is)
+        wanted = {x for x in A.only.split(",") if x}  # (not `names`: a section's name)
+        unknown = wanted - {t.__name__ for t in sections}
+        if unknown:
+            sys.exit(f"--only: no section {', '.join(sorted(unknown))}")
+        sections = tuple(t for t in sections if t.__name__ in wanted)
     out = {}
     for t in shard(sections, k, n):
         if t is load:
             A.secs = min(A.secs, 20)
         t0 = time.time()
-        try:
-            out[t.__name__] = t()
-        except SystemExit as e:
-            # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
-            # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
-            out[t.__name__] = e.code in (None, 0) or False
+        with cover.unit(f"harness.{t.__name__}") as said:  # (what it ran, for the impact map: nothing unless PONDRA_COVER_DIR)
+            try:
+                out[t.__name__] = t()
+            except SystemExit as e:
+                # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
+                # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
+                out[t.__name__] = e.code in (None, 0) or False
+            except Exception:
+                if not cover.DIR:
+                    raise
+                traceback.print_exc()  # (the map's run goes on: the section is marked failed, and always run)
+                out[t.__name__] = False
+            said["ok"] = out[t.__name__] is not False
         print(f"harness all: {t.__name__} took {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     print(json.dumps(out, indent=1))
     # (a section that answers False failed: it printed its checks and went on, so the rest still run)
@@ -39772,6 +39795,7 @@ if __name__ == "__main__":
     ap.add_argument("--secs", type=int, default=30)
     ap.add_argument("--flush-ms", type=int, default=250)
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
+    ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
         result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()

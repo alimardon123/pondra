@@ -960,6 +960,7 @@ pub fn agent_page(batches: &[RecordBatch], from: usize, id: &str, budget: usize)
 /// An answer as `agent` writes it: its columns, its rows as arrays while the whole answer stays within `budget` bytes (the
 /// first row is always sent, even alone over it), its total, `next` when rows were left out, and `cut` when `MAX_ROWS` cut
 /// the answer (`CUT`): then the total is the rows sent the user, of more.
+#[cfg(test)]
 fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<Vec<u8>> {
     Ok(agent_with(schema, batches, 0, budget, &[])?.0)
 }
