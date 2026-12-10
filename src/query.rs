@@ -1872,13 +1872,19 @@ pub fn table_ref(name: &str) -> datafusion::common::TableReference {
 /// `parse`: a door's query's parse, handed down as a value (`session_parsed`): the first text, the statement's own, is
 /// read from it (`engine::handed_query`), every other text from its own parse (`engine::kept_query`).
 pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, scope: &crate::rights::Scope) -> Result<Option<Named>> {
-    let state = ctx.state();
-    let options = state.config().options();
-    let (dialect, catalog, normalize) = (options.sql_parser.dialect.clone(), options.catalog.clone(), options.sql_parser.enable_ident_normalization);
+    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read three settings)
+    let (dialect, catalog, normalize) = {
+        let shared = ctx.state_ref();
+        let state = shared.read();
+        let options = state.config().options();
+        (options.sql_parser.dialect.clone(), options.catalog.clone(), options.sql_parser.enable_ident_normalization)
+    };
     // (what a text names, `mentioned.rs`: each table as the planner asks for it, and as written, not lower-cased, so a caller
     // that names a table unquoted and then looks it up by its own name, as `views::join` does, finds it, as it did when every
     // table whose name was a word of the text was read)
     let refers = |sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>| -> Option<crate::mentioned::Mentioned> {
+        let shared = ctx.state_ref();
+        let state = shared.read(); // (sync, and no await while it is held)
         let stmt = match parse {
             Some(parse) => crate::engine::handed_query(&state, sql, parse), // (a door's query: its parse, handed down)
             None => crate::engine::kept_query(&state, sql), // (the statement's own parse, or a view's: `engine::kept_query`)
@@ -2122,7 +2128,13 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
     };
     // (a MERGE's queries name them for its target alone: the other tables are read as its own text names them)
     let (target_deleted, (named_sys, deleted)) = (deleted, target.as_ref().map_or((named_sys, deleted), |(_, own, _)| *own));
-    let (catalog, normalize) = (ctx.state().config().options().catalog.clone(), ctx.state().config().options().sql_parser.enable_ident_normalization);
+    // (a read guard, not a clone of the state: a clone costs a statement about 0.3M instructions, and these read two settings)
+    let (catalog, normalize) = {
+        let shared = ctx.state_ref();
+        let state = shared.read();
+        let options = state.config().options();
+        (options.catalog.clone(), options.sql_parser.enable_ident_normalization)
+    };
     let quoted: std::collections::BTreeSet<String> = mentioned.iter().flat_map(|m| local(&catalog, &m.quoted)).collect();
     let default = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog"); // (`lake.schema.table`)
     for s in crate::ddl::schemas(lake).await?.into_iter().filter(|s| s != PUBLIC) {
