@@ -28229,7 +28229,7 @@ def find():
     labels = {r["name"] for r in parts if r.get("object") == "status" and r["kind"] == "label"}
     link_defs = [r.get("definition") or "" for r in parts if r.get("object") == "orders" and r["kind"] == "link"]
     checks["pondra.parts: columns with their types and comments, keys, links, checks, expectations, parameters and labels, a view's columns too"] = bool(
-        amount.get("schema") == "sales" and amount.get("object_kind") == "table" and (amount.get("type") or "").startswith("DECIMAL")
+        amount.get("schema") == "sales" and amount.get("object_kind") == "table" and amount.get("type") == "numeric(12,2)"
         and amount.get("comment") == "the revenue of the order, in euros"
         and bool(part("orders", "column", "state"))
         and any("REFERENCES" in d and "customers" in d for d in link_defs)
