@@ -924,6 +924,90 @@ mod tests {
         (app, marks)
     }
 
+    /// J6: a job's input is read from the commits that wrote it, each row once over two runs: what the first two commits
+    /// added; then an UPDATE's new version and the old one it replaced, and a DELETE's row. None of the other rows the
+    /// table's tiered file holds is read beside them, and the rows a streaming task takes have no system columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wrote_reads_each_row_once() {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::compute::cast;
+        use datafusion::arrow::datatypes::{DataType, Int64Type};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let mut at = 0;
+            for sql in ["CREATE TABLE t (id BIGINT, v TEXT)", "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", "INSERT INTO t VALUES (4, 'd'), (5, 'e')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                at = app.lake.visible();
+            }
+            let first = at;
+            app.tier_all(0).await.unwrap(); // (the five rows in a file of the table's now)
+            let mut versions = vec![];
+            for sql in ["UPDATE t SET v = 'x' WHERE id = 2", "DELETE FROM t WHERE id = 5"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                versions.push(app.lake.visible());
+            }
+            let second = app.lake.visible();
+            let rows = |bs: &[datafusion::arrow::record_batch::RecordBatch]| {
+                let mut rows = vec![];
+                for b in bs {
+                    let v = cast(b.column_by_name("v").expect("v"), &DataType::Utf8).unwrap();
+                    let at = b.column_by_name(crate::text::VERSION).map(|c| cast(c, &DataType::Int64).unwrap());
+                    for i in 0..b.num_rows() {
+                        let at = at.as_ref().map_or(0, |c| c.as_primitive::<Int64Type>().value(i) as u64);
+                        rows.push((b.column_by_name("id").expect("id").as_primitive::<Int64Type>().value(i), v.as_string::<i32>().value(i).to_string(), at));
+                    }
+                }
+                rows.sort();
+                rows
+            };
+            let one = crate::jobs::wrote(&app.lake, &crate::jobs::Input::commits("t", 0, first)).await.unwrap();
+            let ids = |rows: Vec<(i64, String, u64)>| rows.into_iter().map(|(id, v, _)| (id, v)).collect::<Vec<_>>();
+            let pairs = |r: &[(i64, &str)]| r.iter().map(|(i, v)| (*i, v.to_string())).collect::<Vec<_>>();
+            assert_eq!(ids(rows(&one.added)), pairs(&[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")]), "the first run: what the inserts wrote");
+            assert!(rows(&one.gone).is_empty(), "nothing taken away yet");
+            let two = crate::jobs::wrote(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
+            let (put, gone) = (rows(&two.added), rows(&two.gone));
+            assert_eq!(put, [(2, "x".to_string(), versions[0])], "the second run: the update's new version, with its commit");
+            assert_eq!(gone, [(2, "b".to_string(), versions[0]), (5, "e".to_string(), versions[1])], "the old version it replaced, and the deleted row, each with the commit that took it away");
+            assert_eq!(two.added.iter().chain(&two.gone).map(|b| b.num_rows()).sum::<usize>(), 3, "no other row of the tiered file is read");
+            // (a view's run reads the same rows as frames, in the table's columns and their commit)
+            let (frame, taken) = crate::jobs::change(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
+            let frame = frame.collect().await.unwrap();
+            assert_eq!(frame[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["id", "v", crate::text::VERSION]);
+            assert_eq!(rows(&frame), put);
+            assert_eq!(rows(&taken.expect("rows taken away").collect().await.unwrap()), gone);
+            // (a streaming task's shard reads the new rows alone, as the log's readers take them)
+            let new = crate::jobs::added(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
+            assert_eq!(new.iter().flat_map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>(), ["id".to_string(), "v".to_string()].into());
+            assert_eq!(ids(rows(&new)), pairs(&[(2, "x")]));
+            assert!(new.iter().all(|b| b.column_by_name("v").is_some_and(|c| c.null_count() == 0)));
+            // (a range past the line (`jobs::few`), 40 one-row commits and an UPDATE's, tiered: a view's run reads it from the
+            // table's files by version (`jobs::scanned`), the same rows its commits wrote and took away)
+            for i in 0..40 {
+                let sql = format!("INSERT INTO t VALUES ({}, 'n{i}')", 100 + i);
+                crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            crate::write::on_node(&app, crate::write::parse("UPDATE t SET v = 'y' WHERE id = 100").unwrap(), None, &node).await.unwrap();
+            let third = app.lake.visible();
+            app.tier_all(0).await.unwrap();
+            let long = crate::jobs::Input::commits("t", second, third);
+            assert!(crate::jobs::few(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap(), "two commits: read from them");
+            assert!(!crate::jobs::few(&app.lake, &long).await.unwrap(), "41 commits: past the line");
+            let from_commits = crate::jobs::wrote(&app.lake, &long).await.unwrap();
+            assert_eq!(rows(&from_commits.added).len(), 41, "40 inserts and the update's new version");
+            let (frame, taken) = crate::jobs::change(&app.lake, &long).await.unwrap();
+            // (by version a row written and replaced within the range is only taken away, where the commits give it on both
+            // sides (`Wrote`): a run touches the same keys either way)
+            let replaced = ids(rows(&from_commits.gone));
+            assert_eq!(replaced, pairs(&[(100, "n0")]), "the update's old version");
+            let kept: Vec<(i64, String, u64)> = rows(&from_commits.added).into_iter().filter(|(id, v, _)| !replaced.contains(&(*id, v.clone()))).collect();
+            assert_eq!(rows(&frame.collect().await.unwrap()), kept, "by version: the rows its commits wrote that the table holds, with their commit");
+            assert_eq!(ids(rows(&taken.expect("the update's old version").collect().await.unwrap())), replaced, "and the one they took away");
+        })
+        .await
+    }
+
     /// A remembered answer is kept by the versions of the tables it reads (sqlp1205/R1): a commit to another table keeps it;
     /// one to a table it reads, to a view over one (through a view over a view too), to a view's definition, to a grant or
     /// to a schema's table doesn't. A point plan is kept by its table's entry: a commit to another table or a row's change
@@ -1460,6 +1544,140 @@ mod tests {
             let _ = both("SELECT * FROM information_schema.columns WHERE table_name = 't' AND column_name = 'd'").await;
             let _ = both("SELECT * FROM information_schema.tables WHERE table_name = 't'").await;
             std::fs::remove_dir_all(&dir).ok();
+        })
+        .await;
+    }
+
+    /// Step 8 R: every function a statement may call, the lake's own and the session's others, comes from one listing at both
+    /// doors. The SQL door's `information_schema.routines` and `parameters` are the Postgres door's; every name DataFusion's
+    /// own listing has is still listed (under `pg_catalog`, by Postgres's type names); the lake's SQL function, table macro
+    /// and procedure are listed at the SQL door too; and `SHOW FUNCTIONS` reads the one listing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routines_of_both_doors() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let scope = &node.scope;
+            for sql in ["CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2", "CREATE MACRO tm(n) AS TABLE SELECT n AS x", "CREATE PROCEDURE noop() AS BEGIN SELECT 1; END"] {
+                let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
+                crate::write::on_node(&app, crate::write::parse(&text).expect("a statement"), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let rows = |b: anyhow::Result<Vec<datafusion::arrow::array::RecordBatch>>| -> std::collections::BTreeSet<Vec<String>> {
+                let b = b.unwrap_or_else(|e| panic!("{e:#}"));
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap()).collect())).collect()
+            };
+            let app = &app;
+            let rows = &rows;
+            let datafusion = |sql: &'static str| async move { crate::engine::collect(crate::engine::sql(&crate::query::session_for(&app.lake, sql, "", None, scope).await?, sql).await?).await };
+            let both = |sql: &'static str| async move {
+                let (door, pg) = (rows(app.query(sql, Some("0"), scope).await), rows(crate::pg_catalog::over_http(&app.lake, sql, scope).await));
+                assert_eq!(door, pg, "{sql}: the SQL door's is the Postgres door's");
+                door
+            };
+            let routines = both("SELECT routine_schema, routine_name, routine_type, data_type, function_type, is_deterministic FROM information_schema.routines").await;
+            let parameters = both("SELECT specific_schema, specific_name, ordinal_position, parameter_mode, is_result, parameter_name, data_type, rid FROM information_schema.parameters").await;
+            // (none lost: every name DataFusion's own listing has)
+            let theirs = rows(datafusion("SELECT DISTINCT routine_name FROM information_schema.routines").await);
+            let ours: std::collections::BTreeSet<&String> = routines.iter().map(|r| &r[1]).collect();
+            let lost: Vec<&Vec<String>> = theirs.iter().filter(|r| !ours.contains(&r[0])).collect();
+            assert!(lost.is_empty(), "names DataFusion lists and the one listing doesn't: {lost:?}");
+            assert!(theirs.len() > 300, "the session's every function: {}", theirs.len());
+            let has = |r: &[&str]| routines.contains(&r.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            assert!(has(&["public", "twice", "FUNCTION", "bigint", "SCALAR", "NO"]), "the lake's SQL function, at the SQL door too");
+            assert!(has(&["public", "tm", "FUNCTION", "record", "TABLE", "NO"]), "its table macro");
+            assert!(has(&["public", "noop", "PROCEDURE", "", "", "NO"]), "its procedure");
+            let builtin = |name: &str| routines.iter().filter(|r| r[0] == "pg_catalog" && r[1] == name).cloned().collect::<Vec<_>>();
+            eprintln!("ROUTINES character_length {:?} abs {:?} upper {:?} array_agg {:?}", builtin("character_length"), builtin("abs"), builtin("upper"), builtin("array_agg"));
+            assert!(builtin("character_length").iter().any(|r| r[2] == "FUNCTION" && r[4] == "SCALAR"), "a built-in: {:?}", builtin("character_length"));
+            assert_eq!(builtin("upper").iter().map(|r| r[3].as_str()).collect::<Vec<_>>(), ["text"], "DataFusion's String: text");
+            for t in ["integer", "bigint", "text", "boolean", "double precision", "numeric", "date", "timestamp without time zone", "timestamp with time zone", "interval", "ARRAY"] {
+                assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[3] == t), "a built-in returning {t}, by Postgres's name");
+            }
+            for (name, kind) in [("sum", "AGGREGATE"), ("row_number", "WINDOW"), ("generate_series", "TABLE")] {
+                assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[1] == name && r[4] == kind), "{name}: {kind}");
+            }
+            // (Postgres's type names, not Arrow's or DataFusion's: lowercase words, or ARRAY)
+            let said: std::collections::BTreeSet<&String> = routines.iter().map(|r| &r[3]).chain(parameters.iter().map(|r| &r[6])).filter(|t| !t.is_empty()).collect();
+            eprintln!("ROUTINES types {said:?}");
+            let odd: Vec<&&String> = said.iter().filter(|t| t.as_str() != "ARRAY" && t.chars().any(|c| c.is_ascii_uppercase())).collect();
+            assert!(odd.is_empty(), "types not by Postgres's names: {odd:?}");
+            let twice: Vec<&Vec<String>> = parameters.iter().filter(|r| r[1].starts_with("twice_")).collect();
+            assert_eq!(twice.iter().map(|r| r[2..].join(" ")).collect::<Vec<_>>(), ["1 IN NO x bigint 0", "1 OUT YES  bigint 0"], "its argument, then its result");
+            // (SHOW FUNCTIONS: every name DataFusion's own lists, and the lake's functions; not its procedure)
+            let shown_by = |sql: &'static str| async move { rows(app.query(&crate::routines::show(sql).expect("the front's"), Some("0"), scope).await) }; // (a door's front says it so: `host::own`)
+            let shown = shown_by("SHOW FUNCTIONS").await;
+            let shown_names: std::collections::BTreeSet<&String> = shown.iter().map(|r| &r[0]).collect();
+            let before = rows(datafusion("SHOW FUNCTIONS").await);
+            let lost: Vec<&String> = before.iter().map(|r| &r[0]).filter(|n| !shown_names.contains(n)).collect();
+            assert!(lost.is_empty(), "SHOW FUNCTIONS no longer names {lost:?}");
+            assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
+            let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
+            assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
+            let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
+            let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
+            crate::write::on_node(app, crate::write::parse(&text).expect("a statement"), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let again = both("SELECT routine_schema, routine_name, routine_type, data_type, function_type, is_deterministic FROM information_schema.routines").await;
+            assert_eq!(again.len(), routines.len() + 1, "the same listing, and thrice");
+            assert!(again.contains(&["public", "thrice", "FUNCTION", "bigint", "SCALAR", "NO"].map(String::from).to_vec()), "a function made after the built-ins were kept");
+        })
+        .await;
+    }
+
+    /// Step 8 R3: `pg_proc` lists the built-ins too, as `information_schema.routines` does: under `pg_catalog`, one row a
+    /// signature, by kind (psql's `\dfS`, a tool's function tree, JDBC's `getFunctions`). Every name DataFusion's own listing
+    /// has; the lake's own once each; the type functions a driver joins a type's `typreceive` on (Npgsql's) once each; and
+    /// `\dfS`'s result and arguments for a built-in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_proc_lists_the_built_ins() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let scope = &node.scope;
+            for sql in ["CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2", "CREATE PROCEDURE noop() AS BEGIN SELECT 1; END"] {
+                let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
+                crate::write::on_node(&app, crate::write::parse(&text).expect("a statement"), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let rows = |b: anyhow::Result<Vec<datafusion::arrow::array::RecordBatch>>| -> Vec<Vec<String>> {
+                let b = b.unwrap_or_else(|e| panic!("{e:#}"));
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap()).collect())).collect()
+            };
+            let (app, rows) = (&app, &rows);
+            let pg = |sql: &'static str| async move { rows(crate::pg_catalog::over_http(&app.lake, sql, scope).await) };
+            let procs = pg("SELECT n.nspname, p.proname, p.prokind, p.proretset, p.provolatile, p.prorettype, p.pronargs, p.proargtypes, p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace").await;
+            let of = |name: &str| procs.iter().filter(|r| r[1] == name).collect::<Vec<_>>();
+            // (none lost: every name DataFusion's own listing has, under pg_catalog)
+            let theirs = rows(async { crate::engine::collect(crate::engine::sql(&crate::query::session_for(&app.lake, "SELECT DISTINCT routine_name FROM information_schema.routines", "", None, scope).await?, "SELECT DISTINCT routine_name FROM information_schema.routines").await?).await }.await);
+            assert!(theirs.len() > 300, "the session's every function: {}", theirs.len());
+            let lost: Vec<&Vec<String>> = theirs.iter().filter(|r| !procs.iter().any(|p| p[0] == "pg_catalog" && p[1] == r[0])).collect();
+            assert!(lost.is_empty(), "names DataFusion lists and pg_proc doesn't: {lost:?}");
+            let oids: std::collections::BTreeSet<&String> = procs.iter().map(|r| &r[8]).collect();
+            assert_eq!(oids.len(), procs.len(), "one oid a row");
+            let mut signatures = std::collections::BTreeMap::new();
+            procs.iter().for_each(|r| signatures.entry([&r[1], &r[2], &r[7]]).or_insert_with(Vec::new).push(r));
+            let twice: Vec<_> = signatures.values().filter(|rows| rows.len() > 1).collect();
+            assert!(twice.is_empty(), "one row a name, kind and argument types, as Postgres keeps one: {twice:?}");
+            eprintln!("PG_PROC abs {:?} upper {:?} sum {:?}", of("abs"), of("upper"), of("sum"));
+            assert!(of("abs").iter().all(|r| r[0] == "pg_catalog" && r[2] == "f"), "{:?}", of("abs"));
+            assert!(!of("sum").is_empty() && of("sum").iter().all(|r| r[2] == "a"), "an aggregate: {:?}", of("sum"));
+            assert!(!of("row_number").is_empty() && of("row_number").iter().all(|r| r[2] == "w"), "a window function: {:?}", of("row_number"));
+            assert!(of("generate_series").iter().any(|r| r[3] == "true" && r[5] == "2249"), "a table function returns a set of records: {:?}", of("generate_series"));
+            assert!(of("upper").iter().any(|r| r[5] == "25" && r[6] == "1" && r[7] == "25" && r[4] == "i"), "upper(text) returns text: {:?}", of("upper"));
+            assert!(of("random").iter().all(|r| r[4] == "v"), "random is volatile: {:?}", of("random"));
+            // (the lake's own, once each: its row, not a built-in's)
+            assert_eq!(of("twice").iter().map(|r| [r[0].as_str(), r[2].as_str(), r[5].as_str()]).collect::<Vec<_>>(), [["public", "f", "20"]]);
+            assert_eq!(of("noop").iter().map(|r| [r[0].as_str(), r[2].as_str()]).collect::<Vec<_>>(), [["public", "p"]]);
+            // (a type's receive function, once: Npgsql joins pg_type to pg_proc on it, `pg::pg_said`)
+            let joined = pg("SELECT count(*) FROM pg_type t LEFT JOIN pg_proc p ON p.proname = t.typreceive").await;
+            assert_eq!(joined, pg("SELECT count(*) FROM pg_type").await, "a type joins one function");
+            // (psql's `\dfS`, as psql 16 asks it)
+            let dfs = pg("SELECT n.nspname as \"Schema\", p.proname as \"Name\", pg_catalog.pg_get_function_result(p.oid) as \"Result data type\", pg_catalog.pg_get_function_arguments(p.oid) as \"Argument data types\", CASE p.prokind WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' WHEN 'p' THEN 'proc' ELSE 'func' END as \"Type\" FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE pg_catalog.pg_function_is_visible(p.oid) ORDER BY 1, 2, 4").await;
+            let shown = |name: &str| dfs.iter().filter(|r| r[1] == name).map(|r| r[2..].join(" | ")).collect::<Vec<_>>();
+            eprintln!("DFS upper {:?} sum {:?} generate_series {:?} twice {:?}", shown("upper"), shown("sum"), shown("generate_series"), shown("twice"));
+            assert!(shown("upper").iter().any(|r| r.starts_with("text | ") && r.ends_with("text | func")), "{:?}", shown("upper"));
+            assert!(shown("sum").iter().all(|r| r.ends_with("| agg")) && !shown("sum").is_empty(), "{:?}", shown("sum"));
+            assert!(shown("generate_series").iter().all(|r| r.starts_with("SETOF record |")), "{:?}", shown("generate_series"));
+            assert_eq!(shown("twice").iter().map(|r| r.to_lowercase()).collect::<Vec<_>>(), ["bigint | x bigint | func"]);
         })
         .await;
     }
@@ -2318,6 +2536,72 @@ mod tests {
             let meta: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("lt")).await.unwrap().unwrap();
             let refused = crate::views::not_taken_back(&app.lake, "lt", &meta).await.expect_err("views take lt's rows back");
             assert!(format!("{refused:#}").contains("ltg") && format!("{refused:#}").contains("ltr"), "{refused:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A keyed load's lookup of more keys than are read one by one (`txn::replaced_by`: the keys as one set, `txn::KeysIn`)
+    /// finds what `IN` finds: the row the table keeps of each key, through the fold of its log and its files (a key replaced,
+    /// one deleted, one never held), for keys of another type than the column's (cast as `IN` casts them) and text keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_loads_lookup_of_many_keys_finds_what_in_finds() {
+        use datafusion::arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
+        use std::sync::Arc;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE ki (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT)",
+                "INSERT INTO ki SELECT value AS id, 'a' AS g, value AS v FROM range(0, 60)",
+                "INSERT INTO ki SELECT value AS id, 'b' AS g, value * 10 AS v FROM range(20, 40) ON CONFLICT (id) DO UPDATE SET g = excluded.g, v = excluded.v",
+                "DELETE FROM ki WHERE id % 7 = 0",
+                "CREATE TABLE ks (name VARCHAR PRIMARY KEY, v BIGINT)",
+                "INSERT INTO ks SELECT concat('k', CAST(value AS VARCHAR)) AS name, value AS v FROM range(0, 40)",
+                "UPDATE ks SET v = -v WHERE v % 3 = 0",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let found = |t: &'static str, cols: &'static [&'static str], keys: ArrayRef| {
+                let app = app.clone();
+                async move {
+                    let meta = app.lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap();
+                    assert!(keys.len() > crate::constraints::LOOKUPS, "more keys than are read one by one");
+                    let probe = RecordBatch::try_from_iter([(cols[0], keys)]).unwrap();
+                    let got = crate::txn::replaced_by(&app.lake, t, &meta.logical_ref(), &probe, app.lake.visible()).await.unwrap();
+                    let shown = |b: &RecordBatch, i| cols.iter().map(|c| datafusion::arrow::util::display::array_value_to_string(b.column_by_name(c).unwrap(), i).unwrap()).collect::<Vec<_>>().join(" ");
+                    let mut rows: Vec<String> = got.iter().flat_map(|b| (0..b.num_rows()).map(move |i| shown(b, i))).collect();
+                    rows.sort();
+                    rows
+                }
+            };
+            let want = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let mut rows: Vec<String> = run_sql(&app, &node, &sql).await.unwrap().lines().map(str::to_string).collect();
+                    rows.sort();
+                    rows
+                }
+            };
+            let ids: Vec<i32> = (0..90).step_by(2).collect();
+            let got = found("ki", &["id", "g", "v"], Arc::new(Int32Array::from(ids.clone()))).await;
+            let listed = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            assert_eq!(got, want(format!("SELECT id, g, v FROM ki WHERE id IN ({listed})")).await);
+            assert_eq!(got.len(), 25, "30 held, 5 of them deleted: {got:?}");
+            assert!(got.contains(&"20 b 200".to_string()) && got.contains(&"2 a 2".to_string()), "{got:?}");
+            let names: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
+            let got = found("ks", &["name", "v"], Arc::new(StringArray::from(names.clone()))).await;
+            let listed = names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+            assert_eq!(got, want(format!("SELECT name, v FROM ks WHERE name IN ({listed})")).await);
+            assert_eq!(got.len(), 40);
+            // (while other requests run, a lookup is one partition, `txn::looked_up_in`: the same rows)
+            let parts = || crate::txn::looked_up_in(&app.lake, datafusion::prelude::SessionContext::new()).state().config().target_partitions();
+            assert!(parts() > 1 || std::thread::available_parallelism().map_or(true, |n| n.get() == 1), "alone: split as any query is");
+            let (_a, _b) = (app.lake.node.drain.busy(), app.lake.node.drain.busy());
+            assert_eq!(parts(), 1, "beside other requests: one partition");
+            assert_eq!(found("ki", &["id", "g", "v"], Arc::new(Int32Array::from(ids.clone()))).await.len(), 25);
+            assert_eq!(found("ks", &["name", "v"], Arc::new(StringArray::from(names))).await, got);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

@@ -11,7 +11,7 @@
 //! Distributed state: `shards` splits a task by the hash of `shard_by`; shard `s` runs on the
 //! live node that owns it by key range (`place::Shards`) and only ever touches its own keys, so shards never conflict.
 use crate::log::Src;
-use crate::query::{over, session_for, tail};
+use crate::query::{over, session_for};
 use crate::answer::schema;
 use crate::store::*;
 use anyhow::{bail, Context, Result};
@@ -153,7 +153,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
             let began = crate::log::now_ms();
             let how = crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
             let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch, usize)>> = async {
-                let rows = tail(lake, &task.source, done, Some(hwm), false).await?;
+                let rows = crate::jobs::added(lake, &crate::jobs::Input::commits(&task.source, done, hwm)).await?;
                 if rows.iter().all(|b| b.num_rows() == 0) {
                     return Ok(None); // nothing new for this task: no run, no commit
                 }

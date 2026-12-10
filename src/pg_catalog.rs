@@ -60,7 +60,7 @@ pub async fn speaking_as<F: std::future::Future>(user: &str, rewritten: bool, f:
 pub fn asked(sql: &str) -> bool { (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql)) || names_catalog(sql) }
 
 /// `pg_catalog.` before a name, one of `CATALOG`'s tables right after FROM or JOIN, or `information_schema.` before one of
-/// Postgres's tables of it but `routines` (`swapped`): the SQL door's `information_schema` is the Postgres door's (step 8, D2b).
+/// Postgres's tables of it (`swapped`): the SQL door's `information_schema` is the Postgres door's (step 8, D2b; its routines R).
 fn names_catalog(sql: &str) -> bool {
     static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let names = CATALOG.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("|");
@@ -81,9 +81,9 @@ fn names_catalog(sql: &str) -> bool {
         || t.windows(3).any(|w| named(w[0], "information_schema") && *w[1] == Token::Period && swapped().any(|n| named(w[2], n)))
 }
 
-/// The tables of `information_schema` the SQL door reads as the Postgres door does: Postgres's, but `routines`, which stays
-/// DataFusion's with `parameters` (its functions and their arguments; one source for routines is a later piece).
-fn swapped() -> impl Iterator<Item = &'static str> { INFO_TABLES.iter().copied().filter(|t| *t != "routines") }
+/// The tables of `information_schema` the SQL door reads as the Postgres door does: Postgres's, `routines` and `parameters`
+/// too (every function, the lake's own and the session's others, from one listing: step 8 R).
+fn swapped() -> impl Iterator<Item = &'static str> { INFO_TABLES.iter().copied() }
 
 /// A query over Postgres's catalog, as the Postgres port answers it: the catalog's tables and functions in
 /// its session, `user` as `current_user`, and over tables that are always empty, no rows with the columns
@@ -291,6 +291,92 @@ struct Lakes {
     members: Vec<Member>, // the users and roles the caller may see (`pg_roles`, `pg_auth_members`, the grants)
     code: bool, // (the caller may see code: a routine's body, `Scope::shows_code`)
     others: Vec<Other>, // (the other databases the session reads by name, for information_schema: `others`)
+    functions: Arc<Functions>, // (the session's other functions, for `routines`, `parameters` and `pg_proc`: `functions`)
+}
+
+/// The session's functions that aren't the lake's own (DataFusion's, Pondra's, Spark's, a Flight one), as DataFusion's own
+/// `information_schema.routines` and `parameters` list them: one row a return type, and a signature's arguments by `rid`.
+/// `information_schema` lists them under `pg_catalog`, as Postgres lists its built-ins, beside the lake's own (`Lakes::routines`):
+/// one listing for both doors and `SHOW FUNCTIONS` (step 8 R). Read only for a statement that names one of the two, and
+/// kept for the lake (`Listed`) as `information_schema` lists them, in its columns (`ROUTINES`, `PARAMETERS`), and as
+/// `pg_proc` lists them (`proc_columns`: one row a signature, step 8 R3), with what `\dfS` says of each row's result and
+/// arguments (`pg_get_function_result`, `pg_get_function_arguments`).
+pub struct Functions {
+    routines: RecordBatch,
+    parameters: RecordBatch,
+    proc: RecordBatch,
+    said: HashMap<u32, (String, String)>,
+}
+
+impl Default for Functions {
+    fn default() -> Self {
+        let (routines, parameters) = (RecordBatch::new_empty(catalog_schema(ROUTINES)), RecordBatch::new_empty(catalog_schema(PARAMETERS)));
+        Functions { routines, parameters, proc: RecordBatch::new_empty(catalog_schema(&proc_columns())), said: HashMap::new() }
+    }
+}
+
+/// `pg_proc`'s columns, in Postgres's order.
+fn proc_columns() -> Vec<(&'static str, DataType)> {
+    vec![("oid", OID), ("proname", TEXT), ("pronamespace", OID), ("proowner", OID), ("prolang", OID), ("procost", DataType::Float32), ("prorows", DataType::Float32),
+        ("provariadic", OID), ("prosupport", TEXT), ("prokind", TEXT), ("prosecdef", BOOL), ("proleakproof", BOOL), ("proisstrict", BOOL), ("proretset", BOOL), ("provolatile", TEXT),
+        ("proparallel", TEXT), ("pronargs", INT2), ("pronargdefaults", INT2), ("prorettype", OID), ("proargtypes", list(OID)), ("proallargtypes", list(OID)), ("proargmodes", list(TEXT)),
+        ("proargnames", list(TEXT)), ("proargdefaults", TEXT), ("protrftypes", list(OID)), ("prosrc", TEXT), ("probin", TEXT), ("prosqlbody", TEXT), ("proconfig", list(TEXT)), ("proacl", list(TEXT))]
+}
+
+/// `kept`, a batch of built-ins (`Functions`), less the rows whose `column` names one of the lake's own (`own`): a Python
+/// function a session registered is listed by the lake's own row.
+fn without(kept: &RecordBatch, column: usize, own: &std::collections::HashSet<String>) -> Result<RecordBatch> {
+    use datafusion::arrow::array::AsArray;
+    if own.is_empty() {
+        return Ok(kept.clone());
+    }
+    let keep: datafusion::arrow::array::BooleanArray = kept.column(column).as_string::<i32>().iter().map(|name| Some(!name.is_some_and(|name| own.contains(name)))).collect();
+    Ok(match keep.true_count() == kept.num_rows() {
+        true => kept.clone(),
+        false => datafusion::arrow::compute::filter_record_batch(kept, &keep)?,
+    })
+}
+
+/// `information_schema.routines`' columns: Postgres's, then DataFusion's `function_type`, `description` and `syntax_example`.
+const ROUTINES: &[(&str, DataType)] = &[("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("routine_catalog", TEXT), ("routine_schema", TEXT),
+    ("routine_name", TEXT), ("routine_type", TEXT), ("data_type", TEXT), ("routine_body", TEXT), ("routine_definition", TEXT), ("external_language", TEXT), ("is_deterministic", TEXT),
+    ("function_type", TEXT), ("description", TEXT), ("syntax_example", TEXT)];
+
+/// `information_schema.parameters`' columns: Postgres's, then DataFusion's `is_variadic` and `rid`.
+const PARAMETERS: &[(&str, DataType)] = &[("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("ordinal_position", INT4), ("parameter_mode", TEXT),
+    ("is_result", TEXT), ("as_locator", TEXT), ("parameter_name", TEXT), ("data_type", TEXT), ("parameter_default", TEXT), ("is_variadic", BOOL), ("rid", DataType::UInt8)];
+
+/// A built-in's `specific_name` (Postgres's `name_oid`).
+fn builtin(name: &str) -> String { format!("{name}_{}", oid("fn", name)) }
+
+/// The session's functions as `functions` read them, kept for the lake with the names they were read from (`names`): read
+/// again only when a session's functions differ (a Python function made or dropped, a session that registered fewer
+/// sets), so a statement naming `routines` or `parameters` doesn't run DataFusion's two listings each time (they cost
+/// 7-11 ms a statement). The lake's, not a static: what a build registers is the same for every lake, but a lake's Python
+/// functions are its own.
+#[derive(Default)]
+pub struct Listed(std::sync::Mutex<Option<(u64, Arc<Functions>)>>);
+
+impl crate::lake_state::LakeState for Listed {
+    const NAME: &'static str = "functions listed";
+    const ABOUT: &'static str = "the sessions' functions as DataFusion's information_schema lists them, with the names they were listed from";
+    fn make() -> Self {
+        Listed::default()
+    }
+}
+
+/// A session's functions' names, as one number (`Listed`): the same names, the same number, in any order.
+fn names(ctx: &SessionContext) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let state = ctx.state_ref();
+    let state = state.read();
+    let one = |kind: u8, name: &String| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (kind, name).hash(&mut h);
+        h.finish()
+    };
+    let all = state.scalar_functions().keys().map(|n| one(0, n)).chain(state.aggregate_functions().keys().map(|n| one(1, n)));
+    all.chain(state.window_functions().keys().map(|n| one(2, n))).chain(state.table_functions().keys().map(|n| one(3, n))).fold(0, u64::wrapping_add)
 }
 
 /// Another database a session reads by name: a lake attached, one attached as it was at a moment (`ATTACH … AT`), a
@@ -638,7 +724,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake), members, code: scope.shows_code(), others: vec![] })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake), members, code: scope.shows_code(), others: vec![], functions: Arc::default() })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -800,6 +886,12 @@ impl Cols {
 
 /// A table of `columns` (name, type) and `rows` (a NULL where a value is `ScalarValue::Null`).
 fn table(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<Arc<MemTable>> {
+    let b = batch(columns, rows)?;
+    Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?))
+}
+
+/// `rows` as one batch of a catalog table's `columns` (`table`).
+fn batch(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<RecordBatch> {
     // (a row of the wrong width would drop or shift values without a word: refused instead, naming the
     // table by its columns)
     if let Some(bad) = rows.iter().find(|r| r.len() != columns.len()) {
@@ -822,7 +914,7 @@ fn table(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<Ar
         }).collect::<Result<Vec<_>, _>>()?;
         Ok(if values.is_empty() { new_null_array(t, 0) } else { ScalarValue::iter_to_array(values)? })
     }).collect::<Result<Vec<ArrayRef>>>()?;
-    Ok(Arc::new(MemTable::try_new(schema.clone(), vec![vec![RecordBatch::try_new(schema, arrays)?]])?))
+    Ok(RecordBatch::try_new(schema, arrays)?)
 }
 
 fn o(v: u32) -> ScalarValue { ScalarValue::UInt32(Some(v)) }
@@ -1089,11 +1181,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         rel_rows('v').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), r.sql.clone().map(s).unwrap_or_else(n)]).collect());
     add!("pg_matviews", &[("schemaname", TEXT), ("matviewname", TEXT), ("matviewowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("ispopulated", BOOL), ("definition", TEXT)],
         rel_rows('m').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(true), r.sql.clone().map(s).unwrap_or_else(n)]).collect());
-    add!("pg_proc", &[("oid", OID), ("proname", TEXT), ("pronamespace", OID), ("proowner", OID), ("prolang", OID), ("procost", DataType::Float32), ("prorows", DataType::Float32),
-        ("provariadic", OID), ("prosupport", TEXT), ("prokind", TEXT), ("prosecdef", BOOL), ("proleakproof", BOOL), ("proisstrict", BOOL), ("proretset", BOOL), ("provolatile", TEXT),
-        ("proparallel", TEXT), ("pronargs", INT2), ("pronargdefaults", INT2), ("prorettype", OID), ("proargtypes", list(OID)), ("proallargtypes", list(OID)), ("proargmodes", list(TEXT)),
-        ("proargnames", list(TEXT)), ("proargdefaults", TEXT), ("protrftypes", list(OID)), ("prosrc", TEXT), ("probin", TEXT), ("prosqlbody", TEXT), ("proconfig", list(TEXT)), ("proacl", list(TEXT))],
-        l.routines.iter().map(|(oid, schema, name, r)| {
+    // (the lake's functions and procedures, the type functions a driver joins on by name, then the built-ins (`Functions`),
+    // less any the lake's own row says)
+    if want("pg_proc") {
+        let own = batch(&proc_columns(), l.routines.iter().map(|(oid, schema, name, r)| {
             use crate::expander::Kind;
             let kind = match r.kind { Kind::Procedure => "p", _ => "f" };
             let lang = if r.language == "python" { 13_000 } else { 14 };
@@ -1104,7 +1195,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                 b(r.kind == Kind::Table), s("v"), s("u"), i2(r.params.len() as i16), i2(r.params.iter().filter(|p| p.default.is_some()).count() as i16), o(rettype),
                 ScalarValue::List(ScalarValue::new_list_nullable(&args, &OID)), n(), n(), texts(&names), n(), n(), if l.code { s(r.body.clone()) } else { n() }, n(), n(), n(), n()]
         }).chain(type_functions().into_iter().map(|f| vec![o(oid("tf", &f)), s(f.clone()), o(11), o(10), o(12), f4(1.0), f4(0.0), o(0), s("-"), s("f"), b(false), b(false), b(true),
-            b(false), s("i"), s("s"), i2(1), i2(0), o(0), ScalarValue::List(ScalarValue::new_list_nullable(&[o(0)], &OID)), n(), n(), n(), n(), n(), s(f), n(), n(), n(), n()])).collect());
+            b(false), s("i"), s("s"), i2(1), i2(0), o(0), ScalarValue::List(ScalarValue::new_list_nullable(&[o(0)], &OID)), n(), n(), n(), n(), n(), s(f), n(), n(), n(), n()])).collect())?;
+        let names = l.routines.iter().map(|(_, _, name, _)| name.clone()).collect();
+        out.push(("pg_proc", Arc::new(MemTable::try_new(own.schema(), vec![vec![own, without(&l.functions.proc, 1, &names)?]])?)));
+    }
     add!("pg_database", &[("oid", OID), ("datname", TEXT), ("datdba", OID), ("encoding", INT4), ("datlocprovider", TEXT), ("datistemplate", BOOL), ("datallowconn", BOOL),
         ("datconnlimit", INT4), ("datfrozenxid", OID), ("datminmxid", OID), ("dattablespace", OID), ("datcollate", TEXT), ("datctype", TEXT), ("daticulocale", TEXT), ("daticurules", TEXT),
         ("datcollversion", TEXT), ("datacl", list(TEXT))],
@@ -1329,13 +1423,48 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
         ("constraint_type", TEXT), ("is_deferrable", TEXT), ("initially_deferred", TEXT), ("enforced", TEXT), ("nulls_distinct", TEXT)], table_constraints);
     add!("key_column_usage", &[("constraint_catalog", TEXT), ("constraint_schema", TEXT), ("constraint_name", TEXT), ("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT),
         ("column_name", TEXT), ("ordinal_position", INT4), ("position_in_unique_constraint", INT4)], key_columns);
-    add!("routines", &[("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("routine_catalog", TEXT), ("routine_schema", TEXT), ("routine_name", TEXT),
-        ("routine_type", TEXT), ("data_type", TEXT), ("routine_body", TEXT), ("routine_definition", TEXT), ("external_language", TEXT), ("is_deterministic", TEXT)],
-        l.routines.iter().map(|(oid, schema, name, r)| {
-            let procedure = r.kind == crate::expander::Kind::Procedure;
-            vec![db(), s(schema.clone()), s(format!("{name}_{oid}")), db(), s(schema.clone()), s(name.clone()), s(if procedure { "PROCEDURE" } else { "FUNCTION" }), r.returns.clone().map_or(n(), s),
-                s(if r.language == "python" { "EXTERNAL" } else { "SQL" }), if l.code { s(r.body.clone()) } else { n() }, s(if r.language.is_empty() { "SQL".to_string() } else { r.language.to_uppercase() }), s("NO")]
-        }).collect());
+    // (every function a statement may call, the lake's own and the session's others (`Functions`, under `pg_catalog`), by
+    // Postgres's words; DataFusion's `function_type`, `description` and `syntax_example`, and `parameters`' `is_variadic` and
+    // `rid`, past Postgres's columns: `SHOW FUNCTIONS` reads them, `routines::show`)
+    if want("routines") || want("parameters") {
+        use crate::expander::Kind;
+        let own: std::collections::HashSet<String> = l.routines.iter().flat_map(|(_, schema, name, _)| [name.clone(), format!("{schema}.{name}")]).collect();
+        let declared = |t: &str| l.format_type(sql_oid(t), -1).map_or_else(n, s);
+        let mut routines = vec![];
+        let mut parameters = vec![];
+        for (oid, schema, name, r) in &l.routines {
+            let specific = format!("{name}_{oid}");
+            let (procedure, function_type) = match r.kind { Kind::Procedure => (true, n()), Kind::Table => (false, s("TABLE")), Kind::Macro => (false, s("SCALAR")) };
+            let returns = match r.kind { Kind::Procedure => n(), Kind::Table => declared("table"), Kind::Macro => r.returns.as_deref().map_or_else(n, declared) };
+            routines.push(vec![db(), s(schema.clone()), s(specific.clone()), db(), s(schema.clone()), s(name.clone()), s(if procedure { "PROCEDURE" } else { "FUNCTION" }), returns.clone(),
+                s(if r.language == "python" { "EXTERNAL" } else { "SQL" }), if l.code { s(r.body.clone()) } else { n() }, s(if r.language.is_empty() { "SQL".to_string() } else { r.language.to_uppercase() }), s("NO"),
+                function_type, n(), n()]);
+            for (i, p) in r.params.iter().enumerate() {
+                let named = p.name.parse::<usize>().is_err(); // (Postgres's unnamed parameters are numbered here: `Param`)
+                parameters.push(vec![db(), s(schema.clone()), s(specific.clone()), i4(i as i32 + 1), s("IN"), s("NO"), s("NO"), if named { s(p.name.clone()) } else { n() },
+                    p.ty.as_deref().map_or_else(n, declared), p.default.clone().map_or_else(n, s), b(false), ScalarValue::UInt8(Some(0))]);
+            }
+            if r.kind == Kind::Macro {
+                parameters.push(vec![db(), s(schema.clone()), s(specific), i4(1), s("OUT"), s("YES"), s("NO"), n(), returns, n(), b(false), ScalarValue::UInt8(Some(0))]);
+            }
+        }
+        // (the built-ins, kept in these columns (`functions`), less any the lake's own row says: a Python function a session registered)
+        let theirs: std::collections::HashSet<String> = own.iter().map(|name| builtin(name)).collect();
+        let built = |kept: &RecordBatch, catalogs: &[usize]| -> Result<RecordBatch> {
+            let kept = without(kept, 2, &theirs)?; // (by `specific_name`, in both tables)
+            // (the database each is listed in, by this reader's name for it)
+            let database: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from_iter_values(std::iter::repeat_n(&l.database, kept.num_rows())));
+            let mut columns = kept.columns().to_vec();
+            catalogs.iter().for_each(|&c| columns[c] = database.clone());
+            Ok(RecordBatch::try_new(kept.schema(), columns)?)
+        };
+        for (name, columns, own, kept, catalogs) in [("routines", ROUTINES, routines, &l.functions.routines, &[0, 3][..]), ("parameters", PARAMETERS, parameters, &l.functions.parameters, &[0][..])] {
+            if want(name) {
+                let own = batch(columns, own)?;
+                out.push((name, Arc::new(MemTable::try_new(own.schema(), vec![vec![own, built(kept, catalogs)?]])?)));
+            }
+        }
+    }
     add!("sequences", &[("sequence_catalog", TEXT), ("sequence_schema", TEXT), ("sequence_name", TEXT), ("data_type", TEXT), ("numeric_precision", INT4),
         ("numeric_precision_radix", INT4), ("numeric_scale", INT4), ("start_value", TEXT), ("minimum_value", TEXT), ("maximum_value", TEXT), ("increment", TEXT), ("cycle_option", TEXT)],
         l.sequences.iter().map(|q| {
@@ -1380,6 +1509,69 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     add!("routine_privileges", &[("grantor", TEXT), ("grantee", TEXT), ("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("routine_catalog", TEXT),
         ("routine_schema", TEXT), ("routine_name", TEXT), ("privilege_type", TEXT), ("is_grantable", TEXT)], vec![]);
     Ok(out)
+}
+
+/// A type as DataFusion's listing of functions names it, by Postgres's (`ARRAY` for an array, as `information_schema.columns`
+/// says; `record` for a table function's rows). Said once a name (`said`).
+fn pg_word(l: &Lakes, said: &mut HashMap<String, String>, t: &str) -> String {
+    if let Some(w) = said.get(t) {
+        return w.clone();
+    }
+    let w = match listed_type(t) {
+        Some(d) => {
+            let (typ, _) = pg_of(&d);
+            if TYPES.iter().any(|x| x.5 != 0 && x.5 == typ) { "ARRAY".to_string() } else { l.format_type(typ, -1).unwrap_or_else(|| "text".into()) }
+        }
+        None if t == "TABLE" => l.format_type(2249, -1).unwrap_or_else(|| "record".into()),
+        None => t.to_string(),
+    };
+    said.insert(t.to_string(), w.clone());
+    w
+}
+
+/// The Arrow type a name in DataFusion's listing of functions stands for: Arrow's own name (`Int64`), or the logical type's
+/// its signatures give (`String`, `Date`, `Timestamp(ns, "+TZ")`, `Decimal(38, 10)`, `List(String)`), each as the Arrow type
+/// it is held as here. None for a name neither says (`TABLE`).
+fn listed_type(t: &str) -> Option<DataType> {
+    use datafusion::arrow::datatypes::{Fields, IntervalUnit};
+    if let Ok(d) = t.parse::<DataType>() {
+        return Some(d);
+    }
+    let (head, inner) = match t.split_once('(') {
+        Some((h, rest)) => (h.trim(), rest.strip_suffix(')').unwrap_or(rest)),
+        None => (t.trim(), ""),
+    };
+    Some(match head {
+        "String" => DataType::Utf8,
+        "Date" => DataType::Date32,
+        "Time" => DataType::Time64(TimeUnit::Nanosecond),
+        "Timestamp" => DataType::Timestamp(TimeUnit::Nanosecond, inner.contains(',').then(|| "+00:00".into())),
+        "Duration" => DataType::Duration(TimeUnit::Nanosecond),
+        "Interval" => DataType::Interval(IntervalUnit::MonthDayNano),
+        "Decimal" => {
+            let mut ps = inner.split(',').map(|n| n.trim().parse::<u8>());
+            match (ps.next(), ps.next()) {
+                (Some(Ok(p)), Some(Ok(s))) => DataType::Decimal128(p, s as i8),
+                _ => DataType::Decimal128(38, 10),
+            }
+        }
+        "List" | "LargeList" | "FixedSizeList" => DataType::List(Arc::new(Field::new("item", listed_type(inner).unwrap_or(DataType::Utf8), true))),
+        "Map" | "Struct" | "Union" => DataType::Struct(Fields::empty()),
+        _ => return None,
+    })
+}
+
+/// Postgres's `any`: an argument a built-in's listing names no type of.
+const ANY: u32 = 2276;
+
+/// A type as DataFusion's listing of functions names it (`listed_type`), as a Postgres type's oid (`pg_proc`): `record`
+/// for a table function's rows, `any` for a name that says no type.
+fn listed_oid(t: &str) -> u32 {
+    match listed_type(t) {
+        Some(d) => pg_of(&d).0,
+        None if t == "TABLE" => 2249,
+        None => ANY,
+    }
 }
 
 /// A type as SQL names it (a routine's parameters and result), as a Postgres type's oid.
@@ -1669,11 +1861,12 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         };
         (*oid, (result, args))
     }).collect());
+    // (and a built-in's, as `functions` said them: `\dfS`)
     for (name, pick) in [("pg_get_function_result", 0), ("pg_get_function_arguments", 1), ("pg_get_function_identity_arguments", 1)] {
-        let sigs = sigs.clone();
+        let (sigs, l) = (sigs.clone(), l.clone());
         ctx.register_udf(udf(name, to_text, move |a, n| {
             let v = int_arg(&a[0])?;
-            Ok(texts_out((0..n).map(|i| v[i].and_then(|o| sigs.get(&(o as u32))).map(|(r, a)| if pick == 0 { r.clone() } else { a.clone() }))))
+            Ok(texts_out((0..n).map(|i| v[i].and_then(|o| sigs.get(&(o as u32)).or_else(|| l.functions.said.get(&(o as u32)))).map(|(r, a)| if pick == 0 { r.clone() } else { a.clone() }))))
         }));
     }
     for name in ["pg_relation_size", "pg_total_relation_size", "pg_table_size"] {
@@ -1751,6 +1944,10 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
         l.others = others(lake, &l.database, user, columns, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
+    if words.contains("pg_proc") || (words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t))) {
+        l.functions = functions(ctx, lake, &l).await?;
+        crate::query::mark("catalog's functions listed");
+    }
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
     let pg = Arc::new(MemorySchemaProvider::new());
@@ -1770,13 +1967,121 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
 
 const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
 
+/// The session's functions as DataFusion's own `information_schema` lists them (`Functions`): the statement's session
+/// registered every one (`engine::Calls::every`: it names `information_schema` or `pg_proc`).
+async fn functions(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<Arc<Functions>> {
+    let (names, kept) = (names(ctx), lake.state::<Listed>()?);
+    if let Some((at, listed)) = &*kept.0.lock().unwrap() {
+        if *at == names {
+            return Ok(listed.clone());
+        }
+    }
+    use datafusion::arrow::array::AsArray;
+    let read = |sql: &'static str| async move { crate::engine::collect(crate::engine::sql(ctx, sql).await?).await };
+    let routines = read("SELECT routine_name, is_deterministic, data_type, function_type, description, syntax_example FROM information_schema.routines").await?;
+    let parameters = read("SELECT specific_name, ordinal_position, parameter_mode, parameter_name, data_type, parameter_default, is_variadic, rid FROM information_schema.parameters").await?;
+    let db = n; // (the database: the reader's name for it, set as they're listed, `information_schema`)
+    let mut said = HashMap::new();
+    let text = |b: &RecordBatch, c: &str, i: usize| b.column_by_name(c).and_then(|a| a.as_string_opt::<i32>()).filter(|a| a.is_valid(i)).map(|a| a.value(i).to_string());
+    let mut rows = vec![];
+    // (each name's kinds, with whether it is deterministic and its result type, for `pg_proc`: a kind's first row's. A name
+    // may be a scalar function and a table function, as `generate_series` is)
+    let mut kinds: BTreeMap<String, Vec<(String, bool, Option<String>)>> = BTreeMap::new();
+    for batch in &routines {
+        let deterministic = batch.column_by_name("is_deterministic").and_then(|a| a.as_boolean_opt().cloned());
+        for i in 0..batch.num_rows() {
+            let Some(name) = text(batch, "routine_name", i) else { continue };
+            let sure = deterministic.as_ref().filter(|a| a.is_valid(i)).map(|a| a.value(i));
+            let (kind, all) = (text(batch, "function_type", i).unwrap_or_default(), kinds.entry(name.clone()).or_default());
+            if !all.iter().any(|k| k.0 == kind) {
+                all.push((kind, sure == Some(true), text(batch, "data_type", i)));
+            }
+            let yes = sure.map_or_else(n, |v| s(if v { "YES" } else { "NO" }));
+            rows.push(vec![db(), s("pg_catalog"), s(builtin(&name)), db(), s("pg_catalog"), s(name), s("FUNCTION"),
+                text(batch, "data_type", i).map_or_else(n, |t| s(pg_word(l, &mut said, &t))), s("EXTERNAL"), n(), s("INTERNAL"), yes,
+                text(batch, "function_type", i).map_or_else(n, s), text(batch, "description", i).map_or_else(n, s), text(batch, "syntax_example", i).map_or_else(n, s)]);
+        }
+    }
+    let routines = batch(ROUTINES, rows)?;
+    let mut rows = vec![];
+    // (each signature's arguments, by place, as (place, type, name, variadic), and its result: `pg_proc`'s rows)
+    let mut sigs: BTreeMap<(String, u8), (Vec<(i32, u32, Option<String>, bool)>, Option<u32>)> = BTreeMap::new();
+    for batch in &parameters {
+        let (at, variadic, rid) = (batch.column_by_name("ordinal_position"), batch.column_by_name("is_variadic"), batch.column_by_name("rid"));
+        let at = at.and_then(|a| a.as_primitive_opt::<datafusion::arrow::datatypes::UInt64Type>().cloned());
+        let variadic = variadic.and_then(|a| a.as_boolean_opt().cloned());
+        let rid = rid.and_then(|a| a.as_primitive_opt::<datafusion::arrow::datatypes::UInt8Type>().cloned());
+        for i in 0..batch.num_rows() {
+            let Some(name) = text(batch, "specific_name", i) else { continue };
+            let out = text(batch, "parameter_mode", i).unwrap_or_default();
+            let (place, many, sig) = (at.as_ref().map(|a| a.value(i) as i32), variadic.as_ref().is_some_and(|a| a.is_valid(i) && a.value(i)), rid.as_ref().map_or(0, |a| a.value(i)));
+            let typ = text(batch, "data_type", i);
+            let (args, result) = sigs.entry((name.clone(), sig)).or_default();
+            match out == "OUT" {
+                true => *result = Some(typ.as_deref().map_or(ANY, listed_oid)),
+                false => args.push((place.unwrap_or(0), typ.as_deref().map_or(ANY, listed_oid), text(batch, "parameter_name", i), many)),
+            }
+            rows.push(vec![db(), s("pg_catalog"), s(builtin(&name)), place.map_or_else(n, i4), s(out.clone()), s(if out == "OUT" { "YES" } else { "NO" }), s("NO"),
+                text(batch, "parameter_name", i).map_or_else(n, s), typ.map_or_else(n, |t| s(pg_word(l, &mut said, &t))), text(batch, "parameter_default", i).map_or_else(n, s),
+                variadic.as_ref().map_or_else(n, |a| b(a.value(i))), rid.as_ref().map_or_else(n, |a| ScalarValue::UInt8(Some(a.value(i))))]);
+        }
+    }
+    let parameters = batch(PARAMETERS, rows)?;
+    // (`pg_proc`'s: one row a signature of each kind, under `pg_catalog`, by Postgres's type oids; a table function, or a
+    // name with no parameters listed, one row of none (the signatures listed are its other kinds'). Not a type function's
+    // name: `tables` lists those, and a driver joins a type's `typreceive` on it, Npgsql)
+    let typed: std::collections::HashSet<String> = type_functions().into_iter().collect();
+    let word = |typ: u32| l.format_type(typ, -1).unwrap_or_else(|| if typ == 2249 { "record".into() } else { "any".into() });
+    let (mut rows, mut words) = (vec![], HashMap::new());
+    // (one row a name, kind and Postgres's argument types, as Postgres keeps one: DataFusion's signatures of Int8 and Int16
+    // are both `smallint`s here, and a table function is a function as a scalar one is: its row first, as a name of both
+    // (`generate_series`) is Postgres's set-returning one)
+    let mut seen: std::collections::HashSet<(&str, &str, Vec<u32>)> = std::collections::HashSet::new();
+    for (name, kinds) in kinds.iter_mut().filter(|(name, _)| !typed.contains(*name)) {
+        kinds.sort_by_key(|k| k.0 != "TABLE");
+        for (kind, deterministic, returns) in kinds.iter() {
+            let table = kind == "TABLE";
+            let mut theirs: Vec<(u8, (Vec<(i32, u32, Option<String>, bool)>, Option<u32>))> = vec![];
+            if !table {
+                theirs = sigs.range((name.clone(), 0)..=(name.clone(), u8::MAX)).map(|((_, r), s)| (*r, s.clone())).collect();
+            }
+            if theirs.is_empty() {
+                theirs.push((0, (vec![], None)));
+            }
+            let letter = match kind.as_str() {
+                "AGGREGATE" => "a",
+                "WINDOW" => "w",
+                _ => "f",
+            };
+            for (rid, (mut args, result)) in theirs {
+                args.sort_by_key(|a| a.0);
+                if !seen.insert((name.as_str(), letter, args.iter().map(|a| a.1).collect())) {
+                    continue;
+                }
+                let fid = oid("fp", &format!("{name}/{kind}/{rid}"));
+                let result = if table { 2249 } else { result.or_else(|| returns.as_deref().map(listed_oid)).unwrap_or(ANY) };
+                let called: Vec<String> = args.iter().map(|a| a.2.clone().unwrap_or_default()).collect();
+                let shown: Vec<String> = args.iter().map(|(_, typ, name, many)| [many.then_some("VARIADIC".to_string()), name.clone(), Some(word(*typ))].into_iter().flatten().collect::<Vec<_>>().join(" ")).collect();
+                words.insert(fid, (if table { "SETOF record".to_string() } else { word(result) }, shown.join(", ")));
+                rows.push(vec![o(fid), s(name.clone()), o(11), o(10), o(12), f4(1.0), f4(if table { 1000.0 } else { 0.0 }), o(args.iter().find(|a| a.3).map_or(0, |a| a.1)), s("-"),
+                    s(letter), b(false), b(false), b(false), b(table), s(if *deterministic { "i" } else { "v" }), s("s"),
+                    i2(args.len() as i16), i2(0), o(result), ScalarValue::List(ScalarValue::new_list_nullable(&args.iter().map(|a| o(a.1)).collect::<Vec<_>>(), &OID)), n(), n(),
+                    if called.iter().any(|n| !n.is_empty()) { texts(&called) } else { n() }, n(), n(), s(name.clone()), n(), n(), n(), n()]);
+            }
+        }
+    }
+    let listed = Arc::new(Functions { routines, parameters, proc: batch(&proc_columns(), rows)?, said: words });
+    *kept.0.lock().unwrap() = Some((names, listed.clone()));
+    Ok(listed)
+}
+
 /// The tables of `information_schema` that list the other databases a session reads by name too (`Other`): what names them.
 const OTHERS_LISTED: [&str; 4] = ["schemata", "tables", "columns", "views"];
 
-/// The tables `information_schema.tables` lists in each database's `information_schema`: Postgres's (`INFO_TABLES`) and the two
-/// only DataFusion has (a statement naming them reads DataFusion's own).
+/// The tables `information_schema.tables` lists in each database's `information_schema`: Postgres's (`INFO_TABLES`) and the one
+/// only DataFusion has (a statement naming it reads DataFusion's own).
 fn info_listed() -> impl Iterator<Item = &'static str> {
-    let mut all: Vec<&str> = INFO_TABLES.iter().copied().chain(["df_settings", "parameters"]).collect();
+    let mut all: Vec<&str> = INFO_TABLES.iter().copied().chain(["df_settings"]).collect();
     all.sort_unstable();
     all.into_iter()
 }
@@ -1793,8 +2098,8 @@ fn code(sql: &str) -> String {
     });
     out.to_lowercase()
 }
-const INFO_TABLES: &[&str] = &["schemata", "tables", "columns", "views", "table_constraints", "key_column_usage", "routines", "referential_constraints", "constraint_column_usage", "sequences",
-    "table_privileges", "column_privileges", "routine_privileges"];
+const INFO_TABLES: &[&str] = &["schemata", "tables", "columns", "views", "table_constraints", "key_column_usage", "routines", "parameters", "referential_constraints",
+    "constraint_column_usage", "sequences", "table_privileges", "column_privileges", "routine_privileges"];
 
 // ---------------------------------------------------------------- Postgres's SQL, said DataFusion's way
 
@@ -1852,7 +2157,7 @@ fn regproc(e: &ast::Expr) -> bool {
 
 fn boolean(e: &ast::Expr) -> bool {
     static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![] };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Arc::default() };
         tables(&empty, &|_| true).unwrap_or_default().iter().flat_map(|(_, t)| datafusion::datasource::TableProvider::schema(t.as_ref()).fields().iter().filter(|f| *f.data_type() == DataType::Boolean).map(|f| f.name().clone()).collect::<Vec<_>>()).collect()
     });
     let name = match e {
@@ -2404,13 +2709,14 @@ mod tests {
 
     #[test]
     fn a_query_naming_the_catalog_reads_it_over_any_request() {
-        // (and information_schema's tables but routines: the SQL door's is the Postgres door's, step 8 D2b)
+        // (and information_schema's tables, routines and parameters too: the SQL door's is the Postgres door's, step 8 D2b and R)
         for sql in ["SELECT tablename FROM pg_catalog.pg_tables", "select relname from PG_CLASS c join pg_namespace n on n.oid = c.relnamespace", "SELECT * FROM pg_catalog . pg_type",
             "SELECT * FROM information_schema.tables", "select count(*) from INFORMATION_SCHEMA.Columns", "SELECT * FROM \"information_schema\".\"views\"",
-            "SELECT * FROM lake.information_schema.schemata", "SELECT * FROM t, (SELECT count(*) AS n FROM information_schema.table_constraints) c"] {
+            "SELECT * FROM lake.information_schema.schemata", "SELECT * FROM t, (SELECT count(*) AS n FROM information_schema.table_constraints) c",
+            "SELECT * FROM information_schema.routines", "SELECT * FROM information_schema.parameters"] {
             assert!(names_catalog(sql), "{sql}");
         }
-        for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'", "SELECT * FROM information_schema.routines",
+        for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'",
             "SELECT * FROM information_schema.df_settings", "SELECT 'information_schema.tables'", "SELECT * FROM \"INFORMATION_SCHEMA\".tables", "SELECT tables FROM information_schema_x.tables"] {
             assert!(!names_catalog(sql), "{sql}");
         }
@@ -2479,7 +2785,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![],
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(),
         }
     }
 

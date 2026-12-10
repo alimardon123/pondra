@@ -13231,7 +13231,7 @@ def users():
         and run == [{"status": "failed"}] and as_(A.port, boss, "SELECT count(*) AS n FROM sales.refunds") == [{"n": 1}]
     # S27: a user is shown only the tables it may read, and no routine's code (an admin sees it all)
     as_(A.port, boss, "CREATE TASK tick SCHEDULE '1 hour' AS SELECT 1")  # (a task whose statement no user is shown)
-    # (information_schema.routines is the Postgres port's: over HTTP it is DataFusion's own)
+    # (information_schema.routines: one listing at both doors since step 8 R; asked at the port here)
     def pg_as(u, p, q):
         try:
             with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user={u} password={p} dbname=lake", connect_timeout=10) as c:
@@ -23242,7 +23242,7 @@ def sqla():
     checks["DROP TABLE … PURGE takes its SERIAL sequence with it: nextval refused"] = purged[0] != 200
 
     # ?catalog=postgres (pondra.dbapi, SQLAlchemy's dialect over HTTP): Postgres's catalog as the port answers it;
-    # without it, a query naming pg_catalog or information_schema's tables (but routines) reads it too (step 8 D2b)
+    # without it, a query naming pg_catalog or information_schema's tables reads it too (step 8 D2b, routines R)
     def at(s, catalog=None):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         c.request("POST", "/sql" + (f"?catalog={catalog}" if catalog else ""), s.encode())
