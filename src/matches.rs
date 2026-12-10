@@ -140,6 +140,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         authored: None,
         looks_up: vec![],
         defined: None,
+        how: vec![],
     };
     let mut puts = vec![
         (table_key(name), json(&view_meta)),
@@ -304,11 +305,23 @@ fn most_rows() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_RUN_ROWS").max(1)
 fn most_held() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_HELD_ROWS").max(1) }
 
 /// One run of a matches view (leader only, `views::emit_all`): steps of about `most_rows()` new rows each, back to back
-/// for `STEPS_FOR` while a step has more to do.
-pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<()> {
+/// for `STEPS_FOR` while a step has more to do. `Ran` when its steps committed (whether they did is the producers' marks':
+/// a step that finds nothing new commits nothing and leaves them as they were), else `Nothing`.
+pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<crate::runs::Did> {
+    let marks = || async move {
+        let mut marks = vec![];
+        for p in producers(view) {
+            marks.push(lake.cat.get::<u64>(&producer_key(&p)).await?);
+        }
+        anyhow::Ok(marks)
+    };
+    let before = marks().await?;
     let started = crate::clock::Instant::now(); // (a page's clock too: std's Instant has none there)
     while step(lake, _log, seq, lock, view, v, m).await? && started.elapsed() < STEPS_FOR {}
-    Ok(())
+    Ok(match marks().await? != before {
+        true => crate::runs::Did::Ran,
+        false => crate::runs::Did::Nothing,
+    })
 }
 
 /// One step of a run: the watermark's new span, cut to about `most_rows()` rows (`next_cut`), read at the snapshot; the keys it
@@ -920,7 +933,7 @@ mod tests {
         let sql = "SELECT * FROM src_t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES A.ts AS t ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)";
         let v = crate::views::View {
             source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None,
-            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None,
+            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None, how: vec![],
             matches: Some(Matches { id: "m1".into(), time: "ts".into(), lateness_secs: 0, idle_secs: None, look: 0, part: vec!["k".into()], within: false, inner: "SELECT * FROM (SELECT * FROM src_t) AS __mr_open".into(), outer: Some("SELECT * FROM __matches".into()) }),
         };
         let r = v.tables_renamed(&edit, &name_of).expect("a MATCH_RECOGNIZE view's texts are moved");

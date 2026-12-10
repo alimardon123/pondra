@@ -527,7 +527,7 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
 fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
     let (want, spelled) = match crate::answer::dtype(table_type).ok()? {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (DataType::Utf8, "VARCHAR".to_string()), // (Arrow's CSV reader can't parse LargeUtf8)
-        t if t.is_integer() => (t, crate::objects::sql_type(table_type)),
+        t if t.is_integer() => (t, crate::answer::cast_named(table_type)), // (read_csv's types, read as DataFusion's SQL reads a type)
         _ => return None,
     };
     (*inferred != want).then_some(spelled)

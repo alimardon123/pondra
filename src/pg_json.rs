@@ -174,7 +174,9 @@ pub(crate) fn type_word(t: &DataType) -> &'static str {
         t if is_text(t) => "text",
         t if is_list(t) => "text[]",
         t if is_integer(t) => "integer",
-        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => "numeric",
+        DataType::Float16 | DataType::Float32 => "real",
+        DataType::Float64 => "double precision",
+        DataType::Decimal128(..) | DataType::Decimal256(..) => "numeric",
         t if crate::engine::bytes(t) => "bytea",
         _ => "unknown",
     }

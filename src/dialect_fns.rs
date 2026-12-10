@@ -55,13 +55,13 @@ pub(crate) static OURS: &[RefusedName] = &[
 /// stood stays, and any other error is as it was.
 pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterator<Item = &'a str>) -> datafusion::error::DataFusionError {
     use datafusion::{common::{Column, Diagnostic, SchemaError}, error::DataFusionError};
-    // (an Arrow type's name in a cast, `CAST(x AS Utf8)`: the SQL name CAST takes, `VARCHAR`; another type name is as it was)
+    // (an Arrow type's name in a cast, `CAST(x AS Utf8)`: its one name, which CAST takes, `text`; another type name is as it was)
     let arrow = match e.find_root() {
         DataFusionError::NotImplemented(said) => said.strip_prefix("Unsupported SQL type "),
         _ => None,
     };
     if let Some(t) = arrow {
-        let named = crate::answer::sql_named(t);
+        let named = crate::type_names::named(t);
         if named == t {
             return e;
         }
@@ -1471,7 +1471,7 @@ mod duck {
             match args {
                 [t] if t.is_integer() => Ok(t.clone()),
                 [t] if t.is_null() => Ok(DataType::Int64),
-                [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("operator does not exist: ~ {}", crate::answer::sql_name(t))))),
+                [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("operator does not exist: ~ {}", crate::type_names::name(t))))),
                 _ => plan_err!("~ takes one value"),
             }
         }
@@ -1675,14 +1675,14 @@ mod tests {
         }
     }
 
-    /// An Arrow type's name in a cast is hinted with the SQL name CAST takes; any other type name is left as it was.
+    /// An Arrow type's name in a cast is hinted with its one name, which CAST takes; any other type name is left as it was.
     #[test]
     fn an_arrow_type_name_is_hinted_as_cast_takes_it() {
         use datafusion::error::DataFusionError;
         let names = ["length"];
         let said = |t: &str| hinted(DataFusionError::NotImplemented(format!("Unsupported SQL type {t}")), names).to_string();
-        assert!(said("Utf8").contains("type \"Utf8\" does not exist: write VARCHAR"), "{}", said("Utf8"));
-        assert!(said("Decimal128(10, 2)").contains("write DECIMAL(10, 2)"), "{}", said("Decimal128(10, 2)"));
+        assert!(said("Utf8").contains("type \"Utf8\" does not exist: write text"), "{}", said("Utf8"));
+        assert!(said("Decimal128(10, 2)").contains("write numeric(10,2)"), "{}", said("Decimal128(10, 2)"));
         let plain = DataFusionError::NotImplemented("Unsupported SQL type foo".into()).to_string();
         assert_eq!(said("foo"), plain, "not an Arrow name: as it was");
     }

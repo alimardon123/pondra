@@ -231,6 +231,32 @@ pub struct Node {
     pub reads: bool,
 }
 
+impl Node {
+    /// The node as a view's `how` says it (G1f: `pondra.flows.how`, EXPLAIN CREATE's `node` rows): its kind (a scan, of
+    /// the view's source or of another table: no table's name, which a rename would leave behind), its rule, why its
+    /// rule isn't its kind's, and what each changed row costs it where the rule has a cost (a whole run has none: it
+    /// reads everything): "aggregate: by key, median() needs every row of a group; per changed row, its key's rows read
+    /// again".
+    pub fn said(&self) -> String {
+        let (rule, cost) = match self.rule {
+            Rule::OnChange => ("row by row", Some("that row alone")),
+            Rule::AddsUp => ("adds up", Some("one merge into its group's row")),
+            Rule::Join => ("the join rule", Some("the other side's rows it matches")),
+            Rule::ByKey => ("by key", Some("its key's rows read again")),
+            Rule::Top => ("first rows", Some("a compare with its key's first rows")),
+            Rule::Whole => ("run whole", None),
+        };
+        let what = match self.kind.as_str() {
+            "scan" if self.reads => "scan of its source".to_string(),
+            "scan" => "scan of another table".to_string(),
+            k => k.to_string(),
+        };
+        let why = self.why.as_ref().map_or(String::new(), |w| format!(", {w}"));
+        let cost = cost.map_or(String::new(), |c| format!("; per changed row, {c}"));
+        format!("{what}: {rule}{why}{cost}")
+    }
+}
+
 /// Node `n` (not its inputs) with its rule: its kind's entry (none: whole, named by its kind), an aggregate by its
 /// functions (`ChangeRules::needs_every_row`).
 fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
@@ -342,7 +368,6 @@ pub enum Step {
 pub struct Way {
     /// Each node of the plan its table keeps (its partial query's, when reads finish it), top down, subqueries included; a
     /// first-rows view's ORDER BY and LIMIT, or ranking window, Top.
-    #[cfg_attr(not(test), allow(dead_code))] // (G1f prints the nodes: EXPLAIN and pondra.flows)
     pub nodes: Vec<Node>,
     /// The view's rule: OnChange or AddsUp (kept from each change, in its commit), ByKey or Whole (its query run again); never Top, which is its nodes'.
     pub view: Rule,
@@ -375,6 +400,12 @@ impl Way {
 /// or whole; a source kept by key whose replaced rows it can't take back: by key or whole; else kept from each change.
 pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
     way_in(crate::registry::get().section::<ChangeRules>(), plan, source)
+}
+
+/// Each node of a view's plan with its kind's rule (no way chosen, so no first rows: `topped`), as `how` says them: a view
+/// whose refresh is asked (`refresh = 'full'` or `'by key'`) runs as asked, whatever its way (`views::made`).
+pub fn said(plan: &LogicalPlan, source: &str) -> Vec<String> {
+    walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().map(Node::said).collect()
 }
 
 /// `way` by the rules in `rules` (the registry's, or a test's own: an extension's node with its entry or without).
