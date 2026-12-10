@@ -1918,7 +1918,8 @@ fn distinct_aliases(s: &mut Select) {
 /// A name given twice in one SELECT list, as Postgres reads it (12-09 audit M6): each output name, a bare column's own or an
 /// AS, is the column a reference to it reads, so a name two items have is refused where it is read, not read as the first
 /// quietly (`distinct_aliases` names the later one only so the planner takes the list):
-/// - a table's, a view's or a materialized view's columns made from the list (`CREATE TABLE … AS`, `CREATE VIEW`): 42701;
+/// - a table's, a view's or a materialized view's columns made from the list (`CREATE TABLE … AS`, `CREATE VIEW`), `*` or `s.*`
+///   included over a subquery or CTE that gives a name twice (`twice_seen`): 42701;
 /// - a reference to it, alone or with the subquery's name, from the SELECT whose FROM has a subquery or a CTE that gives it
 ///   twice (`SELECT a FROM (SELECT 1 AS a, 2 AS a) s`), or a USING naming it: 42702;
 /// - the query's own ORDER BY naming it where the two items are not one expression (`SELECT x, 1 AS x … ORDER BY x`): 42702.
@@ -1929,7 +1930,7 @@ fn names_twice(stmt: &Statement) -> Result<()> {
         Statement::CreateView(v) if v.columns.is_empty() => Some(&*v.query),
         _ => None,
     };
-    if let Some(name) = made.and_then(|q| twice(q).into_iter().next()) {
+    if let Some(name) = made.and_then(|q| twice_seen(q, &[]).into_iter().next()) {
         bail!(crate::codes::coded("42701", format!("column \"{name}\" specified more than once")));
     }
     let mut v = Twice { ctes: Vec::new() };
@@ -1966,7 +1967,11 @@ fn naming_select(q: &Query) -> Option<&Select> {
 
 /// The output names a query's columns have twice (`item_name`), in the order they first come.
 fn twice(q: &Query) -> Vec<String> {
-    let Some(s) = naming_select(q) else { return vec![] };
+    naming_select(q).map_or(vec![], twice_items)
+}
+
+/// The names a SELECT's named items give twice (`item_name`), in the order they first come.
+fn twice_items(s: &Select) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (name, _) in s.projection.iter().filter_map(item_name) {
@@ -1975,6 +1980,73 @@ fn twice(q: &Query) -> Vec<String> {
         }
     }
     out
+}
+
+/// The output names a query gives twice, seeing through `*` and `s.*` over a subquery or a CTE that gives a name twice.
+/// `ctes` are the CTEs in scope, with the names each gives twice; the query's own are added to them.
+fn twice_seen(q: &Query, ctes: &[(String, Vec<String>)]) -> Vec<String> {
+    let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+    let mut ctes = ctes.to_vec();
+    for c in q.with.iter().flat_map(|w| &w.cte_tables) {
+        // (a CTE with a column list is renamed, so it gives nothing; it still hides an outer CTE of the same name)
+        let names = if c.alias.columns.is_empty() { twice_seen(&c.query, &ctes) } else { Vec::new() };
+        ctes.push((lower(&c.alias.name), names));
+    }
+    let Some(s) = naming_select(q) else { return vec![] };
+    let mut out = twice_items(s);
+    let star = |i: &SelectItem| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
+    if !s.projection.iter().any(star) {
+        return out;
+    }
+    let mut rels = Vec::new();
+    for t in &s.from {
+        relations_twice(&t.relation, &ctes, &mut rels);
+        for j in &t.joins {
+            relations_twice(&j.relation, &ctes, &mut rels);
+        }
+    }
+    for item in &s.projection {
+        let picked: Vec<&Vec<String>> = match item {
+            SelectItem::Wildcard(_) => rels.iter().map(|(_, names)| names).collect(),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
+                let Some(qualifier) = n.0.last().and_then(|p| p.as_ident()).map(lower) else { continue };
+                rels.iter().filter(|(by, _)| by.as_ref() == Some(&qualifier)).map(|(_, names)| names).collect()
+            }
+            _ => continue,
+        };
+        for name in picked.into_iter().flatten() {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The names a FROM relation gives twice, with the name its references qualify it by (a subquery's alias, or a CTE's alias or
+/// its own name), pushed to `out`; a nested join's relations are their own. Only a subquery or a CTE gives any.
+fn relations_twice(r: &TableFactor, ctes: &[(String, Vec<String>)], out: &mut Vec<(Option<String>, Vec<String>)>) {
+    let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+    let (by, names) = match r {
+        TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+            (alias.as_ref().map(|a| lower(&a.name)), twice_seen(subquery, ctes))
+        }
+        TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+            let Some(called) = name.0[0].as_ident().map(lower) else { return };
+            let Some(names) = ctes.iter().rev().find(|(c, _)| *c == called).map(|(_, n)| n.clone()) else { return };
+            (Some(alias.as_ref().map_or(called, |a| lower(&a.name))), names)
+        }
+        TableFactor::NestedJoin { table_with_joins, .. } => {
+            for inner in std::iter::once(&table_with_joins.relation).chain(table_with_joins.joins.iter().map(|j| &j.relation)) {
+                relations_twice(inner, ctes, out);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if !names.is_empty() {
+        out.push((by, names));
+    }
 }
 
 /// The walk `names_twice` makes: each query's CTEs that give a name twice, in scope for the SELECTs inside it.
@@ -5302,6 +5374,11 @@ mod tests {
             ("CREATE TABLE t2 AS SELECT 1 AS a, 2 AS a", ("42701", given("a"))),
             ("CREATE VIEW v AS SELECT x, 1 AS x FROM t", ("42701", given("x"))),
             ("CREATE MATERIALIZED VIEW v AS SELECT t.x, u.x FROM t, u", ("42701", given("x"))),
+            ("CREATE TABLE t2 AS SELECT * FROM (SELECT 1 AS a, 2 AS a) s", ("42701", given("a"))),
+            ("CREATE VIEW v AS WITH c AS (SELECT 1 AS a, 2 AS a) SELECT * FROM c", ("42701", given("a"))),
+            ("CREATE MATERIALIZED VIEW v AS SELECT s.* FROM t, (SELECT 1 AS b, 2 AS b) s", ("42701", given("b"))),
+            ("CREATE TABLE t2 AS SELECT * FROM (SELECT * FROM (SELECT 1 AS a, 2 AS a) x) y", ("42701", given("a"))),
+            ("CREATE TABLE t2 AS WITH s AS (SELECT 1 AS a, 2 AS a) SELECT * FROM s", ("42701", given("a"))),
             ("SELECT a FROM (SELECT 1 AS a, 2 AS a) s", ("42702", ambiguous("a"))),
             ("SELECT s.a FROM (SELECT 1 AS a, 2 AS A) s", ("42702", ambiguous("a"))),
             ("SELECT 1 FROM (SELECT 1 AS a, 2 AS a) AS s WHERE a > 0", ("42702", ambiguous("a"))),
@@ -5324,6 +5401,9 @@ mod tests {
             "CREATE VIEW v (p, q) AS SELECT 1 AS a, 2 AS a",
             "INSERT INTO t SELECT 1 AS a, 2 AS a",
             "WITH c (p, q) AS (SELECT 1 AS a, 2 AS a) SELECT p FROM c",
+            "CREATE TABLE t2 AS SELECT t.* FROM t, (SELECT 1 AS a, 2 AS a) s",
+            "CREATE VIEW v AS WITH c (p, q) AS (SELECT 1 AS a, 2 AS a) SELECT * FROM c",
+            "CREATE TABLE t2 AS SELECT * FROM (SELECT 1 AS a, 2 AS a) s (p, q)",
         ] {
             assert_eq!(refused(sql), None, "{sql}");
         }
