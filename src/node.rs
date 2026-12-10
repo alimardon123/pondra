@@ -6974,7 +6974,7 @@ mod tests {
             for sql in ["INSERT INTO a VALUES (3, 'z')", "DELETE FROM a WHERE v = 1"] {
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            let moved = crate::rerun::moved_rows(&lake, "a", d, lake.visible()).await.unwrap();
+            let moved = crate::rerun::moved_rows(&lake, "a", d, lake.visible(), &crate::auth::Principal::node().scope).await.unwrap();
             assert_eq!(moved_text(&moved.added, &["v", "w"]), ["3,z"]);
             assert_eq!(moved_text(&moved.gone, &["v", "w"]), ["1,x"]);
             for b in moved.added.iter().chain(&moved.gone) {
@@ -7005,7 +7005,7 @@ mod tests {
             app.checkpoint().await.unwrap(); // (a tier round, then each changed table purged: `App::checkpoint`)
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("a")).await.unwrap().unwrap();
             assert!(meta.purged() > n, "CHECKPOINT purged a past {n}");
-            let moved = crate::rerun::moved_rows(&lake, "a", d, n).await.unwrap();
+            let moved = crate::rerun::moved_rows(&lake, "a", d, n, &crate::auth::Principal::node().scope).await.unwrap();
             assert_eq!(moved_text(&moved.added, &["v"]), ["2"], "as of {n}: back from a$deleted");
             assert!(moved.gone.is_empty(), "nothing taken away in ({d}, {n}]");
             marks.abort();
@@ -7033,10 +7033,10 @@ mod tests {
             app.tier_all(0).await.unwrap(); // (its files past d: read as of d through its past, `past::keyed`)
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
             assert!(crate::tier::keeps_past(&meta) && meta.rows_at > d, "k keeps its past, and a tier round moved its files past {d}");
-            let moved = crate::rerun::moved_rows(&lake, "k", d, n).await.unwrap();
+            let moved = crate::rerun::moved_rows(&lake, "k", d, n, &crate::auth::Principal::node().scope).await.unwrap();
             assert_eq!(moved_text(&moved.gone, &["c_id", "tier"]), ["1,silver", "2,gold"], "as of {d}");
             assert_eq!(moved_text(&moved.added, &["c_id", "tier"]), ["1,gold"], "as of {n}");
-            let none = crate::rerun::moved_rows(&lake, "k", n, n).await.unwrap();
+            let none = crate::rerun::moved_rows(&lake, "k", n, n, &crate::auth::Principal::node().scope).await.unwrap();
             assert!(none.added.is_empty() && none.gone.is_empty(), "no commit in ({n}, {n}]: no key, no rows");
             marks.abort();
         })
@@ -7062,7 +7062,7 @@ mod tests {
             m.past_from = Some((n + 1, crate::log::now_ms()));
             lake.cat.commit(vec![(crate::store::table_key("k"), crate::store::json(&m))], &[]).await.unwrap();
             assert!(!crate::past::as_of(&m, d) && m.rows_at > d, "k can't be read as of {d}, and its files moved past it");
-            let e = crate::rerun::moved_rows(&lake, "k", d, n).await.err().expect("refused");
+            let e = crate::rerun::moved_rows(&lake, "k", d, n, &crate::auth::Principal::node().scope).await.err().expect("refused");
             assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
             marks.abort();
         })
