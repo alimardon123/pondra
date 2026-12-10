@@ -233,9 +233,9 @@ pub fn said(p: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// `f`, the node's own vital work ([`Vital::Stop`]): a panic in it stops the node (its `life`'s `stop`), and unwinds on.
-/// Where it runs (a task of the node's, or a job's run on the queries' runtime) is the caller's.
-pub async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> T {
-    match AssertUnwindSafe(f).catch_unwind().await {
+/// Where it runs (a task of the node's, or a job's run on the queries' runtime) is the caller's. (not an `async` fn: one that awaits the future it is given holds it twice, `leaving`)
+pub fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> impl Future<Output = T> {
+    AssertUnwindSafe(f).catch_unwind().map(move |r| match r {
         Ok(v) => v,
         Err(p) => {
             // (a library's node restarting in place unwinds the task that asked for it, and its supervisor has been
@@ -246,7 +246,7 @@ pub async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Outp
             }
             std::panic::resume_unwind(p)
         }
-    }
+    })
 }
 
 tokio::task_local! {
@@ -255,8 +255,8 @@ tokio::task_local! {
 }
 
 /// `f` as the node's own work: with no principal set, rights take it for the node's (`auth::Principal::node`), and work
-/// with neither is refused and sees nothing. A spawned task keeps no task-local, so [`Tasks::spawn_node`] sets it.
-pub async fn as_node<F: Future>(f: F) -> F::Output { NODE.scope((), f).await }
+/// with neither is refused and sees nothing. A spawned task keeps no task-local, so [`Tasks::spawn_node`] sets it. (not an `async` fn: one that awaits the future it is given holds it twice, `leaving`)
+pub fn as_node<F: Future>(f: F) -> impl Future<Output = F::Output> { NODE.scope((), f) }
 
 /// Is this the node's own work ([`as_node`])?
 pub fn node_work() -> bool { NODE.try_with(|_| ()).is_ok() }
@@ -303,11 +303,9 @@ impl Tasks {
     /// `stop`) when `vital` is [`Vital::Stop`], and ends only the task otherwise.
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, life) = (as_node(f), self.life.clone());
-        let f = async move {
-            match vital {
-                Vital::Stop => stops_the_node(life, f).await,
-                Vital::Own => f.await,
-            }
+        let f = match vital {
+            Vital::Stop => futures::future::Either::Left(stops_the_node(life, f)),
+            Vital::Own => futures::future::Either::Right(f),
         };
         track(&self.started, |leaves| tokio::spawn(leaving(f, leaves)))
     }

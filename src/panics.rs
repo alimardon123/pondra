@@ -38,9 +38,12 @@ fn counted(node: &crate::node_state::NodeState) -> (crate::node_state::Busy, usi
 }
 
 /// `door`, with its place in its node's count of requests in flight already taken, and the places it holds (`HELD`).
-async fn caught<T>(busy: crate::node_state::Busy, depth: usize, f: impl Future<Output = T>) -> Result<T, String> {
-    let _busy = busy;
-    HELD.scope(depth, AssertUnwindSafe(f).catch_unwind()).await.map_err(|p| crate::spawns::said(&*p))
+fn caught<T>(busy: crate::node_state::Busy, depth: usize, f: impl Future<Output = T>) -> impl Future<Output = Result<T, String>> {
+    // (not an `async` fn, which would hold `f` twice: `busy` goes as the work ends, or with it, dropped unfinished)
+    HELD.scope(depth, AssertUnwindSafe(f).catch_unwind()).map(move |r| {
+        drop(busy);
+        r.map_err(|p| crate::spawns::said(&*p))
+    })
 }
 
 /// Run a request on the runtime queries run on, as [`door`] does. Queries and the node's own work
