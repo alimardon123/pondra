@@ -66,6 +66,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope,
         true => None,
         false => session_for(lake, &views, scope).await,
     };
+    let state = session.as_ref().map(|s| s.state()); // (one copy of its state for every view: each is a clone of all of it)
     for o in objects {
         let Some(l) = lakes.get(&o.lake) else { continue };
         let partial = match matches!(o.kind, "table" | "view" | "materialized view" | "external table") {
@@ -74,7 +75,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope,
         };
         let more = match o.kind {
             "table" | "materialized view" => stored_parts(l, o, partial.as_ref(), scope).await?,
-            "view" | "external table" => view_parts(session.as_ref(), plan, l, o, &here, partial.as_ref(), scope).await?,
+            "view" | "external table" => view_parts(state.as_ref(), plan, l, o, &here, partial.as_ref(), scope).await?,
             "function" | "macro" | "table function" | "procedure" => {
                 if !routines.contains_key(&o.lake) {
                     routines.insert(o.lake.clone(), crate::routines::listed(l).await?);
@@ -172,11 +173,11 @@ async fn column_comments(l: &Lake, local: &str) -> Result<HashMap<String, String
 
 /// A stored view's or external table's columns, as its query names and types them now, with their
 /// comments, planned in `session` (every view's, made once) under the name it is reached by there.
-async fn view_parts(session: Option<&SessionContext>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn view_parts(session: Option<&datafusion::execution::session_state::SessionState>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
     let stored = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await?;
     let columns: Vec<(String, Option<String>)> = match (session, plan) {
-        (Some(ctx), _) => columns_in(ctx, &reached_as(o, here)).await.unwrap_or_default().into_iter().map(|(c, t)| (c, Some(t))).collect(), // (a view that won't plan has no columns to list)
+        (Some(state), _) => columns_in(state, &reached_as(o, here)).await.unwrap_or_default().into_iter().map(|(c, t)| (c, Some(t))).collect(), // (a view that won't plan has no columns to list)
         (None, true) => vec![],
         (None, false) => stored.iter().flat_map(|v| v.about.keys()).map(|c| (c.clone(), None)).collect(), // (unplanned: those that say what they mean)
     };
@@ -272,11 +273,17 @@ fn session_for<'a>(lake: &'a Lake, views: &'a [String], scope: &'a crate::rights
     Box::pin(async move { crate::query::session_for(lake, &format!("SELECT * FROM {}", views.join(", ")), "", None, scope).await.ok() })
 }
 
-/// A relation's columns, as a query in `ctx` names and types them. Planned, not run (`LIMIT 0`).
-fn columns_in<'a>(ctx: &'a SessionContext, named: &'a str) -> BoxFuture<'a, Result<Vec<(String, String)>>> {
+/// A relation's columns, as a query in `state` names and types them: planned and analyzed, not run (`LIMIT 0`), so typed
+/// as `query::run_schema` types them, a union column as its text (as `engine::sql` plans one). Planned in the state
+/// itself, with no frame made: a frame holds a copy of the whole state, and a listing plans every view.
+fn columns_in<'a>(state: &'a datafusion::execution::session_state::SessionState, named: &'a str) -> BoxFuture<'a, Result<Vec<(String, String)>>> {
     Box::pin(async move {
-        let df = crate::engine::sql(ctx, &format!("SELECT * FROM {named} LIMIT 0")).await?;
-        Ok(crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::type_names::name(f.data_type()))).collect())
+        let plan = state.create_logical_plan(&format!("SELECT * FROM {named} LIMIT 0")).await?;
+        let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
+        Ok(plan.schema().fields().iter().map(|f| (f.name().clone(), match f.data_type() {
+            datafusion::arrow::datatypes::DataType::Union(..) => crate::type_names::name(&datafusion::arrow::datatypes::DataType::Utf8),
+            t => crate::type_names::name(t),
+        })).collect())
     })
 }
 
@@ -724,23 +731,24 @@ fn objects_batch(all: &[Object]) -> Result<datafusion::arrow::array::RecordBatch
 /// `pondra.parts` as a batch: one row per part, its object's place and kind beside it.
 fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch> {
     use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
-    let p = |f: &dyn Fn(&PartRow) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    // (each column's text read where it is, not copied first: a listing has a row for every column of every table)
+    let p = |f: &dyn Fn(&PartRow) -> Option<&str>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
     Ok(RecordBatch::try_from_iter(vec![
-        ("kind", p(&|p| Some(p.kind.to_string()))),
-        ("lake", p(&|p| Some(p.lake.clone()))),
-        ("schema", p(&|p| p.schema.clone())),
-        ("object", p(&|p| Some(p.object.clone()))),
-        ("object_kind", p(&|p| Some(p.object_kind.to_string()))),
-        ("name", p(&|p| Some(p.name.clone()))),
+        ("kind", p(&|p| Some(p.kind))),
+        ("lake", p(&|p| Some(&p.lake))),
+        ("schema", p(&|p| p.schema.as_deref())),
+        ("object", p(&|p| Some(&p.object))),
+        ("object_kind", p(&|p| Some(p.object_kind))),
+        ("name", p(&|p| Some(&p.name))),
         ("position", Arc::new(all.iter().map(|p| p.position).collect::<datafusion::arrow::array::Int32Array>()) as ArrayRef),
-        ("type", p(&|p| p.ty.clone())),
-        ("comment", p(&|p| p.comment.clone())),
-        ("definition", p(&|p| p.definition.clone())),
+        ("type", p(&|p| p.ty.as_deref())),
+        ("comment", p(&|p| p.comment.as_deref())),
+        ("definition", p(&|p| p.definition.as_deref())),
     ]
     .into_iter()
     .map(|(n, a)| (n.to_string(), a))
     // (then a column for each key of what a part means that the registry has now, `about.rs`: label, synonyms, …)
-    .chain(meant_keys(crate::about::Part::Column).into_iter().map(|k| (k.to_string(), p(&|p| about_text(p, k)))))
+    .chain(meant_keys(crate::about::Part::Column).into_iter().map(|k| (k.to_string(), Arc::new(all.iter().map(|p| about_text(p, k)).collect::<StringArray>()) as ArrayRef)))
     .collect::<Vec<_>>())?)
 }
 
