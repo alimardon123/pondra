@@ -1541,10 +1541,10 @@ impl OwnCode {
         });
         let aggregate = |f: &datafusion::physical_expr::aggregate::AggregateFunctionExpr| self.aggregate.iter().any(|is| is(f.fun()));
         let windows = p.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr()).or_else(|| p.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
-        let over = |w: &Arc<dyn datafusion::physical_expr::window::WindowExpr>| {
+        fn over(w: &Arc<dyn datafusion::physical_expr::window::WindowExpr>) -> Option<&datafusion::physical_expr::aggregate::AggregateFunctionExpr> {
             let w = w.as_any();
             w.downcast_ref::<PlainAggregateWindowExpr>().map(|a| a.get_aggregate_expr()).or_else(|| w.downcast_ref::<SlidingAggregateWindowExpr>().map(|a| a.get_aggregate_expr()))
-        };
+        }
         own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| aggregate(&**f)))
             || windows.is_some_and(|w| w.iter().filter_map(over).any(aggregate))
     }
