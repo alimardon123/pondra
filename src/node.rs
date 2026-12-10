@@ -1252,6 +1252,106 @@ mod tests {
         .await;
     }
 
+    /// The Postgres door's information_schema lists every row the SQL door's (DataFusion's) lists, for a lake with one of each
+    /// thing a listing names: a table, a view, a materialized view, an external table, a table renamed, a schema, a session's
+    /// temporary table and another database (attached as it was at a moment), whose tables, views, columns and schemas it
+    /// lists under its name (type names D2a, L1 12-09). The rows it leaves out are the SQL door's doubles of that database, as
+    /// a schema of this one, which the console never showed. It lists information_schema's own tables too, and says a
+    /// column in Postgres's words. Both doors' rows are printed (`PARITY_DIFF`), for the swap's diff (D2b).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn information_schema_rows_of_both_doors() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let scope = &node.scope;
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move {
+                    let done = async {
+                        let text = crate::routines::expand_front(&app.lake, &sql, &node.scope).await?.text;
+                        let stmt = crate::write::parse(&text).ok_or_else(|| anyhow::anyhow!("not a statement"))?;
+                        crate::write::on_node(app, stmt, None, node).await
+                    };
+                    if let Err(e) = done.await {
+                        eprintln!("PARITY_DIFF setup failed: {sql}: {e:#}"); // (the rest still runs: one build shows every difference)
+                    }
+                }
+            };
+            let dir = std::env::temp_dir().join(format!("pondra-parity-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let csv = dir.join("e.csv");
+            std::fs::write(&csv, "a,b\n1,x\n").unwrap();
+            run("CREATE TYPE mood AS ENUM ('sad', 'ok')".into()).await;
+            run("CREATE TABLE t (id INT NOT NULL, u UUID, v VARCHAR(3), m mood, l BIGINT[], d DECIMAL(10, 2), ts TIMESTAMP)".into()).await;
+            run("INSERT INTO t VALUES (1, '0f0e5a1c-0000-4000-8000-000000000000', 'abc', 'ok', [1], 1.5, TIMESTAMP '2026-01-01 00:00:00')".into()).await;
+            run("CREATE VIEW v AS SELECT id, v FROM t".into()).await;
+            run("CREATE MATERIALIZED VIEW mv AS SELECT id, count(*) AS n FROM t GROUP BY id".into()).await;
+            crate::ext::scope(true, run(format!("CREATE EXTERNAL TABLE ext STORED AS CSV LOCATION '{}' OPTIONS ('format.has_header' 'true')", csv.display()))).await; // (the node's owner: a path on its disk)
+            run("CREATE SCHEMA s".into()).await;
+            run("CREATE TABLE s.old (a BIGINT)".into()).await;
+            run("ALTER TABLE s.old RENAME TO renamed".into()).await;
+            let at = app.lake.visible();
+            run(format!("ATTACH memory AS back AT (VERSION => {at})")).await;
+            if let Err(e) = in_session(&app, "s1", "CREATE TEMP TABLE tmp (a INT)").await {
+                eprintln!("PARITY_DIFF setup failed: {e:#}");
+            }
+            let shown = |b: &anyhow::Result<Vec<datafusion::arrow::array::RecordBatch>>| match b {
+                Ok(b) => datafusion::arrow::util::pretty::pretty_format_batches(b).unwrap().to_string(),
+                Err(e) => format!("ERROR {e:#}"),
+            };
+            let rows = |b: &anyhow::Result<Vec<datafusion::arrow::array::RecordBatch>>| -> std::collections::BTreeSet<Vec<String>> {
+                let b = b.as_ref().unwrap_or_else(|e| panic!("{e:#}"));
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap()).collect())).collect()
+            };
+            let session = || crate::temp::named(&app.lake, Some("s1".into()));
+            let both = |sql: &'static str| {
+                let (app, session) = (&app, &session);
+                async move {
+                    let old = crate::ext::scope(true, crate::temp::SESSION.scope(session(), app.query(sql, Some("0"), scope))).await;
+                    let new = crate::ext::scope(true, crate::temp::SESSION.scope(session(), crate::pg_catalog::over_http(&app.lake, sql, scope))).await;
+                    eprintln!("PARITY_DIFF === {sql}\n--- DataFusion's (the SQL door today)\n{}\n--- the Postgres door's\n{}\n", shown(&old), shown(&new));
+                    (old, new)
+                }
+            };
+            let home = crate::ddl::lake_name(&app.lake);
+            let (schemata, new_schemata) = both("SELECT catalog_name, schema_name FROM information_schema.schemata").await;
+            let (schemata, new_schemata) = (rows(&schemata), rows(&new_schemata));
+            // Every row the SQL door lists today is the Postgres door's too, but a database attached listed again as a schema of
+            // this one (`memory.back.t`; its own name lists it, `back.public.t`): exactly the rows the console's Data tree never
+            // showed, which leaves out a schema named as a catalog is (`console.js`, `catalog()`)
+            let catalogs: std::collections::BTreeSet<&String> = schemata.iter().map(|r| &r[0]).collect();
+            let kept = |old: &std::collections::BTreeSet<Vec<String>>, new: &std::collections::BTreeSet<Vec<String>>, what: &str| {
+                let gone: std::collections::BTreeSet<&Vec<String>> = old.difference(new).collect();
+                let doubled: std::collections::BTreeSet<&Vec<String>> = old.iter().filter(|r| catalogs.contains(&r[1])).collect();
+                assert_eq!(gone, doubled, "{what}: the rows the SQL door lists and the Postgres door doesn't, and those the console hid");
+                doubled.len()
+            };
+            assert_eq!(kept(&schemata, &new_schemata, "schemata"), 1, "memory.back");
+            let (old, new) = both("SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables").await;
+            let (old, new) = (rows(&old), rows(&new));
+            assert_eq!(kept(&old, &new, "tables"), 2, "memory.back.t and memory.back.v");
+            let view = |r: &Vec<String>| old.contains(&[r.as_slice(), &["VIEW".to_string()]].concat()); // (DataFusion's views lists its tables too)
+            for (c, sc, t, k) in [(home.as_str(), "pg_temp_1", "tmp", "BASE TABLE"), ("back", "information_schema", "columns", "VIEW"), (home.as_str(), "information_schema", "table_constraints", "VIEW")] {
+                assert!(new.contains(&vec![c.to_string(), sc.to_string(), t.to_string(), k.to_string()]), "tables: {c}.{sc}.{t} {k}");
+            }
+            assert!(!new.iter().any(|r| catalogs.contains(&r[1])), "an attached database is listed by its own name alone");
+            let (old, new) = both("SELECT table_catalog, table_schema, table_name, column_name FROM information_schema.columns").await;
+            kept(&rows(&old), &rows(&new), "columns");
+            let (views, new_views) = both("SELECT table_catalog, table_schema, table_name FROM information_schema.views").await;
+            kept(&rows(&views).into_iter().filter(view).collect(), &rows(&new_views), "views");
+            // (and in Postgres's words: a column's place from 1, NOT NULL as NO, a declared type, a view's definition)
+            let (_, new) = both("SELECT table_catalog, column_name, ordinal_position, is_nullable, data_type, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 't' AND column_name IN ('id', 'u', 'm') ORDER BY 1, 3").await;
+            let h = home.as_str();
+            let want = [[h, "id", "1", "NO", "integer", "int4"], [h, "u", "2", "YES", "uuid", "uuid"], [h, "m", "4", "YES", "USER-DEFINED", "mood"], ["back", "id", "1", "YES", "integer", "int4"], ["back", "u", "2", "YES", "text", "text"], ["back", "m", "4", "YES", "text", "text"]];
+            assert_eq!(rows(&new), want.iter().map(|r| r.iter().map(|x| x.to_string()).collect()).collect(), "columns, in Postgres's words");
+            let _ = both("SELECT * FROM information_schema.views WHERE table_name = 'v'").await; // (printed: the columns each door has)
+            let _ = both("SELECT * FROM information_schema.columns WHERE table_name = 't' AND column_name = 'd'").await;
+            let _ = both("SELECT * FROM information_schema.tables WHERE table_name = 't'").await;
+            std::fs::remove_dir_all(&dir).ok();
+        })
+        .await;
+    }
+
     /// V4 of the views design (his yes 12-02): a view read AT (…) is its query as it is now, each table and view in it read
     /// at the one moment, worked out once: as of each commit and as of its time, the rows its query gives written with
     /// each table AT (…), through a view over a view, a join, an update, a delete and a tiering. A table's own AT in a
