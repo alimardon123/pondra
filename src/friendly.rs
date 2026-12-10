@@ -407,7 +407,6 @@ impl std::ops::Deref for Tokens<'_> {
 impl<'a> Tokens<'a> {
     fn of(sql: &'a str) -> Option<Self> { Some(Tokens { sql, t: crate::text::tokens(sql)? }) }
     fn end(&self, i: usize) -> usize { self.t.end.get(i).copied().unwrap_or(self.sql.len()) }
-    fn span(&self, from: usize, to: usize) -> &'a str { &self.sql[self.start.get(from).copied().unwrap_or(self.sql.len())..self.start.get(to).copied().unwrap_or(self.sql.len())] }
     fn edit(&self, mut edits: Vec<(usize, usize, String)>) -> String {
         let mut out = self.sql.to_string();
         edits.sort_by_key(|e| std::cmp::Reverse(e.0));

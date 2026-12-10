@@ -428,7 +428,7 @@ pub enum Ddl {
     ExecuteTask { name: String, params: std::collections::HashMap<String, Value> }, // EXECUTE TASK name (…): a tick claimed now (ADR-045)
     AlterTask { name: String, suspended: bool },                  // ALTER TASK name SUSPEND | RESUME
     RefreshView { name: String }, // REFRESH MATERIALIZED VIEW name: a view that runs its query again runs now, and this waits for it (M17)
-    RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it
+    RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it, or given the columns a newer build adds
     AuditLog, // the audit log's (`pondra.audit`), the same way (`audit.rs`)
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
     Fed { table: String, columns: std::collections::BTreeMap<String, crate::column_lineage::Sources> }, // what a write's columns come from (`column_lineage.rs`)
@@ -3797,7 +3797,7 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     let unique = names.iter().enumerate().all(|(i, c)| !names[..i].contains(c));
     let Some(order) = order.filter(|o| unique && o.len() == names.len() && o.iter().enumerate().any(|(i, &p)| i != p)) else { return Ok(None) };
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let asked = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).map(|q| q.to_string());
+    let asked = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).map(|q| crate::text::print(&q));
     let Ok(written) = crate::rules::alter::moved(v.query(), &order) else { return Ok(None) };
     if asked.as_deref() != Ok(written.as_str()) {
         return Ok(None); // (more than its order changes)
