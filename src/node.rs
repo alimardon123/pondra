@@ -1934,6 +1934,76 @@ mod tests {
         .await
     }
 
+    /// Keyed views B3: a loader's batches into a keyed table that views kept from each change follow go through its leader's lock
+    /// (`log::routed`), which looks the batch's keys up once and hands the views the rows they replace (`constraints::append`):
+    /// new keys, replaced ones, a key twice in one batch (the row the table keeps), delete markers (one of a key the table doesn't
+    /// hold), and, by `order_by`, a late row the table doesn't keep and a tie the later row wins. Each view equals its query after
+    /// each batch. Another engine's change to such a table is refused, naming the views (`views::not_taken_back`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_loaders_batches_hand_a_keyed_tables_views_the_rows_they_replace() {
+        use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+        use std::sync::Arc;
+        type Row = (i64, Option<&'static str>, Option<i64>, i64, bool); // (id, g, v, ts, _deleted)
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for (t, with) in [("lt", ""), ("lo", " WITH (order_by = 'ts')")] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT, ts BIGINT){with}")).await.unwrap();
+            }
+            let views = [
+                ("ltg", "g, s, n", "SELECT g, sum(v) AS s, count(*) AS n FROM lt GROUP BY g"),
+                ("ltr", "id, g, v", "SELECT id, g, v FROM lt WHERE v > 0"),
+                ("log", "g, s, n", "SELECT g, sum(v) AS s, count(*) AS n FROM lo GROUP BY g"),
+                ("lor", "id, g, v, ts", "SELECT id, g, v, ts FROM lo WHERE v > 0"),
+            ];
+            for (name, _, sql) in &views {
+                run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
+            }
+            let mut seq = 0;
+            let mut send = |t: &'static str, rows: Vec<Row>| {
+                seq += 1;
+                let (app, node, src) = (app.clone(), node.clone(), crate::log::Src { producer: format!("door-{t}"), seq, prev: None, door: false, for_table: None });
+                async move {
+                    let batch = RecordBatch::try_from_iter([
+                        ("id", Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef),
+                        ("g", Arc::new(StringArray::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())) as ArrayRef),
+                        ("v", Arc::new(Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())) as ArrayRef),
+                        ("ts", Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))) as ArrayRef),
+                        ("_deleted", Arc::new(BooleanArray::from(rows.iter().map(|r| r.4).collect::<Vec<_>>())) as ArrayRef),
+                    ])
+                    .unwrap();
+                    let w = crate::writer::Writer::open(&app, Some(node.clone()), t, crate::rules::How::Load, crate::writer::Ask::Load { deletes: true })
+                        .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
+                    let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
+                    assert!(!q.ack.await.unwrap().duplicate);
+                }
+            };
+            let gone = |id| (id, None, None, 0, true);
+            let batches: [(&str, &str, Vec<Row>); 9] = [
+                ("lt", "new keys", vec![(1, Some("a"), Some(1), 0, false), (2, Some("a"), Some(2), 0, false), (3, Some("b"), Some(3), 0, false)]),
+                ("lt", "replaced keys, 2 twice", vec![(1, Some("b"), Some(10), 0, false), (2, Some("a"), Some(5), 0, false), (2, Some("b"), Some(6), 0, false), (4, Some("a"), Some(4), 0, false)]),
+                ("lt", "markers, 9 not held, 4 given then deleted", vec![gone(3), gone(9), (4, Some("a"), Some(7), 0, false), gone(4)]),
+                ("lt", "4 again, 1 and 5 out of ltr", vec![(4, Some("b"), Some(-1), 0, false), (5, Some("a"), Some(0), 0, false), (1, Some("a"), Some(-2), 0, false)]),
+                ("lo", "new keys", vec![(1, Some("a"), Some(1), 10, false), (2, Some("a"), Some(2), 10, false)]),
+                ("lo", "a late row of 1: kept out", vec![(1, Some("b"), Some(5), 5, false)]),
+                ("lo", "2 twice: the greater ts, though first", vec![(2, Some("b"), Some(3), 20, false), (2, Some("a"), Some(4), 15, false)]),
+                ("lo", "1 at its ts: the later wins, and a late marker of 2", vec![(1, Some("c"), Some(9), 10, false), (2, None, None, 19, true)]),
+                ("lo", "2 deleted at a later ts", vec![(2, None, None, 25, true)]),
+            ];
+            for (t, at, rows) in batches {
+                send(t, rows).await;
+                same(&app, &node, &views, &format!("{t}: {at}")).await;
+            }
+            assert_eq!(answer(&app, &node, "SELECT id, g, v FROM lo ORDER BY id").await, answer(&app, &node, "SELECT 1 AS id, 'c' AS g, 9 AS v").await, "lo keeps 1's row at ts 10, the later");
+            let meta: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("lt")).await.unwrap().unwrap();
+            let refused = crate::views::not_taken_back(&app.lake, "lt", &meta).await.expect_err("views take lt's rows back");
+            assert!(format!("{refused:#}").contains("ltg") && format!("{refused:#}").contains("ltr"), "{refused:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A view's answer on `app`, as its own query gives it, pretty-printed (`same` compares them).
     async fn answer(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> String {
         let front = crate::routines::expand_front(&app.lake, sql, &node.scope).await.unwrap();
@@ -2637,7 +2707,7 @@ mod tests {
                     _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
                 };
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
-                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false }
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
@@ -7051,7 +7121,7 @@ mod tests {
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
             let orphan = || {
                 let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)]).unwrap();
-                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![], followed: None, replaces: false }
+                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![], followed: None }
             };
             let f = crate::log::pack(&app.lake, &[orphan()]).await.unwrap();
             let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
