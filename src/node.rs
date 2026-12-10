@@ -2303,15 +2303,15 @@ mod tests {
             ] {
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            let found = |t: &'static str, key: &'static str, keys: ArrayRef| {
+            let found = |t: &'static str, cols: &'static [&'static str], keys: ArrayRef| {
                 let app = app.clone();
                 async move {
                     let meta = app.lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap();
                     assert!(keys.len() > crate::constraints::LOOKUPS, "more keys than are read one by one");
-                    let probe = RecordBatch::try_from_iter([(key, keys)]).unwrap();
+                    let probe = RecordBatch::try_from_iter([(cols[0], keys)]).unwrap();
                     let got = crate::txn::replaced_by(&app.lake, t, &meta.logical_ref(), &probe, app.lake.visible()).await.unwrap();
-                    let own = meta.columns().count(); // (the table's columns, then its system ones)
-                    let mut rows: Vec<String> = got.iter().flat_map(|b| (0..b.num_rows()).map(move |i| (0..own).map(|c| datafusion::arrow::util::display::array_value_to_string(b.column(c), i).unwrap()).collect::<Vec<_>>().join(" "))).collect();
+                    let shown = |b: &RecordBatch, i| cols.iter().map(|c| datafusion::arrow::util::display::array_value_to_string(b.column_by_name(c).unwrap(), i).unwrap()).collect::<Vec<_>>().join(" ");
+                    let mut rows: Vec<String> = got.iter().flat_map(|b| (0..b.num_rows()).map(move |i| shown(b, i))).collect();
                     rows.sort();
                     rows
                 }
@@ -2325,13 +2325,13 @@ mod tests {
                 }
             };
             let ids: Vec<i32> = (0..90).step_by(2).collect();
-            let got = found("ki", "id", Arc::new(Int32Array::from(ids.clone()))).await;
+            let got = found("ki", &["id", "g", "v"], Arc::new(Int32Array::from(ids.clone()))).await;
             let listed = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
             assert_eq!(got, want(format!("SELECT id, g, v FROM ki WHERE id IN ({listed})")).await);
             assert_eq!(got.len(), 25, "30 held, 5 of them deleted: {got:?}");
             assert!(got.contains(&"20 b 200".to_string()) && got.contains(&"2 a 2".to_string()), "{got:?}");
             let names: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
-            let got = found("ks", "name", Arc::new(StringArray::from(names.clone()))).await;
+            let got = found("ks", &["name", "v"], Arc::new(StringArray::from(names.clone()))).await;
             let listed = names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
             assert_eq!(got, want(format!("SELECT name, v FROM ks WHERE name IN ({listed})")).await);
             assert_eq!(got.len(), 40);
