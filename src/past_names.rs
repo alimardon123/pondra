@@ -199,7 +199,7 @@ fn at_args(t: &ast::TableFactor) -> Result<Option<(&ast::Expr, String, String)>>
     }
     let a = crate::text::args("AT", &args.args).map_err(|_| anyhow!("{SHAPE}"))?;
     ensure!(a.given.len() == 1 && a.named.len() == 1 && ["version", "timestamp", "offset"].contains(&a.named[0].0.as_str()), "{SHAPE}");
-    Ok(Some((a.given[0], a.named[0].0.clone(), a.named[0].1.to_string())))
+    Ok(Some((a.given[0], a.named[0].0.clone(), crate::text::print(a.named[0].1))))
 }
 
 /// `t`, a `pondra_at(…)`, named by `spec`: `"at:<base64url JSON>"`.
@@ -282,7 +282,7 @@ pub(crate) fn ctes<N: ast::VisitMut>(s: &mut N) -> Result<()> {
             for (k, j) in needed {
                 let c = &self.levels[*k].ctes[*j];
                 ensure!(names.insert(crate::text::ident(&c.alias.name)), "{shown} AT (…): it reads two CTEs named {}; name them apart", c.alias.name);
-                ctes.push(c.to_string());
+                ctes.push(crate::text::print(c));
             }
             let recursive = if needed.iter().any(|(k, _)| self.levels[*k].recursive) { "RECURSIVE " } else { "" };
             crate::expander::parse_query(&format!("WITH {recursive}{} {body}", ctes.join(", ")))
@@ -306,7 +306,7 @@ pub(crate) fn ctes<N: ast::VisitMut>(s: &mut N) -> Result<()> {
                         self.alone.push(&**q);
                         return Ok(());
                     }
-                    self.with("(SELECT …)", &needed, &format!("SELECT * FROM ({q}) AS \"_q\""))?
+                    self.with("(SELECT …)", &needed, &format!("SELECT * FROM ({}) AS \"_q\"", crate::text::print(&*q)))?
                 }
                 _ => return Ok(()),
             };
@@ -389,7 +389,7 @@ fn queries<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::
                 Ok(Some((ast::Expr::Subquery(q), at, expr))) => {
                     let ast::TableFactor::Table { alias, .. } = &*t else { return ControlFlow::Continue(()) };
                     let table = alias.as_ref().map_or_else(|| "(SELECT …)".to_string(), |a| a.name.to_string());
-                    Spec { table, at, expr, within: None, query: Some(q.to_string()) }
+                    Spec { table, at, expr, within: None, query: Some(crate::text::print(&*q)) }
                 }
                 Ok(_) => return ControlFlow::Continue(()),
                 Err(e) => return ControlFlow::Break(e),
@@ -638,5 +638,15 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
             assert!(e.to_string().contains("AT reads a query"), "{e}");
         }
+    }
+
+    /// A CTE read AT (…) is written out with its literal as its value: `'a''''b'` is `a''b` in the tree the rewrite makes.
+    #[test]
+    fn a_ctes_at_keeps_a_quoted_literal_as_its_value() {
+        let mut q = crate::expander::parse_query("WITH a AS (SELECT 'a''''b' AS x) SELECT * FROM pondra_at(a, version => 3) AS c").expect("a query");
+        ctes(&mut q).expect("the CTE is written out");
+        let tree = format!("{q:?}");
+        assert!(tree.contains("SingleQuotedString(\"a''b\")"), "{tree}");
+        assert!(!tree.contains("SingleQuotedString(\"a'b\")"), "{tree}");
     }
 }
