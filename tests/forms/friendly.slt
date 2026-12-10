@@ -1088,3 +1088,15 @@ query B
 SELECT 'x' SIMILAR TO CAST(NULL AS TEXT)
 ----
 NULL
+
+# A column named `value` (range()'s and generate_series()'s) right after CASE or NOT inside a call's parentheses: the
+# column, not a named argument's VALUE (generic reads `CASE VALUE …` there as JSON's `key VALUE value`)
+query II
+SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END), abs(CASE value + 1 WHEN 3 THEN 7 ELSE 0 END) FROM range(2, 3)
+----
+0 7
+
+query I
+SELECT count(*) FILTER (WHERE coalesce(NOT VALUE IS NULL, false)) FROM range(0, 5)
+----
+5
