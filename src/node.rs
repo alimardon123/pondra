@@ -2653,6 +2653,59 @@ mod tests {
         .await
     }
 
+    /// A string literal with `''` or `\'` in it, in what the lake stores as text (a view, a materialized view, a macro, a table
+    /// made from a query, a row written from one), answers its value as it was written: the text stored is read back as it
+    /// means (`text::print`), not as sqlparser's own print of the quote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quoted_literal_in_a_stored_object_answers_its_value() {
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::util::display::array_value_to_string;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            // (each answer as its cells' text, row by row)
+            let ask = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let batches: Vec<RecordBatch> = app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<String>>())).collect::<Vec<_>>()
+                }
+            };
+            // (a macro's call is expanded by the front, which `app.query` doesn't run: the text it expands to is asked)
+            let ask_expanded = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let text = crate::routines::expand(&app.lake, sql, &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let batches: Vec<RecordBatch> = app.query(&text, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql} as {text}: {e:#}"));
+                    batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<String>>())).collect::<Vec<_>>()
+                }
+            };
+            run("CREATE TABLE t (g BIGINT, s TEXT)").await;
+            run("INSERT INTO t VALUES (1, 'x'), (2, 'y')").await;
+            run(r"CREATE VIEW v AS SELECT 'a''''b' AS x, 'it\''s' AS y, g FROM t").await;
+            run(r"CREATE MATERIALIZED VIEW mv AS SELECT 'a''''b' AS x, 'it\''s' AS y, g FROM t").await;
+            run("CREATE MACRO m(a) AS a || 'x''''y'").await;
+            run("CREATE MACRO tm() AS TABLE SELECT 'a''''b' AS x").await;
+            run("INSERT INTO t SELECT 3, 'a''''b'").await;
+            run("CREATE TABLE c AS SELECT 'a''''b' AS x").await;
+            assert_eq!(ask("SELECT DISTINCT x, y FROM v").await, [["a''b", r"it\'s"]]);
+            assert_eq!(ask("SELECT DISTINCT x, y FROM mv").await, [["a''b", r"it\'s"]]);
+            assert_eq!(ask_expanded("SELECT m('p')").await, [["px''y"]]);
+            assert_eq!(ask_expanded("SELECT x FROM tm()").await, [["a''b"]]);
+            assert_eq!(ask("SELECT s FROM t WHERE g = 3").await, [["a''b"]]);
+            assert_eq!(ask("SELECT x FROM c").await, [["a''b"]]);
+            marks.abort();
+        })
+        .await
+    }
+
     /// An UPDATE of a key column moves the row (step 10): its old key gone and its new one written in one commit, the row keeping
     /// its id; onto a key another row holds, 23505 and nothing changed; every key moved by one statement, taken (the key is
     /// checked once the statement is done); every row onto one key, 23505; the key it left, free.
