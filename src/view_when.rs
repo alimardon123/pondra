@@ -104,8 +104,8 @@ mod tests {
 
     #[test]
     fn schedule_and_after_are_taken_out_and_kept_as_options() {
-        let (rest, o) = strip("CREATE MATERIALIZED VIEW s.top WITH (refresh = 'full') SCHEDULE '1 minute' AS SELECT 1 AS a").unwrap().unwrap();
-        assert_eq!(rest, "CREATE MATERIALIZED VIEW s.top WITH (refresh = 'full')  AS SELECT 1 AS a");
+        let (rest, o) = strip("CREATE MATERIALIZED VIEW s.top WITH (lateness = '1 minute') SCHEDULE '1 minute' AS SELECT 1 AS a").unwrap().unwrap();
+        assert_eq!(rest, "CREATE MATERIALIZED VIEW s.top WITH (lateness = '1 minute')  AS SELECT 1 AS a");
         assert_eq!(o.get("schedule").map(String::as_str), Some("1 minute"));
         let (rest, o) = strip("create materialized view r (PRIMARY KEY (a)) AFTER load_orders, nightly.load AS SELECT 1 AS a").unwrap().unwrap();
         assert_eq!(rest, "create materialized view r (PRIMARY KEY (a))  AS SELECT 1 AS a");

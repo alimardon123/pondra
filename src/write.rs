@@ -3474,20 +3474,18 @@ fn not_by_inbox(stmt: &Stmt) -> Result<()> {
 /// bucket's inbox (`through_bucket_one`). Each is settled before the next (ATTACH, DETACH: here at once; a materialized
 /// view: filled, `App::settle`), and its notice told here (carried out on the leader, perhaps over HTTP).
 async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
-    let (lake, lock) = (&app.lake, app.seq.is_some().then_some(&*app.lock));
+    let lake = &app.lake;
     let mut out = j!({});
     for mut d in ddls {
         crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
         let done = match &d {
-            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await,
-            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await,
-            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
-            _ => match &app.seq {
-                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await,
-                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await,
-            },
+            // (CREATE OR REPLACE MATERIALIZED VIEW: its new view is made, filled outside the lock, and swapped in, in steps)
+            crate::ddl::Ddl::Replacing { then, .. } if matches!(**then, crate::ddl::Ddl::CreateMaterialized { .. }) => {
+                crate::replace::view_staged(app, d.clone(), job, move |s| sent_one(app, s, job, files, by)).await
+            }
+            _ => sent_one(app, d.clone(), job, files, by).await,
         };
         if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
             let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
@@ -3498,6 +3496,22 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         told(&out);
     }
     Ok(out)
+}
+
+/// One DDL of a statement, carried out as `ddl_listed` says: here when this node leads, else posted to the leader, or sent through the
+/// bucket's inbox (`through_bucket_one`). A backup's, restore's or extension's file is read and written by the node it reached
+/// (`backup::statement`, `extension::fetch`). `replace::view_staged` sends its steps through here too.
+pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let (lake, lock) = (&app.lake, app.seq.is_some().then_some(&*app.lock));
+    match &d {
+        crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await,
+        crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await,
+        _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
+        _ => match &app.seq {
+            Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await,
+            None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await,
+        },
+    }
 }
 
 /// An added check that keeps or leaves out a row (`constraints::added_rule`'s `breaking`): how many rows already there break

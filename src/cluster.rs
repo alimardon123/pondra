@@ -417,7 +417,7 @@ impl Members for Cluster {
     fn reader(&self) -> bool { self.reader }
     fn by_inbox(&self) -> bool { self.by_inbox }
 
-    /// Live members, sorted: shard `s` of a task runs on the one that owns it by key range (`place::shard_owner`).
+    /// Live members, sorted: shard `s` of a task runs on the one that owns it by key range (`place::Shards`).
     fn nodes(&self) -> Vec<String> {
         if !self.is_leader() {
             return if self.leader_ok() { self.view.lock().unwrap().clone() } else { vec![] }; // cut off: run no shards

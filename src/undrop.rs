@@ -164,7 +164,8 @@ pub async fn undrop(lake: &Lake, kind: &str, name: &str, by: &crate::auth::Princ
     }
     let shown = kept.kind.clone();
     if !kept.made.is_empty() {
-        let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&kept.made) else {
+        let made = unasked(&kept.made); // (kept before M17b, its SHOW CREATE may say refresh, now refused: the way is chosen)
+        let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&made) else {
             anyhow::bail!("{name}'s definition doesn't read back as a statement: {}", kept.made);
         };
         for d in ds {
@@ -239,6 +240,18 @@ pub async fn all(lake: &Lake) -> Result<Vec<(String, Kept)>> {
 /// The keys of the kept definitions whose time is up at `now`, for `tier::expire` to delete.
 pub async fn expired(lake: &Lake, now: u64) -> Result<Vec<String>> {
     Ok(lake.cat.scan::<Times>(PREFIX, "dk0").await?.into_iter().filter(|(_, t)| now >= t.at_ms.saturating_add(t.keep_ms)).map(|(k, _)| k).collect())
+}
+
+/// A materialized view's statement as SHOW CREATE wrote it before M17b, without the `refresh = 'full' | 'by key'` it wrote
+/// for a view asked to be kept so (`views::retired` refuses it now: the way is chosen from the query). Only the words
+/// before its `AS` change; its query is as it was.
+fn unasked(made: &str) -> String {
+    let Some((head, query)) = made.split_once(" AS\n") else { return made.to_string() };
+    let mut head = head.to_string();
+    for way in ["full", "by key"] {
+        head = head.replace(&format!(" WITH (refresh = '{way}')"), "").replace(&format!(", refresh = '{way}')"), ")");
+    }
+    format!("{head} AS\n{query}")
 }
 
 /// The statement that brings it back, as `pondra.dropped` says it: a deleted file's names its path, in quotes.
@@ -621,5 +634,16 @@ mod tests {
         let puts = aside(&lake, "view", "v", &["q/v".to_string()]).await.unwrap();
         let again: Kept = serde_json::from_slice(&puts[0].1).unwrap();
         assert!(again.at_ms > first, "{} after {first}", again.at_ms);
+    }
+
+    /// A statement kept before M17b, whose SHOW CREATE said refresh: read back without it, its query as it was.
+    #[test]
+    fn a_statement_kept_before_m17b_reads_without_refresh() {
+        assert_eq!(unasked("CREATE MATERIALIZED VIEW m WITH (refresh = 'full') SCHEDULE '5 minutes' AS\nSELECT a FROM t"), "CREATE MATERIALIZED VIEW m SCHEDULE '5 minutes' AS\nSELECT a FROM t");
+        assert_eq!(unasked("CREATE MATERIALIZED VIEW m (\n  PRIMARY KEY (id)\n) WITH (sequence_by = at, refresh = 'by key') AS\nSELECT id, at FROM t"), "CREATE MATERIALIZED VIEW m (\n  PRIMARY KEY (id)\n) WITH (sequence_by = at) AS\nSELECT id, at FROM t");
+        let own = "CREATE MATERIALIZED VIEW m AS\nSELECT a FROM t -- WITH (refresh = 'full')";
+        assert_eq!(unasked(own), own, "its query is its own, a comment in it too");
+        let back = unasked("CREATE MATERIALIZED VIEW m WITH (refresh = 'by key') AS\nSELECT a, count(*) AS n FROM t GROUP BY a");
+        assert!(matches!(crate::write::parse(&back), Some(crate::write::Stmt::Ddl(_))), "it reads back as a statement: {back}");
     }
 }

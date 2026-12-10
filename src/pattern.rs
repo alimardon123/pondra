@@ -730,11 +730,11 @@ pub fn open(sql: &str, lake: &HashMap<String, Vec<String>>, functions: &dyn Func
         bail!("MATCH_RECOGNIZE: the view's query has no MATCH_RECOGNIZE to open");
     };
     let TableFactor::Table { name, .. } = table.as_ref() else {
-        return Err(open_refusal("reads a table directly: make it a plain view, or WITH (refresh = 'by key')"));
+        return Err(open_refusal("reads a table directly: make it a plain view"));
     };
     let input = object(name);
     let Some(columns) = lake.get(&input) else {
-        return Err(open_refusal("reads a table directly: make it a plain view, or WITH (refresh = 'by key')"));
+        return Err(open_refusal("reads a table directly: make it a plain view"));
     };
     let key = match order_by.as_slice() {
         [] => return Err(open_refusal("has no ORDER BY: order by its time column, a date or a timestamp, ascending")),
@@ -758,7 +758,7 @@ pub fn open(sql: &str, lake: &HashMap<String, Vec<String>>, functions: &dyn Func
     let (read, _) = crate::matcher::read(&written)?;
     if anchored(&read) {
         return Err(open_refusal(
-            "can't have $ or ^ in its pattern: a stream has no last row, and a run's rows don't start at the key's first: make it a plain view, or WITH (refresh = 'by key')",
+            "can't have $ or ^ in its pattern: a stream has no last row, and a run's rows don't start at the key's first: make it a plain view, or leave out EMIT FINAL, and its partitions are matched again as their rows change",
         ));
     }
     if has_call(&query, "next") {
@@ -2738,7 +2738,7 @@ mod tests {
         assert_eq!(crate::codes::of(&err), "0A000");
         assert_eq!(
             err.to_string(),
-            "an EMIT FINAL view of MATCH_RECOGNIZE reads a table directly: make it a plain view, or WITH (refresh = 'by key')"
+            "an EMIT FINAL view of MATCH_RECOGNIZE reads a table directly: make it a plain view"
         );
     }
 

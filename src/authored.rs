@@ -374,7 +374,7 @@ mod tests {
         assert_eq!(query_text(sql, "s.per_site", false).as_deref(), Some("-- per site\nSELECT site, /* the mean */ avg(c) AS mean\nFROM r"));
         assert_eq!(query_text(sql, "per_site", false), None); // (another name)
         assert_eq!(query_text(sql, "s.per_site", true), None); // (not a materialized view)
-        let mv = "CREATE MATERIALIZED VIEW IF NOT EXISTS m (CONSTRAINT c EXPECT (n > 0)) WITH (refresh = 'full') AS SELECT a, count(*) AS n FROM t GROUP BY a -- by a";
+        let mv = "CREATE MATERIALIZED VIEW IF NOT EXISTS m (CONSTRAINT c EXPECT (n > 0)) WITH (lateness = '1 minute') AS SELECT a, count(*) AS n FROM t GROUP BY a -- by a";
         assert_eq!(query_text(mv, "m", true).as_deref(), Some("SELECT a, count(*) AS n FROM t GROUP BY a -- by a\n"));
         assert_eq!(query_text("CREATE VIEW \"V\" AS SELECT 1 AS one", "V", false).as_deref(), Some("SELECT 1 AS one"));
         assert_eq!(query_text("CREATE VIEW v AS SELECT 1 AS one", "public.v", false).as_deref(), Some("SELECT 1 AS one")); // (its schema written in)
