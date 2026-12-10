@@ -2043,7 +2043,7 @@ def upkeep():
     to keep (a keyed one, `PONDRA_KEYED_PAST`) merges under the lock. `pondra_merges_total` counts the
     three, and the report says them. Checked: each table's files, the append table's share of rows deleted by position and
     the log's untiered rows stay under fixed bounds and don't climb (the last third's median within the middle third's
-    most), the log drains once the writer stops, merges keep landing to the end, and both tables end equal to a model of
+    most, the log's within it and a round's rows), the log drains once the writer stops, merges keep landing to the end, and both tables end equal to a model of
     every change (the untouched copy, kept in Python).
 
     After compaction (`upkeep_reads`): reads by key, by another column and whole, before and after one big compaction
@@ -2110,8 +2110,15 @@ def upkeep():
     got_ap = ints(q("SELECT count(*) AS c, count(DISTINCT id) AS d, sum(id) AS s, sum(g) AS sg, sum(v) AS sv, sum(id * v) AS x FROM ap")[0])
     want_ap = {"c": len(ap), "d": len(ap), "s": sum(ap), "sg": sum(i % 100 for i in ap), "sv": sum(ap.values()), "x": sum(i * v for i, v in ap.items())}
     thirds = lambda k: ([s[k] for s in samples if secs / 3 <= s["t"] < 2 * secs / 3], [s[k] for s in samples if s["t"] >= 2 * secs / 3])
-    # (under a fixed bound, and not climbing: a steady climb's last third has a median past its middle third's most)
-    level = lambda k, most: (lambda mid, last: bool(mid) and bool(last) and max(mid + last) <= most and statistics.median(last) <= max(mid))(*thirds(k))
+    # (under a fixed bound, and not climbing: a steady climb's last third has a median past its middle third's most, and
+    # `slack` past it)
+    level = lambda k, most, slack=0: (lambda mid, last: bool(mid) and bool(last) and max(mid + last) <= most and statistics.median(last) <= max(mid) + slack)(*thirds(k))
+    # (a round writes about 7,000 of the log's rows: 2,000 merged, a thousand inserted and a thousand deleted, about 2,000
+    # updated and a few hundred more deleted. A sample taken after a round's writes and before the next tier pass sees
+    # that round untiered, and with the writer's round and the sampler's 2 s in step, sample after sample does: 12-10,
+    # 6,950 for 24 s at the end of a run whose middle third read 0, each pass still clearing the log (6 when the step
+    # slid, drained at the end). One round behind is level; a climb passes it within seconds, and the 60,000 bound.)
+    round_rows = 7000
     mid, last = thirds("swapped")
     end = samples[-1] if samples else {"swapped": 0, "let_go": 0, "under_lock": 0}
     checks = {
@@ -2120,7 +2127,7 @@ def upkeep():
         "the append table ends equal to the model of every INSERT, UPDATE and DELETE (its rows' count and sums)": got_ap == want_ap,
         "each table's files stay level under the writer (kv 24 at most, ap 64)": level("kv_files", 24) and level("ap_files", 64),
         "the append table's rows deleted by position stay level, a quarter of its rows at most (a file a tenth deleted is merged)": level("ap_deleted", 0.25),
-        "the log's untiered rows stay level (60,000 at most), and drain once the writer stops": level("untiered", 60000) and drained,
+        "the log's untiered rows stay level (60,000 at most), and drain once the writer stops": level("untiered", 60000, round_rows) and drained,
         "merges beside the writes keep landing to the end (more swapped in during the last third)": bool(mid) and bool(last) and max(last) > max(mid),
         "none waits under the lake's lock, the keyed table's (keeping its past) none either": end["under_lock"] == 0,
     }
@@ -2679,7 +2686,7 @@ def serverless_guest(port):
     cut = as_("agent", "SELECT value AS n FROM generate_series(1, 20000) AS g(value)")  # (past the 32 KiB an agent answer takes)
     cut_said = json.loads(cut.stdout) if cut.returncode == 0 and cut.stdout.startswith(b"{") else {}
     checks["h pondra sql --format: the agent format alone on stdout (columns once, rows as arrays, what it printed on stderr), a cut one naming no pages (its node ends with it); a Parquet answer's bytes read back; an unknown format refused, naming agent"] = \
-        said.get("columns") == [{"name": "n", "type": "BIGINT"}] and said.get("rows") == [[1], [2], [3]] and said.get("total") == 3 \
+        said.get("columns") == [{"name": "n", "type": "bigint"}] and said.get("rows") == [[1], [2], [3]] and said.get("total") == 3 \
         and cut_said.get("total") == 20000 and isinstance(cut_said.get("next"), int) and "pages" not in cut_said \
         and b"hello" in agent.stderr and pq.returncode == 0 and pq.stdout.endswith(b"PAR1") and back.stdout.split() == ["s", "15"] \
         and wrong.returncode != 0 and b"agent" in wrong.stderr or (agent.stdout[:300], agent.stderr[-300:], {k: v for k, v in cut_said.items() if k != "rows"}, back.stdout[-200:], wrong.stderr[-300:])
@@ -3016,7 +3023,7 @@ def clients():
     abouts = [listed["docs"].get("about"), listed["sales.orders"].get("about", "missing")]
     unparsed = mcp("r-tok", "tools/call", {"name": "query", "arguments": {"sql": "SELEC 1"}})["content"][0]["text"]
     checks["MCP for agents: a NULL said as null; list_tables types as SHOW CREATE does, with each table's comment as its about; Postgres's dialect named; a parse error said once, 42601"] = \
-        with_null == [{"a": 1, "b": None}] and docs_types == ["BIGINT", "VARCHAR", "REAL[]"] and abouts == ["one row per document", None] and "PostgreSQL's" in init["instructions"] \
+        with_null == [{"a": 1, "b": None}] and docs_types == ["bigint", "text", "real[]"] and abouts == ["one row per document", None] and "PostgreSQL's" in init["instructions"] \
         and "DataFusion" not in init["instructions"] and unparsed.startswith("SQLSTATE 42601: syntax error: Expected: ") and unparsed.count("Expected") == 1
     # Raw MCP calls, with the status and headers: (status, headers, the JSON answer or its text)
     def mcp_raw(token, method, params=None, sid=None, verb="POST", port=None):
@@ -4236,6 +4243,11 @@ def refreshed():
     held = q("SELECT n FROM hourly")
     q("REFRESH MATERIALIZED VIEW hourly")
     asked_now = [held, q("SELECT n FROM hourly")]
+    # (a view kept by key's runs that committed are rows of pondra.runs, kind view.rerun, under its job; the REFRESH's says it
+    # was asked; the runner's looks at it that found nothing to do wrote none)
+    want_asked = [{"kind": "view.rerun", "job": "rerun:hourly", "status": "ok", "started_by": "asked"}]
+    hourly_asked = until(lambda: q("SELECT kind, job, status, started_by FROM pondra.runs WHERE routine = 'hourly' AND started_by = 'asked'")[:1], want_asked, 10)
+    hourly_all = q("SELECT kind, job FROM pondra.runs WHERE routine = 'hourly'")
     q("CREATE MATERIALIZED VIEW in_commit AS SELECT region, count(*) AS n FROM orders GROUP BY region")
     asked_now.append([_http_post(A.port, s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
                                            "REFRESH MATERIALIZED VIEW hourly WITH NO DATA", "REFRESH hourly", "REFRESH MATERIALIZED VIEW nope")])
@@ -4357,6 +4369,8 @@ def refreshed():
             and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
+        "pondra.runs: a view kept by key's runs, kind view.rerun, under its job (rerun:hourly); the REFRESH's started by asked; none for looks that found nothing to do":
+            hourly_asked == want_asked and 1 <= len(hourly_all) <= 3 and all(r["kind"] == "view.rerun" and r["job"] == "rerun:hourly" for r in hourly_all),
         "what follows it takes its rows back": follows,
         # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
         "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
@@ -4716,7 +4730,7 @@ def schemas():
     q("CREATE TABLE dbo.named (a INT, b VARCHAR) AS VALUES (1, 'x'), (2, NULL)")
     named = q("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'named' ORDER BY ordinal_position")
     checks["CREATE TABLE … AS: the query's rows and columns, or the ones it names"] = (n("dbo.big") == 120000 and [c["column_name"] for c in cols] == ["id", "k", "v"]
-        and [c["column_name"] for c in named] == ["a", "b"] and named[0]["data_type"] == "INT" and q("SELECT a, b FROM dbo.named ORDER BY a") == [{"a": 1, "b": "x"}, {"a": 2}]
+        and [c["column_name"] for c in named] == ["a", "b"] and named[0]["data_type"] == "integer" and q("SELECT a, b FROM dbo.named ORDER BY a") == [{"a": 1, "b": "x"}, {"a": 2}]
         and err("CREATE TABLE dbo.wrong (a INT) AS VALUES (1, 2)") is not None)
     q("CREATE TABLE dbo.cols (a INT, b VARCHAR, c DOUBLE)")
     q("INSERT INTO dbo.cols (c, a) VALUES (1.5, 1), (2.5, 2)")
@@ -7127,7 +7141,7 @@ def fills_big():
     want_rows = json.loads(thirds_want)[0]["c"]
     run, deadline = [], time.time() + 10
     while not run and time.time() < deadline:  # (the run log is written a moment after the run)
-        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND status <> 'running'")
+        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND kind = 'view.fill' AND status <> 'running'")
         time.sleep(0 if run else 0.3)
     node.kill()
     grown = peak - base
@@ -7310,7 +7324,7 @@ def fill_spread():
     want = q("SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k ORDER BY k")
     got = until(lambda: q("SELECT k, n, v FROM by_k ORDER BY k"), want, secs=30)
     deadline = time.time() + 10
-    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
+    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND kind = 'view.fill' AND status <> 'running'")) and time.time() < deadline:
         time.sleep(0.3)
     log, after = open(nodes[0].log).read(), shuffled()
     checks = {
@@ -9551,7 +9565,7 @@ def temps():
     shown = [rows("SHOW CREATE VIEW mine"), rows("SHOW CREATE TABLE picked"), _raises_text(lambda: rows("SHOW CREATE VIEW mine", other))]
     checks["SHOW CREATE of a session's temporary view or table makes it again, over HTTP and Postgres; another session's isn't shown"] = \
         shown[0][0]["definition"].startswith("CREATE TEMPORARY VIEW mine AS SELECT") and "picked" in shown[0][0]["definition"] and \
-        shown[1][0]["definition"].startswith("CREATE TEMPORARY TABLE picked (\n  id BIGINT,\n  note ") and "no view mine" in shown[2] and \
+        shown[1][0]["definition"].startswith("CREATE TEMPORARY TABLE picked (\n  id bigint,\n  note ") and "no view mine" in shown[2] and \
         shown_pg[0][0] == "CREATE TEMPORARY VIEW tv1 AS SELECT a FROM t1;"
     fns = _temps_functions(checks, A.port, db, other)  # (CREATE TEMP FUNCTION / TEMP MACRO: the session's own)
     session = db.session
@@ -9725,7 +9739,7 @@ def _temps_typed(checks, port):
     checks["a temporary view's || over a temporary table's jsonb merges the objects, as Postgres does (not the two texts joined)"] = \
         merged == ['{"a": 9, "b": 2}', '{"a": 9}']
     checks["SHOW CREATE of a temporary table gives each column's own type (UUID, JSON, JSONB, VARCHAR(n))"] = \
-        all(w in shown for w in ("doc JSONB", "j JSON", "u UUID", "v VARCHAR(3)"))
+        all(w in shown for w in ("doc jsonb", "j json", "u uuid", "v varchar(3)"))
     checks["a Postgres connection's temporary table: an upper-case uuid reads back as a uuid, a bad JSON is refused 22P02"] = \
         type(row[0]).__name__ == "UUID" and str(row[0]) == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" and row[1] == {"a": 1} and port_refused == "22P02"
     if not all(list(checks.values())[before:]):
@@ -19103,6 +19117,16 @@ def flows():
     pipe = {r["name"]: r for r in q("SELECT name, follows, kind, refresh FROM pondra.flows")}
     checks["pondra.flows: orders → silver → gold → platinum, silver → big"] = [pipe.get(n, {}).get("follows") for n in ("silver", "gold", "platinum", "big")] == ["orders", "silver", "gold", "silver"] and pipe["gold"]["kind"] == "aggregate"
     checks["…and gold → the views run whole, so listed"] = all(pipe.get(v, {}).get("follows") == "gold" and pipe[v].get("refresh") == "full" for v in whole)
+    # (G1f: pondra.flows' how, each node of a view's plan top down with its rule and what a changed row costs it, for a
+    # view of each way: row by row, adding up, by key, first rows)
+    q("CREATE MATERIALIZED VIEW tallies_mid AS SELECT id % 2 AS k, median(amount) AS m FROM tallies GROUP BY id % 2")
+    q("CREATE MATERIALIZED VIEW tallies_top AS SELECT id, amount FROM tallies ORDER BY amount DESC LIMIT 2")
+    how = {r["name"]: r.get("how") or [] for r in q("SELECT name, how FROM pondra.flows")}  # (JSON leaves out NULLs)
+    checks["pondra.flows' how: each node's rule, row by row (silver), adding up (gold), by key (a median) and first rows (ORDER BY … LIMIT)"] = \
+        "filter: row by row; per changed row, that row alone" in how.get("silver", []) and "scan of its source: row by row; per changed row, that row alone" in how.get("silver", []) \
+        and "aggregate: adds up; per changed row, one merge into its group's row" in how.get("gold", []) \
+        and "aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again" in how.get("tallies_mid", []) \
+        and any(n.startswith("limit: first rows, ") for n in how.get("tallies_top", []))
     # Changes of orders flow down the flow, in the same commit.
     q("UPDATE orders SET amount = amount + 7 WHERE id % 10 = 0")
     q("UPDATE orders SET amount = -amount WHERE id % 17 = 0")  # (in and out of silver's expectation)
@@ -19156,7 +19180,8 @@ def flows():
         time.sleep(0.3)
     checks["a kept plan keeps no write's count: a task counting each write's new rows adds up to every row"] = until(lambda: q("SELECT sum(n) AS n FROM counted")[0].get("n"), 15, secs=20) == 15
     checks["…nor its time: now() in a view differs from write to write"] = q("SELECT count(DISTINCT seen) AS t FROM stamped")[0]["t"] > 1
-    info = {"sent": sent_all, "refused": (refused or "")[:200], "said": {k: (v or "")[:160] for k, v in say.items()}, "made": made, "expectations": ex}
+    info = {"sent": sent_all, "refused": (refused or "")[:200], "said": {k: (v or "")[:160] for k, v in say.items()}, "made": made, "expectations": ex,
+            "how": {v: how.get(v) for v in ("silver", "gold", "tallies_mid", "tallies_top")}}
     a.kill(); b.kill()
     checks.update(fill_while_tiering())
     ok = all(checks.values())
@@ -22961,10 +22986,10 @@ def ddlgaps():
     info["varchar(n)"] = [made, long, narrow, grown]
     checks["VARCHAR(n): a longer value refused (22001) by INSERT, Postgres, UPDATE, MERGE, COPY, an append and an added column; "
            "trailing spaces taken; SHOW CREATE keeps it; its length grows, or goes, and never narrows or comes to text there (42804)"] = \
-        "VARCHAR(5)" in made and "VARCHAR(3)" in made and \
+        "varchar(5)" in made and "varchar(3)" in made and \
         all(v in ((400, "22001"), "22001") for v in long.values()) and \
         q("SELECT id, name, code FROM vn ORDER BY id") == [{"id": 1, "name": "héllo", "code": "ab  "}, {"id": 2, "name": "ab     "}, {"id": 5, "name": "longer", "code": "abcdef"}] and \
-        narrow[:2] == [(400, "42804")] * 2 and narrow[2] == (400, "22023") and "VARCHAR(10)" in grown and "VARCHAR(3)" not in grown and "VARCHAR(2)" in grown
+        narrow[:2] == [(400, "42804")] * 2 and narrow[2] == (400, "22023") and "varchar(10)" in grown and "varchar(3)" not in grown and "varchar(2)" in grown
 
     # A table's definition refused says why with a code, never as a fault of the node (500); a body
     # that isn't JSON too
@@ -23194,9 +23219,9 @@ def sqla():
     info["catalog_postgres"] = [a[:2] + (a[2] if a[0] == 200 else a[2][:120],) for a in asked] + [port_rel, port_typ]
     # (pg_catalog.pg_class means only Postgres's catalog, so every request reads it; information_schema is DataFusion's
     # unless the request speaks Postgres)
-    checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (SQL's type names), each asked twice; catalog=x 22023"] = \
+    checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (the one type names), each asked twice; catalog=x 22023"] = \
         all(a[0] == 200 and [list(r.values()) for r in a[2]] == port_rel for a in asked[:3]) and port_rel == [["dv", "r"]] \
-        and asked[3][2] == asked[5][2] == [{"data_type": "INT"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
+        and asked[3][2] == asked[5][2] == [{"data_type": "integer"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
         and asked[6][:2] == (400, "22023")
 
     # VARCHAR(n) in Postgres's catalog, as Postgres 16 shows it: format_type with the length (atttypmod n + 4),
@@ -23865,7 +23890,7 @@ def filecols():
             info["shots definition"] = q("SELECT replace(definition, chr(10), ' ') AS d FROM pondra.objects WHERE name = 'shots'")
             read = q("SELECT encode(file_read(photo['path']), 'hex') AS b FROM shots ORDER BY id")
             return [(r["id"], r["photo"]) for r in info["shots"]] == [(1, {"path": "files/cams/a.jpg", "content_type": "image/jpeg"}), (2, {"path": "files/cams/b.png", "content_type": "image/png"})] \
-                and "photo FILE" in info["shots definition"][0]["d"] and read == [{"b": b"\xff\xd8jpeg-a".hex()}, {"b": b"\x89PNG-b".hex()}]
+                and "photo file" in info["shots definition"][0]["d"] and read == [{"b": b"\xff\xd8jpeg-a".hex()}, {"b": b"\x89PNG-b".hex()}]
         check("files()'s paths read as FILEs (content type by extension), kept by CREATE TABLE … AS, a JSON answer's objects, file_read reads their bytes", listed)
 
         def csv_answer():
@@ -23956,7 +23981,7 @@ def filecols():
             info["renamed delta"], info["renamed iceberg"] = renamed(f"delta_scan('{lake}/data/pub')"), renamed(f"iceberg_scan('{open_check.iceberg_metadata(lake, 'pub')}')")
             info["retyped"] = http_err("/sql", b"ALTER TABLE pub ALTER COLUMN picture TYPE TEXT")
             return info["duckdb delta"] == want and info["duckdb iceberg"] == want and info["renamed delta"] == [w[:2] for w in want] == info["renamed iceberg"] \
-                and info["retyped"][1] == "42804" and "picture is FILE:" in info["retyped"][2]
+                and info["retyped"][1] == "42804" and "picture is file:" in info["retyped"][2]
         check("published as Delta and Iceberg, DuckDB reads each FILE as its struct, through a column added and one renamed; its type doesn't change", published)
 
         def structs():
@@ -25602,7 +25627,7 @@ def uuids():
         shown = text_of(q("SHOW CREATE TABLE u2"))
         info["COPY: rows read back, 'nope' (sqlstate); CREATE TABLE u2 AS: psycopg row and type codes, 'nope' (status, sqlstate), SHOW CREATE"] = [got, bad, row, codes, nope, shown]
         return (got == {"cp-a": a, "cp-b": b} and bad == "22P02" and row == [(uuid.UUID(a), "cp-a")] and codes == [2950, 25]
-                and nope[1] == "22P02" and bool(re.search(r'\bref"?\s+UUID\b', shown)))
+                and nope[1] == "22P02" and bool(re.search(r'\bref"?\s+uuid\b', shown)))
 
     def casts():
         up = q("SELECT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid AS a")[0].get("a")
@@ -25753,7 +25778,7 @@ def uuids():
     def show_create():
         shown = text_of(q("SHOW CREATE TABLE u"))
         info["SHOW CREATE TABLE u"] = shown
-        shows = re.search(r'\bid"?\s+UUID\b', shown) and re.search(r'\bref"?\s+UUID\b', shown)
+        shows = re.search(r'\bid"?\s+uuid\b', shown) and re.search(r'\bref"?\s+uuid\b', shown)
         q("DROP TABLE u")
         q(shown)  # the text again: a table of its own, with its uuid columns
         bad = err("INSERT INTO u (id, name) VALUES ('nope', 'shown-bad')")
@@ -25804,7 +25829,7 @@ def uuids():
         info["ALTER COLUMN name TYPE UUID (status, sqlstate); other TYPE UUID; parent TYPE TEXT; 'nope' into parent; "
              "type codes of parent, other; CREATE OR ALTER other VARCHAR; 'nope' into other; SHOW CREATE"] = [to_uuid[:2], same, to_text, nope, codes, declared, other, shown]
         return (to_uuid[1] == "42804" and same == to_text == nope == declared == other == 200 and codes == [25, 2950]
-                and re.search(r'\bid"?\s+UUID\b', shown) and not re.search(r'\b(parent|other)"?\s+UUID\b', shown))
+                and re.search(r'\bid"?\s+uuid\b', shown) and not re.search(r'\b(parent|other)"?\s+uuid\b', shown))
 
     try:
         node = Node(lake, port, pg=f"127.0.0.1:{pg}").start()
@@ -26858,7 +26883,7 @@ def jsons():
     def show_create():
         shown = text_of(q("SHOW CREATE TABLE j"))
         info["SHOW CREATE TABLE j"] = shown
-        shows = re.search(r'\bdoc"?\s+JSON\b', shown) and re.search(r'\bdocb"?\s+JSONB\b', shown)
+        shows = re.search(r'\bdoc"?\s+json\b', shown) and re.search(r'\bdocb"?\s+jsonb\b', shown)
         q("DROP TABLE j")
         q(shown)  # the text again: a table of its own, with its json columns
         same = attrs("j") == CATALOG
@@ -27997,7 +28022,7 @@ def registry():
     checks["CREATE OR ALTER TABLE: made, then nothing to do, a column added, options taken away, a type widened; what would lose rows refused"] = \
         first.get("created") is True and same.get("unchanged") is True and "+ note" in grown.get("altered", []) \
         and any(a.startswith("CLUSTER BY") for a in grown.get("altered", [])) and any(a.startswith("retention") for a in grown.get("altered", [])) \
-        and "n BIGINT" in widened2.get("altered", []) and [r[0] for r in refused] == [500, 500, 500, 400, 500] and "can only widen" in refused[3][1] \
+        and "n bigint" in widened2.get("altered", []) and [r[0] for r in refused] == [500, 500, 500, 400, 500] and "can only widen" in refused[3][1] \
         and q("SELECT id, kind, note, n FROM events") == [{"id": 1, "kind": "a"}] \
         and q("SELECT * FROM recent") == [{"id": 1, "kind": "a"}] and "CLUSTER BY" not in show("table", "events")
     q("CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR)")
@@ -28230,7 +28255,7 @@ def find():
     labels = {r["name"] for r in parts if r.get("object") == "status" and r["kind"] == "label"}
     link_defs = [r.get("definition") or "" for r in parts if r.get("object") == "orders" and r["kind"] == "link"]
     checks["pondra.parts: columns with their types and comments, keys, links, checks, expectations, parameters and labels, a view's columns too"] = bool(
-        amount.get("schema") == "sales" and amount.get("object_kind") == "table" and (amount.get("type") or "").startswith("DECIMAL")
+        amount.get("schema") == "sales" and amount.get("object_kind") == "table" and amount.get("type") == "numeric(12,2)"
         and amount.get("comment") == "the revenue of the order, in euros"
         and bool(part("orders", "column", "state"))
         and any("REFERENCES" in d and "customers" in d for d in link_defs)
@@ -29843,7 +29868,7 @@ def measures():
         and by_label == [{"object": "meant", "name": "revenue", "matched": "label"}] \
         and in_parts == [{"object": "meant", "name": "revenue", "label": "Net revenue", "synonyms": "sales, turnover", "unit": "USD"}, {"object": "meant_t", "name": "territory", "synonyms": "area"}] \
         and listed["meant"].get("columns") == [{"name": "revenue", "label": "Net revenue", "synonyms": ["sales", "turnover"], "unit": "USD"}] \
-        and {"name": "territory", "type": "VARCHAR", "synonyms": ["area"]} in listed["meant_t"]["columns"]
+        and {"name": "territory", "type": "text", "synonyms": ["area"]} in listed["meant_t"]["columns"]
     meaning_refusals = [
         ("ALTER VIEW meant ALTER COLUMN revenue SET (labl = 'x')", "a column's meaning takes"),
         ("ALTER VIEW meant ALTER COLUMN revenue SET (private = 'true')", "private takes true or false"),
@@ -30063,7 +30088,7 @@ def measures():
                      {"kind": "view", "object": "tag_v", "column_name": "email", "tag": "pii"}] \
         and pg_tag_rows == [{"object": "tag_t", "column_name": "email", "tag": "pii", "value": None}, {"object": "tag_v", "column_name": "email", "tag": "pii", "value": None}] \
         and told["tag_t"].get("tags") == {"certified": None} and told["tag_v"].get("tags") == {"deprecated": None} \
-        and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
+        and email == {"name": "email", "type": "text", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
         and (told_s or {}).get("tags") == {"certified": None}
 
     # 15h2. tags follow the values (Q3): a view's column and a column an INSERT … SELECT filled take the tags of the column
@@ -30399,8 +30424,8 @@ def measures():
         and any(l.startswith("    orders }o..|| customers : \"") for l in concept_lines) \
         and isinstance(concept_pg, list) and [r.get("definition") for r in concept_pg] == [concept]
     checks["… level = 'logical': every table and view with its columns, keys, links and measures"] = \
-        isinstance(logical, str) and "    notes {\n        varchar body\n    }" in logical \
-        and "    customers {\n        bigint id PK\n        varchar email UK\n    }" in logical \
+        isinstance(logical, str) and "    notes {\n        text body\n    }" in logical \
+        and "    customers {\n        bigint id PK\n        text email UK\n    }" in logical \
         and "        bigint customer_id FK\n" in logical and "revenue \"measure sum(amount)\"" in logical \
         and isinstance(plain, str) and plain.startswith("CREATE SCHEMA")
     mermaid_refusals = [
@@ -33765,14 +33790,18 @@ def use_path():
         all(st != 200 and code == "0A000" and "under USE of other: other is an attached lake" in str(body) for st, code, body in info["routine under USE other"]) \
         and info["routines here after"] == [{"m": 2, "f": 3, "t": "b"}]
     # Postgres's catalog under USE other is other's, as Postgres's is the connection's database's: it listed this lake's.
+    # (information_schema lists the other databases a session reads by name too, each under its own name, as the SQL door
+    # does: this lake's tables under its name, never as other's; step 8 D2a)
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as c:
         c.execute("USE other")
         info["catalog under USE other"] = c.execute("SELECT table_catalog, table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 2").fetchall()
         info["pg_class under USE other"] = c.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1").fetchall()
         c.execute("RESET search_path")
         info["catalog after"] = c.execute("SELECT DISTINCT table_catalog FROM information_schema.tables WHERE table_schema = 'public'").fetchall()
-    checks["over Postgres under USE other, information_schema.tables and pg_class are other's (ot, its catalog other), not this lake's; with the path reset, this lake's again"] = \
-        info["catalog under USE other"] == [("other", "ot")] and info["pg_class under USE other"] == [("ot",)] and info["catalog after"] == [(db_name,)]
+    checks["over Postgres under USE other, pg_class is other's (ot) and information_schema.tables lists ot as other's, this lake's tables under this lake's name only; with the path reset, this lake's and other's by name"] = \
+        ("other", "ot") in info["catalog under USE other"] and all((c == "other") == (t == "ot") for c, t in info["catalog under USE other"]) \
+        and {c for c, _ in info["catalog under USE other"]} == {"other", db_name} and info["pg_class under USE other"] == [("ot",)] \
+        and sorted(info["catalog after"]) == sorted([(db_name,), ("other",)])
     # What makes, drops or undrops a table, view, routine or sequence isn't carried to an attached lake: under USE other each
     # was refused with other words ("no table other.public.ot", a name check), and DROP TABLE IF EXISTS ot did nothing,
     # saying it was done. Each is refused naming the lake (0A000). ADD COLUMN, a table's own change, found no table: it is
@@ -35628,12 +35657,12 @@ def friendly():
         plain = ours("SELECT CAST(x AS BIGINT) AS a, CAST(x AS DOUBLE) AS b, x::DECIMAL(10,2) AS c, CAST(x AS DECIMAL(38,0)) AS d, CAST(k AS TINYINT) AS e FROM t WHERE id < 50")
         sql(A.port, "CREATE TABLE spelled (id INT64, amount NUMBER(10,2), n NUMBER, f FLOAT64)")
         cols = {r["column_name"]: r["data_type"] for r in sql(A.port, "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'spelled'")}
-        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: BIGINT, DOUBLE, DECIMAL(10,2), DECIMAL(38,0), TINYINT"] = \
-            typed == plain and len(plain[1]) > 0 and cols == {"id": "BIGINT", "amount": "DECIMAL(10, 2)", "n": "DECIMAL(38, 0)", "f": "DOUBLE"}
+        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: bigint, double precision, numeric(10,2), numeric(38,0), tinyint"] = \
+            typed == plain and len(plain[1]) > 0 and cols == {"id": "bigint", "amount": "numeric(10,2)", "n": "numeric(38,0)", "f": "double precision"}
         if typed != plain or len(cols) != 4:
             failed["spelled types"] = {"ours": [typed[0], typed[1][:3]], "plain": [plain[0], plain[1][:3]], "cols": cols}
     except Exception as e:
-        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: BIGINT, DOUBLE, DECIMAL(10,2), DECIMAL(38,0), TINYINT"] = False
+        checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: bigint, double precision, numeric(10,2), numeric(38,0), tinyint"] = False
         failed["spelled types"] = str(e)[:400]
     # DuckDB's own names for types Pondra has (friendly.rs DUCKDB_TYPES): the same table, made and filled in both, answers
     # as DuckDB's does; a function's parameter and RETURNS take them too (routines.rs); a type Pondra hasn't is refused by
@@ -35794,8 +35823,11 @@ def friendly():
     # SUMMARIZE: the exact columns (approximate ones and the mean's and spread's text aside)
     cn, got = ours("SUMMARIZE t")
     dn, want = theirs("SUMMARIZE t")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from duckdb_forms import one_name  # (a column's type by its one name, Postgres's, as every door gives it: DuckDB's word read as it)
+    want = [(r[0], one_name(r[1])) + tuple(r[2:]) for r in want]
     pick = lambda names, rows: sorted((r[0], r[1], r[names.index("count")], r[names.index("null_percentage")]) + ((r[2], r[3]) if r[0] in ("id", "k", "g") else ()) for r in rows)
-    checks["SUMMARIZE: each column's name, type, count, NULLs and (whole and text columns) min and max == DuckDB's"] = cn == dn and pick(cn, got) == pick(dn, want)
+    checks["SUMMARIZE: each column's name, type (DuckDB's word read as its one name), count, NULLs and (whole and text columns) min and max == DuckDB's"] = cn == dn and pick(cn, got) == pick(dn, want)
     if not checks[list(checks)[-1]]:
         failed["SUMMARIZE"] = {"ours": [cn, pick(cn, got)], "duckdb": [dn, pick(dn, want)]}
     count = lambda q: sql(A.port, q)[0]["n"]
@@ -35961,7 +35993,11 @@ def duckdb_forms():
             for s_ in pre:
                 duck.execute(s_)
             r = duck.execute(q)
-            theirs = ([c[0] for c in r.description], sorted((tuple(norm(v) for v in x) for x in r.fetchall()), key=repr))
+            names, rows = [c[0] for c in r.description], [tuple(norm(v) for v in x) for x in r.fetchall()]
+            if "column_type" in names:  # (a column's type by its one name, Postgres's, as every door gives it: DuckDB's word read as it, d1.one_name)
+                i = names.index("column_type")
+                rows = [x[:i] + (d1.one_name(x[i]) if isinstance(x[i], str) else x[i],) + x[i + 1:] for x in rows]
+            theirs = (names, sorted(rows, key=repr))
         except Exception as e:
             theirs = ("ERR", str(e)[:300])
         return ours, theirs

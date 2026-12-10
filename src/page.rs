@@ -901,7 +901,7 @@ impl Page {
                 }
             }
         }
-        Ok(SqlStatement::CreateTable(c).to_string())
+        Ok(crate::text::print(&SqlStatement::CreateTable(c)))
     }
 
     /// The session state of the member's lake, which an import parses its kept text with (`imported_create`).
@@ -1036,8 +1036,8 @@ async fn part_of(lake: &crate::store::Lake, sql: &str, format_query: String, sco
     match fill_of(&state, &statement)?.filter(|(target, _, insert)| !insert || home(&state, target, &held) == Home::Page) {
         Some((target, fill, _)) => {
             // (the fill's query as the text writes it, when it parses: the node is asked what was written)
-            let written = parsed(&state, &bound).ok().and_then(|as_written| fill_of(&state, &as_written).ok().flatten().map(|(_, q, _)| q.to_string()));
-            let sent = written.unwrap_or_else(|| fill.to_string());
+            let written = parsed(&state, &bound).ok().and_then(|as_written| fill_of(&state, &as_written).ok().flatten().map(|(_, q, _)| crate::text::print(q)));
+            let sent = written.unwrap_or_else(|| crate::text::print(fill));
             let fill_tables = named(&state, &as_statement(fill), &held)?;
             if fill_tables.iter().all(|(h, _)| *h != Home::Node) {
                 return Ok(None);
@@ -1264,7 +1264,10 @@ fn over_rows(state: &SessionState, statement: &DfStatement) -> anyhow::Result<St
             _ => {}
         }
     }
-    Ok(write.to_string())
+    Ok(match &write {
+        DfStatement::Statement(s) => crate::text::print(&**s),
+        other => other.to_string(),
+    })
 }
 
 /// `SELECT * FROM` the node's rows, parsed as the session parses SQL: the query a fill's write puts in place of its own.

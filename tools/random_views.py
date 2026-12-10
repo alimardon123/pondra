@@ -47,6 +47,8 @@ SHAPES = [
     ("by key", "SELECT g, c, amount, ts FROM (SELECT *, row_number() OVER (PARTITION BY g, c ORDER BY ts DESC, id DESC) AS rn FROM o) WHERE rn <= 1"),
     ("by key", "SELECT g, amount, who FROM (SELECT o.g, o.amount, m.who, row_number() OVER (PARTITION BY o.g ORDER BY o.amount DESC NULLS LAST, o.id, m.who) AS place "
                "FROM o JOIN m ON o.g = m.g) WHERE place <= 2"),
+    ("by key", "SELECT id, g, ts, amount, sum(amount) OVER (PARTITION BY g ORDER BY ts RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW) AS s FROM o"),  # (G1e: its span alone read)
+    ("by key", "SELECT id, g, c, ts, max(amount) OVER (PARTITION BY g, c ORDER BY ts DESC RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND INTERVAL '5 minutes' FOLLOWING) AS hi FROM o"),
     ("full", "SELECT o.c, count(*) AS n, sum(o.amount) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c"),
     # (M10a: each key's newest row, by sequence_by: kept from the change while rows are only added, by key after a change)
     ("by key", "SELECT g, c, id, amount FROM o WHERE amount > {x}", " (PRIMARY KEY (g, c)) WITH (sequence_by = id)",

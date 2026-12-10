@@ -89,6 +89,7 @@ class Repo:
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.email", "t@example.com")
         self.git("config", "user.name", "t")
+        self.git("config", "commit.gpgsign", "false")
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.dir, capture_output=True, text=True, check=True).stdout.strip()
@@ -156,10 +157,16 @@ class Pick(unittest.TestCase):
     def test_the_unit_tests_run_nothing(self):
         self.assertEqual(self.pick({"src/thing.rs": self.edit("assert_eq!(1, 1);", "assert_eq!(2, 2);")}), set())
 
-    def test_a_private_const_or_a_field_takes_the_file(self):
+    def test_a_private_const_takes_the_file(self):
         every_in_file = {"harness.upsert", "harness.windows", "docs", "history"}
         self.assertEqual(self.pick({"src/thing.rs": self.edit("LIMIT: usize = 4", "LIMIT: usize = 5")}), every_in_file)
-        self.assertEqual(self.pick({"src/thing.rs": self.edit("    pub a: u32,\n", "    pub a: u32,\n    pub b: u32,\n")}), every_in_file)
+
+    def test_a_field_reaches_the_code_naming_its_type(self):
+        # (Thing's impls: first, second and fmt; third names no Thing; other.rs's `other` makes one)
+        self.base = self.r.commit({"src/other.rs": "fn other() -> Thing {\n    Thing { a: 1 }\n}\n"}, on=self.base)
+        added = self.edit("    pub a: u32,\n", "    pub a: u32,\n    pub b: u32,\n")
+        self.assertEqual(self.pick({"src/thing.rs": added}), {"harness.upsert", "harness.windows", "docs"})
+        self.assertEqual(self.pick({"src/thing.rs": self.edit("pub a: u32", "pub a: u64")}), {"harness.upsert", "harness.windows", "docs"})
 
     def test_a_trait_impl_added_takes_the_file_and_drop_every_unit(self):
         self.assertEqual(self.pick({"src/thing.rs": BASE + "\nimpl Clone for Thing {\n    fn clone(&self) -> Self { Thing { a: self.a } }\n}\n"}),
@@ -175,9 +182,12 @@ class Pick(unittest.TestCase):
         moved = self.edit("use std::fmt;\n", "use std::fmt;\n\nfn added_on_main() -> u32 {\n    1\n}\n")
         self.assertEqual(self.pick({"src/thing.rs": moved.replace("self.a + 1", "self.a + 3")}, {"src/thing.rs": moved}), {"harness.upsert"})
 
-    def test_a_function_main_changed_since_the_map_takes_the_file(self):
+    def test_a_function_main_changed_since_the_map_is_found_by_its_name(self):
         changed = self.edit("pub fn first(&self) -> u32 {", "pub fn first(&self, _n: u8) -> u32 {")
         self.assertEqual(self.pick({"src/thing.rs": changed.replace("let c = '{';", "let c = '}';")}, {"src/thing.rs": changed}),
+                         {"harness.upsert"})
+        renamed = self.edit("pub fn first(&self) -> u32 {", "pub fn first_one(&self) -> u32 {")  # (not there by its name: the file)
+        self.assertEqual(self.pick({"src/thing.rs": renamed.replace("let c = '{';", "let c = '}';")}, {"src/thing.rs": renamed}),
                          {"harness.upsert", "harness.windows", "docs", "history"})
 
     def test_new_files(self):
@@ -215,6 +225,25 @@ class Pick(unittest.TestCase):
                                          {"unit": "harness.windows", "ok": True, "processes": 1, "functions": 1}], "files": {}})
         self.assertEqual(self.pick({"AGENTS.md": "y\n"}), {"harness.upsert"})
 
+
+    def test_a_file_a_check_opens_as_text_runs_that_check(self):
+        h = HARNESS.replace("def windows():\n    return 2",
+                            "def windows():\n    return open(os.path.join(ROOT, \"tests/fixtures/ext\", \"words.wasm\")).read()")
+        h = h.replace("def round7():\n    return 3", "def round7():\n    return os.listdir(\"../tests/fixtures/more\")")
+        self.base = self.r.commit({"tools/harness.py": h, "tools/history_check.py": "PAGE = 'site/x/index.mdx'\n",
+                                   "tests/fixtures/ext/words.wasm": "a", "tests/fixtures/more/b.wasm": "b", "site/x/index.mdx": "c"}, on=self.base)
+        self.assertEqual(self.pick({"tests/fixtures/ext/words.wasm": "a2"}), {"harness.windows"})  # (its name)
+        self.assertEqual(self.pick({"tests/fixtures/ext/other.wasm": "new"}), {"harness.windows"})  # (its folder)
+        self.assertEqual(self.pick({"tests/fixtures/more/b.wasm": "b2"}), set())  # (a mode `all` doesn't run lists it)
+        self.assertEqual(self.pick({"site/x/index.mdx": "c2"}), {"docs", "history"})  # (the site's page: docs, and the script that reads it)
+        self.base = self.r.commit({"tools/history_check.py": "PAGE = 'site/x/index.mdx'\nDATA = 'cases.json'\n", "tools/cases.json": "[]"}, on=self.base)
+        self.assertEqual(self.pick({"tools/cases.json": "[1]"}), {"history"})  # (a check's own data: that check, not every unit)
+        with self.assertRaises(impact.Every):
+            self.pick({"tools/unread.json": "[]"})
+
+    def test_brand_runs_always(self):
+        self.map = impact.Map({"units": [{"unit": u, "ok": True, "processes": 1, "functions": 1} for u in UNITS + ["brand"]], "files": FILES})
+        self.assertEqual(self.pick({"AGENTS.md": "z\n"}), {"brand"})
 
 class Tokens(unittest.TestCase):
     def test_items_and_their_lines(self):

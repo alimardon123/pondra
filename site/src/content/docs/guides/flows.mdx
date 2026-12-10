@@ -361,6 +361,18 @@ silver           orders               rows       2
 strict           orders               rows       1
 ```
 
+Its `how` says each step of a view's query, top down, with how it takes a change and what each changed
+row costs it. Gold adds each change up:
+
+<Ways sql={`SELECT unnest(how) AS step FROM pondra.flows WHERE name = 'gold'`} />
+
+```text
+step
+projection: row by row; per changed row, that row alone
+aggregate: adds up; per changed row, one merge into its group's row
+scan of its source: row by row; per changed row, that row alone
+```
+
 <Aside>
 A flow commits all its stages in one commit. The node that took the rows in computes each stage as
 it packs them, so no stage lags behind the one before it, and there are no checkpoints to keep. The

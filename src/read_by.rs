@@ -1,7 +1,9 @@
 //! Who read a column lately (Q4, safe changes: reviews/data-quality-governance-2026-11-08.md). A change that breaks a
 //! column's readers (a DROP or a RENAME: a TYPE only widens, which every reader still reads) is refused in a protected
-//! database while the history holds statements that read the column (`pondra.history`'s `columns`), naming who ran them
-//! and how many, as the views and tasks that read it are named (`rules::alter::used_by`). A `deprecated` tag holding a date
+//! database while the history holds statements that read the column (`pondra.history`'s `columns`), saying how many users ran
+//! how many of them (a superuser finds who in `pondra.history`: the readers are read as the node, so naming them would show
+//! any user who may ALTER the table every other user's statements, 12-10 audit M6), as the views and tasks that read it are
+//! named (`rules::alter::used_by`). A `deprecated` tag holding a date
 //! that has passed, on the column or on its table, lifts it: its readers were told (`about::deprecated`), and had until
 //! then. A branch (`CREATE DATABASE dev CLONE prod`) is never protected: there they are told of, and it goes ahead.
 use crate::ddl::Change;
@@ -27,10 +29,11 @@ pub(crate) async fn check(lake: &Lake, table: &str, m: &TableMeta, column: &str,
         return Ok(());
     }
     let days: u64 = crate::env::value("PONDRA_HISTORY_DAYS");
-    let said = format!("{column} of {table} was read in the last {days} days by {}", by(&seen));
+    let said = format!("{column} of {table} was read in the last {days} days by {}", counted(&seen));
     if protected {
         let mark = format!("ALTER TABLE {} ALTER COLUMN {} SET TAG deprecated = 'YYYY-MM-DD'", crate::objects::name_sql(table), crate::objects::ident(column));
-        return Err(crate::codes::coded("2BP01", format!("{said}: tell them first, {mark}, and change it once that day has passed")));
+        let who = who_query(table, column);
+        return Err(crate::codes::coded("2BP01", format!("{said}: tell them first, {mark}, and change it once that day has passed; who read it: {who} (a superuser sees every user's)")));
     }
     crate::routines::heard(crate::answer::Notice::notice(format!("{said}: in a protected database this waits for a deprecated date to pass")));
     Ok(())
@@ -66,22 +69,21 @@ async fn readers_in(ctx: &datafusion::prelude::SessionContext, history: std::syn
     Ok(seen)
 }
 
-/// Who, as the refusal says them: `bi_reader (412 statements) and etl (31)`, the first five and how many more.
-fn by(seen: &[(String, i64)]) -> String {
-    let shown: Vec<String> = seen.iter().take(5).enumerate().map(|(i, (user, n))| {
-        let user = if user.is_empty() { "the node" } else { user };
-        match (i, n) {
-            (0, 1) => format!("{user} (1 statement)"),
-            (0, _) => format!("{user} ({n} statements)"),
-            _ => format!("{user} ({n})"),
-        }
-    }).collect();
-    let more = seen.len().saturating_sub(shown.len());
-    match (&shown[..], more) {
-        ([one], 0) => one.clone(),
-        (_, 0) => format!("{} and {}", shown[..shown.len() - 1].join(", "), shown[shown.len() - 1]),
-        _ => format!("{} and {more} more", shown.join(", ")),
+/// How many users ran the statements that read the column, and how many statements, without naming them: `1 user (1 statement)`,
+/// `2 users (443 statements)`.
+fn counted(seen: &[(String, i64)]) -> String {
+    let statements: i64 = seen.iter().map(|(_, n)| n).sum();
+    match seen {
+        [(_, 1)] => "1 user (1 statement)".into(),
+        [(_, n)] => format!("1 user ({n} statements)"),
+        _ => format!("{} users ({statements} statements)", seen.len()),
     }
+}
+
+/// The query a superuser runs to see who read `column` of `table`, in the history kept (a user sees only their own statements).
+fn who_query(table: &str, column: &str) -> String {
+    let name = format!("{table}.{column}").replace('\'', "''");
+    format!("SELECT \"user\", count(*) FROM pondra.history WHERE array_has(columns, '{name}') GROUP BY 1")
 }
 
 /// The day a `deprecated` tag says (`deprecated = '2026-12-31'`, or words after it: `'2026-12-31, use orders_v2'`).
@@ -97,12 +99,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readers_are_said_most_first_five_at_most() {
-        let s = |v: &[(&str, i64)]| by(&v.iter().map(|(u, n)| (u.to_string(), *n)).collect::<Vec<_>>());
-        assert_eq!(s(&[("ann", 1)]), "ann (1 statement)");
-        assert_eq!(s(&[("bi_reader", 412), ("etl", 31)]), "bi_reader (412 statements) and etl (31)");
-        assert_eq!(s(&[("a", 9), ("b", 8), ("c", 7), ("d", 6), ("e", 5), ("f", 4), ("g", 3)]), "a (9 statements), b (8), c (7), d (6), e (5) and 2 more");
-        assert_eq!(s(&[("", 2)]), "the node (2 statements)");
+    fn readers_are_counted_not_named() {
+        assert_eq!(counted(&[("ann".into(), 1)]), "1 user (1 statement)");
+        assert_eq!(counted(&[("ann".into(), 4)]), "1 user (4 statements)");
+        let two = counted(&[("bi_reader".into(), 412), ("etl".into(), 31)]);
+        assert_eq!(two, "2 users (443 statements)");
+        assert!(!two.contains("bi_reader") && !two.contains("etl"));
+        assert!(who_query("o'neil", "x").contains("'o''neil.x'"));
     }
 
     /// Who read a column: the users whose statements that went well named it, by how many, most first; a failed one, a

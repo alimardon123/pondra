@@ -10,8 +10,7 @@
 //!
 //! Distributed state: `shards` splits a task by the hash of `shard_by`; shard `s` runs on the
 //! `s % n`-th live node and only ever touches its own keys, so shards never conflict.
-use crate::log::{Log, Src};
-use crate::members::Members;
+use crate::log::Src;
 use crate::query::{over, session_for, tail};
 use crate::answer::schema;
 use crate::store::*;
@@ -115,7 +114,8 @@ pub(crate) async fn caught_up(lake: &Lake, name: &str, task: &Task, at: u64) -> 
 }
 
 /// Run this node's shards of every task over whatever arrived since each shard's last run.
-pub async fn run_all(lake: &Lake, members: &dyn Members, log: &Log) -> Result<()> {
+pub async fn run_all(app: &crate::app::App) -> Result<()> {
+    let (lake, members, log) = (&*app.lake, &*app.members, app.log()?);
     let hwm = lake.visible(); // not the watch: what this node's reads actually include
     let mut runs = vec![];
     for (key, task) in lake.cat.scan::<Task>("k/", "k0").await? {
@@ -124,6 +124,7 @@ pub async fn run_all(lake: &Lake, members: &dyn Members, log: &Log) -> Result<()
             if hwm <= done || !members.runs_shard(s as u32) {
                 continue;
             }
+            let began = crate::log::now_ms();
             let rows = tail(lake, &task.source, done, Some(hwm), false).await?;
             if rows.iter().all(|b| b.num_rows() == 0) {
                 continue; // nothing new for this task: no run, no commit
@@ -136,10 +137,20 @@ pub async fn run_all(lake: &Lake, members: &dyn Members, log: &Log) -> Result<()
             }
             let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone() }; // output + progress, if progress is still `done`, into the target it read
             let target = task.target.clone();
+            let (rows_out, name) = (batch.num_rows() as u64, key[2..].to_string());
+            let how = crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
             runs.push(async move {
-                let shaped = shape(lake, &meta, &target, batch, &src.producer).await?;
-                log.queue_shaped(target, src, shaped).await?.await
-            }); // (output, its checks' findings and progress in one commit; a run whose rows a check refuses fails alone, as before)
+                // (its row in the run log as it ends: the rows it appended, or why it failed; a look with nothing new has none)
+                let job = src.producer.clone();
+                let out: Result<crate::runs::Did> = async {
+                    let shaped = shape(lake, &meta, &target, batch, &src.producer).await?;
+                    let ack = log.queue_shaped(target, src, shaped).await?.await?;
+                    Ok(crate::runs::Did::of(&ack, rows_out))
+                }
+                .await;
+                crate::runs::ran(app, how, &name, &job, began, &out, None);
+                out.map(|_| ()) // (output, its checks' findings and progress in one commit; a run whose rows a check refuses fails alone, as before)
+            });
         }
     }
     for ack in futures::future::join_all(runs).await {

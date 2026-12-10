@@ -131,21 +131,31 @@ days (`PONDRA_RUNS_DAYS`, see [environment](/pondra/reference/environment/)). A 
 does not exist is refused before it starts, and has no row. The leader's own work has rows too: each
 time a materialized view is filled from the rows already there, a row with the view as its `routine`
 and `fill` as its `caller`, which says what it wrote, or why it failed (a filling that fails is tried
-again, a row each time).
+again, a row each time). So is each run of a view kept by key, a stream join or an emission, and each run of a
+streaming task's shard, that wrote something or failed (one that found nothing to do has none); a job's ok runs
+that a commit started are one row a minute for the job, its notices saying how many runs and rows (`3 runs, 5 rows written`).
 
 | Column | Type | Meaning |
 |---|---|---|
 | `id` | `VARCHAR` | the run's id. `db.start(…)` answers it |
-| `routine` | `VARCHAR` | the procedure's name, or the view a filling filled |
-| `caller` | `VARCHAR` | who called: the token's role (`admin`, `write`, `read`), `task:NAME` for a scheduled task, or `fill` for a view's filling |
+| `routine` | `VARCHAR` | the procedure's name, or the view or streaming task a job's run was for |
+| `caller` | `VARCHAR` | who called: the token's role (`admin`, `write`, `read`), `task:NAME` for a scheduled task, `fill` for a view's filling, or, for the node's own jobs, their kind |
 | `node` | `VARCHAR` | the address of the node that ran it |
-| `job` | `VARCHAR` | the job id the call was given, or null; a filling's is `fill:VIEW` |
+| `job` | `VARCHAR` | the job id the call was given, or null; a filling's is `fill:VIEW`; a job's run's is its producer: `rerun:VIEW`, `join:VIEW`, `emit:VIEW`, `match:VIEW`, `task:NAME` |
 | `args` | `VARCHAR` | the arguments as JSON, `{"day": "2026-09-27"}`; a filling's, the commit it filled to: `{"upto": 412}` |
 | `started` | `TIMESTAMP` (UTC) | when it started |
 | `ended` | `TIMESTAMP` (UTC) | when it ended. Null while it runs |
 | `status` | `VARCHAR` | `running`, `ok`, `failed`, or `stopped`: its node stopped while it ran (killed, restarted, or gone from the cluster a minute), and `error` says which |
 | `notices` | `VARCHAR` | what it printed, up to 64 KB; a filling's, what it wrote: `8000000 rows, 4 files, 812345678 bytes` |
 | `error` | `VARCHAR` | why it failed, up to 64 KB |
+| `kind` | `VARCHAR` | what ran: `call` (a procedure, a DO block or a file), `task` (a task's tick), `view.fill` (a view's filling), `view.rerun`, `view.join`, `view.emit` (a view's run that committed something, or failed), `stream_task` (a streaming task's run); null on rows written before it was kept |
+| `step` | `VARCHAR` | null for now: a pipeline's step |
+| `attempt` | `BIGINT` | a task's try, from 1 (`retries`); null for the rest |
+| `parent` | `VARCHAR` | a task that runs `AFTER` others: its graph's first run (that row's `id`); null for the rest |
+| `started_by` | `VARCHAR` | what started it: `asked` (a call, `EXECUTE TASK`), `tick 1733616000000` (a schedule's tick, in ms), `after task-load-…` (the runs it followed), `commit 412` (the commit a filling is as of) |
+| `place` | `VARCHAR` | null for now |
+| `why` | `VARCHAR` | null for now |
+| `peak_memory` | `BIGINT` | null for now |
 
 ```sql
 CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$
@@ -457,13 +467,13 @@ SELECT kind, object, name, type, comment FROM pondra.parts WHERE object = 'sales
 ```
 
 ```text
-+--------+--------+--------+---------+-----------------------+
-| kind   | object | name   | type    | comment               |
-+--------+--------+--------+---------+-----------------------+
-| column | sales  | id     | BIGINT  |                       |
-| column | sales  | net    | DOUBLE  | revenue after refunds |
-| column | sales  | region | VARCHAR |                       |
-+--------+--------+--------+---------+-----------------------+
++--------+--------+--------+------------------+-----------------------+
+| kind   | object | name   | type             | comment               |
++--------+--------+--------+------------------+-----------------------+
+| column | sales  | id     | bigint           |                       |
+| column | sales  | net    | double precision | revenue after refunds |
+| column | sales  | region | text             |                       |
++--------+--------+--------+------------------+-----------------------+
 ```
 
 The word is in the column's comment, not its name:
@@ -626,6 +636,7 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `kind` | `rows` (no `GROUP BY`), `aggregate`, `window`, `sessions`, `stream join`, `history` or `matches` (a `MATCH_RECOGNIZE` with `EMIT FINAL`) |
 | `refresh` | `incremental` (from each write's rows, in its commit), `by key` (the groups a commit touched, worked out again right after it) or `full` (its query run whole again) |
 | `reason` | why a view is kept by key or run whole, or null |
+| `how` | each step of its query, top down, a text each in a list, with how it takes a change: `row by row`, `adds up`, `the join rule`, `by key` (and why: `median() needs every row of a group`), `first rows` or `run whole`, and what each changed row costs it (`per changed row, one merge into its group's row`); as `EXPLAIN CREATE MATERIALIZED VIEW` says it in its `node` rows. Null for a view of sessions, a stream join, `EMIT FINAL` or `MATCH_RECOGNIZE`, kept by their own rules. NULL for a view made by a release before this column; CREATE OR REPLACE fills it |
 | `moves` | when a view that runs its query again moves, if not as its tables change: `SCHEDULE '1 minute'` (at most once a minute), `SCHEDULE 'cron …'` (at each tick) or `AFTER task` (once the tasks it follows have ended well); null: with its tables |
 | `suspended` | true while `ALTER MATERIALIZED VIEW … SUSPEND` holds it still |
 | `reads` | other tables its query reads, or null |
