@@ -22,12 +22,13 @@ use datafusion::arrow::compute::{try_binary, try_unary};
 use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, DecimalType, Field, FieldRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{exec_err, plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use std::sync::{Arc, LazyLock};
 
 /// The name of the quotient's function (EXPLAIN shows it, and the cost rule counts it).
@@ -330,6 +331,17 @@ fn division(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 #[derive(Debug)]
 pub struct Quotients;
 
+/// Whether a step has a division or Spark's `spark_divide` among its expressions: the rule's skip, and its look.
+pub(crate) fn divides(step: &LogicalPlan) -> bool {
+    crate::optimize::any_expr(step, &mut |e| matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME))
+}
+
+impl Looks for Quotients {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        divides(step)
+    }
+}
+
 impl AnalyzerRule for Quotients {
     fn name(&self) -> &str {
         "pondra_decimal_quotients"
@@ -337,12 +349,7 @@ impl AnalyzerRule for Quotients {
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
-            let mut has = false;
-            plan.apply_expressions(|e| {
-                has = e.exists(|e| Ok(matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME)))?;
-                Ok(if has { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !has {
+            if !divides(&plan) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no division in it)
             }
             let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());

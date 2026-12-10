@@ -29,6 +29,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{Distinct, Expr, ExprFunctionExt, Join, JoinType, LogicalPlan, LogicalPlanBuilder};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -46,6 +47,12 @@ const RIGHT: &str = "__set_all_r";
 
 #[derive(Debug)]
 pub struct SetsAll;
+
+impl Looks for SetsAll {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        matches!(step, LogicalPlan::Join(j) if counted(j))
+    }
+}
 
 impl AnalyzerRule for SetsAll {
     fn name(&self) -> &str { "pondra_sets_all" }

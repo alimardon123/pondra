@@ -12,6 +12,7 @@ use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, Like, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use std::sync::Arc;
 
 /// `similar_to_escape(pattern[, escape])`: the regular expression a SIMILAR TO pattern means, as Postgres makes it (its
@@ -55,15 +56,26 @@ impl ScalarUDFImpl for Escape {
 #[derive(Debug)]
 pub struct SimilarTo;
 
+/// Whether a step has a SIMILAR TO among its expressions: the rule's skip, and its look.
+fn has_similar(step: &LogicalPlan) -> bool {
+    crate::optimize::any_expr(step, &mut |e| matches!(e, Expr::SimilarTo(_)))
+}
+
+impl Looks for SimilarTo {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        has_similar(step)
+    }
+}
+
 impl AnalyzerRule for SimilarTo {
     fn name(&self) -> &str {
         "pondra_similar_to"
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{any_expr, expr_up, exprs_mapped, plans_up};
+        use crate::optimize::{expr_up, exprs_mapped, plans_up};
         plans_up(plan, &mut |plan| {
-            if !any_expr(&plan, &mut |e| matches!(e, Expr::SimilarTo(_))) {
+            if !has_similar(&plan) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no SIMILAR TO in it)
             }
             let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)

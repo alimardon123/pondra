@@ -27,6 +27,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{FetchType, SkipType};
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,6 +39,17 @@ pub const MANY: &str = "more than one row returned by a subquery used as an expr
 #[derive(Debug)]
 pub struct OneRow;
 
+/// Whether a step holds a scalar subquery `OneRow` rewrites (its look, and the rule's skip).
+fn finds(step: &LogicalPlan) -> bool {
+    crate::optimize::any_expr(step, &mut |e| matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some()))
+}
+
+impl Looks for OneRow {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        finds(step)
+    }
+}
+
 impl AnalyzerRule for OneRow {
     fn name(&self) -> &str { "pondra_one_row" }
 
@@ -45,10 +57,7 @@ impl AnalyzerRule for OneRow {
         // (most plans have no such subquery: they are handed back as they came, never rebuilt)
         let mut any = false;
         plan.apply_with_subqueries(|p| {
-            p.apply_expressions(|e| {
-                any = e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some())))?;
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
+            any = finds(p);
             Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
         if !any {

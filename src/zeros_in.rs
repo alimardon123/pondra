@@ -39,6 +39,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::Window;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::{Arc, LazyLock};
 
@@ -128,6 +129,30 @@ fn split(e: &Expr, schema: &DFSchema) -> Option<Expr> {
 #[derive(Debug)]
 pub struct ZeroSorts;
 
+/// Whether a step is one `ZeroSorts` changes (its look, and the rule's gate): a Sort with a key `zero_key` makes 0.0 of, or
+/// a Window with a window function (at any depth: an alias's, too) whose partition or order key is one of those. A step
+/// with neither is left as it is by the rule's walk.
+fn zero_sorted(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Sort(sort) => sort.expr.iter().any(|k| zero_key(&k.expr, sort.input.schema()).is_some()),
+        LogicalPlan::Window(w) => {
+            let schema = w.input.schema();
+            w.window_expr.iter().any(|e| {
+                crate::optimize::any_in(e, &mut |e| {
+                    matches!(e, Expr::WindowFunction(f) if f.params.partition_by.iter().chain(f.params.order_by.iter().map(|k| &k.expr)).any(|k| zero_key(k, schema).is_some()))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+impl Looks for ZeroSorts {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        zero_sorted(step)
+    }
+}
+
 impl AnalyzerRule for ZeroSorts {
     fn name(&self) -> &str {
         "pondra_zero_sorts"
@@ -135,6 +160,7 @@ impl AnalyzerRule for ZeroSorts {
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         crate::optimize::plans_up(plan, &mut |plan| match plan {
+            plan if !zero_sorted(&plan) => Ok(Transformed::no(plan)), // (a step it changes nothing in: both arms below leave it as it is)
             LogicalPlan::Sort(mut sort) => {
                 let mut changed = false;
                 for k in &mut sort.expr {

@@ -1,7 +1,7 @@
 //! Planning rules Pondra adds to DataFusion's, and the engine settings it starts from.
 use datafusion::arrow::datatypes::{i256, DataType, Field};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, NullEquality, Result, ScalarValue};
+use datafusion::common::{plan_err, Column, DFSchema, NullEquality, Result, ScalarValue};
 use datafusion::logical_expr::utils::{can_hash, conjunction, disjunction, find_valid_equijoin_key_pair, split_binary, split_conjunction};
 use datafusion::logical_expr::logical_plan::Values;
 use datafusion::logical_expr::{ExprSchemable, build_join_schema, Aggregate, Expr, Filter, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection, SubqueryAlias};
@@ -134,45 +134,143 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules
 }
 
-/// DataFusion's analyzer rules, with Pondra's before its type coercion.
-/// The analyzer rules an extension adds (the registry's section): each runs just after type coercion, so it reads the plan's
-/// types and the casts coercion made of them (Spark's `sparksql::Zoned`: a marked date or text cast to a TIMESTAMP read in
-/// the session's zone).
+/// An analyzer rule of Pondra's that changes only what its look finds. A plan none of whose steps its look finds (the
+/// steps of its subqueries included) comes back from `analyze` exactly as it went in, Ok. `Looked` runs such rules side
+/// by side over one read-only walk; `env::front_checked` holds every rule to that.
+pub trait Looks: AnalyzerRule + Send + Sync {
+    /// Whether the rule may change this step: from the step alone (its kind, its own expressions, its inputs' schemas).
+    /// A superset of the rule's own look is right; a look that can fail says yes.
+    fn looks(&self, step: &LogicalPlan, config: &ConfigOptions) -> bool;
+}
+
+/// A group of analyzer rules that run where their looks find something (`Looks`), over one walk for each run of rules
+/// that run one after another. At most 64 rules: each has a bit of a `u64`.
+#[derive(Debug)]
+pub struct Looked {
+    name: &'static str,
+    rules: Vec<Arc<dyn Looks>>,
+    check: bool,
+}
+
+impl Looked {
+    /// A group of `rules`, named `name`. `check` runs each rule its look skips on a clone, too (`front_checked` does as well).
+    pub fn new(name: &'static str, rules: Vec<Arc<dyn Looks>>, check: bool) -> Self {
+        assert!(rules.len() <= 64, "{name}: at most 64 rules in a group");
+        Looked { name, rules, check: check || crate::env::front_checked() }
+    }
+
+    /// The rules among `asked` (bits) whose look finds a step of `plan`, its subqueries' steps too: one walk, which stops
+    /// once every rule asked is found.
+    fn found(&self, plan: &LogicalPlan, config: &ConfigOptions, asked: u64) -> Result<u64> {
+        let mut found = 0u64;
+        plan.apply_with_subqueries(|step| {
+            for (i, rule) in self.rules.iter().enumerate() {
+                let bit = 1u64 << i;
+                if asked & bit != 0 && found & bit == 0 && rule.looks(step, config) {
+                    found |= bit;
+                }
+            }
+            Ok(if (asked & !found) == 0 { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })?;
+        Ok(found)
+    }
+}
+
+impl AnalyzerRule for Looked {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn analyze(&self, mut plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        let n = self.rules.len();
+        let all = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let mut bits = self.found(&plan, config, all)?;
+        let mut ran_since = false; // (a rule ran since the bits were last asked)
+        for (i, rule) in self.rules.iter().enumerate() {
+            let bit = 1u64 << i;
+            if bits & bit == 0 && ran_since {
+                // (a rule that ran may have written what a later one looks for: a bit only goes from clear to set)
+                let later = all & !((1u64 << i) - 1) & !bits;
+                bits |= self.found(&plan, config, later)?;
+                ran_since = false;
+            }
+            if bits & bit != 0 {
+                plan = rule.analyze(plan, config).map_err(|e| e.context(rule.name()))?;
+                ran_since = true;
+            } else if self.check {
+                let said = match rule.analyze(plan.clone(), config) {
+                    Ok(p) if p == plan => None,
+                    Ok(_) => Some(String::new()),
+                    Err(e) => Some(format!(": {e}")),
+                };
+                if let Some(said) = said {
+                    return plan_err!("analyzer rules: {} had something to do in a plan its look missed (its `looks` is short of what it changes{}): {}", rule.name(), said, plan.display_indent());
+                }
+            }
+        }
+        Ok(plan)
+    }
+}
+
+/// The look of `column_types`' rule (`sql::Casts`): its per-step fn, which lives there, as its skip does.
+impl Looks for crate::column_types::sql::Casts {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        crate::column_types::sql::touches_step(step)
+    }
+}
+
+/// The analyzer rules an extension adds (the registry's section): each runs just after type coercion, in the group after
+/// it that `analyzer_rules` makes, so it reads the plan's types and the casts coercion made of them (Spark's
+/// `sparksql::Zoned`: a marked date or text cast to a TIMESTAMP read in the session's zone).
 #[derive(Default)]
-pub struct Analyzers(pub Vec<Arc<dyn AnalyzerRule + Send + Sync>>);
+pub struct Analyzers(pub Vec<Arc<dyn Looks>>);
 
 impl crate::registry::Section for Analyzers {
     const NAME: &'static str = "analyzer rules";
 }
 
+/// DataFusion's analyzer rules, with Pondra's around its type coercion: one group of Pondra's before it, and one after
+/// it (the extensions' rules first in that one). Each group is a `Looked`, so a rule runs only where its look finds something.
 pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
+    analyzer_rules_with(false)
+}
+
+fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let mut rules = Analyzer::new().rules;
     let at = rules.iter().position(|r| r.name() == "type_coercion").unwrap_or(0);
-    rules.insert(at, Arc::new(crate::divide::Quotients)); // (just before: what reads a quotient is typed from its type)
-    rules.insert(at, Arc::new(crate::set_all::SetsAll)); // (INTERSECT ALL and EXCEPT ALL count copies: before type coercion casts the join's columns)
-    rules.insert(at, Arc::new(crate::one_row::OneRow)); // (a scalar subquery that reads the outer row and isn't aggregated, or ends in LIMIT 1: one DataFusion runs)
-    rules.insert(at, Arc::new(crate::lifted::Lifted)); // (just before: a subquery of the outer row in an aggregate or a window, worked out in a projection under it)
-    rules.insert(at, Arc::new(FloatsWin));
-    rules.insert(at, Arc::new(crate::lateral::Lateral)); // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
-    rules.insert(at, Arc::new(WholeLiterals)); // (first: FloatsWin and type coercion see whole decimals)
-    rules.insert(0, Arc::new(crate::type_names::SqlNames)); // (first of all: DESCRIBE's rows and information_schema's types by their SQL names)
-    let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(0, |i| i.saturating_sub(1)); // (before Quotients, which is just before type coercion)
-    rules.insert(at, Arc::new(crate::column_types::sql::Casts)); // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
-    rules.insert(at, Arc::new(crate::similar_to::SimilarTo)); // (before type coercion, which types regexp_like's text and pattern as any text)
-    rules.insert(at, Arc::new(crate::window_exclude::Excluded)); // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)
     let readers = crate::registry::get().find::<crate::casts::CastReaders>().map(|r| r.0.clone()).unwrap_or_default();
-    rules.insert(at, Arc::new(crate::casts::TextCasts(readers))); // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
-    let at = rules.iter().position(|r| r.name() == "type_coercion").map_or(rules.len(), |i| i + 1);
-    let added = crate::registry::get().find::<Analyzers>().map_or(&[][..], |a| &a.0[..]); // (none in a build without Spark SQL, the one that adds them)
-    for rule in added.iter().rev() {
-        rules.insert(at, rule.clone()); // (just after type coercion, in the order they were added: what reads the casts it makes)
-    }
-    rules.push(Arc::new(crate::casts::Rounds)); // (after type coercion: the casts it adds round too)
-    rules.push(Arc::new(crate::intervals::IntervalSpans)); // (after type coercion: both sides of an interval comparison are one interval type)
-    rules.push(Arc::new(crate::zeros_in::ZeroSorts)); // (after type coercion: a float sort key's -0.0 is 0.0)
-    rules.push(Arc::new(Runnable)); // (after type coercion: a function's simplifier reads its arguments' types)
-    rules.push(Arc::new(FoldedCasts)); // (after type coercion, whose casts it folds)
+    let before: Vec<Arc<dyn Looks>> = vec![
+        Arc::new(WholeLiterals), // (first: FloatsWin and type coercion see whole decimals)
+        Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
+        Arc::new(FloatsWin),
+        Arc::new(crate::lifted::Lifted), // (just before: a subquery of the outer row in an aggregate or a window, worked out in a projection under it)
+        Arc::new(crate::one_row::OneRow), // (a scalar subquery that reads the outer row and isn't aggregated, or ends in LIMIT 1: one DataFusion runs)
+        Arc::new(crate::set_all::SetsAll), // (INTERSECT ALL and EXCEPT ALL count copies: before type coercion casts the join's columns)
+        Arc::new(crate::casts::TextCasts(readers)), // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
+        Arc::new(crate::window_exclude::Excluded), // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)
+        Arc::new(crate::similar_to::SimilarTo), // (before type coercion, which types regexp_like's text and pattern as any text)
+        Arc::new(crate::column_types::sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
+        Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
+    ];
+    let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
+    let rest: Vec<Arc<dyn Looks>> = vec![
+        Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
+        Arc::new(crate::intervals::IntervalSpans), // (after type coercion: both sides of an interval comparison are one interval type)
+        Arc::new(crate::zeros_in::ZeroSorts), // (after type coercion: a float sort key's -0.0 is 0.0)
+        Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
+        Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
+    ];
+    let after: Vec<Arc<dyn Looks>> = added.into_iter().chain(rest).collect();
+    rules.insert(at, Arc::new(Looked::new("pondra_rules_before_coercion", before, check)));
+    rules.insert(at + 2, Arc::new(Looked::new("pondra_rules_after_coercion", after, check))); // (just after type coercion)
+    rules.insert(0, Arc::new(crate::type_names::SqlNames)); // (first of all: DESCRIBE's rows and information_schema's types by their SQL names)
     rules
+}
+
+/// `analyzer_rules`, with each group's rules checked (`Looked`'s check): a rule its look skipped that changes a plan says so.
+#[cfg(test)]
+fn analyzer_rules_checked() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
+    analyzer_rules_with(true)
 }
 
 /// A rule of DataFusion's whose plan answers its columns in other types than the plan it was given, its columns cast back
@@ -223,6 +321,17 @@ fn folded(e: &Expr) -> Option<ScalarValue> {
     }
 }
 
+/// Whether a step holds a function with a folded cast as an argument: the step `Folding` changes (its look, and its skip).
+fn folds_step(plan: &LogicalPlan) -> bool {
+    any_expr(plan, &mut |e| matches!(e, Expr::ScalarFunction(f) if f.args.iter().any(|a| folded(a).is_some())))
+}
+
+impl Looks for FoldedCasts {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        folds_step(step)
+    }
+}
+
 impl AnalyzerRule for FoldedCasts {
     fn name(&self) -> &str {
         "pondra_folded_casts"
@@ -248,12 +357,7 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
 
     fn f_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let below = self.0.pop().unwrap_or(false);
-        let folds = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.args.iter().any(|a| folded(a).is_some()));
-        let mut has = false;
-        plan.apply_expressions(|e| {
-            has = e.exists(|e| Ok(folds(e)))?;
-            Ok(if has { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })?;
+        let has = folds_step(&plan);
         let t = match has {
             false => Transformed::no(plan), // (nearly every step: no function of a literal's cast)
             true => {
@@ -314,6 +418,17 @@ pub fn analyzed_alone(e: &Expr, schema: &DFSchema) -> bool {
 #[derive(Debug)]
 struct Runnable;
 
+/// Whether `Runnable` writes the plan's functions as what they run as: with no optimizer passes (its look, and its skip).
+fn unoptimized(config: &ConfigOptions) -> bool {
+    config.optimizer.max_passes == 0
+}
+
+impl Looks for Runnable {
+    fn looks(&self, _: &LogicalPlan, config: &ConfigOptions) -> bool {
+        unoptimized(config)
+    }
+}
+
 impl AnalyzerRule for Runnable {
     fn name(&self) -> &str {
         "pondra_runnable"
@@ -321,7 +436,7 @@ impl AnalyzerRule for Runnable {
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-        if config.optimizer.max_passes > 0 {
+        if !unoptimized(config) {
             return Ok(plan);
         }
         let options = Arc::new(config.clone());
@@ -357,6 +472,17 @@ impl AnalyzerRule for Runnable {
 #[derive(Debug)]
 struct WholeLiterals;
 
+/// Whether a step holds a number with an exponent in it: `WholeLiterals` changes only such a step (its look and its skip).
+fn has_whole(plan: &LogicalPlan) -> bool {
+    any_expr(plan, &mut |e| matches!(e, Expr::Literal(v, _) if whole(v).is_some()))
+}
+
+impl Looks for WholeLiterals {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        has_whole(step)
+    }
+}
+
 impl AnalyzerRule for WholeLiterals {
     fn name(&self) -> &str {
         "pondra_whole_literals"
@@ -364,12 +490,7 @@ impl AnalyzerRule for WholeLiterals {
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
-            let mut has = false;
-            plan.apply_expressions(|e| {
-                has = e.exists(|e| Ok(matches!(e, Expr::Literal(v, _) if whole(v).is_some())))?;
-                Ok(if has { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !has {
+            if !has_whole(&plan) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no number with an exponent in it)
             }
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
@@ -600,6 +721,12 @@ fn at_scale(e: &Expr, schema: &DFSchema) -> Option<Expr> {
 /// `write::rows`.)
 #[derive(Debug)]
 struct FloatsWin;
+
+impl Looks for FloatsWin {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        may_float(step)
+    }
+}
 
 impl AnalyzerRule for FloatsWin {
     fn name(&self) -> &str {
@@ -4039,6 +4166,167 @@ mod tests {
         let most = ctx.sql(&sql(90)).await?.into_optimized_plan()?;
         let over = probed(&most).expect("the items' keys");
         assert!(over.contains("Inner Join") && over.contains("TableScan: returns"), "keys of most items stay over the join:\n{over}");
+        Ok(())
+    }
+
+    /// A rule of these tests: its look finds the steps `kind` names, its analyze counts its runs, and `wraps` puts a
+    /// projection over the plan (a rule that writes what a later one looks for).
+    #[derive(Debug)]
+    struct Probe {
+        kind: fn(&LogicalPlan) -> bool,
+        wraps: bool,
+        ran: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AnalyzerRule for Probe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+
+        fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+            self.ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.wraps {
+                return Ok(plan);
+            }
+            let columns = plan.schema().columns().into_iter().map(Expr::Column);
+            LogicalPlanBuilder::from(plan).project(columns)?.build()
+        }
+    }
+
+    impl Looks for Probe {
+        fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+            (self.kind)(step)
+        }
+    }
+
+    fn probe(kind: fn(&LogicalPlan) -> bool, wraps: bool) -> Arc<Probe> {
+        Arc::new(Probe { kind, wraps, ran: std::sync::atomic::AtomicUsize::new(0) })
+    }
+
+    fn runs(p: &Probe) -> usize {
+        p.ran.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The plan these tests run their rules over: a filter on a scan of `t`.
+    fn scan_and_filter() -> Result<LogicalPlan> {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+        let table = datafusion::datasource::MemTable::try_new(Arc::new(schema), vec![vec![]])?;
+        LogicalPlanBuilder::scan("t", datafusion::datasource::provider_as_source(Arc::new(table)), None)?.filter(col("id").gt(lit(1)))?.build()
+    }
+
+    /// `Looked` over `rules`, unchecked (the tests' own rules are not the front's).
+    fn group(rules: Vec<Arc<dyn Looks>>) -> Looked {
+        Looked { name: "probes", rules, check: false }
+    }
+
+    #[test]
+    fn a_plan_no_rule_looks_at_runs_none() -> Result<()> {
+        let plan = scan_and_filter()?;
+        let config = ConfigOptions::default();
+        let (sort, join) = (probe(|p| matches!(p, LogicalPlan::Sort(_)), false), probe(|p| matches!(p, LogicalPlan::Join(_)), false));
+        let rules: Vec<Arc<dyn Looks>> = vec![sort.clone(), join.clone()];
+        assert_eq!(group(rules).analyze(plan.clone(), &config)?, plan);
+        assert_eq!((runs(&sort), runs(&join)), (0, 0), "no step of a scan and a filter is a sort or a join");
+        let filter = probe(|p| matches!(p, LogicalPlan::Filter(_)), false);
+        let rules: Vec<Arc<dyn Looks>> = vec![sort.clone(), filter.clone(), join.clone()];
+        group(rules).analyze(plan, &config)?;
+        assert_eq!((runs(&sort), runs(&filter), runs(&join)), (0, 1, 0), "only the rule whose look finds the filter runs, once");
+        Ok(())
+    }
+
+    #[test]
+    fn a_rule_runs_when_an_earlier_one_wrote_what_it_looks_for() -> Result<()> {
+        let plan = scan_and_filter()?;
+        let config = ConfigOptions::default();
+        let writer = probe(|p| matches!(p, LogicalPlan::Filter(_)), true);
+        let reader = probe(|p| matches!(p, LogicalPlan::Projection(_)), false);
+        let rules: Vec<Arc<dyn Looks>> = vec![writer.clone(), reader.clone()];
+        group(rules).analyze(plan.clone(), &config)?;
+        assert_eq!((runs(&writer), runs(&reader)), (1, 1), "the writer wraps the plan in a projection, which the reader looks for");
+        let alone = probe(|p| matches!(p, LogicalPlan::Projection(_)), false);
+        let rules: Vec<Arc<dyn Looks>> = vec![alone.clone()];
+        group(rules).analyze(plan, &config)?;
+        assert_eq!(runs(&alone), 0, "over the same plan, with no writer before it, the reader finds no projection");
+        Ok(())
+    }
+
+    /// A session the way Pondra makes one, with each of its analyzer rules checked (`analyzer_rules_checked`).
+    async fn checked(config: SessionConfig) -> anyhow::Result<datafusion::prelude::SessionContext> {
+        use datafusion::execution::runtime_env::RuntimeEnv;
+        use datafusion::execution::SessionStateBuilder;
+        let ctx = crate::engine::session(config, Arc::new(RuntimeEnv::default()));
+        let state = SessionStateBuilder::new_from_existing(ctx.state()).with_analyzer_rules(analyzer_rules_checked()).build();
+        Ok(datafusion::prelude::SessionContext::new_with_state(state))
+    }
+
+    /// Each rule's statements, planned and collected in a checked session: none may fail with "its look missed". Tables
+    /// `t` (the LATERAL tests' own: id, xs, n), `p` and `c` (prices), `a` and `b` (values).
+    #[tokio::test]
+    async fn every_rules_look_finds_what_it_changes() -> anyhow::Result<()> {
+        let ctx = checked(crate::optimize::config(SessionConfig::new())).await?;
+        let tables = [
+            ("t", "SELECT * FROM (VALUES (1, make_array(1, 2, 3), 2), (2, CAST(NULL AS INT[]), 1), (3, CAST(make_array() AS INT[]), 3)) AS t(id, xs, n)"),
+            ("p", "SELECT * FROM (VALUES (1, 10), (2, 20), (3, 30)) AS p(id, price)"),
+            ("c", "SELECT * FROM (VALUES (1, 11), (2, 21)) AS c(id, price)"),
+            ("a", "SELECT * FROM (VALUES (1), (1), (2)) AS a(x)"),
+            ("b", "SELECT * FROM (VALUES (1), (2)) AS b(x)"),
+        ];
+        for (name, sql) in tables {
+            ctx.register_table(name, ctx.sql(sql).await?.into_view())?;
+        }
+        let statements = [
+            "SELECT 1e3 AS x",                                                                                     // WholeLiterals
+            "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)",                                     // Lateral
+            "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2.5) s",                                                // FloatsWin
+            "SELECT p.id, sum((SELECT c.price FROM c WHERE c.id = p.id)) AS s FROM p GROUP BY p.id",               // Lifted
+            "SELECT p.id, (SELECT c.price FROM c WHERE c.id = p.id) AS v FROM p",                                  // OneRow
+            "SELECT x FROM a INTERSECT ALL SELECT x FROM b",                                                       // SetsAll
+            "SELECT CAST(TIMESTAMP '2024-01-02 03:04:05' AS TEXT) AS s",                                           // TextCasts
+            "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS s FROM b", // Excluded
+            "SELECT 'abc' SIMILAR TO 'a%' AS m",                                                                   // SimilarTo
+            "SELECT CAST('10.0.0.1' AS INET) AS ip",                                                               // column_types Casts
+            "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
+            "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // IntervalSpans
+            "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // IntervalSpans, a sort
+            "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // ZeroSorts
+            "SELECT x, row_number() OVER (ORDER BY x) AS r FROM (VALUES (1.5), (-0.0)) v(x)",                      // ZeroSorts, a window
+            "SELECT CAST(CAST(2.5 AS DOUBLE) AS INT) AS a",                                                        // Rounds
+            "SELECT round(1.23456, CAST(2 AS INT)) AS r",                                                          // FoldedCasts
+        ];
+        for sql in statements {
+            let text = match crate::engine::sql(&ctx, sql).await {
+                Ok(df) => df.collect().await.err().map(|e| format!("{e:?}")).unwrap_or_default(),
+                Err(e) => format!("{e:?}"),
+            };
+            assert!(!text.contains("look missed"), "{sql}: {text}");
+        }
+        // (Runnable: with no optimizer passes, a function is written as what it runs as)
+        let mut config = crate::optimize::config(SessionConfig::new());
+        config.options_mut().optimizer.max_passes = 0;
+        let unoptimized = checked(config).await?;
+        let sql = "SELECT arrow_cast(1, 'Int64') AS a";
+        let text = match crate::engine::sql(&unoptimized, sql).await {
+            Ok(df) => df.collect().await.err().map(|e| format!("{e:?}")).unwrap_or_default(),
+            Err(e) => format!("{e:?}"),
+        };
+        assert!(!text.contains("look missed"), "{sql}: {text}");
+        Ok(())
+    }
+
+    /// A function's rows over an outer column are refused by name (`stray_outer`, SQLSTATE 0A000) through the checked rules
+    /// as they are without them: the refusal is Lateral's, not a look's.
+    #[tokio::test]
+    async fn a_lateral_refusal_still_refuses() -> anyhow::Result<()> {
+        let ctx = checked(crate::optimize::config(SessionConfig::new())).await?;
+        ctx.register_table("t", ctx.sql("SELECT * FROM (VALUES (1, make_array(1, 2, 3))) AS t(id, xs)").await?.into_view())?;
+        let sql = "SELECT t.id, (SELECT count(*) FROM unnest(t.xs)) FROM t";
+        let err = match crate::engine::sql(&ctx, sql).await {
+            Ok(df) => anyhow::Error::from(df.collect().await.expect_err(sql)),
+            Err(e) => e,
+        };
+        assert_eq!(crate::codes::of(&err), "0A000", "{sql}");
+        let words = crate::codes::words(&err);
+        assert!(words.contains("aren't taken yet") && !words.contains("look missed"), "{sql}: {words}");
         Ok(())
     }
 }

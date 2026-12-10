@@ -487,6 +487,23 @@ impl ScalarUDFImpl for SparkStored {
 #[derive(Debug)]
 pub(crate) struct Zoned;
 
+/// Whether a step's own expressions name a zone (`named_zone`): the rule's skip, and its look.
+fn zoned_step(p: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    let mut any = false;
+    let _ = p.apply_expressions(|e| {
+        any = named_zone(e).is_some();
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    any
+}
+
+impl crate::optimize::Looks for Zoned {
+    fn looks(&self, step: &LogicalPlan, _: &datafusion::common::config::ConfigOptions) -> bool {
+        zoned_step(step)
+    }
+}
+
 impl datafusion::optimizer::AnalyzerRule for Zoned {
     fn name(&self) -> &str {
         ZONED
@@ -495,10 +512,8 @@ impl datafusion::optimizer::AnalyzerRule for Zoned {
         use datafusion::common::tree_node::{TransformedResult, TreeNodeRecursion};
         let mut any = false;
         plan.apply_with_subqueries(|p| {
-            p.apply_expressions(|e| {
-                any = named_zone(e).is_some();
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })
+            any = zoned_step(p);
+            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
         if !any {
             return Ok(plan); // (no zone, as in every statement but a Spark session's in one: no rewrite)
