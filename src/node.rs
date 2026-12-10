@@ -4219,6 +4219,44 @@ mod tests {
         .await
     }
 
+    /// 12-10 M1: a staged materialized view takes `v`'s place in one commit (`ddl::swap_in`): `v` answers the staged query under the
+    /// staged view's id, its grants and comment stay, the old view's producers go, and it runs on.
+    #[tokio::test]
+    async fn a_staged_view_takes_the_views_place_in_one_commit() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (id BIGINT, g VARCHAR, v BIGINT)", "INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5)",
+                "CREATE MATERIALIZED VIEW v AS SELECT g, sum(v) AS s, count(*) AS n FROM t GROUP BY g", "CREATE USER ann PASSWORD 'ann-password-1'",
+                "GRANT SELECT ON v TO ann", "COMMENT ON MATERIALIZED VIEW v IS 'kept'", "CREATE MATERIALIZED VIEW v_next AS SELECT g, max(v) AS top FROM t GROUP BY g"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            filled(&app, "v_next").await;
+            let old = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("v")).await.unwrap().unwrap();
+            let old_job = crate::views::job_id("v", &old).to_string();
+            let staged = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("v_next")).await.unwrap().unwrap();
+            let staged_job = crate::views::job_id("v_next", &staged).to_string();
+            let answer = crate::ddl::swap_in(&app.lake, "v", "v_next").await.unwrap();
+            assert_eq!(answer["view"], "v");
+            assert!(answer.get("renamed").is_none(), "{answer}");
+            assert_eq!(run_sql(&app, &node, "SELECT g, top FROM v ORDER BY g").await.unwrap(), "a 20\nb 5", "v answers the staged query");
+            let now = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("v")).await.unwrap().unwrap();
+            assert_eq!(now.id.as_deref(), Some(staged_job.as_str()), "v takes the staged view's id");
+            assert!(app.lake.cat.get::<crate::views::View>(&crate::views::view_key("v_next")).await.unwrap().is_none(), "no v/v_next");
+            assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v_next")).await.unwrap().is_none(), "no t/v_next");
+            let left: Vec<String> = app.lake.cat.scan_raw("p/", "p0").await.unwrap().into_keys().filter(|k| k.trim_start_matches("p/").split(':').any(|part| part == old_job)).collect();
+            assert!(left.is_empty(), "no producer of v's old id is left: {left:?}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM pondra.flows WHERE name = 'v'").await.unwrap(), "1", "one v in pondra.flows");
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert_eq!(run_sql(&app, &ann, "SELECT count(*) AS n FROM v").await.unwrap(), "2", "ann still reads v");
+            assert!(app.lake.cat.get::<String>(&crate::objects::comment_key("relation", "v")).await.unwrap().is_some_and(|c| c == "kept"), "the comment stands");
+            run_sql(&app, &node, "INSERT INTO t VALUES (4, 'b', 7)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT g, top FROM v ORDER BY g").await.unwrap(), "a 20\nb 7", "v runs on");
+            marks.abort();
+        })
+        .await
+    }
+
     /// 12-09 audit L5: a readers' binding (a database's or a view's) waits for every node to know format 24 (`NAMED`), as a
     /// table's new name does; RESET doesn't wait.
     #[tokio::test]
