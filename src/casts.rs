@@ -30,11 +30,12 @@ use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type, TimeUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
 use std::sync::{Arc, LazyLock};
@@ -858,20 +859,27 @@ pub fn register(ctx: &SessionContext) {
 #[derive(Debug)]
 pub struct Rounds;
 
+/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, or compares a map's
+/// literal key: what `Rounds` changes (its look, and the rule's skip).
+fn rounds_at(e: &Expr) -> bool {
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e)
+}
+
+impl Looks for Rounds {
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        rounds_at(e)
+    }
+}
+
 impl AnalyzerRule for Rounds {
     fn name(&self) -> &str {
         "pondra_casts_round"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
             // (most plans cast nothing to an integer: their inputs' schemas aren't merged for nothing)
-            let mut any = false;
-            plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e)))?;
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !any {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
@@ -923,6 +931,20 @@ impl crate::registry::Section for CastReaders {
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
+/// Whether the session's clock is its zone's wall clock (`zones::udf`): a zone other than UTC. `TextCasts`' look and its
+/// rewrite both ask it.
+fn wall_on(config: &ConfigOptions) -> bool {
+    !crate::zones::is_utc(config.execution.time_zone.as_deref())
+}
+
+impl Looks for TextCasts {
+    /// Whether an expression casts to text, or is a cast an extension's reader takes, or a zoned timestamp's cast to a plain one
+    /// where the wall clock is on (asked last: it reads the zone). Its look, and the rule's skip, ask it of each expression.
+    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
+        to_text(e) || self.0.iter().any(|r| (r.takes)(e)) || (to_local(e) && wall_on(config))
+    }
+}
+
 impl AnalyzerRule for TextCasts {
     fn name(&self) -> &str {
         "pondra_text_casts"
@@ -930,15 +952,10 @@ impl AnalyzerRule for TextCasts {
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         // (a session in UTC keeps Arrow's cast: a zoned timestamp's clock is UTC's already; another zone's is `zones`' clock)
-        let wall = (!crate::zones::is_utc(config.execution.time_zone.as_deref())).then(|| crate::zones::udf(config));
+        let wall = wall_on(config).then(|| crate::zones::udf(config));
         plan.transform_up_with_subqueries(|plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
-            let mut any = false;
-            plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(to_text(e) || (wall.is_some() && to_local(e)) || self.0.iter().any(|r| (r.takes)(e))))?;
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !any {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;

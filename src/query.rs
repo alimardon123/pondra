@@ -2042,10 +2042,10 @@ pub(crate) async fn reading<T>(work: impl std::future::Future<Output = T>) -> (T
 fn noted(f: impl FnOnce(&mut Reads)) { let _ = READS.try_with(|r| f(&mut r.lock().unwrap())); }
 
 /// `work`, noting into the recorder `reads` when there is one (work a run started carries it: `auth::Carried`).
-pub(crate) async fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: impl std::future::Future<Output = T>) -> T {
+pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: impl std::future::Future<Output = T>) -> impl std::future::Future<Output = T> {
     match reads {
-        Some(r) => READS.scope(r, work).await,
-        None => work.await,
+        Some(r) => futures::future::Either::Left(READS.scope(r, work)),
+        None => futures::future::Either::Right(work), // (no `async` fn: one that awaits `work` holds it twice)
     }
 }
 
@@ -2167,7 +2167,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
     for (key, raw) in entries {
         let name = &key[2..];
         // (a staged table is read only where the SQL names it quoted: its constraint checks, `constraints::held` and `kept`)
-        let staged = crate::sys::staged_for(name).is_some() && match &mentioned {
+        let staged = crate::sys::staged_any(name) && match &mentioned {
             Some(_) => quoted.contains(name),
             None => text.contains(&format!("\"{name}\"")),
         };

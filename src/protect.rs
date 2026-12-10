@@ -137,6 +137,10 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::Swap { .. } => vec![], // (a swap changes what two tables hold, as writes do: a protected database allows it, and no definition changes)
         Ddl::ReplaceTable { name, .. } => object(name), // (a replace takes the table's place: its definition changes as a drop's does)
         Ddl::Replacing { name, then } => std::iter::once(Touch::Object(name.clone())).chain(ddl_touches(then)).collect(),
+        Ddl::Staged { name, step, .. } => std::iter::once(Touch::Object(name.clone())).chain(match step { // (a swap or a drop changes `name`'s view, as a replace does)
+            crate::ddl::Step::Make(then) => ddl_touches(then),
+            crate::ddl::Step::Swap | crate::ddl::Step::Drop => vec![],
+        }).collect(),
         Ddl::Unless { then, .. } => ddl_touches(then),
         Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => object(name),
         Ddl::Object(crate::objects::Op::Comment { .. }) | Ddl::About(_) | Ddl::Question(_) => vec![], // (a comment, what a column means, or a question it answers, changes no object's definition)

@@ -487,18 +487,24 @@ impl ScalarUDFImpl for SparkStored {
 #[derive(Debug)]
 pub(crate) struct Zoned;
 
+impl crate::optimize::Looks for Zoned {
+    /// Whether an expression names a zone (`zone_of`): the look, and the rule's skip. Each expression is asked, so a
+    /// nested one is too.
+    fn looks_in(&self, e: &Expr, _: &datafusion::common::config::ConfigOptions) -> bool {
+        zone_of(e).is_some()
+    }
+}
+
 impl datafusion::optimizer::AnalyzerRule for Zoned {
     fn name(&self) -> &str {
         ZONED
     }
-    fn analyze(&self, plan: LogicalPlan, _: &datafusion::common::config::ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &datafusion::common::config::ConfigOptions) -> Result<LogicalPlan> {
         use datafusion::common::tree_node::{TransformedResult, TreeNodeRecursion};
         let mut any = false;
         plan.apply_with_subqueries(|p| {
-            p.apply_expressions(|e| {
-                any = named_zone(e).is_some();
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })
+            any = crate::optimize::wants(self, p, config);
+            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
         if !any {
             return Ok(plan); // (no zone, as in every statement but a Spark session's in one: no rewrite)

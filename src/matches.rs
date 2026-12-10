@@ -924,7 +924,6 @@ fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::views::Refresh;
 
     /// A MATCH_RECOGNIZE view's texts as `matches::create` makes them: its written query ends with EMIT FINAL, which is put back
     /// after the edit, and its inner and outer queries are moved too.
@@ -970,10 +969,11 @@ mod tests {
                 e.to_string()
             }
         };
-        let e = refused(Options { refresh: Some(Refresh::ByKey), ..options() }, TICKER).await;
-        assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
+        let after = crate::rerun::Moves { cron: None, after: vec!["load".into()] };
+        let e = refused(Options { moves: after, ..options() }, TICKER).await;
+        assert!(e.contains("not on a schedule or after tasks"), "{e}");
         let e = refused(Options { lag_secs: Some(60), ..options() }, TICKER).await;
-        assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
+        assert!(e.contains("not on a schedule or after tasks"), "{e}");
         let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep, id: String::new() };
         let e = refused(Options { expect: vec![expect], ..options() }, TICKER).await;
         assert!(e.contains("put checks on a view of the rows before it"), "{e}");

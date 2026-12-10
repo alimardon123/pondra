@@ -155,6 +155,23 @@ pub fn hidden(table: &str) -> bool { table.contains('$') }
 /// depends on the job, so a statement's retry finds the table its first try made.
 pub fn staged(table: &str, job: &str) -> String { format!("{table}$new-{}", &crate::users::sha256(job)[..8]) }
 
+/// The name a staged `CREATE OR REPLACE MATERIALIZED VIEW` makes its new view under while `view` stands (`ddl::Ddl::Staged`, as
+/// `staged` names a table's). It depends on the job, so a retry finds its first try's view, and two replaces never share one: each
+/// staged view gets a folder of its own.
+pub fn next(view: &str, job: &str) -> String { format!("{view}$next-{}", &crate::users::sha256(job)[..8]) }
+
+/// The view a staged name (`next`) is for: `$next-` and eight hex digits, as `staged_for` reads a staged table's.
+pub fn next_for(name: &str) -> Option<&str> {
+    let (view, h) = name.rsplit_once("$next-")?;
+    (h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(view)
+}
+
+/// Is `name` a staged view's, or its EMIT FINAL entry's (`{staged}$open`, a trailing `$open` taken off)?
+pub fn staged_view(name: &str) -> bool { next_for(name.strip_suffix("$open").unwrap_or(name)).is_some() }
+
+/// A staged table's name (`staged_for`) or a staged view's (`staged_view`): what a read takes by name and a leftover's sweep lets go.
+pub fn staged_any(name: &str) -> bool { staged_for(name).is_some() || staged_view(name) }
+
 /// A staged table a transaction's CREATE TABLE … AS made (step 10, T8: `txn::made_as`), by its `made_by`: its job is the
 /// transaction's (`txn:…`), never a statement's. Its COMMIT renames it to the name the transaction gave it
 /// (`ddl::renamable`), and it is given a folder of its own (`write::table_def`), not the live table's a replace's takes.
@@ -167,7 +184,7 @@ pub use crate::row_stamps::{at_commit, columns, derive, holds, stamp, stamp_stre
 /// let go? `made_ms` is when it was made; a replace takes seconds, so `secs` (PONDRA_STAGED_SECS) is
 /// far past any statement still running.
 pub fn stale_staged(name: &str, made_ms: u64, now_ms: u64, ms: u64) -> bool {
-    staged_for(name).is_some() && now_ms.saturating_sub(made_ms) >= ms
+    staged_any(name) && now_ms.saturating_sub(made_ms) >= ms
 }
 
 #[cfg(test)]
@@ -242,6 +259,21 @@ mod tests {
         assert_eq!(staged_for("t"), None);
         assert_eq!(staged_for("t$new-zz"), None, "eight hex digits, as `staged` makes them");
         assert_eq!(staged_for("t$deleted"), None);
+    }
+
+    #[test]
+    fn staged_views_read_back_and_staged_tables_do_not() {
+        let a = next("s.v", "job-1");
+        assert_eq!(a, next("s.v", "job-1"), "a retry finds its own staged view");
+        assert_ne!(a, next("s.v", "job-2"), "two replaces never share one");
+        assert_eq!(next_for(&a), Some("s.v"));
+        assert_eq!(next_for("v$next-0123abcd"), Some("v"));
+        assert_eq!(next_for("v$next-0123abcd$open"), None, "its entry: `staged_view` takes the `$open` off");
+        assert!(staged_view(&format!("{a}$open")) && staged_any(&a));
+        assert_eq!(next_for("t$new-0123abcd"), None, "a staged table is no staged view");
+        assert_eq!(staged_for(&a), None, "a staged view is no staged table");
+        assert!(staged_any(&staged("t", "job-1")) && !staged_view(&staged("t", "job-1")));
+        assert!(!staged_any("t") && !staged_any("v$next-0123abcd9"));
     }
 
     #[test]
