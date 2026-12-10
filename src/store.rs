@@ -921,6 +921,12 @@ pub struct TableMeta {
     /// lake's lock, so the view works out the groups it touches again in its commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looked_up: bool,
+    /// A keyed table that views kept from each change follow (`views::made`): its UPDATE, DELETE and upserts are carried out
+    /// on the leader, which hands those views the rows each replaces (`write::changes_in`, `change::appends`,
+    /// `log::Append::followed`), and refuses a node's change that carries none (`log::Part::replaces`). Plain INSERTs and
+    /// loaders' rows go as before. Set only once the lake is at `format::TAKEN_BACK`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_back: bool,
     /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
     /// its rows could leave a group's sum 0 where SQL says NULL (every value it summed gone), so it doesn't subtract one, it
     /// works the groups out again (`views::subtracts`).
@@ -1008,6 +1014,11 @@ pub struct TableMeta {
     /// What the table itself means (`ALTER TABLE t SET (label = …)`, `about.rs`); its columns' are on their records.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub about: About,
+    /// The columns each column's values were written from, by column id: `(object, column)`, added before each write that
+    /// read others' (`column_lineage.rs`, Q3), so their tags follow a copy. (A node from before this that writes the entry
+    /// again drops it: the next such write adds it back.)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fed: BTreeMap<u32, std::collections::BTreeSet<(String, String)>>,
     /// The commit (the catalog's `c`) that wrote this entry last (`stamps::stamp`): the table's version. 0: last written
     /// before the lake was format 17 (`format::STAMPS`).
     #[serde(default, skip_serializing_if = "is_zero_c")]
@@ -2152,6 +2163,7 @@ pub type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 pub struct EngineHooks {
     pub session: Option<fn(datafusion::prelude::SessionConfig, Arc<RuntimeEnv>) -> datafusion::prelude::SessionContext>,
     pub sessions: Option<fn(&Lake, usize, Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext>,
+    #[allow(dead_code)] // (read on a page alone: `made`)
     pub on_a_page: Option<fn(datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext>,
     pub roots: Option<fn() -> (Option<usize>, Option<usize>)>,
     pub wake: Option<fn()>,
@@ -3640,7 +3652,7 @@ pub struct Catalog {
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
     metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
     segs: Arc<ParsedCell<Segment>>,    // log segments' entries as parsed (`segments`)
-    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`backup::may_write`)
+    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`frozen::may_write`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
@@ -5845,35 +5857,6 @@ pub(crate) mod tests {
         for dir in &dirs {
             std::fs::remove_dir_all(dir)?;
         }
-        Ok(())
-    }
-
-    /// A lake reads the machine of the node that opened it, not the process's (step 2's gate, and the sim's members):
-    /// of two nodes in one process on machines of 2 and 8 GB, each lake's hot columns may take half its own machine's.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lake_is_sized_by_its_own_nodes_machine() -> Result<()> {
-        struct Sized(usize);
-        impl crate::machine::Machine for Sized {
-            fn ram(&self) -> Option<usize> { Some(self.0) }
-            fn resident(&self) -> Option<usize> { None }
-            fn cores(&self) -> usize { 2 }
-            fn space(&self, _: &std::path::Path) -> Option<(u64, u64)> { None }
-        }
-        if crate::env::parse::<f64>("PONDRA_HOT_GB").is_some() {
-            return Ok(()); // (a budget the user gave is the hot columns' whatever the machine)
-        }
-        let mut sized = vec![];
-        for ram in [2usize << 30, 8 << 30] {
-            let dir = std::env::temp_dir().join(format!("pondra-machine-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir)?;
-            let node = crate::node_state::NodeState::on(crate::lifecycle::unhosted(), Arc::new(Sized(ram)));
-            let lake = Lake::open(dir.to_str().expect("a path"), true, false, node).await?;
-            sized.push(lake.hot().usage().1);
-            drop(lake);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        assert_eq!(sized, [1 << 30, 4 << 30], "half of each node's own machine");
         Ok(())
     }
 

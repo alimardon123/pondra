@@ -326,24 +326,13 @@ fn aggregated(shown: &str, given: &[Expr]) -> Result<Expr> {
     crate::expander::parse_expr(&format!("CASE WHEN {} IS NULL THEN NULL ELSE ({answer}) END", given[0]))
 }
 
-/// Spark's `array_sort(array, (left, right) -> …)`: each element's rank is 1 plus the number of elements the comparator puts
-/// before it (an equal one before it too, by its place), and the answer is the element of each rank in turn: n² calls of the
-/// comparator (Spark's sort makes n log n), so a long array sorts slower than Spark's. The body has
-/// `left` and `right` bound to two elements of the array, so its NULLs and its types are its own.
+/// Spark's `array_sort(array, (left, right) -> …)`, as `spark_sort_by` (`sort_by.rs`): a stable merge sort of the array by the
+/// comparator's answers, n log n comparisons as Spark's sort makes (it was n², each element ranked against every other),
+/// batched into one call of the lambda per merge step. A NULL array is NULL there.
 fn sorted_by(shown: &str, given: &[Expr]) -> Result<Expr> {
     let (params, body) = lambda_of(shown, &given[1])?;
     anyhow::ensure!(params.len() == 2, "{shown}: its comparator takes two elements ((left, right) -> …), not {} parameters", params.len());
-    let z = fresh(&body);
-    let (i, j, k) = (format!("{z}i"), format!("{z}j"), format!("{z}k"));
-    let elem = |x: &str| crate::expander::parse_expr(&format!("array_element({}, {x})", given[0]));
-    let cmp = bound(&body, &[(params[0].clone(), elem(&j)?), (params[1].clone(), elem(&i)?)]);
-    let n = "range(1, CAST(cardinality($_1) AS BIGINT) + 1)"; // (a BIGINT: cardinality is unsigned, which range takes no sum of)
-    // (each element's rank: 1 + the others that sort before it, an equal one before it by place; a BIGINT, as `array_position`
-    // takes it, where cardinality is unsigned)
-    let rank = format!("1 + CAST(cardinality(array_filter({n}, {j} -> ({j} <> {i} AND ($_2 < 0 OR ({j} < {i} AND $_2 = 0))))) AS BIGINT)");
-    let (ranks, r) = (format!("array_transform({n}, {i} -> {rank})"), format!("{z}r"));
-    // (the ranks worked out once, bound to `r` by a one-element array's transform: n² comparisons, not n³)
-    crate::expander::filled(&format!("CASE WHEN $_1 IS NULL THEN NULL ELSE array_element(array_transform(make_array({ranks}), {r} -> array_transform({n}, {k} -> array_element($_1, array_position({r}, {k})))), 1) END"), &[given[0].clone(), cmp], crate::expander::grouped)
+    crate::expander::parse_expr(&format!("spark_sort_by({}, ({}, {}) -> ({body}))", given[0], params[0], params[1]))
 }
 
 /// Spark's `percentile(col, array(p, …))`: one exact percentile of the column per p written in the array, as an array of them
@@ -550,6 +539,8 @@ mod tests {
         assert_eq!(w("SELECT spark_zip_with(a, b, (x, y) -> (y, x)) FROM t"),
                    "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE array_transform(arrays_zip(a, b), __spark0 -> named_struct('y', __spark0['2'], 'x', __spark0['1'])) END FROM t");
         assert_eq!(w("SELECT spark_listagg(a) WITHIN GROUP (ORDER BY a DESC) FROM t"), "SELECT string_agg(a, '' ORDER BY a DESC) FROM t");
+        // (a comparator sorts by spark_sort_by's merge sort, one call per merge step: not the n² rank it was)
+        assert_eq!(w("SELECT spark_array_sort(a, (x, y) -> x - y) FROM t"), "SELECT spark_sort_by(a, (x, y) -> (x - y)) FROM t");
         assert_eq!(w("SELECT spark_percentile(a, 0.3) OVER () FROM t"), "SELECT spark_percentile_cont(0.3) WITHIN GROUP (ORDER BY a) OVER () FROM t");
         assert_eq!(w("SELECT spark_max_by(a, b) FILTER (WHERE a > 0) FROM t"), "SELECT first_value(CASE WHEN b IS NOT NULL THEN a END ORDER BY b DESC NULLS LAST) FILTER (WHERE a > 0) FROM t");
         // (a view keeps its text: it is written out where it is read)

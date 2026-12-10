@@ -213,7 +213,12 @@ query:
   column itself), it is named as written, `ts::DATE`, as Snowflake and DuckDB name every cast;
 - a column the `SELECT` has twice (`SELECT id, *`, `SELECT id, id`) is named `id_1` where it is
   named in the `SELECT`, as DuckDB names the second in a frame. Name it yourself with `AS` for
-  another name.
+  another name. As Postgres does, a name given twice can't name a table's or a view's columns
+  (`CREATE TABLE t2 AS SELECT 1 AS a, 2 AS a`: `column "a" specified more than once`, 42701), and
+  a reference to it is refused rather than read as the first: from outside a subquery or a CTE
+  that gives it twice (`SELECT a FROM (SELECT 1 AS a, 2 AS a) s`), a `USING` naming it, and the
+  query's own `ORDER BY` where the two are different expressions (`SELECT x, 1 AS x … ORDER BY x`)
+  are `column reference "a" is ambiguous`, 42702.
 
 A cast with no name, and a column named twice:
 
@@ -231,6 +236,22 @@ SELECT id, * FROM orders WHERE id = 1;
 
 ```text
 [{"id_1":1,"id":1,"item":"tea","qty":2,"amount":7.0}]
+```
+
+A window's frame can leave rows out, as in Postgres and DuckDB: `EXCLUDE CURRENT ROW` (the row
+itself), `EXCLUDE GROUP` (the row and the rows that sort alongside it), `EXCLUDE TIES` (those rows
+but not the row itself) or `EXCLUDE NO OTHERS` (none), written after the frame in the call's
+`OVER (…)`, not in a `WINDOW` clause. An aggregate,
+`first_value`, `last_value` and `nth_value` read the frame without those rows; a function that
+reads no frame (`rank()`, `lag(x)`) is as it was. Each row's frame is then worked out on its own,
+so a frame of many rows costs as much again for each row.
+
+```sql
+SELECT id, amount, avg(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS neighbours FROM orders ORDER BY id;
+```
+
+```text
+[{"id":1,"amount":7.0,"neighbours":4.5},{"id":2,"amount":4.5,"neighbours":5.25},{"id":3,"amount":3.5,"neighbours":4.5}]
 ```
 
 A parameter goes with the request, in JSON. The Python and JavaScript clients do this for you:
@@ -360,7 +381,7 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Move a column | `ALTER TABLE t ALTER [COLUMN] c FIRST` or `ALTER TABLE t ALTER [COLUMN] c AFTER b`. Only the order SQL lists the columns in changes: `SELECT *`, `DESCRIBE`, `SHOW CREATE`, an `INSERT` with no column list, `COPY` and Delta and Iceberg readers all follow it, and no file is rewritten. A view or materialized view that reads the table with a `*` lists the new order too, in the same step, and a materialized view keeps its rows (one that keeps windows once, sessions or a history keeps its own order). A task that reads the table with a `*`, or writes into it by position, does just what it did: the columns it uses are written out in their old order. Nothing that reads the table stops a move, and the answer's `readers` says what each reader did |
 | Rename a column | `ALTER TABLE t RENAME COLUMN a TO b`. Its key, `UNIQUE` and `CHECK`s follow it; a dropped column takes its `UNIQUE` and `CHECK`s along. A plain view that names `a` is rewritten to read `b`, keeping its own column names (`remark AS note`) and its comments. One the rename can't tell (a join naming `a` unqualified, a subquery, `*`, an unnamed `upper(a)`) still refuses (`0A000`), as do a materialized view or streaming task over `t`, a rename kept in a transaction, and a transaction's rename of a column a grant names. Grants on `t` follow it: a column list takes the new name, and a row filter reads it. Not carried yet: grants another database holds on `t` through an attachment (they live in that database's `u/`), foreign keys' referenced columns, scheduled tasks' and functions' SQL. A view that doesn't name the column doesn't stop it |
 | Rename a table | `ALTER TABLE t RENAME TO u [WITH (binding = 'object' \| 'name')]`: the views that read `t` and the grants on it follow the rename, unless a setting says otherwise. A view's own `binding` (`ALTER VIEW v SET (binding = …)`) decides for that view; else this `WITH`, then the database's (`ALTER DATABASE d SET (binding = …)`); with none, they follow, except a name another table takes in the same transaction. `'name'` keeps them on the name, `'object'` moves them ([rename a table](/pondra/guides/tables/#rename-a-table)). Another option, or the `WITH` on another statement, is `42601`; a word that isn't `'object'` or `'name'` is `22023` |
-| Drop a column | `ALTER TABLE t DROP COLUMN [IF EXISTS] c`. It is refused (`2BP01`) while a view that names `c` stands, or a materialized view or streaming task over `t` does, or a grant's row filter reads `c` (revoke it first); a view that doesn't name it doesn't stop it. A grant's column list loses `c`, and a grant left with none goes; in a transaction, a drop of a column a grant names is refused (`2BP01`) |
+| Drop a column | `ALTER TABLE t DROP COLUMN [IF EXISTS] c`. It is refused (`2BP01`) while a view that names `c` stands, or a materialized view or streaming task over `t` does, or a grant's row filter reads `c` (revoke it first); a view that doesn't name it doesn't stop it. In a protected database it is also refused while the history holds statements that read `c`, as is a rename ([Protected production](/pondra/guides/projects/#columns-people-still-read)). A grant's column list loses `c`, and a grant left with none goes; in a transaction, a drop of a column a grant names is refused (`2BP01`) |
 | Widen a column | `ALTER TABLE t ALTER COLUMN c TYPE BIGINT`. Refused (`0A000`) while a view that names `c` stands, or a materialized view or streaming task over `t` does; a view that doesn't name it doesn't stop it |
 | Set or drop a default, or NOT NULL | `ALTER TABLE t ALTER COLUMN c SET DEFAULT 'free'`, `DROP DEFAULT`, `SET NOT NULL`, `DROP NOT NULL`. A default is worked out for the rows written from now on, not for the rows there |
 | Several actions in one statement | `ALTER TABLE t ADD COLUMN a INT, DROP COLUMN b` |
@@ -1129,7 +1150,7 @@ DROP CONNECTION drop_zone;
 | A token | `CREATE TOKEN name FOR [USER] u [EXPIRES IN '90 days']` (answers it, once), `DROP TOKEN name FOR [USER] u` |
 | List | `SELECT * FROM pondra.users`, `SELECT * FROM pondra.grants` (`grantee`, `privilege`, `on_kind`, `on_name`, `columns`, `rows`: a grant's filter on its rows, NULL for every row) |
 | What was done, and refused | `SELECT * FROM pondra.audit` (a superuser's): `at`, `user`, `door`, `from`, `class`, `statement`, `outcome`, `message`, `ms`, `node` |
-| Every statement | `SELECT * FROM pondra.history` (a superuser sees every row, anyone else their own): `at`, `id`, `user`, `door`, `from`, `node`, `session`, `class`, `statement`, `outcome`, `error`, `ms`, `rows`, `nodes`; `fingerprint` (the statement with its literals left out: one query's runs share it), `plan_id` (the shape of the plan it ran), `version` (the commit it read at: `t AT (VERSION => n)` reads what it read), `reads` and `writes` (the tables and views it read, the tables it changed), `misestimate` (for a query of `PONDRA_LEARN_MS` or more, a factor: how many times more or fewer rows its worst join gave than expected, so `40` is forty times off); `learned` (as JSON, each filter on a table that kept 2× or more of its rows more or fewer than expected: its table, conditions, and the shares expected and kept); `cpu_ms`, `bytes_read` and `peak_memory` for a read that ran on this node (its operators' compute time, the bytes its Parquet scans read from files, and the most its statement's memory held at once, in bytes; NULL for writes, DDL, `CALL`, `DO` and reads spread over several nodes); `object_reads`, `object_lists`, `object_writes` and `object_deletes` (the requests it made of the lake's bucket on this node, but its commit's log write, which is the node's; NULL for a read spread over several nodes); `memory_bytes`, `ssd_bytes` and `bucket_bytes` (the bytes of the lake's files it read on this node, from memory, the SSD tier and the bucket; NULL for a read spread over several nodes); and for a statement slower than `PONDRA_SLOW_MS`, or ten times off, its `plan` (each step's rows beside its expected rows, and its time) and `trace` (each node's share, as JSON) |
+| Every statement | `SELECT * FROM pondra.history` (a superuser sees every row, anyone else their own): `at`, `id`, `user`, `door`, `from`, `node`, `session`, `class`, `statement`, `outcome`, `error`, `ms`, `rows`, `nodes`; `fingerprint` (the statement with its literals left out: one query's runs share it), `plan_id` (the shape of the plan it ran), `version` (the commit it read at: `t AT (VERSION => n)` reads what it read), `reads` and `writes` (the tables and views it read, the tables it changed), `misestimate` (for a query of `PONDRA_LEARN_MS` or more, a factor: how many times more or fewer rows its worst join gave than expected, so `40` is forty times off); `learned` (as JSON, each filter on a table that kept 2× or more of its rows more or fewer than expected: its table, conditions, and the shares expected and kept); `cpu_ms`, `bytes_read` and `peak_memory` for a read that ran on this node (its operators' compute time, the bytes its Parquet scans read from files, and the most its statement's memory held at once, in bytes; NULL for writes, DDL, `CALL`, `DO` and reads spread over several nodes); `object_reads`, `object_lists`, `object_writes` and `object_deletes` (the requests it made of the lake's bucket on this node, but its commit's log write, which is the node's; NULL for a read spread over several nodes); `memory_bytes`, `ssd_bytes` and `bucket_bytes` (the bytes of the lake's files it read on this node, from memory, the SSD tier and the bucket; NULL for a read spread over several nodes); `columns` (the columns its queries named, each as `table.column`: every one for `SELECT *`, none for `count(*)`; NULL for writes, DDL and reads spread over several nodes); and for a statement slower than `PONDRA_SLOW_MS`, or ten times off, its `plan` (each step's rows beside its expected rows, and its time) and `trace` (each node's share, as JSON) |
 | What the lake learned | `SELECT * FROM pondra.learned` (from the history you may read): `object`, `kind` (`filter`), `about` (its conditions), `expected` and `actual` (the shares of its table's rows it was expected to keep and kept: the planner counts the filter as `actual` from then on), `runs`, `updated_at`; each fact as last seen |
 
 ```sql

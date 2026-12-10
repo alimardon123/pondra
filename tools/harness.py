@@ -52,6 +52,7 @@
 """
 import http.client as http_client
 import argparse, atexit, glob as glob_, http.client, io, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
+import cover  # (tools/cover.py: what each section runs, for the impact map)
 
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 A = None  # parsed args
@@ -2134,6 +2135,8 @@ def upkeep():
         print(f"upkeep: {name}: {'OK' if good else 'FAIL'}")
     print(f"upkeep: {said}; errors {errors[:3]}; unread {unread[:3]}")
     print(f"upkeep: reads before/after compaction (median ms): {read_said}")
+    if not checks["the log's untiered rows stay level (60,000 at most), and drain once the writer stops"]:  # (a rare CI failure: say what it saw)
+        print(f"upkeep: untiered by second: {[(round(s['t']), int(s['untiered'])) for s in samples]}; drained {drained}")
     if os.environ.get("UPKEEP_OUT"):
         with open(os.environ["UPKEEP_OUT"], "w") as f:
             json.dump({"checks": checks, "said": said, "reads": read_said, "samples": samples, "errors": errors[:20], "unread": unread[:20]}, f, indent=1)
@@ -2211,7 +2214,7 @@ def memory():
     levels off at 120–130 MB by the third, and mimalloc fails the memory check. Its own memory is
     RssAnon less what its bounded caches hold (`pondra_hot_bytes`, `pondra_cache_bytes`). And jemalloc
     keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit.
-    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::apart`),
+    The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::aside`),
     so that one is made here too, though no query runs, and each keeps to the cap."""
     SECS_RUN = 240  # how long the producers run; the node's memory is sampled every 10 s meanwhile
     lake = new_lake()
@@ -4516,7 +4519,8 @@ def asof():
     import datetime
     import psycopg
     lake = new_lake()
-    node = Node(lake, A.port, tier_secs=1, pg=f"127.0.0.1:{A.port + 10}").start()
+    # (PONDRA_TEST_CHECKS: the front's one-parse checks run in this release node too, as in debug builds)
+    node = Node(lake, A.port, env={"PONDRA_TEST_CHECKS": "1"}, tier_secs=1, pg=f"127.0.0.1:{A.port + 10}").start()
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE prices (sym VARCHAR, ts TIMESTAMP, price DOUBLE, venue VARCHAR)")
     q("CREATE TABLE trades (id BIGINT, sym VARCHAR, ts TIMESTAMP, qty BIGINT)")
@@ -4541,6 +4545,9 @@ def asof():
     adhoc = {r["id"]: r.get("price") for r in q(view + " ORDER BY t.id")}
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=pondra dbname=pondra", autocommit=True) as c:  # (the extended protocol: described, then run)
         postgres = dict(c.execute("SELECT t.id, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym WHERE t.qty >= %s ORDER BY t.id", (0,)).fetchall())
+    # (`*` leaves the system columns out, a named one is kept once, and an as-of join's `t.*` too)
+    shown = [list(r) for r in q("SELECT *, _row_id FROM trades WHERE id = 1") + q("SELECT t.*, p.price FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym WHERE t.id = 2")]
+    starred = {r["id"]: r.get("price") for r in q("SELECT t.*, p.* FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym ORDER BY t.id")}
     refused = [_raises(lambda s=s: q(s)) for s in (
         "SELECT * FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts = p.ts) ON t.sym = p.sym",
         "SELECT * FROM trades t ASOF JOIN prices p MATCH_CONDITION (t.ts >= p.ts) USING (sym)",
@@ -4549,12 +4556,13 @@ def asof():
     checks = {
         "each trade priced as of its own time, in the stream": derived == want and values[2] == 22.0 and values[3] is None and venues == {1: "x", 2: "y", 3: None, 4: "z", 5: None, 6: "y", 7: "y"},
         "the same query ad hoc agrees, over HTTP and Postgres (described, then run)": adhoc == want and postgres == want,
+        "`*` hides the system columns, named ones are kept, an as-of join's stars too": shown == [["id", "sym", "ts", "qty", "_row_id"], ["id", "sym", "ts", "qty", "price"]] and starred == want,
         "what isn't an as-of join is refused": all(refused),
     }
     ok = all(checks.values())
     print(json.dumps({"asof": checks, "ok": ok}, indent=1))
     if not ok:
-        print(derived, values, adhoc, postgres, refused)
+        print(derived, values, adhoc, postgres, shown, starred, refused)
         sys.exit(1)
     return "point-in-time joins: each streamed trade priced as of its own time, late ones too; ad hoc queries agree; non-as-of conditions refused"
 
@@ -7814,6 +7822,8 @@ $$""")
         smtp.send_message(msg)
     print(f"sent to {len(recipients)}")
 $$""")
+    # (the third node follows the leader's catalog: it is called once it has the procedure, not before)
+    until(lambda: [r["name"] for r in q("SHOW PROCEDURES LIKE 'send_report'", port=A.port + 2)], ["send_report"], 30)
     status, heard, out = told("CALL send_report(DATE '2026-09-27', ['ann@example.com', 'bo@example.com'])", port=A.port + 2, token="r-tok")
     top = q("SELECT user, sum(qty) AS sold FROM orders WHERE id <= 1000 GROUP BY user ORDER BY sold DESC, user LIMIT 3")
     sent = box.mail[-1] if box.mail else ("", [], "")
@@ -10239,6 +10249,9 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        # the columns each query named (step 12, Q4: who reads a column), as table.column; count(*) names none, a failed one none
+        checks["a query's columns, as table.column: count(*) names none, a failed statement none"] = \
+            [r.get("columns") for r in pgr] == [["t.k"]] and h.get("columns") == [] and [r.get("columns") for r in failed] == [None]
         # A COPY FROM STDIN is a statement (step 10 piece 6, `audit::Held`): its row as it ends; past its statement_timeout,
         # stopped at it (57014), as Postgres stops one, even while its client sends nothing (`pg::stop_copy_at`), and written failed
         idle = []
@@ -10283,6 +10296,33 @@ def history():
         checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros"] = \
             (used.get("copy_t", {}).get("writes"), used.get("copy_t", {}).get("kind")) == (1, "table") \
             and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0}
+        # pondra.table_metrics (step 12, Q2): t's versions as its files tell them: six bulk INSERTs, each a file of its own,
+        # its rows only rising (nothing deleted), and each column's range in the files then
+        tm = q("SELECT version, change, rows, files FROM pondra.table_metrics WHERE table_name = 't' AND column_name IS NULL ORDER BY version")
+        k = q("SELECT max FROM pondra.table_metrics WHERE table_name = 't' AND column_name = 'k' ORDER BY version DESC LIMIT 1")
+        seen["table_metrics"] = dict(versions=tm, k=k)
+        checks["pondra.table_metrics: a table's versions as its files tell them, rows rising with each file written; a column's range"] = \
+            len(tm) >= 6 and [r["rows"] for r in tm] == sorted(r["rows"] for r in tm) and max(r["rows"] for r in tm) >= 60000 \
+            and all(r["change"] in ("write", "rewrite") for r in tm) and [r["max"] for r in k] == ["59999"]
+        # Q4 (step 12): in a protected database, a column the history saw read is neither dropped nor renamed (2BP01, naming
+        # who read it); one no one read goes; once a deprecated date on it has passed, it goes
+        db = (q("SELECT current_database() AS d") or [{}])[0].get("d")
+        q("CREATE TABLE q4 (x BIGINT, y BIGINT, z BIGINT)")
+        q("SELECT x FROM q4 WHERE y > 0 -- h-q4")
+        read_q4 = until("h-q4")
+        q(f"ALTER DATABASE {db} SET (protected = true)")
+        try:
+            dropped = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN x"))
+            renamed = _raises_text(lambda: q("ALTER TABLE q4 RENAME COLUMN y TO y2"))
+            unread = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN z"))
+            q("ALTER TABLE q4 ALTER COLUMN x SET TAG deprecated = '2000-01-01'")
+            passed = _raises_text(lambda: q("ALTER TABLE q4 DROP COLUMN x"))
+        finally:
+            q(f"ALTER DATABASE {db} SET (protected = false)")
+        seen["q4"] = dict(read=read_q4, dropped=dropped, renamed=renamed, unread=unread, passed=passed)
+        checks["Q4: in a protected database a column the history saw read is neither dropped nor renamed (2BP01, HTTP's 409, who read it named); one no one read goes; a passed deprecated date lets it go"] = \
+            [r.get("columns") for r in read_q4] == [["q4.x", "q4.y"]] and dropped.startswith("409:") and "x of q4 was read in the last 7 days by" in dropped \
+            and renamed.startswith("409:") and "y of q4 was read" in renamed and unread == "" and passed == ""
         try:  # (a client that stops waiting: its statement is dropped on the node, and kept as stopped)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{A.port}/sql", b"SELECT sum(value) AS s FROM range(0, 4000000000) -- h-stopped", method="POST"), timeout=0.5)
         except OSError:
@@ -13877,6 +13917,10 @@ def row_filters():
                 "append in": as_(dee, '{"id": 43, "region": "eu", "v": 0}\n', path="/append/w?producer=dee-in&seq=1"),
                 # (/insert takes a query's rows as files, unread one by one: a filter on the rows its writer may insert refuses it)
                 "files": as_(dee, "SELECT 44, 'eu', 0", path="/insert/w?job=dee-files"),
+                # (the Iceberg REST commits of files refuse it the same way: a table's, and a transaction's with one table)
+                "rest table": as_(dee, '{"requirements": [], "updates": []}', path="/v1/namespaces/default/tables/w"),
+                "rest transaction": as_(dee, '{"table-changes": [{"identifier": {"namespace": ["default"], "name": "w"}, "requirements": [], "updates": []}]}',
+                                        path="/v1/transactions/commit"),
                 "after": ids(as_(boss, "SELECT id FROM w ORDER BY id"))}
     d.close()
     # ... into a table with an enforced UNIQUE too, whose INSERT is worked out on its leader (`change::inserted`, 11-30)
@@ -13885,12 +13929,12 @@ def row_filters():
     unique = {"in": n_of(as_(dee, "INSERT INTO wu VALUES (1, 'eu')")), "outside": as_(dee, "INSERT INTO wu VALUES (2, 'us')"),
               "after": ids(as_(boss, "SELECT id FROM wu ORDER BY id"))}
     refusal = "new row violates the filter on w's rows of your INSERT grant"
-    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing"] = \
+    checks["a writer's INSERT and load write rows its INSERT filter holds only: one outside refuses it (42501), writing nothing; /insert and the Iceberg REST commits refuse it too"] = \
         inserted["values"] == 1 and inserted["select"] == 3 and all(inserted[k].startswith("ERROR 403") and refusal in inserted[k] for k in ("outside", "one outside", "merge")) \
         and "42501" in inserted["begun"][1] and refusal in inserted["begun"][1] and "42501" in inserted["load"] and refusal in inserted["load"] \
         and inserted["load in"] == "copied" and str(inserted["append"]).startswith("ERROR 403") and refusal in str(inserted["append"]) \
         and "ERROR" not in str(inserted["append in"]) and inserted["after"] == [1, 3, 5, 10, 11, 12, 41, 43] \
-        and str(inserted["files"]).startswith("ERROR 403") and "lets dee insert some rows only" in str(inserted["files"]) \
+        and all(str(inserted[k]).startswith("ERROR 403") and "lets dee insert some rows only" in str(inserted[k]) for k in ("files", "rest table", "rest transaction")) \
         and unique["in"] == 1 and unique["outside"].startswith("ERROR 403") and refusal.replace("w's", "wu's") in unique["outside"] and unique["after"] == [1]
     # Refused, saying why
     b = pg("boss", "boss-password-1")
@@ -19368,7 +19412,8 @@ def begin():
     checks["…and where a syntax or planning error stood (x-pondra-position, PondraError.position), in the text as sent"] = places == want_at and py_at == 15
     # …and where the door or the front changed the statement only as a tree, at the place its own name stands: a view read
     # (the expander puts its query in), a session's search path (the door writes `public.accounts`), and a script's
-    # statement in that session; where a text pass changed the text first (`AT (VERSION => …)`), nowhere (E1)
+    # statement in that session; and a form a hook of the fallback dialect reads from the text's own tokens (`AT (VERSION =>
+    # …)`), there too (E1)
     def stood_in(stmt, session=None):
         c = http_client.HTTPConnection("127.0.0.1", A.port, timeout=60)
         c.request("POST", "/sql", stmt.encode(), {"x-pondra-session": session} if session else {})
@@ -19379,10 +19424,10 @@ def begin():
     stood_in("SET search_path = public", pathed)
     trees = {"view": stood_in("SELECT nope FROM e1_accounts"), "path": stood_in("SELECT nope FROM accounts", pathed),
              "path script": stood_in("SELECT 1; SELECT nope FROM accounts", pathed), "path table": stood_in("SELECT 1 FROM nope_t", pathed),
-             "text pass": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
+             "at": stood_in("SELECT nope FROM accounts AT (VERSION => 1)", pathed)}
     stood_info.append(trees)
-    checks["…and where the door or the front changed it only as a tree (a view, a search path), at its name; a text pass, nowhere"] = trees == {
-        "view": "8", "path": "8", "path script": "18", "path table": "15", "text pass": None}
+    checks["…and where the door or the front changed it only as a tree (a view, a search path, AT (…) read by a hook), at its name"] = trees == {
+        "view": "8", "path": "8", "path script": "18", "path table": "15", "at": "8"}
     # …and at the Postgres port, as Postgres's P (psycopg's diag.statement_position, psql's caret): the same spots, a
     # statement's counted from the start of the query it came in (the port splits a script itself); none for a query
     # with values bound in (the extended protocol's, which the port still writes into its text: E1)
@@ -19398,10 +19443,10 @@ def begin():
     pg_places = {s: pg_stood(s) for s in places}
     pg_trees = {"view": pg_stood("SELECT nope FROM e1_accounts"), "path": pg_stood("SELECT nope FROM accounts", "SET search_path = public"),
                 "path script": pg_stood("SELECT 1; SELECT nope FROM accounts", "SET search_path = public"),
-                "text pass": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
+                "at": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
     caret = subprocess.run(["psql", f"host=127.0.0.1 port={pga} user=u dbname=lake", "-X", "-c", "SELECT 1; SELECT nope FROM accounts"], capture_output=True, text=True, timeout=60)
     stood_info.append({"pg": pg_places, "pg trees": pg_trees, "psql": caret.stderr[-300:]})
-    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "text pass": None, "bound": None} and \
+    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "at": "8", "bound": None} and \
         "LINE 1: SELECT 1; SELECT nope FROM accounts\n" + " " * 25 + "^" in caret.stderr
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
@@ -24440,7 +24485,8 @@ def extensions():
         installed = installed[0] if isinstance(installed, list) and installed else installed
         checks["INSTALL keeps it, its version the file's own"] = isinstance(installed, dict) and installed.get("version") == "0.1"
         shown = q("SHOW EXTENSIONS")
-        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64
+        checks["SHOW EXTENSIONS lists the built-ins, then words with its hash, unsigned"] = [r["name"] for r in shown][-1] == "words" and shown[-1]["built_in"] is False and len(shown[-1]["sha256"] or "") == 64 \
+            and q("SELECT signed_by IS NULL AS unsigned FROM extensions() WHERE name = 'words'") == [{"unsigned": True}]
         checks["every node has its functions at once"] = all(until(lambda i=i: q("SELECT word_count('a b c') AS n", i), [{"n": 3}], 15) for i in range(3))
         agg = "SELECT sum(word_count(body)) AS words, count(*) FILTER (WHERE shout(body) = upper(body)) AS same FROM notes"
         # (a program's own requests run on their node alone, so the spread is asked with a reader's token, as `outside` asks it)
@@ -30009,8 +30055,8 @@ def measures():
     # 15h. SQL and agents read the tags (S1-5b): pondra.tags at both doors, a row a tag, an object's own with no column_name;
     # MCP's list_tables gives a table's, a view's, a column's and a schema's under `tags`, beside what it means
     q("ALTER TABLE tag_t ALTER COLUMN email SET (label = 'Email')")
-    tag_rows = q("SELECT kind, object, column_name, tag, value FROM pondra.tags WHERE object IN ('tag_t', 'tag_v', 'meant_s') ORDER BY object, column_name NULLS FIRST, tag")
-    _, pg_tag_rows = over_pg("SELECT object, column_name, tag, value FROM pondra.tags WHERE tag = 'pii' ORDER BY object")
+    tag_rows = q("SELECT kind, object, column_name, tag, value FROM pondra.tags WHERE object IN ('tag_t', 'tag_v', 'meant_s') AND NOT inherited ORDER BY object, column_name NULLS FIRST, tag")
+    _, pg_tag_rows = over_pg("SELECT object, column_name, tag, value FROM pondra.tags WHERE tag = 'pii' AND NOT inherited ORDER BY object")
     listed = call(A.port, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_tables", "arguments": {}}}).encode(),
                   headers={"content-type": "application/json"})
     listed = json.loads(listed["result"]["content"][0]["text"])
@@ -30030,6 +30076,21 @@ def measures():
         and told["tag_t"].get("tags") == {"certified": None} and told["tag_v"].get("tags") == {"deprecated": None} \
         and email == {"name": "email", "type": "VARCHAR", "label": "Email", "tags": {"domain": "sales", "pii": None}} \
         and (told_s or {}).get("tags") == {"certified": None}
+
+    # 15h2. tags follow the values (Q3): a view's column and a column an INSERT … SELECT filled take the tags of the column
+    # they come from, at both doors, `inherited` with its `source`; a tag the column sets itself wins (tag_v.email's pii)
+    q("CREATE TABLE tag_copy (id BIGINT, e TEXT)")
+    q("INSERT INTO tag_copy SELECT 1, email FROM tag_t")
+    taken = "SELECT object, column_name, tag, value, source FROM pondra.tags WHERE object IN ('tag_v', 'tag_copy') AND inherited ORDER BY object, column_name, tag"
+    taken_rows = q(taken)
+    _, pg_taken_rows = over_pg(taken)
+    info["tags_taken"] = [taken_rows, pg_taken_rows]
+    checks["tags follow the values: a view's and an INSERT … SELECT's columns take the tags of the columns they come from, inherited, with their source, at both doors; a tag a column sets itself wins"] = \
+        taken_rows == [{"object": "tag_copy", "column_name": "e", "tag": "domain", "value": "sales", "source": "tag_t.email"},
+                       {"object": "tag_copy", "column_name": "e", "tag": "pii", "source": "tag_t.email"},
+                       {"object": "tag_v", "column_name": "email", "tag": "domain", "value": "sales", "source": "tag_t.email"},
+                       {"object": "tag_v", "column_name": "region", "tag": "Geo", "value": "country", "source": "tag_t.region"}] \
+        and pg_taken_rows == [{**r, "value": r.get("value")} for r in taken_rows]
 
     # 15i. verified questions (S1-6): ADD QUESTION on a view and a schema at both doors, IF NOT EXISTS keeping the one there;
     # pondra.parts lists each (its words as its comment, its query as its definition) and find finds it by its words; SHOW
@@ -31984,6 +32045,43 @@ def sparksql():
             SparkSession._active = was
     got["session zone"] = tried(zoned)
     sz = got["session zone"]
+    # (text that names an offset is the instant it names in every session zone, UTC's where none is set as any other's, however
+    # a write, a cast or a comparison reads it, as Spark's: 12-09 audit H2)
+    def offsets():
+        import datetime
+        was, SparkSession._active = SparkSession._active, spark
+        out, o = {}, "2024-01-02 03:04:05+02:00"
+        try:
+            for zone in (None, "Europe/Paris"):
+                if zone:
+                    spark.conf.set("spark.sql.session.timeZone", zone)
+                spark.sql("DROP TABLE IF EXISTS zone_offsets")
+                spark.sql("CREATE TABLE zone_offsets (id INT, ts TIMESTAMP, s STRING)")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (1, '{o}', '{o}')")
+                spark.sql("INSERT INTO zone_offsets SELECT 2, s, s FROM zone_offsets WHERE id = 1")
+                spark.sql("INSERT INTO zone_offsets SELECT 3, CAST(s AS TIMESTAMP), s FROM zone_offsets WHERE id = 1")
+                spark.createDataFrame([(4, o, o)], "id INT, x STRING, s STRING").write.insertInto("zone_offsets")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (5, TIMESTAMP '{o}', '{o}')")
+                spark.sql(f"INSERT INTO zone_offsets VALUES (6, NULL, '{o}')")
+                spark.sql("UPDATE zone_offsets SET ts = s WHERE id = 6")
+                t = spark.table("zone_offsets")
+                aware = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+                out[zone or "UTC"] = {
+                    "written": [r[0] for r in spark.sql("SELECT unix_seconds(ts) FROM zone_offsets ORDER BY id").collect()],
+                    "cast": [r[0] for r in t.where("id = 1").select(F.unix_seconds(F.col("s").cast("timestamp"))).collect()],
+                    "compared": [t.filter(f"ts = '{o}'").count(), t.filter(F.col("ts") == o).count()],
+                    "aware": spark.range(1).select(F.unix_seconds(F.lit(aware))).collect()[0][0],
+                }
+                spark.conf.unset("spark.sql.session.timeZone")
+            return out
+        finally:
+            spark.sql("DROP TABLE IF EXISTS zone_offsets")
+            spark.conf.unset("spark.sql.session.timeZone")
+            SparkSession._active = was
+    got["offsets"] = tried(offsets)
+    so, one = got["offsets"], {"written": [1704157445] * 6, "cast": [1704157445], "compared": [6, 6], "aware": 1704157445}
+    checks["text that names an offset (2024-01-02 03:04:05+02:00) is the instant it names, 01:04:05 UTC, in a Spark session in UTC as in Paris: written by INSERT VALUES, INSERT SELECT, a cast, a DataFrame's insertInto, a TIMESTAMP literal and UPDATE's SET, cast by F, compared in a filter's text and by F, and a datetime with a tzinfo in F.lit (12-09 audit H2)"] = \
+        isinstance(so, dict) and so == {"UTC": one, "Europe/Paris": one}
     checks["in the session's time zone (America/Los_Angeles) to_timestamp reads text, make_timestamp its parts and unix_timestamp a pattern there, an instant's hour, day, format, date, date_trunc and row are its wall-clock time there, and its epoch seconds its own; 02:30 in the spring gap is 03:30, 01:30 in the autumn overlap the earlier, as Spark's"] = \
         isinstance(sz, dict) and sz["epoch"] == [1437584400, 1615717800, 1636273800] \
         and sz["rows"] == ["2015-07-22 10:00:00", "2021-03-14 03:30:00", "2021-11-07 01:30:00"] \
@@ -33678,14 +33776,18 @@ def use_path():
         all(st != 200 and code == "0A000" and "under USE of other: other is an attached lake" in str(body) for st, code, body in info["routine under USE other"]) \
         and info["routines here after"] == [{"m": 2, "f": 3, "t": "b"}]
     # Postgres's catalog under USE other is other's, as Postgres's is the connection's database's: it listed this lake's.
+    # (information_schema lists the other databases a session reads by name too, each under its own name, as the SQL door
+    # does: this lake's tables under its name, never as other's; step 8 D2a)
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as c:
         c.execute("USE other")
         info["catalog under USE other"] = c.execute("SELECT table_catalog, table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 2").fetchall()
         info["pg_class under USE other"] = c.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1").fetchall()
         c.execute("RESET search_path")
         info["catalog after"] = c.execute("SELECT DISTINCT table_catalog FROM information_schema.tables WHERE table_schema = 'public'").fetchall()
-    checks["over Postgres under USE other, information_schema.tables and pg_class are other's (ot, its catalog other), not this lake's; with the path reset, this lake's again"] = \
-        info["catalog under USE other"] == [("other", "ot")] and info["pg_class under USE other"] == [("ot",)] and info["catalog after"] == [(db_name,)]
+    checks["over Postgres under USE other, pg_class is other's (ot) and information_schema.tables lists ot as other's, this lake's tables under this lake's name only; with the path reset, this lake's and other's by name"] = \
+        ("other", "ot") in info["catalog under USE other"] and all((c == "other") == (t == "ot") for c, t in info["catalog under USE other"]) \
+        and {c for c, _ in info["catalog under USE other"]} == {"other", db_name} and info["pg_class under USE other"] == [("ot",)] \
+        and sorted(info["catalog after"]) == sorted([(db_name,), ("other",)])
     # What makes, drops or undrops a table, view, routine or sequence isn't carried to an attached lake: under USE other each
     # was refused with other words ("no table other.public.ot", a name check), and DROP TABLE IF EXISTS ot did nothing,
     # saying it was done. Each is refused naming the lake (0A000). ADD COLUMN, a table's own change, found no table: it is
@@ -35050,7 +35152,7 @@ def doors():
     lake = new_lake()
     lake_db = os.path.basename(lake.rstrip("/")).lower()  # (the database's name: its folder's last part, as `lake_name` makes it)
     pgp, fp = A.port + 2000, A.port + 30
-    node = Node(lake, A.port, pg=f"127.0.0.1:{pgp}", flight=f"127.0.0.1:{fp}", tier_secs=0.5).start()
+    node = Node(lake, A.port, env={"PONDRA_TEST_CHECKS": "1"}, pg=f"127.0.0.1:{pgp}", flight=f"127.0.0.1:{fp}", tier_secs=0.5).start()  # (the front's one-parse checks on)
     q = lambda s: sql(A.port, s)
     q("CREATE TABLE d_items (id BIGINT PRIMARY KEY, qty BIGINT CHECK (qty >= 0))")
     q("CREATE TABLE d_log (door VARCHAR, n BIGINT)")
@@ -39463,17 +39565,31 @@ def all_tests():
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
+    if A.only is not None:
+        # (a pull request's run: the sections what it changes can reach, tools/impact.py; dealt out as the whole suite is)
+        wanted = {x for x in A.only.split(",") if x}  # (not `names`: a section's name)
+        unknown = wanted - {t.__name__ for t in sections}
+        if unknown:
+            sys.exit(f"--only: no section {', '.join(sorted(unknown))}")
+        sections = tuple(t for t in sections if t.__name__ in wanted)
     out = {}
     for t in shard(sections, k, n):
         if t is load:
             A.secs = min(A.secs, 20)
         t0 = time.time()
-        try:
-            out[t.__name__] = t()
-        except SystemExit as e:
-            # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
-            # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
-            out[t.__name__] = e.code in (None, 0) or False
+        with cover.unit(f"harness.{t.__name__}") as said:  # (what it ran, for the impact map: nothing unless PONDRA_COVER_DIR)
+            try:
+                out[t.__name__] = t()
+            except SystemExit as e:
+                # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
+                # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
+                out[t.__name__] = e.code in (None, 0) or False
+            except Exception:
+                if not cover.DIR:
+                    raise
+                traceback.print_exc()  # (the map's run goes on: the section is marked failed, and always run)
+                out[t.__name__] = False
+            said["ok"] = out[t.__name__] is not False
         print(f"harness all: {t.__name__} took {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     print(json.dumps(out, indent=1))
     # (a section that answers False failed: it printed its checks and went on, so the rest still run)
@@ -39676,6 +39792,7 @@ if __name__ == "__main__":
     ap.add_argument("--secs", type=int, default=30)
     ap.add_argument("--flush-ms", type=int, default=250)
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
+    ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
         result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()

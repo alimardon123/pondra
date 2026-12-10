@@ -183,19 +183,19 @@ impl Kv for Writer {
         for k in deletes {
             batch.delete(k);
         }
-        let handle: Arc<dyn Written> = Arc::new(self.db.write(batch).await?);
+        let handle: Arc<dyn Written> = Arc::new(guarded(self.db.write(batch)).await?);
         if self.flush_now {
             // (its WAL written now, not at the next tick of `flush_interval`: a commit waited about a
             // millisecond for it. On a disk a write is a file whichever way; a bucket keeps the tick,
             // which lets writes made together share one PUT.)
             let db = self.db.clone();
-            self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = db.flush_with_options(FlushOptions { flush_type: FlushType::Wal }).await; }); // (a node stopped in a process ends it: ADR-061)
+            self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
         }
         Ok(handle)
     }
 
     async fn checkpoint(&self) -> Result<(), Error> {
-        Ok(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable }).await?)
+        guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
     }
 
     fn crowded(&self) -> bool {
@@ -206,7 +206,7 @@ impl Kv for Writer {
         self.node.serving.send_replace(true); // (the upkeep starts now: `upkeep`)
         let deadline = tokio::time::Instant::now() + cap;
         while tokio::time::Instant::now() < deadline {
-            self.db.refresh_manifest().await?; // (the compactor's work is in the manifest it wrote)
+            guarded(self.db.refresh_manifest()).await?; // (the compactor's work is in the manifest it wrote)
             if self.db.manifest().l0().len() < below {
                 break;
             }
@@ -223,7 +223,7 @@ impl Kv for Writer {
         // (the last WAL file this writer wrote, its fence at least: every write made is in it or before it, and nothing
         // after the turn is let go is)
         let Some(mark) = self.wal.last() else { return Ok(None) };
-        let still = self.db.snapshot().await?;
+        let still = guarded(self.db.snapshot()).await?;
         let store = self.wal.store.clone();
         Ok(Some(Box::pin(async move {
             let all = collect(still.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await?;
@@ -295,6 +295,23 @@ impl Written for WriteHandle {
 /// plain scan reads a block a request (4 KB), one at a time. Block by block, at 20,000 tables a follower took 1.7 s to
 /// start and a leader 2.8 s; this way 0.2 s and 0.4 s (redesign step 5, piece 12). Each file the read merges holds four
 /// pieces in flight at most.
+/// A call of the writer's that sends to SlateDB's tasks, its panic on their closed channel taken for what it is: the
+/// tasks ended without a close (their runtime dropped under them, as a test's is at its end while a job's run on the
+/// queries' runtime still writes), so the store is gone: an error to its caller, and not a closed one (`Error::closed`
+/// is a fence, which a writer restarts for: no newer writer is there, and a test's process would run again). SlateDB 0.16
+/// panics there (`SafeSender`: "a lifecycle ordering bug"), and a panic in the node's own work stops its process: #1480's
+/// unit tests ended so, mid-run, 12-09. Any other panic unwinds on.
+async fn guarded<T>(call: impl std::future::Future<Output = Result<T, slatedb::Error>>) -> Result<T, Error> {
+    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(call)).await {
+        Ok(r) => Ok(r?),
+        Err(p) if crate::spawns::said(&*p).contains(CLOSED_SEND) => Err(Error::new(false, "the catalog's store stopped without being closed (the runtime its tasks ran on ended)")),
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// SlateDB's words for a send to its tasks once they are gone with no close said (`guarded`).
+const CLOSED_SEND: &str = "Failed to send message to unbounded channel";
+
 fn whole() -> ScanOptions {
     const AHEAD: usize = 1 << 20;
     const IN_FLIGHT: usize = 4;
@@ -865,6 +882,26 @@ async fn unpin(store: Store) {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// A catalog whose SlateDB tasks ended without a close (their runtime dropped under them, as a test's is at its end
+    /// while a job's run on the queries' runtime still writes) refuses a write with an error, not a panic: SlateDB panics
+    /// on its closed channel, and that panic in the node's own work stopped #1480's unit tests mid-run (12-09). Not a closed
+    /// error either: that is a fence, which a writer restarts for.
+    #[test]
+    fn a_catalog_whose_tasks_ended_unclosed_refuses_a_write() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let gone = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let w = gone.block_on(async { Writer::open(store, "memory://t", None, false, crate::node_state::NodeState::unhosted()).await }).unwrap();
+        gone.block_on(async { w.write(&[("before".into(), Bytes::from_static(b"v"))], &[]).await }).expect("written while its tasks run");
+        drop(gone); // (its tasks with it, and no close)
+        let here = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        here.block_on(async move {
+            let wrote = tokio::time::timeout(Duration::from_secs(10), w.write(&[("after".into(), Bytes::from_static(b"v"))], &[])).await.expect("an answer, not a wait");
+            let e = wrote.err().expect("refused");
+            assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
+            drop(w);
+        });
+    }
 
     /// A leader answers SlateDB's idle polls from what it wrote and last read (`Own`): the file after the newest manifest or
     /// compactions file not found, a GC boundary as the bucket last said, each for 30 s at most, and a boundary afresh once

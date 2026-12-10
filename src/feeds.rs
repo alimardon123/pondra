@@ -73,7 +73,7 @@ impl crate::lake_state::LakeState for Feeding {
 
 /// The feeds' job kind (added by the `kafka` extension): on every node that writes, a look at the feeds when a commit
 /// comes, and at least every 5 s (`look`).
-pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind { name: "feeds", wakes: crate::jobs::Wakes::CommitsOr(Duration::from_secs(5)), on: crate::jobs::On::Writers, counted: "tasks", extension: "kafka", run: |a| Box::pin(look(a)) };
+pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind { name: "feeds", wakes: crate::jobs::Wakes::CommitsOr(Duration::from_secs(5)), on: crate::jobs::On::Writers, counted: "tasks", extension: "kafka", backups: false, vital: false, run: |a| Box::pin(look(a)) };
 
 /// One look at the feeds (the runner's turn, every node: this node's shards of every feed run, and the others stopped, as
 /// feeds come and go and as nodes join and leave).
@@ -174,7 +174,7 @@ async fn shard(app: App, view: String, p: i32, scope: &crate::rights::Scope) -> 
         let rows = datafusion::arrow::compute::concat_batches(&out_schema, &df.collect().await?)?;
         let target = lake.cat.get::<TableMeta>(&table_key(&view)).await?.context("the view's table is gone")?.schema()?;
         let rows = crate::query::cast_as(&rows, &target)?;
-        let src = crate::log::Src { producer: producer.clone(), seq: next as u64, prev: Some(done), door: false }; // (the rows and the offset, if the offset is still `done`)
+        let src = crate::log::Src { producer: producer.clone(), seq: next as u64, prev: Some(done), door: false, for_table: None }; // (the rows and the offset, if the offset is still `done`)
         let ack = app.log()?.append(view.clone(), src, rows).await?;
         if ack.conflict || ack.duplicate {
             at = None; // (another run got there first: on from what it committed)
