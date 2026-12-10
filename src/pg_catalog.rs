@@ -11,7 +11,7 @@ use crate::type_names::{arrays, format_type, pg_of, schema, PgType, TYPES};
 use crate::store::{Lake, TableMeta};
 use crate::users::On;
 use anyhow::Result;
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, RecordBatch, UInt32Array};
+use datafusion::arrow::array::{new_null_array, Array, ArrayBuilder, ArrayRef, RecordBatch, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::catalog::{MemTable, MemorySchemaProvider, SchemaProvider};
 use datafusion::common::ScalarValue;
@@ -468,6 +468,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         metas.sort_by(|a, b| a.0.cmp(&b.0)); // (in the catalog's order, as the scan gives it)
     }
     let logged = if counts { log_rows(lake, &metas).await? } else { BTreeMap::new() };
+    crate::query::mark("catalog's records read");
     for (k, m) in metas {
         let name = &k[2..];
         if crate::sys::hidden(name) {
@@ -490,6 +491,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         let comments = l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("column/{name}/{}", m.stored(c)?))?.clone()))).collect();
         rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: Some(rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes });
     }
+    crate::query::mark("catalog's tables listed");
     let views = lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await?;
     // (a view's columns are its query's: planned only when a client asks for columns, in a
     // session that has every table)
@@ -514,6 +516,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         let comments = cols.iter().filter_map(|(c, ..)| Some((c.clone(), notes.get(&format!("column/{name}/{c}"))?.clone()))).collect();
         rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: view.into(), kind: 'v', columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
     }
+    crate::query::mark("catalog's views planned");
     // A user granted some tables sees those, and of one granted by columns those columns, by every listing's rule
     // (`ddl::seen`, invariant 382). Postgres's pg_class names every table; Pondra names none its reader may not read,
     // so a BI tool's table list is the user's.
@@ -674,6 +677,59 @@ async fn enum_types(lake: &Lake) -> Result<Vec<EnumType>> {
 
 // ---------------------------------------------------------------- tables
 
+/// A catalog table's schema: its columns, each nullable, Postgres's `"char"` ones as one (`CHARS`).
+fn catalog_schema(columns: &[(&str, DataType)]) -> Arc<Schema> {
+    let field = |n: &str, t: &DataType| match CHARS.contains(&n) && *t == TEXT {
+        true => crate::pg_types::char_field(Field::new(n, t.clone(), true)),
+        false => Field::new(n, t.clone(), true),
+    };
+    Arc::new(Schema::new(columns.iter().map(|(n, t)| field(n, t)).collect::<Vec<_>>()))
+}
+
+/// A catalog table made column by column, for the two with a row for each column of every relation (`columns` and
+/// `pg_attribute`: 20,200 rows on a lake of 1,000 tables of 20 columns). Each value goes straight to its column's
+/// builder, in the columns' order, a row after another; `table`'s rows box each one in a `ScalarValue` first, which cost
+/// more than the rest of either table's making (12-10).
+struct Cols {
+    schema: Arc<Schema>,
+    builders: Vec<Box<dyn datafusion::arrow::array::ArrayBuilder>>,
+    at: usize,
+}
+
+impl Cols {
+    fn new(columns: &[(&str, DataType)], rows: usize) -> Self {
+        let builders = columns.iter().map(|(_, t)| datafusion::arrow::array::make_builder(t, rows)).collect();
+        Cols { schema: catalog_schema(columns), builders, at: 0 }
+    }
+
+    /// The next column's value, by `put` on its builder (the column's type's: a value out of order is a bug of this file's,
+    /// which every row shows).
+    fn put<B: 'static>(&mut self, put: impl FnOnce(&mut B)) -> &mut Self {
+        let b = self.builders[self.at].as_any_mut().downcast_mut::<B>().expect("a catalog column's value, in its columns' order");
+        put(b);
+        self.at = (self.at + 1) % self.builders.len();
+        self
+    }
+
+    fn str(&mut self, v: &str) -> &mut Self { self.put(|b: &mut datafusion::arrow::array::StringBuilder| b.append_value(v)) }
+    fn text(&mut self, v: Option<&str>) -> &mut Self { self.put(|b: &mut datafusion::arrow::array::StringBuilder| b.append_option(v)) }
+    fn int2(&mut self, v: i16) -> &mut Self { self.put(|b: &mut datafusion::arrow::array::Int16Builder| b.append_value(v)) }
+    fn int4(&mut self, v: Option<i32>) -> &mut Self { self.put(|b: &mut datafusion::arrow::array::Int32Builder| b.append_option(v)) }
+    fn oid(&mut self, v: u32) -> &mut Self { self.put(|b: &mut datafusion::arrow::array::UInt32Builder| b.append_value(v)) }
+    fn flag(&mut self, v: bool) -> &mut Self { self.put(|b: &mut datafusion::arrow::array::BooleanBuilder| b.append_value(v)) }
+    /// A NULL list (an `…acl` or `…options` column).
+    fn no_list(&mut self) -> &mut Self {
+        self.put(|b: &mut datafusion::arrow::array::ListBuilder<Box<dyn datafusion::arrow::array::ArrayBuilder>>| b.append_null())
+    }
+
+    fn table(mut self) -> Result<Arc<MemTable>> {
+        anyhow::ensure!(self.at == 0, "a catalog table's last row is {} values short", self.builders.len() - self.at);
+        let arrays = self.builders.iter_mut().map(|b| b.finish()).collect();
+        let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
+        Ok(Arc::new(MemTable::try_new(self.schema, vec![vec![batch]])?))
+    }
+}
+
 /// A table of `columns` (name, type) and `rows` (a NULL where a value is `ScalarValue::Null`).
 fn table(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<Arc<MemTable>> {
     // (a row of the wrong width would drop or shift values without a word: refused instead, naming the
@@ -682,13 +738,8 @@ fn table(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<Ar
         let names: Vec<&str> = columns.iter().map(|(n, _)| *n).collect();
         anyhow::bail!("a catalog table's rows don't match its columns: {} columns ({}), a row of {}", columns.len(), names.join(", "), bad.len());
     }
-    let field = |n: &str, t: &DataType| match CHARS.contains(&n) && *t == TEXT {
-        true => crate::pg_types::char_field(Field::new(n, t.clone(), true)),
-        false => Field::new(n, t.clone(), true),
-    };
-    let schema = Arc::new(Schema::new(columns.iter().map(|(n, t)| field(n, t)).collect::<Vec<_>>()));
-    // (each row's values moved into its columns, and a value cast only where its type isn't its column's: a cast of each of
-    // `columns`' 20,000 rows × 44 values was most of what a lake of 1,000 tables' catalog cost)
+    let schema = catalog_schema(columns);
+    // (each row's values moved into its columns, and a value cast only where its type isn't its column's)
     let mut by_column: Vec<Vec<ScalarValue>> = columns.iter().map(|_| Vec::with_capacity(rows.len())).collect();
     for row in rows {
         for (column, v) in by_column.iter_mut().zip(row) {
@@ -815,8 +866,12 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("relpersistence", TEXT), ("relkind", TEXT), ("relnatts", INT2), ("relchecks", INT2), ("relhasrules", BOOL), ("relhastriggers", BOOL), ("relhassubclass", BOOL),
         ("relrowsecurity", BOOL), ("relforcerowsecurity", BOOL), ("relispopulated", BOOL), ("relreplident", TEXT), ("relispartition", BOOL), ("relrewrite", OID),
         ("relfrozenxid", OID), ("relminmxid", OID), ("relacl", list(TEXT)), ("reloptions", list(TEXT)), ("relpartbound", TEXT)], classes);
-    // Columns (and their defaults), numbered from 1.
-    let (mut attrs, mut defs) = (vec![], vec![]);
+    // Columns (and their defaults), numbered from 1: a row for each column of every relation, made column by column (`Cols`).
+    let attribute = [("attrelid", OID), ("attname", TEXT), ("atttypid", OID), ("attstattarget", INT4), ("attlen", INT2), ("attnum", INT2), ("attndims", INT4),
+        ("attcacheoff", INT4), ("atttypmod", INT4), ("attbyval", BOOL), ("attalign", TEXT), ("attstorage", TEXT), ("attcompression", TEXT), ("attnotnull", BOOL), ("atthasdef", BOOL),
+        ("atthasmissing", BOOL), ("attidentity", TEXT), ("attgenerated", TEXT), ("attisdropped", BOOL), ("attislocal", BOOL), ("attinhcount", INT4), ("attcollation", OID),
+        ("attacl", list(TEXT)), ("attoptions", list(TEXT)), ("attfdwoptions", list(TEXT)), ("attmissingval", TEXT)];
+    let (mut attrs, mut defs) = (Cols::new(&attribute, if want("pg_attribute") { l.rels.iter().map(|r| r.columns.len() + r.key.len()).sum() } else { 0 }), vec![]);
     if want("pg_attribute") || want("pg_attrdef") {
         for r in &l.rels {
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
@@ -824,8 +879,9 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                 let not_null = *not_null || r.key.contains(name);
                 let identity = r.identity.get(name).map_or("", |i| if i.always { "a" } else { "d" }); // (an identity has no default of its own, as in Postgres)
                 let default = default.as_ref().filter(|_| identity.is_empty());
-                attrs.push(vec![o(r.oid), s(name.clone()), o(typ), i4(-1), i2(len), i2(i as i16 + 1), i4(0), i4(-1), i4(typmod), b(len > 0 && len <= 8), s("i"), s("x"), s(""), b(not_null),
-                    b(default.is_some()), b(false), s(identity), s(""), b(false), b(true), i4(0), o(if matches!(typ, 25 | 1043) { 100 } else { 0 }), n(), n(), n(), n()]);
+                attrs.oid(r.oid).str(name).oid(typ).int4(Some(-1)).int2(len).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(len > 0 && len <= 8)
+                    .str("i").str("x").str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
+                    .int4(Some(0)).oid(if matches!(typ, 25 | 1043) { 100 } else { 0 }).no_list().no_list().no_list().text(None);
                 if let Some(d) = default {
                     defs.push(vec![o(oid("d", &format!("{}.{}.{name}", r.schema, r.name))), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
                 }
@@ -837,14 +893,15 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             for (i, k) in r.key.iter().enumerate() {
                 let Some((_, t, ..)) = r.columns.iter().find(|(c, ..)| c == k) else { continue };
                 let (typ, typmod, _) = r.column_type(k, t);
-                attrs.push(vec![o(index), s(k.clone()), o(typ), i4(-1), i2(8), i2(i as i16 + 1), i4(0), i4(-1), i4(typmod), b(true), s("i"), s("p"), s(""), b(true), b(false), b(false), s(""), s(""), b(false), b(true), i4(0), o(0), n(), n(), n(), n()]);
+                attrs.oid(index).str(k).oid(typ).int4(Some(-1)).int2(8).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(true)
+                    .str("i").str("p").str("").flag(true).flag(false).flag(false).str("").str("").flag(false).flag(true)
+                    .int4(Some(0)).oid(0).no_list().no_list().no_list().text(None);
             }
         }
     }
-    add!("pg_attribute", &[("attrelid", OID), ("attname", TEXT), ("atttypid", OID), ("attstattarget", INT4), ("attlen", INT2), ("attnum", INT2), ("attndims", INT4),
-        ("attcacheoff", INT4), ("atttypmod", INT4), ("attbyval", BOOL), ("attalign", TEXT), ("attstorage", TEXT), ("attcompression", TEXT), ("attnotnull", BOOL), ("atthasdef", BOOL),
-        ("atthasmissing", BOOL), ("attidentity", TEXT), ("attgenerated", TEXT), ("attisdropped", BOOL), ("attislocal", BOOL), ("attinhcount", INT4), ("attcollation", OID),
-        ("attacl", list(TEXT)), ("attoptions", list(TEXT)), ("attfdwoptions", list(TEXT)), ("attmissingval", TEXT)], attrs);
+    if want("pg_attribute") {
+        out.push(("pg_attribute", attrs.table()?));
+    }
     add!("pg_attrdef", &[("oid", OID), ("adrelid", OID), ("adnum", INT2), ("adbin", TEXT)], defs);
     // COMMENT ON: a relation's (objsubid 0) and a column's (its number), all of pg_class (oid 1259).
     let mut described = vec![];
@@ -1085,10 +1142,18 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
             let own = rels.iter().map(move |r| (db, r.schema.as_str(), r.name.as_str(), if r.kind == 'v' { "VIEW" } else { "BASE TABLE" }, r.kind == 'r'));
             own.chain(info_listed().map(move |t| (db, "information_schema", t, "VIEW", false)))
         }).map(|(db, sc, t, kind, insertable)| vec![s(db.clone()), s(sc), s(t), s(kind), n(), n(), n(), n(), n(), yes(insertable), s("NO"), n()]).collect());
-    let mut cols = vec![];
+    // (a row for each column of every relation, made column by column: `Cols`)
+    let columns = [("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("column_name", TEXT), ("ordinal_position", INT4), ("column_default", TEXT),
+        ("is_nullable", TEXT), ("data_type", TEXT), ("character_maximum_length", INT4), ("character_octet_length", INT4), ("numeric_precision", INT4), ("numeric_precision_radix", INT4),
+        ("numeric_scale", INT4), ("datetime_precision", INT4), ("interval_type", TEXT), ("interval_precision", INT4), ("character_set_catalog", TEXT), ("character_set_schema", TEXT),
+        ("character_set_name", TEXT), ("collation_catalog", TEXT), ("collation_schema", TEXT), ("collation_name", TEXT), ("domain_catalog", TEXT), ("domain_schema", TEXT), ("domain_name", TEXT),
+        ("udt_catalog", TEXT), ("udt_schema", TEXT), ("udt_name", TEXT), ("scope_catalog", TEXT), ("scope_schema", TEXT), ("scope_name", TEXT), ("maximum_cardinality", INT4),
+        ("dtd_identifier", TEXT), ("is_self_referencing", TEXT), ("is_identity", TEXT), ("identity_generation", TEXT), ("identity_start", TEXT), ("identity_increment", TEXT),
+        ("identity_maximum", TEXT), ("identity_minimum", TEXT), ("identity_cycle", TEXT), ("is_generated", TEXT), ("generation_expression", TEXT), ("is_updatable", TEXT)];
     if want("columns") {
+        let yes = |v: bool| Some(if v { "YES" } else { "NO" });
+        let mut cols = Cols::new(&columns, every().map(|(_, rels)| rels.iter().map(|r| r.columns.len()).sum::<usize>()).sum());
         for (db, r) in every().flat_map(|(db, rels)| rels.iter().map(move |r| (db, r))) {
-            let db = || s(db.clone());
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
                 let (typ, typmod, _) = r.column_type(name, t);
                 let array = arrays().find(|a| a.0 == typ);
@@ -1098,15 +1163,15 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     (false, None) => l.format_type(typ, -1).unwrap_or_else(|| "text".into()),
                 };
                 let (precision, scale, radix) = match t {
-                    DataType::Int16 | DataType::Int8 | DataType::UInt8 => (i4(16), i4(0), i4(2)),
-                    DataType::Int32 | DataType::UInt16 => (i4(32), i4(0), i4(2)),
-                    DataType::Int64 | DataType::UInt64 | DataType::UInt32 => (i4(64), i4(0), i4(2)),
-                    DataType::Float32 => (i4(24), n(), i4(2)),
-                    DataType::Float64 => (i4(53), n(), i4(2)),
-                    DataType::Decimal128(p, s_) | DataType::Decimal256(p, s_) => (i4(*p as i32), i4(*s_ as i32), i4(10)),
-                    _ => (n(), n(), n()),
+                    DataType::Int16 | DataType::Int8 | DataType::UInt8 => (Some(16), Some(0), Some(2)),
+                    DataType::Int32 | DataType::UInt16 => (Some(32), Some(0), Some(2)),
+                    DataType::Int64 | DataType::UInt64 | DataType::UInt32 => (Some(64), Some(0), Some(2)),
+                    DataType::Float32 => (Some(24), None, Some(2)),
+                    DataType::Float64 => (Some(53), None, Some(2)),
+                    DataType::Decimal128(p, s_) | DataType::Decimal256(p, s_) => (Some(*p as i32), Some(*s_ as i32), Some(10)),
+                    _ => (None, None, None),
                 };
-                let datetime = if matches!(typ, 1082) { i4(0) } else if matches!(typ, 1083 | 1114 | 1184) { i4(6) } else { n() };
+                let datetime = if matches!(typ, 1082) { Some(0) } else if matches!(typ, 1083 | 1114 | 1184) { Some(6) } else { None };
                 let (udt_schema, udt) = match r.typed.get(name).and_then(|t| l.enum_type(t.0)) {
                     Some(e) => (e.schema.clone(), e.name.clone()),
                     None => ("pg_catalog".to_string(), type_name(typ).unwrap_or_else(|| "text".into())),
@@ -1115,28 +1180,25 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                 let identity = r.identity.get(name);
                 let shape = identity.and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence)).map(|q| &q.shape);
                 let (generation, start, increment, maximum, minimum, cycle) = match (identity, shape) {
-                    (Some(id), Some(sh)) => (s(if id.always { "ALWAYS" } else { "BY DEFAULT" }), s(sh.start.to_string()), s(sh.increment.to_string()), s(sh.max.to_string()), s(sh.min.to_string()), yes(sh.cycle)),
-                    _ => (n(), n(), n(), n(), n(), n()),
+                    (Some(id), Some(sh)) => (Some(if id.always { "ALWAYS" } else { "BY DEFAULT" }), Some(sh.start.to_string()), Some(sh.increment.to_string()), Some(sh.max.to_string()), Some(sh.min.to_string()), yes(sh.cycle)),
+                    _ => (None, None, None, None, None, None),
                 };
                 // (a VARCHAR(n)'s length, and its bytes at UTF-8's four a character, as Postgres says; text's 1 GB)
                 let (chars, octets) = match (typ, typmod) {
-                    (1042 | 1043, m) if m >= 4 => (i4(m - 4), i4((m - 4) * 4)),
-                    (25 | 1043, _) => (n(), i4(1_073_741_824)),
-                    _ => (n(), n()),
+                    (1042 | 1043, m) if m >= 4 => (Some(m - 4), Some((m - 4) * 4)),
+                    (25 | 1043, _) => (None, Some(1_073_741_824)),
+                    _ => (None, None),
                 };
-                cols.push(vec![db(), s(r.schema.clone()), s(r.name.clone()), s(name.clone()), i4(i as i32 + 1), default.clone().map_or(n(), s), yes(!(*not_null || r.key.contains(name))), s(data_type),
-                    chars, octets, precision, radix, scale, datetime, n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), db(), s(udt_schema), s(udt),
-                    n(), n(), n(), n(), s((i + 1).to_string()), s("NO"), yes(identity.is_some()), generation, start, increment, maximum, minimum, cycle, s("NEVER"), n(), yes(r.kind == 'r')]);
+                cols.str(db).str(&r.schema).str(&r.name).str(name).int4(Some(i as i32 + 1)).text(default.as_deref()).text(yes(!(*not_null || r.key.contains(name)))).str(&data_type)
+                    .int4(chars).int4(octets).int4(precision).int4(radix).int4(scale).int4(datetime)
+                    .text(None).int4(None).text(None).text(None).text(None).text(None).text(None).text(None).text(None).text(None).text(None) // (interval_type … domain_name)
+                    .str(db).str(&udt_schema).str(&udt).text(None).text(None).text(None).int4(None).str(&(i + 1).to_string()).str("NO").text(yes(identity.is_some()))
+                    .text(generation).text(start.as_deref()).text(increment.as_deref()).text(maximum.as_deref()).text(minimum.as_deref()).text(cycle)
+                    .str("NEVER").text(None).text(yes(r.kind == 'r'));
             }
         }
+        out.push(("columns", cols.table()?));
     }
-    add!("columns", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("column_name", TEXT), ("ordinal_position", INT4), ("column_default", TEXT),
-        ("is_nullable", TEXT), ("data_type", TEXT), ("character_maximum_length", INT4), ("character_octet_length", INT4), ("numeric_precision", INT4), ("numeric_precision_radix", INT4),
-        ("numeric_scale", INT4), ("datetime_precision", INT4), ("interval_type", TEXT), ("interval_precision", INT4), ("character_set_catalog", TEXT), ("character_set_schema", TEXT),
-        ("character_set_name", TEXT), ("collation_catalog", TEXT), ("collation_schema", TEXT), ("collation_name", TEXT), ("domain_catalog", TEXT), ("domain_schema", TEXT), ("domain_name", TEXT),
-        ("udt_catalog", TEXT), ("udt_schema", TEXT), ("udt_name", TEXT), ("scope_catalog", TEXT), ("scope_schema", TEXT), ("scope_name", TEXT), ("maximum_cardinality", INT4),
-        ("dtd_identifier", TEXT), ("is_self_referencing", TEXT), ("is_identity", TEXT), ("identity_generation", TEXT), ("identity_start", TEXT), ("identity_increment", TEXT),
-        ("identity_maximum", TEXT), ("identity_minimum", TEXT), ("identity_cycle", TEXT), ("is_generated", TEXT), ("generation_expression", TEXT), ("is_updatable", TEXT)], cols);
     add!("views", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("view_definition", TEXT), ("check_option", TEXT), ("is_updatable", TEXT),
         ("is_insertable_into", TEXT), ("is_trigger_updatable", TEXT), ("is_trigger_deletable", TEXT), ("is_trigger_insertable_into", TEXT)],
         every().flat_map(|(db, rels)| rels.iter().filter(|r| r.kind == 'v').map(move |r| (db, r)))
