@@ -8621,8 +8621,8 @@ mod tests {
             }
             let how = || Started { by: Some("asked".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
-            ran(&app, how(), "seen", "rerun:seen", began, &Ok(Did::Wrote(1)), None);
-            ran(&app, how(), "hidden", "rerun:hidden", began, &Err(anyhow::anyhow!("a secret")), None);
+            ran(&app, how(), "seen", "rerun:seen", began, 0, &Ok(Did::Wrote(1)), None);
+            ran(&app, how(), "hidden", "rerun:hidden", began, 0, &Err(anyhow::anyhow!("a secret")), None);
             let sql = "SELECT routine FROM pondra.runs WHERE kind = 'view.rerun' AND job IN ('rerun:seen', 'rerun:hidden') ORDER BY routine";
             let (mut got, want) = (vec![], vec![Some("hidden".to_string()), Some("seen".to_string())]);
             for _ in 0..34 {
