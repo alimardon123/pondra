@@ -513,7 +513,7 @@ fn num_add(acc: Option<Num>, v: &ScalarValue) -> Result<Num> {
         (None, ScalarValue::Int64(Some(x))) => Num::Int(*x),
         (Some(Num::Int(s)), ScalarValue::Int64(Some(x))) => Num::Int(s.checked_add(*x).ok_or_else(|| coded("22003", "bigint out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::UInt64(Some(x))) => Num::Uint(*x),
-        (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.checked_add(*x).ok_or_else(|| coded("22003", "UBIGINT out of range: a MATCH_RECOGNIZE sum"))?),
+        (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.checked_add(*x).ok_or_else(|| coded("22003", "ubigint out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(*x),
         (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.checked_add(*x).ok_or_else(|| coded("22003", "numeric out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Float64(Some(x))) => float_add(0.0, 0.0, *x),

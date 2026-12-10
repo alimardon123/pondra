@@ -8,9 +8,11 @@
 //! - `NAMES`: each Arrow type's row: its name and the oid the Postgres door sends it as; `of` finds an Arrow type's row,
 //!   `name` writes its name (a list's, a struct's and a map's from their parts'), `pg_of` its oid and typmod.
 //!
-//! Every door is to name a type by `name` (step 8 piece B moves the doors that still have their own words onto it:
-//! `sql_name` below, DESCRIBE's, `typeof`'s, the Postgres-worded errors'). Spark's door keeps Spark's words, its API's
-//! (`sparksql::functions::spark_type`).
+//! Every door names a type by `name`: an answer's header (agent, MCP), `DESCRIBE` and `SUMMARIZE`, `SHOW COLUMNS`,
+//! `information_schema.columns`, `SHOW CREATE`, and the errors that name a type. Three keep their own words on purpose:
+//! `typeof`, DuckDB's function, DuckDB's (`duck_types::duck_name`: Postgres has no `typeof`, so a ported query's
+//! `typeof(x) = 'VARCHAR'` answers as in DuckDB); Spark's door, its API's (`sparksql::functions::spark_type`); and the
+//! statements Pondra writes for itself, which a plain DataFusion session reads (`answer::cast_name`).
 
 use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
 use datafusion::arrow::datatypes::DataType;
@@ -207,7 +209,11 @@ pub fn name(t: &DataType) -> String {
     }
 }
 
-/// What lays the SQL names over DataFusion's tables of columns.
+/// An Arrow type's text (as the lake records it, `answer::type_name`, and DataFusion's information_schema writes it) by its
+/// `name`; a text that isn't one stays as it is, so a name read twice reads the same.
+pub fn named(t: &str) -> String { crate::answer::dtype(t).map_or_else(|_| t.to_string(), |d| name(&d)) }
+
+/// What lays the one names over DataFusion's tables of columns.
 #[derive(Debug)]
 pub struct SqlNames;
 
@@ -231,31 +237,30 @@ impl AnalyzerRule for SqlNames {
     }
 }
 
-/// A `DESCRIBE`'s rows as DataFusion's are (a column's name, its type, `YES` or `NO`), each type by its SQL name. None for
+/// A `DESCRIBE`'s rows as DataFusion's are (a column's name, its type, `YES` or `NO`), each type by its `name`. None for
 /// a table of no columns (no rows to write: DataFusion's own answer, which has none either).
 fn described(d: &DescribeTable) -> Result<Option<LogicalPlan>> {
     if d.schema.fields().is_empty() {
         return Ok(None);
     }
-    let rows = d.schema.fields().iter().map(|f| vec![lit(f.name().as_str()), lit(crate::answer::sql_name(f.data_type())), lit(if f.is_nullable() { "YES" } else { "NO" })]).collect();
+    let rows = d.schema.fields().iter().map(|f| vec![lit(f.name().as_str()), lit(name(f.data_type())), lit(if f.is_nullable() { "YES" } else { "NO" })]).collect();
     let values = LogicalPlanBuilder::values(rows)?.build()?;
     let names = d.output_schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
     let exprs = values.schema().columns().into_iter().zip(names).map(|(c, n)| Expr::Column(Column::from_name(c.name)).alias(n));
     Ok(Some(LogicalPlanBuilder::from(values).project(exprs)?.build()?))
 }
 
-/// `information_schema.columns`' `data_type` (Arrow's text, as DataFusion writes it) by its SQL name. A text that isn't
-/// an Arrow type's stays as it is, so a name read twice reads the same.
+/// `information_schema.columns`' `data_type` (Arrow's text, as DataFusion writes it) by its `name` (`named`).
 static NAMED: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
     Arc::new(datafusion::logical_expr::create_udf("pondra_sql_type", vec![DataType::Utf8], DataType::Utf8, Volatility::Immutable, Arc::new(|args: &[ColumnarValue]| {
         Ok(match &args[0] {
             ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::Utf8(match s {
-                ScalarValue::Utf8(t) | ScalarValue::Utf8View(t) | ScalarValue::LargeUtf8(t) => t.as_deref().map(crate::answer::sql_named),
+                ScalarValue::Utf8(t) | ScalarValue::Utf8View(t) | ScalarValue::LargeUtf8(t) => t.as_deref().map(named),
                 _ => None,
             })),
             ColumnarValue::Array(a) => {
                 let a = datafusion::arrow::compute::cast(a, &DataType::Utf8)?;
-                ColumnarValue::Array(Arc::new(a.as_string::<i32>().iter().map(|t| t.map(crate::answer::sql_named)).collect::<StringArray>()) as ArrayRef)
+                ColumnarValue::Array(Arc::new(a.as_string::<i32>().iter().map(|t| t.map(named)).collect::<StringArray>()) as ArrayRef)
             }
         })
     })))
@@ -314,6 +319,9 @@ mod tests {
         ] {
             assert_eq!(name(&t), name_, "{t}");
         }
+        assert_eq!(named("Decimal128(10, 2)"), "numeric(10,2)");
+        assert_eq!(named("Int64[]"), "bigint[]");
+        assert_eq!(named("integer"), "integer", "a name read twice reads the same");
         // (each row once)
         let mut said: Vec<&str> = NAMES.iter().map(|n| n.name).collect();
         said.sort();

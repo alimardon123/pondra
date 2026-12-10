@@ -2,7 +2,7 @@
 # type, so an Arrow answer has the struct and its parts read as a struct's (`photo['path']`). It is read from a path alone,
 # its content type then known by its extension, or from its object, which is its text (`::text`, a CSV answer, the Postgres
 # door's jsonb). A version left out is NULL, the file as it is now: pinning one is the stores work's. What is neither a path
-# nor its object is refused (22P02), and SHOW CREATE says FILE.
+# nor its object is refused (22P02), and SHOW CREATE says file.
 statement ok
 CREATE TABLE photos (id INT, photo FILE)
 
@@ -31,7 +31,7 @@ SELECT photo::text FROM photos WHERE id = 1
 query T
 SELECT replace(definition, chr(10), ' ') FROM pondra.objects WHERE name = 'photos'
 ----
-CREATE TABLE photos ( id INT, photo FILE )
+CREATE TABLE photos ( id integer, photo file )
 
 # A string beside one is read as one; it sorts and groups by its path first
 query I
@@ -100,7 +100,7 @@ video/mp4 image/gif
 query T
 SELECT replace(definition, chr(10), ' ') FROM pondra.objects WHERE name = 'kept'
 ----
-CREATE TABLE kept ( id INT, photo FILE, thumb FILE )
+CREATE TABLE kept ( id integer, photo file, thumb file )
 
 # A part is named by its value's text, which a FILE's struct doesn't have
 statement error PARTITION BY: .*: photo is a Struct

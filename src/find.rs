@@ -276,8 +276,8 @@ fn columns_in<'a>(state: &'a datafusion::execution::session_state::SessionState,
         let plan = state.create_logical_plan(&format!("SELECT * FROM {named} LIMIT 0")).await?;
         let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?;
         Ok(plan.schema().fields().iter().map(|f| (f.name().clone(), match f.data_type() {
-            datafusion::arrow::datatypes::DataType::Union(..) => crate::answer::sql_name(&datafusion::arrow::datatypes::DataType::Utf8),
-            t => crate::answer::sql_name(t),
+            datafusion::arrow::datatypes::DataType::Union(..) => crate::type_names::name(&datafusion::arrow::datatypes::DataType::Utf8),
+            t => crate::type_names::name(t),
         })).collect())
     })
 }
