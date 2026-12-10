@@ -91,6 +91,10 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     let DataFusionError::Plan(said) = e.find_root() else { return e };
     let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
     let name = name.to_string();
+    // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
+    if let Some(why) = crate::kept::spark_function(&name, cfg!(feature = "spark")) {
+        return crate::codes::for_datafusion(crate::codes::coded("0A000", why));
+    }
     let near = crate::text::nearest(&name, names.into_iter().filter(|n| !n.starts_with("__")));
     let mut diagnostic = Diagnostic::new_error(format!("Invalid function '{name}'"), e.diagnostic().and_then(|d| d.span));
     let text = match near {

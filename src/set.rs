@@ -20,6 +20,7 @@ use crate::answer::Kind;
 use crate::settings::{session as own, Kind::{Bool, Int, List, Text, Time}, Scope, Setting, Unset::{Is, No}, Who};
 use crate::store::Lake;
 use anyhow::{bail, ensure, Context, Result};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{LogicalPlan, SetVariable, Statement as Plan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, Reset, Set, Statement, Value, VisitorMut};
@@ -595,11 +596,38 @@ fn language_named(value: &str) -> Result<String> {
     let languages = crate::languages::get();
     match languages.named(value) {
         Some(l) => Ok(l.name.to_string()),
-        None if !cfg!(feature = "spark") && ["spark", "databricks"].contains(&value.trim().to_ascii_lowercase().as_str()) => {
-            Err(crate::codes::coded("0A000", format!("language {value}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)))
-        }
-        None => Err(crate::codes::coded("22023", format!("invalid value for parameter \"language\": \"{value}\" (the languages are {})", languages.listed()))),
+        None => match spark_left_out(value, cfg!(feature = "spark")) {
+            Some(refused) => Err(refused),
+            None => Err(crate::codes::coded("22023", format!("invalid value for parameter \"language\": \"{value}\" (the languages are {})", languages.listed()))),
+        },
     }
+}
+
+/// The 0A000 refusal of Spark SQL's name (`spark`, `databricks`) in a build without it: a lean build leaves it out, and says
+/// so. None for any other name, and in a build with Spark SQL (`spark_built`).
+fn spark_left_out(value: &str, spark_built: bool) -> Option<anyhow::Error> {
+    let v = value.trim().to_ascii_lowercase();
+    (!spark_built && ["spark", "databricks"].contains(&v.as_str())).then(|| crate::codes::coded("0A000", format!("language {value}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)))
+}
+
+/// A lean build refuses a node's Spark SQL language (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect), which it would
+/// otherwise read every statement as Pondra's SQL (12-10 audit H4). A session that sets its own language is not the node's.
+pub(crate) fn node_language_refused() -> Result<()> {
+    if cfg!(feature = "spark") || own_language().is_some() {
+        return Ok(());
+    }
+    for (from, v) in [("PONDRA_LANGUAGE", crate::env::get("PONDRA_LANGUAGE")), ("PONDRA_SQL_OPTIONS dialect", node_dialect())] {
+        if let Some(v) = v.filter(|v| spark_left_out(v, false).is_some()) {
+            return Err(crate::codes::coded("0A000", format!("{from} {v}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)));
+        }
+    }
+    Ok(())
+}
+
+/// A type's name in the session's language (Spark SQL's, in a Spark session, as `pondra.spark` writes a column's), else
+/// Pondra's (`type_names::name`).
+pub fn type_name(t: &DataType) -> String {
+    crate::languages::get().named(language()).and_then(|l| l.type_name).map_or_else(|| crate::type_names::name(t), |f| f(t))
 }
 
 /// `SHOW name` of a setting a session may set, or a Postgres one the session keeps: one row, its column named as the
@@ -773,6 +801,20 @@ mod tests {
         for (n, v) in [("role", "none"), ("role", "NONE"), ("role", "default"), ("session_authorization", "default")] {
             assert!(refused(n, v).is_none(), "{n} = {v} keeps");
         }
+    }
+
+    /// A lean build refuses `spark` and `databricks` as 0A000, naming what it leaves out; the standard build and other names
+    /// keep (12-10 audit H4).
+    #[test]
+    fn a_lean_build_refuses_the_spark_names_it_leaves_out() {
+        for v in ["spark", " Databricks "] {
+            let e = spark_left_out(v, false).unwrap_or_else(|| panic!("{v} is refused"));
+            assert_eq!(crate::codes::of(&e), "0A000");
+            let msg = e.to_string();
+            assert!(msg.contains("this lean build leaves out Spark SQL") && msg.contains(crate::codes::IN_THE_STANDARD_BUILD), "{msg}");
+        }
+        assert!(spark_left_out("spark", true).is_none());
+        assert!(spark_left_out("pondra", false).is_none());
     }
 
     /// A session's SET is checked against its setting's entry: a node's own is refused by any of its names whatever the

@@ -44,7 +44,7 @@ pub use functions::{spark_functions, SPARK};
 /// Pondra's statements, `spark_sql('…')` its table function in a FROM, and `spark_expr('…')` its expression function (an
 /// expression where Pondra's statement has one: pondra.spark's `F.expr`, `selectExpr` and `filter` text). `databricks`
 /// names it too, as DataFusion's dialect setting does.
-pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, settled: Some(statements_set), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
+pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, settled: Some(statements_set), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL", type_name: Some(functions::spark_type) };
 
 /// `spark_sql_text(text[, zone[, policy]])`: Spark SQL's statements as Pondra's SQL text, read as a Spark session reads them
 /// (`statement::in_language_at`: Pondra's own statements as written), in the session's time zone and map key policy where
