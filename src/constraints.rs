@@ -324,8 +324,8 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
         ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => Ok(match &k.name {
-            Some(n) => Change::AddCheck(crate::text::ident(n), k.expr.to_string()),
-            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: k.expr.to_string(), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
+            Some(n) => Change::AddCheck(crate::text::ident(n), crate::text::print(&k.expr)),
+            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: crate::text::print(&k.expr), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
         }),
         // (a FOREIGN KEY added here is a link, Keep unless `write::parse` gives its ON VIOLATION)
         ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table, Some(&[])) {

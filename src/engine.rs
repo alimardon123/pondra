@@ -653,9 +653,10 @@ pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::
 /// `sql` for the front's statement (phase 6, step 8): planned from `tree`, the front's parse of `sql`, where it made one
 /// (`planned_from`), its placeholders bound to `params` (`bound`).
 pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    let plan = bound(planned_from(ctx, sql, tree).await?, params)?;
+    let (plan, state) = planned_with(ctx, sql, tree).await?;
+    let plan = bound(plan, params)?;
     read_only().verify_plan(&plan)?;
-    run(ctx, plan).await
+    run_planned(ctx, plan, state).await
 }
 
 /// A statement's typed parameters (phase 6, step 8): each placeholder's value by its name without the `$` (`$1`'s is "1"),
@@ -683,9 +684,9 @@ fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<LogicalPlan> {
 /// A user's statement planned as `sql` plans it, refused unless `may` allows its plan. `may` runs before
 /// anything does: a `CREATE TABLE … AS` runs as it is planned.
 pub async fn sql_checked(ctx: &SessionContext, sql: &str, may: impl Fn(&LogicalPlan) -> anyhow::Result<()>) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    let plan = planned(ctx, sql).await?;
+    let (plan, state) = planned_with(ctx, sql, None).await?;
     may(&plan)?;
-    run(ctx, plan).await
+    run_planned(ctx, plan, state).await
 }
 
 /// A user's statement planned, and nothing run: `run` runs the plan. A caller that must judge the plan first, or hold a
@@ -697,12 +698,35 @@ pub async fn planned(ctx: &SessionContext, sql: &str) -> anyhow::Result<LogicalP
 /// (`parsed::already`, which a caller with none still goes by); its lambdas are read from it too (`friendly::lambdas`).
 /// `tree` is `sql`'s parse: the one-parse check holds it to DataFusion's parse of `sql` (`checked`).
 pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
+    Ok(planned_with(ctx, sql, tree).await?.0)
+}
+
+/// `planned_from`'s plan with the state it was planned with: the one copy of the session's state this statement takes
+/// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
+/// it again. The copy is taken here, so a query's `now()` is the statement's start.
+async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
+    let state = ctx.state();
+    Ok((planned_in(&state, sql, tree).await?, state))
+}
+
+/// A view's query planned as `sql` plans it, in `state`: a copy of its session's state taken once for every view a session
+/// registers (`query::register_views`), where `sql` made two for each, one of them a frame's.
+pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -> anyhow::Result<LogicalPlan> {
+    let plan = planned_in(state, sql, None).await?;
+    read_only().verify_plan(&plan)?;
+    Ok(match plan.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Union(..))) {
+        true => text_unions(datafusion::dataframe::DataFrame::new(state.clone(), plan))?.into_unoptimized_plan(), // (rare: as `run` gives it)
+        false => plan,
+    })
+}
+
+/// `planned_with`'s plan, in `state`.
+async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
-    let state = ctx.state(); // (one copy of the session's state: each is a clone of all of it, ~80K instructions a query)
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `pattern::reworded`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
-    let as_looks = parses_as_looks(&state);
+    let as_looks = parses_as_looks(state);
     let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
         Some(stmt) => (Some(stmt), false),
         None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
@@ -711,9 +735,9 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
         },
     };
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
-        datafusions_parse(&state, sql, stmt)?;
+        datafusions_parse(state, sql, stmt)?;
     }
-    match stmt {
+    let plan = match stmt {
         Some(stmt) => state.statement_to_plan(stmt).await,
         None => state.create_logical_plan(sql).await,
     }
@@ -721,7 +745,8 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
         crate::pattern::reworded(crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str))), sql)
-    })
+    })?;
+    Ok(plan)
 }
 
 /// Where DataFusion's planner says `e` stood in the text it planned: the line and column (both from 1, the column in
@@ -814,6 +839,16 @@ pub(crate) fn kept_query(state: &datafusion::execution::SessionState, sql: &str)
 /// A planned statement run, as `sql_checked` runs it: the frame of its rows. A DDL statement takes effect here.
 pub async fn run(ctx: &SessionContext, plan: LogicalPlan) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     Ok(text_unions(ctx.execute_logical_plan(plan).await?)?)
+}
+
+/// `run` for a plan `planned_with` planned with `state`. A DDL or statement plan goes to DataFusion as `run` sends it
+/// (CREATE VIEW, SET, PREPARE…, which it runs itself); any other plan is a query, its frame on `state` (the copy it was
+/// planned with, not a second one), then `text_unions` as `run` gives it.
+async fn run_planned(ctx: &SessionContext, plan: LogicalPlan, state: datafusion::execution::SessionState) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    match plan {
+        LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => run(ctx, plan).await,
+        plan => Ok(text_unions(datafusion::dataframe::DataFrame::new(state, plan))?),
+    }
 }
 
 /// A plan's rows; an answer with none still has its columns, typed as the plan runs them (the physical plan's
@@ -912,10 +947,16 @@ fn sessions(lake: &crate::store::Lake, partitions: usize, over: Option<&dyn Fn(c
         }
         ctx.state()
     };
-    let mut state = lake.sessions.lock().unwrap().entry(partitions).or_insert_with(kept).clone();
+    let state = lake.sessions.lock().unwrap().entry(partitions).or_insert_with(kept).clone();
+    let pooled = |state: datafusion::execution::SessionState, pool| {
+        let rt = Arc::new(RuntimeEnv { memory_pool: pool, ..(**state.runtime_env()).clone() });
+        SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build()
+    };
+    // (a job's run's statements share one pool: `query::peaked`)
+    let mut state = crate::query::job_state(&state, partitions, |pool| pooled(state.clone(), pool)).unwrap_or(state);
     if let Some(over) = over {
-        let rt = Arc::new(RuntimeEnv { memory_pool: over(state.runtime_env().memory_pool.clone()), ..(**state.runtime_env()).clone() });
-        state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
+        let pool = over(state.runtime_env().memory_pool.clone());
+        state = pooled(state, pool);
     }
     let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
     let ctx = with_catalog(state, Arc::new(catalog));
@@ -976,6 +1017,25 @@ mod tests {
         assert_eq!(ids, [3]);
         let Err(e) = sql_from(&ctx, sql, None, &params[1..]).await else { panic!("planned with no value for $1") };
         assert_eq!(crate::codes::of(&e), "42P02");
+    }
+
+    /// A query through `sql_from` answers as before, on the copy it was planned with. `SET`, `PREPARE` + `EXECUTE` and
+    /// `CREATE VIEW` are statements and DDL: `sql_from`'s read-only check refuses them, so they go through `sql_checked`
+    /// as a permissive caller's, and DataFusion runs them as it always has (`run_planned` hands them to `run`).
+    #[tokio::test]
+    async fn a_query_answers_and_statements_take_effect_from_one_copy_of_the_state() -> anyhow::Result<()> {
+        let ctx = SessionContext::new();
+        let rows = sql_from(&ctx, "SELECT 1 + 1 AS two", None, &[]).await?.collect().await?;
+        assert_eq!(array_value_to_string(rows[0].column(0), 0)?, "2");
+        sql_checked(&ctx, "SET datafusion.execution.batch_size = 77", |_| Ok(())).await?.collect().await?;
+        assert_eq!(ctx.state().config().options().execution.batch_size.get(), 77, "SET takes effect in the session");
+        sql_checked(&ctx, "PREPARE p AS SELECT $1 + 1", |_| Ok(())).await?.collect().await?;
+        let rows = sql_checked(&ctx, "EXECUTE p(4)", |_| Ok(())).await?.collect().await?;
+        assert_eq!(array_value_to_string(rows[0].column(0), 0)?, "5", "PREPARE + EXECUTE take effect in the session");
+        sql_checked(&ctx, "CREATE VIEW v AS SELECT 3 AS three", |_| Ok(())).await?.collect().await?;
+        let rows = sql_from(&ctx, "SELECT three FROM v", None, &[]).await?.collect().await?;
+        assert_eq!(array_value_to_string(rows[0].column(0), 0)?, "3", "CREATE VIEW takes effect in the session");
+        Ok(())
     }
 
     /// A lake's sessions get the functions of the lake each module adds (`Tier::Lake`, `Tier::Session`): `files('…')`, the

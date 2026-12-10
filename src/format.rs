@@ -68,7 +68,9 @@ use std::time::Duration;
 /// (`TableMeta::name_since`), which a node from before drops (`NAMED`).
 /// 25: a keyed table that views kept from each change follow (`TableMeta::taken_back`), which a node from before drops when it
 /// writes the entry again, so its UPDATE, DELETE and upserts would reach those views with no rows taken back (`TAKEN_BACK`).
-pub const FORMAT: u32 = 25;
+/// 26: a table that keeps what its columns were filled from (`TableMeta::fed`), which a node from before drops when it writes
+/// the entry again, so a copied column would lose the tags it takes from its sources (`FED`).
+pub const FORMAT: u32 = 26;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -178,6 +180,13 @@ pub const NAMED: u32 = 24;
 /// lake moves to it only by `require`, as the first such view is made (`views::made`).
 /// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const TAKEN_BACK: u32 = 25;
+
+/// The format whose tables may keep what their columns were filled from (`TableMeta::fed`, `column_lineage::keep`), so a copied
+/// column takes its sources' tags (`pii` among them). A node from before drops it when it writes the entry again, and the copy
+/// would show untagged until the next write that feeds it (12-10 audit L5). A lake moves to it only by `require`, as a table's
+/// first such column is kept; below it none is kept, and no write is refused.
+/// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
+pub const FED: u32 = 26;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

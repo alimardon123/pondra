@@ -155,7 +155,7 @@ that a commit started are one row a minute for the job, its notices saying how m
 | `started_by` | `VARCHAR` | what started it: `asked` (a call, `EXECUTE TASK`), `tick 1733616000000` (a schedule's tick, in ms), `after task-load-…` (the runs it followed), `commit 412` (the commit a filling is as of) |
 | `place` | `VARCHAR` | null for now |
 | `why` | `VARCHAR` | null for now |
-| `peak_memory` | `BIGINT` | null for now |
+| `peak_memory` | `BIGINT` | a job's run (`view.rerun`, `view.join`, `view.emit`, `stream_task`): the most memory its queries held at once, in bytes; a minute's row, the most of its runs'. Null for the rest |
 
 ```sql
 CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$
@@ -636,6 +636,7 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `kind` | `rows` (no `GROUP BY`), `aggregate`, `window`, `sessions`, `stream join`, `history` or `matches` (a `MATCH_RECOGNIZE` with `EMIT FINAL`) |
 | `refresh` | `incremental` (from each write's rows, in its commit), `by key` (the groups a commit touched, worked out again right after it) or `full` (its query run whole again) |
 | `reason` | why a view is kept by key or run whole, or null |
+| `how` | each step of its query, top down, a text each in a list, with how it takes a change: `row by row`, `adds up`, `the join rule`, `by key` (and why: `median() needs every row of a group`), `first rows` or `run whole`, and what each changed row costs it (`per changed row, one merge into its group's row`); as `EXPLAIN CREATE MATERIALIZED VIEW` says it in its `node` rows. Null for a view of sessions, a stream join, `EMIT FINAL` or `MATCH_RECOGNIZE`, kept by their own rules. NULL for a view made by a release before this column; CREATE OR REPLACE fills it |
 | `moves` | when a view that runs its query again moves, if not as its tables change: `SCHEDULE '1 minute'` (at most once a minute), `SCHEDULE 'cron …'` (at each tick) or `AFTER task` (once the tasks it follows have ended well); null: with its tables |
 | `suspended` | true while `ALTER MATERIALIZED VIEW … SUSPEND` holds it still |
 | `reads` | other tables its query reads, or null |

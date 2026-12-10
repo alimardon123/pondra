@@ -130,8 +130,10 @@ export function typeKind(t = '') {
 export const typeIcon = t => 't_' + typeKind(t);
 export const typeMark = t => h('span', { class: 'ty-i k-' + typeKind(t), 'aria-hidden': 'true', html: svg(typeIcon(t), 13, 2) });
 
-/** A type by its one name (`type_names::name`): Arrow's turned to it, a catalog's as it is. */
+/** A type by its one name (`type_names::name`): Arrow's turned to it, a catalog's as it is; an answer's column's, the
+ * node's (`sql`, `answer::typed`), else its Arrow `type`'s (an older answer: a notebook's kept output, a local table's). */
 export function sqlType(t = '') {
+  if (t.type) return t.sql || sqlType(t.type);
   const b = (t.match(/^\w+/) || [t])[0];
   if (t.endsWith('[]')) return sqlType(t.slice(0, -2)) + '[]';
   if (/^Time/.test(b)) return `time${b[4] == 's' ? 'stamp' : ''} with${/,/.test(t) && !/None\)/.test(t) ? '' : 'out'} time zone`;
