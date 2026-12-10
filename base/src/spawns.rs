@@ -85,9 +85,7 @@ tokio::task_local! {
 }
 
 /// `f`, a plan's run, its partition tasks kept where they are spawned when `light` (`off_node`).
-pub fn light<F: Future>(light: bool, f: F) -> tokio::task::futures::TaskLocalFuture<bool, F> {
-    LIGHT.scope(light, f)
-}
+pub fn light<F: Future>(light: bool, f: F) -> impl Future<Output = F::Output> { LIGHT.scope(light, f) }
 
 /// Is the running task's plan light (`light`)? No outside a run.
 pub fn is_light() -> bool {
