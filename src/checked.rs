@@ -1079,7 +1079,7 @@ mod tests {
     #[test]
     fn a_groups_sum_carries_past_bigint_and_back() {
         use super::Sums;
-        use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, UInt64Array};
+        use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, UInt64Array};
         use datafusion::arrow::datatypes::{Int64Type, UInt64Type};
         use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
         let m = i64::MAX;
