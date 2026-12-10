@@ -103,3 +103,21 @@ query TI
 SELECT symbol, dropDiff FROM flink_ticker MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY rowtime MEASURES A.price - C.price AS dropDiff ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B* C) WITHIN INTERVAL '1' HOUR DEFINE B AS B.price > A.price - 10, C AS C.price < A.price - 10) ORDER BY dropDiff
 ----
 ACME 14
+
+# A view of a clause keeps the tree's text, which generic reads (the hook pattern.spelled), so its columns move as any
+# view's: ALTER VIEW … ALTER COLUMN … FIRST.
+statement ok
+CREATE VIEW ticker_v AS SELECT symbol, start_day, end_day FROM ticker MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY day MEASURES strt.day AS start_day, LAST(up.day) AS end_day ONE ROW PER MATCH AFTER MATCH SKIP TO LAST up PATTERN (strt down+ up+) DEFINE down AS down.price < PREV(down.price), up AS up.price > PREV(up.price))
+
+statement ok
+ALTER VIEW ticker_v ALTER COLUMN end_day FIRST
+
+query ITI
+SELECT * FROM ticker_v ORDER BY start_day
+----
+10 ACME 5
+13 ACME 10
+18 ACME 14
+
+statement ok
+DROP VIEW ticker_v
