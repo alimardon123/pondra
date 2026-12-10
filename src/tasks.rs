@@ -170,7 +170,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 Ok(None) => continue, // (its turn ends as it drops, with nothing noted)
                 Err(e) => {
                     let out: Result<crate::runs::Did> = Err(e);
-                    crate::runs::ran(app, how, &key[2..], &producer, began, &out); // (its row in the run log says why)
+                    crate::runs::ran(app, how, &key[2..], &producer, began, &out, None); // (its row in the run log says why)
                     ended(app, turn, &out.map(|_| ()));
                     continue;
                 }
