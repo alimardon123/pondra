@@ -13233,7 +13233,7 @@ def users():
         and run == [{"status": "failed"}] and as_(A.port, boss, "SELECT count(*) AS n FROM sales.refunds") == [{"n": 1}]
     # S27: a user is shown only the tables it may read, and no routine's code (an admin sees it all)
     as_(A.port, boss, "CREATE TASK tick SCHEDULE '1 hour' AS SELECT 1")  # (a task whose statement no user is shown)
-    # (information_schema.routines and pg_catalog are the Postgres port's: over HTTP they are DataFusion's own)
+    # (information_schema.routines is the Postgres port's: over HTTP it is DataFusion's own)
     def pg_as(u, p, q):
         try:
             with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user={u} password={p} dbname=lake", connect_timeout=10) as c:
@@ -13594,8 +13594,8 @@ def users():
         "location": as_(A.port, vee, "SELECT location FROM pondra.databases"), "boss_location": as_(A.port, boss, "SELECT location FROM pondra.databases"),
         "show_tables": as_(A.port, vee, "SHOW ALL TABLES"),
         "info_tables": as_(A.port, vee, "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'sales' ORDER BY 1"),
-        "info_views": as_(A.port, vee, "SELECT table_name, definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
-        "boss_info_views": as_(A.port, boss, "SELECT table_name, definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
+        "info_views": as_(A.port, vee, "SELECT table_name, view_definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
+        "boss_info_views": as_(A.port, boss, "SELECT table_name, view_definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
         "columns": as_(A.port, vee, "SHOW COLUMNS FROM sales.v_orders"), "base_columns": as_(A.port, vee, "SHOW COLUMNS FROM sales.orders"),
         "select": as_(A.port, vee, "SELECT * FROM sales.v_orders"), "mat_rows": as_(A.port, vee, "SELECT item, n FROM sales.m_orders ORDER BY item"),
         "select_at": as_(A.port, vee, "SELECT * FROM sales.v_orders AT (OFFSET => 0)"), "boss_select_at": as_(A.port, boss, "SELECT id, item FROM sales.v_orders AT (OFFSET => 0) ORDER BY id"),
@@ -13633,8 +13633,8 @@ def users():
     checks["W50: SHOW ALL TABLES, information_schema.tables and SHOW COLUMNS FROM v list the granted view and its columns, and its unread base table not at all; a granted materialized view reads its rows"] = \
         {("sales", "v_orders"), ("sales", "m_orders")} <= shown_listing and ("sales", "orders") not in shown_listing \
         and [r.get("table_name") for r in rows(w50["info_tables"])] == ["m_orders", "v_orders"] and {r.get("table_name"): r.get("table_type") for r in rows(w50["info_tables"])}.get("v_orders") == "VIEW" \
-        and {r.get("table_name"): r.get("definition") for r in rows(w50["info_views"])} == {"m_orders": None, "v_orders": None} \
-        and "item = 'tea'" in str({r.get("table_name"): r.get("definition") for r in rows(w50["boss_info_views"])}.get("v_orders")) \
+        and {r.get("table_name"): r.get("view_definition") for r in rows(w50["info_views"])} == {"v_orders": None} \
+        and "item = 'tea'" in str({r.get("table_name"): r.get("view_definition") for r in rows(w50["boss_info_views"])}.get("v_orders")) \
         and [r.get("column_name") for r in rows(w50["columns"])] == ["id", "item"] and "card" not in str(w50["base_columns"]) \
         and "permission denied" in str(w50["select"]) and w50["mat_rows"] == [{"item": "cake", "n": 1}, {"item": "tea", "n": 1}]
     checks["W50 and V4: a view read AT (…) reads its base table as a plain read of it does: refused there for a user granted the view alone, its rows for an admin"] = \
@@ -23244,7 +23244,7 @@ def sqla():
     checks["DROP TABLE … PURGE takes its SERIAL sequence with it: nextval refused"] = purged[0] != 200
 
     # ?catalog=postgres (pondra.dbapi, SQLAlchemy's dialect over HTTP): Postgres's catalog as the port answers it;
-    # without it HTTP is as before (no pg_catalog; DataFusion's information_schema), and neither answer is the other's
+    # without it, a query naming pg_catalog or information_schema's tables (but routines) reads it too (step 8 D2b)
     def at(s, catalog=None):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         c.request("POST", "/sql" + (f"?catalog={catalog}" if catalog else ""), s.encode())
@@ -23257,8 +23257,7 @@ def sqla():
     port_rel = [list(r) for r in conn.execute(rel).fetchall()]
     port_typ = [list(r) for r in conn.execute(typ).fetchall()]
     info["catalog_postgres"] = [a[:2] + (a[2] if a[0] == 200 else a[2][:120],) for a in asked] + [port_rel, port_typ]
-    # (pg_catalog.pg_class means only Postgres's catalog, so every request reads it; information_schema is DataFusion's
-    # unless the request speaks Postgres)
+    # (pg_catalog.pg_class and information_schema.columns mean only Postgres's catalog, so every request reads it)
     checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (the one type names), each asked twice; catalog=x 22023"] = \
         all(a[0] == 200 and [list(r.values()) for r in a[2]] == port_rel for a in asked[:3]) and port_rel == [["dv", "r"]] \
         and asked[3][2] == asked[5][2] == [{"data_type": "integer"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
@@ -29371,6 +29370,8 @@ def listings():
             },
             "columns": {
                 "pondra.parts": rows("SELECT object, name FROM pondra.parts WHERE kind = 'column' AND object IN ('orders', 'notes', 'hr')", lambda x: (x["object"], x["name"])),
+                # (SHOW ALL TABLES' column_names, read from pondra.parts in their places: step 8 D2b)
+                "SHOW ALL TABLES": (lambda r: {(x["name"], c) for x in r if x.get("name") in ("orders", "notes", "hr") for c in x.get("column_names") or []} if isinstance(r, list) else str(r)[:300])(ask(auth, "SHOW ALL TABLES")),
                 "HTTP information_schema.columns": rows("SELECT table_name AS t, column_name AS c FROM information_schema.columns WHERE table_name IN ('orders', 'notes', 'hr')", lambda x: (x["t"], x["c"])),
                 "HTTP SHOW COLUMNS": described("SHOW COLUMNS FROM {t}", over_http),
                 "HTTP DESCRIBE": described("DESCRIBE {t}", over_http),
@@ -35696,7 +35697,9 @@ def friendly():
         typed = ours("SELECT CAST(x AS INT64) AS a, CAST(x AS FLOAT64) AS b, x::NUMBER(10,2) AS c, CAST(x AS NUMBER) AS d, CAST(k AS BYTEINT) AS e FROM t WHERE id < 50")
         plain = ours("SELECT CAST(x AS BIGINT) AS a, CAST(x AS DOUBLE) AS b, x::DECIMAL(10,2) AS c, CAST(x AS DECIMAL(38,0)) AS d, CAST(k AS TINYINT) AS e FROM t WHERE id < 50")
         sql(A.port, "CREATE TABLE spelled (id INT64, amount NUMBER(10,2), n NUMBER, f FLOAT64)")
-        cols = {r["column_name"]: r["data_type"] for r in sql(A.port, "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'spelled'")}
+        # (information_schema's, Postgres's: a numeric's precision and scale in columns of their own)
+        cols = {r["column_name"]: r["data_type"] + (f"({r['numeric_precision']},{r['numeric_scale']})" if r["data_type"] == "numeric" else "")
+                for r in sql(A.port, "SELECT column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_name = 'spelled'")}
         checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: bigint, double precision, numeric(10,2), numeric(38,0), tinyint"] = \
             typed == plain and len(plain[1]) > 0 and cols == {"id": "bigint", "amount": "numeric(10,2)", "n": "numeric(38,0)", "f": "double precision"}
         if typed != plain or len(cols) != 4:

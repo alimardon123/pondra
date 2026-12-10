@@ -414,7 +414,8 @@ part of that table, and not its definition.
 | `lake`, `schema`, `object` | where the object it is inside is |
 | `object_kind` | that object's kind, as `pondra.objects` names it |
 | `name` | the part's name: a column's SQL name, a constraint's name, a parameter's, a label |
-| `type` | a column's or parameter's type, or null |
+| `position` | a column's or measure's place among its table's or view's columns as you are shown them, from 1; null for any other part |
+| `type` | a column's type by its one name, as `DESCRIBE` names it (`bigint`, `character varying(3)`, `uuid`, an enum type's name), a parameter's type, or null |
 | `comment` | a column's comment, or a question's words; else null |
 | `definition` | a key's, link's or check's SQL, a measure's expression, a question's query, or a parameter's `DEFAULT`; else null |
 | `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |

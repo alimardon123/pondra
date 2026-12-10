@@ -1218,8 +1218,8 @@ mod tests {
         .await
     }
 
-    /// One name for each type (step 8, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS`, `information_schema.columns` and an
-    /// answer's header name a table's column types by one name, Postgres's (`format_type`'s words, lower case), DuckDB's or
+    /// One name for each type (step 8, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS` and an answer's header name a table's
+    /// column types by one name (`information_schema.columns` in Postgres's own words, D2b), Postgres's (`format_type`'s words, lower case), DuckDB's or
     /// pgvector's for a type Postgres lacks, however a CREATE spelled them; and each is a name `CAST` takes at the SQL door,
     /// back to the same type. Cast to the names a CREATE wrote, the columns are described by the same names again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1248,8 +1248,12 @@ mod tests {
             let ask = |sql: String| async move { app.query(&sql, Some("0"), scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
             assert_eq!(pairs(ask("DESCRIBE every".into()).await, 0, 1), expected, "DESCRIBE");
             assert_eq!(pairs(ask("SHOW COLUMNS FROM every".into()).await, 3, 4), expected, "SHOW COLUMNS");
+            // (`information_schema.columns` is Postgres's, in its words: an array is `ARRAY`, a numeric's precision and scale
+            // and a varchar's length are columns of their own, and what Postgres lacks is a `character varying`: D2b)
+            let postgres = ["integer", "bigint", "smallint", "smallint", "text", "double precision", "real", "numeric", "date", "time without time zone",
+                "timestamp without time zone", "timestamp with time zone", "boolean", "bytea", "interval", "ARRAY", "ARRAY", "ARRAY", "character varying"];
             let listed = ask("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'every' ORDER BY ordinal_position".into()).await;
-            assert_eq!(pairs(listed, 0, 1), expected, "information_schema.columns");
+            assert_eq!(pairs(listed, 0, 1), postgres.iter().enumerate().map(|(i, t)| (named(i), t.to_string())).collect::<Vec<_>>(), "information_schema.columns");
             let written = types.iter().enumerate().map(|(i, (t, _))| format!("CAST({} AS {t}) AS {}", named(i), named(i))).collect::<Vec<_>>().join(", ");
             run(format!("CREATE VIEW cast_back AS SELECT {written} FROM every")).await.unwrap_or_else(|e| panic!("{written}: {e:#}"));
             // (a query's bare TIMESTAMP is microseconds, as a table's column: `friendly::spell`, so each name casts back to itself)
@@ -1309,7 +1313,8 @@ mod tests {
     /// temporary table and another database (attached as it was at a moment), whose tables, views, columns and schemas it
     /// lists under its name (type names D2a, L1 12-09). The rows it leaves out are the SQL door's doubles of that database, as
     /// a schema of this one, which the console never showed. It lists information_schema's own tables too, and says a
-    /// column in Postgres's words. Both doors' rows are printed (`PARITY_DIFF`), for the swap's diff (D2b).
+    /// column in Postgres's words. Both doors' rows are printed (`PARITY_DIFF`). Since D2b the SQL door answers the Postgres
+    /// door's rows, and DataFusion's are read from a session directly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn information_schema_rows_of_both_doors() {
         crate::auth::as_node(async {
@@ -1357,11 +1362,16 @@ mod tests {
             };
             let session = || crate::temp::named(&app.lake, Some("s1".into()));
             let both = |sql: &'static str| {
-                let (app, session) = (&app, &session);
+                let (app, session, rows) = (&app, &session, &rows);
                 async move {
-                    let old = crate::ext::scope(true, crate::temp::SESSION.scope(session(), app.query(sql, Some("0"), scope))).await;
+                    // (DataFusion's own, as the SQL door answered before D2b, and as a session's listing still reads it)
+                    let datafusion = async { crate::engine::collect(crate::engine::sql(&crate::query::session_for(&app.lake, sql, "", None, scope).await?, sql).await?).await };
+                    let old = crate::ext::scope(true, crate::temp::SESSION.scope(session(), datafusion)).await;
                     let new = crate::ext::scope(true, crate::temp::SESSION.scope(session(), crate::pg_catalog::over_http(&app.lake, sql, scope))).await;
-                    eprintln!("PARITY_DIFF === {sql}\n--- DataFusion's (the SQL door today)\n{}\n--- the Postgres door's\n{}\n", shown(&old), shown(&new));
+                    eprintln!("PARITY_DIFF === {sql}\n--- DataFusion's (the SQL door's before D2b)\n{}\n--- the Postgres door's\n{}\n", shown(&old), shown(&new));
+                    // (D2b: the SQL door's is the Postgres door's, row for row)
+                    let door = crate::ext::scope(true, crate::temp::SESSION.scope(session(), app.query(sql, Some("0"), scope))).await;
+                    assert_eq!(rows(&door), rows(&new), "{sql}: the SQL door's information_schema is the Postgres door's");
                     (old, new)
                 }
             };
@@ -1397,10 +1407,50 @@ mod tests {
             let h = home.as_str();
             let want = [[h, "id", "1", "NO", "integer", "int4"], [h, "u", "2", "YES", "uuid", "uuid"], [h, "m", "4", "YES", "USER-DEFINED", "mood"], ["back", "id", "1", "NO", "integer", "int4"], ["back", "u", "2", "YES", "uuid", "uuid"], ["back", "m", "4", "YES", "USER-DEFINED", "mood"]];
             assert_eq!(rows(&new), want.iter().map(|r| r.iter().map(|x| x.to_string()).collect()).collect(), "columns, in Postgres's words");
+            // (SHOW ALL TABLES: a table's columns in their places, by their one names, as DESCRIBE names them: `pondra.parts`, D2b)
+            let all = crate::routines::show("SHOW ALL TABLES").expect("the front's"); // (a door's front says it so: `host::own`)
+            let all = crate::temp::SESSION.scope(session(), app.query(&all, Some("0"), scope)).await;
+            let t = ["id", "u", "v", "m", "l", "d", "ts"].join(", ");
+            let types = ["integer", "uuid", "character varying(3)", "mood", "bigint[]", "numeric(10,2)", "timestamp without time zone"].join(", ");
+            let row: Vec<String> = [h, "public", "t", &format!("[{t}]"), &format!("[{types}]"), "false"].iter().map(|x| x.to_string()).collect();
+            assert!(rows(&all).contains(&row), "SHOW ALL TABLES: {}", shown(&all));
             let _ = both("SELECT * FROM information_schema.views WHERE table_name = 'v'").await; // (printed: the columns each door has)
             let _ = both("SELECT * FROM information_schema.columns WHERE table_name = 't' AND column_name = 'd'").await;
             let _ = both("SELECT * FROM information_schema.tables WHERE table_name = 't'").await;
             std::fs::remove_dir_all(&dir).ok();
+        })
+        .await;
+    }
+
+    /// A caller granted some of a table's columns (L1's check on D2b): `pondra.parts`, `information_schema.columns` (the SQL
+    /// door's is the Postgres door's) and SHOW ALL TABLES name those columns alone, placed 1, 2, … among them, and name neither
+    /// the column it may not read nor a table it has no grant on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_the_caller_may_not_read_is_in_no_listing() {
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (id BIGINT, secret VARCHAR, v VARCHAR(3))", "CREATE TABLE other (x BIGINT)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec!["id".into(), "v".into()], rows: None }])));
+            let ask = |sql: String| {
+                let (app, ann) = (&app, &ann);
+                async move {
+                    let b = app.query(&sql, Some("0"), ann).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap()).collect::<Vec<_>>())).collect::<Vec<_>>()
+                }
+            };
+            let want = |rows: &[&[&str]]| rows.iter().map(|r| r.iter().map(|x| x.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
+            let parts = ask("SELECT object, name, position, type FROM pondra.parts WHERE kind = 'column' AND object IN ('t', 'other') ORDER BY object, position".into()).await;
+            assert_eq!(parts, want(&[&["t", "id", "1", "bigint"], &["t", "v", "2", "character varying(3)"]]), "pondra.parts");
+            let columns = ask("SELECT table_name, column_name, ordinal_position FROM information_schema.columns WHERE table_name IN ('t', 'other') ORDER BY 1, 3".into()).await;
+            assert_eq!(columns, want(&[&["t", "id", "1"], &["t", "v", "2"]]), "information_schema.columns");
+            let all = ask(crate::routines::show("SHOW ALL TABLES").expect("the front's")).await;
+            let listed: Vec<(&str, &str, &str)> = all.iter().filter(|r| r[2] == "t" || r[2] == "other").map(|r| (r[2].as_str(), r[3].as_str(), r[4].as_str())).collect();
+            assert_eq!(listed, [("t", "[id, v]", "[bigint, character varying(3)]")], "SHOW ALL TABLES");
+            assert!(!format!("{parts:?}{columns:?}{all:?}").contains("secret"), "the column it may not read is named nowhere");
         })
         .await;
     }
