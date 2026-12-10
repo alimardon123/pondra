@@ -2032,6 +2032,61 @@ mod tests {
         .await
     }
 
+    /// What follows a table a change of its rows was let through for (`views::can_follow`) is worked out once and kept while
+    /// nothing it read changes: a loader's batches into a keyed table (the log's rows) keep it; a view made ends it, as does a
+    /// write of the view's entry (a view marked to work its groups out again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_follows_a_table_is_kept_across_its_loaders_batches() {
+        use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+        use std::sync::Arc;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ft (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW ftg AS SELECT g, sum(coalesce(v, 0)) AS s, count(*) AS n FROM ft GROUP BY g").await.unwrap();
+            let lake = app.lake.clone();
+            let kept = || lake.state::<crate::views::Kept>().unwrap().follows_kept(&lake.cat, "ft");
+            let filled = || async {
+                while crate::views::filling(&lake, "ft").await.unwrap().is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            filled().await;
+            for seq in 1..=4i64 {
+                let src = crate::log::Src { producer: "door-ft".into(), seq: seq as u64, prev: None, door: false, for_table: None };
+                let batch = RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+                    ("g", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef),
+                    ("v", Arc::new(Int64Array::from(vec![seq, seq])) as ArrayRef),
+                    ("_deleted", Arc::new(BooleanArray::from(vec![false, false])) as ArrayRef),
+                ])
+                .unwrap();
+                let w = crate::writer::Writer::open(&app, Some(node.clone()), "ft", crate::rules::How::Load, crate::writer::Ask::Load { deletes: true })
+                    .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
+                let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
+                q.ack.await.unwrap();
+                // (the first batch replaces nothing, so nothing asks; each after it replaces both keys)
+                assert_eq!(kept(), seq > 1, "batch {seq}: kept from the second batch on, across the batches after it");
+            }
+            let got = run_sql(&app, &node, "SELECT g, s, n FROM ftg ORDER BY g").await.unwrap();
+            assert_eq!(got, run_sql(&app, &node, "SELECT g, sum(coalesce(v, 0)) AS s, count(*) AS n FROM ft GROUP BY g ORDER BY g").await.unwrap());
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW ftr AS SELECT id, v FROM ft").await.unwrap();
+            assert!(!kept(), "a view made since: worked out again");
+            filled().await;
+            crate::views::can_follow(&lake, "ft").await.unwrap();
+            assert!(kept(), "worked out again, and kept");
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW ftm AS SELECT g, max(v) AS m FROM ft GROUP BY g").await.unwrap();
+            filled().await;
+            crate::views::can_follow(&lake, "ft").await.unwrap(); // (ftm can't subtract: marked to work its groups out again, a write of its entry)
+            assert!(!kept(), "a view marked as it was worked out: not kept from that answer");
+            crate::views::can_follow(&lake, "ft").await.unwrap();
+            assert!(kept(), "the next answer marks nothing: kept");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// What a table's columns were filled from is kept only once the lake is at `format::FED` (12-10 audit L5): below it a write
     /// that feeds a column keeps nothing and is not refused; once every node knows the format, the same write keeps its sources.
     #[test]
