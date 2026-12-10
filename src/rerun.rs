@@ -742,7 +742,7 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
 /// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: Option<String>, nodes: Vec<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
     let asked = why.is_none();
     for a in moves.after.iter_mut() {
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
@@ -791,7 +791,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
     let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top, renamed: None };
     let id = crate::views::new_id(lake, &r.id).await?;
-    let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined, id };
+    let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined, id, how: nodes };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
 
@@ -1349,6 +1349,9 @@ pub(crate) enum Work {
     Every,
     /// The keys commits touched (`touched`).
     Keys(Vec<RecordBatch>),
+    /// The keys commits touched, their rows read and worked out only within the span their window's frame reaches from
+    /// the changed rows (`Span`, G1e).
+    Span(Vec<RecordBatch>, Span),
     /// First rows kept from the change (`top.rs`): the view's query over the rows commits added, alone.
     Top(Top, Vec<RecordBatch>),
 }
@@ -1433,7 +1436,13 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                     };
                     match crate::rules_of_change::pick(&change) {
                         (Pick::Whole, why) => (Work::Every, why),
-                        (Pick::Change, why) => (Work::Keys(touched(lake, v, d, now).await?), why),
+                        (Pick::Change, why) => match touched_in(lake, v, d, now, true).await? {
+                            (keys, Some(s)) => {
+                                let why = format!("{why}; {}", s.said());
+                                (Work::Span(keys, s), why)
+                            }
+                            (keys, None) => (Work::Keys(keys), why),
+                        },
                     }
                 }
             }
@@ -1492,10 +1501,10 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
 
 /// The touched keys as a scan (`scan`), and whether there are none (only the run's progress moves). A run of first rows
 /// kept from the change touches the keys of the rows the change added (all of the view's rows, kept without a key).
-async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
+pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
     let keys = match work {
         Work::Every => return Ok((None, false)),
-        Work::Keys(t) => t.clone(),
+        Work::Keys(t) | Work::Span(t, _) => t.clone(),
         Work::Top(_, added) if added.iter().all(|b| b.num_rows() == 0) => return Ok((None, true)),
         Work::Top(t, _) if t.by.is_empty() => return Ok((None, false)),
         Work::Top(t, added) => {
@@ -1508,6 +1517,11 @@ async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         true => None,
         false => Some(scan(keys)?),
     };
+    // (a span's run reads and works out its keys' rows within it: `restrict`, `old_rows`)
+    let scanned = scanned.map(|t| match work {
+        Work::Span(_, s) => Touched { span: Some(s.clone()), ..t },
+        _ => t,
+    });
     let none = scanned.is_none();
     Ok((scanned, none))
 }
@@ -1691,7 +1705,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     let rows = |bs: &[RecordBatch]| bs.iter().map(|b| b.num_rows()).sum::<usize>();
     let what = match &work {
         Work::Every => "every group".to_string(),
-        Work::Keys(t) => format!("touched {} keys", rows(t)),
+        Work::Keys(t) | Work::Span(t, _) => format!("touched {} keys", rows(t)),
         Work::Top(_, added) => format!("first rows of the change {}", rows(added)),
     };
     tr(&format!("{what} ({why})"));
@@ -1743,6 +1757,13 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
 /// they changed (new ones, the old versions they replaced or deleted, the rows other engines took
 /// out), under its `WHERE`, each key once.
 pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Vec<RecordBatch>> {
+    Ok(touched_in(lake, v, done, now, false).await?.0)
+}
+
+/// `touched`, and with `spanned` the span its window's frame reaches from the changed rows (`Frame`, G1e), from the same
+/// read: a GROUP BY of the keys with their values' least and greatest. None when the view has no such frame, a changed
+/// row has no ORDER BY value (a NULL's frame is its NULL peers), or a bound passes the type's range.
+async fn touched_in(lake: &Lake, v: &View, done: u64, now: u64, spanned: bool) -> Result<(Vec<RecordBatch>, Option<Span>)> {
     let joins = v.rerun.as_ref().map_or(&[][..], |r| &r.joins);
     let ctx = run_session(lake, v, now).await?;
     // (the join rule's case on the keys, `Rerun::joins`: each joined table's changed rows give the keys, no other table read; a GROUP BY or row view of a join reads the others, `after_writes`)
@@ -1761,7 +1782,7 @@ pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Resul
                 None => k,
             });
         }
-        return Ok(keys.context("no table")?.distinct()?.collect().await?);
+        return Ok((keys.context("no table")?.distinct()?.collect().await?, None));
     }
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
     // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
@@ -1770,8 +1791,24 @@ pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Resul
     let rows = changed(lake, &v.source, done, now).await?.into_unoptimized_plan();
     let low = cut_scan(&k.low, &|scan: &LogicalPlan| in_place_of(scan, &rows))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
-    let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
-    Ok(ctx.execute_logical_plan(p).await?.collect().await?)
+    let Some(f) = spanned.then(|| Frame::of(&plan)).flatten() else {
+        let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
+        return Ok((ctx.execute_logical_plan(p).await?.collect().await?, None));
+    };
+    use datafusion::arrow::array::AsArray;
+    use datafusion::functions_aggregate::expr_fn::{bool_or, max, min};
+    let n = keys.len();
+    let values = [min(f.order.clone()).alias("__lo"), max(f.order.clone()).alias("__hi"), bool_or(f.order.clone().is_null()).alias("__none")];
+    let p = LogicalPlanBuilder::from(low).aggregate(keys, values)?.build()?;
+    let got = ctx.execute_logical_plan(p).await?.collect().await?;
+    let touched = got.iter().map(|b| b.project(&(0..n).collect::<Vec<_>>())).collect::<Result<Vec<_>, _>>()?;
+    let column = |i: usize| got.iter().map(|b| b.column(i).clone()).collect::<Vec<ArrayRef>>();
+    let none = got.iter().any(|b| b.column(n + 2).as_boolean().true_count() > 0);
+    let span = match (none, crate::sketch::min_max(&column(n)), crate::sketch::min_max(&column(n + 1))) {
+        (false, Some((lo, _)), Some((_, hi))) => f.span(&lo, &hi),
+        _ => None,
+    };
+    Ok((touched, span))
 }
 
 /// May a row commits write to view `v`'s source touch no key of it (`rules_of_change::Change::cut`): a WHERE or an unnest
@@ -1784,6 +1821,167 @@ async fn cuts_keys(lake: &Lake, v: &View, now: u64) -> Result<bool> {
     let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
     Ok(keyed(&plan).map_or(true, |k| k.low.exists(|p| Ok(matches!(p, LogicalPlan::Filter(_) | LogicalPlan::Unnest(_)))).unwrap_or(true)))
+}
+
+/// Where a RANGE frame reaches from a row's ORDER BY value, in the values' own order (G1e): below it, it, above it.
+#[derive(Clone, Debug)]
+enum Reach {
+    Down(ScalarValue),
+    Still,
+    Up(ScalarValue),
+}
+
+impl Reach {
+    /// `x` moved by it as DataFusion's RANGE frame moves a value; None past the type's range.
+    fn moved(&self, x: &ScalarValue) -> Option<ScalarValue> {
+        match self {
+            Reach::Down(d) => x.sub_checked(d).ok(),
+            Reach::Still => Some(x.clone()),
+            Reach::Up(d) => x.add_checked(d).ok(),
+        }
+    }
+
+    /// The same distance the other way.
+    fn back(&self) -> Reach {
+        match self {
+            Reach::Down(d) => Reach::Up(d.clone()),
+            Reach::Still => Reach::Still,
+            Reach::Up(d) => Reach::Down(d.clone()),
+        }
+    }
+}
+
+/// A frame whose span alone a run reads (G1e): the view's one key node is a window (no GROUP BY, no window over it) whose
+/// functions are count, min, max or a sum of no float (the same whatever rows a sliding frame passed), all over one RANGE
+/// frame of offsets or CURRENT ROW, ordered by one table column the view selects: an integer, a date or a timestamp.
+struct Frame {
+    /// The ORDER BY column over the window's input, over the table's scan, and the view's column that selects it.
+    order: Expr,
+    at: Expr,
+    name: String,
+    /// The frame of a row of value v, widened to hold v (a change adds or takes out its row): `low` from v to `high` from v.
+    low: Reach,
+    high: Reach,
+}
+
+impl Frame {
+    /// `plan`'s frame, when a run may read only its span; else None (its keys' rows read whole, as before).
+    fn of(plan: &LogicalPlan) -> Option<Frame> {
+        use datafusion::logical_expr::{ExprSchemable, SortExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
+        let top = peeled(plan);
+        let mut nodes = vec![];
+        stacked(top, &mut nodes).ok()?;
+        let [LogicalPlan::Window(w)] = nodes.as_slice() else { return None };
+        let schema: &DFSchema = w.input.schema();
+        let mut one: Option<(SortExpr, WindowFrame)> = None;
+        for e in &w.window_expr {
+            let Expr::WindowFunction(f) = e.clone().unalias_nested().data else { return None };
+            // (rank, lag, lead, nth_value count rows, not values; avg and the rest may round by the rows before)
+            let WindowFunctionDefinition::AggregateUDF(a) = &f.fun else { return None };
+            let float = f.params.args.iter().any(|x| x.get_type(schema).map_or(true, |t| t.is_floating()));
+            if !["count", "min", "max", "sum"].contains(&a.name()) || (a.name() == "sum" && float) || f.params.order_by.len() != 1 {
+                return None;
+            }
+            let frame = (f.params.order_by[0].clone(), f.params.window_frame.clone());
+            if one.as_ref().is_some_and(|o| *o != frame) {
+                return None; // (frames or orders that differ)
+            }
+            one = Some(frame);
+        }
+        let (sort, frame) = one?;
+        if frame.units != WindowFrameUnits::Range {
+            return None; // (ROWS and GROUPS count rows: a row added or taken out moves every frame after it)
+        }
+        let Expr::Column(c) = &sort.expr else { return None };
+        let at = to_base(&w.input, &sort.expr).filter(|e| matches!(e, Expr::Column(_)))?;
+        let i = schema.index_of_column(c).ok()?;
+        let name = (0..top.schema().fields().len()).find(|&j| traced(top, j) == Some(i)).map(|j| top.schema().field(j).name().clone())?;
+        let ty = schema.field(i).data_type();
+        distance(ty)?; // (a frame of CURRENT ROW alone too: only these types' spans are read)
+        let reach = |b: &WindowFrameBound| -> Option<Reach> {
+            Some(match b {
+                WindowFrameBound::CurrentRow => Reach::Still,
+                WindowFrameBound::Preceding(v) => Reach::Down(offset(v, ty)?),
+                WindowFrameBound::Following(v) => Reach::Up(offset(v, ty)?),
+            })
+        };
+        // (descending, PRECEDING is above a row's value and the frame ends below it)
+        let (low, high) = match sort.asc {
+            true => (reach(&frame.start_bound)?, reach(&frame.end_bound)?),
+            false => (reach(&frame.end_bound)?.back(), reach(&frame.start_bound)?.back()),
+        };
+        let low = match low { Reach::Up(_) => Reach::Still, r => r };
+        let high = match high { Reach::Down(_) => Reach::Still, r => r };
+        Some(Frame { order: sort.expr.clone(), at, name, low, high })
+    }
+
+    /// The span of a run whose changed rows' values go from `lo` to `hi`: a row of value o moves when low from o ≤ c ≤
+    /// high from o for a changed c, so `out` is lo back by high to hi back by low; their frames `read` from out's first by
+    /// low to its last by high. None past the type's range.
+    fn span(&self, lo: &ScalarValue, hi: &ScalarValue) -> Option<Span> {
+        let out = (self.high.back().moved(lo)?, self.low.back().moved(hi)?);
+        let read = (self.low.moved(&out.0)?, self.high.moved(&out.1)?);
+        Some(Span { at: self.at.clone(), name: self.name.clone(), out, read })
+    }
+}
+
+/// The type DataFusion's analyzer gives a RANGE offset over an ORDER BY of type `ty`, for the types a run reads only the
+/// span of (G1e): a signed integer its own, a date or a timestamp an interval. None for any other (an unsigned integer, a
+/// float, a decimal, a string: their keys' rows read whole, as a float's files keep no exact range, `Touched::ranges`).
+fn distance(ty: &DataType) -> Option<DataType> {
+    match ty {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => Some(ty.clone()),
+        DataType::Date32 | DataType::Timestamp(..) => Some(DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)),
+        _ => None,
+    }
+}
+
+/// A RANGE bound's offset for an ORDER BY of type `ty`, typed as DataFusion's analyzer types it (`distance`), when a fixed
+/// distance of zero or more: an integer, or an interval of no months, no days over a timestamp with a time zone (23 or 25
+/// hours), a whole number of the timestamp's unit (arrow rounds a part of one down), only days over a date. None:
+/// UNBOUNDED, or any other.
+fn offset(v: &ScalarValue, ty: &DataType) -> Option<ScalarValue> {
+    use datafusion::arrow::datatypes::TimeUnit;
+    let target = distance(ty)?;
+    let v = match v {
+        ScalarValue::Utf8(Some(s)) => ScalarValue::try_from_string(s.clone(), &target).ok()?,
+        v if v.data_type() == target => v.clone(),
+        _ => return None,
+    };
+    let fixed = match (&v, ty) {
+        (ScalarValue::IntervalMonthDayNano(Some(i)), DataType::Date32) => i.months == 0 && i.days >= 0 && i.nanoseconds == 0,
+        (ScalarValue::IntervalMonthDayNano(Some(i)), DataType::Timestamp(unit, tz)) => {
+            let step: i64 = match unit {
+                TimeUnit::Second => 1_000_000_000,
+                TimeUnit::Millisecond => 1_000_000,
+                TimeUnit::Microsecond => 1_000,
+                TimeUnit::Nanosecond => 1,
+            };
+            i.months == 0 && i.days >= 0 && i.nanoseconds >= 0 && i.nanoseconds % step == 0 && (i.days == 0 || tz.is_none())
+        }
+        (v, _) => !v.is_null() && ScalarValue::new_zero(&target).is_ok_and(|zero| *v >= zero),
+    };
+    fixed.then_some(v)
+}
+
+/// Where a run of a view with a `Frame` reads and works out its touched keys' rows (G1e): one span for all of them, from
+/// their changed rows' least value to their greatest. The view's rows outside stay: neither read nor compared.
+#[derive(Clone, Debug)]
+pub(crate) struct Span {
+    /// The ORDER BY column over the table's scan, and the view's column that selects it.
+    at: Expr,
+    name: String,
+    /// The values of the rows a change may move: worked out and compared.
+    pub(crate) out: (ScalarValue, ScalarValue),
+    /// The values their frames read: read.
+    pub(crate) read: (ScalarValue, ScalarValue),
+}
+
+impl Span {
+    /// How a run says it (`to_run`'s why).
+    fn said(&self) -> String {
+        format!("their rows read only where the frames of the rows changed reach: {} from {} to {}", self.name, self.read.0, self.read.1)
+    }
 }
 
 /// `rows` in the place of the table's `scan`: the scan's columns by name and type (NULL where `rows` has
@@ -1858,6 +2056,8 @@ async fn change(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<(Dat
 pub(crate) struct Touched {
     plan: LogicalPlan,
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
+    /// With a window's frame, the span of its keys' rows a run reads and works out (`Span`, G1e).
+    span: Option<Span>,
 }
 
 /// The touched keys as a table to join with: one batch of their own (a `DISTINCT`'s batches are
@@ -1867,7 +2067,7 @@ pub(crate) fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
     let exact = |c: &ArrayRef| c.null_count() == 0 && crate::manifest::orderable(c.data_type()) && !c.data_type().is_floating();
     let ranges = rows.columns().iter().map(|c| exact(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
     let t = datafusion::datasource::MemTable::try_new(rows.schema(), vec![vec![rows]])?;
-    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, ranges })
+    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, ranges, span: None })
 }
 
 fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{i}"))) }
@@ -1875,6 +2075,12 @@ fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{
 /// The view's rows as of `now`: of the touched keys only (their rows, and nothing else, go into
 /// the `GROUP BY` or the windows), or of every key.
 pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
+    let (ctx, plan) = work_plan(lake, v, now, touched).await?;
+    Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
+}
+
+/// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e).
+pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(SessionContext, LogicalPlan)> {
     let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
     let plan = match touched {
@@ -1884,7 +2090,7 @@ pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<
         }
         None => plan,
     };
-    Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
+    Ok((ctx, plan))
 }
 
 /// `plan` with its table's scan read at the touched keys' rows only: a semi join on the keys
@@ -1896,7 +2102,11 @@ fn restrict(plan: &LogicalPlan, touched: &Touched) -> Result<LogicalPlan> {
         return restrict_joined(plan, touched);
     }
     let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
-    cut_scan(plan, &|scan: &LogicalPlan| semi(scan, &k.by, touched))
+    let Some(s) = &touched.span else { return cut_scan(plan, &|scan: &LogicalPlan| semi(scan, &k.by, touched)) };
+    // (G1e: the keys' rows within the span read, a filter the scan prunes files by, and of the rows worked out only those
+    // within the span out, whose frames they hold whole)
+    let cut = cut_scan(plan, &|scan: &LogicalPlan| semi(&cut_to(scan, &s.at, &s.read)?, &k.by, touched))?;
+    cut_to(&cut, &ident(&s.name), &s.out)
 }
 
 /// `restrict` for windows over tables joined on their keys: each table under the join cut to the
@@ -1948,6 +2158,11 @@ fn semi(input: &LogicalPlan, by: &[Expr], touched: &Touched) -> Result<LogicalPl
     Ok(LogicalPlanBuilder::from(touched.plan.clone()).join_on(input.build()?, JoinType::RightSemi, on)?.build()?)
 }
 
+/// `input`'s rows whose `at` is within `range` (G1e): a filter, by which a scan under it skips files and batches.
+fn cut_to(input: &LogicalPlan, at: &Expr, (lo, hi): &(ScalarValue, ScalarValue)) -> Result<LogicalPlan> {
+    Ok(LogicalPlanBuilder::from(input.clone()).filter(at.clone().between(lit(lo.clone()), lit(hi.clone())))?.build()?)
+}
+
 /// A run by key's session joins as `semi` says. DataFusion would swap the sides by its estimates,
 /// which count a table by its files' compressed bytes, and so held the whole table instead: every
 /// batch out of the join then pointed into all of it, and a window's sort above it counted
@@ -1965,6 +2180,9 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
     let mut plan = ctx.sql(&crate::sys::hide(&sql)).await?.into_unoptimized_plan(); // (`*` without the system columns)
     if let Some(t) = touched {
         kept_as_written(&ctx);
+        if let Some(s) = &t.span {
+            plan = cut_to(&plan, &ident(&s.name), &s.out)?; // (G1e: the rows a run of the span works out; the rest stay)
+        }
         plan = semi(&plan, &keys.iter().map(|k| ident(k)).collect::<Vec<_>>(), t)?;
     }
     Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
@@ -2444,14 +2662,26 @@ mod tests {
     }
 
     /// `sql`'s plan as a view's query is planned (a MATCH_RECOGNIZE rewritten first), over `ticker` (symbol,
-    /// day, price), `other` (symbol) and `events` (ts), all empty, with the pattern functions registered.
+    /// day, price), `other` (symbol), `events` (ts) and `trips` (rider, ts, ts_utc, sec, d, fare, f, n: the time columns
+    /// as `TIMESTAMP`, a time zone's, one in seconds, a `DATE`, and the integer, float and unsigned orders), all empty, with
+    /// the pattern functions registered.
     async fn planned(sql: &str) -> Result<LogicalPlan> {
         let ctx = SessionContext::new();
         crate::matcher::register(&ctx);
         let ticker = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true), Field::new("day", DataType::Int64, true), Field::new("price", DataType::Int64, true)]));
         let other = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true)]));
         let events = Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)]));
-        for (name, schema) in [("ticker", ticker), ("other", other), ("events", events)] {
+        let trips = Arc::new(Schema::new(vec![
+            Field::new("rider", DataType::Utf8, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("ts_utc", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
+            Field::new("sec", DataType::Timestamp(TimeUnit::Second, None), true),
+            Field::new("d", DataType::Date32, true),
+            Field::new("fare", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("n", DataType::UInt64, true),
+        ]));
+        for (name, schema) in [("ticker", ticker), ("other", other), ("events", events), ("trips", trips)] {
             let table = datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![RecordBatch::new_empty(schema)]])?;
             ctx.register_table(name, Arc::new(table))?;
         }
@@ -2617,5 +2847,56 @@ mod tests {
         assert!(matches!(k.by[0], Expr::ScalarFunction(_)), "{}", k.by[0]);
         assert_eq!(k.low_by, k.by);
         assert_eq!(keys(&plan).unwrap(), ["d"]);
+    }
+
+    /// G1e: the frame whose span alone a run reads, and the span; every other frame read whole.
+    #[tokio::test]
+    async fn a_frames_span_is_where_its_range_reaches() {
+        let frame = |sql: &str| {
+            let sql = sql.to_string();
+            async move { Frame::of(&planned(&sql).await.unwrap()) }
+        };
+        let int = |i: i64| ScalarValue::Int64(Some(i));
+        let over = |order: &str, bound: &str| format!("SELECT rider, {order}, sum(fare) OVER (PARTITION BY rider ORDER BY {order} RANGE BETWEEN {bound} PRECEDING AND CURRENT ROW) AS s FROM trips");
+        let t = |f: &str| format!("SELECT symbol, day, {f} FROM ticker");
+        let w = "OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING)";
+        let f = frame(&t(&format!("sum(price) {w} AS s, count(*) {w} AS n"))).await.expect("a frame");
+        let s = f.span(&int(10), &int(20)).unwrap();
+        assert_eq!((s.name.as_str(), s.out, s.read), ("day", (int(8), int(23)), (int(5), int(25))), "3 below to 2 above");
+        let f = frame(&t("max(price) OVER (PARTITION BY symbol ORDER BY day DESC RANGE BETWEEN 1 FOLLOWING AND 4 FOLLOWING) AS hi")).await.expect("a frame");
+        let s = f.span(&int(10), &int(20)).unwrap();
+        assert_eq!((s.out, s.read), ((int(10), int(24)), (int(6), int(24))), "descending: 4 to 1 below, widened to the row");
+        assert!(f.span(&int(i64::MIN + 2), &int(0)).is_none(), "past BIGINT's range");
+        let us = |minutes: i64| ScalarValue::TimestampMicrosecond(Some(minutes * 60_000_000), None);
+        let s = frame(&over("ts", "INTERVAL '1 hour'")).await.expect("a frame").span(&us(120), &us(121)).unwrap();
+        assert_eq!((s.out, s.read), ((us(120), us(181)), (us(60), us(181))), "an hour back");
+        for (order, bound) in [("ts", "INTERVAL '1 day'"), ("ts_utc", "INTERVAL '1 hour'"), ("sec", "INTERVAL '2 seconds'"), ("d", "INTERVAL '2 days'"), ("fare", "5")] {
+            assert!(frame(&over(order, bound)).await.is_some(), "{order} {bound}");
+        }
+        let r3 = "RANGE BETWEEN 3 PRECEDING AND CURRENT ROW";
+        let win = |func: &str, order: &str, frame: &str| t(&format!("{func} OVER (PARTITION BY symbol ORDER BY {order} {frame}) AS a"));
+        for (why, sql) in [
+            ("a month", over("ts", "INTERVAL '1 month'")),
+            ("a day in a time zone", over("ts_utc", "INTERVAL '1 day'")),
+            ("an hour over a date", over("d", "INTERVAL '1 hour'")),
+            ("a part of a second over seconds", over("sec", "INTERVAL '500 milliseconds'")),
+            ("a float order", over("f", "1.5")),
+            ("a float order, its peers alone", "SELECT rider, f, count(*) OVER (PARTITION BY rider ORDER BY f RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS c FROM trips".into()),
+            ("an unsigned order", over("n", "3")),
+            ("a float's sum", format!("SELECT rider, fare, sum(f) OVER (PARTITION BY rider ORDER BY fare {r3}) AS s FROM trips")),
+            ("ROWS", win("sum(price)", "day", "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW")),
+            ("GROUPS", win("sum(price)", "day", "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW")),
+            ("a running total", win("sum(price)", "day", "")),
+            ("UNBOUNDED FOLLOWING", win("sum(price)", "day", "RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING")),
+            ("two frames", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS b"))),
+            ("a rank", win("rank()", "day", "")),
+            ("lag", win("lag(price)", "day", "")),
+            ("avg", win("avg(price)", "day", r3)),
+            ("an order worked out", win("sum(price)", "day + 1", r3)),
+            ("its order not selected", format!("SELECT symbol, sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS s FROM ticker")),
+            ("over a GROUP BY", "SELECT symbol, d, sum(n) OVER (PARTITION BY symbol ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (SELECT symbol, day AS d, count(*) AS n FROM ticker GROUP BY symbol, day) AS g".into()),
+        ] {
+            assert!(frame(&sql).await.is_none(), "{why}: {sql}");
+        }
     }
 }

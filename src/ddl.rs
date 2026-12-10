@@ -3801,7 +3801,7 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     let unique = names.iter().enumerate().all(|(i, c)| !names[..i].contains(c));
     let Some(order) = order.filter(|o| unique && o.len() == names.len() && o.iter().enumerate().any(|(i, &p)| i != p)) else { return Ok(None) };
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let asked = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).map(|q| q.to_string());
+    let asked = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).map(|q| crate::text::print(&q));
     let Ok(written) = crate::rules::alter::moved(v.query(), &order) else { return Ok(None) };
     if asked.as_deref() != Ok(written.as_str()) {
         return Ok(None); // (more than its order changes)

@@ -626,7 +626,9 @@ def without_system(answers):
     for k, rows in answers.items():
         if k in ("rows of pondra.runs", "the change feed"):
             continue
-        drop = SYSTEM + (["created"] if k == "users" else [])
+        # (`how` alone of pondra.flows: a view's plan nodes with their rules, said as the view is made (G1f). A view an older
+        # release made reads NULL until CREATE OR REPLACE makes it again, so its upgraded row differs from a fresh one's)
+        drop = SYSTEM + (["created"] if k == "users" else []) + (["how"] if k == "flows" else [])
         if k == "flows" and rows and rows[0].startswith("{"):
             # (a window view made with the retired options is one flow, per_min_final its table; this build makes two
             # views, M16: their rows are asked, `rows of per_min` and `rows of per_min_final`, not how they're kept)

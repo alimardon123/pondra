@@ -1555,7 +1555,12 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     // (every table and view, of what kind: `information_schema.tables` knows only BASE TABLE and VIEW;
     // rows and bytes in its files, so rows still in the log count once written out)
-    let all = crate::ddl::listed_for(lake, scope).await?; // (a user's: what it may read)
+    // (made for a statement that may read it, as `pondra.dropped`'s folders are: listing every table's record is the most a
+    // read of another system table, `pondra.parts` say, would pay for one it doesn't read)
+    let all = match sql.to_lowercase().contains("tables") {
+        true => crate::ddl::listed_for(lake, scope).await?, // (a user's: what it may read)
+        false => vec![],
+    };
     let l = |f: &dyn Fn(&crate::ddl::Listed) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let n = |f: &dyn Fn(&TableMeta) -> u64| Arc::new(all.iter().map(|o| o.meta.as_ref().map(|m| f(m) as i64)).collect::<Int64Array>()) as ArrayRef;
     let sealed = |m: &TableMeta| m.sealed.clone().unwrap_or_default();
