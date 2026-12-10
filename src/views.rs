@@ -3505,8 +3505,9 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
 
 /// `pondra.flows` (a row per materialized view: what it follows, its kind, what else it reads,
 /// its checks, and `error`: the last error of its runs on the node that runs them, once two
-/// in a row failed; NULL while they work) and `pondra.checks` (a row per check of each view: its object, rule,
-/// condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
+/// in a row failed; NULL while they work; `why`: its newest run's pick (by key, whole, a span…) on the node that paces
+/// its runs, as `error` is: NULL elsewhere, and until its first run since that node started) and `pondra.checks` (a row
+/// per check of each view: its object, rule, condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
 /// table's checks can be listed there too). What a user may read only. A row per check of each view, and per check, link
 /// and FOREIGN KEY of each table (one no write checks: 'unchecked').
 pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, std::sync::Arc<dyn datafusion::catalog::TableProvider>)>> {
@@ -3565,6 +3566,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
             }
             std::sync::Arc::new(how.finish()) as datafusion::arrow::array::ArrayRef
         }),
+        ("why", s(&|_, (n, v)| code_for_caller(scope, || v.rerun.as_ref().and_then(|_| crate::rerun::why(lake, n, identity(v)))).flatten())), // (its newest run's pick, on the node that paces its runs: `rerun::why`)
         ("moves", s(&|_, (_, v)| v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)))), // (SCHEDULE '…' or AFTER …: M17)
         ("suspended", std::sync::Arc::new(views.iter().map(|(_, v)| Some(v.rerun.as_ref().is_some_and(|b| b.suspended))).collect::<datafusion::arrow::array::BooleanArray>())),
         ("reads", s(&|_, (_, v)| code_for_caller(scope, || reads(v)).flatten())),
