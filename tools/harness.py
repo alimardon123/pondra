@@ -23452,6 +23452,10 @@ def enums():
         from psycopg.types.enum import EnumInfo
         info = EnumInfo.fetch(conn, "shade")
         sent.append(info and (info.oid, info.labels))
+        ty = conn.execute("SELECT typtype, typcategory, typlen, typbyval, typinput, typreceive, typarray <> 0 FROM pg_type WHERE typname = 'shade'").fetchall()
+        lab = conn.execute("SELECT e.enumsortorder, e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'shade' ORDER BY e.enumsortorder").fetchall()
+        col = conn.execute("SELECT format_type(a.atttypid, a.atttypmod), a.atttypid = (SELECT oid FROM pg_type WHERE typname = 'shade') FROM pg_attribute a WHERE a.attrelid = 'paint'::regclass AND a.attname = 'c'").fetchall()
+        ic = conn.execute("SELECT data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'paint' AND column_name = 'c'").fetchall()
     # (asyncpg reads it too: it looks the oid up with its own catalog query, which Pondra answers, `pg_catalog::driver_query`;
     # asyncpg has no fallback, so a lookup not answered fails the read)
     import asyncio, asyncpg
@@ -23466,10 +23470,6 @@ def enums():
         sent.append(asyncio.run(apg()))
     except Exception as e:  # noqa: BLE001 (a read that fails is the answer)
         sent.append(f"{type(e).__name__}: {e}")
-        ty = conn.execute("SELECT typtype, typcategory, typlen, typbyval, typinput, typreceive, typarray <> 0 FROM pg_type WHERE typname = 'shade'").fetchall()
-        lab = conn.execute("SELECT e.enumsortorder, e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'shade' ORDER BY e.enumsortorder").fetchall()
-        col = conn.execute("SELECT format_type(a.atttypid, a.atttypmod), a.atttypid = (SELECT oid FROM pg_type WHERE typname = 'shade') FROM pg_attribute a WHERE a.attrelid = 'paint'::regclass AND a.attname = 'c'").fetchall()
-        ic = conn.execute("SELECT data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'paint' AND column_name = 'c'").fetchall()
     info["catalog"] = [ty, lab, col, ic, sent]
     checks["Postgres's catalog shows the enum type: pg_type, pg_enum, the column's type; the Postgres door sends a column of it as that type, which psycopg's EnumInfo and asyncpg read"] = \
         ty == [("e", "E", 4, True, "enum_in", "enum_recv", True)] and lab == [(1.0, "light"), (2.0, "dark")] and col == [("shade", True)] and ic == [("USER-DEFINED", "public", "shade")] and \

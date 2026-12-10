@@ -2099,6 +2099,7 @@ fn bind(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<String> {
             Type::FLOAT8_ARRAY => list(portal.parameter::<Vec<Option<f64>>>(i, &t)?),
             Type::INT4_ARRAY => list(portal.parameter::<Vec<Option<i32>>>(i, &t)?),
             Type::INT8_ARRAY => list(portal.parameter::<Vec<Option<i64>>>(i, &t)?),
+            Type::OID_ARRAY => list(portal.parameter::<Vec<Option<u32>>>(i, &t)?), // (asyncpg's type lookup, `pg_catalog::driver_query`)
             _ => crate::pg_values::value(&t, portal.parameters[i].as_deref(), portal.parameter_format.is_binary(i)).map_err(plain)?,
         };
         values.push(v.unwrap_or_else(|| "NULL".into()));
@@ -2650,8 +2651,8 @@ fn cast_types(sql: &str, types: &mut [Type]) {
 }
 
 /// The Postgres type a cast names, of those a parameter is read as (`bind`, `pg_values`): a number's (`cast_type`), text,
-/// varchar, bool, date, time, timestamp with or without its zone, interval, uuid, json, jsonb, bytea, inet, and pgvector's
-/// `vector`. None for any other type.
+/// varchar, bool, date, time, timestamp with or without its zone, interval, uuid, json, jsonb, bytea, inet, pgvector's
+/// `vector`, and `oid[]`. None for any other type.
 fn named_type(t: &ast::DataType) -> Option<Type> {
     use ast::{DataType as D, TimezoneInfo as Z};
     if let Some(t) = cast_type(t) {
@@ -2670,6 +2671,7 @@ fn named_type(t: &ast::DataType) -> Option<Type> {
         D::JSON => Type::JSON,
         D::JSONB => Type::JSONB,
         D::Bytea => Type::BYTEA,
+        D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) if matches!(**e, D::IntUnsigned(_) | D::IntegerUnsigned(_)) => Type::OID_ARRAY, // (`oid[]`, as `pg_catalog::rewrite` casts it)
         D::Custom(name, _) => match name.to_string().to_lowercase().as_str() {
             "vector" => crate::pg_values::vector_type(),
             "inet" => Type::INET,
@@ -3025,7 +3027,10 @@ mod tests {
         assert!(cast.contains("pondra_regclass('t')") && rewritten, "{cast}");
         // (asyncpg's type lookup, known by its words, is answered by the lake's own walk, its parameter a list of oids)
         let (types, rewritten) = said("WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any($1::oid[])");
-        assert!(types.contains("tree AS") && types.contains("CAST($1 AS BIGINT[])") && !types.contains("typeinfo_tree") && rewritten, "{types}");
+        assert!(types.contains("tree AS") && types.contains("CAST($1 AS INT UNSIGNED[])") && !types.contains("typeinfo_tree") && rewritten, "{types}");
+        let mut sent = vec![Type::TEXT]; // (its parameter goes as oid[], whose codec asyncpg has without a lookup of its own)
+        cast_types(&types, &mut sent);
+        assert_eq!(sent, [Type::OID_ARRAY]);
     }
 
     /// Where each of a query's statements stands in it (`stands`), so a spot in one is said in the query as Postgres's

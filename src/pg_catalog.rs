@@ -2563,7 +2563,7 @@ impl VisitorMut for Rewriter<'_> {
                     "float4" => expr(&format!("CAST({inner} AS REAL)")),
                     "float8" => expr(&format!("CAST({inner} AS DOUBLE)")),
                     "text[]" | "name[]" | "_text" => expr(&format!("CAST({inner} AS VARCHAR[])")),
-                    "oid[]" | "_oid" | "regtype[]" => expr(&format!("CAST({inner} AS BIGINT[])")), // (asyncpg's `any($1::oid[])`)
+                    "oid[]" | "_oid" | "regtype[]" => expr(&format!("CAST({inner} AS INT UNSIGNED[])")), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
                     _ => None,
                 }
             }
