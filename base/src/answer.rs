@@ -1356,27 +1356,6 @@ pub fn batch_reordered(b: &RecordBatch, order: &[String]) -> datafusion::error::
 /// `Binary`), `T[]` for a list of T (`Float32[]`: an embedding), and `VARIANT`/`JSON` for
 /// semi-structured text, which is stored as a string and read with `json_get(…)`, `->` and `->>`.
 pub fn dtype(t: &str) -> Result<DataType> {
-    // (each thread's types read, by their names: a listing of a lake of 1,000 tables of 20 columns reads 20,000 names of a
-    // few types, each parsed from its text by Arrow before)
-    thread_local! {
-        static READ: std::cell::RefCell<std::collections::HashMap<String, DataType>> = Default::default();
-    }
-    if let Some(d) = READ.with(|r| r.borrow().get(t).cloned()) {
-        return Ok(d);
-    }
-    let d = parsed_type(t)?;
-    READ.with(|r| {
-        let mut r = r.borrow_mut();
-        if r.len() >= 1024 {
-            r.clear(); // (a lake of more types than that: read again as they come)
-        }
-        r.insert(t.to_string(), d.clone());
-    });
-    Ok(d)
-}
-
-/// `dtype`, parsed.
-fn parsed_type(t: &str) -> Result<DataType> {
     let t = t.trim();
     Ok(match t.strip_suffix("[]") {
         Some(item) => DataType::List(Arc::new(Field::new("item", dtype(item)?, true))),
