@@ -444,8 +444,18 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     // session that has every table)
     // (planned in one copy of its state, typed as `query::run_schema` types them, with no frame made: a frame and
     // `run_schema` each copy the whole state, twice for each view)
+    // (a session of the views and what they read, as `find::parts` plans them: one with every table took 25 ms of a lake of
+    // 1,000 tables' 45. One with a view that can't be read is refused whole: then every table's, each view on its own)
     let every = match columns && !views.is_empty() {
-        true => Some(crate::query::session_for(lake, "information_schema", "", None, scope).await?.state()),
+        true => {
+            let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+            let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(&k[2..]); format!("{}.{}", quoted(schema), quoted(view)) }).collect();
+            let ctx = match crate::query::session_for(lake, &format!("SELECT * FROM {}", named.join(", ")), "", None, scope).await {
+                Ok(ctx) => ctx,
+                Err(_) => crate::query::session_for(lake, "information_schema", "", None, scope).await?,
+            };
+            Some(ctx.state())
+        }
         false => None,
     };
     for (k, v) in views {
@@ -1103,11 +1113,13 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
         for (db, r) in every().flat_map(|(db, rels)| rels.iter().map(move |r| (db, r))) {
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
                 let (typ, typmod, _) = r.column_type(name, t);
-                let array = arrays().find(|a| a.0 == typ);
+                // (an array's oid, by its type's row: `arrays()` makes two names of every array type for each column it
+                // looks at, most of what this table cost on a lake of 1,000 tables of 20 columns)
+                let array = TYPES.iter().any(|t| t.5 != 0 && t.5 == typ);
                 let data_type = match (r.typed.get(name).is_some_and(|t| l.enum_type(t.0).is_some()), array) {
                     (true, _) => "USER-DEFINED".to_string(), // (an enum: its type's schema and name, below)
-                    (false, Some(_)) => "ARRAY".to_string(),
-                    (false, None) => l.format_type(typ, -1).unwrap_or_else(|| "text".into()),
+                    (false, true) => "ARRAY".to_string(),
+                    (false, false) => l.format_type(typ, -1).unwrap_or_else(|| "text".into()),
                 };
                 let (precision, scale, radix) = match t {
                     DataType::Int16 | DataType::Int8 | DataType::UInt8 => (Some(16), Some(0), Some(2)),
