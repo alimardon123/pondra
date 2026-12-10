@@ -374,7 +374,7 @@ scan of its source: row by row; per changed row, that row alone
 ```
 
 Its `why` says how its newest run went and why: a view kept by key says which rows it read again, and a view
-that runs row by row says none. It is NULL for a view with no run of that kind yet. Only a reader who may
+that runs row by row says none. It is NULL if the view had no such run in the last day. Only a reader who may
 read the code sees it:
 
 ```sql

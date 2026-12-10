@@ -3506,7 +3506,7 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
 /// `pondra.flows` (a row per materialized view: what it follows, its kind, what else it reads,
 /// its checks, and `error`: the last error of its runs on the node that runs them, once two
 /// in a row failed; NULL while they work; `why`: the pick of its newest run in `pondra.runs` (by key, whole, a span…),
-/// NULL for a view with none) and `pondra.checks` (a row per check of each view: its object, rule,
+/// NULL for a view with none in the last day) and `pondra.checks` (a row per check of each view: its object, rule,
 /// condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
 /// table's checks can be listed there too). What a user may read only. A row per check of each view, and per check, link
 /// and FOREIGN KEY of each table (one no write checks: 'unchecked'). `whys`: the run log's rows of views' runs that say why.
@@ -3580,7 +3580,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, whys: Vec<RecordBatch
             }
             std::sync::Arc::new(how.finish()) as datafusion::arrow::array::ArrayRef
         }),
-        ("why", s(&|_, (n, _)| code_for_caller(scope, || newest.get(n.as_str()).map(|(_, w)| w.clone())).flatten())), // (its newest run's, of `pondra.runs`: NULL for a view with none)
+        ("why", s(&|_, (n, _)| code_for_caller(scope, || newest.get(n.as_str()).map(|(_, w)| w.clone())).flatten())), // (its newest run's, of `pondra.runs`: NULL for a view with none in the last day)
         ("moves", s(&|_, (_, v)| v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)))), // (SCHEDULE '…' or AFTER …: M17)
         ("suspended", std::sync::Arc::new(views.iter().map(|(_, v)| Some(v.rerun.as_ref().is_some_and(|b| b.suspended))).collect::<datafusion::arrow::array::BooleanArray>())),
         ("reads", s(&|_, (_, v)| code_for_caller(scope, || reads(v)).flatten())),
