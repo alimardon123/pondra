@@ -36,11 +36,12 @@ pub struct How<'a> {
     pub stale: Option<Duration>, // accept a cached result up to this old (see `Results`)
     pub read: Option<bool>,      // phase 1: Some(whether the door's own language read changed the text: the Postgres door reads its session's); None: `run_in` reads it (H2)
     pub placed: bool,            // its names placed by the session's search path already, or no path to place them by (the Postgres door's: `point_first` and `point_in_txn` may look it up without asking, Q4)
+    pub types: bool,             // rows (`Takes::Rows`) whose header names their columns' types (MCP's): marked as a typed answer's are (`stamp`)
 }
 
 impl How<'_> {
     /// Asking nothing beyond the text: no job, where the node decides, as fresh as it is.
-    pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
+    pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false };
 }
 
 /// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as its door `takes` it (None: it
@@ -890,6 +891,10 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
     if crate::query::handed().is_some() {
         return Ok((None, None)); // (its answer went to the door in pieces as its plan made them)
     }
+    let batches = match takes.names_types() || (how.types && matches!(takes, Takes::Rows)) {
+        true => stamp(app, front, scope, batches).await,
+        false => batches,
+    };
     let (keep, answer) = match takes {
         // (rows, kept as HTTP's Arrow answer's bytes, which the two share; none past what the cache keeps: `big`)
         Takes::KeptRows => ((!big(&batches)).then(|| crate::answer::render(&batches, Some("arrow"), &|_| None)).transpose()?, crate::answer::Answer::rows(batches)),
@@ -897,6 +902,20 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
     };
     crate::query::mark("answer rendered");
     Ok((keep, Some(answer)))
+}
+
+/// `batches` with the column types the front's tree gives marked on them (`pg_types::stamped`: the Postgres door's trace,
+/// no second parse), for a header that names them (`Takes::names_types`, MCP's rows: `How::types`), so a declared uuid or
+/// json column is named so at every door. Metadata only: the same arrays. A kept typed answer's later pages
+/// (`pages::keep`) and the remembered bytes say the same.
+async fn stamp(app: &App, front: &crate::front::Expanded, scope: &crate::rights::Scope, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+    let (Some(first), Some(Ok(tree))) = (batches.first(), front.tree.as_deref()) else { return batches };
+    let [stmt] = tree.as_slice() else { return batches };
+    let schema = crate::pg_types::stamped(&app.lake, stmt, &front.text, scope, first.schema_ref()).await;
+    if Arc::ptr_eq(&schema, first.schema_ref()) {
+        return batches; // (nothing marked: no text column, or none traced to a type)
+    }
+    batches.into_iter().map(|b| b.clone().with_schema(schema.clone()).unwrap_or(b)).collect()
 }
 
 /// Rows as their door takes them, by one rule for every door that asks for a format (HTTP's `?format=`, the console's
