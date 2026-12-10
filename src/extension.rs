@@ -971,6 +971,29 @@ pub(crate) fn calling<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Is `f` one of an extension's functions (`call::Call`)? A plan that calls one is not light (`query::light`): the work of a
+/// call is its part's, which no row count bounds.
+pub fn own(f: &datafusion::logical_expr::ScalarUDF) -> bool {
+    #[cfg(feature = "wasm-host")]
+    return f.inner().is::<call::Call>();
+    #[cfg(not(feature = "wasm-host"))]
+    {
+        let _ = f;
+        false
+    }
+}
+
+/// Is `f` one of an extension's aggregates (`call::fold::Folded`)? As `own`.
+pub fn own_aggregate(f: &datafusion::logical_expr::AggregateUDF) -> bool {
+    #[cfg(feature = "wasm-host")]
+    return f.inner().is::<call::fold::Folded>();
+    #[cfg(not(feature = "wasm-host"))]
+    {
+        let _ = f;
+        false
+    }
+}
+
 /// How many extension calls a node runs at once: one a core.
 #[cfg(feature = "wasm-host")]
 static CALLS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::cores().max(1));

@@ -1439,14 +1439,62 @@ pub fn answer_bytes(batches: &[RecordBatch]) -> usize {
 /// (DataFusion counts the operators', not what they hand back), so an answer bigger than the memory
 /// stops with 53200 instead of taking the node down.
 pub async fn collect(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
-    gather(plan, task, None).await
+    crate::spawns::light(light(&plan), gather(plan, task, None)).await
 }
 
 /// `collect`, for the query a door sends (`App::run_query`): once `arm`ed, its answer goes to the door in pieces
 /// past `stream_bytes()` (`send_rest`), and no batches come back here (`handed` says how many rows went).
 pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
     let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten();
-    gather(plan, task, takes).await
+    crate::spawns::light(light(&plan), gather(plan, task, takes)).await
+}
+
+/// The rows a light plan's scans read at most, in all (`light`): over them, `regexp_replace`, as slow per row as any
+/// built-in function, takes under 50 ms on one core.
+pub const LIGHT_ROWS: usize = 100_000;
+
+/// Is `plan` light: is each poll of its run short, so that its partitions may run on the node's own runtime, where they
+/// start at once, rather than wake a thread of the queries' runtime (`spawns::off_node`, which keeps the node's own work
+/// from waiting behind a poll of seconds: a big join's build)? Its scans' rows are known (exact) and `LIGHT_ROWS` at most
+/// in all, and it has nothing whose work a row count doesn't bound: a join, a recursive query, rows a table function makes
+/// (`range`, `generate_series`) or an unnest, a function of the lake's own (Python's or a Flight server's, which run apart,
+/// `AsyncFuncExec`; an extension's, `extension::own`). A function made in SQL is SQL in the query by now (`expander`).
+pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::common::stats::Precision;
+    fn walk(p: &Arc<dyn ExecutionPlan>, rows: &mut usize) -> bool {
+        let name = p.name();
+        let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
+        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || calls_own(p) {
+            return false;
+        }
+        let children = p.children();
+        if children.is_empty() {
+            let args = datafusion::physical_plan::statistics::StatisticsArgs::new();
+            return match p.statistics_from_inputs(&[], &args).map(|s| s.num_rows) {
+                Ok(Precision::Exact(n)) => {
+                    *rows += n;
+                    *rows <= LIGHT_ROWS
+                }
+                _ => false, // (estimated, or not known: a table another engine counts, a stream, a remote part)
+            };
+        }
+        children.into_iter().all(|c| walk(c, rows))
+    }
+    walk(plan, &mut 0)
+}
+
+/// Does `p` call a function of an extension's (`extension::own`), in its expressions or as one of its aggregates?
+fn calls_own(p: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    let mut own = false;
+    let _ = p.apply_expressions(&mut |e| {
+        e.apply(|e| {
+            own |= e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| crate::extension::own(f.fun()));
+            Ok(if own { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    });
+    own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| crate::extension::own_aggregate(f.fun())))
 }
 
 /// `collect`'s loop. `send`: the answer may go to its door in pieces, as its door takes them (`collect_or_send`).
@@ -2856,6 +2904,74 @@ pub async fn deleted_rows(lake: &Lake, seg: &Segment, table: &str) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
+
+    /// A light plan's partitions run on the runtime its query runs on, where they start at once, and so do the tasks they
+    /// spawn; a plan that may hold a thread long (a join, scans over `LIGHT_ROWS` rows) has its partitions on the queries'
+    /// runtime (`spawns::off_node`), as has every task outside a run. Heavy whatever its rows: a recursive query, rows a
+    /// table function makes, an unnest, a function that runs apart (Python's, a Flight server's).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_light_plans_partitions_run_where_its_query_runs() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
+        use datafusion::logical_expr::{create_udf, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use std::sync::Arc;
+        crate::oom::trace();
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let rows = |from: usize, n: usize| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from as i64..(from + n) as i64)) as ArrayRef]);
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4).with_batch_size(16));
+        // (t: 4 partitions of 4 batches of 16 rows; big: 4 partitions whose rows are one more than the line in all)
+        let t = (0..4).map(|p| (0..4).map(|b| rows(p * 64 + b * 16, 16)).collect::<Result<Vec<_>, _>>()).collect::<Result<Vec<_>, _>>()?;
+        let quarter = super::LIGHT_ROWS / 4 + 1;
+        let big = (0..4).map(|p| rows(p * quarter, quarter).map(|b| vec![b])).collect::<Result<Vec<_>, _>>()?;
+        ctx.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), t)?))?;
+        ctx.register_table("big", Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), big)?))?;
+        // (where a value is worked out: its thread)
+        ctx.register_udf(create_udf("at", vec![DataType::Int64], DataType::Utf8, Volatility::Volatile, Arc::new(|args: &[ColumnarValue]| {
+            let n = match &args[0] { ColumnarValue::Array(a) => a.len(), ColumnarValue::Scalar(_) => 1 };
+            Ok(ColumnarValue::Array(Arc::new(StringArray::from(vec![std::thread::current().name().unwrap_or("?").to_string(); n]))))
+        })));
+        // (a function that runs apart, as Python's and a Flight server's do)
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct Apart(Signature);
+        impl ScalarUDFImpl for Apart {
+            fn name(&self) -> &str { "apart" }
+            fn signature(&self) -> &Signature { &self.0 }
+            fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> { Ok(DataType::Int64) }
+            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> { datafusion::common::exec_err!("apart runs apart") }
+        }
+        #[async_trait::async_trait]
+        impl AsyncScalarUDFImpl for Apart {
+            async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> { Ok(args.args[0].clone()) }
+        }
+        ctx.register_udf(AsyncScalarUDF::new(Arc::new(Apart(Signature::exact(vec![DataType::Int64], Volatility::Volatile)))).into_scalar_udf());
+        let plan = |sql: &str| {
+            let (ctx, sql) = (ctx.clone(), sql.to_string());
+            async move { anyhow::Ok(ctx.sql(&sql).await?.create_physical_plan().await?) }
+        };
+        for (sql, light) in [
+            ("SELECT max(at(v)) FROM t WHERE v % 2 = 0", true),
+            ("SELECT max(at(a.v)) FROM t a JOIN t b ON a.v = b.v + 1", false),
+            ("SELECT max(at(v)) FROM big WHERE v % 2 = 0", false),
+        ] {
+            let p = plan(sql).await?;
+            assert_eq!(super::light(&p), light, "{sql}");
+            let rows = super::collect(p, ctx.task_ctx()).await?;
+            let at = rows[0].column(0).as_string::<i32>().value(0).to_string();
+            assert_eq!(at == "pondra-query", !light, "{sql}: its partitions ran on {at}");
+        }
+        for sql in [
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+            "SELECT value FROM range(10)",
+            "SELECT unnest([v, v]) FROM t",
+            "SELECT apart(v) FROM t",
+        ] {
+            assert!(!super::light(&plan(sql).await?), "{sql}");
+        }
+        Ok(())
+    }
 
     /// `sql`'s answer as a door is handed it (`Pieces`, `arm`, `collect_or_send`): its statement, running, and the answer.
     async fn handed(text: &str) -> anyhow::Result<(std::sync::Arc<super::Pieces>, tokio::task::JoinHandle<anyhow::Result<usize>>, crate::answer::Answer)> {
