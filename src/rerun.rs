@@ -5,7 +5,7 @@
 //! `count(DISTINCT …)`, `string_agg`, `array_agg`, …), windows that all partition by columns the
 //! view selects (each key's rows come from that key's source rows alone: the latest bid of each
 //! bidder, the top ten of each auction), over one table or tables joined on those columns (each
-//! auction's winning bid), or one asked to be (`refresh = 'by key'`). Windows and `GROUP BY`s may be
+//! auction's winning bid), or one kept from each change that moves at ticks (`SCHEDULE`, `AFTER`). Windows and `GROUP BY`s may be
 //! stacked over one table (a `MATCH_RECOGNIZE`'s stack, with projections, filters and unnests between)
 //! when every node keeps a key's rows apart. After commits the leader
 //! finds the keys that the new, changed and deleted rows of what it reads touch, works out those
@@ -13,7 +13,7 @@
 //! `{view}$deleted` as a change's do (ADR-020).
 //!
 //! **Full**: any other query (`ORDER BY … LIMIT`, a window over every row, a subquery over its own
-//! table, `now()`, …), or one asked to be (`refresh = 'full'`): run whole again once a table it
+//! table, `now()`, …), or one that moves at ticks and can't be kept by key: run whole again once a table it
 //! reads has changed (or, calling `now()` or reading outside the lake, every `lag`), at most so
 //! often that its runs take a tenth of the time.
 //!
@@ -50,12 +50,12 @@ pub struct Rerun {
     /// run by key works these keys out; a full run keeps the id of the row of each it had). None:
     /// rows are matched whole.
     pub keys: Vec<String>,
-    /// Run whole, not by key (`refresh = 'full'`).
+    /// Run whole, not by key (`pondra.flows.refresh` says `full`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full: Option<Full>,
     /// Why it isn't kept from each write's rows (`pondra.flows`).
     pub reason: String,
-    /// Asked for (`refresh = 'by key' | 'full'` or a `lag`), not chosen.
+    /// Asked for by the retired `refresh` option (M17), not chosen: a view made before keeps it, and is made again with its way chosen (SHOW CREATE no longer says it; `ddl::reordered_in_place`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
     /// At most one run a lag (`SCHEDULE '1 minute'`, or the older `lag = '1 minute'`).
@@ -753,10 +753,9 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 }
 
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
-/// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
+/// and its first run works every group out (`ddl::settle` waits for it). `why`: what `pondra.flows.reason` says.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: Option<String>, nodes: Vec<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
-    let asked = why.is_none();
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: String, nodes: Vec<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
     for a in moves.after.iter_mut() {
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
         if lake.cat.get::<crate::runs::Task>(&crate::runs::task_key(a)).await?.is_none() {
@@ -775,24 +774,25 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     }
     let (keys, joins, full, reason) = match how {
         Rule::ByKey => {
-            let keys = keys(plan).map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
+            // (guards: `rules_of_change::fits_by_key` picks ByKey only where none of these holds)
+            let keys = keys(plan).map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}"))?;
             if let Some(u) = unfollow(src) {
                 return Err(coded("0A000", match u {
-                    Unfollow::Keyed => format!("{}, so a view of it can't be kept by key. refresh = 'full' runs its query whole again", u.said(source)),
-                    Unfollow::Partial => format!("{}: make {name} from {source}'s own source, or refresh = 'full'", u.said(source)),
-                    Unfollow::History => format!("{}: make {name} with refresh = 'full'", u.said(source)),
+                    Unfollow::Keyed => format!("{}, so a view of it can't be kept by key", u.said(source)),
+                    Unfollow::Partial => format!("{}: make {name} from {source}'s own source", u.said(source)),
+                    Unfollow::History => format!("{}, so a view of it can't be kept by key", u.said(source)),
                 }));
             }
             if upstream.is_some_and(|u| u.sessions.is_some() && u.rerun.is_none()) {
                 return Err(coded("0A000", format!("{source} cuts sessions as they close: make {name} from {source}'s own source")));
             }
-            let joins = joins(lake, plan, sql, source).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}. refresh = 'full' runs its query whole again"))?;
-            (keys, joins, None, why.unwrap_or_else(|| "asked for (refresh = 'by key')".into()))
+            let joins = joins(lake, plan, sql, source).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}"))?;
+            (keys, joins, None, why)
         }
         Rule::Whole => {
             let (reads, timed) = reads(lake, sql, source).await?;
             let timed = timed || changing(plan).is_some();
-            (group_keys(plan), vec![], Some(Full { reads, timed }), why.unwrap_or_else(|| "asked for (refresh = 'full')".into()))
+            (group_keys(plan), vec![], Some(Full { reads, timed }), why)
         }
         Rule::OnChange | Rule::AddsUp | Rule::Join | Rule::Top => bail!("{name} is kept from each change: it isn't run again"),
     };
@@ -802,7 +802,8 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     columns.extend(versions.iter().flat_map(|v| v.columns())); // (a version's times, M10b)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
-    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top, renamed: None };
+    // (the way is always chosen now, M17: a view asked for by key or whole before keeps its own `asked`)
+    let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked: false, lag_secs, moves, suspended: false, joins, newest, versions, top, renamed: None };
     let id = crate::views::new_id(lake, &r.id).await?;
     let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined, id, how: nodes };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
@@ -1163,7 +1164,7 @@ pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_j
     let key = crate::views::view_key(name);
     let mut v = lake.cat.get::<View>(&key).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?;
     let Some(r) = v.rerun.as_mut() else {
-        return Err(coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit (holding such a view still comes in a later release); refresh = 'full' makes one that runs its query again, which SUSPEND holds")));
+        return Err(coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit; make it with SCHEDULE or AFTER to have it move at ticks, which SUSPEND holds")));
     };
     if suspended {
         crate::format::require(lake, crate::format::SUSPENDED, "a suspended view").await.map_err(|e| coded("0A000", format!("{e:#}")))?;

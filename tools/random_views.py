@@ -76,8 +76,7 @@ class Gen:
         sql = shape.format(x=x, c=c)
         if keyed:
             return way, sql, keyed[0], keyed[1].format(x=x, c=c)
-        full = way != "full" and self.rnd.random() < 0.15  # (any shape kept whole when asked)
-        return ("full" if full else way), sql, " WITH (refresh = 'full')" if full else "", sql
+        return way, sql, "", sql
 
     def write(self):
         r = self.rnd
