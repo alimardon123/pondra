@@ -7249,6 +7249,49 @@ mod tests {
         .await
     }
 
+    /// A write's column lineage is noted once it ran (`column_lineage::note`, under the writer's rights): a refused `INSERT …
+    /// SELECT` (its writer may not read the source) notes none, a ROLLBACK forgets what its transaction's writes would
+    /// note, and a COMMIT notes what `t`'s column came from.
+    #[test]
+    fn a_refused_or_rolled_back_write_notes_no_lineage() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(refused_write_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn refused_write_steps() {
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
+            for sql in ["CREATE TABLE hidden_hr (ssn VARCHAR)", "INSERT INTO hidden_hr VALUES ('123')", "ALTER TABLE hidden_hr ALTER COLUMN ssn SET TAG pii = 'ssn'", "CREATE TABLE t (c VARCHAR)"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (ann may write t, and may not read hidden_hr)
+            let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "insert".into(), on: On::Table("t".into()), columns: vec![], rows: None }]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Write) }.asking();
+            let refused = crate::write::parse("INSERT INTO t SELECT ssn FROM hidden_hr").unwrap();
+            assert!(Box::pin(crate::write::on_node(&app, refused, None, &ann)).await.is_err(), "a write from a table its writer may not read: refused");
+            assert!(fed_of_t(&app).await.is_empty(), "a refused write notes no lineage");
+            for sql in ["BEGIN", "INSERT INTO t SELECT ssn FROM hidden_hr", "ROLLBACK"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert!(fed_of_t(&app).await.is_empty(), "a ROLLBACK notes no lineage");
+            for sql in ["BEGIN", "INSERT INTO t SELECT ssn FROM hidden_hr", "COMMIT"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(fed_of_t(&app).await, [("hidden_hr".to_string(), "ssn".to_string())], "a COMMIT notes what t's column came from");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// An answer of Postgres's catalog is remembered (L1, for the Data tree's refresh): under the lake's catalog version, its
     /// speaker and the databases attached, so asked again it is the same answer, and after a new table, as another speaker
     /// or in a session with a temporary table it is another (or none). One that sizes tables by the log's rows never is.
@@ -7297,6 +7340,12 @@ mod tests {
             marks.abort();
         })
         .await
+    }
+
+    /// The columns `t`'s entry says it is fed from (`TableMeta::fed`), each as `(object, column)`.
+    async fn fed_of_t(app: &crate::app::App) -> Vec<(String, String)> {
+        let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
+        meta.fed.values().flatten().cloned().collect()
     }
 
     async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
