@@ -2501,7 +2501,7 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
     let plan = match touched {
         Some(t) => {
             kept_as_written(&ctx);
-            restrict(&plan, t)?
+            restrict(&plan, t, None)?
         }
         None => plan,
     };
@@ -2510,18 +2510,71 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
 
 /// `plan` with its table's scan read at the touched keys' rows only: a semi join on the keys
 /// (`IS NOT DISTINCT FROM`: a NULL key is a group too), directly over the scan under every node. Each
-/// node then sees a touched key's rows whole, so each comes out as it would over every row.
-fn restrict(plan: &LogicalPlan, touched: &Touched) -> Result<LogicalPlan> {
+/// node then sees a touched key's rows whole, so each comes out as it would over every row. A GROUP BY
+/// over joins (J8 piece 2) is cut where its shape's `cuts` say, each table before the join (`cut_leaves`),
+/// and the join's rows are then kept to the touched keys, all of them: a table cut by one key holds other
+/// keys' groups too.
+fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Result<LogicalPlan> {
     let plan = peeled(plan); // (rows are a set: the order is left out)
     if joined_windows(plan).is_some() {
         return restrict_joined(plan, touched);
     }
     let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
+    if let Some(c) = cuts {
+        ensure!(touched.span.is_none(), "a GROUP BY over joins reads no window's span");
+        return at_join(plan, &|join: &LogicalPlan| semi(&cut_leaves(join, &c.join, &c.cuts, touched)?.0, &k.by, touched));
+    }
+    ensure!(join_under(&k.low).is_none(), "a GROUP BY over joins is cut only where its shape's cuts say");
     let Some(s) = &touched.span else { return cut_scan(plan, &|scan: &LogicalPlan| semi(scan, &k.by, touched)) };
     // (G1e: the keys' rows within the span read, a filter the scan prunes files by, and of the rows worked out only those
     // within the span out, whose frames they hold whole)
     let cut = cut_scan(plan, &|scan: &LogicalPlan| semi(&cut_to(scan, &s.at, &s.read)?, &k.by, touched))?;
     cut_to(&cut, &ident(&s.name), &s.out)
+}
+
+/// `plan` with its first join under its single-input nodes replaced by `f` of it.
+fn at_join(plan: &LogicalPlan, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>) -> Result<LogicalPlan> {
+    if let LogicalPlan::Join(_) = plan {
+        return f(plan);
+    }
+    let [input] = plan.inputs()[..] else { bail!("a GROUP BY over joins reads a join under its nodes") };
+    Ok(plan.with_new_exprs(plan.expressions(), vec![at_join(input, f)?])?)
+}
+
+/// `real`, a run's plan from its first join under a GROUP BY down, with each table `cuts` names read at the touched
+/// keys' rows (`semi_at`). It is walked beside `shape`, the same from the view's shape (`rerun::shape`), where `cuts`
+/// were worked out: a table is the node of `real` that stands where `shape` scans it (a lake table's query, inlined
+/// there, is never walked into). A join whose right input alone is cut is built from it (DataFusion hashes the left
+/// input: `kept_as_written`), its columns put back in J's order. And whether a table under `real` was cut.
+fn cut_leaves(real: &LogicalPlan, shape: &LogicalPlan, cuts: &[Cut], touched: &Touched) -> Result<(LogicalPlan, bool)> {
+    if let LogicalPlan::TableScan(s) = shape {
+        let at: Vec<(usize, Expr)> = cuts.iter().filter(|c| c.leaf == s.table_name).map(|c| (c.key, c.column.clone())).collect();
+        return Ok(match at.is_empty() {
+            true => (real.clone(), false),
+            false => (semi_at(real, &at, touched)?, true),
+        });
+    }
+    ensure!(std::mem::discriminant(real) == std::mem::discriminant(shape) && real.inputs().len() == shape.inputs().len(), "the run's plan isn't its shape's under the join");
+    let (mut inputs, mut cut) = (vec![], vec![]);
+    for (r, s) in real.inputs().into_iter().zip(shape.inputs()) {
+        let (p, c) = cut_leaves(r, s, cuts, touched)?;
+        inputs.push(p);
+        cut.push(c);
+    }
+    let any = cut.contains(&true);
+    let LogicalPlan::Join(j) = real else { return Ok((real.with_new_exprs(real.expressions(), inputs)?, any)) };
+    let [left, right]: [LogicalPlan; 2] = inputs.try_into().map_err(|_| anyhow::anyhow!("a join of two inputs"))?;
+    let (left, right) = (Arc::new(left), Arc::new(right));
+    let joined = match (cut[0], cut[1]) {
+        // (its right input cut, its left not: built from the right, J's columns put back in their order)
+        (false, true) => {
+            let cols = j.schema.columns().into_iter().map(Expr::Column).collect();
+            let turned = crate::rules_of_change::built(j, right, left, true, j.join_type.swap())?;
+            LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new(cols, Arc::new(turned))?)
+        }
+        _ => crate::rules_of_change::built(j, left, right, false, j.join_type)?,
+    };
+    Ok((joined, any))
 }
 
 /// `restrict` for windows over tables joined on their keys: each table under the join cut to the
@@ -2564,8 +2617,15 @@ fn cut(plan: &LogicalPlan, tables: &[(LogicalPlan, Vec<Column>)], touched: &Touc
 /// filter rules out (the newest auctions' bids, not every bid), and every row the join keeps is
 /// in that range.
 fn semi(input: &LogicalPlan, by: &[Expr], touched: &Touched) -> Result<LogicalPlan> {
-    let on: Vec<Expr> = by.iter().enumerate().map(|(i, g)| same(g.clone().unalias(), key(i))).collect();
-    let ranged = by.iter().zip(&touched.ranges).filter_map(|(g, r)| Some(g.clone().unalias().try_as_col()?.clone()).zip(r.clone()));
+    semi_at(input, &by.iter().cloned().enumerate().collect::<Vec<_>>(), touched)
+}
+
+/// `semi` for columns `at`, each `(i, column)` equal to touched key `i` (a table under a GROUP BY over joins may be cut
+/// by some keys only, or by one key through two of its columns, `cut_leaves`): each such column first kept to its key's
+/// range, then `input`'s rows streamed past the touched keys.
+fn semi_at(input: &LogicalPlan, at: &[(usize, Expr)], touched: &Touched) -> Result<LogicalPlan> {
+    let on: Vec<Expr> = at.iter().map(|(i, g)| same(g.clone().unalias(), key(*i))).collect();
+    let ranged = at.iter().filter_map(|(i, g)| Some(g.clone().unalias().try_as_col()?.clone()).zip(touched.ranges.get(*i).cloned().flatten()));
     let mut input = LogicalPlanBuilder::from(input.clone());
     if let Some(f) = ranged.map(|(c, (lo, hi))| Expr::Column(c).between(lit(lo), lit(hi))).reduce(Expr::and) {
         input = input.filter(f)?;
@@ -3393,6 +3453,195 @@ mod tests {
             assert!(cuts(&plan).is_ok(), "{sql}");
         }
         assert_eq!(keys(&joined_plan("SELECT c_id, sum(amt) AS s FROM o GROUP BY c_id", &[]).await?)?, ["c_id"]);
+        Ok(())
+    }
+
+    /// `joined_plan`'s o and c with rows, and kf0 and kf1 (k's parts: `K_NEWEST` reads them as k); then `views`.
+    /// o (o_id, c_id, amt, day): (10,1,5,1) (11,1,7,2) (12,2,3,1) (13,3,4,2) (14,3,6,1) (15,5,2,2) (16,9,1,1);
+    /// c (c_id, seg): (1,a) (2,b) (3,b) (4,c) (5,NULL); kf0 (c_id, tier): (1,gold) (2,gold); kf1: (1,silver) (2,silver)
+    /// (3,bronze).
+    async fn filled(views: &[&str]) -> Result<SessionContext> {
+        let ctx = SessionContext::new();
+        let int = |v: &[i64]| Arc::new(Int64Array::from(v.to_vec())) as ArrayRef;
+        let txt = |v: &[Option<&str>]| Arc::new(StringArray::from(v.to_vec())) as ArrayRef;
+        let o = RecordBatch::try_from_iter([
+            ("o_id", int(&[10, 11, 12, 13, 14, 15, 16])),
+            ("c_id", int(&[1, 1, 2, 3, 3, 5, 9])),
+            ("amt", int(&[5, 7, 3, 4, 6, 2, 1])),
+            ("day", int(&[1, 2, 1, 2, 1, 2, 1])),
+        ])?;
+        let c = RecordBatch::try_from_iter([("c_id", int(&[1, 2, 3, 4, 5])), ("seg", txt(&[Some("a"), Some("b"), Some("b"), Some("c"), None]))])?;
+        let kf0 = RecordBatch::try_from_iter([("c_id", int(&[1, 2])), ("tier", txt(&[Some("gold"), Some("gold")]))])?;
+        let kf1 = RecordBatch::try_from_iter([("c_id", int(&[1, 2, 3])), ("tier", txt(&[Some("silver"), Some("silver"), Some("bronze")]))])?;
+        for (name, b) in [("o", o), ("c", c), ("kf0", kf0), ("kf1", kf1)] {
+            ctx.register_table(name, Arc::new(datafusion::datasource::MemTable::try_new(b.schema(), vec![vec![b]])?))?;
+        }
+        for v in views {
+            ctx.sql(v).await?;
+        }
+        Ok(ctx)
+    }
+
+    /// `plan`'s rows in `ctx`, as text (`text`), sorted.
+    async fn ran(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<String>> {
+        let mut rows: Vec<String> = ctx.execute_logical_plan(plan).await?.collect().await?.iter().flat_map(text).collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// `sql` over `filled(views)`, its joins built as written (`kept_as_written`, as a run's): the whole query's rows of the
+    /// `touched` keys (`__k0`, … in the order of its first columns), as text; its plan cut to them (`restrict`, with the
+    /// cuts of its shape: `sql` over `joined_plan`'s empty tables); and that plan's rows.
+    async fn restricted(sql: &str, views: &[&str], touched: RecordBatch) -> Result<(Vec<String>, LogicalPlan, Vec<String>)> {
+        let ctx = filled(views).await?;
+        kept_as_written(&ctx);
+        let (n, keys) = (touched.num_columns(), text(&touched));
+        let whole = ran(&ctx, ctx.sql(sql).await?.into_unoptimized_plan()).await?;
+        let want = whole.into_iter().filter(|r| keys.contains(&r.split(',').take(n).collect::<Vec<_>>().join(","))).collect();
+        let c = cuts(&joined_plan(sql, &[]).await?)?;
+        let plan = restrict(&ctx.sql(sql).await?.into_unoptimized_plan(), &scan(vec![touched])?, Some(&c))?;
+        let got = ran(&ctx, plan.clone()).await?;
+        Ok((want, plan, got))
+    }
+
+    /// How many joins of type `t` `plan` holds.
+    fn joins_of(plan: &LogicalPlan, t: JoinType) -> usize {
+        let mut n = 0;
+        plan.apply(|p| {
+            if matches!(p, LogicalPlan::Join(j) if j.join_type == t) {
+                n += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        n
+    }
+
+    /// J8 piece 2, F4 item 4 (risk 8): a GROUP BY over an inner join cut by its keys gives the touched groups' rows as the
+    /// whole query does, group NULL among them (`same`'s IS NOT DISTINCT FROM); o is cut too, through `o.c_id = c.c_id`.
+    #[tokio::test]
+    async fn a_join_cut_to_its_keys_gives_their_groups_null_too() -> Result<()> {
+        let touched = RecordBatch::try_from_iter([("__k0", Arc::new(Int64Array::from(vec![1, 3, 5])) as ArrayRef), ("__k1", Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])) as ArrayRef)])?;
+        let (want, plan, got) = restricted("SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg", &[], touched).await?;
+        assert_eq!(want, ["1,a,2,12", "3,b,2,10", "5,NULL,1,2"]);
+        assert_eq!(got, want);
+        assert_eq!(joins_of(&plan, JoinType::RightSemi), 3, "c and o each cut, and the join's rows kept to the touched groups");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 4 (risk 6): c cut by its key and o by its own read the touched groups' rows and others' too
+    /// ((a, 2), (b, 1)): the first join under the GROUP BY is kept to the touched groups on every key.
+    #[tokio::test]
+    async fn a_join_cut_by_two_tables_keys_keeps_only_the_touched_groups() -> Result<()> {
+        let touched = RecordBatch::try_from_iter([("__k0", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef), ("__k1", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)])?;
+        let (want, plan, got) = restricted("SELECT c.seg, o.day, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg, o.day", &[], touched).await?;
+        assert_eq!(want, ["a,1,1,5", "b,2,1,4"]);
+        assert_eq!(got, want, "only (a, 1) and (b, 2)");
+        let Some(LogicalPlan::Join(top)) = join_under(&plan) else { panic!("a join under the GROUP BY") };
+        let on = format!("{:?} {:?}", top.on, top.filter);
+        assert!(top.join_type == JoinType::RightSemi && on.contains("__k0") && on.contains("__k1"), "{on}");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 items 3 and 4 (risk 4): a LEFT JOIN, or a RIGHT JOIN, is cut on its preserved side only (c), its
+    /// padded side (o) read whole: c's row with no o row, (4, 0), comes out as the whole query has it.
+    #[tokio::test]
+    async fn an_outer_join_is_cut_on_its_preserved_side_only() -> Result<()> {
+        for sql in [
+            "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5",
+            "SELECT c.c_id, count(o.o_id) AS n FROM o RIGHT JOIN c ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5",
+        ] {
+            let touched = RecordBatch::try_from_iter([("__k0", Arc::new(Int64Array::from(vec![1, 4, 9])) as ArrayRef)])?;
+            let (want, plan, got) = restricted(sql, &[], touched).await?;
+            assert_eq!(want, ["1,2", "4,0"], "{sql}");
+            assert_eq!(got, want, "{sql}");
+            let mut outer = None;
+            plan.apply(|p| {
+                if let LogicalPlan::Join(j) = p {
+                    if j.join_type == JoinType::Left {
+                        outer = Some(j.clone());
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            let j = outer.expect("the outer join, c on its left");
+            assert!(matches!(j.left.as_ref(), LogicalPlan::Join(s) if s.join_type == JoinType::RightSemi), "c cut: {sql}");
+            assert!(matches!(j.right.as_ref(), LogicalPlan::TableScan(s) if s.table_name == TableReference::bare("o")), "o read whole: {sql}");
+        }
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 4: with only J's right input cut (c, by seg), the join is built from it (DataFusion hashes the
+    /// left input, `kept_as_written`: the cut rows are held, not o), its columns put back in order; its rows are the whole
+    /// query's, group NULL too.
+    #[tokio::test]
+    async fn a_join_cut_on_its_right_side_only_is_built_from_it() -> Result<()> {
+        let touched = RecordBatch::try_from_iter([("__k0", Arc::new(StringArray::from(vec![Some("b"), None])) as ArrayRef)])?;
+        let (want, plan, got) = restricted("SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg", &[], touched).await?;
+        assert_eq!(want, ["NULL,1,2", "b,3,13"]);
+        assert_eq!(got, want);
+        let mut inner = None;
+        plan.apply(|p| {
+            if let LogicalPlan::Join(j) = p {
+                if j.join_type == JoinType::Inner {
+                    inner = Some(j.clone());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let j = inner.expect("the inner join");
+        assert!(matches!(j.left.as_ref(), LogicalPlan::Join(s) if s.join_type == JoinType::RightSemi), "c's cut rows built");
+        assert!(matches!(j.right.as_ref(), LogicalPlan::TableScan(s) if s.table_name == TableReference::bare("o")), "o probed");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 3 (risk 4): o, on a LEFT JOIN's padded side, is cut through the inner equality above it
+    /// (`kf1.c_id = o.c_id`), which drops the rows its cut pads; the LEFT JOIN, its right input alone cut, is built from
+    /// it (a RIGHT JOIN); c, joined to o through the outer ON only, is read whole.
+    #[tokio::test]
+    async fn a_padded_side_is_cut_through_an_inner_equality_above_it() -> Result<()> {
+        let touched = RecordBatch::try_from_iter([("__k0", Arc::new(Int64Array::from(vec![1, 3])) as ArrayRef)])?;
+        let (want, plan, got) = restricted("SELECT kf1.c_id, count(*) AS n, count(o.o_id) AS m FROM c LEFT JOIN o ON o.c_id = c.c_id JOIN kf1 ON kf1.c_id = o.c_id GROUP BY kf1.c_id", &[], touched).await?;
+        assert_eq!(want, ["1,2,2", "3,2,2"]);
+        assert_eq!(got, want);
+        assert_eq!(joins_of(&plan, JoinType::RightSemi), 3, "kf1 and o each cut, and the join's rows kept to the touched groups");
+        assert_eq!((joins_of(&plan, JoinType::Left), joins_of(&plan, JoinType::Right)), (0, 1), "the LEFT JOIN built from o's cut rows");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 1c (risk 22): a keyed table's query inlined under the join (`K_NEWEST`) is cut over its rows, each
+    /// key's newest, never inside: its anti join still reads every part whole, and the touched groups come out as the
+    /// whole query's.
+    #[tokio::test]
+    async fn a_keyed_table_under_the_join_is_cut_over_its_query() -> Result<()> {
+        let touched = RecordBatch::try_from_iter([("__k0", Arc::new(Int64Array::from(vec![1, 3])) as ArrayRef), ("__k1", Arc::new(StringArray::from(vec!["silver", "bronze"])) as ArrayRef)])?;
+        let (want, plan, got) = restricted("SELECT k.c_id, k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.c_id, k.tier", &[K_NEWEST], touched).await?;
+        assert_eq!(want, ["1,silver,2,12", "3,bronze,2,10"]);
+        assert_eq!(got, want);
+        assert_eq!(joins_of(&plan, JoinType::LeftAnti), 1, "k's own anti join, as it was");
+        let over_k = |p: &LogicalPlan| matches!(p, LogicalPlan::SubqueryAlias(a) if a.alias == TableReference::bare("k"));
+        let cut_k = plan.exists(|p| {
+            Ok(match p {
+                LogicalPlan::Join(j) if j.join_type == JoinType::RightSemi => match j.right.as_ref() {
+                    LogicalPlan::Filter(f) => over_k(f.input.as_ref()),
+                    r => over_k(r),
+                },
+                _ => false,
+            })
+        })?;
+        assert!(cut_k, "k cut over its query");
+        Ok(())
+    }
+
+    /// J8 piece 2: a GROUP BY over joins is cut only where its shape's cuts say. `restrict` without them refuses it,
+    /// never cutting one table of the join alone.
+    #[tokio::test]
+    async fn a_join_without_its_cuts_is_refused() -> Result<()> {
+        let ctx = filled(&[]).await?;
+        let plan = ctx.sql("SELECT c.seg, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg").await?.into_unoptimized_plan();
+        let touched = scan(vec![RecordBatch::try_from_iter([("__k0", Arc::new(StringArray::from(vec!["b"])) as ArrayRef)])?])?;
+        let e = restrict(&plan, &touched, None).err().expect("refused");
+        assert!(format!("{e:#}").contains("cuts"), "{e:#}");
         Ok(())
     }
 
