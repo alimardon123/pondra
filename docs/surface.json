@@ -1541,7 +1541,15 @@
    "ended Timestamp(\u00b5s, \"UTC\")",
    "status Utf8View",
    "notices Utf8View",
-   "error Utf8View"
+   "error Utf8View",
+   "kind Utf8View",
+   "step Utf8View",
+   "attempt Int64",
+   "parent Utf8View",
+   "started_by Utf8View",
+   "place Utf8View",
+   "why Utf8View",
+   "peak_memory Int64"
   ],
   "pondra.shares": [
    "share Utf8",

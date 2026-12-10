@@ -901,7 +901,7 @@ pub const AGENT_BYTES: usize = 32 << 10;
 
 /// What an `agent` answer takes from the layers above it, as the registry's section (`Shown` is the same): the session's
 /// byte budget (`set::agent_budget`: the session's `agent_answer_bytes`, read while the statement runs). The engine fills it
-/// (`engine.rs`); a build without it has the default budget. A column's type is its SQL name (`sql_name`) in every form.
+/// (`engine.rs`); a build without it has the default budget. A column's type is its one name (`type_names::name`) in every form.
 #[derive(Default)]
 pub struct Agent {
     budget: Option<fn() -> Option<usize>>,
@@ -968,7 +968,7 @@ fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<V
 /// `agent`'s answer of `batches` from row `from` on (a page of a kept answer: positions count from its first row), with
 /// `with`'s fields, and how many rows it sent.
 fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], from: usize, budget: usize, with: &[(&str, Value)]) -> Result<(Vec<u8>, usize)> {
-    let columns: Vec<Value> = schema.fields().iter().map(|f| j!({"name": f.name(), "type": sql_name(f.data_type())})).collect();
+    let columns: Vec<Value> = schema.fields().iter().map(|f| j!({"name": f.name(), "type": crate::type_names::name(f.data_type())})).collect();
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
     let mut out = format!("{{\"columns\":{},\"rows\":[", serde_json::to_string(&columns)?).into_bytes();
     let mut tail = String::new(); // (`with`'s fields, after `total` and `next`)
@@ -1171,11 +1171,12 @@ pub fn compact(b: RecordBatch) -> RecordBatch {
 /// (`fixed_name` keeps its size, where the lake records it).
 pub fn type_name(t: &DataType) -> String { fixed_name(t, false) }
 
-/// A type by its SQL name: the one name every door prints for it (an answer's header, `DESCRIBE`, `SHOW COLUMNS`,
-/// `information_schema.columns`: `type_names.rs`), and one `CAST` takes.
+/// A type as a statement Pondra writes for itself names it, which a plain DataFusion session reads (`CREATE TABLE t (c …)`
+/// of ALTER COLUMN … TYPE, read_csv's `types`): DataFusion's own spellings (`STRUCT<a INT>`, `TINYINT UNSIGNED`). A door
+/// names a type by its one name, `type_names::name`, never by this.
 /// Storage's detail goes (a string's view, a dictionary's keys, a list's width in bits); what changes values stays (a
 /// decimal's precision and scale, a timestamp's unit and zone).
-pub fn sql_name(d: &DataType) -> String {
+pub fn cast_name(d: &DataType) -> String {
     use datafusion::arrow::datatypes::{DataType as D, TimeUnit as U};
     match d {
         D::Boolean => "BOOLEAN".into(),
@@ -1201,25 +1202,24 @@ pub fn sql_name(d: &DataType) -> String {
         D::Decimal128(p, s) | D::Decimal256(p, s) => format!("DECIMAL({p}, {s})"),
         D::Interval(_) | D::Duration(_) => "INTERVAL".into(),
         D::FixedSizeList(f, n) if *f.data_type() == D::Float32 => format!("VECTOR({n})"), // (FLOAT[n]: one spelling, pgvector's)
-        D::FixedSizeList(f, n) => format!("{}[{n}]", sql_name(f.data_type())),
-        D::List(f) | D::LargeList(f) | D::ListView(f) | D::LargeListView(f) => format!("{}[]", sql_name(f.data_type())),
-        D::Dictionary(_, v) => sql_name(v),
-        D::RunEndEncoded(_, v) => sql_name(v.data_type()),
+        D::FixedSizeList(f, n) => format!("{}[{n}]", cast_name(f.data_type())),
+        D::List(f) | D::LargeList(f) | D::ListView(f) | D::LargeListView(f) => format!("{}[]", cast_name(f.data_type())),
+        D::Dictionary(_, v) => cast_name(v),
+        D::RunEndEncoded(_, v) => cast_name(v.data_type()),
         D::Struct(fields) => {
             let named = |n: &str| if crate::text::plain(n) { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) };
-            format!("STRUCT<{}>", fields.iter().map(|f| format!("{} {}", named(f.name()), sql_name(f.data_type()))).collect::<Vec<_>>().join(", "))
+            format!("STRUCT<{}>", fields.iter().map(|f| format!("{} {}", named(f.name()), cast_name(f.data_type()))).collect::<Vec<_>>().join(", "))
         }
         D::Map(entries, _) => match entries.data_type() {
-            D::Struct(kv) if kv.len() == 2 => format!("MAP({}, {})", sql_name(kv[0].data_type()), sql_name(kv[1].data_type())),
+            D::Struct(kv) if kv.len() == 2 => format!("MAP({}, {})", cast_name(kv[0].data_type()), cast_name(kv[1].data_type())),
             d => d.to_string(),
         },
         d => d.to_string(),
     }
 }
 
-/// An Arrow type's text (as the lake records it, `type_name`) by its SQL name (`sql_name`); a text that isn't one stays as
-/// it is, so a name read twice reads the same.
-pub fn sql_named(t: &str) -> String { dtype(t).map_or_else(|_| t.to_string(), |d| sql_name(&d)) }
+/// An Arrow type's text (as the lake records it, `type_name`) as `cast_name` spells it; a text that isn't one stays as it is.
+pub fn cast_named(t: &str) -> String { dtype(t).map_or_else(|_| t.to_string(), |d| cast_name(&d)) }
 
 /// `type_name`, a fixed-size list of a type that isn't a list kept as one when `fixed` (`FLOAT[3]`, `VECTOR(3)`:
 /// `FixedSizeList(3 x Float32)`, as Arrow writes and reads it): a lake at format 8 records it so (`format::FIXED`), a node
@@ -1659,11 +1659,11 @@ mod tests {
         serde_json::from_slice(&agent(&schema, batches, budget).unwrap()).unwrap()
     }
 
-    /// One name for each type (`sql_name`): storage's detail goes (a view, a dictionary's keys, a large list), what changes
-    /// values stays (precision and scale, a timestamp's unit and zone); a struct's field names are quoted where SQL needs
-    /// it; a text that isn't an Arrow type's reads as it is, so a name read twice reads the same.
+    /// A type as Pondra's own statements cast to it (`cast_name`): storage's detail goes (a view, a dictionary's keys, a
+    /// large list), what changes values stays (precision and scale, a timestamp's unit and zone); a struct's field names
+    /// are quoted where SQL needs it; a text that isn't an Arrow type's reads as it is.
     #[test]
-    fn a_type_has_one_sql_name() {
+    fn a_type_has_one_cast_name() {
         use DataType as D;
         let field = |n: &str, t: D| Arc::new(Field::new(n, t, true));
         let cases = [
@@ -1677,10 +1677,10 @@ mod tests {
             (D::Map(Arc::new(Field::new("entries", D::Struct(vec![Field::new("key", D::Utf8, false), Field::new("value", D::Int64, true)].into()), false)), false), "MAP(VARCHAR, BIGINT)"),
         ];
         for (t, name) in cases {
-            assert_eq!(sql_name(&t), name, "{t}");
-            assert_eq!(sql_named(&t.to_string()), name, "{t}, as information_schema writes it");
+            assert_eq!(cast_name(&t), name, "{t}");
+            assert_eq!(cast_named(&t.to_string()), name, "{t}, as the lake records it");
         }
-        assert_eq!(sql_named("VARCHAR"), "VARCHAR");
+        assert_eq!(cast_named("VARCHAR"), "VARCHAR");
     }
 
     #[test]
@@ -1689,13 +1689,13 @@ mod tests {
         let out = agent(&b.schema(), &[b.clone()], AGENT_BYTES)?;
         assert_eq!(
             String::from_utf8(out)?,
-            r#"{"columns":[{"name":"id","type":"BIGINT"},{"name":"item","type":"VARCHAR"}],"rows":[[1,"tea"],[2,null]],"total":2}"#
+            r#"{"columns":[{"name":"id","type":"bigint"},{"name":"item","type":"text"}],"rows":[[1,"tea"],[2,null]],"total":2}"#
         );
         assert_eq!((format(Some("agent")).name, streams(Some("agent")), content_type(Some("agent"))), ("agent", false, "application/json"));
         let none = agent_of(&[], AGENT_BYTES);
         assert_eq!(none, j!({"columns": [], "rows": [], "total": 0}), "no columns, no rows: a statement that is DDL");
         let empty = RecordBatch::new_empty(b.schema());
-        assert_eq!(agent_of(&[empty], AGENT_BYTES), j!({"columns": [{"name": "id", "type": "BIGINT"}, {"name": "item", "type": "VARCHAR"}], "rows": [], "total": 0}));
+        assert_eq!(agent_of(&[empty], AGENT_BYTES), j!({"columns": [{"name": "id", "type": "bigint"}, {"name": "item", "type": "text"}], "rows": [], "total": 0}));
         Ok(())
     }
 
@@ -1705,7 +1705,7 @@ mod tests {
         let amounts = Decimal128Array::from(vec![Some(digits), None]).with_precision_and_scale(38, 10)?;
         let b = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("amount", DataType::Decimal128(38, 10), true)])), vec![Arc::new(amounts) as ArrayRef])?;
         let out = String::from_utf8(agent(&b.schema(), &[b.clone()], AGENT_BYTES)?)?;
-        assert!(out.contains(r#""columns":[{"name":"amount","type":"DECIMAL(38, 10)"}]"#), "{out}");
+        assert!(out.contains(r#""columns":[{"name":"amount","type":"numeric(38,10)"}]"#), "{out}");
         assert!(out.contains(r#""rows":[[1234567890123456789012345678.1234567890],[null]]"#), "{out}");
         Ok(())
     }
