@@ -904,12 +904,14 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
     Ok((keep, Some(answer)))
 }
 
-/// `batches` with the column types the front's tree gives marked on them (`pg_types::stamped`: the Postgres door's trace,
+/// `batches` with the column types the statement's tree gives marked on them (`pg_types::stamped`: the Postgres door's trace,
 /// no second parse), for a header that names them (`Takes::names_types`, MCP's rows: `How::types`), so a declared uuid or
 /// json column is named so at every door. Metadata only: the same arrays. A kept typed answer's later pages
 /// (`pages::keep`) and the remembered bytes say the same.
 async fn stamp(app: &App, front: &crate::front::Expanded, scope: &crate::rights::Scope, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
-    let (Some(first), Some(Ok(tree))) = (batches.first(), front.tree.as_deref()) else { return batches };
+    // (the front's tree, or the parse the statement's plan made of its text (`context::already`): none is made here)
+    let Some(parsed) = front.tree.clone().or_else(|| crate::context::already(&front.text)) else { return batches };
+    let (Some(first), Ok(tree)) = (batches.first(), parsed.as_ref()) else { return batches };
     let [stmt] = tree.as_slice() else { return batches };
     let schema = crate::pg_types::stamped(&app.lake, stmt, &front.text, scope, first.schema_ref()).await;
     if Arc::ptr_eq(&schema, first.schema_ref()) {

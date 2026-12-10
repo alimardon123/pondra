@@ -1325,6 +1325,11 @@ mod tests {
             let names = |v: &serde_json::Value, key: &str| -> Vec<String> { v["columns"].as_array().unwrap().iter().map(|c| c[key].as_str().unwrap().to_string()).collect() };
             let typed = body(asked(crate::statement::How::NONE, crate::answer::Takes::Format { format: Some("typed"), rows: Some(1) }).await).await;
             assert_eq!(names(&typed, "sql"), want, "?format=typed: {typed}");
+            // (a text no pass of the front's changes keeps no tree there: the plan's own parse of it is traced)
+            let plain_text = crate::routines::Request { sql: "SELECT coalesce(u, u) AS co, plain FROM held".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let typed_plain = body(crate::statement::run(&app, plain_text, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("typed"), rows: Some(1) }).await.unwrap().expect("an answer")).await;
+            assert_eq!(names(&typed_plain, "sql"), ["uuid", "text"], "a text the front leaves as it is: {typed_plain}");
             let agent = body(asked(crate::statement::How::NONE, crate::answer::Takes::Format { format: Some("agent"), rows: None }).await).await;
             assert_eq!(names(&agent, "type"), want, "?format=agent: {agent}");
             let rows = crate::statement::whole(Some(asked(crate::statement::How { types: true, ..crate::statement::How::NONE }, crate::answer::Takes::Rows).await)).await.unwrap().rows;
