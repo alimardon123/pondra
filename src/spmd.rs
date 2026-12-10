@@ -261,7 +261,7 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&
     if over.live < 2 {
         return Ok(None);
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, force, scope).await? else { return Ok(None) };
+    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, tree, force, scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
         return Ok(refused("every other member runs another release"));
@@ -351,8 +351,8 @@ struct Main {
 /// them) nor a history view's (each version's `__end_at` is the next version's, in any file).
 fn sliceable(m: &TableMeta) -> bool { m.key.is_empty() && m.history.is_none() }
 
-async fn sliced(lake: &Lake, nodes: usize, sql: &str, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
-    let Some(tables) = read(lake, sql).await? else { return Ok(refused("not a single query")) };
+async fn sliced(lake: &Lake, nodes: usize, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
+    let Some(tables) = read(lake, sql, tree).await? else { return Ok(refused("not a single query")) };
     if tables.iter().any(|t| crate::ext::local(lake, t)) {
         return Ok(refused("it reads files on this machine"));
     }
@@ -382,7 +382,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     if over.live < 2 {
         return Ok(refused("one node"));
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, forced(), scope).await? else { return Ok(None) };
+    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, None, forced(), scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
         return Ok(refused("every other member runs another release"));
@@ -522,7 +522,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
         return Ok(None);
     }
     let forced = forced();
-    let Some(Main { tables, main, .. }) = sliced(lake, over.live, sql, forced, scope).await? else { return Ok(None) };
+    let Some(Main { tables, main, .. }) = sliced(lake, over.live, sql, None, forced, scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
         return Ok(refused("every other member runs another release"));
@@ -633,8 +633,8 @@ pub async fn reads(lake: &Lake, tables: &[String], scope: &crate::rights::Scope)
 }
 
 /// What `sql` reads, in bytes (0 if it isn't one query).
-pub async fn reads_sql(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<u64> {
-    match read(lake, sql).await? {
+pub async fn reads_sql(lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>, scope: &crate::rights::Scope) -> Result<u64> {
+    match read(lake, sql, tree).await? {
         Some(tables) => reads(lake, &tables, scope).await,
         None => Ok(0),
     }
@@ -3423,9 +3423,14 @@ impl ExecutionPlan for ExchangeExec {
 // ---------------------------------------------------------------- SQL
 
 /// The tables of this lake a single query reads, by their names in it, through the stored views
-/// it reads too (whose tables every node's share must stand for as well).
-async fn read(lake: &Lake, sql: &str) -> Result<Option<Vec<String>>> {
-    let Some(named) = tables(sql) else { return Ok(None) };
+/// it reads too (whose tables every node's share must stand for as well). The parse handed down
+/// (`tree`), when there is one, gives the query's own tables; its text is parsed only without it.
+async fn read(lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>) -> Result<Option<Vec<String>>> {
+    let named = match tree.and_then(|p| (**p).as_ref().ok()) {
+        Some(stmts) => tables_of(stmts),
+        None => tables(sql),
+    };
+    let Some(named) = named else { return Ok(None) };
     let mut out = vec![];
     for (_, v) in crate::query::stored_views(lake, sql, false, &crate::auth::Principal::node().scope).await? { // (the node's own, as `shared`: names, never rows)
         out.extend(tables(&v).unwrap_or_default());
@@ -3438,10 +3443,16 @@ async fn read(lake: &Lake, sql: &str) -> Result<Option<Vec<String>>> {
 /// each, CTE names left out. None for anything that isn't one query. Whether the query can be
 /// split is not decided here but from its plan (`spread`), operator by operator.
 pub fn tables(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
-    let [Statement::Query(_)] = &stmts[..] else { return None };
-    let tables = named(&stmts);
+    tables_of(&stmts)
+}
+
+/// `tables` of a parse: None unless it is one query.
+fn tables_of(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Option<Vec<String>> {
+    use datafusion::sql::sqlparser::ast::Statement;
+    let [Statement::Query(_)] = stmts else { return None };
+    let tables = named(stmts);
     (!tables.is_empty()).then_some(tables)
 }
 
@@ -4074,6 +4085,29 @@ mod tests {
         let sent: Slice = serde_json::from_str(&serde_json::to_string(&slice(Some(own.clone())))?)?;
         assert!(sent.tree.is_none(), "a tree is never sent");
         assert_eq!(crate::context::scope(count(&lake, &sent, &scope)).await?, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A query's tables are read from the parse handed down with it, its text not parsed; a parse that failed, or none,
+    /// falls back to the text.
+    #[tokio::test]
+    async fn a_querys_tables_are_read_from_the_parse_handed_down() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-read-{}", uuid::Uuid::new_v4().simple()));
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        let sql = "SELECT * FROM a";
+        crate::context::scope(async {
+            assert_eq!(read(&lake, sql, None).await?, Some(vec!["a".to_string()]));
+            let other = Arc::new(crate::parsed::generic("SELECT * FROM b JOIN c ON true"));
+            assert_eq!(read(&lake, sql, Some(&other)).await?, Some(vec!["b".to_string(), "c".to_string()]), "the tables came from the tree");
+            let failed = Arc::new(crate::parsed::generic("SELECT * FROM"));
+            assert!(failed.is_err(), "a text that doesn't parse");
+            assert_eq!(read(&lake, sql, Some(&failed)).await?, Some(vec!["a".to_string()]), "a parse that failed: the text");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+        let insert = crate::parsed::generic("INSERT INTO t SELECT * FROM u").expect("a parse");
+        assert_eq!(tables_of(&insert), None, "not one query");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
