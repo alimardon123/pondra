@@ -123,7 +123,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.spelled",
             order: 7,
-            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar"],
+            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value"],
             marks: vec![&["%"]],
             run: Run::Parse(Parse {
                 claims: "spelled",
@@ -136,6 +136,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "ALTER TABLE t SET TBLPROPERTIES (write.delete.mode = 'merge-on-read', c = 2)",
                     "SELECT top.amount FROM t AS top",
                     "SELECT x, * NOT ILIKE 'a%' FROM t",
+                    "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                 ],
                 hook: Hook::Statement(respelled),
             }),
@@ -1143,6 +1144,10 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   written, matching anywhere in a name as DuckDB's does; NOT's as `COLUMNS(pondra_unlike('…'))`. Only a select item's
 ///   `*` (after SELECT, DISTINCT, ALL or a comma) before a string; one with ESCAPE is left for generic to refuse. A plain
 ///   `* ILIKE 'p'` (Snowflake's too) generic reads: `select_forms` takes it.
+/// - A column named `value` right after CASE or NOT in a call's parentheses (`sum(CASE value WHEN 3 THEN 1 END)`,
+///   `coalesce(NOT value IS NULL, false)`; `range()` and `generate_series()` name their column `value`): generic reads
+///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
+///   it is.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
 /// generic reads as its tokens stand is left as generic reads it (`Rest::generic_reads`), whatever the forms in it: that
@@ -1246,6 +1251,10 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                     edits.push(r.splice(i, lit + 1, vec![Piece::Text(call)]));
                 }
             }
+        }
+        // (`CASE value` and `NOT value`: the column, not a named argument's VALUE)
+        if (r.is(i, K::CASE) || r.is(i, K::NOT)) && r.is(i + 1, K::VALUE) {
+            edits.push(r.splice(i + 1, i + 2, vec![Piece::Text("\"value\"".into())]));
         }
         // (`top` as a name, not SQL Server's TOP n)
         if r.named(i, "top") {
