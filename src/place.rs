@@ -1,8 +1,8 @@
 //! Key-range placement (step 11, J7): which of a job's alike members works which of its keys. A job's key hash space is
 //! cut into `SLOTS` slots, a key's range, and each slot goes to the member that scores highest for it (rendezvous
 //! hashing over the job, the slot and the member's name). A member that joins takes about 1/n of the slots, each from
-//! the member that held it, and one that leaves hands on only its own: a change of members moves one share, where a
-//! modulo (`Members::runs_shard`) moves nearly every key.
+//! the member that held it, and one that leaves hands on only its own: a change of members moves one share, where the
+//! modulo that shards used (`runs_shard`) moved nearly every key.
 //!
 //! Every member deals the same from the same members: the scores are FNV and splitmix, the same in every build and on
 //! every machine, and a row's key hash is DataFusion's fixed-seed one (`create_hashes`), the same on every 64-bit
@@ -82,6 +82,20 @@ impl Ranges {
         rows.into_iter().map(|r| Ok(take_record_batch(batch, &UInt32Array::from(r))?)).collect()
     }
 }
+
+/// The member of `nodes` (the live members, as every member sees them: all of them, not only `alike`, which is relative to
+/// the asking member's release) that runs shard `s` of job `job`: the shard number is its key, dealt by range
+/// (`Ranges`). None with no member.
+pub fn shard_owner<'a>(job: &str, nodes: &'a [String], s: u32) -> Option<&'a str> {
+    let ranges = Ranges::of(job, nodes).ok()?;
+    let owner = &ranges.members()[ranges.owner_of(crate::text::fnv(&s.to_le_bytes())) as usize];
+    nodes.iter().find(|n| *n == owner).map(String::as_str)
+}
+
+/// Shard `s` of job `job` (a task's shard, a feed's partition) runs on this member: its owner by key range over the live
+/// members (`shard_owner`), so a join or a leave moves only about one share of a job's shards, where the modulo this
+/// replaced moved nearly all.
+pub fn runs_shard(members: &dyn crate::members::Members, job: &str, s: u32) -> bool { shard_owner(job, &members.nodes(), s).is_some_and(|n| n == members.me()) }
 
 /// Each row's key hash, its key the columns `keys`: the repartition's own hash, fixed, so every member agrees, and an
 /// exchange hashes a row once for both its member (`Ranges::owner_of`) and its partition there (the hash modulo the
@@ -193,5 +207,39 @@ mod tests {
         let whole = r.owners(&rows(0, 10_000), &[0, 1]).unwrap();
         let parts: Vec<u32> = (0..10).flat_map(|i| r.owners(&rows(i * 1000, 1000), &[0, 1]).unwrap()).collect();
         assert_eq!(whole, parts);
+    }
+
+    /// Every shard of a job has exactly one owner among the live members, and every member names the same one.
+    #[test]
+    fn a_shard_has_one_owner() {
+        let nodes: Vec<String> = ["10.0.0.1:7070", "10.0.0.2:7070", "10.0.0.3:7070"].map(String::from).to_vec();
+        let mut reversed = nodes.clone();
+        reversed.reverse();
+        let mut each = [0; 3];
+        for s in 0..64 {
+            let owner = shard_owner("task:t", &nodes, s).expect("an owner");
+            assert_eq!(Some(owner), shard_owner("task:t", &reversed, s), "the same owner in any order");
+            each[nodes.iter().position(|n| n == owner).unwrap()] += 1;
+        }
+        assert!(each.iter().all(|&n| n > 0), "every member runs some shards: {each:?}");
+        assert_eq!(shard_owner("task:t", &[], 0), None);
+    }
+
+    /// A fourth member takes about a quarter of a job's shards, each from the member that ran it; the rest stay where
+    /// they ran (a modulo moved about three quarters).
+    #[test]
+    fn a_fourth_node_moves_a_share() {
+        let three: Vec<String> = ["10.0.0.1:7070", "10.0.0.2:7070", "10.0.0.3:7070"].map(String::from).to_vec();
+        let mut four = three.clone();
+        four.push("10.0.0.4:7070".to_string());
+        let shards = 256;
+        let moved = (0..shards).filter(|&s| shard_owner("feed:v", &three, s) != shard_owner("feed:v", &four, s)).count();
+        let modulo = (0..shards as usize).filter(|&s| s % 3 != s % 4).count();
+        assert!(moved * 100 <= shards as usize * 35, "{moved} of {shards} shards moved");
+        assert!(moved < modulo, "{moved} moved, a modulo moves {modulo}");
+        for s in 0..shards {
+            let (before, after) = (shard_owner("feed:v", &three, s).unwrap(), shard_owner("feed:v", &four, s).unwrap());
+            assert!(before == after || after == "10.0.0.4:7070", "shard {s} moved from {before} to {after}, not to the new member");
+        }
     }
 }
