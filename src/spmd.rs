@@ -181,6 +181,11 @@ pub struct Shuffle {
     /// exchanges (`insert`, B1c). None: a query's.
     #[serde(default)]
     pub write: Option<Write>,
+    /// The job whose key ranges route its hash exchanges (step 11, J8): a row goes to the member that owns its key
+    /// (`place::Ranges` of the job over `nodes`), the same member every run while the members stay, and one share of the
+    /// keys moves when one joins or leaves. None: by the hash's modulo, a query's.
+    #[serde(default)]
+    pub placed: Option<String>,
 }
 
 /// A shuffled `INSERT`'s last step, as one member's part writes it (`Shuffle::write`): the table, and the row ids its rows
@@ -1134,7 +1139,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
         let cut = |t: &String, meta: &TableMeta| how == How::Sliced || t == main || size(meta).1 >= broadcast_bytes() || scheme.as_ref().is_some_and(|s| s.columns.contains_key(t));
         let big: Vec<(String, TableMeta)> = appends.into_iter().filter(|(t, m)| cut(t, m)).collect();
         let id = uuid::Uuid::new_v4().to_string();
-        let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false, write: writes[me].clone() });
+        let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false, write: writes[me].clone(), placed: None });
         let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze, tree: tree.cloned() }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
@@ -2814,7 +2819,7 @@ fn whole_keys<'a>(ctx: &'a SessionContext, p: Arc<dyn ExecutionPlan>, done: &'a 
         let new = replace_children_if_necessary(p.clone(), kids)?;
         let new = match new.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>() {
             Some(j) => match whole_keys_offered(ctx, j).await? {
-                Some(probe) => new.clone().with_new_children(vec![j.left().clone(), probe])?,
+                Some(probe) => new.clone().replace_children(vec![j.left().clone(), probe], datafusion::physical_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::ChildrenPropertiesMode::Recompute))?,
                 None => new,
             },
             None => new,
@@ -3089,7 +3094,8 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
                 let types = exprs.iter().map(|e| e.data_type(&top.schema())).collect::<datafusion::error::Result<Vec<_>>>();
                 types.map(|t| (t, job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size))
             }).transpose()?;
-            let (made, summary) = scatter(&top, stage_ctx(&job.ctx), &job.id, &tag, exprs, sh.nodes.len(), parts, x.own.then_some(sh.me), summed, &job.node).await?;
+            let placed = sh.placed.as_deref().map(|of| Placed::of(of, &sh.nodes)).transpose()?;
+            let (made, summary) = scatter(&top, stage_ctx(&job.ctx), &job.id, &tag, exprs, sh.nodes.len(), parts, x.own.then_some(sh.me), summed, &job.node, placed.as_ref()).await?;
             keys = summary.map(|mut k| k.sent()).transpose()?.flatten();
             made
         }
@@ -3230,8 +3236,8 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
 /// put the row in (`hash % parts`), so a receiving node needs no second pass and the operators
 /// above it find each key where they expect it. The partitions run at once, each filling buckets
 /// of its own; they are joined at the end in partition order, so a bucket's rows are always in
-/// the same order.
-async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>, job: &str, tag: &str, exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, nodes: usize, parts: usize, only: Option<usize>, summed: Option<(Vec<datafusion::arrow::datatypes::DataType>, usize)>, here: &NodeState) -> Result<(Vec<Vec<Spill>>, Option<crate::join_filters::Keys>)> {
+/// the same order. A placed shuffle's (`Shuffle::placed`) node is its key's owner instead, its partition the same.
+async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>, job: &str, tag: &str, exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, nodes: usize, parts: usize, only: Option<usize>, summed: Option<(Vec<datafusion::arrow::datatypes::DataType>, usize)>, here: &NodeState, placed: Option<&Placed>) -> Result<(Vec<Vec<Spill>>, Option<crate::join_filters::Keys>)> {
     use datafusion::physical_plan::repartition::BatchPartitioner;
     let (dir, n, metrics) = (crate::spill::dir(job, here)?, nodes * parts, &here.metrics);
     let runs = (0..plan.output_partitioning().partition_count()).map(|p| {
@@ -3239,18 +3245,26 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
         async move {
             let mut into = crate::spill::Buckets::new((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect(), format!("shuffle buckets {tag}-p{p}"), ctx.memory_pool());
             let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap).map(|k| k.with_members(nodes))).transpose()?, exprs.clone());
-            let (mut split, mut rows) = (BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)?, plan.execute(p, ctx)?);
+            let (mut split, mut rows) = (placed.is_none().then(|| BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)).transpose()?, plan.execute(p, ctx)?);
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
                 let (mut wrote, b) = (Ok(()), b?);
-                if let Some(keys) = keys.as_mut() {
-                    keys.add(&by.iter().map(|e| e.evaluate(&b)?.into_array(b.num_rows())).collect::<datafusion::error::Result<Vec<_>>>()?)?;
+                let columns = (keys.is_some() || placed.is_some()).then(|| by.iter().map(|e| e.evaluate(&b)?.into_array(b.num_rows())).collect::<datafusion::error::Result<Vec<_>>>()).transpose()?;
+                if let (Some(keys), Some(columns)) = (keys.as_mut(), &columns) {
+                    keys.add(columns)?;
                 }
-                split.partition(b, |i, b| {
+                let mut put = |i: usize, b: RecordBatch| {
                     if only.is_none_or(|me| i / parts == me) && wrote.is_ok() {
                         wrote = into.push(i, b); // (after a refusal nothing more is written, and the refusal is kept as it was: its SQLSTATE too)
                     }
-                    Ok(())
-                })?;
+                };
+                match (split.as_mut(), placed, columns) {
+                    (Some(split), ..) => split.partition(b, |i, b| {
+                        put(i, b);
+                        Ok(())
+                    })?,
+                    (None, Some(placed), Some(columns)) => placed.buckets(&b, &columns, parts)?.into_iter().for_each(|(i, b)| put(i, b)),
+                    _ => unreachable!("a placed shuffle's keys are worked out"),
+                }
                 wrote?;
             }
             Ok::<_, anyhow::Error>((into.into_inner(), keys))
@@ -3290,6 +3304,33 @@ fn skew(buckets: &[Vec<Spill>], metrics: &crate::metrics::Metrics) {
     let (Some(&worst), true) = (sizes.iter().max(), total > 0) else { return };
     let ratio = worst as f64 * sizes.len() as f64 / total as f64;
     metrics.skew.fetch_max((ratio * 100.0) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A placed shuffle's routing (`Shuffle::placed`): its job's key ranges over the shuffle's members, and where each of the
+/// ranges' members stands among them.
+struct Placed {
+    ranges: crate::place::Ranges,
+    at: Vec<usize>,
+    nodes: usize,
+}
+
+impl Placed {
+    fn of(job: &str, nodes: &[String]) -> Result<Placed> {
+        let ranges = crate::place::Ranges::of(job, nodes)?;
+        let at = ranges.members().iter().map(|m| nodes.iter().position(|n| n == m).expect("one of the nodes")).collect();
+        Ok(Placed { ranges, at, nodes: nodes.len() })
+    }
+
+    /// `b`'s rows by bucket, `keys` its key columns: bucket `node × parts + partition`, as `scatter` numbers them, the node
+    /// the key's owner and the partition the key's hash modulo `parts`, where DataFusion's own repartition puts it.
+    fn buckets(&self, b: &RecordBatch, keys: &[datafusion::arrow::array::ArrayRef], parts: usize) -> Result<Vec<(usize, RecordBatch)>> {
+        let mut rows: Vec<Vec<u32>> = vec![vec![]; self.nodes * parts];
+        for (row, h) in crate::place::hashes(keys)?.into_iter().enumerate() {
+            rows[self.at[self.ranges.owner_of(h) as usize] * parts + (h % parts as u64) as usize].push(row as u32);
+        }
+        let take = |r: Vec<u32>| datafusion::arrow::compute::take_record_batch(b, &datafusion::arrow::array::UInt32Array::from(r));
+        rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()).map(|(i, r)| Ok((i, take(r)?))).collect()
+    }
 }
 
 /// The shuffles right below `p` (not below another one).
@@ -3596,6 +3637,54 @@ mod tests {
     use super::*;
     use datafusion::prelude::SessionConfig;
 
+    /// A placed shuffle (`Shuffle::placed`, step 11 J8) sends each row to the member that owns its key in the job's key
+    /// ranges, whatever order its coordinator lists the members in, and into the partition there that DataFusion's own
+    /// repartition puts it in: what an unplaced one does by the hash's modulo, the operators above it find as they would.
+    #[tokio::test]
+    async fn a_placed_shuffle_sends_each_key_to_its_owner() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::repartition::BatchPartitioner;
+        let node = NodeState::unhosted();
+        let nodes: Vec<String> = ["c:1", "a:1", "b:1"].map(String::from).to_vec();
+        let rows = RecordBatch::try_from_iter([
+            ("k", Arc::new(Int64Array::from_iter((0..6000).map(|i| (i % 101 != 0).then_some(i)))) as ArrayRef),
+            ("s", Arc::new(StringArray::from_iter_values((0..6000).map(|i| format!("row {i}")))) as ArrayRef),
+        ])?;
+        let plan = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![rows.slice(0, 2500)], vec![rows.slice(2500, 3500)]], rows.schema(), None)?;
+        let keys: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> = vec![Arc::new(Column::new("k", 0))];
+        let job = format!("placed-{}", uuid::Uuid::new_v4().simple());
+        let (by_node, _) = scatter(&(plan as Arc<dyn ExecutionPlan>), SessionContext::new().task_ctx(), &job, "x0", keys.clone(), 3, 2, None, None, &node, Some(&Placed::of("v_orders", &nodes)?)).await?;
+        let ranges = crate::place::Ranges::of("v_orders", &nodes)?;
+        let read = |bucket: Spill| async move {
+            let mut frames = crate::spill::Frames::new(Box::pin(futures::StreamExt::map(bucket.framed(), |r| r.map(bytes::Bytes::from).map_err(anyhow::Error::from))));
+            let mut got = vec![];
+            while let Some(piece) = frames.next().await? {
+                got.extend(crate::log::decode(&piece)?);
+            }
+            Ok::<_, anyhow::Error>(got)
+        };
+        let mut seen = vec![0; 3];
+        for (at, buckets) in by_node.into_iter().enumerate() {
+            assert_eq!(buckets.len(), 2);
+            for (part, bucket) in buckets.into_iter().enumerate() {
+                for b in read(bucket).await? {
+                    let owners = ranges.owners(&b, &[0])?;
+                    assert!(owners.iter().all(|o| ranges.members()[*o as usize] == nodes[at]), "a row sent to {} that {:?} owns", nodes[at], owners);
+                    let mut there = BatchPartitioner::try_new(Partitioning::Hash(keys.clone(), 2), Default::default(), 0, 1)?;
+                    there.partition(b.clone(), |p, _| {
+                        assert_eq!(p, part, "a row in another partition than DataFusion's own repartition puts it in");
+                        Ok(())
+                    })?;
+                    seen[at] += b.num_rows();
+                }
+            }
+        }
+        assert_eq!(seen.iter().sum::<usize>(), 6000, "every row once: {seen:?}");
+        assert!(seen.iter().all(|n| (1500..2500).contains(n)), "each member about a third: {seen:?}");
+        Ok(())
+    }
+
     /// A spread write whose share failed, or whose shares wrote different columns, commits nothing: the files its other
     /// shares wrote are deleted, not left for the sweep a day later (12-02 audit L1). One that ends well keeps them all.
     #[tokio::test]
@@ -3867,7 +3956,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let path = dir.join("f.parquet");
-        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_size(1000).build();
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
         let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
         w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
         w.close()?;
@@ -3915,7 +4004,7 @@ mod tests {
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
         let id = uuid::Uuid::new_v4().to_string();
-        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None };
+        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None, placed: None };
         let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, tree: None };
         let job = Job::open(&lake, &slice(&sh), &scope).await?.context("a job")?;
         let n = job.exchanges.len();
@@ -4007,7 +4096,7 @@ mod tests {
         crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
-        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: vec![], stands_in: false, write: None };
+        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: vec![], stands_in: false, write: None, placed: None };
         let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, tree: None };
         let sh = shuffle(uuid::Uuid::new_v4().to_string());
         open_early(&lake, &slice(&sh), &scope).await?;

@@ -43,13 +43,36 @@ pub struct NodeRule {
     pub extension: &'static str,
 }
 
-/// An aggregate that adds up: a view's table keeps its partial rows as they come (`views::merges`, `finish::split`). One
-/// with no entry needs every row of its group: kept by key. (How its partial column merges comes with the piece that
-/// makes `merges` and `finish::Parts::of` read this table.)
+/// An aggregate that adds up: a view's table keeps its partial rows as they come, as `kept` says (`views::merges` merges
+/// its column, `finish::split` reads its answer from it). One with no entry needs every row of its group: kept by key.
 pub struct AggregateRule {
-    pub name: &'static str,
+    /// Its names: the first is the one a message gives, the others SQL's other names for it.
+    pub names: &'static [&'static str],
+    pub kept: Partial,
     /// The extension that adds it.
     pub extension: &'static str,
+}
+
+/// How a view's table keeps an aggregate (`AggregateRule::kept`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Partial {
+    /// Its own column, merged as `finish::merged` merges this kind: count, sum, min and max.
+    Merged(&'static str),
+    /// Another aggregate's column: bool_and keeps min's, bool_or max's.
+    As(&'static str),
+    /// An average: the query's own state (`fvar::MEAN_PARTS`), or a sum and a count.
+    Average,
+    /// A variance, of a sample or of the population (`pop`), or its square root (`root`): the query's own state
+    /// (`fvar::VAR_PARTS`), or its moments (`finish::MOMENTS`).
+    Spread { pop: bool, root: bool },
+    /// A state a split writes, merged as itself under its own name: no query names it.
+    State,
+}
+
+impl Partial {
+    /// Kept in counts, sums, mins and maxes only (`finish::split` with no parts): what a whole-table rule's running
+    /// total keeps (`rules::whole`; a variance's moments aren't among them).
+    pub fn totals(self) -> bool { matches!(self, Partial::Merged(_) | Partial::As(_) | Partial::Average) }
 }
 
 /// The registry's section of change rules: each node kind's rule once, each aggregate that adds up once. An extension
@@ -73,11 +96,11 @@ impl Section for ChangeRules {
             }
         }
         for (i, a) in self.aggregates.iter().enumerate() {
-            if let Some(o) = self.aggregates[..i].iter().find(|o| o.name == a.name) {
-                return Err(format!("{}() has two rules ({} and {})", a.name, o.extension, a.extension));
+            if let Some((o, name)) = self.aggregates[..i].iter().find_map(|o| Some((o, *a.names.iter().find(|n| o.names.contains(n))?))) {
+                return Err(format!("{name}() has two rules ({} and {})", o.extension, a.extension));
             }
             if a.extension != "engine" {
-                return Err(format!("{}() from {}: a view's table can't merge an extension's aggregate yet (views::merges and finish::split keep their own lists)", a.name, a.extension));
+                return Err(format!("{}() from {}: a view's table can't merge an extension's aggregate yet (the engine proves how its partial rows add up)", a.names[0], a.extension));
             }
         }
         Ok(())
@@ -85,14 +108,30 @@ impl Section for ChangeRules {
 }
 
 impl ChangeRules {
+    /// The registry's change rules: the one table every reader of an aggregate's rule reads.
+    pub fn get() -> &'static ChangeRules { crate::registry::get().section::<ChangeRules>() }
     /// One more node kind's rule.
     pub fn add_node(&mut self, n: &'static NodeRule) { self.nodes.push(n) }
     /// One more aggregate that adds up.
     pub fn add_aggregate(&mut self, a: &'static AggregateRule) { self.aggregates.push(a) }
     /// The rule of nodes of `kind`.
     pub fn node(&self, kind: &str) -> Option<&'static NodeRule> { self.nodes.iter().copied().find(|n| n.kind == kind) }
-    /// Aggregate `name`'s entry, if it adds up.
-    pub fn aggregate(&self, name: &str) -> Option<&'static AggregateRule> { self.aggregates.iter().copied().find(|a| a.name == name) }
+    /// Aggregate `name`'s entry (by any of its names, in lower case), if it adds up.
+    pub fn aggregate(&self, name: &str) -> Option<&'static AggregateRule> { self.aggregates.iter().copied().find(|a| a.names.contains(&name)) }
+
+    /// The aggregates a view keeps as rows arrive, by their first names, as a message lists them: "count, sum, … and bool_or".
+    pub fn kept(&self) -> String { self.listed(|k| k != Partial::State) }
+    /// Those a whole-table rule's running total keeps (`Partial::totals`), as a message lists them.
+    pub fn totals(&self) -> String { self.listed(Partial::totals) }
+
+    fn listed(&self, which: fn(Partial) -> bool) -> String {
+        let names: Vec<&str> = self.aggregates.iter().filter(|a| which(a.kept)).map(|a| a.names[0]).collect();
+        match names.split_last() {
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    }
 
     /// The first of an aggregate node's aggregates that needs every row of its group, in a node's `why` words
     /// ("median() needs every row of a group"): one with DISTINCT or an ORDER BY, or with no entry here.
@@ -142,29 +181,29 @@ static NODES: &[NodeRule] = &[
     NodeRule { kind: "other", rule: Rule::Whole, words: "a statement", extension: "engine" }, // (a node a SELECT never plans: DML, DDL, EXPLAIN)
 ];
 
-/// The aggregates a view's table keeps as rows arrive (`views::merges`, `finish::split`).
+/// The aggregates a view's table keeps as rows arrive, each once, with every name SQL has for it: the one list
+/// `views::merges`, `finish::split` and a plan's rules read.
 static AGGREGATES: &[AggregateRule] = &[
-    AggregateRule { name: "count", extension: "engine" },
-    AggregateRule { name: "sum", extension: "engine" },
-    AggregateRule { name: "min", extension: "engine" },
-    AggregateRule { name: "max", extension: "engine" },
-    AggregateRule { name: "avg", extension: "engine" },
-    AggregateRule { name: "stddev", extension: "engine" },
-    AggregateRule { name: "stddev_pop", extension: "engine" },
-    AggregateRule { name: "var", extension: "engine" },
-    AggregateRule { name: "var_pop", extension: "engine" },
-    AggregateRule { name: "variance", extension: "engine" },
-    AggregateRule { name: "bool_and", extension: "engine" },
-    AggregateRule { name: "bool_or", extension: "engine" },
-    AggregateRule { name: crate::finish::MOMENTS, extension: "engine" },
-    AggregateRule { name: crate::fvar::MEAN_PARTS, extension: "engine" },
-    AggregateRule { name: crate::fvar::VAR_PARTS, extension: "engine" },
+    AggregateRule { names: &["count"], kept: Partial::Merged("count"), extension: "engine" },
+    AggregateRule { names: &["sum"], kept: Partial::Merged("sum"), extension: "engine" },
+    AggregateRule { names: &["avg", "mean"], kept: Partial::Average, extension: "engine" },
+    AggregateRule { names: &["min"], kept: Partial::Merged("min"), extension: "engine" },
+    AggregateRule { names: &["max"], kept: Partial::Merged("max"), extension: "engine" },
+    AggregateRule { names: &["stddev", "stddev_samp", "std"], kept: Partial::Spread { pop: false, root: true }, extension: "engine" },
+    AggregateRule { names: &["stddev_pop"], kept: Partial::Spread { pop: true, root: true }, extension: "engine" },
+    AggregateRule { names: &["variance", "var", "var_samp", "var_sample"], kept: Partial::Spread { pop: false, root: false }, extension: "engine" },
+    AggregateRule { names: &["var_pop", "var_population"], kept: Partial::Spread { pop: true, root: false }, extension: "engine" },
+    AggregateRule { names: &["bool_and"], kept: Partial::As("min"), extension: "engine" },
+    AggregateRule { names: &["bool_or"], kept: Partial::As("max"), extension: "engine" },
+    AggregateRule { names: &[crate::finish::MOMENTS], kept: Partial::State, extension: "engine" },
+    AggregateRule { names: &[crate::fvar::MEAN_PARTS], kept: Partial::State, extension: "engine" },
+    AggregateRule { names: &[crate::fvar::VAR_PARTS], kept: Partial::State, extension: "engine" },
 ];
 
 /// Each node of `plan`, top down, subqueries included (`apply_with_subqueries`, as `across` walks), with its rule; `of`
 /// is the view's source, which `Node::reads` marks.
 fn walk(plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
-    let rules = crate::registry::get().section::<ChangeRules>();
+    let rules = ChangeRules::get();
     let mut nodes = vec![];
     let _ = plan.apply_with_subqueries(|n| {
         nodes.push(ruled(n, rules, of));
@@ -453,6 +492,12 @@ fn chosen(plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &[Node
             };
         }
     }
+    // (a function whose answer changes as time passes, where it decides which rows are in or what they count: what each
+    // write's rows said when they came no longer holds; run whole, on a timer (`rerun::create`'s `Full::timed`))
+    if let Some(f) = crate::rerun::deciding(kept) {
+        let what = format!("{f}() answers otherwise as time passes");
+        return whole(what.clone(), Step::Across, what);
+    }
     (if merge.is_empty() { Rule::OnChange } else { Rule::AddsUp }, None, None, None)
 }
 
@@ -503,7 +548,7 @@ pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
 /// out with NULLs: a LEFT JOIN's right, a RIGHT JOIN's left, either of a FULL JOIN's), None when no join does (F2).
 pub(crate) fn null_side(plan: &LogicalPlan, table: &str) -> Option<&'static str> {
     use datafusion::common::tree_node::TreeNode;
-    let rules = crate::registry::get().section::<ChangeRules>();
+    let rules = ChangeRules::get();
     let mut words = None;
     let _ = plan.apply(|n| {
         if let LogicalPlan::Join(j) = n {
@@ -725,10 +770,29 @@ mod tests {
         Ok(())
     }
 
+    /// One table (audit 12-09 L1): every name of every aggregate it keeps is split by `finish::split` (or kept as itself:
+    /// count, sum, min and max), and a message lists each aggregate once, by its first name.
+    #[test]
+    fn every_kept_aggregate_is_split_or_kept_as_itself() {
+        let all: std::collections::HashSet<String> = AGGREGATES.iter().flat_map(|a| a.names.iter().map(|n| n.to_string())).collect();
+        for a in AGGREGATES.iter().filter(|a| a.kept != Partial::State) {
+            for name in a.names {
+                for parts in [true, false] {
+                    let split = crate::finish::split(&format!("SELECT k, {name}(x) AS v FROM t GROUP BY k"), &["k".into(), "v".into()], &all, parts).expect("a split");
+                    assert_eq!(split.is_none(), matches!(a.kept, Partial::Merged(_)), "{name}");
+                }
+            }
+        }
+        let rules = ChangeRules::get();
+        assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and and bool_or");
+        assert_eq!(rules.totals(), "count, sum, avg, min, max, bool_and and bool_or");
+        assert!(rules.aggregate("var_samp").is_some() && rules.aggregate("median").is_none());
+    }
+
     #[test]
     fn an_extensions_aggregate_is_refused() {
         let mut rules = ChangeRules::default();
-        rules.add_aggregate(&AggregateRule { name: "x", extension: "ext" });
+        rules.add_aggregate(&AggregateRule { names: &["x"], kept: Partial::Merged("sum"), extension: "ext" });
         let err = rules.check(&Registry::build(&[])).unwrap_err();
         assert!(err.starts_with("x() from ext: a view's table can't merge an extension's aggregate yet"), "{err}");
     }
@@ -828,6 +892,9 @@ mod tests {
             ("by_total", "SELECT region, buyer, total, sum(n) AS n FROM gold GROUP BY region, buyer, total", "full", w("gold is a GROUP BY view")),
             ("h2", "SELECT id, city FROM customers_history WHERE __end_at IS NULL", "full", w("customers_history is a history view, whose __start_at and __end_at are worked out as it is read")),
             ("stamped", "SELECT id, now() AS seen FROM o", "incremental", None),
+            ("recent_rows", "SELECT id, amount FROM o WHERE ts > now() - INTERVAL '1 day'", "full", w("now() answers otherwise as time passes")),
+            ("recent_counts", "SELECT g, count(*) AS n FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("now() answers otherwise as time passes")),
+            ("recent_flags", "SELECT g, sum(CASE WHEN ts > now() - INTERVAL '1 day' THEN 1 ELSE 0 END) AS n FROM o GROUP BY g", "full", w("now() answers otherwise as time passes")),
             // each other branch of made's tree
             ("ranked", "SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", "full", k("ORDER BY or LIMIT over orders looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),
