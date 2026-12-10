@@ -107,9 +107,9 @@ export function grid(r, o = {}) {
     scales = cols.map(c => { const s = +((c.type || '').match(/^Decimal\d*\(\d+,\s*(\d+)\)/)?.[1] ?? NaN); return Number.isNaN(s) ? null : s; });
     json = cols.map((c, i) => isJson(c, all, i));
     heads = cols.map((c, i) => h('th', { class: nums[i] ? 'num' : null, 'data-c': i, scope: 'col' },
-      h('span', { class: 'hd' }, typeMark(c.type), h('span', { class: 'hn' }, c.name), h('button', { class: 'hf', tabindex: '-1', hidden: true, title: 'It is filtered: change its filter', 'aria-label': `${c.name}'s filter`, html: svg('filter', 12) }),
+      h('span', { class: 'hd' }, typeMark(c), h('span', { class: 'hn' }, c.name), h('button', { class: 'hf', tabindex: '-1', hidden: true, title: 'It is filtered: change its filter', 'aria-label': `${c.name}'s filter`, html: svg('filter', 12) }),
         h('button', { class: 'srt', tabindex: '-1', title: 'Sort by it (again: the other way)', 'aria-label': `Sort by ${c.name}`, html: svg('sort', 13) })),
-      h('small', {}, sqlType(c.type)), h('span', { class: 'rz', 'aria-hidden': 'true', title: 'Drag: its width. Double-click: to fit' })));
+      h('small', {}, sqlType(c)), h('span', { class: 'rz', 'aria-hidden': 'true', title: 'Drag: its width. Double-click: to fit' })));
     head.replaceChildren(corner, ...heads);
     if (virtual || table.classList.contains('sized')) widths();
   }
@@ -407,7 +407,7 @@ export function grid(r, o = {}) {
     let s = shown(v, times[c], scales[c]) ?? '';
     if (json[c]) { try { s = JSON.stringify(typeof v === 'string' ? JSON.parse(v) : v, null, 2); } catch { /* (as it is) */ } }
     const lines = s.slice(0, 6000).split('\n'), cut = lines.length > 24 || s.length > 6000;
-    return [h('div', { class: 'th' }, h('b', {}, cols[c].name), sqlType(cols[c].type)),
+    return [h('div', { class: 'th' }, h('b', {}, cols[c].name), sqlType(cols[c])),
       h('pre', { class: json[c] ? 'jv' : null, html: (json[c] ? jsonHtml : esc)(lines.slice(0, 24).join('\n')) }), cut ? h('div', { class: 'tk' }, 'More than this: copy the cell (Ctrl C) for all of it') : null];
   }
   box.addEventListener('mousemove', e => { px = e.clientX; py = e.clientY; }, { passive: true });
@@ -417,8 +417,8 @@ export function grid(r, o = {}) {
     if (!th.offsetParent) return; // (its grid went from view meanwhile: another tab)
     const s = summarize(all.map(row => row[c]), cols[c].type), el = cardEl();
     const v = x => { const s2 = typeof x === 'object' ? JSON.stringify(x) : String(x); return s2.length > 24 ? s2.slice(0, 23) + '…' : s2; };
-    const range1 = s.min != null ? `${v(s.min)} … ${v(s.max)}` : null, t = sqlType(cols[c].type), arrow = (cols[c].type || '').toUpperCase() === t ? null : cols[c].type;
-    el.replaceChildren(h('div', { class: 'cd-h' }, typeMark(cols[c].type), h('b', {}, cols[c].name), h('span', { class: 'chip', title: arrow || '' }, t)),
+    const range1 = s.min != null ? `${v(s.min)} … ${v(s.max)}` : null, t = sqlType(cols[c]);
+    el.replaceChildren(h('div', { class: 'cd-h' }, typeMark(t), h('b', {}, cols[c].name), h('span', { class: 'chip', title: cols[c].type }, t)),
       h('div', { class: 'cd-f' }, [range1, `${count(s.distinct)} distinct`, s.nulls ? `${count(s.nulls)} null` : 'no nulls'].filter(Boolean).map(x => h('span', {}, x))));
     el.hidden = false;
     // (above the pointer, where it hides no rows; below it only when there is no room above)

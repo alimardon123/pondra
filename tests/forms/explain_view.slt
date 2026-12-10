@@ -10,6 +10,9 @@ EXPLAIN CREATE MATERIALIZED VIEW ev_most AS SELECT region, max(amount) AS most F
 ----
 kept from each change: a write's rows are worked into it in the write's own commit
 key region: one row each, most (max) combined as they are read
+node projection: row by row; per changed row, that row alone
+node aggregate: adds up; per changed row, one merge into its group's row
+node scan of its source: row by row; per changed row, that row alone
 changes an UPDATE or DELETE of ev_orders: the groups it touches are worked out again in its own commit
 
 query I
@@ -25,6 +28,13 @@ EXPLAIN CREATE MATERIALIZED VIEW ev_teams AS SELECT r.team, max(o.amount) AS mos
 ----
 kept from each change: a write's rows are worked into it in the write's own commit
 key team: one row each, most (max) combined as they are read
+node projection: row by row; per changed row, that row alone
+node aggregate: adds up; per changed row, one merge into its group's row
+node inner join: the join rule; per changed row, the other side's rows it matches
+node alias: row by row; per changed row, that row alone
+node scan of its source: row by row; per changed row, that row alone
+node alias: row by row; per changed row, that row alone
+node scan of another table: row by row; per changed row, that row alone
 changes an UPDATE or DELETE of ev_orders: the groups it touches are worked out again in its own commit
 changes a write to ev_regions: the groups it touches are worked out again in its own commit
 
@@ -43,4 +53,7 @@ EXPLAIN CREATE MATERIALIZED VIEW ev_meant AS SELECT region AS region WITH (label
 ----
 kept from each change: a write's rows are worked into it in the write's own commit
 key region: one row each, total (sum) combined as they are read
+node projection: row by row; per changed row, that row alone
+node aggregate: adds up; per changed row, one merge into its group's row
+node scan of its source: row by row; per changed row, that row alone
 changes an UPDATE or DELETE of ev_orders: the groups it touches are worked out again in its own commit
