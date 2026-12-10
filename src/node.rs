@@ -2400,6 +2400,65 @@ mod tests {
         .await
     }
 
+    /// A keyed load's lookup of more keys than are read one by one (`txn::replaced_by`: the keys as one set, `txn::KeysIn`)
+    /// finds what `IN` finds: the row the table keeps of each key, through the fold of its log and its files (a key replaced,
+    /// one deleted, one never held), for keys of another type than the column's (cast as `IN` casts them) and text keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_loads_lookup_of_many_keys_finds_what_in_finds() {
+        use datafusion::arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
+        use std::sync::Arc;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE ki (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT)",
+                "INSERT INTO ki SELECT value AS id, 'a' AS g, value AS v FROM range(0, 60)",
+                "INSERT INTO ki SELECT value AS id, 'b' AS g, value * 10 AS v FROM range(20, 40) ON CONFLICT (id) DO UPDATE SET g = excluded.g, v = excluded.v",
+                "DELETE FROM ki WHERE id % 7 = 0",
+                "CREATE TABLE ks (name VARCHAR PRIMARY KEY, v BIGINT)",
+                "INSERT INTO ks SELECT concat('k', CAST(value AS VARCHAR)) AS name, value AS v FROM range(0, 40)",
+                "UPDATE ks SET v = -v WHERE v % 3 = 0",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let found = |t: &'static str, cols: &'static [&'static str], keys: ArrayRef| {
+                let app = app.clone();
+                async move {
+                    let meta = app.lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap();
+                    assert!(keys.len() > crate::constraints::LOOKUPS, "more keys than are read one by one");
+                    let probe = RecordBatch::try_from_iter([(cols[0], keys)]).unwrap();
+                    let got = crate::txn::replaced_by(&app.lake, t, &meta.logical_ref(), &probe, app.lake.visible()).await.unwrap();
+                    let shown = |b: &RecordBatch, i| cols.iter().map(|c| datafusion::arrow::util::display::array_value_to_string(b.column_by_name(c).unwrap(), i).unwrap()).collect::<Vec<_>>().join(" ");
+                    let mut rows: Vec<String> = got.iter().flat_map(|b| (0..b.num_rows()).map(move |i| shown(b, i))).collect();
+                    rows.sort();
+                    rows
+                }
+            };
+            let want = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let mut rows: Vec<String> = run_sql(&app, &node, &sql).await.unwrap().lines().map(str::to_string).collect();
+                    rows.sort();
+                    rows
+                }
+            };
+            let ids: Vec<i32> = (0..90).step_by(2).collect();
+            let got = found("ki", &["id", "g", "v"], Arc::new(Int32Array::from(ids.clone()))).await;
+            let listed = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            assert_eq!(got, want(format!("SELECT id, g, v FROM ki WHERE id IN ({listed})")).await);
+            assert_eq!(got.len(), 25, "30 held, 5 of them deleted: {got:?}");
+            assert!(got.contains(&"20 b 200".to_string()) && got.contains(&"2 a 2".to_string()), "{got:?}");
+            let names: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
+            let got = found("ks", &["name", "v"], Arc::new(StringArray::from(names.clone()))).await;
+            let listed = names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+            assert_eq!(got, want(format!("SELECT name, v FROM ks WHERE name IN ({listed})")).await);
+            assert_eq!(got.len(), 40);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A view's answer on `app`, as its own query gives it, pretty-printed (`same` compares them).
     async fn answer(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> String {
         let front = crate::routines::expand_front(&app.lake, sql, &node.scope).await.unwrap();
