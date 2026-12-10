@@ -18,7 +18,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ScalarUDF, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, VisitorMut};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -427,11 +427,16 @@ async fn log_rows(lake: &Lake, metas: &[(String, TableMeta)]) -> Result<BTreeMap
 }
 
 /// A table's columns as Postgres's catalog shows them: name, type, NOT NULL and the default it shows. A keyed table's
-/// `_deleted` is left out, as `SELECT *` leaves it out. A lake table's and a temporary table's alike.
-fn table_columns(l: &TableMeta) -> Vec<(String, DataType, bool, Option<String>)> {
+/// `_deleted` is left out, as `SELECT *` leaves it out. A lake table's and a temporary table's alike. `read`: the types this
+/// listing has read, by their text, so each is parsed once a listing (a lake of 1,000 tables of 20 columns names a few types
+/// 20,000 times, and Arrow parsed each from its text).
+fn table_columns(l: &TableMeta, read: &mut HashMap<String, DataType>) -> Vec<(String, DataType, bool, Option<String>)> {
     let shown = |c: &String| c != "_deleted" || l.key.is_empty(); // (as `SELECT *` shows it)
     l.list().columns.iter().filter(|c| shown(&c.name)).map(|c| {
-        let t = crate::answer::dtype(&c.dtype).unwrap_or(DataType::Utf8);
+        let t = match read.get(&c.dtype) {
+            Some(t) => t.clone(),
+            None => read.entry(c.dtype.clone()).or_insert_with(|| crate::answer::dtype(&c.dtype).unwrap_or(DataType::Utf8)).clone(),
+        };
         // (an identity column's default is its sequence: Postgres keeps no default for it in its catalog)
         let default = c.default.as_ref().filter(|_| c.identity.is_none()).map(|d| shown_default(d, &t));
         (c.name.clone(), t, c.not_null, default)
@@ -476,6 +481,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     }
     let logged = if counts { log_rows(lake, &metas).await? } else { BTreeMap::new() };
     crate::query::mark("catalog's records read");
+    let mut read = HashMap::new(); // (the types read: `table_columns`)
     for (k, m) in metas {
         let name = &k[2..];
         if crate::sys::hidden(name) {
@@ -483,7 +489,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         }
         let (schema, table) = crate::text::split(name);
         let l = m.described(); // (a view that finishes its answers: those columns)
-        let cols = table_columns(&l);
+        let cols = table_columns(&l, &mut read);
         let (rows, bytes) = m.files.iter().fold((0, 0), |(r, b), f| (r + f.rows, b + f.bytes));
         let sealed = m.sealed.clone().unwrap_or_default();
         let kind = if mvs.contains_key(name) { 'm' } else { 'r' };
@@ -581,7 +587,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let (temp_tables, temp_views) = crate::temp::listed();
     for (name, meta) in temp_tables {
         // (a temporary table is shown as a lake table is: its key, NOT NULL, defaults and checks)
-        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', columns: table_columns(&meta), key: meta.key.clone(), sql: None, identity: Default::default(), constraints: vec![], checks: meta.checks.clone(), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', columns: table_columns(&meta, &mut read), key: meta.key.clone(), sql: None, identity: Default::default(), constraints: vec![], checks: meta.checks.clone(), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
     }
     for (name, sql) in temp_views {
         rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'v', columns: vec![], key: vec![], sql: Some(sql), identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
