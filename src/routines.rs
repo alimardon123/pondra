@@ -968,7 +968,7 @@ fn show_defined(sql: &str) -> Option<String> {
 /// `information_schema.schemata`, `secrets()`, `pondra.users` and `pondra.grants`, as Snowflake has them. (`SHOW FUNCTIONS` is every function a query may call,
 /// as DataFusion lists them: its own, and the Python ones.) `SHOW TABLES` answers as DuckDB does: the current schema's
 /// tables and views by name, and the session's temporary ones; `SHOW ALL TABLES` every schema's, with their columns and
-/// types (`pondra.tables`, `information_schema.columns`).
+/// types by their one names (`pondra.tables`, `pondra.parts`: step 8 D2b).
 pub(crate) fn show(sql: &str) -> Option<String> {
     // (SHOW, and DESCRIBE / DESC SHARE: the only words the regexes below can start with; any other statement skips them.)
     if !matches!(crate::text::head(sql).as_str(), "show" | "describe" | "desc") {
@@ -977,7 +977,7 @@ pub(crate) fn show(sql: &str) -> Option<String> {
     static TABLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(all\s+)?tables\s*;?\s*$").expect("a regex"));
     if let Some(m) = TABLES.captures(sql) {
         return Some(match m.get(1) {
-            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
+            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.name ORDER BY c.position) AS column_names, array_agg(c.type ORDER BY c.position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN pondra.parts c ON c.position IS NOT NULL AND c.lake = t.lake AND c.schema = t.schema AND c.object = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
             None => {
                 // (and the session's temporary tables and views, as DuckDB lists them: `temp.rs`)
                 let (tables, views) = crate::temp::listed();
@@ -2227,7 +2227,7 @@ mod tests {
     #[test]
     fn show_tables_answers_as_duckdb() {
         assert_eq!(show("SHOW TABLES").unwrap(), "SELECT name FROM pondra.tables WHERE lake = current_database() AND schema = current_schema() ORDER BY name");
-        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
+        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.name ORDER BY c.position) AS column_names, array_agg(c.type ORDER BY c.position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN pondra.parts c ON c.position IS NOT NULL AND c.lake = t.lake AND c.schema = t.schema AND c.object = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
         assert_eq!(show("SHOW TABLES LIKE 'a%'"), None);
     }
 }

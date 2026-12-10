@@ -343,7 +343,7 @@ mod tests {
 
     fn part(object: &str, kind: &'static str, name: &str, ty: Option<&str>, definition: Option<&str>) -> PartRow {
         PartRow {
-            kind, lake: "lake".into(), schema: Some("shop".into()), object: object.into(), object_kind: "table", name: name.into(),
+            kind, lake: "lake".into(), schema: Some("shop".into()), object: object.into(), object_kind: "table", name: name.into(), position: None,
             ty: ty.map(String::from), comment: None, definition: definition.map(String::from), about: None,
         }
     }

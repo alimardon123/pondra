@@ -59,11 +59,13 @@ pub async fn speaking_as<F: std::future::Future>(user: &str, rewritten: bool, f:
 /// `information_schema` over HTTP.)
 pub fn asked(sql: &str) -> bool { (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql)) || names_catalog(sql) }
 
-/// `pg_catalog.` before a name, or one of `CATALOG`'s tables right after FROM or JOIN.
+/// `pg_catalog.` before a name, one of `CATALOG`'s tables right after FROM or JOIN, or `information_schema.` before one of
+/// Postgres's tables of it but `routines` (`swapped`): the SQL door's `information_schema` is the Postgres door's (step 8, D2b).
 fn names_catalog(sql: &str) -> bool {
     static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let names = CATALOG.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("|");
-        regex::Regex::new(&format!(r"(?i)\bpg_catalog\s*\.\s*\w|\b(?:from|join)\s+(?:{names})\b")).expect("a regex")
+        let info = swapped().collect::<Vec<_>>().join("|");
+        regex::Regex::new(&format!(r#"(?i)\bpg_catalog\s*\.\s*\w|\b(?:from|join)\s+(?:{names})\b|\binformation_schema"?\s*\.\s*"?(?:{info})\b"#)).expect("a regex")
     });
     if !NAMES.is_match(sql) {
         return false; // (most queries: no tokens made)
@@ -73,9 +75,15 @@ fn names_catalog(sql: &str) -> bool {
     let Some(tokens) = crate::text::tokens(sql) else { return true };
     let t = tokens.solid_refs();
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
+    let named = |t: &Token, w: &str| word(t, w) || matches!(t, Token::Word(x) if x.value == w); // (`"information_schema"."tables"` too)
     t.windows(3).any(|w| word(w[0], "pg_catalog") && *w[1] == Token::Period && matches!(w[2], Token::Word(_)))
         || t.windows(2).any(|w| (word(w[0], "from") || word(w[0], "join")) && CATALOG.iter().any(|(n, _)| word(w[1], n)))
+        || t.windows(3).any(|w| named(w[0], "information_schema") && *w[1] == Token::Period && swapped().any(|n| named(w[2], n)))
 }
+
+/// The tables of `information_schema` the SQL door reads as the Postgres door does: Postgres's, but `routines`, which stays
+/// DataFusion's with `parameters` (its functions and their arguments; one source for routines is a later piece).
+fn swapped() -> impl Iterator<Item = &'static str> { INFO_TABLES.iter().copied().filter(|t| *t != "routines") }
 
 /// A query over Postgres's catalog, as the Postgres port answers it: the catalog's tables and functions in
 /// its session, `user` as `current_user`, and over tables that are always empty, no rows with the columns
@@ -2187,10 +2195,14 @@ mod tests {
 
     #[test]
     fn a_query_naming_the_catalog_reads_it_over_any_request() {
-        for sql in ["SELECT tablename FROM pg_catalog.pg_tables", "select relname from PG_CLASS c join pg_namespace n on n.oid = c.relnamespace", "SELECT * FROM pg_catalog . pg_type"] {
+        // (and information_schema's tables but routines: the SQL door's is the Postgres door's, step 8 D2b)
+        for sql in ["SELECT tablename FROM pg_catalog.pg_tables", "select relname from PG_CLASS c join pg_namespace n on n.oid = c.relnamespace", "SELECT * FROM pg_catalog . pg_type",
+            "SELECT * FROM information_schema.tables", "select count(*) from INFORMATION_SCHEMA.Columns", "SELECT * FROM \"information_schema\".\"views\"",
+            "SELECT * FROM lake.information_schema.schemata", "SELECT * FROM t, (SELECT count(*) AS n FROM information_schema.table_constraints) c"] {
             assert!(names_catalog(sql), "{sql}");
         }
-        for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'"] {
+        for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'", "SELECT * FROM information_schema.routines",
+            "SELECT * FROM information_schema.df_settings", "SELECT 'information_schema.tables'", "SELECT * FROM \"INFORMATION_SCHEMA\".tables", "SELECT tables FROM information_schema_x.tables"] {
             assert!(!names_catalog(sql), "{sql}");
         }
     }

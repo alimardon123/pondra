@@ -436,9 +436,13 @@ def questions(v):
     kind = ", table_type" if since(v, "0.26.0") else ""  # (before 0.26 a table was a VIEW there: invariant 132)
     # (`__versions` left out: a release before 12-01 left that name, which a history view's versions were read under, in
     # the catalog once one was read; this build takes it away once the view is planned, `views::history_view`)
-    shown = "table_schema NOT IN ('information_schema', 'pg_catalog') AND table_name <> '__versions'"
+    # (and an attached lake once, by its own name: an older build listed its tables again as a schema of this lake, which
+    # this build's, Postgres's, doesn't, step 8 D2b)
+    shown = ("table_schema NOT IN ('information_schema', 'pg_catalog') AND table_name <> '__versions'"
+             " AND table_schema NOT IN (SELECT catalog_name FROM information_schema.schemata)")
     qs["tables"] = f"SELECT table_schema, table_name{kind} FROM information_schema.tables WHERE {shown}"
-    qs["columns"] = f"SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE {shown}"
+    # (no is_nullable: an older build's, DataFusion's, said YES of a NOT NULL column; this build's says NO, as Postgres does)
+    qs["columns"] = f"SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE {shown}"
     qs["a macro"] = "SELECT plus1(41) AS a"
     if since(v, "0.24.0"):
         qs["a function"] = "SELECT twice(21) AS a"
@@ -489,6 +493,14 @@ def sql_named(t):
     this build `bigint`, `timestamp without time zone`. All are read so here, so a type that changed tells, and its new
     name doesn't. A name it doesn't know stays as it is."""
     return one_name(_old_sql(t))
+
+
+def postgres_word(t):
+    """A one name as Postgres's information_schema.columns says it (this build's, step 8 D2b): an array is `ARRAY`, and a
+    numeric's precision, a varchar's length and a time's precision are columns of their own."""
+    if re.search(r"\[\d*\]$", t) or t.startswith("vector("):
+        return "ARRAY"
+    return re.sub(r"^(numeric|character varying|character|timestamp|time)\(\d+(,\d+)?\)", r"\1", t)
 
 
 def _old_sql(t):
@@ -548,8 +560,8 @@ def ask(n, v, ids=None):
             except Failed:
                 pass
         got = n.q(sql)
-        if name == "columns":  # (each type by its one name, whichever its node said: `sql_named`)
-            got = [dict(r, data_type=sql_named(r["data_type"])) if isinstance(r, dict) and "data_type" in r else r for r in got]
+        if name == "columns":  # (each type in Postgres's information_schema words, whichever its node said: `sql_named`)
+            got = [dict(r, data_type=postgres_word(sql_named(r["data_type"]))) if isinstance(r, dict) and "data_type" in r else r for r in got]
         out[name] = canonical(got)
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])

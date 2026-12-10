@@ -24,6 +24,9 @@ pub struct PartRow {
     pub object: String,
     pub object_kind: &'static str,
     pub name: String,
+    /// A column's place among its relation's columns as the caller is shown them, from 1 (`information_schema.columns`'
+    /// `ordinal_position`); None for any other part.
+    pub position: Option<i32>,
     pub ty: Option<String>,
     pub comment: Option<String>,
     pub definition: Option<String>,
@@ -92,7 +95,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope,
 
 /// A part of `o`, placed inside it.
 fn part(o: &Object, kind: &'static str, name: String, ty: Option<String>, comment: Option<String>, definition: Option<String>) -> PartRow {
-    PartRow { kind, lake: o.lake.clone(), schema: o.schema.clone(), object: o.name.clone(), object_kind: o.kind, name, ty, comment, definition, about: None }
+    PartRow { kind, lake: o.lake.clone(), schema: o.schema.clone(), object: o.name.clone(), object_kind: o.kind, name, position: None, ty, comment, definition, about: None }
 }
 
 /// The columns of `o` that a limited caller may read, when it may read only some of them: None when
@@ -126,9 +129,11 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, s
         if partial.is_some_and(|cols| !cols.contains(name) && !cols.contains(stored)) {
             continue;
         }
-        let ty = crate::types::shown(c);
+        // (its type by its one name, as DESCRIBE names it: a declared one's where its Arrow type doesn't say it, step 8 D2b)
+        let ty = crate::types::one_name(c).unwrap_or_else(|| crate::types::shown(c));
         let comment = comments.get(stored).cloned();
-        out.push(PartRow { about: c.about.as_deref().cloned(), ..part(o, "column", name.clone(), Some(ty), comment, None) });
+        let position = Some(out.len() as i32 + 1);
+        out.push(PartRow { about: c.about.as_deref().cloned(), position, ..part(o, "column", name.clone(), Some(ty), comment, None) });
     }
     // A materialized view's facts and expectations are its definition: a caller who may not see code is not shown them.
     if partial.is_some() || (o.kind == "materialized view" && !scope.shows_code()) {
@@ -181,14 +186,14 @@ async fn view_parts(session: Option<&SessionContext>, plan: bool, l: &Lake, o: &
         None => HashMap::new(),
     };
     let columns = columns.into_iter().filter(|(name, _)| partial.is_none_or(|cols| cols.contains(name)));
-    let mut out: Vec<PartRow> = columns.map(|(name, ty)| {
+    let mut out: Vec<PartRow> = columns.enumerate().map(|(i, (name, ty))| {
         let comment = comments.get(&name).cloned();
         let about = stored.as_ref().and_then(|v| v.about.get(&name).cloned()); // (what it means: `about.rs`)
         let p = match measures.get(&name) {
             Some(e) => part(o, "measure", name, ty, comment, crate::views::code_for_caller(scope, || e.clone())),
             None => part(o, "column", name, ty, comment, None),
         };
-        PartRow { about, ..p }
+        PartRow { about, position: Some(i as i32 + 1), ..p }
     }).collect();
     // A view's key facts are listed as a table's are, unless a limited caller may not see the columns they name, or the
     // code they are written in (`views::code_for_caller`: a link names the table it refers to).
@@ -727,6 +732,7 @@ fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch>
         ("object", p(&|p| Some(p.object.clone()))),
         ("object_kind", p(&|p| Some(p.object_kind.to_string()))),
         ("name", p(&|p| Some(p.name.clone()))),
+        ("position", Arc::new(all.iter().map(|p| p.position).collect::<datafusion::arrow::array::Int32Array>()) as ArrayRef),
         ("type", p(&|p| p.ty.clone())),
         ("comment", p(&|p| p.comment.clone())),
         ("definition", p(&|p| p.definition.clone())),
@@ -747,7 +753,7 @@ mod tests {
     }
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {
-        PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None, about: None }
+        PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), position: None, ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None, about: None }
     }
 
     /// `pondra.tags`: a row per tag, an object's own with no column_name, a column's with its object's kind, a value
