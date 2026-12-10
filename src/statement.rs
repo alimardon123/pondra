@@ -904,7 +904,7 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
     Ok((keep, Some(answer)))
 }
 
-/// `batches` with the column types the statement's tree gives marked on them (`pg_types::stamped`: the Postgres door's trace,
+/// `batches` with the column types the statement's tree gives marked on them (`Stamps`: the Postgres door's trace,
 /// no second parse), for a header that names them (`Takes::names_types`, MCP's rows: `How::types`), so a declared uuid or
 /// json column is named so at every door. Metadata only: the same arrays. A kept typed answer's later pages
 /// (`pages::keep`) and the remembered bytes say the same.
@@ -913,11 +913,32 @@ async fn stamp(app: &App, front: &crate::front::Expanded, scope: &crate::rights:
     let Some(parsed) = front.tree.clone().or_else(|| crate::context::already(&front.text)) else { return batches };
     let (Some(first), Ok(tree)) = (batches.first(), parsed.as_ref()) else { return batches };
     let [stmt] = tree.as_slice() else { return batches };
-    let schema = crate::pg_types::stamped(&app.lake, stmt, &front.text, scope, first.schema_ref()).await;
+    let mut schema = first.schema();
+    for stamp in crate::registry::get().find::<Stamps>().map_or(&[][..], |s| &s.0[..]) {
+        schema = stamp(&app.lake, stmt, &front.text, scope, &schema).await;
+    }
     if Arc::ptr_eq(&schema, first.schema_ref()) {
         return batches; // (nothing marked: no text column, or none traced to a type)
     }
     batches.into_iter().map(|b| b.clone().with_schema(schema.clone()).unwrap_or(b)).collect()
+}
+
+/// What marks an answer's columns with the types its statement gives them (`stamp`), each added to the registry by what
+/// traces them (the postgres extension's: `pg_types::stamp`), so the statement path names no door's code. None: a header
+/// names Arrow's types alone.
+#[derive(Default)]
+pub struct Stamps(Vec<Stamp>);
+
+/// One of `Stamps`: the answer's schema, its columns marked where the statement `stmt` (as written, `text`, asked by `scope`)
+/// types them, or the same schema when it marks none.
+pub type Stamp = for<'a> fn(&'a crate::store::Lake, &'a datafusion::sql::sqlparser::ast::Statement, &'a str, &'a crate::rights::Scope, &'a datafusion::arrow::datatypes::SchemaRef) -> futures::future::BoxFuture<'a, datafusion::arrow::datatypes::SchemaRef>;
+
+impl Stamps {
+    pub fn add(&mut self, stamp: Stamp) { self.0.push(stamp); }
+}
+
+impl crate::registry::Section for Stamps {
+    const NAME: &'static str = "stamps";
 }
 
 /// Rows as their door takes them, by one rule for every door that asks for a format (HTTP's `?format=`, the console's
