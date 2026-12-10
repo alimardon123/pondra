@@ -959,6 +959,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
     }
     crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, true, false).await?; // (over the shares)
     let df = crate::engine::sql_from(&ctx, &s.sql, parse.get(), &[]).await?;
+    crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a spread read's and a spread write's too, 12-10 audit M7)
     Ok((ctx, df))
 }
 
