@@ -213,6 +213,20 @@ pub fn name(t: &DataType) -> String {
 /// `name`; a text that isn't one stays as it is, so a name read twice reads the same.
 pub fn named(t: &str) -> String { crate::answer::dtype(t).map_or_else(|_| t.to_string(), |d| name(&d)) }
 
+/// The field metadata that marks an answer's column with its column type (`uuid`, `json`, `jsonb`, `inet`, `file`: core's
+/// `column_types`): the Postgres door's trace marks it (`pg_types::typed`) and sends that type; every answer's header names it
+/// (`of_field`).
+pub const MARK: &str = "pg_type";
+
+/// A column's one name in an answer's header (`answer::typed`'s `sql`, an agent answer's `type`): its column type's, as
+/// `declared` says it, when the field is marked with one (`MARK`); else its Arrow type's (`name`).
+pub fn of_field(f: &datafusion::arrow::datatypes::Field) -> String {
+    match f.metadata().get(MARK) {
+        Some(t) => declared(t),
+        None => name(f.data_type()),
+    }
+}
+
 /// A held type's one name (`Col::held`, as SHOW CREATE writes it: `varchar(3)`, `uuid`): `format_type`'s words, so
 /// `varchar(n)` is `character varying(n)`; the column types' own names (`uuid`, `json`, `jsonb`, `inet`, `file`) as they are.
 pub fn declared(held: &str) -> String {

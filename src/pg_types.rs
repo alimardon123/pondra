@@ -66,6 +66,25 @@ pub fn typed(schema: &SchemaRef, shape: &Shape) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, marked.metadata().clone()))
 }
 
+/// `schema` with the column types the statement `stmt` gives marked on it (`marked`), for an answer's header to name
+/// (`type_names::of_field`): the Postgres door's own trace (`columns`) over a tree another door's front parsed already
+/// (`statement::stamp`). Only an answer with a text column is traced, since a mark lands only on text, and never a
+/// query of Postgres's catalog (`text`), which `columns` doesn't trace either.
+pub async fn stamped(lake: &Lake, stmt: &Statement, text: &str, scope: &crate::rights::Scope, schema: &SchemaRef) -> SchemaRef {
+    let texts = |f: &Arc<Field>| matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
+    if !schema.fields().iter().any(texts) || crate::pg_catalog::wanted(text) {
+        return schema.clone();
+    }
+    let known = known(&crate::host::Asking::of(lake, scope), stmt).await; // (names and types, traced for the asker)
+    let types: Vec<Option<Ty>> = Trace::new(&known).statement(stmt).map(|c| c.into_iter().map(|(_, t)| t).collect()).unwrap_or_default();
+    marked(schema, &types)
+}
+
+/// `stamped` as the registry keeps it (`statement::Stamps`, the postgres extension's: `pg_functions::POSTGRES`).
+pub fn stamp<'a>(lake: &'a Lake, stmt: &'a Statement, text: &'a str, scope: &'a crate::rights::Scope, schema: &'a SchemaRef) -> futures::future::BoxFuture<'a, SchemaRef> {
+    Box::pin(stamped(lake, stmt, text, scope, schema))
+}
+
 /// `schema` with each column `marks` gives a type marked with it. Only when there is a mark for each column
 /// and each one marked holds text: anything else is a trace gone wrong, and marks nothing.
 fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {

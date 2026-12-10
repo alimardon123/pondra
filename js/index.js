@@ -535,8 +535,8 @@ export class Pondra {
    * frame) runs over the tables as they are when the view is read. `{ materialized: true }`: kept up to
    * date instead (`CREATE MATERIALIZED VIEW`), filled from the rows already there, then with each batch of
    * new rows (with GROUP BY, kept per key; a query ending EMIT FINAL keeps each window or session once, when
-   * it's over); its other options as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `{ lateness: "10 seconds" }`,
-   * `{ refresh: "full", lag: "5 minutes" }`, or `{ join: "streams", time: "ts", within_secs: 600 }`.
+   * it's over); its other options as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `{ lateness: "10 seconds" }`
+   * or `{ join: "streams", time: "ts", within_secs: 600 }`.
    * `{ temporary: true }`: this connection's only.
    * Resolves to the node's answer for the CREATE (`{ view: name }`), and a refusal rejects here, naming what
    * the node refused (a table the query names that isn't there, say). Read the view with `db.table(name)`. */

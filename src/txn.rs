@@ -955,17 +955,78 @@ pub(crate) async fn replaced_since(lake: &Lake, table: &str, meta: &TableMeta, r
 /// The most keys `replaced_by` reads as one `IN` filter: a list that long is still one hash set in the plan.
 const IN_KEYS: usize = 10_000;
 
-/// `held_rows` of a one-column key, as one filter on it (`IN`), which the keyed table's fold takes to every scan
+/// `held_rows` of a one-column key, as one filter on it (`KeysIn`), which the keyed table's fold takes to every scan
 /// (`query::newest_of`), so only the keys' rows are folded: a join folds the whole table first (1,000 keys of 100,000 rows:
 /// about 10 ms, where the join takes 30).
 async fn held_rows_in(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
     let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(q).collect::<Vec<_>>().join(", ");
     let sql = format!("SELECT {cols} FROM {}", crate::write::sql_name(table));
-    let k = keys.column(0);
-    let list = (0..k.len()).map(|i| Ok(datafusion::prelude::lit(datafusion::scalar::ScalarValue::try_from_array(k.as_ref(), i)?))).collect::<Result<Vec<_>>>()?;
     let ctx = crate::constraints::every_row(lake, &sql, at).await?;
-    Ok(crate::engine::sql(&ctx, &sql).await?.filter(datafusion::prelude::ident(&meta.key[0]).in_list(list, false))?.collect().await?)
+    let read = crate::engine::sql(&ctx, &sql).await?;
+    let key = &meta.key[0];
+    // (the keys as the plan reads the column: `IN` cast its values so too)
+    let set = datafusion::arrow::compute::cast(keys.column(0), read.schema().field_with_unqualified_name(key)?.data_type())?;
+    Ok(read.filter(KeysIn::among(datafusion::prelude::ident(key), set)?)?.collect().await?)
+}
+
+/// The rows whose one-column key is one of a set of keys (`held_rows_in`): one value in a plan however many keys there are,
+/// where `key IN (…)` is an expression per key, which every rule walked, copied and hashed at each scan it reached (the fold of
+/// a keyed table is 2k - 1 scans: a keyed view's load of 1,000-row batches spent 70% of its CPU planning its lookups, 12-10).
+/// Checked as `IN` checks (DataFusion's hash set of the keys, `InListExpr`): NULL where `IN` gives NULL.
+#[derive(Debug)]
+struct KeysIn {
+    set: Arc<datafusion::physical_expr::expressions::InListExpr>, // (over `of`'s one column)
+    of: datafusion::arrow::datatypes::SchemaRef,
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl PartialEq for KeysIn {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.set, &other.set) }
+}
+
+impl Eq for KeysIn {}
+
+impl std::hash::Hash for KeysIn {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { std::ptr::hash(Arc::as_ptr(&self.set), h) }
+}
+
+impl KeysIn {
+    /// `key` among `set` (the key's values, of its type), with their range beside it, by which a scan prunes its files
+    /// (it prunes by an `IN` of 20 values at most).
+    fn among(key: datafusion::prelude::Expr, set: ArrayRef) -> Result<datafusion::prelude::Expr> {
+        use datafusion::logical_expr::{Accumulator, ScalarUDF, Signature, Volatility};
+        use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
+        let typ = set.data_type().clone();
+        let of = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new("k", typ.clone(), true)]));
+        let column = Arc::new(datafusion::physical_expr::expressions::Column::new("k", 0));
+        let set_of = datafusion::physical_expr::expressions::InListExpr::try_new_from_array(column, set.clone(), false, &of)?;
+        let among = ScalarUDF::new_from_impl(KeysIn { set: Arc::new(set_of), of, signature: Signature::any(1, Volatility::Immutable) }).call(vec![key.clone()]);
+        let bound = |a: &mut dyn Accumulator| a.update_batch(&[set.clone()]).and_then(|()| a.evaluate()).ok().filter(|v| !v.is_null());
+        let range = || Some((bound(&mut MinAccumulator::try_new(&typ).ok()?)?, bound(&mut MaxAccumulator::try_new(&typ).ok()?)?));
+        // (none for a type with no min, nor for floats: NaN sorts past every one)
+        Ok(match (!typ.is_floating()).then(range).flatten() {
+            Some((lo, hi)) => key.clone().gt_eq(datafusion::prelude::lit(lo)).and(key.lt_eq(datafusion::prelude::lit(hi))).and(among),
+            None => among,
+        })
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for KeysIn {
+    fn name(&self) -> &str { "pondra_keys_in" }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature { &self.signature }
+
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> { Ok(DataType::Boolean) }
+
+    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::physical_expr::PhysicalExpr;
+        let typ = self.of.field(0).data_type();
+        let a = args.args[0].to_array(args.number_rows)?;
+        // (another type: a NULL, as a join asks whether the filter keeps one, `is_restrict_null_predicate`)
+        let a = if a.data_type() == typ { a } else { datafusion::arrow::compute::cast(&a, typ)? };
+        self.set.evaluate(&RecordBatch::try_new(self.of.clone(), vec![a])?)
+    }
 }
 
 /// `rows` keeping each key's last row (`texts`: their keys' texts, `key_texts`), in the rows' order, with those rows' texts: what a
@@ -2202,6 +2263,8 @@ fn ddl_names(d: &crate::ddl::Ddl) -> Vec<String> {
         Ddl::Swap { name, with } => vec![name.clone(), with.clone()],
         Ddl::ReplaceTable { name, .. } => vec![name.clone()],
         Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => ddl_names(then),
+        Ddl::Staged { step: crate::ddl::Step::Make(then), .. } => ddl_names(then),
+        Ddl::Staged { name, .. } => vec![name.clone()],
         _ => vec![],
     }
 }
@@ -4301,6 +4364,31 @@ mod tests {
 
     /// Two nodes in one process keep their transactions apart: a session of one name in a transaction at one node is in
     /// none at the other, and ending it at one leaves the other's.
+    /// A lookup's keys are one set in its plan (`KeysIn`), which keeps what `IN` keeps (a NULL among the keys or in the column
+    /// matches nothing), with their range beside it, by which a scan prunes its files: none for floats (NaN).
+    #[tokio::test]
+    async fn a_lookups_keys_are_one_set_that_keeps_what_in_keeps() -> Result<()> {
+        use datafusion::arrow::array::{Float64Array, StringArray};
+        use datafusion::prelude::{col, lit, SessionContext};
+        use datafusion::scalar::ScalarValue;
+        let ctx = SessionContext::new();
+        let shown = |b: Vec<RecordBatch>| datafusion::arrow::util::pretty::pretty_format_batches(&b).map(|t| t.to_string());
+        let ids = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![Some(1), Some(5), None, Some(9), Some(12), Some(4)])) as ArrayRef)])?;
+        let among = KeysIn::among(col("id"), Arc::new(Int64Array::from(vec![Some(9), None, Some(1), Some(4)])))?;
+        assert_eq!(among.to_string(), "id >= Int64(1) AND id <= Int64(9) AND pondra_keys_in(id)");
+        let listed = col("id").in_list(vec![lit(9i64), lit(ScalarValue::Int64(None)), lit(1i64), lit(4i64)], false);
+        let (kept, want) = (ctx.read_batch(ids.clone())?.filter(among)?.collect().await?, ctx.read_batch(ids)?.filter(listed)?.collect().await?);
+        assert_eq!(shown(kept)?, shown(want)?);
+        let names = RecordBatch::try_from_iter([("n", Arc::new(StringArray::from(vec!["b", "a", "c", "bb"])) as ArrayRef)])?;
+        let among = KeysIn::among(col("n"), Arc::new(StringArray::from(vec!["bb", "a"])))?;
+        assert_eq!(among.to_string(), "n >= Utf8(\"a\") AND n <= Utf8(\"bb\") AND pondra_keys_in(n)");
+        let listed = col("n").in_list(vec![lit("bb"), lit("a")], false);
+        assert_eq!(shown(ctx.read_batch(names.clone())?.filter(among)?.collect().await?)?, shown(ctx.read_batch(names)?.filter(listed)?.collect().await?)?);
+        let floats = KeysIn::among(col("x"), Arc::new(Float64Array::from(vec![1.0, f64::NAN])))?;
+        assert_eq!(floats.to_string(), "pondra_keys_in(x)");
+        Ok(())
+    }
+
     #[test]
     fn two_nodes_keep_their_transactions_apart() {
         let (a, b) = (std::sync::Arc::new(crate::temp::Sessions::default()), std::sync::Arc::new(crate::temp::Sessions::default()));

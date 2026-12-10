@@ -402,7 +402,8 @@ line: a node killed within the writer's 50 ms can lose it.
   ones a session registers, not SQL functions (which are expanded away). `SHOW USER FUNCTIONS`
   (Snowflake's words), `SHOW PROCEDURES`, `SHOW TASKS` and `pondra.routines` list the lake's own.
   (Taking `SHOW FUNCTIONS` for the lake's own failed a record of DataFusion's
-  `information_schema.slt`.)
+  `information_schema.slt`.) Built since (step 8 R): `information_schema.routines`, `parameters` and
+  `SHOW FUNCTIONS` list every function from one listing at both doors, the lake's SQL functions too.
 - A SQL function's body naming `$3` with two parameters is refused when made ("there is no
   parameter $3"), as Postgres does.
 - Notebooks in the catalog wait for round 25's console.

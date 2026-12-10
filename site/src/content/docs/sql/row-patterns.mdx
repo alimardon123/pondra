@@ -427,15 +427,15 @@ What the view takes. Each of these is refused `0A000`, and the refusal says what
 
 | The view has | What to write instead |
 |---|---|
-| a subquery, a CTE or a view as the input of `MATCH_RECOGNIZE` | read the table directly, or make it a plain view, or `WITH (refresh = 'by key')` |
+| a subquery, a CTE or a view as the input of `MATCH_RECOGNIZE` | read the table directly, or make it a plain view |
 | a keyed table, a `GROUP BY` view's table or a history view as the input | a table of plain rows |
 | a `GROUP BY`, a window, a join, `DISTINCT`, an `ORDER BY` or a `LIMIT` around the pattern | a view over this view: around the pattern, a projection and a `WHERE` |
 | an `ORDER BY` other than one date or timestamp column, ascending | order by the time alone; a plain view orders by more |
-| `$` or `^` in the pattern | a plain view, or `WITH (refresh = 'by key')` |
+| `$` or `^` in the pattern | a plain view, or leave out `EMIT FINAL`: the view is then [kept by key](#materialized-views), its partitions matched again as their rows change |
 | `NEXT` | the condition with `PREV` |
 | `WITH UNMATCHED ROWS` | a plain view |
 | a volatile or stable function, such as `now()` or `random()`, in a `DEFINE`, a measure or the `WHERE` | a plain view: a run matches some rows again, and must answer the same |
-| `refresh`, `lag` or expectations in its `WITH` | expectations on a view of the rows before it |
+| `SCHEDULE`, `AFTER` or a check | checks on a view of the rows before it; the view moves as its rows come |
 
 ## What's refused
 
