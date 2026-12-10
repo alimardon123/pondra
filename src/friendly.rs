@@ -3697,9 +3697,8 @@ fn no_positional_join_in_writes(s: &Statement) -> Result<()> {
             }
         }
         Statement::Delete(d) => {
-            if let FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from) = &d.from {
-                from.iter().try_for_each(no_positional_join)?;
-            }
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &d.from;
+            from.iter().try_for_each(no_positional_join)?;
             if let Some(using) = &d.using {
                 using.iter().try_for_each(no_positional_join)?;
             }
