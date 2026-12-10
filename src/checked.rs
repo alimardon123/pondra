@@ -829,7 +829,15 @@ impl Sums {
                     }
                 }
             }
-            _ => self.put_each(groups, each(xs.as_primitive::<Int64Type>(), filter)),
+            _ => {
+                // (a BIGINT with NULLs or a filter: the rows that count, their i64 values as they are, no 128 bits per row)
+                let xs = xs.as_primitive::<Int64Type>();
+                for (r, (&g, &x)) in groups.iter().zip(xs.values().iter()).enumerate() {
+                    if xs.is_valid(r) && filter.is_none_or(|f| f.is_valid(r) && f.value(r)) {
+                        self.put(g, x, 0);
+                    }
+                }
+            }
         }
     }
 }
@@ -1106,6 +1114,12 @@ mod tests {
         let rest = s.evaluate(EmitTo::All).unwrap();
         let rest = rest.as_primitive::<Int64Type>();
         assert_eq!((rest.len(), rest.is_null(0), rest.is_null(1)), (2, true, true), "a group with only a NULL, and one with only a filtered row");
+
+        // (a BIGINT with a NULL adds its other rows in i64 with the carry, as the common case does: past MAX and back)
+        let mut s = Sums { words: "sum", ..Default::default() };
+        let xs: ArrayRef = Arc::new(Int64Array::from(vec![Some(m), None, Some(m), Some(-m), Some(m)]));
+        s.update_batch(&[xs], &[0, 0, 0, 0, 1], None, 2).unwrap();
+        assert_eq!(s.evaluate(EmitTo::All).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![m, m]);
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
