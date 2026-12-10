@@ -224,6 +224,7 @@ The IDs other documents cite. Done items are gone from this list (their ADRs and
 | G6 | Databases attached natively with their changes streamed in (1.0 takes them through Debezium into the Kafka port: L3) | 1.1 |
 | G7 | Sinks | L4 |
 | G10 | XML files as tables: `read_xml('…')`, one more `read_*` format beside `read_json`, through every door that reads files | L4 |
+| G11 | A read at a moment (`t AT (…)`, `ATTACH … AT`) with the table's columns as they were then: a column's added and dropped versions in its record, as an Iceberg snapshot keeps its own schema. Today it reads the columns now, one added since as NULL, and `information_schema` lists what that read gives (#1550; parked by L1, 12-10) | later |
 | I1 | Extensions (ADR-075, accepted; replaces ADR-031 and ADR-035 §6) | from 1.1 |
 | J1, J3–J7 | The platform on top (above) | after 1.0 |
 

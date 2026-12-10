@@ -606,40 +606,78 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
-/// each catalog the SQL door's listing session has (`query::session_for` of a listing, which reads them as a query of them
-/// does, with the caller's rights), its tables' and views' columns as their providers say. Asked for only when the lake has
-/// one attached (a listing session reads every table).
-async fn others(lake: &Lake, here: &str, scope: &crate::rights::Scope) -> Result<Vec<Other>> {
-    use datafusion::logical_expr::TableType;
-    if lake.attached.read().unwrap().is_empty() && crate::attach_at::all(lake).await?.is_empty() {
+/// this lake (under `USE` of another), each database attached and each database as it was at a moment (`ATTACH … AT`), as
+/// the SQL door's listing session has them. Each is read as `lakes` reads this one, from its own catalog, so a table reads
+/// the same here or attached: its uuid a uuid, its NOT NULL kept (L1, D2a's review). Rights as a read of it: a lake attached
+/// by the grants naming its tables there (`name.t`), and none of its tables when its own sign-in refuses (`users::across`);
+/// a moment's as its database's, its tables those made by then.
+async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crate::rights::Scope) -> Result<Vec<Other>> {
+    let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
+    let moments = crate::attach_at::all(lake).await?;
+    if attached.is_empty() && moments.is_empty() {
         return Ok(vec![]);
     }
-    let ctx = crate::query::session_for(lake, "SELECT * FROM information_schema.tables", "", None, scope).await?;
-    let (home, catalogs) = (crate::ddl::lake_name(lake), ctx.catalog_names());
+    // (its own schemas and relations, not this session's temporary ones, which are this lake's)
+    let listed = |l: Lakes, name: &str, kept: &dyn Fn(&Rel) -> bool| Other {
+        name: name.to_string(),
+        schemas: l.schemas.into_iter().map(|(_, s)| s).filter(|s| !["pg_catalog", "information_schema", TEMP].contains(&s.as_str())).collect(),
+        rels: l.rels.into_iter().filter(|r| r.schema != TEMP && kept(r)).collect(),
+    };
+    let home = crate::ddl::lake_name(lake);
     let mut out = vec![];
-    for name in catalogs.iter().filter(|c| *c != here) {
-        let Some(catalog) = ctx.catalog(name) else { continue };
-        let mut other = Other { name: name.clone(), schemas: vec![], rels: vec![] };
-        for s in catalog.schema_names() {
-            // (DataFusion's own, and a database attached, which a two-part name reads as a schema of this lake's: listed under its own name)
-            if ["information_schema", "pg_catalog", PG_INFO].contains(&s.as_str()) || (*name == home && catalogs.contains(&s)) {
-                continue;
-            }
-            let Some(schema) = catalog.schema(&s) else { continue };
-            let mut names = schema.table_names();
-            names.sort();
-            for t in names {
-                let Some(p) = schema.table(&t).await? else { continue };
-                let kind = if p.table_type() == TableType::View { 'v' } else { 'r' };
-                let columns = p.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), !f.is_nullable(), None)).collect();
-                let sql = p.get_table_definition().filter(|_| kind == 'v' && scope.shows_code()).map(str::to_string);
-                other.rels.push(Rel { oid: 0, schema: s.clone(), name: t, kind, columns, key: vec![], sql, identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: None, bytes: 0 });
-            }
-            other.schemas.push(s);
+    if home != here {
+        out.push(listed(lakes(lake, user, columns, false, scope, None).await?, &home, &|_| true));
+    }
+    for (name, other) in attached.iter().filter(|(n, _)| n != here) {
+        let open = crate::users::across(lake, other, name, scope).await.is_ok();
+        out.push(listed(lakes(other, user, columns, false, scope, Some(name)).await?, name, &|_| open));
+    }
+    // (a moment's tables and views as a read of them at it has them: the listing session registers each that was there then
+    // and that its reader may read, read at the moment (`query::session_reading`, `past::table`, a view's `view_at` plan),
+    // so each lists the columns that read gives; a column's own words (uuid, NOT NULL, an enum) kept where it was the same
+    // then. L1's review of #1550: a column added since is in neither)
+    let read = match moments.iter().any(|(n, _)| n != here) {
+        true => Some(crate::query::session_for(lake, "SELECT * FROM information_schema.tables", "", None, scope).await?),
+        false => None,
+    };
+    let same = |a: &DataType, b: &DataType| {
+        let plain = |t: &DataType| match t {
+            DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+            DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
+            t => t.clone(),
+        };
+        plain(a) == plain(b)
+    };
+    for (name, m) in moments.iter().filter(|(n, _)| n != here) {
+        let Ok(Some(of)) = crate::ddl::database(lake, &m.of).await else { continue };
+        if !m.url.is_empty() && m.url != of.url {
+            continue; // (another database attached under its name since: not the one it stood at, `query::session_reading`)
         }
-        if !other.schemas.is_empty() {
-            out.push(other);
+        let Some(then) = read.as_ref().and_then(|c| c.catalog(name)) else { continue };
+        let attached = (m.of != home).then_some(m.of.as_str());
+        let mut l = lakes(&of, user, columns, false, scope, attached).await?;
+        let mut rels = vec![];
+        for mut r in std::mem::take(&mut l.rels) {
+            let Some(provider) = (match then.schema(&r.schema) {
+                Some(s) => s.table(&r.name).await?,
+                None => None,
+            }) else {
+                continue; // (not there then, or not its reader's)
+            };
+            let fields = provider.schema();
+            let columns = fields.fields().iter().map(|f| match r.columns.iter().find(|c| c.0 == *f.name() && same(&c.1, f.data_type())) {
+                Some(c) => c.clone(),
+                None => {
+                    r.typed.remove(f.name()); // (its type then, not the one it has now)
+                    (f.name().clone(), f.data_type().clone(), !f.is_nullable(), None)
+                }
+            }).collect::<Vec<_>>();
+            r.columns = columns;
+            r.key.retain(|k| r.columns.iter().any(|c| c.0 == *k));
+            rels.push(r);
         }
+        l.rels = rels;
+        out.push(listed(l, name, &|_| true));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -1600,7 +1638,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         _ => lakes(lake, user, columns, counts, &scope, None).await?,
     };
     if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
-        l.others = others(lake, &l.database, &scope).await?; // (the other databases a session reads by name: `Other`)
+        l.others = others(lake, &l.database, user, columns, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
