@@ -1035,9 +1035,9 @@ mod tests {
             Err(e) if crate::codes::of(&e) == "22003" => {}
             got => wrong.push(format!("{sql}: {got:?}, not 22003")),
         }
-        // (grouped, so it is `Sums`'s: a sum with no GROUP BY is `Total`'s)
-        let sql = "SELECT k, sum(x), arrow_typeof(sum(x)) FROM (SELECT value % 4 AS k, arrow_cast(CASE value WHEN 3 THEN 9223372036854775807 \
-            WHEN 7 THEN 9223372036854775807 WHEN 11 THEN 1 ELSE 0 END, 'UInt64') AS x FROM range(0, 20000)) v WHERE k = 3 GROUP BY k";
+        // (grouped, so it is `Sums`'s: a sum with no GROUP BY is `Total`'s; one group, k = 3)
+        let sql = "SELECT k, sum(x), arrow_typeof(sum(x)) FROM (SELECT 3 AS k, arrow_cast(CASE value WHEN 3 THEN 9223372036854775807 \
+            WHEN 7 THEN 9223372036854775807 WHEN 11 THEN 1 ELSE 0 END, 'UInt64') AS x FROM range(0, 20000)) v GROUP BY k";
         match rows(&ctx, sql).await {
             Ok(r) if r == ["3,18446744073709551615,UInt64"] => {}
             got => wrong.push(format!("{sql}: {got:?}, not 3,18446744073709551615,UInt64")),
