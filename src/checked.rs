@@ -6,7 +6,7 @@
 //! simplifier folds it; `sum` is DataFusion's (or `fsum`'s) with a BIGINT's and a UBIGINT's added exactly (a 64-bit sum that wraps,
 //! and a count of its wraps, in each group) and its answer checked (`sparksql::sums` is Spark's, in Spark's words).
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array, Int64Array, PrimitiveArray, UInt64Array};
-use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -610,6 +610,20 @@ fn sum_scalar(unsigned: bool, words: &'static str, sum: Option<i128>) -> Result<
 }
 
 /// A BIGINT's values, or partial sums' (`WIDE`), each with whether it is there (not NULL, and kept by the filter).
+/// The rows of `xs` that count, as one bitmap: valid, and kept by `filter` where there is one (a NULL there keeps none).
+fn counted(xs: &dyn Array, filter: Option<&BooleanArray>) -> BooleanBuffer {
+    let filter = filter.map(|f| match f.nulls() {
+        Some(n) => f.values() & n.inner(),
+        None => f.values().clone(),
+    });
+    match (xs.nulls(), filter) {
+        (Some(n), Some(f)) => n.inner() & &f,
+        (Some(n), None) => n.inner().clone(),
+        (None, Some(f)) => f,
+        (None, None) => BooleanBuffer::new_set(xs.len()),
+    }
+}
+
 fn each<'a, T: ArrowPrimitiveType>(xs: &'a PrimitiveArray<T>, filter: Option<&'a BooleanArray>) -> impl Iterator<Item = Option<i128>> + 'a
 where
     T::Native: Into<i128>,
@@ -830,12 +844,19 @@ impl Sums {
                 }
             }
             _ => {
-                // (a BIGINT with NULLs or a filter: the rows that count, their i64 values as they are, no 128 bits per row)
+                // (a BIGINT with NULLs or a filter: only the rows that count, found 64 at a time in one bitmap, their i64
+                // values as they are, on slices as in the common case; `gaps` is set here, so each marks its group seen)
                 let xs = xs.as_primitive::<Int64Type>();
-                for (r, (&g, &x)) in groups.iter().zip(xs.values().iter()).enumerate() {
-                    if xs.is_valid(r) && filter.is_none_or(|f| f.is_valid(r) && f.value(r)) {
-                        self.put(g, x, 0);
+                let (values, rows) = (xs.values(), counted(xs, filter));
+                let (sums, carry, seen) = (&mut self.sums[..], &mut self.carry[..], &mut self.seen[..]);
+                for r in rows.set_indices() {
+                    let (g, x) = (groups[r], values[r]);
+                    let (s, o) = sums[g].overflowing_add(x);
+                    sums[g] = s;
+                    if o {
+                        carry[g] += if x < 0 { -1 } else { 1 };
                     }
+                    seen[g] = true;
                 }
             }
         }
@@ -1121,6 +1142,19 @@ mod tests {
         let xs: ArrayRef = Arc::new(Int64Array::from(vec![Some(m), None, Some(m), Some(-m), Some(m)]));
         s.update_batch(&[xs], &[0, 0, 0, 0, 1], None, 2).unwrap();
         assert_eq!(s.evaluate(EmitTo::All).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![m, m]);
+
+        // (a slice of a column, its bitmap starting inside a byte: rows None, 1, None, 2, 3; then with a filter whose NULL
+        // keeps no row, so group 0 has none left)
+        let column = Int64Array::from(vec![Some(100), None, Some(1), None, Some(2), Some(3)]);
+        let mut s = Sums { words: "sum", ..Default::default() };
+        s.update_batch(&[Arc::new(column.slice(1, 5)) as ArrayRef], &[0, 0, 1, 1, 0], None, 2).unwrap();
+        assert_eq!(s.evaluate(EmitTo::All).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![4, 2]);
+        let keep = datafusion::arrow::array::BooleanArray::from(vec![Some(true), None, Some(true), Some(true), Some(false)]);
+        let mut s = Sums { words: "sum", ..Default::default() };
+        s.update_batch(&[Arc::new(column.slice(1, 5)) as ArrayRef], &[0, 0, 1, 1, 0], Some(&keep), 2).unwrap();
+        let sums = s.evaluate(EmitTo::All).unwrap();
+        let sums = sums.as_primitive::<Int64Type>();
+        assert_eq!((sums.is_null(0), sums.value(1)), (true, 2));
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
