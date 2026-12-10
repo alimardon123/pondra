@@ -227,6 +227,7 @@ struct Rel {
     schema: String,
     name: String,
     kind: char, // 'r' table, 'v' view, 'm' materialized view
+    read_as_view: bool, // (a history view: read as a view of its versions, `views::history_view`, so `information_schema` says VIEW)
     columns: Vec<(String, DataType, bool, Option<String>)>, // name, type, not null, default
     key: Vec<String>,
     sql: Option<String>, // a view's definition
@@ -488,7 +489,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
             continue;
         }
         let (schema, table) = crate::text::split(name);
-        let l = m.described(); // (a view that finishes its answers: those columns)
+        let l = m.as_read(); // (a view that finishes its answers, or a history view: its columns as it is read)
         let cols = table_columns(&l, &mut read);
         let (rows, bytes) = m.files.iter().fold((0, 0), |(r, b), f| (r + f.rows, b + f.bytes));
         let sealed = m.sealed.clone().unwrap_or_default();
@@ -508,7 +509,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
             true => l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("{column_notes}{}", m.stored(c)?))?.clone()))).collect(),
             false => BTreeMap::new(),
         };
-        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: Some(rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes });
+        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: Some(rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes });
     }
     crate::query::mark("catalog's tables listed");
     let views = lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await?;
@@ -543,7 +544,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         };
         let comment = notes.get(&format!("relation/{name}")).cloned();
         let comments = cols.iter().filter_map(|(c, ..)| Some((c.clone(), notes.get(&format!("column/{name}/{c}"))?.clone()))).collect();
-        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: view.into(), kind: 'v', columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: view.into(), kind: 'v', read_as_view: false, columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
     }
     crate::query::mark("catalog's views planned");
     // A user granted some tables sees those, and of one granted by columns those columns, by every listing's rule
@@ -587,10 +588,10 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let (temp_tables, temp_views) = crate::temp::listed();
     for (name, meta) in temp_tables {
         // (a temporary table is shown as a lake table is: its key, NOT NULL, defaults and checks)
-        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', columns: table_columns(&meta, &mut read), key: meta.key.clone(), sql: None, identity: Default::default(), constraints: vec![], checks: meta.checks.clone(), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', read_as_view: false, columns: table_columns(&meta, &mut read), key: meta.key.clone(), sql: None, identity: Default::default(), constraints: vec![], checks: meta.checks.clone(), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
     }
     for (name, sql) in temp_views {
-        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'v', columns: vec![], key: vec![], sql: Some(sql), identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'v', read_as_view: false, columns: vec![], key: vec![], sql: Some(sql), identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
     }
     // Sequences (`sq/`): relations of their own, which an identity column counts by. One whose options
     // don't make sense (none can be made) is left out.
@@ -668,7 +669,7 @@ async fn others(lake: &Lake, here: &str, scope: &crate::rights::Scope) -> Result
                 let kind = if p.table_type() == TableType::View { 'v' } else { 'r' };
                 let columns = p.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), !f.is_nullable(), None)).collect();
                 let sql = p.get_table_definition().filter(|_| kind == 'v' && scope.shows_code()).map(str::to_string);
-                other.rels.push(Rel { oid: 0, schema: s.clone(), name: t, kind, columns, key: vec![], sql, identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: None, bytes: 0 });
+                other.rels.push(Rel { oid: 0, schema: s.clone(), name: t, kind, read_as_view: false, columns, key: vec![], sql, identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: None, bytes: 0 });
             }
             other.schemas.push(s);
         }
@@ -1168,7 +1169,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
         ("user_defined_type_catalog", TEXT), ("user_defined_type_schema", TEXT), ("user_defined_type_name", TEXT), ("is_insertable_into", TEXT), ("is_typed", TEXT), ("commit_action", TEXT)],
         every().flat_map(|(db, rels)| {
             // (its relations, then `information_schema`'s own views, as Postgres lists them too)
-            let own = rels.iter().map(move |r| (db, r.schema.as_str(), r.name.as_str(), if r.kind == 'v' { "VIEW" } else { "BASE TABLE" }, r.kind == 'r'));
+            let own = rels.iter().map(move |r| (db, r.schema.as_str(), r.name.as_str(), if r.kind == 'v' || r.read_as_view { "VIEW" } else { "BASE TABLE" }, r.kind == 'r'));
             own.chain(info_listed().map(move |t| (db, "information_schema", t, "VIEW", false)))
         }).map(|(db, sc, t, kind, insertable)| vec![s(db.clone()), s(sc), s(t), s(kind), n(), n(), n(), n(), n(), yes(insertable), s("NO"), n()]).collect());
     // (a row for each column of every relation, made column by column: `Cols`)
@@ -2415,7 +2416,7 @@ mod tests {
     fn rel(name: &str, kind: char, rows: u64) -> Rel {
         let (schema, table) = crate::text::split(name);
         Rel {
-            oid: oid("r", name), schema: schema.into(), name: table.into(), kind,
+            oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: false,
             columns: vec![("id".into(), DataType::Int64, true, None), ("region".into(), DataType::Utf8, false, None)],
             key: vec![], sql: None, identity: BTreeMap::new(), constraints: vec![], checks: vec![], typed: BTreeMap::new(),
             comment: None, comments: BTreeMap::new(), rows: Some(rows), bytes: if kind == 'v' { 0 } else { 4096 },

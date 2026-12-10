@@ -1547,6 +1547,31 @@ impl TableMeta {
         }
     }
 
+    /// `described()`, a history view's columns as it is read (`views::history_view`): its versions' without `__delete`,
+    /// then each version's `__start_at` and `__end_at`, of `sequence_by`'s type. What the catalogs list of it
+    /// (`pg_catalog`, `pondra.parts`), as the SQL door's listing did before step 8 D2b.
+    pub fn as_read(&self) -> TableMeta {
+        let mut t = self.described();
+        let Some(h) = &self.history else { return t };
+        let mut list = t.list().clone();
+        let at = list.columns.iter().find(|c| c.name == h.sequence_by).cloned();
+        let gone: Vec<u32> = list.columns.iter().filter(|c| c.name == "__delete").map(|c| c.id).collect();
+        list.columns.retain(|c| c.name != "__delete");
+        list.order.retain(|id| !gone.contains(id));
+        if let Some(at) = at {
+            let next = list.columns.iter().map(|c| c.id).max().unwrap_or(0);
+            for (id, name) in [(next + 1, "__start_at"), (next + 2, "__end_at")] {
+                let not_null = name == "__start_at" && at.not_null; // (the next version's start: none for the last)
+                list.columns.push(Col { id, name: name.into(), stored: None, not_null, default: None, identity: None, labels: None, about: None, ..at.clone() });
+                if !list.order.is_empty() {
+                    list.order.push(id);
+                }
+            }
+        }
+        t.set_list(list, t.record.listed);
+        t
+    }
+
     /// These columns (SQL's name, Arrow type text) in place of this `logical()` copy's (`described`): each with the
     /// facts of the copy's column of its name (the first, if two share one) and its place for an id, and the copy's
     /// order of the names still there.
@@ -7353,5 +7378,16 @@ pub(crate) mod tests {
         assert!(dir.join("f").is_file(), "its files are in the new folder");
         assert!(!base.join("b_a_b").exists(), "and the old one is gone");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A history view is listed as it is read (`as_read`): its versions' columns without `__delete`, then `__start_at` and
+    /// `__end_at` of `sequence_by`'s type. Any other table as `described` lists it.
+    #[test]
+    fn a_history_view_is_listed_as_it_is_read() {
+        let columns = |cs: &[(&str, &str)]| cs.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect::<Vec<_>>();
+        let mut m = TableMeta::with_columns(columns(&[("id", "Int64"), ("name", "Utf8"), ("at", "Int64"), ("__delete", "Boolean")]));
+        assert_eq!(m.as_read().to_columns(), m.described().to_columns());
+        m.history = Some(crate::views::History { key: vec!["id".into()], sequence_by: "at".into(), deletes: true });
+        assert_eq!(m.as_read().to_columns(), columns(&[("id", "Int64"), ("name", "Utf8"), ("at", "Int64"), ("__start_at", "Int64"), ("__end_at", "Int64")]));
     }
 }

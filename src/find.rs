@@ -137,7 +137,7 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, c
             None => return Ok(vec![]),
         },
     };
-    let d = meta.described();
+    let d = meta.as_read(); // (a history view's columns as it is read: `TableMeta::as_read`)
     let mut out = vec![];
     for c in &d.list().columns {
         let name = &c.name;
