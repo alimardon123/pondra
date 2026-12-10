@@ -826,6 +826,11 @@ impl App {
         for (name, other) in self.lake.attached.read().unwrap().iter().filter(|(n, _)| crate::text::mentions(&text, n)) {
             (name, other.cat.version()?, scope.operator(), scope.superuser()).hash(&mut h); // (whoever runs the nodes may read what a user may not, and a superuser an agent's branch: `users::across`, which reads the same scope)
         }
+        // (Postgres's catalog answers as its speaker, its session's path and every database attached say: kept under them too.
+        // Here, not in `remembers` alone: `remembered` keeps an answer under this, and finds it again only under the same)
+        if crate::pg_catalog::asked(sql) || crate::pg_catalog::listed(sql) {
+            crate::pg_catalog::kept_under(&self.lake, &mut h)?;
+        }
         Some(h.finish())
     }
 
@@ -839,27 +844,19 @@ impl App {
             static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));
             let text = &format!("{text} {}", crate::past_names::spelled(text));
             let q = text.to_lowercase();
-            (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.parts", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+            (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
         };
-        let catalog = crate::pg_catalog::asked(query);
-        let volatile = asks(query) || (catalog && !crate::pg_catalog::rememberable(query)) // (Postgres's catalog: kept under its speaker too, below)
+        let catalog = crate::pg_catalog::asked(query) || crate::pg_catalog::listed(query); // (`pondra.parts` too: the catalog's columns)
+        let volatile = asks(query) || (catalog && !crate::pg_catalog::rememberable(&self.lake, query).await) // (kept under its speaker too, `version_for`)
             || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
             || crate::set::any() // (and its settings may change the answer)
-            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && asks(&t)) // (and so may a view it reads: `now()`, files)
+            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || crate::pg_catalog::listed(&t))) // (and so may a view it reads: `now()`, files, `pondra.parts`)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)
             || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
             || scope.limits().and_then(|l| l.measure_checks()) == Some(crate::users::Checks::Off); // (a role that says MEASURE_CHECKS OFF is told nothing: an answer made for it isn't one for a reader the checks tell, or refuse)
         match volatile {
             true => None,
-            // (Postgres's catalog answers as its speaker, its session's path and every database attached say: kept under them too)
-            false if catalog => {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                self.version_for(query, scope).await?.hash(&mut h);
-                crate::pg_catalog::kept_under(&self.lake, &mut h)?;
-                Some(h.finish())
-            }
             false => self.version_for(query, scope).await,
         }
     }
@@ -920,8 +917,9 @@ impl App {
         // answer isn't kept, and those it covered run on their own)
         if let Some(body) = keep.filter(|_| crate::routines::said() == said) {
             // (kept by the versions of the tables it read, where a whole scope's run named them all; else by the catalog's version)
+            // (a catalog answer reads the catalog, which no table's version says: kept by `version_for`'s, which does)
             let kept = match (scope.whole(), at, read) {
-                (true, Some(at), Some(t)) => self.lake.cat.seen(t, crate::store::Part::Rows, at).map(crate::store::KeptBy::Seen),
+                (true, Some(at), Some(t)) if !crate::pg_catalog::asked(query) && !crate::pg_catalog::listed(query) => self.lake.cat.seen(t, crate::store::Part::Rows, at).map(crate::store::KeptBy::Seen),
                 _ => None,
             }
             .or(version.map(crate::store::KeptBy::At));
