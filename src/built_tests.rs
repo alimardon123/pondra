@@ -172,6 +172,123 @@ mod dialect {
         }
     }
 
+    /// MATCH_RECOGNIZE's forms sqlparser refuses read, from the statement's tokens (`pattern::spelled`), as the trees
+    /// generic reads of forms it takes: FINAL and RUNNING as calls, WITHIN as the first DEFINE, and in the PATTERN an
+    /// exclusion of more than a symbol or after another part, and PERMUTE of more than symbols; all at once beside the
+    /// hook `hoist`. A form's words in a string or a comment are none, and an error stands where it is in the text.
+    #[test]
+    fn the_pattern_forms_read_as_forms_generic_reads() {
+        for (sql, reads) in [
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y, RUNNING count(*) AS n PATTERN (a b+) DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES pondra_final(last(b.x)) AS y, pondra_running(count(*)) AS n PATTERN (a b+) DEFINE b AS true)",
+            ),
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a b+) WITHIN INTERVAL '1' HOUR DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a b+) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true)",
+            ),
+            ("SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a {- b -} c) DEFINE b AS true)", "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a ({- b -}) c) DEFINE b AS true)"),
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a {- b c+ -}* d) DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (a (({- b -}) ({- c -})+)* d) DEFINE b AS true)",
+            ),
+            (
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (PERMUTE(a | b, c)) DEFINE b AS true)",
+                "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN (((a | b) (c) | (c) (a | b))) DEFINE b AS true)",
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM t) x MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y PATTERN (a {- b -}) WITHIN INTERVAL '1' HOUR DEFINE b AS true) m",
+                "SELECT * FROM (WITH __mr_input AS (SELECT * FROM t) SELECT * FROM __mr_input x MATCH_RECOGNIZE (ORDER BY ts MEASURES pondra_final(last(b.x)) AS y PATTERN (a ({- b -})) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true)) m",
+            ),
+            (
+                "SELECT 'FINAL f(x)' AS s FROM t MATCH_RECOGNIZE (ORDER BY ts /* WITHIN x */ MEASURES FINAL f(x) AS y -- {- a b -}\n PATTERN (a {- b c -}) DEFINE b AS true)",
+                "SELECT 'FINAL f(x)' AS s FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES pondra_final(f(x)) AS y PATTERN (a (({- b -}) ({- c -}))) DEFINE b AS true)",
+            ),
+        ] {
+            assert_eq!(crate::parsed::read(sql), generic(reads), "{sql}");
+        }
+        // (an error in a statement read again stands in the text: here at the DEFINE's last `)`)
+        let bad = "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y PATTERN (a {- b c -}) DEFINE b AS )";
+        let e = crate::parsed::read(bad).unwrap_err().to_string();
+        assert!(e.contains(&format!("Line: 1, Column: {}", bad.len())), "{e}");
+        // (forms generic reads are its own: a hook never meets them)
+        for sql in [
+            "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts PATTERN ({- a -}+ b | PERMUTE(c, d)) DEFINE b AS true)",
+            "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES last(b.x) AS final PATTERN (a b*?) DEFINE b AS true)",
+        ] {
+            assert!(generic(sql).is_ok(), "{sql}");
+        }
+    }
+
+    /// The forms other bases spell their own way, read by the hook `friendly.spelled` (`friendly::respelled`) from the statement's
+    /// tokens as the trees generic reads the text their old text passes wrote; two in one statement, beside SQL Server's TOP,
+    /// and a word that only looks like one (in a string, a quoted name, a comment, a remainder) left as generic reads it.
+    #[test]
+    fn the_spelled_forms_read_as_their_text_pass_wrote() {
+        for (sql, wrote) in [
+            ("SELECT id FROM t ORDER BY id LIMIT 25%", "SELECT id FROM t ORDER BY id LIMIT pondra_limit_percent(25)"),
+            ("SELECT id FROM t LIMIT 12.5 PERCENT OFFSET 2", "SELECT id FROM t LIMIT pondra_limit_percent(12.5) OFFSET 2"),
+            ("SELECT * FROM (SELECT id FROM t LIMIT 10%) s", "SELECT * FROM (SELECT id FROM t LIMIT pondra_limit_percent(10)) s"),
+            ("SELECT id FROM t LIMIT 10% OFFSET 1", "SELECT id FROM t LIMIT pondra_limit_percent(10) OFFSET 1"),
+            ("SELECT id FROM t LIMIT 150%", "SELECT id FROM t LIMIT pondra_limit_percent(150)"), // (22003 at the tree pass, `limit_percent_of`)
+            ("SELECT x FROM t TABLESAMPLE 10%", "SELECT x FROM t TABLESAMPLE 10 PERCENT"),
+            ("SELECT x FROM t TABLESAMPLE BERNOULLI (10%)", "SELECT x FROM t TABLESAMPLE BERNOULLI (10 PERCENT)"),
+            ("CREATE TABLE st (s STRUCT(a INTEGER, b VARCHAR(3)), n STRUCT(\"in\" STRUCT(c INT)))", "CREATE TABLE st (s STRUCT<a INTEGER, b VARCHAR(3)>, n STRUCT<\"in\" STRUCT<c INT>>)"),
+            ("SELECT struct(a, b), CAST(x AS STRUCT(a INT)) FROM t", "SELECT struct(a, b), CAST(x AS STRUCT<a INT>) FROM t"),
+            ("SELECT CAST(x AS STRUCT(key INTEGER, m mood, u UUID))", "SELECT CAST(x AS STRUCT<key INTEGER, m mood, u UUID>)"),
+            // (a value that goes on, or begins, with a keyword is the function's, not a field's name: 12-05 audit L5)
+            (
+                "SELECT struct(a AS x), struct(x IS NULL), struct(CASE WHEN x > 1 THEN 1 END), struct(ts AT TIME ZONE 'UTC'), struct(NOT b), struct(y LIKE 'p%'), CAST(z AS STRUCT(a INT)) FROM t",
+                "SELECT struct(a AS x), struct(x IS NULL), struct(CASE WHEN x > 1 THEN 1 END), struct(ts AT TIME ZONE 'UTC'), struct(NOT b), struct(y LIKE 'p%'), CAST(z AS STRUCT<a INT>) FROM t",
+            ),
+            ("WITH m AS MATERIALIZED (SELECT 1), n AS NOT MATERIALIZED (SELECT 2) SELECT 1", "WITH m AS (SELECT 1), n AS (SELECT 2) SELECT 1"),
+            ("SELECT count(*) FILTER (k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t", "SELECT count(*) FILTER (WHERE k = 1), sum(x) FILTER (WHERE k = 2), filter(l, y -> y > 0) FROM t"),
+            ("ALTER TABLE t SET TBLPROPERTIES (write.delete.mode = 'merge-on-read', 'a.b' = '1', c = 2)", "ALTER TABLE t SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read', 'a.b' = '1', c = 2)"),
+            ("CREATE TABLE t (x INT) TBLPROPERTIES (write.format.default = 'parquet', k = 1)", "CREATE TABLE t (x INT) TBLPROPERTIES ('write.format.default' = 'parquet', k = 1)"),
+            ("SELECT top.x FROM t AS top", "SELECT \"top\".x FROM t AS \"top\""),
+            ("SELECT top FROM t", "SELECT \"top\" FROM t"),
+            // (a column named `value` after CASE or NOT in a call: generic reads a named argument's VALUE there)
+            ("SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END), coalesce(NOT VALUE IS NULL, false) FROM range(0, 5)", "SELECT sum(CASE \"value\" WHEN 3 THEN 1 ELSE 0 END), coalesce(NOT \"value\" IS NULL, false) FROM range(0, 5)"),
+            // (DuckDB's star before a pattern: COLUMNS over the names, NOT's through pondra_unlike; one that is no regular
+            // expression is written as it is, for the tree pass to refuse, 2201B: `friendly::select_forms`)
+            ("SELECT * LIKE 'i%' FROM t", "SELECT COLUMNS('^(?s:i.*)$') FROM t"),
+            ("SELECT x, * NOT LIKE 'a.b%' FROM t", "SELECT x, COLUMNS(pondra_unlike('^(?s:a\\.b.*)$')) FROM t"),
+            ("SELECT DISTINCT * NOT ILIKE 'A_' FROM t", "SELECT DISTINCT COLUMNS(pondra_unlike('(?i)^(?s:A.)$')) FROM t"),
+            ("SELECT * SIMILAR TO '(id|k)' FROM t", "SELECT COLUMNS('(?:(id|k))') FROM t"),
+            ("SELECT x, * NOT SIMILAR TO 'id' FROM t", "SELECT x, COLUMNS(pondra_unlike('(?:id)')) FROM t"),
+            ("SELECT * SIMILAR TO '(' FROM t", "SELECT COLUMNS('(?:()') FROM t"),
+            // (two forms in one, and SQL Server's TOP beside a name)
+            ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
+            ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
+            // (a text's statements each read on their own: one generic reads as it stands is generic's, beside one it refuses;
+            // a remainder in a TABLESAMPLE and an alias `filter (b)` beside a form are no form)
+            ("SELECT id FROM t LIMIT 10%; SELECT 1", "SELECT id FROM t LIMIT pondra_limit_percent(10); SELECT 1"),
+            ("SELECT x AS top FROM t; SELECT 1 FROM t LIMIT 25%", "SELECT x AS top FROM t; SELECT 1 FROM t LIMIT pondra_limit_percent(25)"),
+            ("SELECT * FROM (SELECT 1 AS a) filter (b); SELECT 1 LIMIT 5%", "SELECT * FROM (SELECT 1 AS a) filter (b); SELECT 1 LIMIT pondra_limit_percent(5)"),
+            ("SELECT * FROM (SELECT 1 AS a) filter (b) LIMIT 5%", "SELECT * FROM (SELECT 1 AS a) filter (b) LIMIT pondra_limit_percent(5)"),
+            ("SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3) LIMIT 5%", "SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3) LIMIT pondra_limit_percent(5)"),
+            // (a form's words in a string, a quoted name or a comment are no form)
+            ("SELECT 'LIMIT 25%', \"struct\" /* STRUCT(a INT) */ FROM t LIMIT 25%", "SELECT 'LIMIT 25%', \"struct\" /* STRUCT(a INT) */ FROM t LIMIT pondra_limit_percent(25)"),
+        ] {
+            assert_eq!(crate::parsed::read(sql), generic(wrote), "{sql}");
+        }
+        // (what generic reads is generic's, no hook asked: a remainder, SQL Server's TOP, a function named struct, `top` where
+        // generic reads it as a name)
+        for sql in [
+            "SELECT id FROM t LIMIT 25 % 7", "SELECT id FROM t LIMIT 10 % abs(-3)", "SELECT TOP 10 PERCENT x FROM t", "SELECT struct(x IS NULL) FROM t",
+            "SELECT tblproperties.x FROM tblproperties", "SELECT TOP 3 top.x FROM t AS top", "SELECT x AS top FROM top JOIN u ON top.k = u.k WHERE top.y = 1",
+            "SELECT * FROM (SELECT 1 AS a) filter (b)", "SELECT * FROM t TABLESAMPLE BERNOULLI (10 % 3)",
+            "SELECT * ILIKE 'a%' FROM t", "SELECT x, * ILIKE 'a%' FROM t", "SELECT * FROM t WHERE y LIKE 'a%' AND z NOT ILIKE 'b'",
+        ] {
+            assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");
+        }
+        assert!(parse("ALTER TABLE t SET TBLPROPERTIES (a. b = 1)").0.is_err(), "a key with a space in it is no dotted key");
+        assert!(parse("SELECT * LIKE 'a!%' ESCAPE '!' FROM t").0.is_err(), "a star's pattern with an ESCAPE is left for generic to refuse");
+        // (an error stands in the text as sent: its BY at column 49, not 56 where the written `10 PERCENT` would put it)
+        let e = crate::parsed::read("SELECT x FROM t TABLESAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
+        assert!(e.contains("found: BY at Line: 1, Column: 49"), "{e}");
+    }
+
     /// A bracket is read once (`friendly::comprehends`), so nested ones take time in proportion to the text, with or
     /// without a FOR in each: reading each one's first element twice doubled the time at each, 2^24 steps at 24.
     #[test]
@@ -219,6 +336,28 @@ mod dialect {
             assert!(generic(example).is_err(), "sqlparser reads {form} now ({upstream}): delete {pass}'s part for it");
             assert!(parse(example).0.is_err(), "no hook reads {form}: it is {pass}'s");
         }
+    }
+}
+
+/// The forms generic's tokenizer reads otherwise, which only the text pass `friendly.text` (`friendly::text`) writes before
+/// the parse: digit groups (generic reads `1_000` as `1 AS _000`), `0x`, `0o` and `0b` numbers (`0x1F` as MySQL's
+/// `X'1F'`), `^` as Postgres's power (generic's XOR) and DuckDB's prefix alias `d: id`. A hook reads tokens, so these
+/// stay one text pass until after 1.0, in the order they are read now (step 8, 12-09); a count that may only fall.
+mod lexed {
+    #[test]
+    fn the_lexer_forms_are_one_counted_text_pass() {
+        const LEXED: &[(&str, &str, &str)] = &[
+            ("digit groups", "SELECT 1_000_000 AS n", "SELECT 1000000 AS n"),
+            ("0x, 0o and 0b numbers", "SELECT 0x1F", "SELECT 31"),
+            ("^ as a power", "SELECT 2 ^ 10 FROM t", "SELECT 2 ** 10 FROM t"),
+            ("a prefix alias", "SELECT d: id * 2 FROM u", "SELECT id * 2 AS d FROM u"),
+        ];
+        assert!(LEXED.len() <= 4, "the lexer forms may only fall: {}", LEXED.len());
+        for (form, sql, wrote) in LEXED {
+            assert_eq!(crate::friendly::text(sql).unwrap(), *wrote, "{form}");
+        }
+        let text: Vec<_> = crate::passes::get().all().iter().filter(|p| matches!(p.run, crate::passes::Run::Text(_)) && p.name.starts_with("friendly.")).map(|p| p.name).collect();
+        assert_eq!(text, ["friendly.text"], "friendly's one text pass");
     }
 }
 
@@ -437,7 +576,6 @@ mod passes {
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
                 (Phase::Text, "friendly.text"),
-                (Phase::Text, "pattern.text"),
                 (Phase::Wants, "sparksql.calls"), // (a tree pass's look since step 8: `spark_sql('…')` inlined on the tree)
                 (Phase::Wants, "sparksql.schemas"), // (a tree pass's look: Spark's `schema_of_xml` of a literal, folded to its own)
                 (Phase::Wants, "sparksql.rules"), // (Spark's functions that are Pondra's SQL, `spark_count_if(…)` written out)
@@ -459,6 +597,8 @@ mod passes {
                 (Phase::Parse, "friendly.locks"),
                 (Phase::Parse, "past_names.at"),
                 (Phase::Parse, "pattern.hoist"),
+                (Phase::Parse, "friendly.spelled"),
+                (Phase::Parse, "pattern.spelled"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),

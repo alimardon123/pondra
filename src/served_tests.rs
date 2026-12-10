@@ -277,6 +277,20 @@ mod tests {
         assert!(matches!(store.head(&refused).await, Err(E::NotFound { .. })), "the store holds nothing");
     }
 
+    /// A request its holder never answers (nothing listens there) is `Unreached`, through anyhow's chain: a node opening its
+    /// lake waits for its holder on one (`node::run`). An answer, even a refusal, is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_holder_that_never_answers_is_unreached() {
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = gone.local_addr().unwrap().to_string();
+        drop(gone); // (its port, with nothing listening)
+        let err = Served::new(&at).head(&Path::from("_moving")).await.expect_err("nothing listens");
+        assert!(crate::served_store::unreached(&anyhow::Error::from(err).context("opening the lake")), "no answer is Unreached");
+        let plain = serve(Router::new()).await;
+        let err = Served::new(&plain).head(&Path::from("_moving")).await.expect_err("no door");
+        assert!(!crate::served_store::unreached(&anyhow::Error::from(err)), "an answer is not Unreached");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_served_store_answers_as_the_store_does() {
         let memory: Store = Arc::new(InMemory::new());

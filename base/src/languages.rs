@@ -27,6 +27,8 @@ pub struct Language {
     pub expr: Option<&'static str>,
     /// What it is, in a few words, for the languages listed where one is asked for by a name none has.
     pub about: &'static str,
+    /// How the language names a type in its messages; None means Pondra's names (`type_names::name`).
+    pub type_name: Option<fn(&datafusion::arrow::datatypes::DataType) -> String>,
 }
 
 /// The registry's languages section.
@@ -279,10 +281,10 @@ mod tests {
 
     #[test]
     fn a_name_is_one_languages() {
-        static A: Language = Language { name: "a", names: &["b"], parse: none, settled: None, inline: None, expr: None, about: "A" };
-        static B: Language = Language { name: "b", names: &[], parse: none, settled: None, inline: None, expr: None, about: "B" };
-        static UPPER: Language = Language { name: "c", names: &["Dee"], parse: none, settled: None, inline: None, expr: None, about: "C" };
-        static UNMARKED: Language = Language { name: "e", names: &[], parse: none, settled: None, inline: Some("e_sql"), expr: None, about: "E" };
+        static A: Language = Language { name: "a", names: &["b"], parse: none, settled: None, inline: None, expr: None, about: "A", type_name: None };
+        static B: Language = Language { name: "b", names: &[], parse: none, settled: None, inline: None, expr: None, about: "B", type_name: None };
+        static UPPER: Language = Language { name: "c", names: &["Dee"], parse: none, settled: None, inline: None, expr: None, about: "C", type_name: None };
+        static UNMARKED: Language = Language { name: "e", names: &[], parse: none, settled: None, inline: Some("e_sql"), expr: None, about: "E", type_name: None };
         for (two, said) in [([&A, &B], "b: a language's name"), ([&A, &UPPER], "Dee: a language's name"), ([&A, &UNMARKED], "e's table function e_sql has no look")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static Language>> = std::sync::Mutex::new(vec![]);

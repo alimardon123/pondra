@@ -44,7 +44,7 @@ pub use functions::{spark_functions, SPARK};
 /// Pondra's statements, `spark_sql('…')` its table function in a FROM, and `spark_expr('…')` its expression function (an
 /// expression where Pondra's statement has one: pondra.spark's `F.expr`, `selectExpr` and `filter` text). `databricks`
 /// names it too, as DataFusion's dialect setting does.
-pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, settled: Some(statements_set), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL" };
+pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "spark", names: &["databricks"], parse: statements, settled: Some(statements_set), inline: Some("spark_sql"), expr: Some("spark_expr"), about: "Spark SQL", type_name: Some(functions::spark_type) };
 
 /// `spark_sql_text(text[, zone[, policy]])`: Spark SQL's statements as Pondra's SQL text, read as a Spark session reads them
 /// (`statement::in_language_at`: Pondra's own statements as written), in the session's time zone and map key policy where
@@ -2028,7 +2028,7 @@ mod tests {
                 let printed_here = |s: &super::ast::Statement| matches!(s, super::ast::Statement::Query(_)) || !crate::statement::pondra_s_own(one.trim());
                 for s in stmts.into_iter().filter(printed_here) {
                     trees += 1;
-                    let printed = s.to_string();
+                    let printed = crate::text::print(&s); // (as the session prints it: `text::print`, under `text::text_kept`)
                     // (read back as the generic parser reads it, or as Pondra's SQL does, its dialect's hooks after: a lambda's
                     // `LAMBDA x: …` is the arrow there, and `unnest(…) AS u (v)` in FROM is another tree, which prints the same
                     // words but its keyword's case, `UNNEST(…)`)

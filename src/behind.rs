@@ -73,7 +73,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     let mut select = vec![];
     for (name, expr) in &d.dimensions {
         named.push(name.to_lowercase());
-        select.push(format!("{expr} AS {}", ident(name)));
+        select.push(format!("{} AS {}", crate::text::print(expr), ident(name)));
     }
     let mut seen = vec![];
     for read in parts.iter().flat_map(|p| &p.reads) {
@@ -89,7 +89,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
         };
         let Some(name) = [last, written.clone()].into_iter().find(|n| !named.contains(&n.to_lowercase())) else { continue };
         named.push(name.to_lowercase());
-        select.push(format!("{read} AS {}", ident(&name)));
+        select.push(format!("{} AS {}", crate::text::print(read), ident(&name)));
     }
     let table = format!("'{}'", item.written.replace('\'', "''"));
     // one SELECT for each set of rows the aggregates read (each FILTER), the measures reading it named together: each
@@ -104,7 +104,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     }
     let mut sets: Vec<Set> = vec![];
     for p in &parts {
-        let key = p.filter.as_ref().map(|f| f.to_string());
+        let key = p.filter.as_ref().map(crate::text::print);
         let context = crate::at::written_at("", &p.mods);
         match sets.iter_mut().find(|s| s.filter == key && s.context == context && s.over == p.over.as_deref()) {
             Some(s) if s.names.contains(&p.measure.as_str()) => {}
@@ -145,7 +145,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
             let mut each = vec![];
             for (set, q) in sets.iter().zip(&selects) {
                 let at = crate::at::cell_at(d, &cell, set.mods)?;
-                let mut kept = at.iter().map(|c| format!("({c})")).collect::<Vec<_>>();
+                let mut kept = at.iter().map(|c| format!("({})", crate::text::print(c))).collect::<Vec<_>>();
                 let pick = match set.over {
                     Some("last") => Some("max"),
                     Some("first") => Some("min"),
@@ -202,7 +202,7 @@ pub fn asked(parts: &[String], cte: &dyn Fn(&str) -> Option<ast::Query>, view: &
             if let Some(asked) = over_view(&c, &measure, view)? {
                 return Ok(asked);
             }
-            let text = c.to_string();
+            let text = crate::text::print(&c);
             let d = definition_of(&text)?;
             return Ok((std::sync::Arc::new(d), Behind { query: Some(text), measure, ..Behind::default() }));
         }
@@ -252,7 +252,7 @@ fn over_view(q: &ast::Query, column: &str, view: &dyn Fn(&str) -> Option<std::sy
         let what = if column.is_empty() { "no measure".to_string() } else { format!("no column {column} holding a measure") };
         return Err(coded("42703", format!("pondra.rows_behind: the WITH query over {shown} shows {what}")));
     }
-    let filter = s.selection.as_ref().map(|w| w.to_string());
+    let filter = s.selection.as_ref().map(crate::text::print);
     Ok(Some((d, Behind { view: shown, measure: measures.join(", "), filter, ..Behind::default() })))
 }
 

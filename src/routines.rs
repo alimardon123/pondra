@@ -46,10 +46,10 @@ pub fn key(name: &str) -> String { format!("r/{name}") }
 
 /// `CREATE [OR REPLACE] MACRO …`, as sqlparser reads it.
 pub fn of_macro(args: &Option<Vec<ast::MacroArg>>, def: &ast::MacroDefinition) -> Routine {
-    let params = args.iter().flatten().map(|a| Param { name: ident(&a.name), ty: None, default: a.default_expr.as_ref().map(|e| e.to_string()) }).collect();
+    let params = args.iter().flatten().map(|a| Param { name: ident(&a.name), ty: None, default: a.default_expr.as_ref().map(crate::text::print) }).collect();
     let (kind, body) = match def {
-        ast::MacroDefinition::Expr(e) => (Kind::Macro, e.to_string()),
-        ast::MacroDefinition::Table(q) => (Kind::Table, q.to_string()),
+        ast::MacroDefinition::Expr(e) => (Kind::Macro, crate::text::print(e)),
+        ast::MacroDefinition::Table(q) => (Kind::Table, crate::text::print(&**q)),
     };
     grouped(Routine { kind, params, language: String::new(), body, returns: None, with: Options::default() })
 }
@@ -184,7 +184,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 r.returns = Some(p.parse_data_type()?.to_string());
             }
         } else if !procedure && p.parse_keyword(Keyword::RETURN) {
-            (body, expression) = (Some(p.parse_expr()?.to_string()), true);
+            (body, expression) = (Some(crate::text::print(&p.parse_expr()?)), true);
         } else if p.parse_keyword(Keyword::AS) {
             body = match text_of(p)? {
                 Some(t) => Some(t),
@@ -195,11 +195,11 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 }
                 None if p.parse_keyword(Keyword::TABLE) => {
                     r.kind = Kind::Table; // (DuckDB's: CREATE FUNCTION f(x) AS TABLE SELECT …)
-                    Some(p.parse_query()?.to_string())
+                    Some(crate::text::print(&p.parse_query()?))
                 }
                 None => {
                     expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1)
-                    Some(p.parse_expr()?.to_string())
+                    Some(crate::text::print(&p.parse_expr()?))
                 }
             };
         } else if let Some(k) = p.parse_one_of_keywords(&[Keyword::IMMUTABLE, Keyword::STABLE, Keyword::VOLATILE]) {
@@ -968,7 +968,7 @@ fn show_defined(sql: &str) -> Option<String> {
 /// `information_schema.schemata`, `secrets()`, `pondra.users` and `pondra.grants`, as Snowflake has them. (`SHOW FUNCTIONS` is every function a query may call,
 /// as DataFusion lists them: its own, and the Python ones.) `SHOW TABLES` answers as DuckDB does: the current schema's
 /// tables and views by name, and the session's temporary ones; `SHOW ALL TABLES` every schema's, with their columns and
-/// types (`pondra.tables`, `information_schema.columns`).
+/// types by their one names (`pondra.tables`, `pondra.parts`: step 8 D2b).
 pub(crate) fn show(sql: &str) -> Option<String> {
     // (SHOW, and DESCRIBE / DESC SHARE: the only words the regexes below can start with; any other statement skips them.)
     if !matches!(crate::text::head(sql).as_str(), "show" | "describe" | "desc") {
@@ -977,7 +977,7 @@ pub(crate) fn show(sql: &str) -> Option<String> {
     static TABLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(all\s+)?tables\s*;?\s*$").expect("a regex"));
     if let Some(m) = TABLES.captures(sql) {
         return Some(match m.get(1) {
-            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
+            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.name ORDER BY c.position) AS column_names, array_agg(c.type ORDER BY c.position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN pondra.parts c ON c.position IS NOT NULL AND c.lake = t.lake AND c.schema = t.schema AND c.object = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
             None => {
                 // (and the session's temporary tables and views, as DuckDB lists them: `temp.rs`)
                 let (tables, views) = crate::temp::listed();
@@ -1337,7 +1337,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
     let answer = crate::app::answering(async {
         match who.files {
-            true => app.query_as(&crate::sys::planned(sql)?, Some("0"), true, &who.scope).await, // (a file here: this node only)
+            true => app.query_as(&crate::sys::planned(sql)?, None, Some("0"), true, &who.scope).await, // (a file here: this node only)
             false => app.query(sql, None, &who.scope).await,
         }
     });
@@ -2227,7 +2227,7 @@ mod tests {
     #[test]
     fn show_tables_answers_as_duckdb() {
         assert_eq!(show("SHOW TABLES").unwrap(), "SELECT name FROM pondra.tables WHERE lake = current_database() AND schema = current_schema() ORDER BY name");
-        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
+        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.name ORDER BY c.position) AS column_names, array_agg(c.type ORDER BY c.position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN pondra.parts c ON c.position IS NOT NULL AND c.lake = t.lake AND c.schema = t.schema AND c.object = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
         assert_eq!(show("SHOW TABLES LIKE 'a%'"), None);
     }
 }

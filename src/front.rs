@@ -51,6 +51,13 @@ pub trait Host: Send + Sync {
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send;
     /// An enum type's labels, in order; None: no such type.
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send;
+    /// The types a table's columns were declared as where their Arrow types don't say them (`types::one_name`: `uuid`,
+    /// `character varying(3)`, an enum's name), by column, from the catalog: what DESCRIBE and SHOW COLUMNS name them by.
+    /// Empty for a view, a file, a name with no table or one its asker may not read, and where no catalog runs (a page).
+    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send {
+        let _ = name;
+        async { HashMap::new() }
+    }
     /// A query the front's passes ask before they can write theirs (`friendly`: a `PIVOT`'s values, the columns
     /// `COLUMNS(…)` and `SUMMARIZE` read), planned as the host plans a user's query, after its front. Its rows are
     /// read only if the pass needs them.
@@ -101,6 +108,7 @@ pub trait Front: Send + Sync {
     fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
+    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
 }
@@ -124,6 +132,7 @@ impl<H: Host + 'static> Front for H {
         })
     }
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> { Box::pin(Host::enum_labels(self, name)) }
+    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::declared(self, name)) }
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>> { Box::pin(Host::ask(self, sql)) }
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>> { Box::pin(Host::collect(self, frame)) }
 }
@@ -148,6 +157,7 @@ impl<'x> Host for dyn Front + 'x {
         }
     }
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send { async move { Front::enum_labels(self, name).await } }
+    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::declared(self, name).await } }
     fn ask(&self, sql: &str) -> impl Future<Output = Result<DataFrame>> + Send { async move { Front::ask(self, sql).await } }
     fn collect(&self, frame: DataFrame) -> impl Future<Output = Result<Vec<RecordBatch>>> + Send { Front::collect(self, frame) }
 }
@@ -289,6 +299,9 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     if let Some(q) = crate::friendly::describe(host, sql).await? {
         return Ok(Expanded::of_text(q)); // (DuckDB's DESCRIBE, its columns and SQL's type names, the same way)
     }
+    if let Some(q) = crate::friendly::show_columns(host, sql).await? {
+        return Ok(Expanded::of_text(q)); // (SHOW COLUMNS as DESCRIBE names the types)
+    }
     let by_name = crate::friendly::by_name(host, sql).await?; // (DuckDB's INSERT … BY NAME, the query's columns named)
     let sql: &str = by_name.as_deref().unwrap_or(sql);
     // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
@@ -316,8 +329,9 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     // read with the fallback dialect's hooks, DuckDB's `FROM t WHERE …` among them)
     let mut stmts = match crate::parsed::pondra(sql) {
         Ok(stmts) => stmts,
-        // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives)
-        Err(e) if crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
+        // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives; not for a
+        // view that ends in EMIT FINAL, which no dialect reads: `write` reads it without those words, every hook's form in it)
+        Err(e) if crate::once::emit_final(sql).is_none() && crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
         Err(_) => return if expands { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)

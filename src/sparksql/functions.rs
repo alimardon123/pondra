@@ -108,7 +108,6 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkFormatNumber::new()));
-    ctx.register_udaf(super::round::SparkMode::udaf());
     super::aes::SparkAes::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::generate::SparkGenerate::new())); // (spark_generate: explode's and inline's rows, `generate.rs`)
     super::raise::SparkRaise::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
@@ -171,7 +170,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["array_insert", "sequence", "months_between", "to_csv", "from_csv", "schema_of_csv"].into_iter().chain(super::dates::MAKE_TIMESTAMPS.map(|(n, ..)| n)).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`, `SparkMakeTimestamp`, `csv::SparkToCsv`, `SparkFromCsv`, `SparkSchemaOfCsv`)
     names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
     names.insert("window_time".into(), "spark_window_time".into()); // (and this: `timewindows::SparkWindowTime`; window and session_window are the turn's, `sparksql::time_windows`)
-    names.extend(["bround", "mode", "format_number"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`, `round::SparkFormatNumber`)
+    names.extend(["bround", "mode", "format_number"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `quantiles::Mode`, the core's, `round::SparkFormatNumber`)
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.extend([("upper", "spark_upper"), ("ucase", "spark_upper"), ("lower", "spark_lower"), ("lcase", "spark_lower"), ("initcap", "spark_initcap")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `letter_case::originals`)
@@ -1905,5 +1904,25 @@ mod tests {
         ] {
             assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
         }
+    }
+
+    /// The names a session has as functions (scalar, aggregate, window and table), lower-cased and sorted.
+    fn function_names(ctx: &datafusion::prelude::SessionContext) -> std::collections::BTreeSet<String> {
+        let state = ctx.state();
+        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys())
+            .chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
+    }
+
+    /// The names `add` registers beyond a plain session's are the spark set's, and `kept::SPARK_NAMES` is them: the lean build
+    /// refuses each by name (`kept::spark_function`), so the list must stay the spark set's own. A mismatch prints the new names
+    /// as a Rust array literal, to paste into kept.rs.
+    #[test]
+    fn spark_names_are_listed() {
+        use datafusion::prelude::SessionContext;
+        let plain = function_names(&SessionContext::new());
+        let added: Vec<String> = function_names(&super::add(SessionContext::new())).difference(&plain).cloned().collect();
+        let listed = crate::kept::SPARK_NAMES.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let literal = added.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        assert_eq!(added, listed, "kept::SPARK_NAMES is out of date; the spark set adds: &[{literal}]");
     }
 }

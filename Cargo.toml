@@ -8,7 +8,7 @@ repository = "https://github.com/alimardon123/pondra"
 publish = false # (not on crates.io yet: pip and npm carry the binary)
 
 [features]
-default = ["server", "wasm-host"]
+default = ["server", "wasm-host", "spark"]
 # A node: the lake and its doors. Without it the library is the parts a browser build shares (`src/lib.rs`).
 # DataFusion's decoders and encoders for compressed CSV and JSON (gzip, zstd, bzip2, xz) are a node's: a page has none,
 # and refuses a compressed file by name (`ext_names::compression`).
@@ -29,6 +29,11 @@ doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "d
 # it (`--no-default-features --features server`, a lean one) refuses such a part by name, as a page does (`extension.rs`):
 # wasmtime and Cranelift are 6.5% of the shipped program's code (12-09, step 16's lean pass).
 wasm-host = ["lake", "dep:wasmtime"]
+# Spark SQL: its language (`SET language = spark`, `spark_sql('…')`) and PySpark's functions (`sparksql/`, datafusion-spark).
+# A page has it (web/ asks for it). A build without it refuses Spark SQL by name (`kept.rs`), and also refuses by name each
+# function the spark set adds (`kept::SPARK_NAMES`: `pmod`, `format_string`, and the `spark_` names a view made in Spark SQL
+# keeps); `mode` and `list_mode` are the core's (`quantiles::Mode`). Spark's part is 2.0% of the shipped program's code (12-09).
+spark = ["dep:datafusion-spark", "dep:quick-xml"]
 # jemalloc's heap profiling and statistics built in (Linux), for a soak whose nodes dump their
 # heaps: soak.yml's `binary: heap`, read by tools/heap_report.py. Off unless asked: a node built
 # with it profiles nothing until `_RJEM_MALLOC_CONF` says `prof:true`.
@@ -116,11 +121,11 @@ unicode-normalization = "0.1" # (`strip_accents` and `nfc_normalize`, NFD and NF
 percent-encoding = "2" # (a page's `/files/…` names, decoded as the HTTP door's path is: `page.rs`'s `file_name`; already in Cargo.lock through url)
 http = { workspace = true, optional = true }
 datafusion-functions-json = "0.55" # json_get(…), ->, ->> over JSON strings (Kafka raw values, semi-structured columns)
-datafusion-spark = "55.1" # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
+datafusion-spark = { version = "55.1", optional = true } # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
 regex.workspace = true
 libm = "0.2" # (DuckDB's gamma, lgamma and nextafter: `duck_math.rs`; already in Cargo.lock through a dependency)
 md-5 = "0.11" # (md5_number_lower and md5_number_upper: `duck_math.rs`; already built for DataFusion's md5)
-quick-xml = { version = "0.41", default-features = false } # (Spark's xpath functions read XML: sparksql/xpath.rs; already built for object_store's bucket listings)
+quick-xml = { version = "0.41", default-features = false, optional = true } # (Spark's xpath functions read XML: sparksql/xpath.rs; already built for object_store's bucket listings)
 aho-corasick.workspace = true
 csv-core = "0.1.13" # (the CSV reader Arrow reads with: a COPY INTO refusal's line is found by reading the file as it does)
 postgres-types = { version = "0.2", optional = true } # (DECIMAL as NUMERIC over the Postgres protocol; already built for pgwire)

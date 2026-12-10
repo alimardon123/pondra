@@ -133,7 +133,7 @@ fn create(c: ast::CreateIndex) -> Result<Change> {
     ensure!(!c.columns.is_empty(), "CREATE INDEX … ON table (column [, …]): the columns it is on");
     let keys = c.columns.iter().map(|k| {
         let class = k.operator_class.as_ref().map_or(String::new(), |c| format!(" {c}"));
-        Key { expr: k.column.expr.to_string(), rest: format!("{class}{}", k.column.options) }
+        Key { expr: crate::text::print(&k.column.expr), rest: format!("{class}{}", k.column.options) }
     }).collect();
     Ok(Change::Create {
         name: c.name.as_ref().map(crate::text::object),

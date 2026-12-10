@@ -134,6 +134,8 @@ and `fill` as its `caller`, which says what it wrote, or why it failed (a fillin
 again, a row each time). So is each run of a view kept by key, a stream join or an emission, and each run of a
 streaming task's shard, that wrote something or failed (one that found nothing to do has none); a job's ok runs
 that a commit started are one row a minute for the job, its notices saying how many runs and rows (`3 runs, 5 rows written`).
+A user reads the runs of the views it may read, and of the streaming tasks that write a table it may read; a call's
+and a task's tick's rows are everyone's, as before.
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -154,8 +156,8 @@ that a commit started are one row a minute for the job, its notices saying how m
 | `parent` | `VARCHAR` | a task that runs `AFTER` others: its graph's first run (that row's `id`); null for the rest |
 | `started_by` | `VARCHAR` | what started it: `asked` (a call, `EXECUTE TASK`), `tick 1733616000000` (a schedule's tick, in ms), `after task-load-…` (the runs it followed), `commit 412` (the commit a filling is as of) |
 | `place` | `VARCHAR` | null for now |
-| `why` | `VARCHAR` | null for now |
-| `peak_memory` | `BIGINT` | null for now |
+| `why` | `VARCHAR` | a view's run (`view.rerun`): why it went the way it did, its pick of the work (the groups a change touches, every group, its whole query); null for the rest |
+| `peak_memory` | `BIGINT` | a job's run (`view.rerun`, `view.join`, `view.emit`, `stream_task`): the most memory its queries held at once, in bytes; a minute's row, the most of its runs'. Null for the rest |
 
 ```sql
 CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$
@@ -414,7 +416,8 @@ part of that table, and not its definition.
 | `lake`, `schema`, `object` | where the object it is inside is |
 | `object_kind` | that object's kind, as `pondra.objects` names it |
 | `name` | the part's name: a column's SQL name, a constraint's name, a parameter's, a label |
-| `type` | a column's or parameter's type, or null |
+| `position` | a column's or measure's place among its table's or view's columns as you are shown them, from 1; null for any other part |
+| `type` | a column's type by its one name, as `DESCRIBE` names it (`bigint`, `character varying(3)`, `uuid`, an enum type's name), a parameter's type, or null |
 | `comment` | a column's comment, or a question's words; else null |
 | `definition` | a key's, link's or check's SQL, a measure's expression, a question's query, or a parameter's `DEFAULT`; else null |
 | `label`, `synonyms`, `format`, `unit`, `instructions` | what a column or measure means, as `ALTER … ALTER COLUMN c SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of columns, `synonyms` joined with `, `; null where none is said |
@@ -467,13 +470,13 @@ SELECT kind, object, name, type, comment FROM pondra.parts WHERE object = 'sales
 ```
 
 ```text
-+--------+--------+--------+---------+-----------------------+
-| kind   | object | name   | type    | comment               |
-+--------+--------+--------+---------+-----------------------+
-| column | sales  | id     | BIGINT  |                       |
-| column | sales  | net    | DOUBLE  | revenue after refunds |
-| column | sales  | region | VARCHAR |                       |
-+--------+--------+--------+---------+-----------------------+
++--------+--------+--------+------------------+-----------------------+
+| kind   | object | name   | type             | comment               |
++--------+--------+--------+------------------+-----------------------+
+| column | sales  | id     | bigint           |                       |
+| column | sales  | net    | double precision | revenue after refunds |
+| column | sales  | region | text             |                       |
++--------+--------+--------+------------------+-----------------------+
 ```
 
 The word is in the column's comment, not its name:
@@ -636,6 +639,8 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `kind` | `rows` (no `GROUP BY`), `aggregate`, `window`, `sessions`, `stream join`, `history` or `matches` (a `MATCH_RECOGNIZE` with `EMIT FINAL`) |
 | `refresh` | `incremental` (from each write's rows, in its commit), `by key` (the groups a commit touched, worked out again right after it) or `full` (its query run whole again) |
 | `reason` | why a view is kept by key or run whole, or null |
+| `how` | each step of its query, top down, a text each in a list, with how it takes a change: `row by row`, `adds up`, `the join rule`, `by key` (and why: `median() needs every row of a group`), `first rows` or `run whole`, and what each changed row costs it (`per changed row, one merge into its group's row`); as `EXPLAIN CREATE MATERIALIZED VIEW` says it in its `node` rows. Null for a view of sessions, a stream join, `EMIT FINAL` or `MATCH_RECOGNIZE`, kept by their own rules. NULL for a view made by a release before this column; CREATE OR REPLACE fills it |
+| `why` | its newest run's pick: `by key` with the keys it worked out again, `whole`, a span; from the node that paces its runs, as `error` is (NULL on another node, or before its first run since that node started; `pondra.runs` keeps every run's); null for a view that follows row by row |
 | `moves` | when a view that runs its query again moves, if not as its tables change: `SCHEDULE '1 minute'` (at most once a minute), `SCHEDULE 'cron …'` (at each tick) or `AFTER task` (once the tasks it follows have ended well); null: with its tables |
 | `suspended` | true while `ALTER MATERIALIZED VIEW … SUSPEND` holds it still |
 | `reads` | other tables its query reads, or null |

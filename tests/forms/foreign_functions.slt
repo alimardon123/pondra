@@ -124,12 +124,12 @@ SELECT substirng('abc', 1, 1)
 statement error 42703 Did you mean 'category'
 SELECT categry FROM (SELECT 1 AS category) AS s
 
-# An Arrow type's name in a cast: the SQL name to write
-statement error 42704 write VARCHAR
+# An Arrow type's name in a cast: its one name, to write
+statement error 42704 write text
 SELECT CAST(1 AS Utf8)
 
-statement error 42704 write VARCHAR
+statement error 42704 write text
 SELECT 1::LargeUtf8
 
-statement error 42704 write DECIMAL\(10, 2\)
+statement error 42704 write numeric\(10,2\)
 SELECT CAST(1 AS Decimal128(10,2))

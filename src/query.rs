@@ -1869,15 +1869,27 @@ pub fn table_ref(name: &str) -> datafusion::common::TableReference {
 /// (`Catalog::get_many`), and the rounds are checked to be of one commit (`Catalog::moved_since`), all read again if not.
 /// A statement's reads follow what it names, not how many tables the lake holds (the write-set rule:
 /// designs/redesign/redesign.md §4). None: a text the parser doesn't take (it reads every table and view, as before).
-pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], scope: &crate::rights::Scope) -> Result<Option<Named>> {
-    let state = ctx.state();
-    let options = state.config().options();
-    let (dialect, catalog, normalize) = (options.sql_parser.dialect.clone(), options.catalog.clone(), options.sql_parser.enable_ident_normalization);
+/// `parse`: a door's query's parse, handed down as a value (`session_parsed`): the first text, the statement's own, is
+/// read from it (`engine::handed_query`), every other text from its own parse (`engine::kept_query`).
+pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, scope: &crate::rights::Scope) -> Result<Option<Named>> {
+    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read three settings)
+    let (dialect, catalog, normalize) = {
+        let shared = ctx.state_ref();
+        let state = shared.read();
+        let options = state.config().options();
+        (options.sql_parser.dialect.clone(), options.catalog.clone(), options.sql_parser.enable_ident_normalization)
+    };
     // (what a text names, `mentioned.rs`: each table as the planner asks for it, and as written, not lower-cased, so a caller
     // that names a table unquoted and then looks it up by its own name, as `views::join` does, finds it, as it did when every
     // table whose name was a word of the text was read)
-    let refers = |sql: &str| -> Option<crate::mentioned::Mentioned> {
-        let stmt = crate::engine::kept_query(&state, sql).map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?; // (the statement's own parse: `engine::kept_query`)
+    let refers = |sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>| -> Option<crate::mentioned::Mentioned> {
+        let shared = ctx.state_ref();
+        let state = shared.read(); // (sync, and no await while it is held)
+        let stmt = match parse {
+            Some(parse) => crate::engine::handed_query(&state, sql, parse), // (a door's query: its parse, handed down)
+            None => crate::engine::kept_query(&state, sql), // (the statement's own parse, or a view's: `engine::kept_query`)
+        };
+        let stmt = stmt.map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?;
         crate::mentioned::Mentioned::of(sql, &stmt, normalize)
     };
     // (the tables this session's transaction made: its own entries, `txn::made_in`; and the ones it dropped: none to it)
@@ -1889,7 +1901,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], sc
         loop {
             let mut names = vec![];
             for text in pending.drain(..) {
-                let Some(m) = refers(&text) else { return Ok(None) };
+                let Some(m) = refers(&text, parse.filter(|_| own)) else { return Ok(None) };
                 if own && m.every {
                     return Ok(Some(Named { mentioned: m, ..Named::default() })); // (a listing: every table is read, `session_reading`)
                 }
@@ -1991,7 +2003,15 @@ fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: &'a std::c
 /// is registered in it (the tables it may read, the system tables, a listing's columns) is what `scope` may see. No
 /// planning in it reads the task's caller.
 pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
-    session_reading(lake, sql, except, upto, false, scope).await
+    session_reading(lake, sql, None, except, upto, false, scope).await
+}
+
+/// `session_for` a door's query (phase 6, step 8), or a part of one spread over the nodes (`spmd::shared`): what it
+/// names read from its parse in `parse`, handed down as a value (`App::query_front`, or `spmd::Slice::tree` for a
+/// part), or, with none there, its text's, made once and left there for its plan (`engine::handed_query`). Nothing
+/// finds its parse by its text.
+pub async fn session_parsed(lake: &Lake, sql: &str, parse: &std::sync::OnceLock<crate::context::Parsed>, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    session_reading(lake, sql, Some(parse), "", None, false, scope).await
 }
 
 /// The tables the statements planned in a remembered run read (`session_reading`), and whether one read anything those
@@ -2030,8 +2050,8 @@ pub(crate) async fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, w
 }
 
 /// `session_for`, every table and view read and their names matched against the text's words when `scan` (as every
-/// statement did before `named_records`: the oracle its test checks against).
-async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
+/// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`).
+async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
@@ -2059,7 +2079,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     let target = TARGET.try_with(|t| t.clone()).ok().filter(|_| crate::text::contains_ci(sql, TARGET_NAME));
     let target_text = target.as_ref().map(|(t, ..)| format!("SELECT 1 FROM {}", crate::write::sql_name(t)));
     let texts: Vec<&str> = std::iter::once(sql).chain(temps.iter().map(|(_, s)| s.as_str())).chain(target_text.as_deref()).collect();
-    let records = if scan { None } else { named_records(lake, &ctx, &texts, scope).await? };
+    let records = if scan { None } else { named_records(lake, &ctx, &texts, parse, scope).await? };
     // (a listing reads every table; a text the parser doesn't take reads the tables its words name, as before)
     let listing = match &records {
         Some(n) => n.mentioned.every,
@@ -2108,7 +2128,13 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     };
     // (a MERGE's queries name them for its target alone: the other tables are read as its own text names them)
     let (target_deleted, (named_sys, deleted)) = (deleted, target.as_ref().map_or((named_sys, deleted), |(_, own, _)| *own));
-    let (catalog, normalize) = (ctx.state().config().options().catalog.clone(), ctx.state().config().options().sql_parser.enable_ident_normalization);
+    // (a read guard, not a clone of the state: a clone costs a statement about 0.3M instructions, and these read two settings)
+    let (catalog, normalize) = {
+        let shared = ctx.state_ref();
+        let state = shared.read();
+        let options = state.config().options();
+        (options.catalog.clone(), options.sql_parser.enable_ident_normalization)
+    };
     let quoted: std::collections::BTreeSet<String> = mentioned.iter().flat_map(|m| local(&catalog, &m.quoted)).collect();
     let default = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog"); // (`lake.schema.table`)
     for s in crate::ddl::schemas(lake).await?.into_iter().filter(|s| s != PUBLIC) {
@@ -2355,7 +2381,7 @@ async fn session_reading(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
             Some(meta) => named(&ctx, table_view(lake, &ctx, crate::runs::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
             None => crate::runs::no_runs()?,
         };
-        system.register_table("runs".into(), runs)?;
+        system.register_table("runs".into(), crate::runs::visible(lake, &ctx, runs, scope).await?)?;
         if crate::audit::check(&text, scope)? {
             // (a superuser's only: `audit.rs`)
             let audit = match lake.cat.meta(&crate::store::table_key(crate::audit::TABLE)).await? {
@@ -2509,6 +2535,41 @@ pub fn task_with_peak(state: &SessionState, peak: &Arc<PeakRecordingPool>) -> Re
     let rt = RuntimeEnvBuilder::from_runtime_env(state.runtime_env()).with_memory_pool(peak.clone()).build_arc()?;
     Ok(Arc::new(TaskContext::from(state).with_runtime(rt)))
 }
+
+/// A job's run's pool (`peaked`), over the lake's (`lake`), and the lake's session states over it by their partitions:
+/// each made once a run (`job_state`), where a statement's own would make its state again (7% of a short query).
+struct JobPeak {
+    lake: Pool,
+    peak: Arc<PeakRecordingPool>,
+    states: std::sync::Mutex<std::collections::HashMap<usize, SessionState>>,
+}
+
+tokio::task_local! {
+    /// The job's run being made (`peaked`).
+    static JOB_PEAK: Arc<JobPeak>;
+}
+
+/// `run`, every session made in it over `lake`'s pool (`lake.rt`) taking one pool over it (`job_state`, `engine::sessions`),
+/// with the most its statements held at once: a job's run's peak (its `pondra.runs` row's `peak_memory`, J9). A run in a
+/// run is the outer one's too: its pool is over the outer's.
+pub(crate) async fn peaked<T>(lake: &Pool, run: impl std::future::Future<Output = T>) -> (T, usize) {
+    let outer = JOB_PEAK.try_with(|j| same_pool(&j.lake, lake).then(|| j.peak.clone() as Pool)).ok().flatten();
+    let peak = Arc::new(PeakRecordingPool::new(outer.unwrap_or_else(|| lake.clone())));
+    let job = Arc::new(JobPeak { lake: lake.clone(), peak: peak.clone(), states: Default::default() });
+    let out = JOB_PEAK.scope(job, run).await;
+    (out, peak.peak_reserved())
+}
+
+/// `kept`, a lake's session state of `partitions`, over the pool of the job's run being made over that lake's (`peaked`):
+/// `over` makes it from that pool, once a run (a state the lake makes again meanwhile, after a CREATE FUNCTION, is the next
+/// run's). None outside a run, or for another lake.
+pub(crate) fn job_state(kept: &SessionState, partitions: usize, over: impl FnOnce(Pool) -> SessionState) -> Option<SessionState> {
+    let job = JOB_PEAK.try_with(|j| j.clone()).ok().filter(|j| same_pool(&j.lake, &kept.runtime_env().memory_pool))?;
+    let mut states = job.states.lock().unwrap();
+    Some(states.entry(partitions).or_insert_with(|| over(job.peak.clone())).clone())
+}
+
+fn same_pool(a: &Pool, b: &Pool) -> bool { std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)) }
 
 /// Whether a query ran out of memory, so a frugal run may help (DataFusion's "Resources exhausted", 53200).
 /// A spill past its cap carries the same words (53100), and a frugal run would spill to the cap again.
@@ -2681,14 +2742,17 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
     let scope = &crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the session's: none, nothing)
     let (mut failed, mut planned_only) = (None, vec![]);
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
+    // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
+    // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
+    let state = ctx.state();
     while !views.is_empty() {
         let before = views.len();
         let mut left = vec![];
         for (name, sql) in views {
-            match self::sql(ctx, &crate::sys::planned(&sql)?).await {
-                Ok(df) => {
+            match crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await {
+                Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
-                    let view = Arc::new(datafusion::catalog::view::ViewTable::new(df.into_unoptimized_plan(), Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
+                    let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
                     match guarded(scope, &name, view.clone(), listing, &asked) {
                         Some(v) => ctx.register_table(table_ref(&name), v)?,
                         None => {
@@ -3004,7 +3068,7 @@ mod tests {
                 ("SELECT * FROM \"a$new-0123abcd\"", &["a$new-0123abcd"]),
             ];
             for (sql, names) in cases {
-                let (named, scanned) = (session_for(&lake, sql, "", None, node).await?, session_reading(&lake, sql, "", None, true, node).await?);
+                let (named, scanned) = (session_for(&lake, sql, "", None, node).await?, session_reading(&lake, sql, None, "", None, true, node).await?);
                 let (mine, theirs) = (registered(&named), registered(&scanned));
                 assert_eq!(mine, names.iter().map(|n| n.to_string()).collect(), "{sql}: what it registered");
                 assert!(mine.is_subset(&theirs), "{sql}: {mine:?} beyond the scan's {theirs:?}");
@@ -3028,6 +3092,22 @@ mod tests {
             let unparsed = "SELECT * FROM a WHERE x = ANY(:list"; // (the parser doesn't take it: every table, as before)
             let ctx = session_for(&lake, unparsed, "", None, node).await?;
             assert!(registered(&ctx).contains("a") && !registered(&ctx).contains("b"), "{:?}", registered(&ctx));
+            // (a door's query: what it names read from its parse handed down, not from its text (`session_parsed`); with none
+            // handed, from its text's parse, made once and left for its plan)
+            let handed = std::sync::OnceLock::from(Arc::new(crate::parsed::generic("SELECT * FROM b")));
+            assert_eq!(registered(&session_parsed(&lake, "SELECT * FROM a", &handed, node).await?), ["b".to_string()].into(), "the parse handed down");
+            let none = std::sync::OnceLock::new();
+            assert_eq!(registered(&session_parsed(&lake, "SELECT * FROM a", &none, node).await?), ["a".to_string()].into(), "its text's");
+            assert!(none.get().is_some_and(|p| p.is_ok()), "its parse, left for its plan");
+            // (a text that doesn't begin as a query's: no parse made here, and DataFusion parses it, as it did; or its door's,
+            // where its door made one, as `kept_query` takes it)
+            let explain = std::sync::OnceLock::new();
+            assert!(registered(&session_parsed(&lake, "EXPLAIN SELECT * FROM a", &explain, node).await?).contains("a"));
+            assert!(explain.get().is_none(), "no parse made for nothing");
+            let (nested, doors) = ("(SELECT * FROM b)", std::sync::OnceLock::new());
+            let (ctx, kept) = crate::context::scope(async { let kept = crate::parsed::shared(nested); (session_parsed(&lake, nested, &doors, node).await, kept) }).await;
+            assert_eq!(registered(&ctx?), ["b".to_string()].into());
+            assert!(doors.get().is_some_and(|p| Arc::ptr_eq(p, &kept)), "its door's parse, none made here");
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
@@ -3128,7 +3208,7 @@ mod tests {
                 // (the rest of `session_reading`'s own work for SELECT 1, part by part)
                 let caught = took!({ let _r = lake.state::<crate::readings::Readings>()?.begin(); lake.caught_up().await? });
                 let set = took!({ let _ = crate::set::apply(ctx.clone()).await?; });
-                let records = took!({ let _ = named_records(&lake, &ctx, &["SELECT 1"], &scope).await?; });
+                let records = took!({ let _ = named_records(&lake, &ctx, &["SELECT 1"], None, &scope).await?; });
                 let schemas = took!({ let _ = crate::ddl::schemas(&lake).await?; lake.cat.settle().await? });
                 let point = "SELECT v FROM kv WHERE k = 1";
                 let read = took!({ let _ = session_for(&lake, point, "", None, &scope).await?; });

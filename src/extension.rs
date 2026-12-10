@@ -54,6 +54,11 @@ pub struct Installed {
     pub from: String,
     pub by: String,
     pub at_ms: u64,
+    /// The fingerprint of the ed25519 key whose signature the file carried: `ed25519:` then the key's SHA-256 in lower-case
+    /// hex. The root that key belongs to is Pondra's index, the lake's admin key, or (after the redesign) a repository. None:
+    /// unsigned, installed under `PONDRA_ALLOW_UNSIGNED_EXTENSIONS` (ADR-075 §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
     /// Its functions, as its `describe()` said when it was installed: a session registers those its query names.
     #[serde(default)]
     pub functions: Vec<Described>,
@@ -633,6 +638,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         from: kept_from(from),
         by: if by.is_empty() { "admin".to_string() } else { by.to_string() },
         at_ms: crate::log::now_ms(),
+        signed_by: None,
         functions,
         kinds: part.kinds.clone(),
         statements: part.statements.clone(),
@@ -644,14 +650,14 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
     })
 }
 
-/// Why this build runs no extension's part: a page has no host for one yet (X3 in the plan: after 1.0), and a node built
-/// without the `wasm-host` feature (a lean build, Cargo.toml) leaves the host out.
+/// Why this build runs no extension's part, and where one runs: a page has no host for one yet (X3 in the plan: after
+/// 1.0), and a node built without the `wasm-host` feature (a lean build, Cargo.toml) leaves the host out.
 #[cfg(feature = "lake")]
-fn no_host() -> &'static str {
+fn no_host() -> String {
     if cfg!(target_arch = "wasm32") {
-        "extensions in the page come after 1.0 (X3 in the plan)"
+        "extensions in the page come after 1.0 (X3 in the plan): a node runs them".into()
     } else {
-        "this build leaves out the extension host (built without the wasm-host feature)"
+        format!("this lean build leaves out the extension host (built without the wasm-host feature): {}", crate::codes::IN_THE_STANDARD_BUILD)
     }
 }
 
@@ -832,7 +838,7 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
 #[cfg(all(feature = "lake", not(feature = "wasm-host")))]
 pub async fn functions(lake: &Lake, _: &datafusion::prelude::SessionContext, calls: &(dyn Fn(&str) -> bool + Sync)) -> Result<()> {
     match named(listed(lake).await?, calls).first() {
-        Some((name, _)) => Err(coded("0A000", format!("{name} is an extension, and {}: run its functions on a node that has it", no_host()))),
+        Some((name, _)) => Err(coded("0A000", format!("{name} is an extension, and {}", no_host()))),
         None => Ok(()),
     }
 }
@@ -1842,9 +1848,9 @@ fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
 }
 
 /// `extensions()`: each extension's name, version, file's hash and size, where it came from, who installed it and when,
-/// whether it is built in (the DuckDB names, with the version `built in`), and what its grants give it: the hosts it reaches
-/// (`network`), the secrets it reads, by name (`secrets`), and the places it reads files from (`files`, step 15-4). `SHOW
-/// EXTENSIONS` reads it.
+/// which key signed it (`signed_by`, NULL when unsigned), whether it is built in (the DuckDB names, with the version
+/// `built in`), and what its grants give it: the hosts it reaches (`network`), the secrets it reads, by name (`secrets`),
+/// and the places it reads files from (`files`, step 15-4). `SHOW EXTENSIONS` reads it.
 #[cfg(feature = "lake")]
 pub fn register(ctx: &datafusion::prelude::SessionContext, lake: std::sync::Weak<Lake>) {
     ctx.register_udtf("extensions", Arc::new(Listing(lake)));
@@ -1882,6 +1888,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Field::new("installed_from", DataType::Utf8, true),
             Field::new("installed_by", DataType::Utf8, true),
             Field::new("installed_at", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new("signed_by", DataType::Utf8, true),
             Field::new("built_in", DataType::Boolean, false),
             Field::new("network", DataType::Utf8, true),
             Field::new("secrets", DataType::Utf8, true),
@@ -1904,6 +1911,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.from.as_str())).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.by.as_str())).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.at_ms as i64)).collect::<TimestampMillisecondArray>()),
+            Arc::new(rows.iter().map(|(_, r)| r.as_ref().and_then(|r| r.signed_by.as_deref())).collect::<StringArray>()),
             Arc::new(BooleanArray::from(rows.iter().map(|(_, r)| r.is_none()).collect::<Vec<bool>>())),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.network.is_empty()).map(|r| r.network.join(", "))).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.secrets.is_empty()).map(|r| r.secrets.join(", "))).collect::<StringArray>()),
@@ -2104,6 +2112,18 @@ mod tests {
         let e = answered("INSTALL words FROM spatial").err().unwrap();
         assert!(format!("{e:#}").starts_with("FROM spatial: the DuckDB repositories"), "{e:#}");
         assert!(answered("INSTALL 'a/b' FROM 'x'").is_err_and(|e| crate::codes::of(&e) == "0A000"));
+    }
+
+    #[test]
+    fn an_old_record_reads_unsigned_and_a_signers_fingerprint_round_trips() {
+        let old = r#"{"version":"0.1.0","sha256":"ab","bytes":3,"from":"x","by":"admin","at_ms":1}"#;
+        let r: Installed = serde_json::from_str(old).unwrap();
+        assert_eq!(r.signed_by, None);
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(!text.contains("signed_by"), "{text}");
+        let signed = Installed { signed_by: Some("ed25519:0f".to_string()), ..r };
+        let back: Installed = serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
+        assert_eq!(back.signed_by.as_deref(), Some("ed25519:0f"));
     }
 
     #[test]

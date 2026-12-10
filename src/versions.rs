@@ -26,8 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A type 2 version's first and last moments: the commits that opened and closed it (NULL while it is current).
-pub const START: &str = "__start_at";
-pub const END: &str = "__end_at";
+pub use crate::table_record::{END, START};
 
 /// At most this many commits a run steps through: its progress goes as far as it got, and the next run goes on.
 const STEPS: usize = 64;

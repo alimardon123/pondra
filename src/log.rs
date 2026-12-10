@@ -110,8 +110,8 @@ fn refused(e: &anyhow::Error) -> bool {
 pub struct Checks {
     /// Rows as the table (its rules, its name) holds them, checked: NOT NULL, CHECK, a held type in its own form (`rules::logged`).
     pub rows: Option<fn(&crate::table_record::Table, &str, RecordBatch) -> Result<RecordBatch>>,
-    /// A write the leader checks (`routed`), queued there (`constraints::routed`).
-    pub routed: Option<fn(Arc<Lake>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
+    /// A write the leader checks (`routed`), queued there (`constraints::routed`), with the table's entry the log read for it.
+    pub routed: Option<fn(Arc<Lake>, Arc<TableMeta>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
 }
 
 impl crate::registry::Section for Checks {
@@ -134,6 +134,12 @@ pub struct Src {
     /// from before sends none, and its producers' marks are the lake's, as they were.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub door: bool,
+    /// The table its rows were made for, by that table's own id (`TableMeta::marks`): the leader takes them only into it,
+    /// not into another table that took its name since (`Ack::gone`): a streaming task's run across its target's RENAME and
+    /// a CREATE under the old name (audit 12-09 M3). None: whichever table has the name, as before (a node from before, a
+    /// door, a table made before 12-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_table: Option<String>,
 }
 
 /// The name a producer's mark is kept under (`p/{name}`), on the leader, with the table its batch goes to as the leader has
@@ -296,9 +302,11 @@ pub enum Outcome {
 
 /// Do a table's rows go through its leader's checked append, under the lake's lock (`constraints::queue`), not the log's
 /// plain queue? An enforced UNIQUE's are checked there (`constraints.rs`); a table GROUP BY views join has their groups
-/// worked out again there, as an INSERT's are (M18b2). The one rule: this lake's queue (`Log::queued`) and a row door's
-/// batch into another database's table (`write::flush_there`) both ask it.
-pub fn routed(meta: &TableMeta) -> bool { meta.enforced() || meta.looked_up }
+/// worked out again there, as an INSERT's are (M18b2); a keyed table views kept from each change follow has the rows its
+/// batch replaces looked up there, once per batch, and handed back to them (`TableMeta::taken_back`, keyed views B3). The
+/// one rule: this lake's queue (`Log::queued`) and a row door's batch into another database's table (`write::flush_there`)
+/// both ask it, and the sequencer refuses as stale what a node that didn't route it sent (`commit`, step 2).
+pub fn routed(meta: &TableMeta) -> bool { meta.enforced() || meta.looked_up || meta.taken_back }
 
 /// Rows `shape` made for a table's rules (the engine's `rules::Shaped`), with the rules they were shaped for: the log takes them
 /// without checking them again while the table's rules are the same (R9), and commits the rows their checks derived with them.
@@ -324,6 +332,17 @@ pub struct Append {
     /// flush as parts no producer names, packed after every append's part (`pack_seeded`): a duplicate takes them out of the
     /// flush with it (`commit`'s `Retry`), so they commit once, with its rows.
     pub also: Vec<(String, RecordBatch)>,
+    /// What the views that follow its table derive from in place of its rows (`views::derive`), by table: a keyed table's
+    /// change gives its rows without their delete markers, and the rows it replaces as `{t}$deleted` holds an append table's
+    /// (`change::appends`, from the rows the change found). Never stored, so a flush sent on carries none.
+    pub followed: Option<Vec<(String, RecordBatch)>>,
+}
+
+impl Append {
+    /// What the views that follow its table derive from (`views::derive`): `followed`, else its rows.
+    fn derived_from(&self) -> Vec<(String, RecordBatch)> {
+        self.followed.clone().unwrap_or_else(|| vec![(self.table.clone(), self.batch.clone())])
+    }
 }
 
 /// Why an append failed, as its producer hears it. `lost`: the flush went out and no answer came back (the request failed
@@ -526,8 +545,9 @@ impl Log {
                 let ids: Vec<String> = m.rule_ids().map(str::to_string).collect();
                 if routed(&m) {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
-                    // worked out again there, under the lake's lock, as an INSERT's are: M18b2)
-                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), table, src, batch, also, Some(ids))?));
+                    // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
+                    // change follow: the rows its batch replaces handed back to them there, B3)
+                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, Some(ids))?));
                 }
                 (batch, ids)
             }
@@ -536,7 +556,7 @@ impl Log {
         let (ack, rx) = oneshot::channel();
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
-        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also }).await.map_err(|_| anyhow!("log closed"))?;
+        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
         Ok(Either::Left(async move {
             match rx.await {
                 Ok(answer) => Ok(answer?),
@@ -617,7 +637,8 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                 let n = pending.len();
                 let mut kept = vec![];
                 for a in pending.drain(..) {
-                    let rows = BTreeMap::from([(a.table.clone(), vec![a.batch.clone()])]);
+                    let mut rows: BTreeMap<String, Vec<RecordBatch>> = BTreeMap::new();
+                    a.derived_from().into_iter().for_each(|(t, b)| rows.entry(t).or_default().push(b));
                     match derived(lake, &rows, &BTreeMap::new()).await {
                         Err(e) if refused(&e) => drop(a.ack.send(Err(format!("{e:#}").into()))),
                         _ => kept.push(a),
@@ -722,8 +743,10 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
             None => a.batch.clone(),
         };
         add(&a.table, &stored, Some(a.src.clone()), a.placed, a.rules.clone())?;
-        by_table.entry(a.table.clone()).or_default().push(a.batch.clone());
-        by.entry(a.table.clone()).or_default().push(a.src.producer.clone());
+        for (table, batch) in a.derived_from() {
+            by_table.entry(table.clone()).or_default().push(batch);
+            by.entry(table).or_default().push(a.src.producer.clone());
+        }
     }
     // (after every append's part, so part i is append i: `send` takes a retried one out by its part's index)
     for (table, batch) in pending.iter().flat_map(|a| &a.also) {
@@ -1317,7 +1340,9 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
         // a node checked against the rules that keep or leave out a row (EXPECT, FOREIGN KEY) are refused, as stale,
         // when the table's rules are other ones now (`Part::rules`): the node that wrote them checks them again. Rows a node
         // packed before views joined the table (it was not `looked_up` then) are stale too: sent again, they go through the
-        // leader's lock (`routed`), where the views see their groups.
+        // leader's lock (`routed`), where the views see their groups. So are rows a node packed before views kept from each
+        // change followed a keyed table (`taken_back`): sent again, they go through the leader's lock, which hands the views
+        // the rows they replace (`constraints::append`, `write::changes_in`). Rows made for one table (`Src::for_table`) go into no other that took its name since.
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
         // (a table this flush makes is its own entry: `defined`)
@@ -1329,8 +1354,9 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             };
             match meta {
                 None => acks[i].gone = true,
+                Some(m) if p.src.as_ref().and_then(|s| s.for_table.as_deref()).is_some_and(|id| m.marks.as_deref() != Some(id)) => acks[i].gone = true, // (made for another table that had the name: `Src::for_table`)
                 Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
-                Some(m) if !f.checked && m.looked_up => acks[i].stale = true,
+                Some(m) if !f.checked && (m.looked_up || m.taken_back) => acks[i].stale = true,
                 Some(m) if !f.checked && p.rules.as_ref().is_some_and(|r| !r.iter().map(String::as_str).eq(m.rule_ids())) => acks[i].stale = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
                 Some(m) => {
@@ -1942,7 +1968,7 @@ mod tests {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door }), placed: None, rules: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None }), placed: None, rules: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -2007,7 +2033,7 @@ mod tests {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))] };
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
         let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
         let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
         assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
@@ -2031,7 +2057,7 @@ mod tests {
     /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
     fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![] }
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
 
     /// A part checked against rules the table has no longer is refused as stale and not committed; a node from before the
@@ -2065,24 +2091,64 @@ mod tests {
         done(lake, dir).await
     }
 
-    /// A part for a table GROUP BY views joined after the node packed it (it was not `looked_up` then) is stale in an unchecked
-    /// flush and not committed; the same rows in the leader's checked flush commit.
+    /// Audit 12-09 M3: rows made for one table (`Src::for_table`, its `TableMeta::marks`) go into no other that took its name
+    /// since (`Ack::gone`, not committed, its producer's mark stays); the table they were made for takes them, and so does
+    /// whichever table has the name when they name none (a node from before).
+    #[tokio::test]
+    async fn rows_made_for_a_table_go_into_no_other_under_its_name() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let made = |marks: &str| {
+            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+            m.marks = Some(marks.into());
+            (table_key("t"), json(&m))
+        };
+        lake.cat.commit(vec![made("one")], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let batch = |src: Src| {
+            let mut a = one_row("t", "task:x", None);
+            a.src = src;
+            a
+        };
+        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from) };
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
+        assert_eq!(mark(&lake, "task:x").await, Some(1));
+        lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)
+        match s.commit(pack(&lake, &[batch(src(2, Some(1), Some("one")))]).await?).await {
+            Outcome::Acks(a) => assert!(a[0].gone, "made for the table renamed away: not taken into the new one"),
+            _ => panic!("a flush whose part is gone is answered per part"),
+        }
+        assert_eq!(mark(&lake, "task:x").await, Some(1), "its mark does not move");
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(2, Some(1), Some("two")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for the new table: committed");
+        assert_eq!(mark(&lake, "task:x").await, Some(2));
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(3, Some(2), None))]).await?).await, Outcome::Acks(a) if !a[0].gone), "no table named: whichever has the name");
+        assert_eq!(mark(&lake, "task:x").await, Some(3));
+        done(lake, dir).await
+    }
+
+    /// A part for a table GROUP BY views joined after the node packed it (it was not `looked_up` then), or for a keyed table views
+    /// kept from each change followed meanwhile (`taken_back`: an INSERT's, a loader's or a change's rows alike), is stale in an
+    /// unchecked flush and not committed; the same rows in the leader's checked flush commit.
     #[tokio::test]
     async fn a_part_packed_before_a_table_was_joined_is_stale() -> Result<()> {
         let (dir, lake) = fresh().await?;
-        let mut joined = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-        joined.looked_up = true;
-        lake.cat.commit(vec![(table_key("j"), json(&joined))], &[]).await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        match s.commit(pack(&lake, &[one_row("j", "early", None)]).await?).await {
-            Outcome::Acks(a) => assert_eq!(a.iter().map(|a| a.stale).collect::<Vec<_>>(), [true]),
-            _ => panic!("a flush with a stale part is answered per part"),
+        for (t, flag) in [("j", (|m: &mut TableMeta| m.looked_up = true) as fn(&mut TableMeta)), ("k", |m| m.taken_back = true)] {
+            let mut flagged = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+            flag(&mut flagged);
+            lake.cat.commit(vec![(table_key(t), json(&flagged))], &[]).await?;
         }
-        assert_eq!(mark(&lake, "early").await, None, "the rows packed before the join are not committed");
-        let mut f = pack(&lake, &[one_row("j", "early", None)]).await?;
-        f.checked = true;
-        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "the leader's checked flush commits");
-        assert_eq!(mark(&lake, "early").await, Some(1));
+        let mut s = Seq::start(&lake, 0).await?;
+        for t in ["j", "k"] {
+            let early = format!("early-{t}");
+            match s.commit(pack(&lake, &[one_row(t, &early, None)]).await?).await {
+                Outcome::Acks(a) => assert_eq!(a.iter().map(|a| a.stale).collect::<Vec<_>>(), [true], "{t}"),
+                _ => panic!("a flush with a stale part is answered per part"),
+            }
+            assert_eq!(mark(&lake, &early).await, None, "{t}: the rows packed before the flag are not committed");
+            let mut f = pack(&lake, &[one_row(t, &early, None)]).await?;
+            f.checked = true;
+            assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "{t}: the leader's checked flush commits");
+            assert_eq!(mark(&lake, &early).await, Some(1));
+        }
         done(lake, dir).await
     }
 

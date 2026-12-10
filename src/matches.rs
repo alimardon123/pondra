@@ -143,6 +143,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         looks_up: vec![],
         defined: None,
         id,
+        how: vec![],
     };
     let mut puts = vec![
         (table_key(name), json(&view_meta)),
@@ -503,7 +504,7 @@ async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &
             0 => RecordBatch::new_empty(crate::views::expected_table(lake).schema()?),
             n => crate::once::late_batch(view, &m.id, n)?,
         };
-        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] });
+        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None });
     }
 
     // The commit, under the lake's lock: this view still the one this run is for.
@@ -725,11 +726,11 @@ fn nonempty(b: RecordBatch) -> Vec<RecordBatch> {
 /// part (its producer's seq must move with the flush, as `rerun` sends them).
 fn flush_parts(parts: Vec<Append>, table: &str, meta: &TableMeta, producer: &str, seq: u64, prev: u64) -> Result<Vec<Append>> {
     let mut parts = match parts.is_empty() {
-        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] }],
+        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
         false => parts,
     };
     for a in &mut parts {
-        a.src = Src { producer: producer.to_string(), seq, prev: Some(prev), door: false };
+        a.src = Src { producer: producer.to_string(), seq, prev: Some(prev), door: false, for_table: None };
     }
     Ok(parts)
 }
@@ -935,7 +936,7 @@ mod tests {
         let sql = "SELECT * FROM src_t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES A.ts AS t ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)";
         let v = crate::views::View {
             source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None,
-            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None,
+            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
             matches: Some(Matches { id: "m1".into(), time: "ts".into(), lateness_secs: 0, idle_secs: None, look: 0, part: vec!["k".into()], within: false, inner: "SELECT * FROM (SELECT * FROM src_t) AS __mr_open".into(), outer: Some("SELECT * FROM __matches".into()) }),
         };
         let r = v.tables_renamed(&edit, &name_of).expect("a MATCH_RECOGNIZE view's texts are moved");
@@ -1101,7 +1102,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("pondra-matches-{}", uuid::Uuid::new_v4()));
             let lake = lake_with_ticks(&dir).await?;
             create(&lake, "dips", TICKER, options(), &crate::auth::Principal::node().scope).await?;
-            let not = crate::views::cannot_follow(&lake, "ticks", false).await?;
+            let not = crate::views::cannot_follow(&lake, "ticks").await?;
             assert!(not.iter().any(|w| w.contains("emits windows, sessions or matches once")), "{not:?}");
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);

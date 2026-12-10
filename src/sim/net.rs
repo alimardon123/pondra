@@ -54,7 +54,7 @@ impl Net {
     pub fn new() -> Arc<Net> { Arc::default() }
 
     /// Member `name` is reached at its name from now on: by its router while `running` holds one, its calls meeting `faults`.
-    pub fn join(&self, name: &str, running: crate::node::kept::Slot, faults: Arc<Faults>) {
+    pub(crate) fn join(&self, name: &str, running: crate::node::kept::Slot, faults: Arc<Faults>) {
         let mut doors = lock(&self.doors);
         let peer = std::net::SocketAddr::from(([127, 0, 0, doors.len() as u8 + 2], 7000));
         doors.insert(name.to_string(), Arc::new(Door { running, faults, answering: Default::default(), up: tokio::sync::watch::Sender::new(true), peer }));

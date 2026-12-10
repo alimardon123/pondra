@@ -104,7 +104,7 @@ fn trying(args: &[ColumnarValue]) -> bool { matches!(args.get(1), Some(ColumnarV
 fn into(t: &ColumnType, given: &ArrayRef, trying: bool) -> anyhow::Result<ArrayRef> {
     let parse = t.parse.expect("a type read from text");
     if !is_text(given.data_type()) && !given.data_type().is_null() {
-        return Err(crate::codes::coded("42846", format!("cannot cast type {} to {}", crate::kinds::sql_type(&given.data_type().to_string()).to_lowercase(), t.name)));
+        return Err(crate::codes::coded("42846", format!("cannot cast type {} to {}", crate::type_names::name(given.data_type()), t.name)));
     }
     let text = datafusion::arrow::compute::cast(given, &DataType::Utf8)?;
     match parse(&text) {

@@ -51,7 +51,7 @@ pub struct Note {
     peak_memory: Option<i64>,
     wrote: Option<Wrote>, // (its door's parse of the statement, when the door noted one: `parsed`)
     requests: Option<crate::requests::Counts>, // (the bucket requests it made here: `requests.rs`)
-    columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
+    pub(crate) columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
 }
 
 /// What a write wrote, as `touched` keeps it: the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes
@@ -185,9 +185,16 @@ pub fn planned(logical: &datafusion::logical_expr::LogicalPlan, plan: &Arc<dyn E
 
 /// The columns a query names (`columns`), each with the table or view it is of: read off its plan as SQL made it, before
 /// any rule moved a filter or a column, where a column still has the name its query gave its relation (the relation's own,
-/// or its alias). `SELECT *` names every column; `count(*)` none. A statement's queries add theirs up.
+/// or its alias). `SELECT *` names every column; `count(*)` none. A statement's queries add theirs up: a read's (planned here,
+/// or as its share of a read spread over the nodes is planned here), and a write's source query's (an INSERT's rows, a MERGE's
+/// source, a CREATE TABLE … AS's query, a staged INSERT's), each planned by the node the statement asked.
+/// Worked out only within a statement's note, and outside its lock (12-10 audit L7).
 pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
-    with(|_, note| note.columns.get_or_insert_with(Default::default).extend(columns_of(logical)));
+    if NOTE.try_with(|_| ()).is_err() {
+        return;
+    }
+    let named = columns_of(logical);
+    with(|_, note| note.columns.get_or_insert_with(Default::default).extend(named));
 }
 
 fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collections::BTreeSet<(String, String)> {
@@ -218,8 +225,13 @@ fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collectio
             })
         })
     });
-    named.into_iter().filter_map(|c| Some((relations.get(c.relation.as_ref()?)?, c.name))).flat_map(|(of, column)| {
-        of.iter().filter(|(_, schema)| schema.field_with_name(&column).is_ok()).map(|(table, _)| (table.clone(), column.clone())).collect::<Vec<_>>()
+    // (each reference once, and each relation's names looked up in a set: a wide table's `SELECT *` names every column)
+    let named: std::collections::HashSet<datafusion::common::Column> = named.into_iter().collect();
+    let has: HashMap<&datafusion::common::TableReference, Vec<(&String, std::collections::HashSet<&str>)>> = relations.iter()
+        .map(|(by, of)| (by, of.iter().map(|(table, schema)| (table, schema.fields().iter().map(|f| f.name().as_str()).collect())).collect()))
+        .collect();
+    named.into_iter().filter_map(|c| Some((has.get(c.relation.as_ref()?)?, c.name))).flat_map(|(of, column)| {
+        of.iter().filter(|(_, names)| names.contains(column.as_str())).map(|(table, _)| ((*table).clone(), column.clone())).collect::<Vec<_>>()
     }).collect()
 }
 
@@ -481,8 +493,8 @@ impl History {
 /// `object_deletes` are the bucket requests it made on this node (`requests.rs`), and `memory_bytes`, `ssd_bytes` and
 /// `bucket_bytes` the bytes of the lake's files it read, by where they came from: not its commit's log flush, which is the
 /// node's (a group commit is many statements'), and none for a read spread over the nodes, whose members' are their own.
-/// `columns` are the columns its queries named, each as `table.column` (`named_columns`): none for a statement that ran no
-/// query here (a write, a DDL, a read spread over the nodes).
+/// `columns` are the columns its queries named, each as `table.column` (`named_columns`): a read's, a spread read's and a
+/// write's source query's (an INSERT's, a MERGE's, a CREATE TABLE … AS's); none for a statement that plans no query.
 fn columns() -> Vec<(String, String)> {
     use datafusion::arrow::datatypes::{DataType, TimeUnit};
     let ts = crate::answer::type_name(&DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())));
@@ -653,7 +665,7 @@ pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: cr
                         crate::write::on_node_as(&app, crate::write::Stmt::Ddl(vec![make.clone()]), None, false, &crate::auth::Principal::node()).await?; // (made, or given the columns this build adds)
                     }
                     made = true;
-                    app.log()?.append(table.into(), crate::log::Src { producer: producer.clone(), seq, prev: None, door: false }, rows).await
+                    app.log()?.append(table.into(), crate::log::Src { producer: producer.clone(), seq, prev: None, door: false, for_table: None }, rows).await
                 };
                 match append.await {
                     Ok(_) => break,

@@ -602,14 +602,14 @@ fn expect_in(d: &mut crate::ddl::Ddl, key: &str, value: &str) -> bool {
 fn view_sql(v: &ast::CreateView) -> String {
     let names: Vec<ast::Ident> = v.columns.iter().map(|c| c.name.clone()).collect();
     if names.is_empty() {
-        return v.query.to_string();
+        return crate::text::print(&*v.query);
     }
     let mut q = (*v.query).clone();
     if renamed(&mut q.body, &names) {
-        return q.to_string();
+        return crate::text::print(&q);
     }
     let names = names.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-    format!("SELECT * FROM ({}) AS pondra_view ({names})", v.query)
+    format!("SELECT * FROM ({}) AS pondra_view ({names})", crate::text::print(&*v.query))
 }
 
 /// A query's outputs renamed in place (a set operation's are its first branch's), if each is one.
@@ -636,10 +636,10 @@ fn renamed(body: &mut ast::SetExpr, names: &[ast::Ident]) -> bool {
 pub fn partition_text(e: &ast::Expr) -> String {
     let column = |e: &ast::Expr| match e {
         ast::Expr::Identifier(i) => ident(i),
-        e => e.to_string(),
+        e => crate::text::print(e),
     };
     let ast::Expr::Function(f) = e else { return column(e) };
-    let ast::FunctionArguments::List(l) = &f.args else { return e.to_string() };
+    let ast::FunctionArguments::List(l) = &f.args else { return crate::text::print(e) };
     let args: Vec<&ast::Expr> = l.args.iter().filter_map(|a| match a {
         ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
         _ => None,
@@ -647,9 +647,9 @@ pub fn partition_text(e: &ast::Expr) -> String {
     let name = object(&f.name);
     let (unit, col) = match (name.as_str(), &args[..]) {
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a @ ast::Expr::Value(_), b]) => (option_text(a), *b),
-        ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (b.to_string(), *a),
+        ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (crate::text::print(*b), *a),
         (_, [a]) => (name.clone(), *a),
-        _ => return e.to_string(),
+        _ => return crate::text::print(e),
     };
     let unit = unit.to_lowercase();
     format!("{}({})", match unit.trim_end_matches('s') { "date" => "day", u => u }, column(col))
@@ -661,7 +661,7 @@ pub fn cluster_names(e: &ast::Expr) -> Vec<String> {
         ast::Expr::Tuple(t) => t.iter().flat_map(cluster_names).collect(),
         ast::Expr::Nested(e) => cluster_names(e),
         ast::Expr::Identifier(i) => vec![ident(i)],
-        e => vec![e.to_string()],
+        e => vec![crate::text::print(e)],
     }
 }
 
@@ -683,7 +683,7 @@ const ON_THE_GRANT: &str = "a filter on rows is kept on the grant here: GRANT SE
 pub fn parse(sql: &str) -> Option<Stmt> {
     use datafusion::sql::sqlparser::parser::Parser;
     use crate::ddl::{Change, Ddl};
-    let where_ = |e: &Option<ast::Expr>| e.as_ref().map(|e| e.to_string());
+    let where_ = |e: &Option<ast::Expr>| e.as_ref().map(crate::text::print);
     let alter = |a: &ast::AlterTable, c: &ast::Ident, change: Change| Stmt::Ddl(vec![Ddl::AlterColumn { table: object(&a.name), column: ident(c), change }]);
     let relation = |r: &ast::TableFactor| match r {
         ast::TableFactor::Table { name, .. } => Some(object(name)),
@@ -888,7 +888,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 (ast::SqliteOnConflict::Replace, None) => Some((vec![], None)), // (an empty SET: every column the rows give, `Upsert::merge`)
                 (other, None) => return Some(Stmt::Invalid(format!("INSERT {other}: Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …"))),
             };
-            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: q.to_string(), on: vec![], update };
+            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on: vec![], update };
             Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
         }
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, on: Some(on), .. }) => match on {
@@ -901,23 +901,23 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 let update = match oc.action {
                     ast::OnConflictAction::DoNothing => None,
                     ast::OnConflictAction::DoUpdate(u) => Some((u.assignments.iter().map(|a| match &a.target {
-                        ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, a.value.to_string())),
+                        ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, crate::text::print(&a.value))),
                         _ => None,
-                    }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| w.to_string()))),
+                    }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| crate::text::print(&w)))),
                 };
-                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: q.to_string(), on, update };
+                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on, update };
                 Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
             }
             _ => Stmt::Invalid("ON DUPLICATE KEY UPDATE is MySQL's: write INSERT … ON CONFLICT (…) DO UPDATE SET …, or MERGE".into()),
         },
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(mut q), columns, .. }) => match (distinct_names(&mut q), columns.is_empty()).1 {
-            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], q.to_string()),
-            true => Stmt::Insert(object(&t), q.to_string()),
-            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), q.to_string()),
+            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], crate::text::print(&*q)),
+            true => Stmt::Insert(object(&t), crate::text::print(&*q)),
+            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), crate::text::print(&*q)),
         },
         Statement::Update(u) if u.from.is_some() => {
             let (Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)), true) = (&u.from, u.table.joins.is_empty()) else { return None };
-            let set = u.assignments.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+            let set = u.assignments.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
             match one(f, "UPDATE … FROM") {
                 Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&u.table.relation, &src, u.selection.as_ref(), &format!("UPDATE SET {set}"), false, text)?)),
                 Err(e) => e,
@@ -925,7 +925,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         Statement::Update(u) => {
             let set = u.assignments.iter().filter_map(|a| match &a.target {
-                ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, a.value.to_string())),
+                ast::AssignmentTarget::ColumnName(c) => Some((c.0.last()?.as_ident().map(ident)?, crate::text::print(&a.value))),
                 _ => None,
             });
             Stmt::Update(relation(&u.table.relation)?, set.collect(), where_(&u.selection))
@@ -949,7 +949,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDataType { data_type, .. } }] => alter(&a, c, Change::Type(data_type.to_string())),
             // (defaults and NOT NULL: `defaults.rs`; `SET DEFAULT NULL` is no default, as `DEFAULT NULL` in ADD COLUMN)
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] if crate::defaults::is_null(value) => alter(&a, c, Change::Default(None)),
-            [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] => alter(&a, c, Change::Default(Some(value.to_string()))),
+            [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] => alter(&a, c, Change::Default(Some(crate::text::print(value)))),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::DropDefault }] => alter(&a, c, Change::Default(None)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetNotNull }] => alter(&a, c, Change::NotNull(true)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::DropNotNull }] => alter(&a, c, Change::NotNull(false)),
@@ -1052,7 +1052,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             // `SELECT … INTO t FROM …`: CREATE TABLE t AS SELECT … FROM …
             let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
             let into = s.into.take()?;
-            return parse(&format!("CREATE {}TABLE {} AS {q}", if into.temporary { "TEMP " } else { "" }, into.name));
+            return parse(&format!("CREATE {}TABLE {} AS {}", if into.temporary { "TEMP " } else { "" }, into.name, crate::text::print(&*q)));
         }
         Statement::CreateMacro { or_replace, temporary: true, name, args, definition } => Stmt::TempRoutine(object(&name), Box::new(crate::routines::of_macro(&args, &definition)), or_replace, false), // (the session's: `temp.rs`)
         Statement::CreateMacro { or_replace, name, args, definition, .. } => Stmt::Ddl(vec![Ddl::CreateRoutine { name: object(&name), routine: crate::routines::of_macro(&args, &definition), replace: or_replace }]),
@@ -1138,10 +1138,11 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
             crate::engine::sql(&session_for(from, &sql, "", None, scope).await?, &sql).await?.schema().fields().iter().cloned().collect::<Vec<_>>()
         }
         (None, Some(q)) => {
-            let sql = q.to_string();
+            let sql = crate::text::print(&**q);
             let ctx = session_for(from, &sql, "", None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             let df = crate::engine::sql(&ctx, &sql).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
             planned = Some(ctx.clone());
             // (the types the query gives: the analyzer's rules make 1e15 a whole decimal and a float meeting a decimal a float, and the table must hold what the query gives)
             let fields = crate::query::run_schema(&ctx, df.logical_plan())?.fields().iter().cloned().collect::<Vec<_>>();
@@ -1529,7 +1530,11 @@ pub(crate) async fn filled(lake: &Lake, meta: &TableMeta, table: &str, query: &s
     let order = crate::rules::rows::row_columns(meta.sql_order(), &[]);
     let width = match crate::rules::rows::rows_width(query) {
         Some(w) => w,
-        None => crate::engine::sql(&session_for(lake, query, "", None, scope).await?, &crate::sys::planned(query)?).await?.schema().fields().len(),
+        None => {
+            let df = crate::engine::sql(&session_for(lake, query, "", None, scope).await?, &crate::sys::planned(query)?).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+            df.schema().fields().len()
+        }
     };
     if width > order.len() {
         return Err(crate::rules::rows::width_refused(table, order.len(), width));
@@ -1647,7 +1652,9 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
         }
         false => ctx,
     };
-    let batches = crate::engine::sql(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?).await?.collect().await?;
+    let df = crate::engine::sql(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?).await?;
+    crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+    let batches = df.collect().await?;
     let Some(first) = batches.first() else { return Ok(None) };
     Ok(Some(concat_batches(&first.schema(), &batches)?))
 }
@@ -2064,6 +2071,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
         async move {
             in_order(&ctx);
             let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
             match meta {
                 Some(meta) => write_rows_as(lake, &ctx, table, Some(meta), df, stamp).await,
                 None => write_rows(lake, &ctx, table, df, stamp).await,
@@ -2340,7 +2348,7 @@ where
 {
     // (a leader alone writes a plain table with its files, `in_one_commit`: the commit number its rows are stamped with is
     // reserved while the query's columns are worked out, a commit off the statement's path)
-    let alone = alone.zip(c.query.as_ref()).filter(|((app, _), q)| writes_alone(app, &q.to_string()) && plain(c)).map(|((app, by), q)| (app, by, q.to_string()));
+    let alone = alone.zip(c.query.as_ref()).filter(|((app, _), q)| writes_alone(app, &crate::text::print(&**q)) && plain(c)).map(|((app, by), q)| (app, by, crate::text::print(&**q)));
     let (spec, reserved) = futures::future::join(spec_planned(c, lake, files, scope), async {
         match &alone {
             Some((app, ..)) => Some(app.to().reserve().await),
@@ -2365,7 +2373,7 @@ where
     }
     armed(name);
     let Some(q) = &c.query else { return defined };
-    let out = run(Stmt::Insert(name.to_string(), q.to_string())).await;
+    let out = run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await;
     if out.is_err() {
         undo_made(run, name, job).await;
     }
@@ -2644,12 +2652,12 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     // (its entry there now, each batch: a table whose rows its leader checks under its lock (`log::routed`) is refused by
     // name, as a flush from here would commit around that check and its joined views would miss the rows: 12-06 audit H3)
     if other.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)) {
-        return Err(crate::codes::coded("0A000", format!("{table} is another database's table with an enforced UNIQUE or GROUP BY views that join it: its rows are checked by its leader, which a row door here doesn't reach yet: write them with INSERT")));
+        return Err(crate::codes::coded("0A000", format!("{table} is another database's table with an enforced UNIQUE, GROUP BY views that join it, or views that take back the rows its keys' new rows replace: its rows go through its leader, which a row door here doesn't reach yet: write them with INSERT")));
     }
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
     let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
-    let append = Append { table: table.into(), src, batch, ack, placed, rules, also };
+    let append = Append { table: table.into(), src, batch, ack, placed, rules, also, followed: None };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -2724,14 +2732,12 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
-        // (what its columns come from, in its table's entry before its rows; a CREATE TABLE … AS's once its table is there: Q3)
-        if let Some(w) = crate::column_lineage::write_of(&stmt) {
-            Box::pin(crate::column_lineage::note(app, w)).await;
-        }
-        let made = crate::column_lineage::made_by(&stmt);
+        // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
+        // rolls back, notes nothing. A CREATE TABLE … AS's once its table is there: Q3)
+        let fed = crate::column_lineage::write_of(&stmt).or_else(|| crate::column_lineage::made_by(&stmt));
         let out = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?;
-        if let Some(w) = made {
-            Box::pin(crate::column_lineage::note(app, w)).await;
+        if let Some(w) = fed.and_then(|w| crate::txn::fed_at_commit(w, &by.scope)) {
+            Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
         }
         Ok(out)
     })
@@ -3032,7 +3038,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -3094,6 +3100,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
             }
             in_order(&ctx);
             let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
             let width = df.schema().fields().len();
             // (the columns its rows fill, as `whole_rows_of` works them out: the node reads the staged files by these names, so a
             // width that differs is refused here, in the words a node's own INSERT says it with)
@@ -3285,6 +3292,9 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     // (a write to a table a GROUP BY view joins is carried out as a change, under the lake's lock, so the view works out the
     // groups it touches again in its commit: a keyed table's UPDATE, DELETE and one-key MERGE too, M18b)
     let joined = meta.as_ref().is_some_and(|m| m.looked_up);
+    // (a keyed table that views kept from each change follow (`TableMeta::taken_back`) is not one: its node works its INSERT,
+    // UPDATE, DELETE and one-key MERGE out under its key locks (`txn::autocommit`), and their rows go through the leader's lock
+    // (`log::routed`), which looks up the rows they replace and hands them to the views, as for a loader's: keyed views B3)
     if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined) {
         if m.point_upsert(table, stored, scope).is_some() {
             return Ok(None);
@@ -3470,15 +3480,19 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
-        out = match &d {
-            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,
-            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await?,
-            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await?,
+        let done = match &d {
+            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await,
+            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await,
+            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
             _ => match &app.seq {
-                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await?,
-                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await?,
+                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await,
+                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await,
             },
         };
+        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
+            let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
+        }
+        out = done?;
         app.settle(&d).await?;
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
@@ -3674,7 +3688,10 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
     // `change::run`, where the log's new versions would leave them. A node's own is a transaction of its own, under its
     // locks: `txn::autocommit`)
     let moves = matches!(stmt, Stmt::Update(..) | Stmt::Merge(_)) && target.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::txn::sets_key(&m.logical_ref(), stmt));
-    let change = match moves {
+    // (a keyed table views kept from each change follow: its rows go through the leader's lock (`log::routed`), which a flush from
+    // here would commit around, so every write of it is the leader's change, which hands them the rows it replaces)
+    let followed = matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) | Stmt::Insert(..)) && target.cat.meta(&table_key(table)).await?.is_some_and(|m| m.taken_back);
+    let change = match moves || followed {
         true => stmt.change_sql(),
         false => changes_in(target, true, table, stmt, scope).await?,
     };
@@ -3707,14 +3724,14 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None };
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
                 _ => found.unreached(table).map(|_| vec![])?,
             };
             let rule_ids = Some(stored.as_ref().expect("a table").rule_ids().map(str::to_string).collect()); // (the rules its rows were checked against: `Part::rules`)
-            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also };
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also, followed: None };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {

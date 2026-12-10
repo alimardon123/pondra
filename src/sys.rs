@@ -10,12 +10,59 @@ pub fn mentioned(sql: &str) -> bool {
     sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| NAMES.contains(&w))
 }
 
-/// SQL as a node plans it: each ASOF JOIN as the LEFT JOIN that carries its marker (`asof::as_of`), and `*` without the
-/// system columns (`hide`).
+/// SQL as a node plans it: each ASOF JOIN as the LEFT JOIN that carries its marker (`asof::as_of`), and `*` without
+/// the system columns (`hide`). Both are made in the text's one parse (`rewritten`, as `planned_front` makes the
+/// front's); its print, where it changed, is kept as that text's parse (`text::text_kept`).
 pub fn planned(sql: &str) -> anyhow::Result<Cow<'_, str>> {
-    Ok(match crate::asof::as_of(sql)? {
-        Cow::Borrowed(s) => hide(s), // (and `*` without the system columns)
-        Cow::Owned(s) => Cow::Owned(hide(&s).into_owned()),
+    Ok(match rewritten(sql, None, true)? {
+        Rewrite::Changed(stmts) => Cow::Owned(crate::text::text_kept(stmts)),
+        Rewrite::None | Rewrite::Same(_) => Cow::Borrowed(sql),
+    })
+}
+
+/// What `rewritten` made of a text.
+enum Rewrite {
+    /// Nothing asked (no ASOF JOIN; no system column or `hide` false), or a text the parser doesn't take.
+    None,
+    /// Asked, nothing changed. It holds the parse it read.
+    Same(crate::context::Parsed),
+    /// The rewritten statements.
+    Changed(Vec<datafusion::sql::sqlparser::ast::Statement>),
+}
+
+/// The rewrites `planned_front` and `planned` make, in one parse: each ASOF JOIN as its LEFT JOIN
+/// (`asof::as_of_tree`) and `*` without the system columns (`hide_tree`), over `tree` (the caller's parse) or else
+/// `sql`'s own (`parsed::shared`). Nothing asked, or a text the parser doesn't take, is `None`; one asked but
+/// unchanged gives its parse back.
+fn rewritten(sql: &str, tree: Option<&crate::context::Parsed>, hide: bool) -> anyhow::Result<Rewrite> {
+    let (system, deleted) = crate::mentioned::columns(sql);
+    let (asof, hide) = (crate::asof::asked(sql), hide && (system || deleted));
+    if !asof && !hide {
+        return Ok(Rewrite::None);
+    }
+    // (a parse nobody else holds is rewritten in place, as `parsed::generic` takes it; the caller's tree, or one the
+    // statement's context keeps, is copied)
+    let rewrite = |stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>| -> anyhow::Result<bool> {
+        Ok((asof && crate::asof::as_of_tree(stmts)?) | (hide && hide_tree(stmts, system, deleted)))
+    };
+    let parse = match tree {
+        Some(tree) => tree.clone(),
+        None => match std::sync::Arc::try_unwrap(crate::parsed::shared(sql)) {
+            Ok(Ok(mut stmts)) => {
+                return Ok(match rewrite(&mut stmts)? {
+                    true => Rewrite::Changed(stmts),
+                    false => Rewrite::Same(std::sync::Arc::new(Ok(stmts))),
+                })
+            }
+            Ok(Err(_)) => return Ok(Rewrite::None),
+            Err(kept) => kept,
+        },
+    };
+    let Ok(stmts) = &*parse else { return Ok(Rewrite::None) };
+    let mut stmts = stmts.clone();
+    Ok(match rewrite(&mut stmts)? {
+        true => Rewrite::Changed(stmts),
+        false => Rewrite::Same(parse),
     })
 }
 
@@ -72,24 +119,27 @@ fn hide_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>, system
     v.changed
 }
 
-/// `planned` over the front's statement (phase 6, step 8): its tree, when the front made one, rewritten as `planned`
-/// rewrites the text (ASOF JOIN, `*` without the system columns) and never printed and parsed again. The text that goes
-/// with it is the tree's (what a caller shows, sends another node or keeps in its history). With no tree the text is
-/// `planned`'s, and the engine parses it once.
-pub fn planned_front(front: &crate::front::Expanded) -> anyhow::Result<crate::front::Expanded> {
-    let Some(Ok(stmts)) = front.tree.as_deref() else {
-        return Ok(crate::front::Expanded::of_text(planned(&front.text)?.into_owned()));
-    };
-    let (system, deleted) = crate::mentioned::columns(&front.text);
-    let (asof, hide) = (crate::asof::asked(&front.text), system || deleted);
-    if !asof && !hide {
-        return Ok(front.clone());
-    }
-    let mut stmts = stmts.clone();
-    let changed = (asof && crate::asof::as_of_tree(&mut stmts)?) | (hide && hide_tree(&mut stmts, system, deleted));
-    Ok(match changed {
-        true => crate::front::Expanded { text: crate::text::text_kept(stmts.clone()), tree: Some(std::sync::Arc::new(Ok(stmts))), sent: front.sent.and(crate::codes::Places::Tree) }, // (its text printed as `text_kept` prints it: `- -3` stays itself)
-        false => front.clone(),
+/// `planned` over the front's statement (phase 6, step 8), as a tree: the front's, or where it made none its text's parse
+/// (`parsed::shared`, made once), rewritten as `planned` rewrites a text (each ASOF JOIN as its LEFT JOIN; `*` without the
+/// system columns where `hide`, which `App::query_front`'s second try leaves out) and printed once, for what reads its
+/// text (its history, the nodes a spread query is sent to). The tree goes down as a value: its print is kept as no
+/// text's parse, so nothing finds the tree by it. A tree whose print has a fix for the reader (`- -3` as `-(-3)`: it
+/// parses back to another tree) goes down as its text alone, which is parsed, as the nodes it is sent to parse it. With
+/// nothing to rewrite, the statement as it came (a text the parser doesn't take too: the planner says its own words).
+pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Result<crate::front::Expanded> {
+    // (a front with no tree: its places `Lost`, as `planned`'s text had them; read by nothing below, which has the front's own)
+    let sent = if front.tree.is_some() { front.sent } else { crate::codes::Places::Lost };
+    // (a text past `parsed::LONGEST` that the front didn't parse: its parse held no longer than this rewrite, as
+    // `parsed::keep` holds none, and the text goes down alone, parsed again by its plan, as before)
+    let long = front.tree.is_none() && front.text.len() > crate::parsed::LONGEST;
+    Ok(match rewritten(&front.text, front.tree.as_ref(), hide)? {
+        Rewrite::None => crate::front::Expanded { sent, ..front.clone() },
+        Rewrite::Same(tree) => crate::front::Expanded { text: front.text.clone(), tree: (!long).then_some(tree), sent }, // (its parse goes down all the same: none is made again)
+        Rewrite::Changed(stmts) => {
+            let (text, itself) = crate::text::text_held(&stmts); // (held to its print, as `text_kept` holds a tree it keeps)
+            let tree = (itself && !long).then(|| std::sync::Arc::new(Ok(stmts)));
+            crate::front::Expanded { text, tree, sent: sent.and(crate::codes::Places::Tree) }
+        }
     })
 }
 
@@ -136,6 +186,51 @@ mod tests {
             assert_eq!(stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n"), out, "kept as what it prints");
         });
         assert!(matches!(planned("SELECT * FROM t").unwrap(), Cow::Borrowed(_)), "nothing to do: as written");
+    }
+
+    /// `planned` makes both rewrites, `*` without the system columns and an ASOF JOIN as its LEFT JOIN, in one
+    /// parse, and keeps its one print as that text's parse; `planned_front` gives the same text (step 8, phase 6).
+    #[test]
+    fn both_rewrites_are_made_in_one_parse_and_printed_once() {
+        let sql = "SELECT *, _row_id FROM t WHERE k IN (SELECT a.k FROM trades a ASOF JOIN quotes q MATCH_CONDITION (a.ts >= q.ts) ON a.sym = q.sym)";
+        let asof = crate::asof::as_of(sql).unwrap().into_owned();
+        crate::context::sync_scope(|| {
+            let out = planned(sql).unwrap().into_owned();
+            assert!(out.contains("pondra_asof") && out.contains("EXCLUDE"), "both rewrites: {out}");
+            assert!(crate::parsed::already(&out).is_some(), "its print kept as its parse: {out}");
+            assert_ne!(asof, out, "the ASOF-only print is not what `planned` writes");
+            assert!(crate::parsed::already(&asof).is_none(), "the ASOF-only print is kept by no one: {asof}");
+            let front = planned_front(&crate::front::Expanded::of_text(sql.into()), true).unwrap();
+            assert_eq!(front.text, out, "as `planned_front` writes it");
+        });
+    }
+
+    /// A door's query is rewritten as a tree (`planned_front`, step 8 phase 6): the front's, or with none its text's parse,
+    /// made once. The tree it hands on is its print's parse (what the one-parse check holds its plan to), and the print is
+    /// kept as no text's parse: nothing finds the tree by its text, its plan and what it names take it as a value. The
+    /// second try (`hide` false) rewrites only its ASOF JOIN.
+    #[test]
+    fn a_doors_query_is_rewritten_as_a_tree_and_handed_on() {
+        use crate::front::Expanded;
+        use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+        let asof = "SELECT * FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym";
+        crate::context::sync_scope(|| for sql in ["SELECT *, _row_id FROM t", "SELECT * FROM t WHERE _deleted", asof] {
+            let fronts = Expanded { text: sql.into(), tree: Some(std::sync::Arc::new(crate::parsed::generic(sql))), sent: crate::codes::Places::Sent };
+            let out = planned_front(&Expanded::of_text(sql.into()), true).unwrap();
+            assert!(crate::parsed::already(&out.text).is_none(), "its print is no text's parse: {}", out.text);
+            let Some(Ok(stmts)) = out.tree.as_deref() else { panic!("a tree handed on: {sql}") };
+            assert_eq!(Parser::parse_sql(&GenericDialect {}, &out.text).map(crate::parsed::signed_all).as_ref(), Ok(stmts), "its print's parse");
+            let theirs = planned_front(&fronts, true).unwrap();
+            assert_eq!((&theirs.text, theirs.tree.as_deref()), (&out.text, out.tree.as_deref()), "the front's tree, rewritten alike");
+            assert_eq!(out.text, planned(sql).unwrap(), "as `planned` writes the text");
+        });
+        crate::context::sync_scope(|| {
+            let again = planned_front(&Expanded::of_text("SELECT *, _row_id FROM t".into()), false).unwrap();
+            assert!(again.tree.is_none() && again.text == "SELECT *, _row_id FROM t", "the second try: `*` as written");
+            assert_eq!(planned_front(&Expanded::of_text(asof.into()), false).unwrap().text, crate::asof::as_of(asof).unwrap(), "its ASOF JOIN only");
+            let plain = planned_front(&Expanded::of_text("SELECT * FROM t".into()), true).unwrap();
+            assert!(plain.tree.is_none() && crate::parsed::already("SELECT * FROM t").is_none(), "nothing to rewrite: not parsed here");
+        });
     }
 
     #[test]
