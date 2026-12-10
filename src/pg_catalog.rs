@@ -122,6 +122,32 @@ fn spoken<'a>(sql: &'a str, schema: impl FnOnce() -> String) -> (std::borrow::Co
     }
 }
 
+/// May an answer of Postgres's catalog to `sql` be remembered (`App::remembers`)? It is the same answer while the lake's
+/// catalog, the databases attached, the speaker and the session's path are (`kept_under`). Not while the session has
+/// temporary tables or views (`pg_temp`'s, made without a commit), nor for a statement that sizes tables by the log's rows
+/// (`n_live_tup`, `reltuples`, `pg_stat_…`: written with no new catalog version) or asks for the connection's own.
+pub fn rememberable(sql: &str) -> bool {
+    let (tables, views) = crate::temp::listed();
+    let q = sql.to_lowercase();
+    tables.is_empty() && views.is_empty() && !["n_live_tup", "reltuples", "pg_stat", "pg_backend_pid", "inet_client", "inet_server"].iter().any(|w| q.contains(w))
+}
+
+/// What a remembered catalog answer is kept under beside the lake's catalog version (`rememberable`): how the request
+/// speaks (`POSTGRES`), who speaks (`current_user`: the rows it owns and may see), the session's path (`current_schema()`,
+/// and under `USE` an attached lake's catalog) and each database attached here, which every listing names. None when an
+/// attached database's version can't be read.
+pub fn kept_under(lake: &Lake, h: &mut impl std::hash::Hasher) -> Option<()> {
+    use std::hash::Hash;
+    let s = POSTGRES.try_with(Spoken::clone).ok();
+    s.as_ref().map(|s| s.rewritten).hash(h);
+    s.and_then(|s| s.user).map_or_else(crate::auth::name, |u| u.to_string()).hash(h);
+    crate::path::current(lake).map(|p| (p.here, p.entries)).hash(h);
+    for (name, other) in lake.attached.read().unwrap().iter() {
+        (name, other.cat.version()?).hash(h);
+    }
+    Some(())
+}
+
 /// Does this query read Postgres's catalog, or say something only Postgres says? (One case-blind pass, nothing allocated:
 /// the Postgres door asks it of every statement.)
 pub fn wanted(sql: &str) -> bool {
