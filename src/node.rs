@@ -8015,6 +8015,34 @@ mod tests {
     }
 
     /// The run log's first column as text (null: None), read as a query reads it.
+    /// `pondra.table_metrics` read with a filter on `table_name` works out the tables it names, and with none every table's
+    /// (12-10 audit M8): each table's rows, by its name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn table_metrics_reads_the_tables_its_filter_names() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE ma (x BIGINT)", "CREATE TABLE mb (x BIGINT)", "INSERT INTO ma VALUES (1)", "INSERT INTO mb VALUES (2)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let names = |sql: &'static str| {
+                let app = &app;
+                async move {
+                    let mut n = run_log_texts(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    n.sort();
+                    n.dedup();
+                    n
+                }
+            };
+            let (ma, mb) = (Some("ma".to_string()), Some("mb".to_string()));
+            assert_eq!(names("SELECT table_name FROM pondra.table_metrics WHERE table_name = 'ma'").await, [ma.clone()]);
+            assert_eq!(names("SELECT table_name FROM pondra.table_metrics WHERE table_name IN ('ma', 'mb')").await, [ma.clone(), mb.clone()]);
+            let all = names("SELECT table_name FROM pondra.table_metrics").await;
+            assert!(all.contains(&ma) && all.contains(&mb), "every table with no filter: {all:?}");
+        })
+        .await;
+    }
+
     async fn run_log_texts(app: &crate::app::App, sql: &str) -> anyhow::Result<Vec<Option<String>>> {
         use datafusion::arrow::array::{Array, StringArray};
         let mut out = vec![];
