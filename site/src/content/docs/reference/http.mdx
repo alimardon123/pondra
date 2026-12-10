@@ -127,9 +127,11 @@ whole answer, with what was said after its first piece in `x-pondra-notices`. Fo
 it is the error's code, with its words in `x-pondra-error` (a JSON string), after the rows sent
 before it.
 
-`format=typed` is what [the console](/pondra/start/console/) uses: `{"columns": [{"name", "type"}],
+`format=typed` is what [the console](/pondra/start/console/) uses: `{"columns": [{"name", "type", "sql"}],
 "rows": [[…], …], "total": N, "pages": "…"}`. Each row is a list in the columns' order, so two
-columns may share a name (a join's). It holds the first 10,000 rows (`&rows=N` for another number,
+columns may share a name (a join's). `sql` is the column's type by its one name, as `agent`'s `type` and
+MCP's answers say it: a uuid, json or jsonb column (or a cast to one) by its own, as the Postgres port
+sends it, and an expression over one by its value's type (`upper(u)` is `text`). It holds the first 10,000 rows (`&rows=N` for another number,
 1 to 100,000: the console's rows a page), and `total` says how many there were. Decimals come as text
 with all their digits (`"1.50"`), and so do integers past 2^53, which JavaScript can't hold exactly.
 

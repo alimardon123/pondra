@@ -1271,8 +1271,9 @@ mod tests {
 
     /// A column declared as a type its Arrow type doesn't say (a uuid, json or varchar(3) column is text, an inet one bytes,
     /// an enum's text) is described by that type, from the catalog: DESCRIBE and SHOW COLUMNS at the SQL door (through its
-    /// front) say `uuid`, `character varying(3)`, the enum's name. A view of it, and an answer's header, name its Arrow type's
-    /// (`text`): no query plan carries a declared type (type names D, L1 12-09).
+    /// front) say `uuid`, `character varying(3)`, the enum's name. A view of it, and a plan's answer, name its Arrow type's
+    /// (`text`): no query plan carries a declared type (type names D, L1 12-09). A header that names types (typed, agent,
+    /// MCP's) is marked after the plan, from the statement, as the Postgres door marks its answer (piece E).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_declared_type_is_described_from_the_catalog() {
         use datafusion::arrow::array::AsArray;
@@ -1304,6 +1305,47 @@ mod tests {
             let answer = door("SELECT u, v FROM held").await;
             let header: Vec<String> = answer[0].schema().fields().iter().map(|f| crate::type_names::name(f.data_type())).collect();
             assert_eq!(header, ["text", "text"], "an answer's header: Arrow's types");
+            // A header that names types (piece E): `?format=typed`'s `sql`, an agent answer's `type` and MCP's rows
+            // (`How::types`) are marked from the front's tree by the Postgres door's own trace (`pg_types::stamped`), so each
+            // names what that door sends: a plain uuid, json or jsonb column its type, an expression over one its Arrow
+            // type's, a cast to uuid uuid. varchar(n) and an enum are text there too (a later piece, both doors at once).
+            use futures::TryStreamExt;
+            run("INSERT INTO held VALUES (2, '0f0e5a1c-0000-4000-8000-000000000001', '[]', '[]', 'xyz', '10.0.0.2', 'sad', 'y', 'q')").await.unwrap();
+            const MARKED: &str = "SELECT u, j, b, plain, upper(u) AS up, CAST(lower(u) AS UUID) AS cu, v, m, coalesce(u, u) AS co FROM held ORDER BY id";
+            let want = ["uuid", "json", "jsonb", "text", "text", "uuid", "text", "text", "uuid"];
+            let asked = |how: crate::statement::How<'static>, takes: crate::answer::Takes<'static>| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: MARKED.into(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    crate::statement::run(app, req, how, who, takes).await.unwrap_or_else(|e| panic!("{MARKED}: {e:#}")).expect("an answer")
+                }
+            };
+            let body = |a: crate::answer::Answer| async move { serde_json::from_slice::<serde_json::Value>(&a.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap() };
+            let names = |v: &serde_json::Value, key: &str| -> Vec<String> { v["columns"].as_array().unwrap().iter().map(|c| c[key].as_str().unwrap().to_string()).collect() };
+            let typed = body(asked(crate::statement::How::NONE, crate::answer::Takes::Format { format: Some("typed"), rows: Some(1) }).await).await;
+            assert_eq!(names(&typed, "sql"), want, "?format=typed: {typed}");
+            // (a text no pass of the front's changes keeps no tree there: the plan's own parse of it is traced)
+            let plain_text = crate::routines::Request { sql: "SELECT coalesce(u, u) AS co, plain FROM held".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let typed_plain = body(crate::statement::run(&app, plain_text, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("typed"), rows: Some(1) }).await.unwrap().expect("an answer")).await;
+            assert_eq!(names(&typed_plain, "sql"), ["uuid", "text"], "a text the front leaves as it is: {typed_plain}");
+            let agent = body(asked(crate::statement::How::NONE, crate::answer::Takes::Format { format: Some("agent"), rows: None }).await).await;
+            assert_eq!(names(&agent, "type"), want, "?format=agent: {agent}");
+            let rows = crate::statement::whole(Some(asked(crate::statement::How { types: true, ..crate::statement::How::NONE }, crate::answer::Takes::Rows).await)).await.unwrap().rows;
+            let mcp: Vec<String> = rows[0].schema().fields().iter().map(|f| crate::type_names::of_field(f)).collect();
+            assert_eq!(mcp, want, "MCP's rows");
+            // (a later page of a kept typed answer is written from the rows kept, which are these marked ones: `pages::keep`)
+            let page = crate::answer::typed(&rows[..], 1, &|_| None).map(|b| names(&serde_json::from_slice(&b).unwrap(), "sql")).unwrap();
+            assert_eq!(page, want, "a page written from the kept rows");
+            let plain = crate::statement::whole(Some(asked(crate::statement::How::NONE, crate::answer::Takes::Rows).await)).await.unwrap().rows;
+            // (rows no header names aren't traced: a plain column keeps the scan's own mark (`TableMeta::read_schema`), a cast to
+            // uuid its cast's, and a function's answer none, which only the trace names: `co`)
+            let marks: Vec<(String, Option<&str>)> = plain[0].schema().fields().iter().map(|f| (f.name().clone(), crate::column_types::of(f).map(|t| t.name))).collect();
+            assert_eq!(marks.iter().map(|(_, t)| t.unwrap_or("")).collect::<Vec<_>>(), ["uuid", "json", "jsonb", "", "", "uuid", "", "", ""], "rows no header names: not traced: {marks:?}");
+            // (the Postgres door's own marks for the same text, `pg_types::columns`, name the same)
+            let pg = crate::pg_types::typed(&plain[0].schema(), &crate::pg_types::columns(&app.lake, MARKED, scope).await);
+            assert_eq!(pg.fields().iter().map(|f| crate::type_names::of_field(f)).collect::<Vec<_>>(), want, "as the Postgres door marks them");
         })
         .await;
     }
