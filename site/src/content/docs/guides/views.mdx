@@ -176,8 +176,7 @@ then on it moves as it says.
 
 `ALTER MATERIALIZED VIEW v SUSPEND` holds it still until `RESUME`, as a task is held, and
 `REFRESH MATERIALIZED VIEW v` runs it at once whatever it says or holds. `SHOW CREATE` and
-`pondra.flows` (`moves`, `suspended`) give the words back. A view kept in each write's commit moves with every commit; a
-schedule for it is refused (`0A000`) until a later release lets it hold still. `WITH (lag = '…')`,
+`pondra.flows` (`moves`, `suspended`) give the words back. A view kept in each write's commit moves with every commit unless its `CREATE` says when. Then it is kept by key if it can be (the groups the commits since its last tick touched are worked out again), else run whole at each tick, and `pondra.flows` says which. Run whole, a view that stamps rows with `now()` stamps them all again at each tick. `WITH (lag = '…')`,
 the older form, is refused naming `SCHEDULE`; a view made with it keeps it.
 
 ```sql

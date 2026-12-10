@@ -5810,6 +5810,54 @@ mod tests {
         .await
     }
 
+    /// M17a: a schedule on a view kept from each change picks by key where it can be, else whole. Between ticks it holds
+    /// still; REFRESH works it out as its way says. A check or EMIT FINAL with a schedule is refused.
+    #[tokio::test]
+    async fn a_schedule_on_a_view_kept_from_each_change_picks_by_key_or_whole() {
+        crate::auth::as_node(async {
+            let url = format!("memory://schedule-way-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+            };
+            let rows = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &node.scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE t (k VARCHAR, v BIGINT)").await.unwrap();
+            run("INSERT INTO t VALUES ('a', 1), ('b', 2)").await.unwrap();
+            run("CREATE MATERIALIZED VIEW sums SCHEDULE '1 hour' AS SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            let sums = lake.cat.get::<crate::views::View>(&crate::views::view_key("sums")).await.unwrap().unwrap();
+            let by_key = sums.rerun.as_ref().expect("a schedule keeps a view as its way says");
+            assert!(by_key.full.is_none() && by_key.reason.contains("SCHEDULE '1 hour'"), "by key: {}", by_key.reason);
+            // (a row view has no keys, so it runs whole)
+            run("CREATE MATERIALIZED VIEW picked SCHEDULE '1 hour' AS SELECT k, v FROM t WHERE v > 1").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            let picked = lake.cat.get::<crate::views::View>(&crate::views::view_key("picked")).await.unwrap().unwrap();
+            assert!(picked.rerun.as_ref().is_some_and(|r| r.full.is_some()), "a row view runs whole");
+            // (no leader loop runs a tick here: the view holds still until its lag is up or it is refreshed)
+            run("INSERT INTO t VALUES ('a', 5)").await.unwrap();
+            assert_eq!(rows("SELECT k, s, n FROM sums ORDER BY k").await, rows("SELECT * FROM (VALUES ('a', 1, 1), ('b', 2, 1)) AS w(k, s, n) ORDER BY k").await, "it holds still between ticks");
+            run("REFRESH MATERIALIZED VIEW sums").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+            assert_eq!(rows("SELECT k, s, n FROM sums ORDER BY k").await, rows("SELECT * FROM (VALUES ('a', 6, 2), ('b', 2, 1)) AS w(k, s, n) ORDER BY k").await, "REFRESH works the groups out again");
+            // (a view with a check reaches the gate; EMIT FINAL is refused before it)
+            let (code, msg) = run("CREATE MATERIALIZED VIEW chk (CONSTRAINT pos CHECK (v > 0) ON VIOLATION DROP ROW) SCHEDULE '1 hour' AS SELECT k, v FROM t").await.unwrap_err();
+            assert!(code == "0A000" && msg.contains("SCHEDULE '1 hour'"), "{code} {msg}");
+            run("CREATE TABLE c (u VARCHAR, ts TIMESTAMP)").await.unwrap();
+            let (code, msg) = run("CREATE MATERIALIZED VIEW w SCHEDULE '1 hour' AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM c GROUP BY 1, 2 EMIT FINAL").await.unwrap_err();
+            assert_eq!(code, "0A000", "{msg}");
+        })
+        .await
+    }
+
     /// 12-04 audit M1: an EMIT FINAL view that slides (HOP) waits for every node to know format 14 (`format::WINDOWS`): a
     /// node from before reads it as a tumbling window and writes wrong rows. A tumbling one doesn't wait.
     #[tokio::test]

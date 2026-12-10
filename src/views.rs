@@ -1073,6 +1073,8 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     };
     let way = crate::rules_of_change::way(&plan, &seen);
     let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
+    // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
+    let scheduled = moves.words(lag_secs).filter(|_| way.step.is_none()).map(|w| (w, crate::rules_of_change::fits_by_key(&plan, &seen), crate::rules_of_change::said(&plan, &source)));
     let cause = way.cause.clone().unwrap_or_default();
     if way.step == Some(Step::Source) {
         ensure!(plain && refresh.is_none(), "{cause}: make {name} from {source}'s own source, or let it run its query again (no refresh = 'incremental', windows, history or checks)");
@@ -1094,9 +1096,17 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         return rerun(way.view, way.reason, how).await;
     }
     ensure!(newest.is_none(), "{name}: a view of each key's newest row ranks its rows, so it is kept by key or run whole");
-    if let Some(words) = moves.words(lag_secs) {
-        // (M17: one kept from the change holds still on a schedule once the lake's versions are its kept state, step 11)
-        return Err(coded("0A000", format!("{words}: {name} is kept from each write's rows, in its commit, so it moves with them (a schedule for such a view comes in a later release); refresh = 'full' runs its query again on that schedule instead")));
+    if let Some((words, by_key, said)) = scheduled {
+        // (M17: one kept from each change that moves at ticks or after tasks: by key where it can be, else whole; a tick reads
+        // at most what a run of the whole query reads)
+        if !plain {
+            return Err(coded("0A000", format!("{words}: {name} would be worked out again at each tick, by key or whole, which can't keep history or checks")));
+        }
+        let (rule, why) = match by_key {
+            true => (Rule::ByKey, format!("{words}: the groups the commits since its last tick touched are worked out again")),
+            false => (Rule::Whole, format!("{words}: the whole query is run again at each tick")),
+        };
+        return rerun(rule, Some(why), said).await;
     }
     let sql = sql.as_str();
     let columns = typed(&plan)?;

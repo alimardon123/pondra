@@ -452,6 +452,12 @@ fn read_on_both_sides(plan: &LogicalPlan, table: &str) -> bool {
     found
 }
 
+/// What `rerun::create` takes by key: the plan has keys, and the source is keyed by nothing, keeps no partial rows and is not finished or history.
+pub(crate) fn fits_by_key(plan: &LogicalPlan, source: &Source) -> bool {
+    let src = &source.meta;
+    crate::rerun::keys(plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins
+}
+
 /// `way`'s choice: the view's rule, why, the check that picked it and its words (made's checks, in made's order and words:
 /// made asks it); a first-rows view's nodes it marks Top (`topped`).
 fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &Source, nodes: &mut [Node], of: &TableReference) -> (Rule, Option<String>, Option<Step>, Option<String>) {
@@ -474,7 +480,7 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
         return whole(why.clone(), Step::Keyed, why);
     }
     // (what `rerun::create` takes by key: else the query runs whole)
-    let fits = crate::rerun::keys(plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins;
+    let fits = fits_by_key(plan, source);
     let merge = match &source.kept {
         Ok((_, merge)) => merge,
         // (what the rows alone can't keep: by key, if it can be; else run whole)
