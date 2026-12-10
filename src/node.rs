@@ -1463,16 +1463,18 @@ mod tests {
             let builtin = |name: &str| routines.iter().filter(|r| r[0] == "pg_catalog" && r[1] == name).cloned().collect::<Vec<_>>();
             eprintln!("ROUTINES character_length {:?} abs {:?} upper {:?} array_agg {:?}", builtin("character_length"), builtin("abs"), builtin("upper"), builtin("array_agg"));
             assert!(builtin("character_length").iter().any(|r| r[2] == "FUNCTION" && r[4] == "SCALAR"), "a built-in: {:?}", builtin("character_length"));
-            for t in ["integer", "bigint", "text", "boolean", "double precision", "ARRAY"] {
+            assert_eq!(builtin("upper").iter().map(|r| r[3].as_str()).collect::<Vec<_>>(), ["text"], "DataFusion's String: text");
+            for t in ["integer", "bigint", "text", "boolean", "double precision", "numeric", "date", "timestamp without time zone", "timestamp with time zone", "interval", "ARRAY"] {
                 assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[3] == t), "a built-in returning {t}, by Postgres's name");
             }
             for (name, kind) in [("sum", "AGGREGATE"), ("row_number", "WINDOW"), ("generate_series", "TABLE")] {
                 assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[1] == name && r[4] == kind), "{name}: {kind}");
             }
-            // (Postgres's type names, not Arrow's: no data type left as Arrow says it)
-            for r in routines.iter().map(|r| &r[3]).chain(parameters.iter().map(|r| &r[6])).filter(|t| !t.is_empty()) {
-                assert!(r.parse::<datafusion::arrow::datatypes::DataType>().is_err(), "an Arrow name: {r}");
-            }
+            // (Postgres's type names, not Arrow's or DataFusion's: lowercase words, or ARRAY)
+            let said: std::collections::BTreeSet<&String> = routines.iter().map(|r| &r[3]).chain(parameters.iter().map(|r| &r[6])).filter(|t| !t.is_empty()).collect();
+            eprintln!("ROUTINES types {said:?}");
+            let odd: Vec<&&String> = said.iter().filter(|t| t.as_str() != "ARRAY" && t.chars().any(|c| c.is_ascii_uppercase())).collect();
+            assert!(odd.is_empty(), "types not by Postgres's names: {odd:?}");
             let twice: Vec<&Vec<String>> = parameters.iter().filter(|r| r[1].starts_with("twice_")).collect();
             assert_eq!(twice.iter().map(|r| r[2..].join(" ")).collect::<Vec<_>>(), ["1 IN NO x bigint 0", "1 OUT YES  bigint 0"], "its argument, then its result");
             // (SHOW FUNCTIONS: every name DataFusion's own lists, and the lake's functions; not its procedure)

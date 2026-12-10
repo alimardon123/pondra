@@ -1444,21 +1444,54 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     Ok(out)
 }
 
-/// A type as DataFusion's listing of functions names it (Arrow's name), by Postgres's: `ARRAY` for an array, as
-/// `information_schema.columns` says; a name Arrow doesn't read back stays as it is. Said once a name (`said`).
+/// A type as DataFusion's listing of functions names it, by Postgres's (`ARRAY` for an array, as `information_schema.columns`
+/// says; `record` for a table function's rows). Said once a name (`said`).
 fn pg_word(l: &Lakes, said: &mut HashMap<String, String>, t: &str) -> String {
     if let Some(w) = said.get(t) {
         return w.clone();
     }
-    let w = match t.parse::<DataType>() {
-        Ok(d) => {
+    let w = match listed_type(t) {
+        Some(d) => {
             let (typ, _) = pg_of(&d);
             if TYPES.iter().any(|x| x.5 != 0 && x.5 == typ) { "ARRAY".to_string() } else { l.format_type(typ, -1).unwrap_or_else(|| "text".into()) }
         }
-        Err(_) => t.to_string(),
+        None if t == "TABLE" => l.format_type(2249, -1).unwrap_or_else(|| "record".into()),
+        None => t.to_string(),
     };
     said.insert(t.to_string(), w.clone());
     w
+}
+
+/// The Arrow type a name in DataFusion's listing of functions stands for: Arrow's own name (`Int64`), or the logical type's
+/// its signatures give (`String`, `Date`, `Timestamp(ns, "+TZ")`, `Decimal(38, 10)`, `List(String)`), each as the Arrow type
+/// it is held as here. None for a name neither says (`TABLE`).
+fn listed_type(t: &str) -> Option<DataType> {
+    use datafusion::arrow::datatypes::{Fields, IntervalUnit};
+    if let Ok(d) = t.parse::<DataType>() {
+        return Some(d);
+    }
+    let (head, inner) = match t.split_once('(') {
+        Some((h, rest)) => (h.trim(), rest.strip_suffix(')').unwrap_or(rest)),
+        None => (t.trim(), ""),
+    };
+    Some(match head {
+        "String" => DataType::Utf8,
+        "Date" => DataType::Date32,
+        "Time" => DataType::Time64(TimeUnit::Nanosecond),
+        "Timestamp" => DataType::Timestamp(TimeUnit::Nanosecond, inner.contains(',').then(|| "+00:00".into())),
+        "Duration" => DataType::Duration(TimeUnit::Nanosecond),
+        "Interval" => DataType::Interval(IntervalUnit::MonthDayNano),
+        "Decimal" => {
+            let mut ps = inner.split(',').map(|n| n.trim().parse::<u8>());
+            match (ps.next(), ps.next()) {
+                (Some(Ok(p)), Some(Ok(s))) => DataType::Decimal128(p, s as i8),
+                _ => DataType::Decimal128(38, 10),
+            }
+        }
+        "List" | "LargeList" | "FixedSizeList" => DataType::List(Arc::new(Field::new("item", listed_type(inner).unwrap_or(DataType::Utf8), true))),
+        "Map" | "Struct" | "Union" => DataType::Struct(Fields::empty()),
+        _ => return None,
+    })
 }
 
 /// A type as SQL names it (a routine's parameters and result), as a Postgres type's oid.
