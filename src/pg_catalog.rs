@@ -90,7 +90,9 @@ fn swapped() -> impl Iterator<Item = &'static str> { INFO_TABLES.iter().copied()
 /// asked for (whatever DataFusion made of it). `sql` is as `rewrite` left it.
 pub async fn answer(lake: &Lake, sql: &str, user: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?;
+    crate::query::mark("catalog's session");
     register(&ctx, lake, user, sql).await?;
+    crate::query::mark("catalog made");
     match async { crate::engine::collect(crate::engine::sql(&ctx, sql).await?).await }.await { // (no rows: its columns as they run)
         Ok(batches) => Ok(batches),
         Err(e) => match empty_answer(sql) {
@@ -685,9 +687,18 @@ fn table(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<Ar
         false => Field::new(n, t.clone(), true),
     };
     let schema = Arc::new(Schema::new(columns.iter().map(|(n, t)| field(n, t)).collect::<Vec<_>>()));
-    let arrays = columns.iter().enumerate().map(|(i, (_, t))| {
-        let values = rows.iter().map(|r| match &r[i] {
+    // (each row's values moved into its columns, and a value cast only where its type isn't its column's: a cast of each of
+    // `columns`' 20,000 rows × 44 values was most of what a lake of 1,000 tables' catalog cost)
+    let mut by_column: Vec<Vec<ScalarValue>> = columns.iter().map(|_| Vec::with_capacity(rows.len())).collect();
+    for row in rows {
+        for (column, v) in by_column.iter_mut().zip(row) {
+            column.push(v);
+        }
+    }
+    let arrays = columns.iter().zip(by_column).map(|((_, t), values)| {
+        let values = values.into_iter().map(|v| match v {
             ScalarValue::Null => ScalarValue::try_from(t),
+            v if v.data_type() == *t => Ok(v),
             v => v.cast_to(t),
         }).collect::<Result<Vec<_>, _>>()?;
         Ok(if values.is_empty() { new_null_array(t, 0) } else { ScalarValue::iter_to_array(values)? })
@@ -1600,6 +1611,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         }
         _ => lakes(lake, user, columns, counts, &scope, None).await?,
     };
+    crate::query::mark("catalog's relations listed");
     if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
         l.others = others(lake, &l.database, &scope).await?; // (the other databases a session reads by name: `Other`)
     }

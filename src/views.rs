@@ -567,7 +567,7 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<(St
 /// (`rerun::Newest::query`), by `sequence_by`, else by the commit that changed each (`rerun::with_changed`; a query that
 /// can't say it, or its tables can't, ranks none: each of its keys has one row). What it then keeps is chosen as for any
 /// query: by key, its newest rows kept from the change while rows are only added (`top.rs`), or whole.
-async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
+pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
     let planned = crate::sys::planned(sql)?;
     let ctx = session_for(lake, &planned, "", None, scope).await?;
     let columns: Vec<String> = crate::engine::sql(&ctx, &planned).await?.schema().fields().iter().map(|f| f.name().clone()).collect();
@@ -2145,6 +2145,17 @@ pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
     marked(lake, &reworked).await
 }
 
+/// Another engine's change to `table` (`adopt`): refused, naming them, where views kept from each change follow it (a keyed
+/// table's `TableMeta::taken_back`), whose rows its leader looks up by key as they land (`constraints::append`). Its rows aren't,
+/// so the views couldn't take back the rows it replaces (keyed views B3).
+pub async fn not_taken_back(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
+    if !meta.taken_back {
+        return Ok(());
+    }
+    let names: Vec<String> = lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.source == table).map(|(k, v)| v.shown(&k[2..]).to_string()).collect();
+    Err(crate::codes::coded("0A000", format!("{table} is keyed, and views kept from each change follow it ({}): another engine's change to it doesn't reach them, which take back the rows each change replaces. Write its rows through Pondra (INSERT, MERGE, COPY or a loader)", names.join(", "))))
+}
+
 /// An INSERT into `table`, which GROUP BY views join (`TableMeta::looked_up`, M18b): they work the groups it touches out
 /// again, so what follows them takes a change of their rows, as `can_follow` asks of a change (and marks those that rework).
 pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
@@ -3263,8 +3274,6 @@ fn of_keys(e: &Expr, m: &TableMeta) -> bool {
     e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
 }
 
-/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
-/// limit and filter nodes (aggregates inside joined tables don't count).
 /// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
 /// FILTER, which can leave a group with rows and no value: taken back to 0, its sum would read 0 for SQL's NULL.
 fn null_sums(plan: &LogicalPlan) -> bool {
@@ -3276,7 +3285,9 @@ fn null_sums(plan: &LogicalPlan) -> bool {
     })
 }
 
-fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
+/// limit and filter nodes (aggregates inside joined tables don't count).
+pub(crate) fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     match plan {
         LogicalPlan::Aggregate(_) => Some(plan),
         LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Filter(_) => top_aggregate(plan.inputs()[0]),
