@@ -155,7 +155,7 @@ that a commit started are one row a minute for the job, its notices saying how m
 | `started_by` | `VARCHAR` | what started it: `asked` (a call, `EXECUTE TASK`), `tick 1733616000000` (a schedule's tick, in ms), `after task-load-…` (the runs it followed), `commit 412` (the commit a filling is as of) |
 | `place` | `VARCHAR` | null for now |
 | `why` | `VARCHAR` | null for now |
-| `peak_memory` | `BIGINT` | null for now |
+| `peak_memory` | `BIGINT` | a job's run (`view.rerun`, `view.join`, `view.emit`, `stream_task`): the most memory its queries held at once, in bytes; a minute's row, the most of its runs'. Null for the rest |
 
 ```sql
 CREATE PROCEDURE report(day VARCHAR) LANGUAGE sql AS $$
