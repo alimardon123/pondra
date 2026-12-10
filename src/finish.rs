@@ -178,7 +178,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     let ordered = q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some();
     let columns = parts.columns.iter().map(|(call, n, kind)| (call.to_string(), n.clone(), *kind)).collect();
     let parts = parts.columns.iter().any(|(_, _, kind)| [crate::fvar::MEAN_PARTS, crate::fvar::VAR_PARTS].contains(kind));
-    Ok(Some(Split { partial: partial.to_string(), ordered, parts, columns, finish }))
+    Ok(Some(Split { partial: crate::text::print(&partial), ordered, parts, columns, finish }))
 }
 
 /// Whether `e` calls an aggregate or a window function: a DISTINCT over it is not a GROUP BY of what it selects.
@@ -205,7 +205,7 @@ impl Split {
         if let ast::SetExpr::Select(s) = q.body.as_mut() {
             for (item, to) in s.projection.iter_mut().zip(casts) {
                 if let (ast::SelectItem::ExprWithAlias { expr: e, .. }, Some(t)) = (item, to) {
-                    *e = expr(&format!("arrow_cast({e}, '{}')", t.replace('\'', "''"))).expect("a cast");
+                    *e = expr(&format!("arrow_cast({}, '{}')", crate::text::print(&*e), t.replace('\'', "''"))).expect("a cast");
                 }
             }
         }
@@ -213,7 +213,7 @@ impl Split {
             if let ast::Expr::Function(f) = x {
                 if lower(&f.name) == AVG {
                     let a = args(f);
-                    let (s, n) = (a[0].to_string(), a[1].to_string());
+                    let (s, n) = (crate::text::print(&a[0]), crate::text::print(&a[1]));
                     let average = match decimal(s.trim_matches('"')) {
                         true => format!("pondra_avg_of({s}, {n})"),
                         false => format!("CAST({s} AS DOUBLE) / NULLIF({n}, 0)"),
@@ -224,7 +224,7 @@ impl Split {
             }
             ControlFlow::<()>::Continue(())
         });
-        q.to_string()
+        crate::text::print(&q)
     }
 }
 

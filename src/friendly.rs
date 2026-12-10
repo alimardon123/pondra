@@ -1843,6 +1843,9 @@ impl VisitorMut for Friendly {
         if self.collecting() {
             return ControlFlow::Continue(());
         }
+        if let Err(e) = no_positional_join_in_writes(s) {
+            return ControlFlow::Break(e);
+        }
         arrays(s); // (after the select's COLUMNS are expanded: `COLUMNS([…])` reads its list as written)
         // (a share of the rows is a query's: a DELETE's or an UPDATE's LIMIT, MySQL's, takes a number of rows)
         if let Statement::Delete(Delete { limit: Some(Expr::Function(f)), .. }) | Statement::Update(Update { limit: Some(Expr::Function(f)), .. }) = &*s {
@@ -1918,7 +1921,8 @@ fn distinct_aliases(s: &mut Select) {
 /// A name given twice in one SELECT list, as Postgres reads it (12-09 audit M6): each output name, a bare column's own or an
 /// AS, is the column a reference to it reads, so a name two items have is refused where it is read, not read as the first
 /// quietly (`distinct_aliases` names the later one only so the planner takes the list):
-/// - a table's, a view's or a materialized view's columns made from the list (`CREATE TABLE … AS`, `CREATE VIEW`): 42701;
+/// - a table's, a view's or a materialized view's columns made from the list (`CREATE TABLE … AS`, `CREATE VIEW`), `*` or `s.*`
+///   included over a subquery or CTE that gives a name twice (`twice_seen`): 42701;
 /// - a reference to it, alone or with the subquery's name, from the SELECT whose FROM has a subquery or a CTE that gives it
 ///   twice (`SELECT a FROM (SELECT 1 AS a, 2 AS a) s`), or a USING naming it: 42702;
 /// - the query's own ORDER BY naming it where the two items are not one expression (`SELECT x, 1 AS x … ORDER BY x`): 42702.
@@ -1929,7 +1933,7 @@ fn names_twice(stmt: &Statement) -> Result<()> {
         Statement::CreateView(v) if v.columns.is_empty() => Some(&*v.query),
         _ => None,
     };
-    if let Some(name) = made.and_then(|q| twice(q).into_iter().next()) {
+    if let Some(name) = made.and_then(|q| twice_seen(q, &[]).into_iter().next()) {
         bail!(crate::codes::coded("42701", format!("column \"{name}\" specified more than once")));
     }
     let mut v = Twice { ctes: Vec::new() };
@@ -1966,7 +1970,11 @@ fn naming_select(q: &Query) -> Option<&Select> {
 
 /// The output names a query's columns have twice (`item_name`), in the order they first come.
 fn twice(q: &Query) -> Vec<String> {
-    let Some(s) = naming_select(q) else { return vec![] };
+    naming_select(q).map_or(vec![], twice_items)
+}
+
+/// The names a SELECT's named items give twice (`item_name`), in the order they first come.
+fn twice_items(s: &Select) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (name, _) in s.projection.iter().filter_map(item_name) {
@@ -1975,6 +1983,73 @@ fn twice(q: &Query) -> Vec<String> {
         }
     }
     out
+}
+
+/// The output names a query gives twice, seeing through `*` and `s.*` over a subquery or a CTE that gives a name twice.
+/// `ctes` are the CTEs in scope, with the names each gives twice; the query's own are added to them.
+fn twice_seen(q: &Query, ctes: &[(String, Vec<String>)]) -> Vec<String> {
+    let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+    let mut ctes = ctes.to_vec();
+    for c in q.with.iter().flat_map(|w| &w.cte_tables) {
+        // (a CTE with a column list is renamed, so it gives nothing; it still hides an outer CTE of the same name)
+        let names = if c.alias.columns.is_empty() { twice_seen(&c.query, &ctes) } else { Vec::new() };
+        ctes.push((lower(&c.alias.name), names));
+    }
+    let Some(s) = naming_select(q) else { return vec![] };
+    let mut out = twice_items(s);
+    let star = |i: &SelectItem| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
+    if !s.projection.iter().any(star) {
+        return out;
+    }
+    let mut rels = Vec::new();
+    for t in &s.from {
+        relations_twice(&t.relation, &ctes, &mut rels);
+        for j in &t.joins {
+            relations_twice(&j.relation, &ctes, &mut rels);
+        }
+    }
+    for item in &s.projection {
+        let picked: Vec<&Vec<String>> = match item {
+            SelectItem::Wildcard(_) => rels.iter().map(|(_, names)| names).collect(),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
+                let Some(qualifier) = n.0.last().and_then(|p| p.as_ident()).map(lower) else { continue };
+                rels.iter().filter(|(by, _)| by.as_ref() == Some(&qualifier)).map(|(_, names)| names).collect()
+            }
+            _ => continue,
+        };
+        for name in picked.into_iter().flatten() {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The names a FROM relation gives twice, with the name its references qualify it by (a subquery's alias, or a CTE's alias or
+/// its own name), pushed to `out`; a nested join's relations are their own. Only a subquery or a CTE gives any.
+fn relations_twice(r: &TableFactor, ctes: &[(String, Vec<String>)], out: &mut Vec<(Option<String>, Vec<String>)>) {
+    let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
+    let (by, names) = match r {
+        TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+            (alias.as_ref().map(|a| lower(&a.name)), twice_seen(subquery, ctes))
+        }
+        TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+            let Some(called) = name.0[0].as_ident().map(lower) else { return };
+            let Some(names) = ctes.iter().rev().find(|(c, _)| *c == called).map(|(_, n)| n.clone()) else { return };
+            (Some(alias.as_ref().map_or(called, |a| lower(&a.name))), names)
+        }
+        TableFactor::NestedJoin { table_with_joins, .. } => {
+            for inner in std::iter::once(&table_with_joins.relation).chain(table_with_joins.joins.iter().map(|j| &j.relation)) {
+                relations_twice(inner, ctes, out);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if !names.is_empty() {
+        out.push((by, names));
+    }
 }
 
 /// The walk `names_twice` makes: each query's CTEs that give a name twice, in scope for the SELECTs inside it.
@@ -3684,8 +3759,29 @@ fn select_forms(s: &mut Select) -> Result<()> {
     Ok(())
 }
 
+/// The FROM items of an UPDATE's FROM and a DELETE's FROM and USING, with no POSITIONAL JOIN (12-10 audit L8).
+fn no_positional_join_in_writes(s: &Statement) -> Result<()> {
+    match s {
+        Statement::Update(u) => {
+            no_positional_join(&u.table)?;
+            if let Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)) = &u.from {
+                from.iter().try_for_each(no_positional_join)?;
+            }
+        }
+        Statement::Delete(d) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &d.from;
+            from.iter().try_for_each(no_positional_join)?;
+            if let Some(using) = &d.using {
+                using.iter().try_for_each(no_positional_join)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A FROM item with no POSITIONAL JOIN, in parentheses too: a relation whose alias is a bare `positional` (no AS, no
-/// quotes) before a JOIN is one.
+/// quotes) before a JOIN is one. (An UPDATE's FROM and a DELETE's FROM and USING are checked too: `no_positional_join_in_writes`.)
 fn no_positional_join(t: &TableWithJoins) -> Result<()> {
     let relations = || std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation));
     for r in relations() {
@@ -4421,16 +4517,56 @@ impl VisitorMut for Put<'_> {
 /// `DESCRIBE EXTENDED t`) is left to whoever reads it.
 pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
     let Some(from) = described(sql) else { return Ok(None) };
-    let cols = SHOWING.scope((), Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))))).await?; // (the columns its asker may read: `showing`)
+    let cols = described_columns(host, &from).await?;
     if cols.is_empty() {
         return Ok(None);
     }
     let none = "CAST(NULL AS VARCHAR)";
-    let rows = cols.iter().enumerate().map(|(i, c)| format!("({i}, {}, {}, '{}', {none}, {none}, {none})", quote(&c.name), quote(&c.sql_type), if c.nullable { "YES" } else { "NO" }));
+    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, '{}', {none}, {none}, {none})", quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
     Ok(Some(format!(
         "SELECT column_name, column_type, \"null\", \"key\", \"default\", extra FROM (VALUES {}) AS __describe(n, column_name, column_type, \"null\", \"key\", \"default\", extra) ORDER BY n",
         rows.collect::<Vec<_>>().join(", ")
     )))
+}
+
+/// `SHOW COLUMNS FROM t` (`IN t`) as DESCRIBE answers it, in DataFusion's six columns: the lake, the table's schema and name,
+/// and each column its asker may read, with its one name (`described_columns`) and whether it takes a NULL. (DataFusion
+/// planned it over `information_schema.columns`, whose words are Postgres's catalog's: `character varying`, `ARRAY`.)
+/// `SHOW FULL COLUMNS` and another form are left to DataFusion.
+pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
+    static SHOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
+    let Some(m) = SHOW.captures(crate::text::first_word(sql)) else { return Ok(None) };
+    let from = m[1].to_string();
+    let cols = described_columns(host, &from).await?;
+    if cols.is_empty() {
+        return Ok(None); // (no table, or none of its columns the asker's: DataFusion's own answer, or its refusal)
+    }
+    let named = crate::text::object_of(&from);
+    let (catalog, schema, table) = match named.split('.').collect::<Vec<_>>()[..] {
+        [c, s, t] => (c.to_string(), s.to_string(), t.to_string()),
+        [s, t] => (host.name(), s.to_string(), t.to_string()),
+        _ => (host.name(), "public".to_string(), named.clone()),
+    };
+    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, {}, {}, {}, '{}')", quote(&catalog), quote(&schema), quote(&table), quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
+    Ok(Some(format!(
+        "SELECT table_catalog, table_schema, table_name, column_name, data_type, is_nullable FROM (VALUES {}) AS __columns(n, table_catalog, table_schema, table_name, column_name, data_type, is_nullable) ORDER BY n",
+        rows.collect::<Vec<_>>().join(", ")
+    )))
+}
+
+/// The columns DESCRIBE and SHOW COLUMNS name for `from` (a table's name, a quoted file name or a query in parentheses), in
+/// order, each its asker may read (`showing`): its name, its one name (a table's column by the type it was declared as
+/// where its Arrow type doesn't say it, `Host::declared`, from the catalog; else `type_names::name`) and whether it takes a NULL.
+async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str) -> Result<Vec<(String, String, bool)>> {
+    let cols = SHOWING.scope((), Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))))).await?; // (the columns its asker may read: `showing`)
+    let declared = match from.starts_with(['(', '\'']) {
+        true => Default::default(),
+        false => host.declared(&crate::text::object_of(from)).await,
+    };
+    Ok(cols.into_iter().map(|c| {
+        let t = declared.get(&c.name).cloned().unwrap_or(c.sql_type);
+        (c.name, t, c.nullable)
+    }).collect())
 }
 
 /// What a DESCRIBE reads, as the FROM its columns are asked of: a table's name, a quoted file name (as a FROM reads it), or a query
@@ -4869,6 +5005,22 @@ mod tests {
     }
 
     #[test]
+    fn a_positional_join_in_a_write_is_refused() {
+        let writes = |sql: &str| -> Result<()> {
+            let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+            stmts.iter().try_for_each(no_positional_join_in_writes)
+        };
+        for sql in ["UPDATE t SET x = 1 FROM a positional JOIN b WHERE t.id = a.id", "DELETE FROM t USING a positional JOIN b WHERE t.id = a.id"] {
+            let refused = writes(sql).unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "0A000", "{sql}");
+            assert!(refused.to_string().starts_with("POSITIONAL JOIN is DuckDB's"), "{sql}: {refused}");
+        }
+        for sql in ["UPDATE t SET x = 1 FROM a AS positional JOIN b ON true WHERE t.id = a.id", "DELETE FROM t USING a positional, b WHERE t.id = a.id"] {
+            assert!(writes(sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
     fn texts() {
         // (list comprehensions and LAMBDA are the fallback dialect's: `dialect::tests`)
         assert_eq!(text("SELECT [x * 2 FOR x IN l IF x > 1] FROM t").unwrap(), "SELECT [x * 2 FOR x IN l IF x > 1] FROM t");
@@ -5262,6 +5414,11 @@ mod tests {
             ("CREATE TABLE t2 AS SELECT 1 AS a, 2 AS a", ("42701", given("a"))),
             ("CREATE VIEW v AS SELECT x, 1 AS x FROM t", ("42701", given("x"))),
             ("CREATE MATERIALIZED VIEW v AS SELECT t.x, u.x FROM t, u", ("42701", given("x"))),
+            ("CREATE TABLE t2 AS SELECT * FROM (SELECT 1 AS a, 2 AS a) s", ("42701", given("a"))),
+            ("CREATE VIEW v AS WITH c AS (SELECT 1 AS a, 2 AS a) SELECT * FROM c", ("42701", given("a"))),
+            ("CREATE MATERIALIZED VIEW v AS SELECT s.* FROM t, (SELECT 1 AS b, 2 AS b) s", ("42701", given("b"))),
+            ("CREATE TABLE t2 AS SELECT * FROM (SELECT * FROM (SELECT 1 AS a, 2 AS a) x) y", ("42701", given("a"))),
+            ("CREATE TABLE t2 AS WITH s AS (SELECT 1 AS a, 2 AS a) SELECT * FROM s", ("42701", given("a"))),
             ("SELECT a FROM (SELECT 1 AS a, 2 AS a) s", ("42702", ambiguous("a"))),
             ("SELECT s.a FROM (SELECT 1 AS a, 2 AS A) s", ("42702", ambiguous("a"))),
             ("SELECT 1 FROM (SELECT 1 AS a, 2 AS a) AS s WHERE a > 0", ("42702", ambiguous("a"))),
@@ -5284,6 +5441,9 @@ mod tests {
             "CREATE VIEW v (p, q) AS SELECT 1 AS a, 2 AS a",
             "INSERT INTO t SELECT 1 AS a, 2 AS a",
             "WITH c (p, q) AS (SELECT 1 AS a, 2 AS a) SELECT p FROM c",
+            "CREATE TABLE t2 AS SELECT t.* FROM t, (SELECT 1 AS a, 2 AS a) s",
+            "CREATE VIEW v AS WITH c (p, q) AS (SELECT 1 AS a, 2 AS a) SELECT * FROM c",
+            "CREATE TABLE t2 AS SELECT * FROM (SELECT 1 AS a, 2 AS a) s (p, q)",
         ] {
             assert_eq!(refused(sql), None, "{sql}");
         }
