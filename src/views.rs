@@ -3229,16 +3229,14 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
             [Expr::Literal(v, _)] => !v.is_null(),
             _ => false,
         };
-        let mut m = match a.func.name() {
-            "count" if rows => "count", // (added up like a sum; a group whose count is 0 is gone: a change emptied it)
-            "count" => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
-            "sum" => "sum",
-            "min" => "min",
-            "max" => "max",
-            crate::finish::MOMENTS => crate::finish::MOMENTS, // (a variance's: `finish.rs`)
-            crate::fvar::MEAN_PARTS => crate::fvar::MEAN_PARTS, // (an average's and a variance's: the query's own state)
-            crate::fvar::VAR_PARTS => crate::fvar::VAR_PARTS,
-            other => bail!("{other}() can't be combined from partial results here: a view keeps count, sum, avg, min, max, stddev, variance, bool_and and bool_or, grouped by plain expressions"),
+        // (its column as the change rules' table keeps it: an average or a variance is a split's, `finish::split`, whose
+        // partial query keeps its states, each merged under its own name)
+        let rules = crate::rules_of_change::ChangeRules::get();
+        let mut m = match rules.aggregate(a.func.name()).map(|r| (r.names[0], r.kept)) {
+            Some((_, crate::rules_of_change::Partial::Merged("count"))) if !rows => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
+            Some((_, crate::rules_of_change::Partial::Merged(kind))) => kind, // (count(*) added up like a sum; a group whose count is 0 is gone: a change emptied it)
+            Some((state, crate::rules_of_change::Partial::State)) => state,
+            _ => bail!("{}() can't be combined from partial results here: a view keeps {}, grouped by plain expressions", a.func.name(), rules.kept()),
         };
         if let Some((source, up)) = up {
             let of = match &a.params.args[..] {
