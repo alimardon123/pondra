@@ -611,7 +611,8 @@ fn spark_left_out(value: &str, spark_built: bool) -> Option<anyhow::Error> {
 }
 
 /// A lean build refuses a node's Spark SQL language (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect), which it would
-/// otherwise read every statement as Pondra's SQL (12-10 audit H4). A session that sets its own language is not the node's.
+/// otherwise read every statement as Pondra's SQL (12-10 audit H4): a node's start runs it (`node/run.rs`), so the node
+/// stops by name before it serves. A session that sets its own language is not the node's.
 pub(crate) fn node_language_refused() -> Result<()> {
     if cfg!(feature = "spark") || own_language().is_some() {
         return Ok(());

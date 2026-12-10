@@ -69,12 +69,33 @@ def main():
     else:
         checks["pmod, a function of the spark set, answers in the full build"] = pmod.returncode == 0 and json.loads(pmod.stdout) == [{"p": 2}]
     # A node a Spark language is set for (PONDRA_LANGUAGE=spark, the environment's) answers in Spark's terms: 7 / 2 is 3.5 there.
-    spark_env = one("SELECT 7 / 2 AS d", env={**os.environ, "PONDRA_LANGUAGE": "spark"})
+    # (A node's, over its door: `pondra sql` and the shell are the operator's, and read Pondra's SQL in every build.)
+    spark_env, spark_port = {**os.environ, "PONDRA_LANGUAGE": "spark"}, 8097
+    spark_args = [BIN, "serve", "--dir", os.path.join(work, "sparked"), "--addr", f"127.0.0.1:{spark_port}"]
     if LEAN:
-        checks["PONDRA_LANGUAGE=spark: the lean build refuses it by name, saying the standard program has it"] = \
-            spark_env.returncode != 0 and "PONDRA_LANGUAGE spark: this lean build leaves out Spark SQL" in spark_env.stderr and STANDARD in spark_env.stderr
+        try:
+            r = subprocess.run(spark_args, capture_output=True, text=True, timeout=60, env=spark_env)
+            refused = r.returncode != 0 and "PONDRA_LANGUAGE spark: this lean build leaves out Spark SQL" in r.stderr and STANDARD in r.stderr
+        except subprocess.TimeoutExpired:
+            refused = False
+        checks["PONDRA_LANGUAGE=spark: the lean build's node refuses to start so, by name, saying the standard program has it"] = refused
     else:
-        checks["PONDRA_LANGUAGE=spark: the node answers 7 / 2 as Spark does, 3.5"] = spark_env.returncode == 0 and json.loads(spark_env.stdout) == [{"d": 3.5}]
+        sparked = subprocess.Popen(spark_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=spark_env)
+        try:
+            for _ in range(600):
+                try:
+                    call(spark_port, "/stats")
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            try:
+                answered = json.loads(call(spark_port, "/sql", b"SELECT 7 / 2 AS d"))
+            except (OSError, ValueError) as e:
+                answered = str(e)
+        finally:
+            sparked.terminate()
+            sparked.wait(timeout=60)
+        checks["PONDRA_LANGUAGE=spark: the node answers 7 / 2 as Spark does, 3.5"] = answered == [{"d": 3.5}]
     both = []
     if LEAN and FULL:
         # One lake, both builds: the full one writes it, the lean one reads and writes it, the full one reads it again.

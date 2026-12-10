@@ -368,7 +368,6 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
 /// `in_language`, in the session's settings where some are given (a language that reads them, `Language::settled`: Spark's
 /// session zone and map key policy, as `spark_sql_text('…', zone, policy)` asks for them; 12-04 audit H3).
 pub(crate) fn in_language_at(name: &str, sql: &str, settings: &[Option<&str>]) -> Result<Option<String>> {
-    crate::set::node_language_refused()?;
     let languages = crate::languages::get();
     let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
     let mut language = other(name);
