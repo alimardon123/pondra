@@ -256,6 +256,7 @@ impl Node {
         let serve_store = lives && here.settings.flag("PONDRA_SERVE_STORE"); // (read once, here: the checks, the cluster and the store's door all take this start's answer)
         crate::served::checked(&dir, start.reader, start.auth.admin_set(), serve_store)?; // (who may serve or open a store: `served.rs`)
         crate::origins::check()?; // (a page's origins that aren't origins stop the node here, before it joins or serves: `origins.rs`)
+        crate::set::node_language_refused()?; // (a lean build's node set to Spark SQL stops here, by name: 12-10 audit H4)
         let owner = start.auth.owner_key().map(str::to_string); // (what `ask` signs with)
         let store = store::counted(store::open_store(&dir, Some(&here.reaches))?.1, &here.metrics); // (its terms, marks and members' requests the node's: `Counted`)
         let tr = |what: &str| here.trace(what); // (timed from this start: `NodeState::trace`)

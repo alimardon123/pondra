@@ -241,6 +241,17 @@ struct Mode {
     signature: Signature,
 }
 
+/// A type's name in a message: the session's language's (`set::type_name`), where there is a lake and so a session.
+#[cfg(feature = "lake")]
+fn type_name(t: &DataType) -> String {
+    crate::set::type_name(t)
+}
+
+#[cfg(not(feature = "lake"))]
+fn type_name(t: &DataType) -> String {
+    crate::type_names::name(t)
+}
+
 impl Mode {
     fn udaf() -> AggregateUDF {
         AggregateUDF::new_from_impl(Mode { signature: Signature::user_defined(Volatility::Immutable) })
@@ -258,7 +269,7 @@ impl AggregateUDFImpl for Mode {
         match types {
             [x] => Ok(vec![x.clone()]),
             [x, DataType::Boolean | DataType::Null] => Ok(vec![x.clone(), DataType::Boolean]), // (Spark's `deterministic`: the smallest of a tie either way)
-            [_, d] => plan_err!("mode(x, deterministic): deterministic is a boolean, not {}", crate::type_names::name(d)),
+            [_, d] => plan_err!("mode(x, deterministic): deterministic is a boolean, not {}", type_name(d)),
             _ => plan_err!("mode takes 1 or 2 arguments: mode(x[, deterministic])"),
         }
     }
