@@ -117,7 +117,30 @@ impl Drop for Loops {
     fn drop(&mut self) { lock(&self.0).end() }
 }
 
-/// What a list started and hasn't seen end (a node's [`Tasks`], a state's [`Loops`]).
+/// A node's list in shards, each a list of its own (`Started`): a task takes one shard's lock as it starts and again as it
+/// leaves, so many threads starting and ending tasks at once don't all wait on one lock (8 threads each starting 100k at
+/// once took twice main's time with one). Starts go round the shards; the end takes each in turn, and a start meets its
+/// shard's end before or after, never between.
+#[derive(Default)]
+struct Shards {
+    lists: [std::sync::Arc<std::sync::Mutex<Started>>; SHARDS],
+    next: std::sync::atomic::AtomicUsize,
+}
+
+const SHARDS: usize = 16;
+
+impl Shards {
+    /// The shard the next task starts in.
+    fn next(&self) -> &std::sync::Arc<std::sync::Mutex<Started>> { &self.lists[self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SHARDS] }
+
+    fn end(&self) {
+        for list in &self.lists {
+            lock(list).end();
+        }
+    }
+}
+
+/// What a list started and hasn't seen end (a shard of a node's [`Tasks`], a state's [`Loops`]).
 #[derive(Default)]
 struct Started {
     /// The tasks running, each in its slot until it leaves (`Leaves`): a finished task's handle would keep its cell, the
@@ -310,7 +333,7 @@ pub trait Carry: Send + 'static {
 #[derive(Clone)]
 pub struct Tasks {
     life: crate::lifecycle::Life, // (what a vital panic stops: the node's host's, or a page's member)
-    started: std::sync::Arc<std::sync::Mutex<Started>>,
+    started: std::sync::Arc<Shards>,
     /// Does its work all stay on the runtime it runs on, none of it started on the queries' runtime (`Given::one_runtime`)?
     one_runtime: bool,
 }
@@ -332,7 +355,7 @@ impl Tasks {
                 Vital::Own => f.await,
             }
         };
-        track(&self.started, |leaves| tokio::spawn(leaving(f, leaves)))
+        track(self.started.next(), |leaves| tokio::spawn(leaving(f, leaves)))
     }
 
     /// The lifecycle a vital task's panic stops the node by (`stops_the_node`).
@@ -342,7 +365,7 @@ impl Tasks {
     /// node's.
     pub fn spawn_as<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let f = who.carry(f);
-        track(&self.started, |leaves| tokio::spawn(leaving(f, leaves)))
+        track(self.started.next(), |leaves| tokio::spawn(leaving(f, leaves)))
     }
 
     /// Start work that reads and writes as queries do (a view running its query again) on the queries' runtime, as `who`
@@ -350,7 +373,7 @@ impl Tasks {
     /// as a request's is.
     pub fn aside<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, one_runtime) = (who.carry(f), self.one_runtime);
-        track(&self.started, move |leaves| {
+        track(self.started.next(), move |leaves| {
             let f = leaving(f, leaves);
             match queries_here(false).filter(|_| !one_runtime) {
                 Some(q) => q.spawn(f),
@@ -363,7 +386,7 @@ impl Tasks {
     /// catalog closes and its term is given back: a keep-alive left running would mark it alive again). Each start of a
     /// node is a new list (`NodeState`), so nothing that ends here is started again on it; what must outlive the end, a
     /// catalog's close, runs untracked (`node::run::Held::stop`).
-    pub fn abort_all(&self) { lock(&self.started).end() }
+    pub fn abort_all(&self) { self.started.end() }
 }
 
 /// The node's own work, as a [`Carry`] ([`Tasks::aside`] of a view's run): [`as_node`].
@@ -410,7 +433,7 @@ mod tests {
             }
         }
         assert_eq!(ran.load(SeqCst), 0, "none of them ran");
-        assert!(tasks.started.lock().unwrap().tasks.is_empty(), "an ended list keeps none");
+        assert!(tasks.started.lists.iter().all(|l| l.lock().unwrap().tasks.is_empty()), "an ended list keeps none");
     }
 
     /// A task leaves its list as it ends, finished or aborted before its first poll, so the list holds the tasks running and
@@ -420,8 +443,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_task_leaves_its_list_as_it_ends() {
         let tasks = Tasks::new(crate::lifecycle::unhosted());
-        let held = |t: &Tasks| t.started.lock().unwrap().tasks.iter().flatten().count();
-        let slots = |t: &Tasks| t.started.lock().unwrap().tasks.len();
+        let held = |t: &Tasks| t.started.lists.iter().map(|l| l.lock().unwrap().tasks.iter().flatten().count()).sum::<usize>();
+        let slots = |t: &Tasks| t.started.lists.iter().map(|l| l.lock().unwrap().tasks.len()).sum::<usize>();
         let done: Vec<_> = (0..10_000).map(|i| tasks.spawn_as(Node, async move { i })).collect();
         for (i, t) in done.into_iter().enumerate() {
             assert_eq!(t.await.unwrap(), i);
@@ -454,5 +477,46 @@ mod tests {
         for t in live {
             assert!(tokio::time::timeout(std::time::Duration::from_secs(5), t).await.expect("ended").unwrap_err().is_cancelled(), "abort_all ends the running ones");
         }
+    }
+
+    /// Starts on several threads racing the node's end, which ends its shards one after another: each start meets its
+    /// shard's end before (ended with it) or after (never runs), so none runs on after `abort_all`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn starts_racing_the_end_leave_none_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Live(std::sync::Arc<AtomicUsize>);
+        impl Drop for Live {
+            fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
+        }
+        let (tasks, live) = (Tasks::new(crate::lifecycle::unhosted()), std::sync::Arc::new(AtomicUsize::new(0)));
+        let starters: Vec<_> = (0..4)
+            .map(|_| {
+                let (tasks, live) = (tasks.clone(), live.clone());
+                tokio::spawn(async move {
+                    let mut started = Vec::new();
+                    for i in 0..20_000 {
+                        let live = live.clone();
+                        started.push(tasks.spawn_as(Node, async move {
+                            live.fetch_add(1, SeqCst);
+                            let _live = Live(live);
+                            std::future::pending::<()>().await
+                        }));
+                        if i % 100 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    started
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tasks.abort_all();
+        for s in starters {
+            for t in s.await.unwrap() {
+                assert!(tokio::time::timeout(std::time::Duration::from_secs(5), t).await.expect("ended").unwrap_err().is_cancelled(), "a start racing the end never runs on");
+            }
+        }
+        assert_eq!(live.load(SeqCst), 0, "none runs after the end");
+        assert!(tasks.started.lists.iter().all(|l| l.lock().unwrap().tasks.is_empty()), "an ended list keeps none");
     }
 }
