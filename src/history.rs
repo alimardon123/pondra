@@ -51,7 +51,7 @@ pub struct Note {
     peak_memory: Option<i64>,
     wrote: Option<Wrote>, // (its door's parse of the statement, when the door noted one: `parsed`)
     requests: Option<crate::requests::Counts>, // (the bucket requests it made here: `requests.rs`)
-    columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
+    pub(crate) columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
 }
 
 /// What a write wrote, as `touched` keeps it: the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes
@@ -185,7 +185,9 @@ pub fn planned(logical: &datafusion::logical_expr::LogicalPlan, plan: &Arc<dyn E
 
 /// The columns a query names (`columns`), each with the table or view it is of: read off its plan as SQL made it, before
 /// any rule moved a filter or a column, where a column still has the name its query gave its relation (the relation's own,
-/// or its alias). `SELECT *` names every column; `count(*)` none. A statement's queries add theirs up.
+/// or its alias). `SELECT *` names every column; `count(*)` none. A statement's queries add theirs up: a read's (planned here,
+/// or as its share of a read spread over the nodes is planned here), and a write's source query's (an INSERT's rows, a MERGE's
+/// source, a CREATE TABLE … AS's query, a staged INSERT's), each planned by the node the statement asked.
 pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
     with(|_, note| note.columns.get_or_insert_with(Default::default).extend(columns_of(logical)));
 }
@@ -481,8 +483,8 @@ impl History {
 /// `object_deletes` are the bucket requests it made on this node (`requests.rs`), and `memory_bytes`, `ssd_bytes` and
 /// `bucket_bytes` the bytes of the lake's files it read, by where they came from: not its commit's log flush, which is the
 /// node's (a group commit is many statements'), and none for a read spread over the nodes, whose members' are their own.
-/// `columns` are the columns its queries named, each as `table.column` (`named_columns`): none for a statement that ran no
-/// query here (a write, a DDL, a read spread over the nodes).
+/// `columns` are the columns its queries named, each as `table.column` (`named_columns`): a read's, a spread read's and a
+/// write's source query's (an INSERT's, a MERGE's, a CREATE TABLE … AS's); none for a statement that plans no query.
 fn columns() -> Vec<(String, String)> {
     use datafusion::arrow::datatypes::{DataType, TimeUnit};
     let ts = crate::answer::type_name(&DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())));
