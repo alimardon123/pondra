@@ -748,8 +748,12 @@ impl Accumulator for Distinct {
 }
 
 /// A sum per group, exact as `Total`'s: `sums` is each group's sum modulo 2⁶⁴ (it wraps), `carry` is how many times that
-/// has wrapped past it (the sum is `carry · 2⁶⁴ + sums`), and `seen` is whether the group has a row. Only `evaluate` and
+/// has wrapped past it (the sum is `carry · 2⁶⁴ + sums`), and `seen` is whether the group has a value. Only `evaluate` and
 /// `state` read the sum whole.
+///
+/// `seen` is kept only once a batch has a NULL or a filtered row (`gaps`). Until then every group has a value, as each
+/// was made for a row of a batch with none, so the common batch writes nothing per row but the sum (DataFusion's
+/// `SeenValues::All`).
 #[derive(Debug, Default)]
 struct Sums {
     words: &'static str,
@@ -757,6 +761,7 @@ struct Sums {
     sums: Vec<i64>,
     carry: Vec<i64>,
     seen: Vec<bool>,
+    gaps: bool,
 }
 
 /// A group's exact sum, from its wrapping low 64 bits and its carry of 2⁶⁴s.
@@ -774,7 +779,9 @@ impl Sums {
         if o {
             self.carry[g] += if lo < 0 { -1 } else { 1 };
         }
-        self.seen[g] = true;
+        if self.gaps {
+            self.seen[g] = true;
+        }
     }
     /// Adds a 128-bit `x` to group `g`, split into its low 64 bits and the rest.
     fn put_wide(&mut self, g: usize, x: i128) {
@@ -790,23 +797,36 @@ impl Sums {
         }
     }
     fn add(&mut self, xs: &ArrayRef, groups: &[usize], filter: Option<&BooleanArray>, total: usize) {
+        let whole = xs.null_count() == 0 && filter.is_none();
+        if !whole && !self.gaps {
+            // (the first batch with a NULL or a filtered row: every group so far has a value)
+            self.seen = vec![true; self.sums.len()];
+            self.gaps = true;
+        }
         self.sums.resize(total, 0);
         self.carry.resize(total, 0);
-        self.seen.resize(total, false);
+        if self.gaps {
+            self.seen.resize(total, false);
+        }
         match xs.data_type() {
             DataType::Decimal128(..) => self.put_each(groups, each(xs.as_primitive::<Decimal128Type>(), filter)),
             DataType::UInt64 => self.put_each(groups, each(xs.as_primitive::<UInt64Type>(), filter)),
-            _ if xs.null_count() == 0 && filter.is_none() => {
-                // (the common case: the loop works on slices, with no call that borrows `self` per row)
+            _ if whole => {
+                // (the common case: the loop works on slices, with no call that borrows `self` per row, and writes only
+                // the sum, a carry where it wraps)
                 let values: &[i64] = xs.as_primitive::<Int64Type>().values();
-                let (sums, carry, seen) = (&mut self.sums[..], &mut self.carry[..], &mut self.seen[..]);
+                let (sums, carry) = (&mut self.sums[..], &mut self.carry[..]);
                 for (&g, &x) in groups.iter().zip(values.iter()) {
                     let (s, o) = sums[g].overflowing_add(x);
                     sums[g] = s;
                     if o {
                         carry[g] += if x < 0 { -1 } else { 1 };
                     }
-                    seen[g] = true;
+                }
+                if self.gaps {
+                    for &g in groups {
+                        self.seen[g] = true;
+                    }
                 }
             }
             _ => self.put_each(groups, each(xs.as_primitive::<Int64Type>(), filter)),
@@ -834,26 +854,25 @@ impl GroupsAccumulator for Sums {
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         let sums = emit_to.take_needed(&mut self.sums);
         let carry = emit_to.take_needed(&mut self.carry);
-        let seen = emit_to.take_needed(&mut self.seen);
-        let nulls = NullBuffer::from(seen);
+        let nulls = self.gaps.then(|| NullBuffer::from(emit_to.take_needed(&mut self.seen)));
         let wide = sums.iter().zip(&carry).map(|(&lo, &c)| exact(lo, c));
         match self.unsigned {
             true => {
                 let sums = wide.map(u64::try_from).collect::<std::result::Result<Vec<u64>, _>>().map_err(|_| over_for(true, self.words))?;
-                Ok(Arc::new(UInt64Array::new(sums.into(), Some(nulls))))
+                Ok(Arc::new(UInt64Array::new(sums.into(), nulls)))
             }
             false => {
                 let sums = wide.map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| over_for(false, self.words))?;
-                Ok(Arc::new(Int64Array::new(sums.into(), Some(nulls))))
+                Ok(Arc::new(Int64Array::new(sums.into(), nulls)))
             }
         }
     }
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let sums = emit_to.take_needed(&mut self.sums);
         let carry = emit_to.take_needed(&mut self.carry);
-        let seen = emit_to.take_needed(&mut self.seen);
+        let nulls = self.gaps.then(|| NullBuffer::from(emit_to.take_needed(&mut self.seen)));
         let wide: Vec<i128> = sums.iter().zip(&carry).map(|(&lo, &c)| exact(lo, c)).collect();
-        Ok(vec![Arc::new(Decimal128Array::new(wide.into(), Some(NullBuffer::from(seen))).with_precision_and_scale(38, 0)?)])
+        Ok(vec![Arc::new(Decimal128Array::new(wide.into(), nulls).with_precision_and_scale(38, 0)?)])
     }
     fn size(&self) -> usize {
         (self.sums.capacity() + self.carry.capacity()) * size_of::<i64>() + self.seen.capacity()
@@ -1073,6 +1092,20 @@ mod tests {
         let mut last = Sums { words: "sum", unsigned: true, ..Default::default() };
         last.merge_batch(&partial.state(EmitTo::All).unwrap(), &[0], 1).unwrap();
         assert_eq!(last.evaluate(EmitTo::All).unwrap().as_primitive::<UInt64Type>().values().to_vec(), vec![u64::MAX]);
+
+        // (a batch with no NULL keeps no `seen`; the first with a NULL or a filtered row starts it, every group so far
+        // with a value: a group whose only row is NULL, or filtered, answers NULL, in `evaluate` and in `state`)
+        let mut s = Sums { words: "sum", ..Default::default() };
+        s.update_batch(&[Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef], &[0, 1], None, 2).unwrap();
+        s.update_batch(&[Arc::new(Int64Array::from(vec![Some(3), None])) as ArrayRef], &[0, 2], None, 3).unwrap();
+        let keep = datafusion::arrow::array::BooleanArray::from(vec![true, false]);
+        s.update_batch(&[Arc::new(Int64Array::from(vec![4, 5])) as ArrayRef], &[1, 3], Some(&keep), 4).unwrap();
+        let state = s.state(EmitTo::First(2)).unwrap();
+        let state = state[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+        assert_eq!((state.value(0), state.value(1), state.null_count()), (4, 6, 0));
+        let rest = s.evaluate(EmitTo::All).unwrap();
+        let rest = rest.as_primitive::<Int64Type>();
+        assert_eq!((rest.len(), rest.is_null(0), rest.is_null(1)), (2, true, true), "a group with only a NULL, and one with only a filtered row");
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
