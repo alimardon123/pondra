@@ -197,14 +197,14 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
             Kind::NotMatched => {
                 let mut e = e.clone();
                 sourced(&mut e, source.as_ref(), &named);
-                e.to_string()
+                crate::text::print(&e)
             }
-            _ => e.to_string(),
+            _ => crate::text::print(e),
         };
         let action = match &c.action {
             ast::MergeAction::Delete { .. } => Action::Delete,
             ast::MergeAction::Update(u) => Action::Update(u.assignments.iter().map(|a| match &a.target {
-                ast::AssignmentTarget::ColumnName(n) => Some((column(n)?, a.value.to_string())),
+                ast::AssignmentTarget::ColumnName(n) => Some((column(n)?, crate::text::print(&a.value))),
                 _ => None,
             }).collect::<Option<_>>()?),
             ast::MergeAction::Insert(i) => match &i.kind {
@@ -214,7 +214,7 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
         };
         clauses.push(Clause { kind, when: c.predicate.as_ref().map(text), action });
     }
-    Some(Merge { sql: m.to_string(), target, alias, source: m.source.to_string(), on: m.on.to_string(), clauses, semi: false, upsert: None })
+    Some(Merge { sql: crate::text::print(m), target, alias, source: crate::text::print(&m.source), on: crate::text::print(&*m.on), clauses, semi: false, upsert: None })
 }
 
 /// A NOT MATCHED clause's bare names (`state`) are the source's, the one table it sees, as in Postgres: each is written as
@@ -1267,6 +1267,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         marks[i] = ctx.sql(&crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect();
     }
     let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
+    crate::history::named_columns(planned.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
     // (a volatile WHEN `steady` didn't know by its name: refused as it is there, never drawn again for each column's CASE)
     let drawn_again = match planned.logical_plan() {
         datafusion::logical_expr::LogicalPlan::Projection(p) => p.expr.iter().any(|e| e.is_volatile() && !matches!(e, datafusion::logical_expr::Expr::Alias(a) if a.name.starts_with("__n"))),
@@ -1562,7 +1563,7 @@ fn mark_deleted(b: &RecordBatch) -> Result<RecordBatch> {
 /// (`old`, its keys' rows as the table held them): the batch's rows the table keeps, one per key as `query::latest_sql` reads it
 /// (its last, or by `order`, its greatest order_by, the last among ties), its delete markers none; and the found rows those
 /// replace. A key whose found row is newer by `order` (an event that came late) is in neither: the table keeps that row.
-fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
+pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
     use datafusion::arrow::array::{make_comparator, Array, AsArray};
     use datafusion::arrow::compute::SortOptions;
     use std::cmp::Ordering;

@@ -112,7 +112,7 @@ pub fn names_column<V: ast::Visit>(node: &V, column: &str) -> bool {
 pub fn check_renamed(condition: &str, from: &str, to: &str) -> String {
     let Some(mut e) = condition_of(condition) else { return condition.to_string() };
     rename_column_in(&mut e, from, to);
-    e.to_string()
+    crate::text::print(&e)
 }
 
 /// Whether a CHECK's condition reads the column `column`: a drop of the column takes the check with it, as in Postgres.
@@ -581,7 +581,7 @@ pub fn frozen(sql: &str, is: &dyn Fn(&str) -> bool, columns: &[String]) -> Optio
     let list = columns.iter().map(|c| crate::objects::ident(c)).collect::<Vec<_>>().join(", ");
     let mut changed = false;
     query(&mut q, is, &list, &mut changed);
-    return changed.then(|| q.to_string());
+    return changed.then(|| crate::text::print(&q));
 
     fn query(q: &mut ast::Query, is: &dyn Fn(&str) -> bool, list: &str, changed: &mut bool) {
         for cte in q.with.iter_mut().flat_map(|w| w.cte_tables.iter_mut()) {
@@ -645,7 +645,7 @@ pub fn excluding(sql: &str, extra: &[String]) -> Option<String> {
     let mut q = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).ok()?;
     let mut changed = false;
     body(&mut q.body, extra, &mut changed);
-    return changed.then(|| q.to_string());
+    return changed.then(|| crate::text::print(&q));
 
     fn body(b: &mut ast::SetExpr, extra: &[String], changed: &mut bool) {
         match b {
@@ -683,7 +683,7 @@ pub fn moved(sql: &str, order: &[usize]) -> Result<String, String> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let mut q = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).map_err(|e| format!("its query doesn't read back ({e})"))?;
     query(&mut q, order)?;
-    return Ok(q.to_string());
+    return Ok(crate::text::print(&q));
 
     fn query(q: &mut ast::Query, order: &[usize]) -> Result<(), String> {
         body(&mut q.body, order)?;

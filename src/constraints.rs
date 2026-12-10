@@ -324,8 +324,8 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
         ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => Ok(match &k.name {
-            Some(n) => Change::AddCheck(crate::text::ident(n), k.expr.to_string()),
-            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: k.expr.to_string(), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
+            Some(n) => Change::AddCheck(crate::text::ident(n), crate::text::print(&k.expr)),
+            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: crate::text::print(&k.expr), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
         }),
         // (a FOREIGN KEY added here is a link, Keep unless `write::parse` gives its ON VIOLATION)
         ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table, Some(&[])) {
@@ -398,7 +398,7 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
         let (ta, tb) = (type_of(&*child, a.as_str()), type_of(&*p, b.as_str()));
         let (da, db) = (crate::answer::dtype(&ta)?, crate::answer::dtype(&tb)?);
         if !(da == db || crate::row_scan::widens(&da, &db) || crate::row_scan::widens(&db, &da)) {
-            return Err(coded("42804", format!("foreign key constraint \"{}\" cannot be implemented: Key columns \"{a}\" of the referencing table and \"{b}\" of the referenced table are of incompatible types: {} and {}.", c.name, crate::answer::sql_named(&ta).to_lowercase(), crate::answer::sql_named(&tb).to_lowercase())));
+            return Err(coded("42804", format!("foreign key constraint \"{}\" cannot be implemented: Key columns \"{a}\" of the referencing table and \"{b}\" of the referenced table are of incompatible types: {} and {}.", c.name, crate::type_names::named(&ta), crate::type_names::named(&tb))));
         }
     }
     c.references = Some((parent, keys));
@@ -726,10 +726,16 @@ pub fn queue(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also:
     crate::metrics::add(&lake.node.metrics.rows_in, batch.num_rows() as u64);
     let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;
     Ok(async move {
-        let _turn = TURN.lock().await; // (held until the answer)
         match to {
-            To::Local(seq) => leader(lake, seq, table, src, batch, also, rules).await,
-            To::Leader(addr, _, _) => send(&lake.node, &addr, &table, &src, &batch, &also, rules.as_deref()).await,
+            To::Local(seq) => {
+                // (in line for its turn from its first poll, as ever; its keys looked up meanwhile, while the batches ahead commit)
+                let (_turn, found) = futures::join!(TURN.lock(), crate::txn::found_before(&lake, &table, &batch)); // (held until the answer)
+                leader_with(lake, seq, table, src, batch, also, rules, found).await
+            }
+            To::Leader(addr, _, _) => {
+                let _turn = TURN.lock().await; // (held until the answer)
+                send(&lake.node, &addr, &table, &src, &batch, &also, rules.as_deref()).await
+            }
         }
     })
 }
@@ -739,15 +745,23 @@ pub fn routed(lake: Arc<Lake>, table: String, src: Src, batch: RecordBatch, also
 
 /// Leader: a checked append, under the lake's lock. The work runs in a task of its own, so a request
 /// that goes away mid-way still holds the lock until its commit is in: the next check then sees the
-/// rows (a dropped future would release the lock with the commit still on its way).
+/// rows (a dropped future would release the lock with the commit still on its way). The rows a keyed table's batch replaces
+/// are looked up before the lock (`txn::found_before`), while other nodes' batches commit.
 pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>) -> Result<Ack> {
+    let found = crate::txn::found_before(&lake, &table, &batch).await;
+    leader_with(lake, seq, table, src, batch, also, rules, found).await
+}
+
+/// `leader`, with what the batch's keys found before the lock (`found`).
+#[allow(clippy::too_many_arguments)]
+async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>, found: Option<crate::txn::Found>) -> Result<Ack> {
     // (no lock yet: this process's router isn't made, so the node is still starting; a retry reaches it)
     let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
     let node = lake.node.clone();
     // (the check is the node's own work, whoever's rows: a UNIQUE or a key reads every row, granted or not: `auth::as_node`)
     let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, async move {
         let _one = lock.lock().await;
-        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, rules.as_deref())).await // (its views' reworks: `views::derive`)
+        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, rules.as_deref(), found)).await // (its views' reworks: `views::derive`)
     }));
     match task.await {
         Ok(Ok(ack)) => ack,
@@ -761,7 +775,8 @@ pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Sr
 /// doesn't match is a conflict, as the sequencer answers it. Otherwise the rows are checked against
 /// the table (`change::appends` runs `rules::checked` and `constraints::check`) and committed as one flush whose
 /// table append carries the producer's seq, so the sequencer's progress moves with the rows.
-async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<&[String]>) -> Result<Ack> {
+#[allow(clippy::too_many_arguments)]
+async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<&[String]>, found: Option<crate::txn::Found>) -> Result<Ack> {
     let meta = lake.cat.meta(&crate::store::table_key(table)).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
     if !src.producer.is_empty() {
         let last = lake.cat.get::<u64>(&crate::store::producer_key(&crate::log::mark_name(&src, &meta))).await?.unwrap_or(0);
@@ -785,11 +800,11 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
         }
     }
-    // (a keyed table views kept from each change follow: the rows of its batch's keys, looked up once under the lock, which its
-    // rows replace and the views take back, `change::appends`: keyed views B3)
+    // (a keyed table views kept from each change follow: the rows of its batch's keys, which its rows replace and the views take
+    // back, `change::appends`: keyed views B3. Looked up before the lock, brought up to it from the log since: `txn::replaced_since`)
     let mut old = vec![];
     if meta.taken_back && !meta.key.is_empty() && batch.num_rows() > 0 {
-        old = crate::txn::replaced_by(lake, table, &meta.logical_ref(), &batch, lake.visible()).await?;
+        old = crate::txn::replaced_since(lake, table, &meta.logical_ref(), &batch, found).await?;
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, table).await?;
             if let Some(v) = crate::views::filling(lake, table).await? {

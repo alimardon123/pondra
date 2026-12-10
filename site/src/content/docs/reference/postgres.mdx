@@ -94,7 +94,7 @@ makes every statement its own commit.
 | `DISCARD TEMP`, `DISCARD SEQUENCES`, `DISCARD PLANS` | as Postgres's: the temporary tables, views and functions go; each sequence's `currval` goes; nothing to drop, as each statement is planned as it runs |
 | `SHOW server_version`, `standard_conforming_strings`, `client_encoding` | a fixed answer, unless the connection set it. `SHOW transaction_isolation` says the level a transaction runs at |
 | `SHOW TABLES` | the current schema's tables and views, by name; `SHOW ALL TABLES`: every schema's, with their columns |
-| `DESCRIBE t` | its columns and types, with Arrow's type names |
+| `DESCRIBE t` | its columns and types, each by its one name, Postgres's (`bigint`, `text`, `double precision`), as every door names it |
 
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and
 cursors are the connection's own, and end when it closes. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
@@ -117,12 +117,12 @@ psql "postgresql://admin@localhost:5432/lake" -c "SHOW TABLES" -c "DESCRIBE orde
  lake          | information_schema | parameters  | VIEW
 (8 rows)
 
- column_name | data_type | is_nullable 
--------------+-----------+-------------
- id          | BIGINT    | YES
- item        | VARCHAR   | YES
- amount      | DOUBLE    | YES
- ts          | TIMESTAMP | YES
+ column_name |          data_type          | is_nullable 
+-------------+-----------------------------+-------------
+ id          | bigint                      | YES
+ item        | text                        | YES
+ amount      | double precision            | YES
+ ts          | timestamp without time zone | YES
 (4 rows)
 ```
 

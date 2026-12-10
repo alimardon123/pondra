@@ -114,6 +114,58 @@ fn spoken<'a>(sql: &'a str, schema: impl FnOnce() -> String) -> (std::borrow::Co
     }
 }
 
+/// May an answer of Postgres's catalog (or `pondra.parts`, `listed`) to `sql` be remembered (`App::remembers`)? It is the
+/// same answer while the lake's catalog, the databases attached, the speaker and the session's path are (`kept_under`).
+/// Not while the session has temporary tables or views (`pg_temp`'s, made without a commit), nor for a statement that
+/// sizes tables by the log's rows (`n_live_tup`, `reltuples`, `pg_stat_…`: written with no new catalog version) or asks
+/// for the connection's own; nor for one that lists columns while a view reads files (`columns_from_files`).
+async fn rememberable(lake: &Lake, sql: &str) -> bool {
+    let (tables, views) = crate::temp::listed();
+    let q = sql.to_lowercase();
+    let columns = ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges", "pondra.parts"].iter().any(|w| q.contains(w));
+    tables.is_empty() && views.is_empty() && !["n_live_tup", "reltuples", "pg_stat", "pg_backend_pid", "inet_client", "inet_server"].iter().any(|w| q.contains(w))
+        && !(columns && columns_from_files(lake).await)
+}
+
+/// Does `sql` read `pondra.parts`, every column of every lake attached too, as the catalog lists them (`rememberable`)?
+fn listed(sql: &str) -> bool { crate::text::contains_ci(sql, "pondra.parts") }
+
+/// Does `sql` read a catalog, as the results cache asks (`App::remembers`): Postgres's, answered from its own (`asked`), and
+/// `pondra.parts` (`listed`)?
+pub fn reads(sql: &str) -> (bool, bool) { (asked(sql), listed(sql)) }
+
+/// Does a view of this lake or of one attached read files (an external table, a view over a file: `ext_names`)? Its
+/// columns are the files', which change with no commit.
+async fn columns_from_files(lake: &Lake) -> bool {
+    let lakes: Vec<Arc<Lake>> = std::iter::once(lake.arc()).chain(lake.attached.read().unwrap().iter().map(|(_, l)| l.clone())).collect();
+    for l in lakes {
+        match l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await {
+            Ok(views) if !views.iter().any(|(_, v)| v.external || !crate::ext_names::names(&v.sql).is_empty()) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// What a remembered catalog answer is kept under beside the lake's catalog version (`rememberable`): how the request
+/// speaks (`POSTGRES`), who speaks (`current_user`: the rows it owns and may see), the session's path (`current_schema()`,
+/// and under `USE` an attached lake's catalog) and each database attached here, which every listing names. None when it
+/// may not be kept at all (`rememberable`), or an attached database's version can't be read.
+pub async fn kept_under(lake: &Lake, sql: &str, h: &mut (impl std::hash::Hasher + Send)) -> Option<()> {
+    use std::hash::Hash;
+    if !rememberable(lake, sql).await {
+        return None;
+    }
+    let s = POSTGRES.try_with(Spoken::clone).ok();
+    s.as_ref().map(|s| s.rewritten).hash(h);
+    s.and_then(|s| s.user).map_or_else(crate::auth::name, |u| u.to_string()).hash(h);
+    crate::path::current(lake).map(|p| (p.here, p.entries)).hash(h);
+    for (name, other) in lake.attached.read().unwrap().iter() {
+        (name, other.cat.version()?).hash(h);
+    }
+    Some(())
+}
+
 /// Does this query read Postgres's catalog, or say something only Postgres says? (One case-blind pass, nothing allocated:
 /// the Postgres door asks it of every statement.)
 pub fn wanted(sql: &str) -> bool {
@@ -554,40 +606,78 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
-/// each catalog the SQL door's listing session has (`query::session_for` of a listing, which reads them as a query of them
-/// does, with the caller's rights), its tables' and views' columns as their providers say. Asked for only when the lake has
-/// one attached (a listing session reads every table).
-async fn others(lake: &Lake, here: &str, scope: &crate::rights::Scope) -> Result<Vec<Other>> {
-    use datafusion::logical_expr::TableType;
-    if lake.attached.read().unwrap().is_empty() && crate::attach_at::all(lake).await?.is_empty() {
+/// this lake (under `USE` of another), each database attached and each database as it was at a moment (`ATTACH … AT`), as
+/// the SQL door's listing session has them. Each is read as `lakes` reads this one, from its own catalog, so a table reads
+/// the same here or attached: its uuid a uuid, its NOT NULL kept (L1, D2a's review). Rights as a read of it: a lake attached
+/// by the grants naming its tables there (`name.t`), and none of its tables when its own sign-in refuses (`users::across`);
+/// a moment's as its database's, its tables those made by then.
+async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crate::rights::Scope) -> Result<Vec<Other>> {
+    let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
+    let moments = crate::attach_at::all(lake).await?;
+    if attached.is_empty() && moments.is_empty() {
         return Ok(vec![]);
     }
-    let ctx = crate::query::session_for(lake, "SELECT * FROM information_schema.tables", "", None, scope).await?;
-    let (home, catalogs) = (crate::ddl::lake_name(lake), ctx.catalog_names());
+    // (its own schemas and relations, not this session's temporary ones, which are this lake's)
+    let listed = |l: Lakes, name: &str, kept: &dyn Fn(&Rel) -> bool| Other {
+        name: name.to_string(),
+        schemas: l.schemas.into_iter().map(|(_, s)| s).filter(|s| !["pg_catalog", "information_schema", TEMP].contains(&s.as_str())).collect(),
+        rels: l.rels.into_iter().filter(|r| r.schema != TEMP && kept(r)).collect(),
+    };
+    let home = crate::ddl::lake_name(lake);
     let mut out = vec![];
-    for name in catalogs.iter().filter(|c| *c != here) {
-        let Some(catalog) = ctx.catalog(name) else { continue };
-        let mut other = Other { name: name.clone(), schemas: vec![], rels: vec![] };
-        for s in catalog.schema_names() {
-            // (DataFusion's own, and a database attached, which a two-part name reads as a schema of this lake's: listed under its own name)
-            if ["information_schema", "pg_catalog", PG_INFO].contains(&s.as_str()) || (*name == home && catalogs.contains(&s)) {
-                continue;
-            }
-            let Some(schema) = catalog.schema(&s) else { continue };
-            let mut names = schema.table_names();
-            names.sort();
-            for t in names {
-                let Some(p) = schema.table(&t).await? else { continue };
-                let kind = if p.table_type() == TableType::View { 'v' } else { 'r' };
-                let columns = p.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), !f.is_nullable(), None)).collect();
-                let sql = p.get_table_definition().filter(|_| kind == 'v' && scope.shows_code()).map(str::to_string);
-                other.rels.push(Rel { oid: 0, schema: s.clone(), name: t, kind, columns, key: vec![], sql, identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: None, bytes: 0 });
-            }
-            other.schemas.push(s);
+    if home != here {
+        out.push(listed(lakes(lake, user, columns, false, scope, None).await?, &home, &|_| true));
+    }
+    for (name, other) in attached.iter().filter(|(n, _)| n != here) {
+        let open = crate::users::across(lake, other, name, scope).await.is_ok();
+        out.push(listed(lakes(other, user, columns, false, scope, Some(name)).await?, name, &|_| open));
+    }
+    // (a moment's tables and views as a read of them at it has them: the listing session registers each that was there then
+    // and that its reader may read, read at the moment (`query::session_reading`, `past::table`, a view's `view_at` plan),
+    // so each lists the columns that read gives; a column's own words (uuid, NOT NULL, an enum) kept where it was the same
+    // then. L1's review of #1550: a column added since is in neither)
+    let read = match moments.iter().any(|(n, _)| n != here) {
+        true => Some(crate::query::session_for(lake, "SELECT * FROM information_schema.tables", "", None, scope).await?),
+        false => None,
+    };
+    let same = |a: &DataType, b: &DataType| {
+        let plain = |t: &DataType| match t {
+            DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+            DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
+            t => t.clone(),
+        };
+        plain(a) == plain(b)
+    };
+    for (name, m) in moments.iter().filter(|(n, _)| n != here) {
+        let Ok(Some(of)) = crate::ddl::database(lake, &m.of).await else { continue };
+        if !m.url.is_empty() && m.url != of.url {
+            continue; // (another database attached under its name since: not the one it stood at, `query::session_reading`)
         }
-        if !other.schemas.is_empty() {
-            out.push(other);
+        let Some(then) = read.as_ref().and_then(|c| c.catalog(name)) else { continue };
+        let attached = (m.of != home).then_some(m.of.as_str());
+        let mut l = lakes(&of, user, columns, false, scope, attached).await?;
+        let mut rels = vec![];
+        for mut r in std::mem::take(&mut l.rels) {
+            let Some(provider) = (match then.schema(&r.schema) {
+                Some(s) => s.table(&r.name).await?,
+                None => None,
+            }) else {
+                continue; // (not there then, or not its reader's)
+            };
+            let fields = provider.schema();
+            let columns = fields.fields().iter().map(|f| match r.columns.iter().find(|c| c.0 == *f.name() && same(&c.1, f.data_type())) {
+                Some(c) => c.clone(),
+                None => {
+                    r.typed.remove(f.name()); // (its type then, not the one it has now)
+                    (f.name().clone(), f.data_type().clone(), !f.is_nullable(), None)
+                }
+            }).collect::<Vec<_>>();
+            r.columns = columns;
+            r.key.retain(|k| r.columns.iter().any(|c| c.0 == *k));
+            rels.push(r);
         }
+        l.rels = rels;
+        out.push(listed(l, name, &|_| true));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -719,28 +809,32 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_namespace", &[("oid", OID), ("nspname", TEXT), ("nspowner", OID), ("nspacl", list(TEXT))],
         l.schemas.iter().map(|(oid, name)| vec![o(*oid), s(name.clone()), o(owner), n()]).collect());
     // Relations: tables, views, materialized views, and each key's index.
+    // (each table's rows are made only when the statement reads that table: any catalog query made every column's
+    // rows before, 20,000 of them on a lake of 1,000 tables of 20 columns)
     let mut classes = vec![];
-    for r in &l.rels {
-        classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(0), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
-            f4(match r.rows { Some(rows) if r.kind != 'v' => rows as f32, _ => -1.0 }), i4(0), o(0), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(false), s(if r.schema == TEMP { "t" } else { "p" }), s(r.kind.to_string()), i2(r.columns.len() as i16), i2(r.checks.len() as i16),
-            b(r.kind == 'v'), b(false), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
-        if !r.key.is_empty() {
-            classes.push(vec![o(oid("i", &format!("{}.{}", r.schema, r.name))), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(r.rows.map_or(-1.0, |rows| rows as f32)),
-                i4(0), o(0), b(false), b(false), s("p"), s("i"), i2(r.key.len() as i16), i2(0), b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+    if want("pg_class") {
+        for r in &l.rels {
+            classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(0), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
+                f4(match r.rows { Some(rows) if r.kind != 'v' => rows as f32, _ => -1.0 }), i4(0), o(0), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(false), s(if r.schema == TEMP { "t" } else { "p" }), s(r.kind.to_string()), i2(r.columns.len() as i16), i2(r.checks.len() as i16),
+                b(r.kind == 'v'), b(false), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+            if !r.key.is_empty() {
+                classes.push(vec![o(oid("i", &format!("{}.{}", r.schema, r.name))), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(r.rows.map_or(-1.0, |rows| rows as f32)),
+                    i4(0), o(0), b(false), b(false), s("p"), s("i"), i2(r.key.len() as i16), i2(0), b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+            }
         }
-    }
-    for i in &l.indexes {
-        classes.push(vec![o(i.oid), s(i.name.clone()), o(ns(&i.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(0.0),
-            i4(0), o(0), b(false), b(false), s("p"), s("i"), i2(i.at.len() as i16), i2(0), b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
-    }
-    // A sequence is a relation of kind 'S', with its three columns (last_value, log_cnt, is_called).
-    for q in &l.sequences {
-        classes.push(vec![o(q.oid), s(q.name.clone()), o(ns(&q.schema)), o(0), o(0), o(owner), o(0), o(q.oid), o(0), i4(0), f4(-1.0), i4(0), o(0), b(false), b(false), s("p"), s("S"), i2(3), i2(0),
-            b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
-    }
-    for (name, oid) in CATALOG {
-        classes.push(vec![o(*oid), s(*name), o(11), o(0), o(0), o(owner), o(0), o(*oid), o(0), i4(0), f4(-1.0), i4(0), o(0), b(false), b(false), s("p"), s("v"), i2(0), i2(0),
-            b(true), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+        for i in &l.indexes {
+            classes.push(vec![o(i.oid), s(i.name.clone()), o(ns(&i.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(0.0),
+                i4(0), o(0), b(false), b(false), s("p"), s("i"), i2(i.at.len() as i16), i2(0), b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+        }
+        // A sequence is a relation of kind 'S', with its three columns (last_value, log_cnt, is_called).
+        for q in &l.sequences {
+            classes.push(vec![o(q.oid), s(q.name.clone()), o(ns(&q.schema)), o(0), o(0), o(owner), o(0), o(q.oid), o(0), i4(0), f4(-1.0), i4(0), o(0), b(false), b(false), s("p"), s("S"), i2(3), i2(0),
+                b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+        }
+        for (name, oid) in CATALOG {
+            classes.push(vec![o(*oid), s(*name), o(11), o(0), o(0), o(owner), o(0), o(*oid), o(0), i4(0), f4(-1.0), i4(0), o(0), b(false), b(false), s("p"), s("v"), i2(0), i2(0),
+                b(true), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+        }
     }
     add!("pg_class", &[("oid", OID), ("relname", TEXT), ("relnamespace", OID), ("reltype", OID), ("reloftype", OID), ("relowner", OID), ("relam", OID), ("relfilenode", OID),
         ("reltablespace", OID), ("relpages", INT4), ("reltuples", DataType::Float32), ("relallvisible", INT4), ("reltoastrelid", OID), ("relhasindex", BOOL), ("relisshared", BOOL),
@@ -749,26 +843,28 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("relfrozenxid", OID), ("relminmxid", OID), ("relacl", list(TEXT)), ("reloptions", list(TEXT)), ("relpartbound", TEXT)], classes);
     // Columns (and their defaults), numbered from 1.
     let (mut attrs, mut defs) = (vec![], vec![]);
-    for r in &l.rels {
-        for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
-            let (typ, typmod, len) = r.column_type(name, t);
-            let not_null = *not_null || r.key.contains(name);
-            let identity = r.identity.get(name).map_or("", |i| if i.always { "a" } else { "d" }); // (an identity has no default of its own, as in Postgres)
-            let default = default.as_ref().filter(|_| identity.is_empty());
-            attrs.push(vec![o(r.oid), s(name.clone()), o(typ), i4(-1), i2(len), i2(i as i16 + 1), i4(0), i4(-1), i4(typmod), b(len > 0 && len <= 8), s("i"), s("x"), s(""), b(not_null),
-                b(default.is_some()), b(false), s(identity), s(""), b(false), b(true), i4(0), o(if matches!(typ, 25 | 1043) { 100 } else { 0 }), n(), n(), n(), n()]);
-            if let Some(d) = default {
-                defs.push(vec![o(oid("d", &format!("{}.{}.{name}", r.schema, r.name))), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
+    if want("pg_attribute") || want("pg_attrdef") {
+        for r in &l.rels {
+            for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
+                let (typ, typmod, len) = r.column_type(name, t);
+                let not_null = *not_null || r.key.contains(name);
+                let identity = r.identity.get(name).map_or("", |i| if i.always { "a" } else { "d" }); // (an identity has no default of its own, as in Postgres)
+                let default = default.as_ref().filter(|_| identity.is_empty());
+                attrs.push(vec![o(r.oid), s(name.clone()), o(typ), i4(-1), i2(len), i2(i as i16 + 1), i4(0), i4(-1), i4(typmod), b(len > 0 && len <= 8), s("i"), s("x"), s(""), b(not_null),
+                    b(default.is_some()), b(false), s(identity), s(""), b(false), b(true), i4(0), o(if matches!(typ, 25 | 1043) { 100 } else { 0 }), n(), n(), n(), n()]);
+                if let Some(d) = default {
+                    defs.push(vec![o(oid("d", &format!("{}.{}.{name}", r.schema, r.name))), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
+                }
             }
         }
-    }
-    // A key's index has its columns too (numbered from 1 within it): ODBC's primary keys read them.
-    for r in l.rels.iter().filter(|r| !r.key.is_empty()) {
-        let index = oid("i", &format!("{}.{}", r.schema, r.name));
-        for (i, k) in r.key.iter().enumerate() {
-            let Some((_, t, ..)) = r.columns.iter().find(|(c, ..)| c == k) else { continue };
-            let (typ, typmod, _) = r.column_type(k, t);
-            attrs.push(vec![o(index), s(k.clone()), o(typ), i4(-1), i2(8), i2(i as i16 + 1), i4(0), i4(-1), i4(typmod), b(true), s("i"), s("p"), s(""), b(true), b(false), b(false), s(""), s(""), b(false), b(true), i4(0), o(0), n(), n(), n(), n()]);
+        // A key's index has its columns too (numbered from 1 within it): ODBC's primary keys read them.
+        for r in l.rels.iter().filter(|r| !r.key.is_empty()) {
+            let index = oid("i", &format!("{}.{}", r.schema, r.name));
+            for (i, k) in r.key.iter().enumerate() {
+                let Some((_, t, ..)) = r.columns.iter().find(|(c, ..)| c == k) else { continue };
+                let (typ, typmod, _) = r.column_type(k, t);
+                attrs.push(vec![o(index), s(k.clone()), o(typ), i4(-1), i2(8), i2(i as i16 + 1), i4(0), i4(-1), i4(typmod), b(true), s("i"), s("p"), s(""), b(true), b(false), b(false), s(""), s(""), b(false), b(true), i4(0), o(0), n(), n(), n(), n()]);
+            }
         }
     }
     add!("pg_attribute", &[("attrelid", OID), ("attname", TEXT), ("atttypid", OID), ("attstattarget", INT4), ("attlen", INT2), ("attnum", INT2), ("attndims", INT4),
@@ -778,9 +874,11 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_attrdef", &[("oid", OID), ("adrelid", OID), ("adnum", INT2), ("adbin", TEXT)], defs);
     // COMMENT ON: a relation's (objsubid 0) and a column's (its number), all of pg_class (oid 1259).
     let mut described = vec![];
-    for r in &l.rels {
-        described.extend(r.comment.iter().map(|c| vec![o(r.oid), o(1259), i4(0), s(c.clone())]));
-        described.extend(r.columns.iter().enumerate().filter_map(|(i, (c, ..))| Some(vec![o(r.oid), o(1259), i4(i as i32 + 1), s(r.comments.get(c)?.clone())])));
+    if want("pg_description") {
+        for r in &l.rels {
+            described.extend(r.comment.iter().map(|c| vec![o(r.oid), o(1259), i4(0), s(c.clone())]));
+            described.extend(r.columns.iter().enumerate().filter_map(|(i, (c, ..))| Some(vec![o(r.oid), o(1259), i4(i as i32 + 1), s(r.comments.get(c)?.clone())])));
+        }
     }
     add!("pg_description", &[("objoid", OID), ("classoid", OID), ("objsubid", INT4), ("description", TEXT)], described);
     // Types, and an array type for each.
@@ -809,43 +907,45 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("typcollation", OID), ("typdefaultbin", TEXT), ("typdefault", TEXT), ("typalign", TEXT), ("typstorage", TEXT), ("typacl", list(TEXT))], types);
     // Keys: an index and a constraint for each keyed table.
     let (mut indexes, mut constraints) = (vec![], vec![]);
-    for r in l.rels.iter().filter(|r| !r.key.is_empty()) {
-        let at: Vec<i16> = r.key.iter().filter_map(|k| r.columns.iter().position(|(c, ..)| c == k).map(|i| i as i16 + 1)).collect();
-        let full = format!("{}.{}", r.schema, r.name);
-        indexes.push(vec![o(oid("i", &full)), o(r.oid), i2(at.len() as i16), i2(at.len() as i16), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&at), ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(0)).collect::<Vec<_>>(), &OID)),
-            ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(3124)).collect::<Vec<_>>(), &OID)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
-        constraints.push(vec![o(oid("c", &full)), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(oid("i", &full)), o(0), o(0), s(" "), s(" "), s(" "),
-            b(true), i4(0), b(true), i2s(&at), n(), n(), n(), n(), n(), n(), n(), b(true)]);
-    }
-    for i in &l.indexes {
-        let each = |v: ScalarValue| ScalarValue::List(ScalarValue::new_list_nullable(&i.at.iter().map(|_| v.clone()).collect::<Vec<_>>(), &OID));
-        indexes.push(vec![o(i.oid), o(i.table), i2(i.at.len() as i16), i2(i.at.len() as i16), b(i.unique), b(false), b(false), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&i.at), each(o(0)),
-            each(o(3124)), i2s(&i.at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
-    }
-    for r in &l.rels {
-        for (name, cond) in &r.checks {
-            // (the columns its condition names, by their words: Postgres keeps them as `conkey`)
-            let reads: Vec<String> = r.columns.iter().map(|(c, ..)| c.clone()).filter(|c| cond.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == c)).collect();
-            constraints.push(vec![o(check_oid(r, name)), s(name.clone()), o(ns(&r.schema)), s("c"), b(false), b(false), b(true), o(r.oid), o(0), o(0), o(0), o(0), s(" "), s(" "), s(" "),
-                b(true), i4(0), b(true), i2s(&at_of(r, &reads)), n(), n(), n(), n(), n(), n(), s(cond.clone()), b(true)]);
+    if want("pg_index") || want("pg_constraint") {
+        for r in l.rels.iter().filter(|r| !r.key.is_empty()) {
+            let at: Vec<i16> = r.key.iter().filter_map(|k| r.columns.iter().position(|(c, ..)| c == k).map(|i| i as i16 + 1)).collect();
+            let full = format!("{}.{}", r.schema, r.name);
+            indexes.push(vec![o(oid("i", &full)), o(r.oid), i2(at.len() as i16), i2(at.len() as i16), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&at), ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(0)).collect::<Vec<_>>(), &OID)),
+                ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(3124)).collect::<Vec<_>>(), &OID)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
+            constraints.push(vec![o(oid("c", &full)), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(oid("i", &full)), o(0), o(0), s(" "), s(" "), s(" "),
+                b(true), i4(0), b(true), i2s(&at), n(), n(), n(), n(), n(), n(), n(), b(true)]);
         }
-    }
-    for r in &l.rels {
-        for c in &r.constraints {
-            let (kind, index) = match c.kind {
-                crate::constraints::Kind::Unique => ("u", if c.enforced { oid("uq", &format!("{}.{}.{}", r.schema, r.name, c.name)) } else { 0 }),
-                crate::constraints::Kind::PrimaryKey => ("p", 0),
-                crate::constraints::Kind::ForeignKey => ("f", 0),
-            };
-            let to = c.references.as_ref().and_then(|(t, _)| referred(&l.rels, t));
-            let to_cols = match (to, &c.references) {
-                (Some(t), Some((_, cols))) if !cols.is_empty() => i2s(&at_of(t, cols)),
-                (Some(t), _) => i2s(&at_of(t, &t.key)),
-                _ => n(),
-            };
-            let foreign = c.kind == crate::constraints::Kind::ForeignKey;
-            constraints.push(vec![o(constraint_oid(r, c)), s(c.name.clone()), o(ns(&r.schema)), s(kind), b(false), b(false), b(c.enforced), o(r.oid), o(0), o(index), o(0), o(to.map_or(0, |t| t.oid)),
-                s(if foreign { "a" } else { " " }), s(if foreign { "a" } else { " " }), s(match (foreign, c.full) { (false, _) => " ", (true, true) => "f", (true, false) => "s" }), b(true), i4(0), b(true), i2s(&at_of(r, &c.columns)), if foreign { to_cols } else { n() }, n(), n(), n(), n(), n(), n(), b(c.enforced)]);
+        for i in &l.indexes {
+            let each = |v: ScalarValue| ScalarValue::List(ScalarValue::new_list_nullable(&i.at.iter().map(|_| v.clone()).collect::<Vec<_>>(), &OID));
+            indexes.push(vec![o(i.oid), o(i.table), i2(i.at.len() as i16), i2(i.at.len() as i16), b(i.unique), b(false), b(false), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&i.at), each(o(0)),
+                each(o(3124)), i2s(&i.at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
+        }
+        for r in &l.rels {
+            for (name, cond) in &r.checks {
+                // (the columns its condition names, by their words: Postgres keeps them as `conkey`)
+                let reads: Vec<String> = r.columns.iter().map(|(c, ..)| c.clone()).filter(|c| cond.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == c)).collect();
+                constraints.push(vec![o(check_oid(r, name)), s(name.clone()), o(ns(&r.schema)), s("c"), b(false), b(false), b(true), o(r.oid), o(0), o(0), o(0), o(0), s(" "), s(" "), s(" "),
+                    b(true), i4(0), b(true), i2s(&at_of(r, &reads)), n(), n(), n(), n(), n(), n(), s(cond.clone()), b(true)]);
+            }
+        }
+        for r in &l.rels {
+            for c in &r.constraints {
+                let (kind, index) = match c.kind {
+                    crate::constraints::Kind::Unique => ("u", if c.enforced { oid("uq", &format!("{}.{}.{}", r.schema, r.name, c.name)) } else { 0 }),
+                    crate::constraints::Kind::PrimaryKey => ("p", 0),
+                    crate::constraints::Kind::ForeignKey => ("f", 0),
+                };
+                let to = c.references.as_ref().and_then(|(t, _)| referred(&l.rels, t));
+                let to_cols = match (to, &c.references) {
+                    (Some(t), Some((_, cols))) if !cols.is_empty() => i2s(&at_of(t, cols)),
+                    (Some(t), _) => i2s(&at_of(t, &t.key)),
+                    _ => n(),
+                };
+                let foreign = c.kind == crate::constraints::Kind::ForeignKey;
+                constraints.push(vec![o(constraint_oid(r, c)), s(c.name.clone()), o(ns(&r.schema)), s(kind), b(false), b(false), b(c.enforced), o(r.oid), o(0), o(index), o(0), o(to.map_or(0, |t| t.oid)),
+                    s(if foreign { "a" } else { " " }), s(if foreign { "a" } else { " " }), s(match (foreign, c.full) { (false, _) => " ", (true, true) => "f", (true, false) => "s" }), b(true), i4(0), b(true), i2s(&at_of(r, &c.columns)), if foreign { to_cols } else { n() }, n(), n(), n(), n(), n(), n(), b(c.enforced)]);
+            }
         }
     }
     add!("pg_index", &[("indexrelid", OID), ("indrelid", OID), ("indnatts", INT2), ("indnkeyatts", INT2), ("indisunique", BOOL), ("indnullsnotdistinct", BOOL), ("indisprimary", BOOL), ("indisexclusion", BOOL),
@@ -864,8 +964,11 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_sequence", &[("seqrelid", OID), ("seqtypid", OID), ("seqstart", INT8), ("seqincrement", INT8), ("seqmax", INT8), ("seqmin", INT8), ("seqcache", INT8), ("seqcycle", BOOL)], sequence_rows);
     // Statistics of each table and materialized view. Pondra keeps no counts but its rows, and BI tools
     // size a table by `n_live_tup`; both views list the same rows. (A temporary table is no one's.)
-    let stats: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| matches!(r.kind, 'r' | 'm') && r.schema != TEMP).map(|r| vec![o(r.oid), s(r.schema.clone()), s(r.name.clone()),
-        i8(0), n(), i8(0), i8(0), n(), i8(0), i8(0), i8(0), i8(0), i8(0), i8(0), r.rows.map_or_else(n, |rows| i8(rows as i64)), i8(0), i8(0), i8(0), n(), n(), n(), n(), i8(0), i8(0), i8(0), i8(0)]).collect();
+    let mut stats: Vec<Vec<ScalarValue>> = vec![];
+    if want("pg_stat_user_tables") || want("pg_stat_all_tables") {
+        stats = l.rels.iter().filter(|r| matches!(r.kind, 'r' | 'm') && r.schema != TEMP).map(|r| vec![o(r.oid), s(r.schema.clone()), s(r.name.clone()),
+            i8(0), n(), i8(0), i8(0), n(), i8(0), i8(0), i8(0), i8(0), i8(0), i8(0), r.rows.map_or_else(n, |rows| i8(rows as i64)), i8(0), i8(0), i8(0), n(), n(), n(), n(), i8(0), i8(0), i8(0), i8(0)]).collect();
+    }
     add!("pg_stat_user_tables", &stat_columns(), stats.clone());
     add!("pg_stat_all_tables", &stat_columns(), stats);
     add!("pg_sequences", &[("schemaname", TEXT), ("sequencename", TEXT), ("sequenceowner", TEXT), ("data_type", TEXT), ("start_value", INT8), ("min_value", INT8),
@@ -1009,46 +1112,48 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
             own.chain(info_listed().map(move |t| (db, "information_schema", t, "VIEW", false)))
         }).map(|(db, sc, t, kind, insertable)| vec![s(db.clone()), s(sc), s(t), s(kind), n(), n(), n(), n(), n(), yes(insertable), s("NO"), n()]).collect());
     let mut cols = vec![];
-    for (db, r) in every().flat_map(|(db, rels)| rels.iter().map(move |r| (db, r))) {
-        let db = || s(db.clone());
-        for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
-            let (typ, typmod, _) = r.column_type(name, t);
-            let array = arrays().find(|a| a.0 == typ);
-            let data_type = match (r.typed.get(name).is_some_and(|t| l.enum_type(t.0).is_some()), array) {
-                (true, _) => "USER-DEFINED".to_string(), // (an enum: its type's schema and name, below)
-                (false, Some(_)) => "ARRAY".to_string(),
-                (false, None) => l.format_type(typ, -1).unwrap_or_else(|| "text".into()),
-            };
-            let (precision, scale, radix) = match t {
-                DataType::Int16 | DataType::Int8 | DataType::UInt8 => (i4(16), i4(0), i4(2)),
-                DataType::Int32 | DataType::UInt16 => (i4(32), i4(0), i4(2)),
-                DataType::Int64 | DataType::UInt64 | DataType::UInt32 => (i4(64), i4(0), i4(2)),
-                DataType::Float32 => (i4(24), n(), i4(2)),
-                DataType::Float64 => (i4(53), n(), i4(2)),
-                DataType::Decimal128(p, s_) | DataType::Decimal256(p, s_) => (i4(*p as i32), i4(*s_ as i32), i4(10)),
-                _ => (n(), n(), n()),
-            };
-            let datetime = if matches!(typ, 1082) { i4(0) } else if matches!(typ, 1083 | 1114 | 1184) { i4(6) } else { n() };
-            let (udt_schema, udt) = match r.typed.get(name).and_then(|t| l.enum_type(t.0)) {
-                Some(e) => (e.schema.clone(), e.name.clone()),
-                None => ("pg_catalog".to_string(), type_name(typ).unwrap_or_else(|| "text".into())),
-            };
-            // An identity column's options, from its sequence (the standard's identity_* columns).
-            let identity = r.identity.get(name);
-            let shape = identity.and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence)).map(|q| &q.shape);
-            let (generation, start, increment, maximum, minimum, cycle) = match (identity, shape) {
-                (Some(id), Some(sh)) => (s(if id.always { "ALWAYS" } else { "BY DEFAULT" }), s(sh.start.to_string()), s(sh.increment.to_string()), s(sh.max.to_string()), s(sh.min.to_string()), yes(sh.cycle)),
-                _ => (n(), n(), n(), n(), n(), n()),
-            };
-            // (a VARCHAR(n)'s length, and its bytes at UTF-8's four a character, as Postgres says; text's 1 GB)
-            let (chars, octets) = match (typ, typmod) {
-                (1042 | 1043, m) if m >= 4 => (i4(m - 4), i4((m - 4) * 4)),
-                (25 | 1043, _) => (n(), i4(1_073_741_824)),
-                _ => (n(), n()),
-            };
-            cols.push(vec![db(), s(r.schema.clone()), s(r.name.clone()), s(name.clone()), i4(i as i32 + 1), default.clone().map_or(n(), s), yes(!(*not_null || r.key.contains(name))), s(data_type),
-                chars, octets, precision, radix, scale, datetime, n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), db(), s(udt_schema), s(udt),
-                n(), n(), n(), n(), s((i + 1).to_string()), s("NO"), yes(identity.is_some()), generation, start, increment, maximum, minimum, cycle, s("NEVER"), n(), yes(r.kind == 'r')]);
+    if want("columns") {
+        for (db, r) in every().flat_map(|(db, rels)| rels.iter().map(move |r| (db, r))) {
+            let db = || s(db.clone());
+            for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
+                let (typ, typmod, _) = r.column_type(name, t);
+                let array = arrays().find(|a| a.0 == typ);
+                let data_type = match (r.typed.get(name).is_some_and(|t| l.enum_type(t.0).is_some()), array) {
+                    (true, _) => "USER-DEFINED".to_string(), // (an enum: its type's schema and name, below)
+                    (false, Some(_)) => "ARRAY".to_string(),
+                    (false, None) => l.format_type(typ, -1).unwrap_or_else(|| "text".into()),
+                };
+                let (precision, scale, radix) = match t {
+                    DataType::Int16 | DataType::Int8 | DataType::UInt8 => (i4(16), i4(0), i4(2)),
+                    DataType::Int32 | DataType::UInt16 => (i4(32), i4(0), i4(2)),
+                    DataType::Int64 | DataType::UInt64 | DataType::UInt32 => (i4(64), i4(0), i4(2)),
+                    DataType::Float32 => (i4(24), n(), i4(2)),
+                    DataType::Float64 => (i4(53), n(), i4(2)),
+                    DataType::Decimal128(p, s_) | DataType::Decimal256(p, s_) => (i4(*p as i32), i4(*s_ as i32), i4(10)),
+                    _ => (n(), n(), n()),
+                };
+                let datetime = if matches!(typ, 1082) { i4(0) } else if matches!(typ, 1083 | 1114 | 1184) { i4(6) } else { n() };
+                let (udt_schema, udt) = match r.typed.get(name).and_then(|t| l.enum_type(t.0)) {
+                    Some(e) => (e.schema.clone(), e.name.clone()),
+                    None => ("pg_catalog".to_string(), type_name(typ).unwrap_or_else(|| "text".into())),
+                };
+                // An identity column's options, from its sequence (the standard's identity_* columns).
+                let identity = r.identity.get(name);
+                let shape = identity.and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence)).map(|q| &q.shape);
+                let (generation, start, increment, maximum, minimum, cycle) = match (identity, shape) {
+                    (Some(id), Some(sh)) => (s(if id.always { "ALWAYS" } else { "BY DEFAULT" }), s(sh.start.to_string()), s(sh.increment.to_string()), s(sh.max.to_string()), s(sh.min.to_string()), yes(sh.cycle)),
+                    _ => (n(), n(), n(), n(), n(), n()),
+                };
+                // (a VARCHAR(n)'s length, and its bytes at UTF-8's four a character, as Postgres says; text's 1 GB)
+                let (chars, octets) = match (typ, typmod) {
+                    (1042 | 1043, m) if m >= 4 => (i4(m - 4), i4((m - 4) * 4)),
+                    (25 | 1043, _) => (n(), i4(1_073_741_824)),
+                    _ => (n(), n()),
+                };
+                cols.push(vec![db(), s(r.schema.clone()), s(r.name.clone()), s(name.clone()), i4(i as i32 + 1), default.clone().map_or(n(), s), yes(!(*not_null || r.key.contains(name))), s(data_type),
+                    chars, octets, precision, radix, scale, datetime, n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), db(), s(udt_schema), s(udt),
+                    n(), n(), n(), n(), s((i + 1).to_string()), s("NO"), yes(identity.is_some()), generation, start, increment, maximum, minimum, cycle, s("NEVER"), n(), yes(r.kind == 'r')]);
+            }
         }
     }
     add!("columns", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("column_name", TEXT), ("ordinal_position", INT4), ("column_default", TEXT),
@@ -1515,7 +1620,8 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     let words: std::collections::HashSet<&str> = code.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
     let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (whose the session is: what its catalog shows)
     // (a view's columns: its `attnum`s and a key's `conkey`, which name them, need them too)
-    let columns = ["pg_attribute", "pg_constraint", "information_schema", PG_INFO, "columns"].iter().any(|w| words.contains(w));
+    // (information_schema's tables, schemata and views lists don't: a view is planned only for what lists its columns)
+    let columns = ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges"].iter().any(|w| words.contains(w));
     // (and the log's rows only for SQL that sizes tables: they cost a read of the log tail's entries)
     let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
@@ -1532,7 +1638,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         _ => lakes(lake, user, columns, counts, &scope, None).await?,
     };
     if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
-        l.others = others(lake, &l.database, &scope).await?; // (the other databases a session reads by name: `Other`)
+        l.others = others(lake, &l.database, user, columns, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");

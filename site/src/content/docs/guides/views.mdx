@@ -216,8 +216,10 @@ A materialized view may follow another, in the same commit: see [Flows](/pondra/
 
 `EXPLAIN CREATE MATERIALIZED VIEW` says how a view would be kept, and why, and makes nothing. Each row
 says one thing: `kept` (from each change, by key, or run whole, and why), `key` (the groups it keeps
-a row of), `changes` (how it follows an `UPDATE` or `DELETE` of its source when it can't take rows back),
-`refuses` (a change of its source it couldn't follow) and `check` (each of its checks).
+a row of), `node` (each step of its query, top down, with how it takes a change: row by row, adding up, the join
+rule, by key, first rows or run whole, and what each changed row costs it), `changes` (how it follows an `UPDATE` or
+`DELETE` of its source when it can't take rows back), `refuses` (a change of its source it couldn't follow) and `check`
+(each of its checks). `pondra.flows` keeps the `node` lines of each view as its `how`.
 
 ```sql
 EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
@@ -228,6 +230,9 @@ EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
 plan_type  plan
 kept       from each change: a write's rows are worked into it in the write's own commit
 key        page: one row each, most (max) combined as they are read
+node       projection: row by row; per changed row, that row alone
+node       aggregate: adds up; per changed row, one merge into its group's row
+node       scan of its source: row by row; per changed row, that row alone
 changes    an UPDATE or DELETE of clicks: the groups it touches are worked out again in its own commit
 ```
 

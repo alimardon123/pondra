@@ -2164,25 +2164,23 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    answer at once…"; `harness.py backpressure`: "150 writes, each in time" (twenty views running their queries again)
    times out at the 11th write with every commit paused, and "never half of 8,000 rows in the log" fails if none is.
 284. **A view of windows is kept by key only when each key's rows come from that key's rows alone**
-   (`rerun::window_keys`, `partitioned`, `within`): one table read alone under its windows, or
-   tables inner-joined on them (`joined`: each table has a column of the key's type equal to each
-   key, through the joins' conditions and the filters over them), columns every window partitions by
-   (a stack's shared ones), each selected as it is (`traced`). A run then reads only the touched
-   keys' rows under the windows (a semi join below the lowest one, or below each joined table:
-   `cut`), so every partition it works out holds all its rows; a key column is first kept to the
-   touched keys' least and greatest (a GROUP BY's too), only where none of them is NULL and its type
-   isn't a float (`Touched::ranges`), so the scans below skip files and batches outside it and the
-   join loses nothing. A join's keys come from every joined table's changes, found over the tables
-   as they are (a table replaced by its changes is a query of its own, which `joined` doesn't take),
-   and the view follows each of them (`Rerun::joins`, the source among them; `View::follows`: a bulk
-   INSERT into one takes the version of the commit that records it). The touched keys are the side a
-   semi join holds, as written (`kept_as_written`): swapped by the planner's estimates, the whole
-   table was held and a window's sort above it failed. A window over every row, a key not selected,
-   an outer join, a keyed table or a table not joined on the key is run whole. Kept whole, Nexmark's
-   q18 and q19 at 2M events answered 35 s after the last bid. `harness.py bykey`: `latest`, `top3`
-   (two windows sharing `region`), `led` (a join on the key, its other table changed too) == ad hoc
-   through changes, three nodes and a restart; "a key not selected (a window's too)", "a join not on
-   the windows' key", "a keyed table joined".
+   (`rerun::window_keys`, `partitioned`, `within`): one table read alone under its windows, or tables inner-joined on
+   them (`joined`: each table has a column of the key's type equal to each key, through the joins' conditions and the
+   filters over them), columns every window partitions by (a stack's shared ones), each selected as it is (`traced`). A
+   run then reads only the touched keys' rows under the windows (a semi join below the lowest one, or below each joined
+   table: `cut`), so every partition it works out holds all its rows (one RANGE frame of offsets: only the rows within
+   the span it reaches from the changed rows, the view's rows outside left as they are: `rerun::Frame`, `Span`, G1e); a
+   key column is first kept to the touched keys' least and greatest (a GROUP BY's too), only where none of them is NULL
+   and its type isn't a float (`Touched::ranges`), so the scans below skip files and batches outside it and the join
+   loses nothing. A join's keys come from every joined table's changes, found over the tables as they are (a table
+   replaced by its changes is a query of its own, which `joined` doesn't take), and the view follows each of them
+   (`Rerun::joins`, the source among them; `View::follows`: a bulk INSERT into one takes the version of the commit that
+   records it). The touched keys are the side a semi join holds, as written (`kept_as_written`): swapped by the
+   planner's estimates, the whole table was held and a window's sort above it failed. A window over every row, a key not
+   selected, an outer join, a keyed table or a table not joined on the key is run whole. Kept whole, Nexmark's q18 and
+   q19 at 2M events answered 35 s after the last bid. `harness.py bykey`: `latest`, `top3` (two windows sharing
+   `region`), `led` (a join on the key, its other table changed too) == ad hoc through changes, three nodes and a
+   restart; "a key not selected (a window's too)", "a join not on the windows' key", "a keyed table joined".
 285. **A view's run does its work before the lake's lock and away from the writes, and goes early only once its
    tables are still** (`rerun::run`, `turn`, `spawns::aside`): a run works out its rows, reads the view's rows as
    they are and compares them before it takes the lock; under it they stand when the view's table has the same
