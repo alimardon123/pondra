@@ -848,17 +848,40 @@ def included(mp, f, base, main):
     return mask if found else None
 
 
+def main_map_artifact(artifacts, event_of):
+    """main's newest impact map among the artifacts (the API's order, newest first), or None. One counts only when its run
+    is this repository's own branch named main, and the run was a push, a schedule or a manual dispatch: a fork's pull
+    request can have a branch named main too. `event_of(run_id)` gives a run's event, asked only for those that pass."""
+    for x in artifacts:
+        run = x.get("workflow_run") or {}
+        if x.get("expired") or run.get("head_branch") != "main":
+            continue
+        if run.get("repository_id") is None or run.get("head_repository_id") != run.get("repository_id"):
+            continue
+        if event_of(run["id"]) in ("push", "schedule", "workflow_dispatch"):
+            return x
+    return None
+
+
 def load_map(a):
     if a.map:
         with gzip.open(a.map, "rt") as f:
             return json.load(f)
-    # main's newest: impact.yml's artifact `impact-map` (a pull request's own run of impact.yml is never taken)
-    r = subprocess.run(["gh", "api", f"repos/{a.repo}/actions/artifacts?name=impact-map&per_page=30", "--jq",
-                        '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main")][0].id // empty'],
+    # main's newest: impact.yml's artifact `impact-map` (a pull request's own run of impact.yml is never taken, nor a fork's
+    # branch named main: the run must be this repository's own, and a push, a schedule or a dispatch)
+    r = subprocess.run(["gh", "api", f"repos/{a.repo}/actions/artifacts?name=impact-map&per_page=30", "--jq", ".artifacts"],
                        capture_output=True, text=True)
     if r.returncode != 0 or not r.stdout.strip():
         raise Every("no map of main's found (impact.yml's artifact)")
-    z = subprocess.run(["gh", "api", f"repos/{a.repo}/actions/artifacts/{r.stdout.strip()}/zip"], capture_output=True)
+
+    def event_of(run_id):
+        e = subprocess.run(["gh", "api", f"repos/{a.repo}/actions/runs/{run_id}", "--jq", ".event"], capture_output=True, text=True)
+        return e.stdout.strip() if e.returncode == 0 else None
+
+    found = main_map_artifact(json.loads(r.stdout), event_of)
+    if found is None:
+        raise Every("no map of main's found (impact.yml's artifact)")
+    z = subprocess.run(["gh", "api", f"repos/{a.repo}/actions/artifacts/{found['id']}/zip"], capture_output=True)
     if z.returncode != 0:
         raise Every("main's map couldn't be downloaded")
     with zipfile.ZipFile(io.BytesIO(z.stdout)) as zf:

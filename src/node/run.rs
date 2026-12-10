@@ -338,6 +338,9 @@ impl Node {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 here.life.restart("the lake has no catalog yet: its leader is still making it", &[])
             }
+            // (a lake read through its holder's door whose holder went away after it answered, as this node opened it: stopped,
+            // or starting again. The node waits for it again, as its start does, instead of ending: `wait_up`)
+            Err(e) if store::served(&dir) && crate::served_store::unreached(&e) => here.life.restart(&format!("its holder went away as the lake opened: {e:#}"), &[]),
             lake => lake?,
         };
         let _ = held.lake.set(lake.clone()); // (a stop from here on makes the lake durable first: `Held::stop`)
