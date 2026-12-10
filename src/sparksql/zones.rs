@@ -1313,15 +1313,15 @@ mod tests {
     }
 
     /// A quoted pattern in a Spark timestamp call is the pattern it was written as, after the rewrite prints it: the SQL
-    /// `'yyyy-MM-dd''''HH'` is the pattern `yyyy-MM-dd''HH`, whose `''` is one quote in the text (`java_format`), so
-    /// `2024-01-02'03` reads as 03:00 UTC. Printed as sqlparser prints it, the pattern would be `yyyy-MM-dd'HH`, its
-    /// hour quoted away.
+    /// `'yyyy-MM-dd''''HH:mm'` is the pattern `yyyy-MM-dd''HH:mm`, whose `''` is one quote in the text (`java_format`),
+    /// so `2024-01-02'03:00` reads as 03:00 UTC. Printed as sqlparser prints it, the pattern would be `yyyy-MM-dd'HH:mm`,
+    /// its time quoted away. (The minute is there because chrono reads an hour alone as no time: the date's midnight.)
     #[tokio::test]
     async fn a_quoted_pattern_in_a_spark_timestamp_rewrite_answers_as_written() -> anyhow::Result<()> {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::TimestampMicrosecondType;
         let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
-        let mut call = crate::expander::parse_expr("to_timestamp('2024-01-02''03', 'yyyy-MM-dd''''HH')")?;
+        let mut call = crate::expander::parse_expr("to_timestamp('2024-01-02''03:00', 'yyyy-MM-dd''''HH:mm')")?;
         let ast::Expr::Function(f) = &mut call else { panic!("a call") };
         let rewritten = function(f, "UTC", false)?.expect("the call is rewritten");
         let sql = format!("SELECT {} AS t", crate::text::print(&rewritten));

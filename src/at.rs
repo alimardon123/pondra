@@ -1571,7 +1571,7 @@ mod tests {
     async fn a_quoted_literal_in_a_measure_query_answers_as_written() {
         let ctx = lake().await;
         let query = "SELECT 'a''''b' AS s, region, MEASURE(revenue) AT (WHERE length('a''''b') = 4) AS t FROM sales GROUP BY region";
-        let by_hand = "SELECT 'a''b' AS s, region, (SELECT sum(amount) FROM o) AS t FROM o GROUP BY region";
+        let by_hand = "SELECT 'a''''b' AS s, region, (SELECT sum(amount) FROM o) AS t FROM o GROUP BY region";
         let sql = rewritten(query).unwrap_or_else(|e| panic!("{query}: {e}"));
         let got = rows(&ctx, &sql).await;
         assert!(!got.is_empty() && got.iter().all(|r| r.starts_with("|a''b|")), "{query}\n  became {sql}\n  gave {got:?}");
