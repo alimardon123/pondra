@@ -191,6 +191,30 @@ pub fn shown(c: &crate::store::Col) -> String {
     }
 }
 
+/// A column's declared type's one name where its Arrow type doesn't say it: an enum's type by its
+/// name (an inline one `enum('a', 'b')`), a held one by `format_type`'s words (`type_names::declared`: `character varying(3)`, `uuid`); None for
+/// any other column.
+pub fn one_name(c: &crate::store::Col) -> Option<String> {
+    match (&c.labels, &c.held) {
+        (Some(e), _) => Some(e.of.as_deref().map_or_else(|| format!("enum({})", crate::table_record::quoted(&e.labels)), crate::kinds::name_sql)),
+        (None, Some(t)) => Some(crate::type_names::declared(t)),
+        (None, None) => None,
+    }
+}
+
+/// The declared types of `name`'s columns where their Arrow types don't say them (`one_name`), by column: a session's
+/// temporary table's, or a table's of the lake (or of a lake attached). Empty for a view, or a name with no table.
+pub async fn declared_of(lake: &Lake, name: &str) -> std::collections::HashMap<String, String> {
+    if let Some(cols) = crate::temp::columns_of(name) {
+        return cols.into_iter().filter_map(|(c, held)| Some((c, crate::type_names::declared(held.as_deref()?)))).collect();
+    }
+    let Ok((other, local)) = crate::ddl::resolve(lake, name).await else { return Default::default() };
+    match other.as_deref().unwrap_or(lake).cat.meta(&table_key(&local)).await {
+        Ok(Some(m)) => m.list().columns.iter().filter_map(|c| Some((c.name.clone(), one_name(c)?))).collect(),
+        _ => Default::default(),
+    }
+}
+
 /// A type as `ALTER COLUMN … TYPE` writes it, as `sql_type` keeps it (None for one it doesn't, or
 /// one it can't read).
 pub fn declared(written: &str) -> Result<Option<String>> {

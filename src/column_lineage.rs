@@ -237,6 +237,9 @@ pub async fn keep(lake: &Lake, table: &str, columns: BTreeMap<String, Sources>) 
         }
     }
     if changed {
+        // (a node from before would drop them as it writes the entry again: kept only once every node knows them, and never
+        // waited for, as a write's own after-step: the next write that feeds them asks again)
+        crate::format::require_now(lake, crate::format::FED, "keeping what a table's columns were filled from").await?;
         lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await?;
     }
     Ok(serde_json::json!({"table": table}))
