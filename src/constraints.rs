@@ -162,12 +162,12 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
 
 /// Point lookups a key or link check runs at once (`held`, `held_now`), each a read of the log tail and of the files whose
 /// ranges hold its key: a write's keys, up to 1,000, no longer wait one after another (12-08 audit L6).
-const LOOKUPS: usize = 16;
+pub(crate) const LOOKUPS: usize = 16;
 
 /// Can `rows` keys of `meta`'s table be looked up one by one (`serve::lookup_versioned`), each a point read of the log tail
 /// and the files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text, and at
 /// most 1,000 keys (more are one query).
-fn pointable(meta: &TableMeta, rows: usize) -> bool {
+pub(crate) fn pointable(meta: &TableMeta, rows: usize) -> bool {
     meta.ids && meta.order.is_none() && rows <= 1000 && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)))
 }
 
@@ -324,8 +324,8 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
         ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => Ok(match &k.name {
-            Some(n) => Change::AddCheck(crate::text::ident(n), k.expr.to_string()),
-            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: k.expr.to_string(), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
+            Some(n) => Change::AddCheck(crate::text::ident(n), crate::text::print(&k.expr)),
+            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: crate::text::print(&k.expr), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
         }),
         // (a FOREIGN KEY added here is a link, Keep unless `write::parse` gives its ON VIOLATION)
         ast::AlterTableOperation::AddConstraint { constraint, .. } => match of(constraint, table, Some(&[])) {
@@ -398,7 +398,7 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
         let (ta, tb) = (type_of(&*child, a.as_str()), type_of(&*p, b.as_str()));
         let (da, db) = (crate::answer::dtype(&ta)?, crate::answer::dtype(&tb)?);
         if !(da == db || crate::row_scan::widens(&da, &db) || crate::row_scan::widens(&db, &da)) {
-            return Err(coded("42804", format!("foreign key constraint \"{}\" cannot be implemented: Key columns \"{a}\" of the referencing table and \"{b}\" of the referenced table are of incompatible types: {} and {}.", c.name, crate::answer::sql_named(&ta).to_lowercase(), crate::answer::sql_named(&tb).to_lowercase())));
+            return Err(coded("42804", format!("foreign key constraint \"{}\" cannot be implemented: Key columns \"{a}\" of the referencing table and \"{b}\" of the referenced table are of incompatible types: {} and {}.", c.name, crate::type_names::named(&ta), crate::type_names::named(&tb))));
         }
     }
     c.references = Some((parent, keys));
@@ -715,7 +715,8 @@ fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
     found
 }
 
-/// An append a loading door queues, for a table with an enforced UNIQUE, or one GROUP BY views join (`Log::queued` calls
+/// An append a loading door queues, for a table with an enforced UNIQUE, one GROUP BY views join, or a keyed table views kept from
+/// each change follow (`log::routed`; `Log::queued` calls
 /// this in place of its own path, which such a table's rows never take, once it has checked the rows). The future answers once the leader has
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
@@ -784,10 +785,22 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
         }
     }
+    // (a keyed table views kept from each change follow: the rows of its batch's keys, looked up once under the lock, which its
+    // rows replace and the views take back, `change::appends`: keyed views B3)
+    let mut old = vec![];
+    if meta.taken_back && !meta.key.is_empty() && batch.num_rows() > 0 {
+        old = crate::txn::replaced_by(lake, table, &meta.logical_ref(), &batch, lake.visible()).await?;
+        if old.iter().any(|b| b.num_rows() > 0) {
+            crate::views::can_follow(lake, table).await?;
+            if let Some(v) = crate::views::filling(lake, table).await? {
+                return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
+            }
+        }
+    }
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)
     let mut pending = match batch.num_rows() {
-        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false }],
-        _ => crate::change::appends(lake, seq, table, &meta, vec![], vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
+        0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
+        _ => crate::change::appends(lake, seq, table, &meta, old, vec![batch], "", false, false, None).await?.0, // (a loader's rows: upserts)
     };
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
     table_append.src = src;

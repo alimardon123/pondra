@@ -814,6 +814,61 @@ async fn held_rows(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatc
     Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
 }
 
+/// The rows `rows`' keys (each once; `meta` under SQL's names) find in `table` as of commit `at`, read as `held_rows` reads them:
+/// what a keyed load's rows replace, which the views that follow the table take back (`TableMeta::taken_back`, keyed views B3:
+/// a door's batch, `constraints::append`, and a transaction's COPY, `write_changes`).
+/// A few keys (`constraints::LOOKUPS`) of a table a point change takes (`point_table`, `constraints::pointable`) are read one by
+/// one, as `current` reads a point change's row (the log tail's index, then the files by their key ranges), at once; more, or
+/// another table, in one query: a one-column key's as a filter on it (`held_rows_in`), else a join. All as `current` shapes a
+/// row (`row_schema`), so `change::appends` meets one shape.
+pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    use futures::{StreamExt, TryStreamExt};
+    let (rows, _) = last_of_each(rows, key_texts(rows, &meta.key)?)?;
+    let keys = rows.project(&meta.key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
+    let target = row_schema(meta)?;
+    if !(point_table(table, meta) && keys.num_rows() <= crate::constraints::LOOKUPS && crate::constraints::pointable(meta, keys.num_rows())) {
+        let found = match meta.key.len() == 1 && keys.num_rows() <= IN_KEYS {
+            true => held_rows_in(lake, table, meta, &keys, at).await?,
+            false => held_rows(lake, table, meta, &keys, at).await?,
+        };
+        return found.iter().map(|b| crate::query::conform(b, &target)).collect();
+    }
+    let keys = &keys;
+    let found: Vec<Option<RecordBatch>> = futures::stream::iter(0..keys.num_rows())
+        .map(|i| async move {
+            let key = keys.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i)).collect::<std::result::Result<Vec<_>, _>>()?;
+            // (as of now, which is `at` under the lake's lock: a snapshot here would read a transaction's own rows first)
+            Ok::<_, anyhow::Error>(match current(lake, table, meta, &key, None).await? {
+                Current::Row(r) => Some(r),
+                Current::Gone | Current::Changed => None,
+            })
+        })
+        .buffered(crate::constraints::LOOKUPS)
+        .try_collect()
+        .await?;
+    let found: Vec<RecordBatch> = found.into_iter().flatten().collect();
+    Ok(match found.is_empty() {
+        true => vec![],
+        false => vec![datafusion::arrow::compute::concat_batches(&target, &found)?],
+    })
+}
+
+/// The most keys `replaced_by` reads as one `IN` filter: a list that long is still one hash set in the plan.
+const IN_KEYS: usize = 10_000;
+
+/// `held_rows` of a one-column key, as one filter on it (`IN`), which the keyed table's fold takes to every scan
+/// (`query::newest_of`), so only the keys' rows are folded: a join folds the whole table first (1,000 keys of 100,000 rows:
+/// about 10 ms, where the join takes 30).
+async fn held_rows_in(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+    let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(q).collect::<Vec<_>>().join(", ");
+    let sql = format!("SELECT {cols} FROM {}", crate::write::sql_name(table));
+    let k = keys.column(0);
+    let list = (0..k.len()).map(|i| Ok(datafusion::prelude::lit(datafusion::scalar::ScalarValue::try_from_array(k.as_ref(), i)?))).collect::<Result<Vec<_>>>()?;
+    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
+    Ok(crate::engine::sql(&ctx, &sql).await?.filter(datafusion::prelude::ident(&meta.key[0]).in_list(list, false))?.collect().await?)
+}
+
 /// `rows` keeping each key's last row (`texts`: their keys' texts, `key_texts`), in the rows' order, with those rows' texts: what a
 /// COPY of a key's rows leaves.
 fn last_of_each(rows: &RecordBatch, texts: Vec<String>) -> Result<(RecordBatch, Vec<String>)> {
@@ -2445,13 +2500,10 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     }
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
+    // (where views kept from each change follow the table (`TableMeta::taken_back`), its change went to the leader (`write::changes_in`);
+    // one this node worked out before it saw them is routed there as it is queued (`log::routed`), or refused as stale, so the views
+    // are handed the rows it replaces either way)
     let ((old, new, _, _), found) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
-    // (views kept from each change follow it (`TableMeta::taken_back`): its change goes to the leader, which hands them the rows it
-    // replaces (`write::changes_in`). One made before its key locks brought this node up to the leader: sent again, it goes there;
-    // one made since, the leader refuses its rows for (`log::Part::replaces`))
-    if stored_table(lake, &name).await?.taken_back {
-        return Err(crate::codes::coded("40001", format!("could not serialize access: a view kept from each change follows {name} now: send the statement again")));
-    }
     if stored.key_checked() && sets_key(&meta, stmt) {
         moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
     }
@@ -3536,6 +3588,10 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         if !append && !defined.iter().any(|(n, _)| n == name) {
             for b in lone.iter().filter(|b| b.num_rows() > 0) {
                 old.extend(held_rows(lake, name, &meta, b, lake.visible()).await?);
+            }
+            // (views kept from each change follow it: the rows its COPY writes over, which they take back, B3)
+            for b in free.iter().filter(|b| meta.taken_back && b.num_rows() > 0) {
+                old.extend(replaced_by(lake, name, &meta, b, lake.visible()).await?);
             }
         }
         let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)

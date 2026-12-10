@@ -432,7 +432,7 @@ fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if (lo..=hi).contains(&answer) {
         return None;
     }
-    let why = format!("{} out of range: {text}", crate::answer::sql_name(&t));
+    let why = format!("{} out of range: {text}", crate::type_names::name(&t));
     let null = ScalarValue::try_from(&t).ok()?;
     let call = ScalarUDF::new_from_impl(Overflowed(Signature::any(2, Volatility::Volatile)));
     Some(Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(call), vec![Expr::Literal(ScalarValue::Utf8(Some(why)), None), Expr::Literal(null, None)])))
@@ -588,7 +588,7 @@ impl AggregateUDFImpl for CheckedSum {
 const WIDE: DataType = DataType::Decimal128(38, 0);
 
 /// A UBIGINT sum past its range refuses in these words (the way out is a cast).
-const UBIGINT_WORDS: &str = "UBIGINT out of range: a sum past a UBIGINT (cast its values to DECIMAL(38, 0) to sum past it)";
+const UBIGINT_WORDS: &str = "ubigint out of range: a sum past a ubigint (cast its values to DECIMAL(38, 0) to sum past it)";
 
 fn over(words: &'static str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("22003", words))

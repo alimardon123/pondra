@@ -619,7 +619,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     let identity: BTreeMap<String, Identity> = c.columns.iter().filter_map(|c| identity_of(c).transpose().map(|i| i.map(|i| (ident(&c.name), i)))).collect::<Result<_>>().map_err(definition)?;
     let not_null: Vec<String> = c.columns.iter().filter(|c| c.options.iter().any(|o| matches!(o.option, ast::ColumnOption::NotNull))).map(|c| ident(&c.name)).collect();
     let defaults: BTreeMap<String, String> = c.columns.iter().filter_map(|c| c.options.iter().find_map(|o| match &o.option {
-        ast::ColumnOption::Default(e) => Some((ident(&c.name), e.to_string())),
+        ast::ColumnOption::Default(e) => Some((ident(&c.name), crate::text::print(e))),
         _ => None,
     })).collect();
     // CHECKs, named as Postgres names them when they aren't (`rules::check_name`: `{table}_{column}_check`, `{table}_check`),
@@ -628,7 +628,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     let (expect, links) = carried(c)?;
     let mut checks: Vec<(String, String)> = vec![];
     let mut check = |name: Option<&ast::Ident>, expr: &ast::Expr| {
-        let cond = expr.to_string();
+        let cond = crate::text::print(expr);
         let taken = |n: &str| checks.iter().any(|(c, _)| c == n) || expect.iter().any(|e| e.name == n);
         let name = name.map(ident).unwrap_or_else(|| crate::rules::check_name(&table, &cond, crate::rules::OnViolation::Fail, &taken));
         checks.push((name, cond));

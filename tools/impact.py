@@ -64,6 +64,8 @@ INERT = re.compile(r"^(tools/(layers(\.txt|-baseline\.txt|\.py)|scope(_check\.py
                    r"|train(_test)?\.py|soak\.py|impact_test\.py)|tests/.+|web/.+|python/dbt-pondra/.+|docs/forms\.json|[^/]+\.md|docs/.+\.md"
                    r"|\.github/workflows/(?!(build|upgrade|resilience)\.yml$).+)$")
 DOCS = re.compile(r"^(site/|examples/|docs/(surface\.json|glossary\.md)$)")  # (the website and its examples: docs_check)
+ALWAYS = ("brand",)  # (brand_check reads every tracked file, for a copy of the mark anywhere: under a second)
+UNREAD = {"harness.py", "impact.py", "impact_test.py", "cover.py"}  # (scripts `readers` doesn't look in: harness.py by its sections)
 
 
 class Every(Exception):
@@ -397,6 +399,8 @@ def pick(mp, base, main, head, files, sections_now):
     whole file."""
     mask, extra, notes = 0, set(), []
     for f in files:
+        read = readers(main, f, tuple(sorted(sections_now)))  # (a check that opens it as text, or lists its folder)
+        extra |= read
         if f.endswith(".rs") and f.startswith(("src/", "base/src/")):
             got, note = rust(mp, f, base, main, head)
             mask |= got
@@ -418,10 +422,12 @@ def pick(mp, base, main, head, files, sections_now):
             extra |= users_of(main, "pondra" if f.startswith("python/") else posixpath.basename(f)[:-3], sections_now)
         elif (got := included(mp, f, base, main)) is not None:
             mask |= got
+        elif read and f.startswith("tools/"):
+            pass  # (a check's own data, tools/pg16/*.json: the checks that read it, above)
         else:
             raise Every(f"{f}: a file a check may read")
     picked = mp.units(mask) | extra
-    picked |= {u["unit"] for u in mp.m["units"] if u.get("ok") is False or not u.get("functions")}
+    picked |= {u["unit"] for u in mp.m["units"] if u.get("ok") is False or not u.get("functions") or u["unit"] in ALWAYS}
     picked |= {f"harness.{s}" for s in sections_now if f"harness.{s}" not in mp.names}
     return picked, notes
 
@@ -441,12 +447,22 @@ def rust(mp, f, base, main, head):
     to_base = line_map(hunks(base, main, f))
     mask, whole = 0, []
 
+    at_base = []
+
     def function(fn):
         b0, b1 = to_base(fn.start), to_base(fn.end)
-        if b0 is None or b1 is None:
-            whole.append(f"fn {fn.name}, which main changed since the map")
-            return mp.in_file(f)
-        return mp.ran(f, b0, b1)
+        if b0 is not None and b1 is not None:
+            return mp.ran(f, b0, b1)
+        # main changed its first or last line since the map: the same function there, by its name and what holds it
+        at_base[:] = at_base or [items(show(base, f) or "")]
+        same = [x for x in at_base[0] if x.kind == "fn" and path_of(at_base[0], x) == path_of(old_items, fn)]
+        if same:
+            got = 0
+            for x in same:  # (two of one path: `#[cfg]` twins; what ran either)
+                got |= mp.ran(f, x.start, x.end)
+            return got
+        whole.append(f"fn {fn.name}, which main changed since the map")
+        return mp.in_file(f)
 
     for o, on, s, sn in hunks(main, head, f):
         old = [x for x in range(o, o + on) if x in old_code and not in_test(old_items, x)]
@@ -474,7 +490,9 @@ def rust(mp, f, base, main, head):
             got = outside(it)
             if got == "every":
                 raise Every(f"{f}:{line}: {f'{it.kind} {it.name}' if it else 'a module-level attribute or macro call'}")
-            if got == "file":
+            if got == "file" and it.kind in TYPES and (named := naming(mp, base, main, it.name)) is not None:
+                mask |= named  # (a type's fields or variants: the code naming it, wherever it is)
+            elif got == "file":
                 whole.append(f"{it.kind} {it.name}")
                 mask |= mp.in_file(f)
         if new and not old:  # code added between main's lines o and o+1 (or over comments)
@@ -496,7 +514,9 @@ def rust(mp, f, base, main, head):
                 got = "file" if it.kind in ("struct", "enum", "union", "trait", "extern") else outside(it)
                 if got == "every":
                     raise Every(f"{f}:{s}: added to {it.kind} {it.name}")
-                if got == "file":
+                if got == "file" and it.kind in TYPES and (named := naming(mp, base, main, it.name)) is not None:
+                    mask |= named  # (a field or a variant added: the code naming the type, wherever it is)
+                elif got == "file":
                     whole.append(f"added to {it.kind} {it.name}")
                     mask |= mp.in_file(f)
                 continue
@@ -510,6 +530,70 @@ def rust(mp, f, base, main, head):
                     raise Every(f"{f}:{loose[0]}: module-level code added outside an item")
     note = f"{f}: what ran anything in it, for {'; '.join(dict.fromkeys(whole))}" if whole else None
     return mask, note
+
+
+TYPES = ("struct", "enum", "union")  # (a change to one reaches the code that names it: `naming`)
+NAMED_FILES = 40  # (a type named in more files than this is followed no further: what ran its own file)
+
+
+@functools.lru_cache(maxsize=1024)
+def items_at(rev, path):
+    return tuple(items(show(rev, path) or ""))
+
+
+@functools.lru_cache(maxsize=1024)
+def base_lines(base, main, path):
+    """main's line → the map's line, for `path`; None where the file is new on main since the map."""
+    return line_map(hunks(base, main, path)) if show(base, path) is not None else None
+
+
+def ran_item(mp, base, main, path, x):
+    """What ran item `x` (main's lines) of `path`, by the map: its lines there, or the same item by its name where main
+    changed its ends since the map; None where the map can't place it."""
+    to_base = base_lines(base, main, path)
+    if to_base is None:
+        return None
+    b0, b1 = to_base(x.start), to_base(x.end)
+    if b0 is not None and b1 is not None:
+        return mp.ran(path, b0, b1)
+    there = items_at(base, path)
+    same = [y for y in there if y.kind == x.kind and path_of(there, y) == path_of(items_at(main, path), x)]
+    return functools.reduce(lambda m, y: m | mp.ran(path, y.start, y.end), same, 0) if same else None
+
+
+def naming(mp, base, main, name):
+    """The units that ran code naming the type `name`: a function whose text names it (makes one, takes one, matches
+    one), and every method of an impl whose header names it, in any file of our crates. A use, a field's type or a
+    bound names it where no code runs. None, so the caller takes its whole file, where it is named in over NAMED_FILES
+    files or the map can't place a mention."""
+    out = git("grep", "-n", "-w", "-F", "-e", name, main, "--", "src", "base/src", check=False) or ""
+    hits = {}
+    for row in out.splitlines():
+        _, path, line, _ = row.split(":", 3)
+        if path.endswith(".rs"):
+            hits.setdefault(path, set()).add(int(line))
+    if len(hits) > NAMED_FILES:
+        return None
+    mask = 0
+    for path, lines in hits.items():
+        its = items_at(main, path)
+        for line in sorted(lines):
+            if in_test(its, line):
+                continue
+            holder = innermost(its, line, kinds={"fn"}) or innermost(its, line, kinds={"impl"})
+            if holder is None or holder.test:
+                continue
+            got = ran_item(mp, base, main, path, holder)
+            if got is None:
+                return None
+            mask |= got
+    return mask
+
+
+def path_of(its, x):
+    """An item's name with the items holding it, outermost first: what it is called in its file, whatever its lines."""
+    holders = sorted((y for y in its if y is not x and y.start <= x.start and x.end <= y.end), key=lambda y: (y.start, -y.end))
+    return tuple((y.kind, y.name, y.trait) for y in holders) + ((x.kind, x.name, x.trait),)
 
 
 def outside(it):
@@ -625,50 +709,115 @@ def users_of(main, mod, sections_now):
     """The units whose code imports or runs `mod` (a module of tools/, or the Python client `pondra`), directly or
     through another of tools/ that does: harness sections by the definitions they reach, checks by their scripts. Every
     unit where harness.py imports it at its top; none where no check imports or runs it."""
-    tools = {posixpath.basename(p)[:-3]: p for p in (git("ls-tree", "--name-only", main, "tools/") or "").split() if p.endswith(".py")}
-
-    def imported(tree):
-        names = set()
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Import):
-                names |= {a.name.split(".")[0] for a in n.names}
-            elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
-                names.add(n.module.split(".")[0])
-        return names
-    trees = {}
-    for m, p in tools.items():
-        try:
-            trees[m] = ast.parse(show(main, p) or "")
-        except SyntaxError:
-            trees[m] = ast.parse("")
-    uses = {m: imported(t) for m, t in trees.items() if m != "harness"}
+    tools, uses, texts, top, defs = scripts(main)
     closure, grew = {mod}, True
     while grew:
         more = {m for m, ims in uses.items() if ims & closure} - closure
         closure |= more
         grew = bool(more)
     # (or runs it: a script that names `<module>.py`)
-    named = {m for m, p in tools.items() if m != "harness" and any(f"{x}.py" in (show(main, p) or "") for x in closure if x != m)}
+    named = {m for m in tools if m != "harness" and any(f"{x}.py" in texts[m] for x in closure if x != m)}
     closure |= named
-    units = {u for u, scripts in UNITS.items() if any(posixpath.basename(x)[:-3] in closure for x in scripts)}
-    h = trees.get("harness")
-    if h is not None:
-        top = set()
-        for n in h.body:
-            if isinstance(n, (ast.Import, ast.ImportFrom)):
-                top |= imported(n)
+    units = {u for u, scripts_ in UNITS.items() if any(posixpath.basename(x)[:-3] in closure for x in scripts_)}
+    if "harness" in tools:
         if top & closure:
             raise Every(f"tools/harness.py imports {mod} (or a module that does) at its top")
-        text = show(main, "tools/harness.py") or ""
-        rows = text.splitlines()
-        defs = {n.name: n for n in h.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-        using = {name for name, n in defs.items() if imported(n) & closure
-                 or any(f"{x}.py" in "\n".join(rows[n.lineno - 1:n.end_lineno]) for x in closure)}
+        using = {name for name, (ims, body) in defs.items() if ims & closure or any(f"{x}.py" in body for x in closure)}
         if using:
+            text = texts["harness"]
             for sec in sections_now:
                 if reached(text, [sec]) & using:
                     units.add(f"harness.{sec}")
     return units  # (none: no check imports or runs it)
+
+
+def imported(tree):
+    """The modules a piece of Python imports (absolute imports: their first part)."""
+    names = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            names |= {a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            names.add(n.module.split(".")[0])
+    return names
+
+
+@functools.lru_cache(maxsize=4)
+def scripts(main):
+    """tools/'s scripts at a commit, read once: their paths by module, what each imports (harness.py's apart), their
+    texts, what harness.py imports at its top, and each of its definitions' imports and text."""
+    tools = {posixpath.basename(p)[:-3]: p for p in (git("ls-tree", "--name-only", main, "tools/") or "").split() if p.endswith(".py")}
+    texts, uses, top, defs = {}, {}, set(), {}
+    for m, p in tools.items():
+        texts[m] = show(main, p) or ""
+        try:
+            tree = ast.parse(texts[m])
+        except SyntaxError:
+            tree = ast.parse("")
+        if m != "harness":
+            uses[m] = imported(tree)
+            continue
+        rows = texts[m].splitlines()
+        for n in tree.body:
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                top |= imported(n)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defs[n.name] = (imported(n), "\n".join(rows[n.lineno - 1:n.end_lineno]))
+    return tools, uses, texts, top, defs
+
+
+@functools.lru_cache(maxsize=256)
+def literals(rev, path):
+    """A Python script's string literals at a commit, with their lines: (text, line)."""
+    found, line, at = [], 1, 0
+    text = show(rev, path) or ""
+    for m in re.finditer(r"""(["'])([^"'\n]*)\1""", text):
+        line += text.count("\n", at, m.start())
+        at = m.start()
+        found.append((m.group(2), line))
+    return tuple(found)
+
+
+def names_file(lit, name, tail):
+    """Whether a string names the file `name` (its last part), or its folder `tail` (the folder's last two parts):
+    "../tests/fixtures/extensions/words-0.1.wasm", "index.mdx" (of os.path.join's parts), f"…/fixtures/extensions/{x}"."""
+    if lit == name or lit.endswith("/" + name):
+        return True
+    return bool(tail) and (lit.rstrip("/") == tail or lit.rstrip("/").endswith("/" + tail) or f"/{tail}/" in "/" + lit)
+
+
+@functools.lru_cache(maxsize=1024)
+def readers(main, f, sections_now):
+    """The units whose code names `f` in a string: a file a check opens as text or a folder it lists, which no map
+    sees (harness's `friendly` reads src/extension.rs and a page of the docs; its extension sections, the files of
+    tests/fixtures/extensions). In harness.py: the sections that reach the definition naming it (one at its top: every
+    section). In another script of tools/: the units that run it (`users_of`)."""
+    name, parts = posixpath.basename(f), posixpath.dirname(f).split("/")
+    tail = "/".join(parts[-2:]) if len(parts) >= 2 else ""  # (a folder of one part, `src`, names too much to tell)
+    units = set()
+    text = show(main, "tools/harness.py") or ""
+    using, top = set(), False
+    for lit, line in literals(main, "tools/harness.py"):
+        if names_file(lit, name, tail):
+            at, _ = top_at(text, line)
+            if at in graph(text):
+                using.add(at)
+            else:
+                top = True
+    if top:
+        units |= {f"harness.{s}" for s in sections_now}
+    elif using:
+        units |= {f"harness.{s}" for s in sections_now if reached(text, [s]) & using}
+    for p in (git("ls-tree", "--name-only", main, "tools/", check=False) or "").split():
+        if p.endswith(".py") and posixpath.basename(p) not in UNREAD and p != f \
+                and any(names_file(lit, name, tail) for lit, _ in literals(main, p)):
+            units |= users_cached(main, posixpath.basename(p)[:-3], sections_now)
+    return frozenset(units)
+
+
+@functools.lru_cache(maxsize=256)
+def users_cached(main, mod, sections_now):
+    return frozenset(users_of(main, mod, set(sections_now)))
 
 
 def included(mp, f, base, main):
