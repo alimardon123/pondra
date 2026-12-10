@@ -1478,13 +1478,14 @@ mod tests {
             let twice: Vec<&Vec<String>> = parameters.iter().filter(|r| r[1].starts_with("twice_")).collect();
             assert_eq!(twice.iter().map(|r| r[2..].join(" ")).collect::<Vec<_>>(), ["1 IN NO x bigint 0", "1 OUT YES  bigint 0"], "its argument, then its result");
             // (SHOW FUNCTIONS: every name DataFusion's own lists, and the lake's functions; not its procedure)
-            let shown = rows(app.query("SHOW FUNCTIONS", Some("0"), scope).await);
+            let shown_by = |sql: &'static str| async move { rows(app.query(&crate::routines::show(sql).expect("the front's"), Some("0"), scope).await) }; // (a door's front says it so: `host::own`)
+            let shown = shown_by("SHOW FUNCTIONS").await;
             let shown_names: std::collections::BTreeSet<&String> = shown.iter().map(|r| &r[0]).collect();
             let before = rows(datafusion("SHOW FUNCTIONS").await);
             let lost: Vec<&String> = before.iter().map(|r| &r[0]).filter(|n| !shown_names.contains(n)).collect();
             assert!(lost.is_empty(), "SHOW FUNCTIONS no longer names {lost:?}");
-            assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()));
-            let one = rows(app.query("SHOW FUNCTIONS LIKE 'twi%'", Some("0"), scope).await);
+            assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
+            let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
             assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
         })
         .await;
