@@ -705,12 +705,28 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
-    use datafusion::config::Dialect;
     let state = ctx.state();
+    Ok((planned_in(&state, sql, tree).await?, state))
+}
+
+/// A view's query planned as `sql` plans it, in `state`: a copy of its session's state taken once for every view a session
+/// registers (`query::register_views`), where `sql` made two for each, one of them a frame's.
+pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -> anyhow::Result<LogicalPlan> {
+    let plan = planned_in(state, sql, None).await?;
+    read_only().verify_plan(&plan)?;
+    Ok(match plan.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Union(..))) {
+        true => text_unions(datafusion::dataframe::DataFrame::new(state.clone(), plan))?.into_unoptimized_plan(), // (rare: as `run` gives it)
+        false => plan,
+    })
+}
+
+/// `planned_with`'s plan, in `state`.
+async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
+    use datafusion::config::Dialect;
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `pattern::reworded`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
-    let as_looks = parses_as_looks(&state);
+    let as_looks = parses_as_looks(state);
     let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
         Some(stmt) => (Some(stmt), false),
         None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
@@ -719,7 +735,7 @@ async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::cont
         },
     };
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
-        datafusions_parse(&state, sql, stmt)?;
+        datafusions_parse(state, sql, stmt)?;
     }
     let plan = match stmt {
         Some(stmt) => state.statement_to_plan(stmt).await,
@@ -730,7 +746,7 @@ async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::cont
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
         crate::pattern::reworded(crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str))), sql)
     })?;
-    Ok((plan, state))
+    Ok(plan)
 }
 
 /// Where DataFusion's planner says `e` stood in the text it planned: the line and column (both from 1, the column in
