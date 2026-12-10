@@ -580,24 +580,52 @@ async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crat
         let open = crate::users::across(lake, other, name, scope).await.is_ok();
         out.push(listed(lakes(other, user, columns, false, scope, Some(name)).await?, name, &|_| open));
     }
+    // (a moment's tables and views as a read of them at it has them: the listing session registers each that was there then
+    // and that its reader may read, read at the moment (`query::session_reading`, `past::table`, a view's `view_at` plan),
+    // so each lists the columns that read gives; a column's own words (uuid, NOT NULL, an enum) kept where it was the same
+    // then. L1's review of #1550: a column added since is in neither)
+    let read = match moments.iter().any(|(n, _)| n != here) {
+        true => Some(crate::query::session_for(lake, "SELECT * FROM information_schema.tables", "", None, scope).await?),
+        false => None,
+    };
+    let same = |a: &DataType, b: &DataType| {
+        let plain = |t: &DataType| match t {
+            DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+            DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
+            t => t.clone(),
+        };
+        plain(a) == plain(b)
+    };
     for (name, m) in moments.iter().filter(|(n, _)| n != here) {
         let Ok(Some(of)) = crate::ddl::database(lake, &m.of).await else { continue };
         if !m.url.is_empty() && m.url != of.url {
             continue; // (another database attached under its name since: not the one it stood at, `query::session_reading`)
         }
-        let mut made = std::collections::HashSet::new(); // (the tables there at the moment: one made after isn't)
-        for (key, raw) in of.cat.scan_raw("t/", "t0").await? {
-            if crate::past::there(&*of.cat.parsed(&key, &raw)?, m.when) {
-                made.insert(key[2..].to_string());
-            }
-        }
+        let Some(then) = read.as_ref().and_then(|c| c.catalog(name)) else { continue };
         let attached = (m.of != home).then_some(m.of.as_str());
-        let open = match attached {
-            Some(a) => crate::users::across(lake, &of, a, scope).await.is_ok(),
-            None => true,
-        };
-        let kept = |r: &Rel| open && (r.kind == 'v' || made.contains(&crate::text::join(&r.schema, &r.name)));
-        out.push(listed(lakes(&of, user, columns, false, scope, attached).await?, name, &kept));
+        let mut l = lakes(&of, user, columns, false, scope, attached).await?;
+        let mut rels = vec![];
+        for mut r in std::mem::take(&mut l.rels) {
+            let Some(provider) = (match then.schema(&r.schema) {
+                Some(s) => s.table(&r.name).await?,
+                None => None,
+            }) else {
+                continue; // (not there then, or not its reader's)
+            };
+            let fields = provider.schema();
+            let columns = fields.fields().iter().map(|f| match r.columns.iter().find(|c| c.0 == *f.name() && same(&c.1, f.data_type())) {
+                Some(c) => c.clone(),
+                None => {
+                    r.typed.remove(f.name()); // (its type then, not the one it has now)
+                    (f.name().clone(), f.data_type().clone(), !f.is_nullable(), None)
+                }
+            }).collect::<Vec<_>>();
+            r.columns = columns;
+            r.key.retain(|k| r.columns.iter().any(|c| c.0 == *k));
+            rels.push(r);
+        }
+        l.rels = rels;
+        out.push(listed(l, name, &|_| true));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
