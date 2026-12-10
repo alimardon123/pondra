@@ -1487,6 +1487,13 @@ mod tests {
             assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
             let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
             assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
+            let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
+            let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
+            crate::write::on_node(app, crate::write::parse(&text).expect("a statement"), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let again = both("SELECT routine_schema, routine_name, routine_type, data_type, function_type, is_deterministic FROM information_schema.routines").await;
+            assert_eq!(again.len(), routines.len() + 1, "the same listing, and thrice");
+            assert!(again.contains(&["public", "thrice", "FUNCTION", "bigint", "SCALAR", "NO"].map(String::from).to_vec()), "a function made after the built-ins were kept");
         })
         .await;
     }

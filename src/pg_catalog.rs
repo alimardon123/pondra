@@ -291,17 +291,48 @@ struct Lakes {
     members: Vec<Member>, // the users and roles the caller may see (`pg_roles`, `pg_auth_members`, the grants)
     code: bool, // (the caller may see code: a routine's body, `Scope::shows_code`)
     others: Vec<Other>, // (the other databases the session reads by name, for information_schema: `others`)
-    functions: Functions, // (the session's other functions, for `routines` and `parameters`: `functions`)
+    functions: Arc<Functions>, // (the session's other functions, for `routines` and `parameters`: `functions`)
 }
 
 /// The session's functions that aren't the lake's own (DataFusion's, Pondra's, Spark's, a Flight one), as DataFusion's own
 /// `information_schema.routines` and `parameters` list them: one row a return type, and a signature's arguments by `rid`.
 /// `information_schema` lists them under `pg_catalog`, as Postgres lists its built-ins, beside the lake's own (`Lakes::routines`):
-/// one listing for both doors and `SHOW FUNCTIONS` (step 8 R). Read only for a statement that names one of the two.
+/// one listing for both doors and `SHOW FUNCTIONS` (step 8 R). Read only for a statement that names one of the two, and
+/// kept for the lake (`Listed`).
 #[derive(Default)]
-struct Functions {
+pub struct Functions {
     routines: Vec<RecordBatch>,
     parameters: Vec<RecordBatch>,
+}
+
+/// The session's functions as `functions` read them, kept for the lake with the names they were read from (`names`): read
+/// again only when a session's functions differ (a Python function made or dropped, a session that registered fewer
+/// sets), so a statement naming `routines` or `parameters` doesn't run DataFusion's two listings each time (they cost
+/// 7-11 ms a statement). The lake's, not a static: what a build registers is the same for every lake, but a lake's Python
+/// functions are its own.
+#[derive(Default)]
+pub struct Listed(std::sync::Mutex<Option<(u64, Arc<Functions>)>>);
+
+impl crate::lake_state::LakeState for Listed {
+    const NAME: &'static str = "functions listed";
+    const ABOUT: &'static str = "the sessions' functions as DataFusion's information_schema lists them, with the names they were listed from";
+    fn make() -> Self {
+        Listed::default()
+    }
+}
+
+/// A session's functions' names, as one number (`Listed`): the same names, the same number, in any order.
+fn names(ctx: &SessionContext) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let state = ctx.state_ref();
+    let state = state.read();
+    let one = |kind: u8, name: &String| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (kind, name).hash(&mut h);
+        h.finish()
+    };
+    let all = state.scalar_functions().keys().map(|n| one(0, n)).chain(state.aggregate_functions().keys().map(|n| one(1, n)));
+    all.chain(state.window_functions().keys().map(|n| one(2, n))).chain(state.table_functions().keys().map(|n| one(3, n))).fold(0, u64::wrapping_add)
 }
 
 /// Another database a session reads by name: a lake attached, one attached as it was at a moment (`ATTACH … AT`), a
@@ -649,7 +680,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake), members, code: scope.shows_code(), others: vec![], functions: Functions::default() })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake), members, code: scope.shows_code(), others: vec![], functions: Arc::default() })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -1864,7 +1895,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         l.others = others(lake, &l.database, user, columns, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     if words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t)) {
-        l.functions = functions(ctx).await?;
+        l.functions = functions(ctx, lake).await?;
         crate::query::mark("catalog's functions listed");
     }
     let l = Arc::new(l);
@@ -1888,12 +1919,20 @@ const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information
 
 /// The session's functions as DataFusion's own `information_schema` lists them (`Functions`): the statement's session
 /// registered every one (`engine::Calls::every`: it names `information_schema`).
-async fn functions(ctx: &SessionContext) -> Result<Functions> {
+async fn functions(ctx: &SessionContext, lake: &Lake) -> Result<Arc<Functions>> {
+    let (names, kept) = (names(ctx), lake.state::<Listed>()?);
+    if let Some((at, listed)) = &*kept.0.lock().unwrap() {
+        if *at == names {
+            return Ok(listed.clone());
+        }
+    }
     let read = |sql: &'static str| async move { crate::engine::collect(crate::engine::sql(ctx, sql).await?).await };
-    Ok(Functions {
+    let listed = Arc::new(Functions {
         routines: read("SELECT routine_name, is_deterministic, data_type, function_type, description, syntax_example FROM information_schema.routines").await?,
         parameters: read("SELECT specific_name, ordinal_position, parameter_mode, parameter_name, data_type, parameter_default, is_variadic, rid FROM information_schema.parameters").await?,
-    })
+    });
+    *kept.0.lock().unwrap() = Some((names, listed.clone()));
+    Ok(listed)
 }
 
 /// The tables of `information_schema` that list the other databases a session reads by name too (`Other`): what names them.
@@ -1978,7 +2017,7 @@ fn regproc(e: &ast::Expr) -> bool {
 
 fn boolean(e: &ast::Expr) -> bool {
     static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Functions::default() };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Arc::default() };
         tables(&empty, &|_| true).unwrap_or_default().iter().flat_map(|(_, t)| datafusion::datasource::TableProvider::schema(t.as_ref()).fields().iter().filter(|f| *f.data_type() == DataType::Boolean).map(|f| f.name().clone()).collect::<Vec<_>>()).collect()
     });
     let name = match e {
@@ -2606,7 +2645,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![], functions: Functions::default(),
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(),
         }
     }
 
