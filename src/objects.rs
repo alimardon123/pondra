@@ -623,10 +623,6 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     }
     with.extend(v.rerun.as_ref().and_then(|r| r.versions.as_ref()).map(|vs| vs.with()).unwrap_or_default()); // (scd = 2 or 0 from commits, M10b)
     with.extend(newest.map(|n| n.with()).unwrap_or_default());
-    if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
-        // (chosen, it is chosen again from the query; asked for, it is asked for again)
-        with.push(format!("refresh = '{}'", if b.full.is_some() { "full" } else { "by key" }));
-    }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
     let moves = v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)).map(|w| format!(" {w}")).unwrap_or_default(); // (SCHEDULE or AFTER: M17; an older lag as its schedule)
     let query = crate::authored::Authored::of(&v.authored, query).map_or_else(|| crate::views::shown(query), str::to_string); // (as written: `authored.rs`)

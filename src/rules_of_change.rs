@@ -403,7 +403,7 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
 }
 
 /// Each node of a view's plan with its kind's rule (no way chosen, so no first rows: `topped`), as `how` says them: a view
-/// whose refresh is asked (`refresh = 'full'` or `'by key'`) runs as asked, whatever its way (`views::made`).
+/// kept from each change that moves at ticks (`SCHEDULE`, `AFTER`) runs by key or whole, whatever its way (`views::made`).
 pub fn said(plan: &LogicalPlan, source: &str) -> Vec<String> {
     walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().map(Node::said).collect()
 }

@@ -116,8 +116,7 @@ home      2      1.5
 Such a view is current a moment after the commit, not in it: read the table when you need the
 answer as of your own write, or run `REFRESH MATERIALIZED VIEW reach` first, which works the view
 out now and answers once it has. `SCHEDULE '1 minute'` before `AS` works it out at most once a
-minute ([when it moves](#when-it-moves); `REFRESH` still runs it at once), and `WITH (refresh = 'by key')` keeps a grouped view this way if it reads one table, with no join or
-subquery, and selects the columns it groups by.
+minute ([when it moves](#when-it-moves); `REFRESH` still runs it at once). A schedule keeps a grouped view of sums and counts this way too, if it reads one table, with no join or subquery, and selects the columns it groups by.
 
 A view kept by key replaces its rows as it works their groups out again, and so does a view that
 follows it row by row. A view of either takes those rows back: one row by row, a `GROUP BY` of sums
@@ -193,8 +192,10 @@ ann   cart      3
 
 A row that comes out the same stays as it is, so the view's [change feed](/pondra/guides/change-rows/)
 shows only what moved. `pondra.flows` says how each view is kept (`refresh`: `incremental`,
-`by key` or `full`), why (`reason`), and which tables it follows. `WITH (refresh = 'full')` runs any
-view this way; `WITH (refresh = 'incremental')` refuses a view the rows alone can't keep.
+`by key` or `full`), why (`reason`), and which tables it follows. Pondra picks the way from the query, and
+[`EXPLAIN CREATE MATERIALIZED VIEW`](#see-how-it-would-be-kept) says which before the view is made.
+`WITH (refresh = '…')`, which asked for one, is retired and refused (`0A000`); a view made with it keeps its way, and
+`SHOW CREATE` gives it without the option.
 
 <Aside type="caution">
 A view kept from each write's rows, not run again, can't take a row back if it is a window, session

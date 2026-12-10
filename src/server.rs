@@ -533,7 +533,7 @@ async fn create_task(State(app): State<App>, Path(name): Path<String>, who: Opti
 
 /// `POST /views/{name}` with the view's SQL, e.g. `SELECT user, sum(amount) AS total, count(*) AS n
 /// FROM events GROUP BY user`: `CREATE MATERIALIZED VIEW … WITH (…)` in SQL, its options in the query
-/// string (`?refresh=full&lag=1%20minute`). A query that ends EMIT FINAL writes each group once, when
+/// string (`?schedule=1%20minute`). A query that ends EMIT FINAL writes each group once, when
 /// it's over (`?lateness=10%20seconds`); the older window and session options are refused as SQL's are.
 async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
     Ok(Json(crate::writer::define_view(&app, name, options, sql, &signed_of(who)).await?))
