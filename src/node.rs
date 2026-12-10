@@ -6869,7 +6869,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
-            for sql in ["CREATE TABLE hidden_hr (ssn VARCHAR)", "ALTER TABLE hidden_hr ALTER COLUMN ssn SET TAG pii = 'ssn'", "CREATE TABLE t (c VARCHAR)"] {
+            for sql in ["CREATE TABLE hidden_hr (ssn VARCHAR)", "INSERT INTO hidden_hr VALUES ('123')", "ALTER TABLE hidden_hr ALTER COLUMN ssn SET TAG pii = 'ssn'", "CREATE TABLE t (c VARCHAR)"] {
                 Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             // (ann may write t, and may not read hidden_hr)
