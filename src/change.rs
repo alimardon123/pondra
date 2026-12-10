@@ -1562,7 +1562,7 @@ fn mark_deleted(b: &RecordBatch) -> Result<RecordBatch> {
 /// (`old`, its keys' rows as the table held them): the batch's rows the table keeps, one per key as `query::latest_sql` reads it
 /// (its last, or by `order`, its greatest order_by, the last among ties), its delete markers none; and the found rows those
 /// replace. A key whose found row is newer by `order` (an event that came late) is in neither: the table keeps that row.
-fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
+pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
     use datafusion::arrow::array::{make_comparator, Array, AsArray};
     use datafusion::arrow::compute::SortOptions;
     use std::cmp::Ordering;

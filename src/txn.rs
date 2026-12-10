@@ -853,6 +853,80 @@ pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows
     })
 }
 
+/// What a batch's keys found before its leader's lock (`found_before`): `replaced_by` as of commit `at`, with its table's entry's
+/// `marks` and key then. `replaced_since` brings it up to the lock's commit from the log alone.
+pub(crate) struct Found {
+    at: u64,
+    marks: Option<String>,
+    key: Vec<String>,
+    rows: Vec<RecordBatch>,
+}
+
+/// The rows `rows`' keys find in `table` now, looked up before the leader's lock (`constraints::queue`, `leader`), while the
+/// batches ahead of it commit: the lock then reads only the log since (`replaced_since`), so a keyed table's loaders don't wait
+/// one after another on their lookups. None for a table no view takes rows back from (`TableMeta::taken_back`), and when the
+/// lookup fails: the lock's own lookup answers then.
+pub(crate) async fn found_before(lake: &Lake, table: &str, rows: &RecordBatch) -> Option<Found> {
+    if rows.num_rows() == 0 {
+        return None;
+    }
+    let meta = lake.cat.meta(&table_key(table)).await.ok()??;
+    if !meta.taken_back || meta.key.is_empty() {
+        return None;
+    }
+    let meta = meta.logical_ref();
+    let at = lake.visible();
+    let found = replaced_by(lake, table, &meta, rows, at).await.ok()?;
+    Some(Found { at, marks: meta.marks.clone(), key: meta.key.clone(), rows: found })
+}
+
+/// `replaced_by` now (under the leader's lock), from what the keys found before it (`found`): those rows, with what the log
+/// committed since for the keys (each segment's rows as a read derives them, `row_stamps::derive`) taken over them as the table
+/// keeps a key's row (`change::kept_and_replaced`: the last, or by `order_by` the greatest, a delete marker none). The whole
+/// lookup again when nothing was found before, or the table changed under it: rows past `at` tiered into files (they left the
+/// log; tiering up to `at` moves only rows the lookup read), another table under its name, another key, or renamed columns
+/// (the log keeps stored names).
+pub(crate) async fn replaced_since(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, found: Option<Found>) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::compute::{concat_batches, filter_record_batch};
+    let now = lake.visible();
+    let Some(f) = found.filter(|f| meta.tiered <= f.at && f.marks == meta.marks && f.key == meta.key && !meta.mapped()) else {
+        return replaced_by(lake, table, meta, rows, now).await;
+    };
+    if f.at >= now {
+        return Ok(f.rows);
+    }
+    let target = row_schema(meta)?;
+    let marked: datafusion::arrow::datatypes::SchemaRef = Arc::new(Schema::new([target.fields().to_vec(), vec![Arc::new(datafusion::arrow::datatypes::Field::new("_deleted", DataType::Boolean, true))]].concat()));
+    let keys: HashSet<String> = key_texts(rows, &meta.key)?.into_iter().collect();
+    let stored = stored_as(lake, table);
+    let mut since = vec![];
+    for (n, seg) in lake.segments_after(f.at).await?.into_iter().filter(|(n, _)| *n <= now) {
+        let mut pos = 0;
+        for b in lake.segment_rows(n, &seg, stored.as_deref().unwrap_or(table)).await?.iter() {
+            let ours = BooleanArray::from(key_texts(b, &meta.key)?.iter().map(|k| Some(keys.contains(k))).collect::<Vec<_>>());
+            let b_ours = filter_record_batch(&crate::row_stamps::derive(b, n, pos, seg.ts_ms)?, &ours)?;
+            pos += b.num_rows() as u64;
+            if b_ours.num_rows() > 0 {
+                since.push(crate::query::conform(&b_ours, &marked)?);
+            }
+        }
+    }
+    if since.is_empty() {
+        return Ok(f.rows);
+    }
+    let since = concat_batches(&marked, &since)?;
+    let before = concat_batches(&target, &f.rows.iter().map(|b| crate::query::conform(b, &target)).collect::<Result<Vec<_>>>()?)?;
+    // (a key's row found before stands unless the log since has rows of the key: then the one the table keeps of them all)
+    let touched: HashSet<String> = key_texts(&since, &meta.key)?.into_iter().collect();
+    let hit = key_texts(&before, &meta.key)?.iter().map(|k| touched.contains(k)).collect::<Vec<_>>();
+    let pick = |want: bool| BooleanArray::from(hit.iter().map(|h| Some(*h == want)).collect::<Vec<_>>());
+    let (stands, over) = (filter_record_batch(&before, &pick(false))?, filter_record_batch(&before, &pick(true))?);
+    let (kept, back) = crate::change::kept_and_replaced(meta, &since, Some(&over))?;
+    let gone: HashSet<String> = back.as_ref().map(|b| key_texts(b, &meta.key)).transpose()?.unwrap_or_default().into_iter().collect();
+    let still = BooleanArray::from(key_texts(&over, &meta.key)?.iter().map(|k| Some(!gone.contains(k))).collect::<Vec<_>>());
+    Ok(vec![stands, filter_record_batch(&over, &still)?, crate::query::conform(&kept, &target)?].into_iter().filter(|b| b.num_rows() > 0).collect())
+}
+
 /// The most keys `replaced_by` reads as one `IN` filter: a list that long is still one hash set in the plan.
 const IN_KEYS: usize = 10_000;
 
