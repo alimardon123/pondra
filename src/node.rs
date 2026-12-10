@@ -1330,7 +1330,10 @@ mod tests {
             let page = crate::answer::typed(&rows[..], 1, &|_| None).map(|b| names(&serde_json::from_slice(&b).unwrap(), "sql")).unwrap();
             assert_eq!(page, want, "a page written from the kept rows");
             let plain = crate::statement::whole(Some(asked(crate::statement::How::NONE, crate::answer::Takes::Rows).await)).await.unwrap().rows;
-            assert!(plain[0].schema().fields().iter().all(|f| crate::column_types::of(f).is_none()), "rows no header names: not traced");
+            // (rows no header names aren't traced: a plain column keeps the scan's own mark, `TableMeta::read_schema`, and only
+            // the trace marks a cast to uuid)
+            let marks: Vec<(String, Option<&str>)> = plain[0].schema().fields().iter().map(|f| (f.name().clone(), crate::column_types::of(f).map(|t| t.name))).collect();
+            assert_eq!(marks.iter().map(|(_, t)| t.unwrap_or("")).collect::<Vec<_>>(), ["uuid", "json", "jsonb", "", "", "", "", ""], "rows no header names: not traced: {marks:?}");
             // (the Postgres door's own marks for the same text, `pg_types::columns`, name the same)
             let pg = crate::pg_types::typed(&plain[0].schema(), &crate::pg_types::columns(&app.lake, MARKED, scope).await);
             assert_eq!(pg.fields().iter().map(|f| crate::type_names::of_field(f)).collect::<Vec<_>>(), want, "as the Postgres door marks them");
