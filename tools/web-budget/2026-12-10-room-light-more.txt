@@ -1,0 +1,8 @@
++110_000
+
+Room above main again, on the owner's go-ahead in the thread (12-10 23:44 UTC, his tap on #1600's card; the standing yes
+of 12-07 21:41 UTC covers feature PRs that fit the wasm gate). Measured on CI at brotli 11 as web_check.mjs runs it:
+main's module at 00e8d2e4 (run 48646726299) is 69,018,368 wasm bytes and 11,197,632 B brotli, 64,940 B under the line
+of 11,262,572. #1600 (light plans follow-up: own aggregates behind window functions, functions whose output grows with
+an argument) on that main (run 48657791024) is 11,262,691 B for 1,303 more wasm bytes (69,019,671 B, under the wasm line
+of 69,280,512): the brotli moved by layout, not size. +110,000 puts the line 109,881 B above #1600's module.
