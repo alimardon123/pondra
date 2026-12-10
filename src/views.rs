@@ -3785,7 +3785,6 @@ mod tests {
     /// types in the same order, so the two can't drift.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_history_views_listing_is_what_it_reads() -> Result<()> {
-        use datafusion::arrow::datatypes::DataType;
         let lake = Lake::open(&format!("memory://history-listed-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         crate::write::create_table(&lake, "changes_in", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["op", "Utf8"], ["at", "Int64"]]}"#).await?;
         let made = "CREATE MATERIALIZED VIEW people (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in";
@@ -3793,9 +3792,10 @@ mod tests {
         crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
         let meta = lake.cat.meta(&table_key("people")).await?.expect("people's entry");
         assert!(meta.history.is_some(), "a history view");
-        let listed: Vec<(String, DataType)> = meta.as_read().list().columns.iter().map(|c| (c.name.clone(), crate::answer::dtype(&c.dtype).unwrap())).collect();
+        // (each type by its one name, as a listing names it: a scan reads text as Utf8View, which is text too)
+        let listed: Vec<(String, String)> = meta.as_read().list().columns.iter().map(|c| (c.name.clone(), crate::type_names::named(&c.dtype))).collect();
         let ctx = session_for(&lake, "SELECT * FROM people", "", None, &crate::rights::Scope::everything()).await?;
-        let read: Vec<(String, DataType)> = ctx.table("people").await?.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
+        let read: Vec<(String, String)> = ctx.table("people").await?.schema().fields().iter().map(|f| (f.name().clone(), crate::type_names::name(f.data_type()))).collect();
         assert_eq!(listed, read, "listed as it is read");
         let names: Vec<&str> = read.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(names, ["id", "name", "op", "at", crate::versions::START, crate::versions::END], "no {DELETE}");
