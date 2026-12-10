@@ -1526,6 +1526,21 @@ mod tests {
                 assert_eq!(rows("SELECT k, n, nv, s FROM nulls ORDER BY k".into()).await, rows(format!("{nulls} ORDER BY k")).await, "the sums of NULLs, after {sql}");
             }
             assert!(lake.cat.meta(&crate::store::table_key("nulls")).await.unwrap().unwrap().null_sums);
+            // (a sum of a column its table declares NOT NULL never reads NULL for a group with rows: it subtracts a change, also
+            // through a filter and an expression of it, and the groups that lose every row go)
+            run("CREATE TABLE p (id BIGINT, k VARCHAR, amount BIGINT NOT NULL, maybe BIGINT)".into()).await;
+            let sums = "SELECT k, count(*) AS n, sum(amount) AS s, sum(amount * 2) AS d FROM p WHERE id > 0 GROUP BY k";
+            run(format!("CREATE MATERIALIZED VIEW sums AS {sums}")).await;
+            run("CREATE MATERIALIZED VIEW maybes AS SELECT k, sum(maybe) AS s FROM p GROUP BY k".into()).await;
+            for sql in ["INSERT INTO p VALUES (1, 'a', 5, 1), (2, 'a', 9, NULL), (3, 'b', 4, 2)", "UPDATE p SET amount = 1 WHERE id = 2", "tier", "DELETE FROM p WHERE k = 'b'", "DELETE FROM p WHERE id = 1"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                assert_eq!(rows("SELECT k, n, s, d FROM sums ORDER BY k".into()).await, rows(format!("{sums} ORDER BY k")).await, "the sums of a NOT NULL column, after {sql}");
+            }
+            let (sums, maybes) = (lake.cat.meta(&crate::store::table_key("sums")).await.unwrap().unwrap(), lake.cat.meta(&crate::store::table_key("maybes")).await.unwrap().unwrap());
+            assert!(!sums.null_sums && maybes.null_sums, "NOT NULL: {}, nullable: {}", sums.null_sums, maybes.null_sums);
             let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
             assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
             // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)
