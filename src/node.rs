@@ -1464,6 +1464,82 @@ mod tests {
         .await;
     }
 
+    /// Step 8 R: every function a statement may call, the lake's own and the session's others, comes from one listing at both
+    /// doors. The SQL door's `information_schema.routines` and `parameters` are the Postgres door's; every name DataFusion's
+    /// own listing has is still listed (under `pg_catalog`, by Postgres's type names); the lake's SQL function, table macro
+    /// and procedure are listed at the SQL door too; and `SHOW FUNCTIONS` reads the one listing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routines_of_both_doors() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let scope = &node.scope;
+            for sql in ["CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2", "CREATE MACRO tm(n) AS TABLE SELECT n AS x", "CREATE PROCEDURE noop() AS BEGIN SELECT 1; END"] {
+                let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
+                crate::write::on_node(&app, crate::write::parse(&text).expect("a statement"), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let rows = |b: anyhow::Result<Vec<datafusion::arrow::array::RecordBatch>>| -> std::collections::BTreeSet<Vec<String>> {
+                let b = b.unwrap_or_else(|e| panic!("{e:#}"));
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap()).collect())).collect()
+            };
+            let app = &app;
+            let rows = &rows;
+            let datafusion = |sql: &'static str| async move { crate::engine::collect(crate::engine::sql(&crate::query::session_for(&app.lake, sql, "", None, scope).await?, sql).await?).await };
+            let both = |sql: &'static str| async move {
+                let (door, pg) = (rows(app.query(sql, Some("0"), scope).await), rows(crate::pg_catalog::over_http(&app.lake, sql, scope).await));
+                assert_eq!(door, pg, "{sql}: the SQL door's is the Postgres door's");
+                door
+            };
+            let routines = both("SELECT routine_schema, routine_name, routine_type, data_type, function_type, is_deterministic FROM information_schema.routines").await;
+            let parameters = both("SELECT specific_schema, specific_name, ordinal_position, parameter_mode, is_result, parameter_name, data_type, rid FROM information_schema.parameters").await;
+            // (none lost: every name DataFusion's own listing has)
+            let theirs = rows(datafusion("SELECT DISTINCT routine_name FROM information_schema.routines").await);
+            let ours: std::collections::BTreeSet<&String> = routines.iter().map(|r| &r[1]).collect();
+            let lost: Vec<&Vec<String>> = theirs.iter().filter(|r| !ours.contains(&r[0])).collect();
+            assert!(lost.is_empty(), "names DataFusion lists and the one listing doesn't: {lost:?}");
+            assert!(theirs.len() > 300, "the session's every function: {}", theirs.len());
+            let has = |r: &[&str]| routines.contains(&r.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            assert!(has(&["public", "twice", "FUNCTION", "bigint", "SCALAR", "NO"]), "the lake's SQL function, at the SQL door too");
+            assert!(has(&["public", "tm", "FUNCTION", "record", "TABLE", "NO"]), "its table macro");
+            assert!(has(&["public", "noop", "PROCEDURE", "", "", "NO"]), "its procedure");
+            let builtin = |name: &str| routines.iter().filter(|r| r[0] == "pg_catalog" && r[1] == name).cloned().collect::<Vec<_>>();
+            eprintln!("ROUTINES character_length {:?} abs {:?} upper {:?} array_agg {:?}", builtin("character_length"), builtin("abs"), builtin("upper"), builtin("array_agg"));
+            assert!(builtin("character_length").iter().any(|r| r[2] == "FUNCTION" && r[4] == "SCALAR"), "a built-in: {:?}", builtin("character_length"));
+            assert_eq!(builtin("upper").iter().map(|r| r[3].as_str()).collect::<Vec<_>>(), ["text"], "DataFusion's String: text");
+            for t in ["integer", "bigint", "text", "boolean", "double precision", "numeric", "date", "timestamp without time zone", "timestamp with time zone", "interval", "ARRAY"] {
+                assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[3] == t), "a built-in returning {t}, by Postgres's name");
+            }
+            for (name, kind) in [("sum", "AGGREGATE"), ("row_number", "WINDOW"), ("generate_series", "TABLE")] {
+                assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[1] == name && r[4] == kind), "{name}: {kind}");
+            }
+            // (Postgres's type names, not Arrow's or DataFusion's: lowercase words, or ARRAY)
+            let said: std::collections::BTreeSet<&String> = routines.iter().map(|r| &r[3]).chain(parameters.iter().map(|r| &r[6])).filter(|t| !t.is_empty()).collect();
+            eprintln!("ROUTINES types {said:?}");
+            let odd: Vec<&&String> = said.iter().filter(|t| t.as_str() != "ARRAY" && t.chars().any(|c| c.is_ascii_uppercase())).collect();
+            assert!(odd.is_empty(), "types not by Postgres's names: {odd:?}");
+            let twice: Vec<&Vec<String>> = parameters.iter().filter(|r| r[1].starts_with("twice_")).collect();
+            assert_eq!(twice.iter().map(|r| r[2..].join(" ")).collect::<Vec<_>>(), ["1 IN NO x bigint 0", "1 OUT YES  bigint 0"], "its argument, then its result");
+            // (SHOW FUNCTIONS: every name DataFusion's own lists, and the lake's functions; not its procedure)
+            let shown_by = |sql: &'static str| async move { rows(app.query(&crate::routines::show(sql).expect("the front's"), Some("0"), scope).await) }; // (a door's front says it so: `host::own`)
+            let shown = shown_by("SHOW FUNCTIONS").await;
+            let shown_names: std::collections::BTreeSet<&String> = shown.iter().map(|r| &r[0]).collect();
+            let before = rows(datafusion("SHOW FUNCTIONS").await);
+            let lost: Vec<&String> = before.iter().map(|r| &r[0]).filter(|n| !shown_names.contains(n)).collect();
+            assert!(lost.is_empty(), "SHOW FUNCTIONS no longer names {lost:?}");
+            assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
+            let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
+            assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
+            let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
+            let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
+            crate::write::on_node(app, crate::write::parse(&text).expect("a statement"), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let again = both("SELECT routine_schema, routine_name, routine_type, data_type, function_type, is_deterministic FROM information_schema.routines").await;
+            assert_eq!(again.len(), routines.len() + 1, "the same listing, and thrice");
+            assert!(again.contains(&["public", "thrice", "FUNCTION", "bigint", "SCALAR", "NO"].map(String::from).to_vec()), "a function made after the built-ins were kept");
+        })
+        .await;
+    }
+
     /// A caller granted some of a table's columns (L1's check on D2b): `pondra.parts`, `information_schema.columns` (the SQL
     /// door's is the Postgres door's) and SHOW ALL TABLES name those columns alone, placed 1, 2, … among them, and name neither
     /// the column it may not read nor a table it has no grant on.
