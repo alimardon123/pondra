@@ -2049,9 +2049,6 @@ pub(crate) async fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, w
     }
 }
 
-/// How far back `pondra.flows.why` looks for a view's newest run: a day (in microseconds).
-const WHY_US: u64 = 86_400_000_000;
-
 /// `session_for`, every table and view read and their names matched against the text's words when `scan` (as every
 /// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`).
 async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
@@ -2432,18 +2429,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
                 Some(meta) => ctx.read_table(table_view(lake, &ctx, crate::views::EXPECTED, &meta, false, upto, scope).await?)?.collect().await?,
                 None => vec![],
             };
-            // (each kept-by-key view's newest run's why in the last day: `pondra.flows.why`, read here since only `pondra.flows`
-            // shows it. A day's runs, not the log's 30 days: a view's runs fold into a row a minute, and the log's files are
-            // pruned by `ended`)
-            let whys = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
-                Some(meta) if text.to_lowercase().contains("pondra.flows") => {
-                    let since = datafusion::scalar::ScalarValue::TimestampMicrosecond(Some(crate::clock::wall_us().saturating_sub(WHY_US) as i64), Some("UTC".into()));
-                    let recent = col("kind").eq(lit("view.rerun")).and(col("why").is_not_null()).and(col("ended").gt_eq(lit(since)));
-                    ctx.read_table(table_view(lake, &ctx, crate::runs::TABLE, &meta, false, upto, scope).await?)?.filter(recent)?.select_columns(&["routine", "why", "ended"])?.collect().await?
-                }
-                _ => vec![],
-            };
-            for (name, table) in crate::views::system(lake, counts, whys, upto, scope).await? {
+            for (name, table) in crate::views::system(lake, counts, upto, scope).await? {
                 system.register_table(name.into(), table)?;
             }
         }

@@ -19128,7 +19128,7 @@ def flows():
         and "aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again" in how.get("tallies_mid", []) \
         and any(n.startswith("limit: first rows, ") for n in how.get("tallies_top", []))
     # (G1f: pondra.flows' why, the pick of a view's newest run: tallies_mid is kept by key, so a row into tallies runs it; silver
-    # runs row by row, none. A commit's runs fold into their minute's row, written once the minute is over: read at the end)
+    # runs row by row, none. Read at the end, from both nodes: the node that paces the views' runs says it, as `error`)
     q("INSERT INTO tallies VALUES (5, 9)")
     # Changes of orders flow down the flow, in the same commit.
     q("UPDATE orders SET amount = amount + 7 WHERE id % 10 = 0")
@@ -19183,8 +19183,13 @@ def flows():
         time.sleep(0.3)
     checks["a kept plan keeps no write's count: a task counting each write's new rows adds up to every row"] = until(lambda: q("SELECT sum(n) AS n FROM counted")[0].get("n"), 15, secs=20) == 15
     checks["…nor its time: now() in a view differs from write to write"] = q("SELECT count(DISTINCT seen) AS t FROM stamped")[0]["t"] > 1
-    why_of = lambda: {r["name"]: r.get("why") for r in q("SELECT name, why FROM pondra.flows")}  # (JSON leaves out NULLs)
-    until(lambda: bool(why_of().get("tallies_mid")), True, secs=75)
+    def why_of():
+        seen = {}
+        for port in ports:
+            for r in q("SELECT name, why FROM pondra.flows", port):
+                seen[r["name"]] = seen.get(r["name"]) or r.get("why")  # (JSON leaves out NULLs)
+        return seen
+    until(lambda: bool(why_of().get("tallies_mid")), True, secs=30)
     why = why_of()
     checks["pondra.flows' why: a view kept by key says its newest run's pick (tallies_mid), a view with no run of that kind none (silver)"] = bool(why.get("tallies_mid")) and why.get("silver") is None
     info = {"sent": sent_all, "refused": (refused or "")[:200], "said": {k: (v or "")[:160] for k, v in say.items()}, "made": made, "expectations": ex,

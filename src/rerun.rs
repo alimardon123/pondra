@@ -901,6 +901,8 @@ struct Pace {
     asked: Vec<Asked>,
     /// The tick (ms), or run of the graph it follows, it last moved for (`Moves`; 0: none here yet).
     tick: u64,
+    /// Its newest run's pick here, as `to_run` said it (`pondra.flows.why`; the run log keeps each run's).
+    why: Option<String>,
 }
 
 /// How an asked run went, for its `REFRESH`.
@@ -1025,6 +1027,13 @@ pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
     lake.state::<Kept>().ok()?.pace.failing(view, of)
 }
 
+/// Why `view`'s newest run here went its way (`to_run`'s pick: by key and which keys, whole, a span…), as `pondra.flows`
+/// says it: kept by the node that paces its runs, as `failing` is, so none on another node, or before its first run since
+/// this one started. `pondra.runs` keeps every run's. `of`: the view's `identity`.
+pub fn why(lake: &Lake, view: &str, of: &str) -> Option<String> {
+    lake.state::<Kept>().ok()?.pace.with(view, |runs| (runs.of() == of).then(|| runs.own.why.clone()).flatten()).flatten()
+}
+
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
 /// its own on the queries' runtime (a run that reads many rows never holds up the others, the
 /// leader's other work, or appends and commits), or on a member of the cluster (`run`). A run is no
@@ -1061,7 +1070,14 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         let how = crate::runs::Started { by: Some(by), ..crate::runs::Started::of("view.rerun") };
         let (app, seq) = (app.clone(), seq.clone());
         lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
-            let r = crate::runs::recorded_why(&app, how, &name, &producer(&name), crate::views::bounded(run(&app, &seq, &name, &v, &turn))).await;
+            let ran = async {
+                let out = crate::views::bounded(run(&app, &seq, &name, &v, &turn)).await;
+                if let Ok((_, Some(why))) = &out {
+                    turn.job.with(|runs| runs.own.why = Some(why.clone())); // (`pondra.flows.why`: `why`)
+                }
+                out
+            };
+            let r = crate::runs::recorded_why(&app, how, &name, &producer(&name), ran).await;
             turn.ended(&r);
         });
     }
