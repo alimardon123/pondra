@@ -2549,6 +2549,10 @@ impl OptimizerRule for NullsDropped {
     }
 
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        // (`dropped` changes only an outer join's type, and walks only inputs: a plan with none is handed back unwalked)
+        if !plan.exists(|p| Ok(matches!(p, LogicalPlan::Join(j) if matches!(j.join_type, JoinType::Left | JoinType::Right | JoinType::Full))))? {
+            return Ok(Transformed::no(plan));
+        }
         dropped(plan, &HashSet::new())
     }
 }
