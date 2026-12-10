@@ -113,6 +113,13 @@ impl Host for Asking {
 
     async fn enum_labels(&self, name: &str) -> Option<Vec<String>> { crate::types::labels(&self.lake, name).await }
 
+    async fn declared(&self, name: &str) -> HashMap<String, String> {
+        match (self.sees())(name) {
+            true => crate::types::declared_of(&self.lake, name).await,
+            false => HashMap::new(), // (a name the asker may not read: its columns are told by no door)
+        }
+    }
+
     // (The one below wraps a free function for the same reason as `own`: its pass asks queries.)
     fn ask(&self, sql: &str) -> impl Future<Output = Result<datafusion::prelude::DataFrame>> + Send { ask_of(&self.lake, sql, &self.scope) }
 

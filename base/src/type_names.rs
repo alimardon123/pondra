@@ -213,6 +213,15 @@ pub fn name(t: &DataType) -> String {
 /// `name`; a text that isn't one stays as it is, so a name read twice reads the same.
 pub fn named(t: &str) -> String { crate::answer::dtype(t).map_or_else(|_| t.to_string(), |d| name(&d)) }
 
+/// A held type's one name (`Col::held`, as SHOW CREATE writes it: `varchar(3)`, `uuid`): `format_type`'s words, so
+/// `varchar(n)` is `character varying(n)`; the column types' own names (`uuid`, `json`, `jsonb`, `inet`, `file`) as they are.
+pub fn declared(held: &str) -> String {
+    match held.strip_prefix("varchar(").and_then(|n| n.strip_suffix(')')) {
+        Some(n) => format!("character varying({n})"),
+        None => held.to_lowercase(),
+    }
+}
+
 /// What lays the one names over DataFusion's tables of columns.
 #[derive(Debug)]
 pub struct SqlNames;
@@ -332,6 +341,14 @@ mod tests {
         assert_eq!(postgres.len(), 14);
         for n in postgres {
             assert_eq!(format_type(n.oid, -1).as_deref(), Some(n.name), "{}", n.name);
+        }
+    }
+
+    /// A held type is named by `format_type`'s words: `varchar(n)` as `character varying(n)`, the column types by their names.
+    #[test]
+    fn a_held_type_has_postgres_s_name() {
+        for (held, named) in [("varchar(3)", "character varying(3)"), ("uuid", "uuid"), ("json", "json"), ("jsonb", "jsonb"), ("inet", "inet"), ("file", "file")] {
+            assert_eq!(declared(held), named, "{held}");
         }
     }
 }
