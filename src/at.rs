@@ -1289,7 +1289,7 @@ mod tests {
         let mut stmts = crate::parsed::read(sql)?;
         let view = |name: &ast::ObjectName| -> Option<Arc<Definition>> { (text::object(name) == "sales").then(sales) };
         measures::rewrite_with(&mut stmts, &view, &|_: &str| false)?;
-        Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+        Ok(stmts.iter().map(crate::text::print).collect::<Vec<_>>().join("; ")) // (as the front prints a statement it runs)
     }
 
     async fn lake() -> SessionContext {
@@ -1564,16 +1564,17 @@ mod tests {
         assert!(shaped("SELECT region, sum(x) AS MEASURE r, r + CURRENT region AS MEASURE t FROM t").is_err(), "CURRENT outside AT in a measure");
     }
 
-    /// A quoted literal in a measure's query is the value it was written as, through the rewrite: `'a''''b'` answers `a''b`,
-    /// as the query written by hand does.
+    /// A quoted literal in a measure's query and in its AT is the value it was written as, through the rewrite: `'a''''b'`
+    /// answers `a''b`, and `length('a''''b') = 4` holds (were it `a'b`, the AT would take no row and answer NULL), as the
+    /// query written by hand does.
     #[tokio::test]
     async fn a_quoted_literal_in_a_measure_query_answers_as_written() {
         let ctx = lake().await;
-        let query = "SELECT 'a''''b' AS s, region, MEASURE(revenue) AT (ALL) AS t FROM sales GROUP BY region";
+        let query = "SELECT 'a''''b' AS s, region, MEASURE(revenue) AT (WHERE length('a''''b') = 4) AS t FROM sales GROUP BY region";
         let by_hand = "SELECT 'a''b' AS s, region, (SELECT sum(amount) FROM o) AS t FROM o GROUP BY region";
         let sql = rewritten(query).unwrap_or_else(|e| panic!("{query}: {e}"));
         let got = rows(&ctx, &sql).await;
-        assert!(!got.is_empty() && got.iter().all(|r| r.starts_with("a''b|")), "{query}\n  became {sql}\n  gave {got:?}");
+        assert!(!got.is_empty() && got.iter().all(|r| r.starts_with("|a''b|")), "{query}\n  became {sql}\n  gave {got:?}");
         assert_eq!(got, rows(&ctx, by_hand).await, "{query}\n  became {sql}");
     }
 }
