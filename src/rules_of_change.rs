@@ -565,10 +565,9 @@ pub fn again(source: &str, by: &str) -> String {
 /// NULL (M18d): each of its rows still holds exactly one source row.
 pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
     use datafusion::common::tree_node::TreeNode;
-    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
     let mut top = plan;
     while matches!(top, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)) {
-        if top.expressions().iter().any(subquery) {
+        if top.expressions().iter().any(holds_subquery) {
             return false;
         }
         top = top.inputs()[0];
@@ -577,23 +576,34 @@ pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
         LogicalPlan::Aggregate(a) => a.input.as_ref(),
         _ => top, // (a row view's: what an aggregate below would be is refused there)
     };
-    let below = input.exists(|p| {
-        let node = match p {
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
-            // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
-            LogicalPlan::Join(j) if crate::asof::marked(j) => false,
-            LogicalPlan::Join(j) => match j.join_type {
-                JoinType::Inner => true,
-                // (an outer join: its NULL-padded rows come and go with the other side's matches, `delta`; a row view's
-                // every row holds one source row, so never with its source on the side that comes out NULL)
-                JoinType::Left | JoinType::Right | JoinType::Full => rows_of.is_none_or(|s| !nulls(j, s)),
-                _ => false,
-            },
+    let below = input.exists(|p| Ok(!plain_join_node(p, rows_of)));
+    !top.expressions().iter().any(holds_subquery) && matches!(below, Ok(false))
+}
+
+/// A node a plain join's plan may hold (`plain_joins`; P3's `rerun::stacked` below its first join): a projection, filter,
+/// alias or scan, an inner join, or an outer join (a row view's, `rows_of`, never with its source on the side that comes
+/// out NULL), none of whose expressions holds a subquery.
+pub(crate) fn plain_join_node(p: &LogicalPlan, rows_of: Option<&str>) -> bool {
+    let node = match p {
+        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
+        // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
+        LogicalPlan::Join(j) if crate::asof::marked(j) => false,
+        LogicalPlan::Join(j) => match j.join_type {
+            JoinType::Inner => true,
+            // (an outer join: its NULL-padded rows come and go with the other side's matches, `delta`; a row view's
+            // every row holds one source row, so never with its source on the side that comes out NULL)
+            JoinType::Left | JoinType::Right | JoinType::Full => rows_of.is_none_or(|s| !nulls(j, s)),
             _ => false,
-        };
-        Ok(!node || p.expressions().iter().any(subquery))
-    });
-    !top.expressions().iter().any(subquery) && matches!(below, Ok(false))
+        },
+        _ => false,
+    };
+    node && !p.expressions().iter().any(holds_subquery)
+}
+
+/// Does `e` hold a subquery (scalar, EXISTS or IN)? Yes when it can't be walked.
+fn holds_subquery(e: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
 }
 
 /// The words of the first outer join of `plan` that gives rows without one of `table`'s (`table` on its side that comes
