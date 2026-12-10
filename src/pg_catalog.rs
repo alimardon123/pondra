@@ -129,7 +129,7 @@ fn spoken<'a>(sql: &'a str, schema: impl FnOnce() -> String) -> (std::borrow::Co
 /// Not while the session has temporary tables or views (`pg_temp`'s, made without a commit), nor for a statement that
 /// sizes tables by the log's rows (`n_live_tup`, `reltuples`, `pg_stat_…`: written with no new catalog version) or asks
 /// for the connection's own; nor for one that lists columns while a view reads files (`columns_from_files`).
-pub async fn rememberable(lake: &Lake, sql: &str) -> bool {
+async fn rememberable(lake: &Lake, sql: &str) -> bool {
     let (tables, views) = crate::temp::listed();
     let q = sql.to_lowercase();
     let columns = ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges", "pondra.parts"].iter().any(|w| q.contains(w));
@@ -138,7 +138,11 @@ pub async fn rememberable(lake: &Lake, sql: &str) -> bool {
 }
 
 /// Does `sql` read `pondra.parts`, every column of every lake attached too, as the catalog lists them (`rememberable`)?
-pub fn listed(sql: &str) -> bool { sql.to_lowercase().contains("pondra.parts") }
+fn listed(sql: &str) -> bool { crate::text::contains_ci(sql, "pondra.parts") }
+
+/// Does `sql` read a catalog, as the results cache asks (`App::remembers`): Postgres's, answered from its own (`asked`), and
+/// `pondra.parts` (`listed`)?
+pub fn reads(sql: &str) -> (bool, bool) { (asked(sql), listed(sql)) }
 
 /// Does a view of this lake or of one attached read files (an external table, a view over a file: `ext_names`)? Its
 /// columns are the files', which change with no commit.
@@ -155,10 +159,13 @@ async fn columns_from_files(lake: &Lake) -> bool {
 
 /// What a remembered catalog answer is kept under beside the lake's catalog version (`rememberable`): how the request
 /// speaks (`POSTGRES`), who speaks (`current_user`: the rows it owns and may see), the session's path (`current_schema()`,
-/// and under `USE` an attached lake's catalog) and each database attached here, which every listing names. None when an
-/// attached database's version can't be read.
-pub fn kept_under(lake: &Lake, h: &mut impl std::hash::Hasher) -> Option<()> {
+/// and under `USE` an attached lake's catalog) and each database attached here, which every listing names. None when it
+/// may not be kept at all (`rememberable`), or an attached database's version can't be read.
+pub async fn kept_under(lake: &Lake, sql: &str, h: &mut (impl std::hash::Hasher + Send)) -> Option<()> {
     use std::hash::Hash;
+    if !rememberable(lake, sql).await {
+        return None;
+    }
     let s = POSTGRES.try_with(Spoken::clone).ok();
     s.as_ref().map(|s| s.rewritten).hash(h);
     s.and_then(|s| s.user).map_or_else(crate::auth::name, |u| u.to_string()).hash(h);
