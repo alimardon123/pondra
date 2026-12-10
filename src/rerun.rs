@@ -1720,7 +1720,7 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     if unfollow(&src).is_some() {
         return Ok(None);
     }
-    let (rows, gone) = change(lake, &v.source, done, now, false).await?;
+    let (rows, gone) = change(lake, &v.source, done, now, None).await?;
     if let Some(g) = gone {
         if g.count().await? > 0 {
             return Ok(None); // (a row deleted or replaced: the next one up is in the table alone)
@@ -2355,7 +2355,7 @@ fn in_place_of(scan: &LogicalPlan, rows: &LogicalPlan) -> Result<LogicalPlan> {
 /// (`_version` says which commit wrote a row, `sys.rs`), the old versions they put in
 /// `{source}$deleted`, and the rows file commits took out.
 async fn changed(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<DataFrame> {
-    let (wrote, gone) = change(lake, source, after, upto, false).await?;
+    let (wrote, gone) = change(lake, source, after, upto, None).await?;
     Ok(match gone {
         Some(g) => wrote.union(g)?,
         None => wrote,
@@ -2363,15 +2363,16 @@ async fn changed(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<Dat
 }
 
 /// `changed` in two: the rows commits (after, upto] wrote, and those they took away (old versions, rows taken out of
-/// files), when the table may have any. `exact`: the table read exactly as of `upto` (`query::session_as_of`: a step of
-/// a GROUP BY over joins, `moved_rows`); else its files as they are, with the log to `upto` (a run by key's change).
-async fn change(lake: &Lake, source: &str, after: u64, upto: u64, exact: bool) -> Result<(DataFrame, Option<DataFrame>)> {
+/// files), when the table may have any. `exact`: the table read exactly as of `upto` (`query::session_as_of`) in that
+/// scope (a step of a GROUP BY over joins, `moved_rows`); else its files as they are, with the log to `upto`, as the
+/// node's own (a run by key's change).
+async fn change(lake: &Lake, source: &str, after: u64, upto: u64, exact: Option<&crate::rights::Scope>) -> Result<(DataFrame, Option<DataFrame>)> {
     let meta: TableMeta = lake.cat.get(&table_key(source)).await?.with_context(|| format!("no table {source}"))?;
     let node = crate::auth::Principal::node().scope; // (the node's own work)
     let sql = format!("SELECT {VERSION} FROM {}", crate::write::sql_name(source));
     let ctx = match exact {
-        true => crate::query::session_as_of(lake, &sql, upto, &node).await?,
-        false => session_for(lake, &sql, "", Some(upto), &node).await?,
+        Some(scope) => crate::query::session_as_of(lake, &sql, upto, scope).await?,
+        None => session_for(lake, &sql, "", Some(upto), &node).await?,
     };
     let within = |df: DataFrame| df.filter(ident(VERSION).gt(lit(after as i64)).and(ident(VERSION).lt_eq(lit(upto as i64))));
     let new = within(ctx.table(table_ref(source)).await?)?;
@@ -2424,14 +2425,14 @@ pub(crate) struct Moved {
 /// table's rows as `change` reads them; a keyed table's rows of the keys those commits wrote (a delete's too: the log's
 /// upserts, `query::tail`), as of `done` (gone: each key's old row) and as of `now` (added: its new row, none for a key
 /// deleted), so a row that moved its key to another group leaves the old one. A table that can't be read so refuses
-/// (40001: the run works every key out, `or_whole`), never an empty change.
+/// (40001: the run works every key out, `or_whole`), never an empty change. Read in `scope`, the run's.
 #[cfg_attr(not(test), allow(dead_code))] // (as `Moved`)
-pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64) -> Result<Moved> {
+pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Moved> {
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
     let schema = crate::answer::schema(&meta.sql_columns())?;
     let shaped = |b: Vec<RecordBatch>| -> Result<Vec<RecordBatch>> { b.iter().filter(|b| b.num_rows() > 0).map(|b| crate::query::conform(b, &schema)).collect() };
     if meta.key.is_empty() {
-        let (wrote, gone) = change(lake, table, done, now, true).await?;
+        let (wrote, gone) = change(lake, table, done, now, Some(scope)).await?;
         let gone = match gone {
             Some(g) => frame_rows(g).await?,
             None => vec![],
@@ -2446,15 +2447,14 @@ pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64) ->
     }
     let named: Vec<Expr> = by.iter().enumerate().map(|(i, c)| ident(c).alias(format!("__k{i}"))).collect();
     let keys = scan(SessionContext::new().read_batches(keys)?.select(named)?.distinct()?.collect().await?.into_iter().filter(|b| b.num_rows() > 0).collect())?;
-    Ok(Moved { gone: shaped(of_keys(lake, table, &by, &keys, done).await?)?, added: shaped(of_keys(lake, table, &by, &keys, now).await?)? })
+    Ok(Moved { gone: shaped(of_keys(lake, table, &by, &keys, done, scope).await?)?, added: shaped(of_keys(lake, table, &by, &keys, now, scope).await?)? })
 }
 
 /// `table`'s rows of the touched `keys` (`scan`'s, `__k0`, … in key column `by`'s order) exactly as of commit `at`, as a
 /// run by key reads them (`semi`): each key first kept to the keys' range, which DataFusion pushes under a keyed
 /// table's past (its window partitions by the key).
-async fn of_keys(lake: &Lake, table: &str, by: &[String], keys: &Touched, at: u64) -> Result<Vec<RecordBatch>> {
-    let node = crate::auth::Principal::node().scope; // (the node's own work)
-    let ctx = crate::query::session_as_of(lake, &format!("SELECT * FROM {}", crate::write::sql_name(table)), at, &node).await?;
+async fn of_keys(lake: &Lake, table: &str, by: &[String], keys: &Touched, at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    let ctx = crate::query::session_as_of(lake, &format!("SELECT * FROM {}", crate::write::sql_name(table)), at, scope).await?;
     kept_as_written(&ctx);
     let rows = ctx.table(table_ref(table)).await?.into_unoptimized_plan();
     collected(&ctx, semi(&rows, &by.iter().map(|c| ident(c)).collect::<Vec<_>>(), keys)?).await
