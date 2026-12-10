@@ -8129,6 +8129,46 @@ mod tests {
         .await
     }
 
+    /// 12-10 audit M4: a user reads the runs of the views it sees, not every view's runs and errors (`runs::visible`); the
+    /// node reads them all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_reads_the_runs_of_the_views_it_sees() -> anyhow::Result<()> {
+        use crate::auth::{Credential, Principal};
+        use crate::runs::{ran, Did, Started};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = Principal::node();
+            for sql in ["CREATE TABLE t (a BIGINT)", "CREATE MATERIALIZED VIEW seen AS SELECT a FROM t", "CREATE MATERIALIZED VIEW hidden AS SELECT a FROM t", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON seen TO ann"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await?;
+            }
+            let how = || Started { by: Some("asked".into()), ..Started::of("view.rerun") };
+            let began = crate::log::now_ms();
+            ran(&app, how(), "seen", "rerun:seen", began, &Ok(Did::Wrote(1)));
+            ran(&app, how(), "hidden", "rerun:hidden", began, &Err(anyhow::anyhow!("a secret")));
+            let sql = "SELECT routine FROM pondra.runs WHERE kind = 'view.rerun' AND job IN ('rerun:seen', 'rerun:hidden') ORDER BY routine";
+            let (mut got, want) = (vec![], vec![Some("hidden".to_string()), Some("seen".to_string())]);
+            for _ in 0..34 {
+                got = run_log_texts(&app, sql).await?;
+                if got == want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert_eq!(got, want, "the node reads every view's runs");
+            let ann = crate::signin::again(&app, &Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await?;
+            let mut read = vec![];
+            for b in app.query(sql, None, &ann.scope).await? {
+                let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?;
+                let c = c.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().expect("text");
+                read.extend((0..c.len()).map(|i| c.value(i).to_string()));
+            }
+            assert_eq!(read, vec!["seen".to_string()], "ann sees seen alone, so reads its runs alone");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+    }
+
     /// A job's ok runs that a commit started fold into one row (its notices say how many runs and rows), written when the
     /// writers end here; its failed run is a row of its own at once (`runs::ran`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

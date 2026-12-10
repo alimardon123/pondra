@@ -1609,6 +1609,34 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
     Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::apply::table(lake).await?)?)])
 }
 
+/// `pondra.runs` as `scope` reads it (12-10 audit M4): a whole scope, every row. Else a view's runs (`view.…`) only where it
+/// sees the view, and a streaming task's (`stream_task`) only where it sees the table the task writes, as `pondra.tables`
+/// lists only what it may read; a call's and a scheduled task's rows as before. A run log from before step 11 has no `kind`
+/// and holds no view's or streaming task's rows: read as it is.
+pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: Arc<dyn datafusion::catalog::TableProvider>, scope: &crate::rights::Scope) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+    use datafusion::prelude::{col, lit};
+    use crate::rights::Object;
+    if scope.whole() || table.schema().field_with_name("kind").is_err() {
+        return Ok(table);
+    }
+    let mut seen: Vec<datafusion::prelude::Expr> = vec![];
+    for (k, _) in lake.cat.scan::<serde_json::Value>("v/", "v0").await? {
+        if scope.sees(Object::Table(&k[2..])) {
+            seen.push(lit(k[2..].to_string()));
+        }
+    }
+    for (k, task) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+        if scope.sees(Object::Table(&task.target)) {
+            seen.push(lit(k[2..].to_string()));
+        }
+    }
+    let mut shown = col("kind").is_null().or(col("kind").in_list(vec![lit("call"), lit("task")], false));
+    if !seen.is_empty() {
+        shown = shown.or(col("routine").in_list(seen, false));
+    }
+    Ok(ctx.read_table(table)?.filter(shown)?.into_view())
+}
+
 /// `pondra.runs` before any run: no rows, its columns.
 pub fn no_runs() -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     let schema = crate::query::read_schema(&columns().into_iter().filter(|(c, _)| c != "_deleted").collect::<Vec<_>>())?;
