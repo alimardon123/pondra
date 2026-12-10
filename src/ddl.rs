@@ -2745,7 +2745,7 @@ async fn reader_keys_in(lake: &Lake, name: &str, kept: bool) -> Result<std::coll
 }
 
 /// The entries that read table `name` (`reader_keys_in`), from the records where the catalog keeps them.
-async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
+pub(crate) async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
     reader_keys_in(lake, name, lake.cat.records_kept()).await
 }
 
