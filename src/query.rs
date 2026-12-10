@@ -1508,10 +1508,12 @@ impl OwnCode {
         self.aggregate.push(aggregate);
     }
 
-    /// Does `p` call one, in its expressions or as one of its aggregates?
+    /// Does `p` call one, in its expressions, as one of its aggregates or as a window function (an aggregate over a window)?
     fn called(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
         use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::physical_expr::window::{PlainAggregateWindowExpr, SlidingAggregateWindowExpr};
         use datafusion::physical_expr::ScalarFunctionExpr;
+        use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
         let mut own = false;
         let _ = p.apply_expressions(&mut |e| {
             e.apply(|e| {
@@ -1519,7 +1521,14 @@ impl OwnCode {
                 Ok(if own { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })
         });
-        own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| self.aggregate.iter().any(|is| is(f.fun()))))
+        let aggregate = |f: &datafusion::physical_expr::aggregate::AggregateFunctionExpr| self.aggregate.iter().any(|is| is(f.fun()));
+        let windows = p.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr()).or_else(|| p.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
+        let over = |w: &Arc<dyn datafusion::physical_expr::window::WindowExpr>| {
+            let w = w.as_any();
+            w.downcast_ref::<PlainAggregateWindowExpr>().map(|a| a.get_aggregate_expr()).or_else(|| w.downcast_ref::<SlidingAggregateWindowExpr>().map(|a| a.get_aggregate_expr()))
+        };
+        own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| aggregate(&**f)))
+            || windows.is_some_and(|w| w.iter().filter_map(over).any(aggregate))
     }
 }
 
@@ -3001,6 +3010,39 @@ mod tests {
             "SELECT apart(v) FROM t",
         ] {
             assert!(!super::light(&plan(sql).await?), "{sql}");
+        }
+        Ok(())
+    }
+
+    /// `OwnCode`: a function of its own is found where the plan aggregates with it and where it runs over a window.
+    #[tokio::test]
+    async fn own_code_is_found_in_aggregates_and_windows() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use std::sync::Arc;
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef])?;
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])?))?;
+        // (sum stands for an extension's aggregate)
+        let own = super::OwnCode { scalar: vec![], aggregate: vec![|f| f.name() == "sum"] };
+        for (sql, called) in [
+            ("SELECT sum(v) FROM t", true),
+            ("SELECT sum(v) OVER () FROM t", true),
+            ("SELECT sum(v) OVER (ORDER BY v) FROM t", true),
+            ("SELECT sum(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", true),
+            ("SELECT max(v) OVER (ORDER BY v) FROM t", false),
+            ("SELECT max(v) FROM t", false),
+        ] {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let mut found = false;
+            plan.apply(|p| {
+                found |= own.called(p);
+                Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            })?;
+            assert_eq!(found, called, "{sql}");
         }
         Ok(())
     }
