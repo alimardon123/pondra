@@ -66,7 +66,7 @@ pub(crate) fn redirect<'a, H: Host + ?Sized>(host: &'a H, sql: String, db: Strin
             }
         }
         redirected(&mut q, &lake, &db, &found)?;
-        Ok(q.to_string())
+        Ok(crate::text::print(&q))
     })
 }
 
