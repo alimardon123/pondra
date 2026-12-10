@@ -505,6 +505,10 @@ impl Takes<'_> {
         })
     }
 
+    /// Does the answer's header name its columns' types (`?format=typed`'s `sql`, an agent answer's `type`)? Then its
+    /// statement's column types are marked on it first (`statement::run_once`, `type_names::of_field`).
+    pub fn names_types(&self) -> bool { matches!(self, Takes::Format { format: Some("typed" | "agent"), .. }) }
+
     /// Does it take a key lookup's answer (`statement::point_answer`)? JSON's, and the Postgres door's rows (`KeptRows`).
     pub fn takes_point(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. } | Takes::KeptRows) }
 
@@ -861,11 +865,11 @@ pub const SHOWN: usize = 10_000;
 pub const MOST: usize = 100_000;
 
 /// The console's answer (`?format=typed`, `console/console.js`): the columns with their types (Arrow's, and the one name
-/// every door gives, `type_names::name`, which the console shows), the first `shown` rows as lists in the columns' order
+/// every door gives, `type_names::of_field`, which the console shows), the first `shown` rows as lists in the columns' order
 /// (two columns may share a name: a join's), how many rows there were, and the id it is kept under (`pages.rs`): its other
 /// pages, and every row downloaded, are read from there (`page`), not run again.
 pub fn typed(batches: &[RecordBatch], shown: usize, keep: Keep<'_>) -> anyhow::Result<Vec<u8>> {
-    let columns: Vec<Value> = batches.first().map(|b| b.schema().fields().iter().map(|f| j!({"name": f.name(), "type": type_name(f.data_type()), "sql": crate::type_names::name(f.data_type())})).collect()).unwrap_or_default();
+    let columns: Vec<Value> = batches.first().map(|b| b.schema().fields().iter().map(|f| j!({"name": f.name(), "type": type_name(f.data_type()), "sql": crate::type_names::of_field(f)})).collect()).unwrap_or_default();
     let mut left = shown;
     let mut written = vec![];
     for b in batches.iter().filter(|b| b.num_rows() > 0) {
@@ -901,7 +905,7 @@ pub const AGENT_BYTES: usize = 32 << 10;
 
 /// What an `agent` answer takes from the layers above it, as the registry's section (`Shown` is the same): the session's
 /// byte budget (`set::agent_budget`: the session's `agent_answer_bytes`, read while the statement runs). The engine fills it
-/// (`engine.rs`); a build without it has the default budget. A column's type is its one name (`type_names::name`) in every form.
+/// (`engine.rs`); a build without it has the default budget. A column's type is its one name (`type_names::of_field`) in every form.
 #[derive(Default)]
 pub struct Agent {
     budget: Option<fn() -> Option<usize>>,
@@ -968,7 +972,7 @@ fn agent(schema: &SchemaRef, batches: &[RecordBatch], budget: usize) -> Result<V
 /// `agent`'s answer of `batches` from row `from` on (a page of a kept answer: positions count from its first row), with
 /// `with`'s fields, and how many rows it sent.
 fn agent_with(schema: &SchemaRef, batches: &[RecordBatch], from: usize, budget: usize, with: &[(&str, Value)]) -> Result<(Vec<u8>, usize)> {
-    let columns: Vec<Value> = schema.fields().iter().map(|f| j!({"name": f.name(), "type": crate::type_names::name(f.data_type())})).collect();
+    let columns: Vec<Value> = schema.fields().iter().map(|f| j!({"name": f.name(), "type": crate::type_names::of_field(f)})).collect();
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
     let mut out = format!("{{\"columns\":{},\"rows\":[", serde_json::to_string(&columns)?).into_bytes();
     let mut tail = String::new(); // (`with`'s fields, after `total` and `next`)

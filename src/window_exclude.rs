@@ -21,6 +21,7 @@ use datafusion::logical_expr::function::{AccumulatorArgs, PartitionEvaluatorArgs
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{AggregateUDF, ColumnarValue, Expr, LogicalPlan, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFunctionDefinition, WindowUDF, WindowUDFImpl};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
@@ -58,13 +59,25 @@ fn refused(words: &str) -> datafusion::error::DataFusionError {
 #[derive(Debug)]
 pub struct Excluded;
 
+/// Whether an expression is a window call with a marked first argument: the expression `Excluded` changes (its look, and its
+/// skip).
+fn marks(e: &Expr) -> bool {
+    matches!(e, Expr::WindowFunction(w) if marked(w))
+}
+
+impl Looks for Excluded {
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        marks(e)
+    }
+}
+
 impl AnalyzerRule for Excluded {
     fn name(&self) -> &str { "pondra_window_exclude" }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{any_expr, expr_up, exprs_mapped, plans_up, settled};
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        use crate::optimize::{expr_up, exprs_mapped, plans_up, settled, wants};
         plans_up(plan, &mut |plan| {
-            if !any_expr(&plan, &mut |e| matches!(e, Expr::WindowFunction(w) if marked(w))) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every plan: no marker in it)
             }
             let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)

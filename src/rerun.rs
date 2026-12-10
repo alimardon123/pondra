@@ -1632,20 +1632,32 @@ impl Changed {
     }
 
     fn parts(self) -> Result<(u64, RecordBatch, RecordBatch)> {
-        use base64::Engine;
-        let read = |s: &str| -> Result<RecordBatch> {
-            let mut batches = crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(s)?)?;
-            ensure!(batches.len() == 1, "a run's change came as {} batches", batches.len());
-            Ok(batches.remove(0))
-        };
-        Ok((self.seen, read(&self.old)?, read(&self.new)?))
+        Ok((self.seen, read_batch(&self.old)?, read_batch(&self.new)?))
     }
 }
 
+/// One batch of a run's change, from its base64 Arrow IPC (`Changed::of`).
+fn read_batch(s: &str) -> Result<RecordBatch> {
+    use base64::Engine;
+    let mut batches = crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(s)?)?;
+    ensure!(batches.len() == 1, "a run's change came as {} batches", batches.len());
+    Ok(batches.remove(0))
+}
+
+/// A by-key run whose touched keys are at least this many splits by key range over the members that work runs
+/// (`split`): under it nothing changes, the run is worked out whole on the member that took it. `PONDRA_SPLIT_KEYS` (a
+/// test setting) sets another line.
+/// Off (out of reach) until a measure shows a gain: on 3 nodes on one box, a 200,000-key run took 0.71 s split against
+/// 0.57 s whole (12-10, #1584).
+pub(crate) const SPLIT_KEYS: usize = usize::MAX;
+
+fn split_line() -> usize { crate::env::parse::<usize>("PONDRA_SPLIT_KEYS").unwrap_or(SPLIT_KEYS) }
+
 /// A member's part of the leader's run of `view` (`views::taken`, `run`): what commits (`done`,
 /// `now`] change in its rows, worked out here, or None when nothing (no commit). The leader commits
-/// it (`commit_away`).
-pub(crate) async fn worked(lake: &Lake, view: &str, v: &View, done: Option<u64>, now: u64, due: bool) -> Result<Option<Changed>> {
+/// it (`commit_away`). `at`: the leader's commit the run is at (`Away.at`), which a split run's parts read at.
+pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Option<u64>, now: u64, due: bool, at: u64) -> Result<Option<Changed>> {
+    let lake = &app.lake;
     let r = v.rerun.as_ref().context("not run again")?;
     if lake.visible() < now {
         return Err(coded("53300", format!("this node's reads are behind the leader's version {now}: the leader runs {view}'s turn elsewhere")));
@@ -1654,9 +1666,110 @@ pub(crate) async fn worked(lake: &Lake, view: &str, v: &View, done: Option<u64>,
     let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view} (for the leader): {w} {:.3} s", t0.elapsed().as_secs_f64()) };
     let Some((work, why)) = to_run(lake, view, v, r, done, now, false, due).await? else { return Ok(None) };
     tr(&why);
+    if let Work::Keys(keys) = &work {
+        if let Split::Done(changed) = split(app, view, v, at, now, keys, &why).await? {
+            return Ok(changed);
+        }
+    }
     let (scanned, none) = as_scan(&work).await?;
     let (_, seen, _, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
     Ok(Some(Changed::of(seen, changed, Some(why))?))
+}
+
+/// What `split` did: the run doesn't split (worked out whole, as before), or it split and here is its one change (None:
+/// the view was dropped or made again meanwhile, so nothing commits, as a whole run of it would find).
+enum Split { Whole, Done(Option<Changed>) }
+
+/// A big run's touched keys split by key range over the members that work runs (`Ranges` over the alike members but the
+/// leader, dealt once for the whole run, so a member that joins or leaves meanwhile can't split one key two ways): each
+/// other member's keys handed to it (`views::fanned`), this member's own and every part not worked out there worked out
+/// here in one go, and the parts unioned into the one `Changed` the leader commits. `Split::Whole` when the run doesn't split:
+/// fewer keys than the line (`split_line`), or fewer than two members to split over.
+async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], why: &str) -> Result<Split> {
+    let n: usize = keys.iter().map(|b| b.num_rows()).sum();
+    if n == 0 || n < split_line() {
+        return Ok(Split::Whole);
+    }
+    let me = app.members.me();
+    let leader = app.members.leader().addr.clone();
+    let over: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
+    if over.len() < 2 || !over.iter().any(|m| m == me) {
+        return Ok(Split::Whole);
+    }
+    let job = crate::views::job_id(view, v);
+    let ranges = crate::place::Ranges::of(job, &over)?;
+    let all = datafusion::arrow::compute::concat_batches(&keys[0].schema(), keys)?;
+    let cols: Vec<usize> = (0..all.num_columns()).collect();
+    let parts = ranges.split(&all, &cols)?;
+    let (mut away, mut sent, mut own) = (vec![], vec![], vec![]);
+    for (i, part) in parts.into_iter().enumerate() {
+        if part.num_rows() == 0 {
+            continue;
+        }
+        let node = ranges.members()[i].clone();
+        if node == me {
+            own.push(part);
+        } else {
+            away.push((node.clone(), crate::views::Away::part(view, v, at, now, &part)?));
+            sent.push((node, part));
+        }
+    }
+    let (own_is_empty, parts_count) = (own.is_empty(), own.len() + sent.len());
+    let bound = crate::views::part_bound(&app.lake, view);
+    let own_part = async { if own.is_empty() { Ok(None) } else { worked_part_of(&app.lake, view, v, now, own).await.map(Some) } };
+    let (answers, own_changed) = tokio::join!(crate::views::fanned(app, away, bound), own_part);
+    let mut got = vec![];
+    if let Some(c) = own_changed? {
+        got.push(c);
+    }
+    let (mut back, mut here) = (vec![], usize::from(!own_is_empty));
+    for (answer, (_, part)) in answers.into_iter().zip(sent) {
+        match answer {
+            Some(ran) => match ran.changed {
+                Some(c) => got.push(c),
+                None => return Ok(Split::Done(None)), // (the view was dropped or made again there: nothing commits, as a whole run of it finds)
+            },
+            None => {
+                back.push(part); // (refused, or late: worked out here)
+                here += 1;
+            }
+        }
+    }
+    if !back.is_empty() {
+        got.push(worked_part_of(&app.lake, view, v, now, back).await?);
+    }
+    let (mut seen, mut olds, mut news) = (u64::MAX, vec![], vec![]);
+    for c in got {
+        let (s, old, new) = c.parts()?;
+        seen = seen.min(s);
+        olds.push(old);
+        news.push(new);
+    }
+    let (Some(first_old), Some(first_new)) = (olds.first(), news.first()) else { return Ok(Split::Whole) };
+    let old = datafusion::arrow::compute::concat_batches(&first_old.schema(), &olds)?;
+    let new = datafusion::arrow::compute::concat_batches(&first_new.schema(), &news)?;
+    let why = format!("{why}; its {n} keys split over {} members, {here} of {parts_count} parts worked out on this one", over.len());
+    Ok(Split::Done(Some(Changed::of(seen, (old, new), Some(why))?)))
+}
+
+/// A member's part of a split run (`views::Run::Part`): the keys given, worked out as of `now`, without a `to_run` of its own.
+pub(crate) async fn worked_part(lake: &Lake, view: &str, v: &View, now: u64, keys: &str) -> Result<Changed> {
+    worked_part_of(lake, view, v, now, vec![read_batch(keys)?]).await
+}
+
+/// `keys` worked out as of `now` (a split run's part, `worked_part`, or the keys a refused part left here, `split`): the
+/// same checks and steps as `worked` after its `to_run`.
+async fn worked_part_of(lake: &Lake, view: &str, v: &View, now: u64, keys: Vec<RecordBatch>) -> Result<Changed> {
+    let r = v.rerun.as_ref().context("not run again")?;
+    if lake.visible() < now {
+        return Err(coded("53300", format!("this node's reads are behind the leader's version {now}: the leader runs {view}'s turn elsewhere")));
+    }
+    let t0 = Instant::now();
+    let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view} (a part for the leader): {w} {:.3} s", t0.elapsed().as_secs_f64()) };
+    let work = Work::Keys(keys);
+    let (scanned, none) = as_scan(&work).await?;
+    let (_, seen, _, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
+    Changed::of(seen, changed, None)
 }
 
 /// The leader's part of a run a member worked out (`worked`): under the lake's lock, committed when
@@ -2943,5 +3056,25 @@ mod tests {
         ] {
             assert!(frame(&sql).await.is_none(), "{why}: {sql}");
         }
+    }
+
+    #[test]
+    fn a_split_runs_keys_go_to_one_member_each() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("region", DataType::Utf8, false)]));
+        let ids: Vec<i64> = (0..1000).collect();
+        let regions: Vec<String> = ids.iter().map(|i| format!("r{}", i % 7)).collect();
+        let columns = vec![Arc::new(Int64Array::from(ids.clone())) as ArrayRef, Arc::new(StringArray::from(regions)) as ArrayRef];
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        let members: Vec<String> = ["a", "b", "c"].iter().map(|m| m.to_string()).collect();
+        let ranges = crate::place::Ranges::of("v:1", &members).unwrap();
+        let cols: Vec<usize> = (0..batch.num_columns()).collect(); // (as `split` deals them: over all columns)
+        let parts = ranges.split(&batch, &cols).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.iter().map(|p| p.num_rows()).sum::<usize>(), 1000);
+        assert!(parts.iter().all(|p| p.num_rows() > 0));
+        let all = datafusion::arrow::compute::concat_batches(&schema, &parts).unwrap();
+        let mut back: Vec<i64> = all.column(0).as_primitive::<Int64Type>().values().to_vec();
+        back.sort_unstable();
+        assert_eq!(back, ids);
     }
 }

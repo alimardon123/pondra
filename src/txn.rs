@@ -2202,6 +2202,8 @@ fn ddl_names(d: &crate::ddl::Ddl) -> Vec<String> {
         Ddl::Swap { name, with } => vec![name.clone(), with.clone()],
         Ddl::ReplaceTable { name, .. } => vec![name.clone()],
         Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => ddl_names(then),
+        Ddl::Staged { step: crate::ddl::Step::Make(then), .. } => ddl_names(then),
+        Ddl::Staged { name, .. } => vec![name.clone()],
         _ => vec![],
     }
 }
