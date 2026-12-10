@@ -68,15 +68,27 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope,
     };
     let state = session.as_ref().map(|s| s.state()); // (one copy of its state for every view: each is a clone of all of it)
     crate::query::mark("parts' views' session");
+    // (each lake's column comments, read once: a read for each table was 1,000 reads of a lake of 1,000 tables)
+    let mut notes: HashMap<String, HashMap<String, HashMap<String, String>>> = HashMap::new();
+    for (name, l) in &lakes {
+        let by_table = notes.entry(name.clone()).or_default();
+        for (k, text) in l.cat.scan::<String>("cm/column/", "cm/column0").await? {
+            if let Some((table, stored)) = k["cm/column/".len()..].rsplit_once('/') {
+                by_table.entry(table.to_string()).or_default().insert(stored.to_string(), text);
+            }
+        }
+    }
+    let none = HashMap::new();
     for o in objects {
         let Some(l) = lakes.get(&o.lake) else { continue };
+        let comments = notes.get(&o.lake).and_then(|n| n.get(&o.local())).unwrap_or(&none);
         let partial = match matches!(o.kind, "table" | "view" | "materialized view" | "external table") {
             true => partial_columns(scope, o, &here),
             false => None,
         };
         let more = match o.kind {
-            "table" | "materialized view" => stored_parts(l, o, partial.as_ref(), scope).await?,
-            "view" | "external table" => view_parts(state.as_ref(), plan, l, o, &here, partial.as_ref(), scope).await?,
+            "table" | "materialized view" => stored_parts(l, o, partial.as_ref(), comments, scope).await?,
+            "view" | "external table" => view_parts(state.as_ref(), plan, l, o, &here, partial.as_ref(), comments, scope).await?,
             "function" | "macro" | "table function" | "procedure" => {
                 if !routines.contains_key(&o.lake) {
                     routines.insert(o.lake.clone(), crate::routines::listed(l).await?);
@@ -116,11 +128,10 @@ fn partial_columns(scope: &crate::rights::Scope, o: &Object, here: &str) -> Opti
 /// A table's or materialized view's parts: its columns (under their SQL names, with their comments),
 /// its key, its links and checks, and a materialized view's expectations. `partial`: the columns a
 /// limited caller may see (`partial_columns`), and then nothing else.
-async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, comments: &HashMap<String, String>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
     let Some(meta) = l.cat.meta(&table_key(&local)).await? else { return Ok(vec![]) };
     let d = meta.described();
-    let comments = column_comments(l, &local).await?;
     let mut out = vec![];
     for c in &d.list().columns {
         let name = &c.name;
@@ -166,15 +177,9 @@ async fn expectations(l: &Lake, local: &str) -> Result<Vec<crate::views::Expect>
     Ok(view.map(|v| v.expect).unwrap_or_default())
 }
 
-/// A table's or view's column comments, by the column's stored name (`cm/column/{table}/{stored}`).
-async fn column_comments(l: &Lake, local: &str) -> Result<HashMap<String, String>> {
-    let (from, to) = (format!("cm/column/{local}/"), format!("cm/column/{local}0"));
-    Ok(l.cat.scan::<String>(&from, &to).await?.into_iter().map(|(k, text)| (k.rsplit('/').next().unwrap_or_default().to_string(), text)).collect())
-}
-
 /// A stored view's or external table's columns, as its query names and types them now, with their
 /// comments, planned in `session` (every view's, made once) under the name it is reached by there.
-async fn view_parts(session: Option<&datafusion::execution::session_state::SessionState>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn view_parts(session: Option<&datafusion::execution::session_state::SessionState>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, comments: &HashMap<String, String>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
     let stored = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await?;
     let columns: Vec<(String, Option<String>)> = match (session, plan) {
@@ -182,7 +187,6 @@ async fn view_parts(session: Option<&datafusion::execution::session_state::Sessi
         (None, true) => vec![],
         (None, false) => stored.iter().flat_map(|v| v.about.keys()).map(|c| (c.clone(), None)).collect(), // (unplanned: those that say what they mean)
     };
-    let comments = column_comments(l, &local).await?;
     let measures: HashMap<String, String> = match &stored {
         Some(v) => crate::measures::listed(&v.sql).into_iter().collect(), // (a view's measures are parts of their own, with their expressions)
         None => HashMap::new(),
