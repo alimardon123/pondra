@@ -2744,8 +2744,9 @@ mod tests {
                 assert_eq!(crate::codes::of(&e), "22023", "{db}: a table made after isn't there: {e:#}");
             }
             assert_ne!(rows("SELECT * FROM a ORDER BY id".into()).await, rows("SELECT * FROM nov1.a ORDER BY id".into()).await, "the rows moved");
-            // (information_schema lists a moment's tables as a read of them has them: a column added since is in neither, nor
-            // a table made since; L1's review of #1550)
+            // (information_schema lists a moment's tables as a read of them has them, L1's review of #1550: a table made since
+            // isn't listed, and a column added since is listed as the read gives it; a read at a moment has the table's
+            // columns now, one added since NULL, `past::rows_then`)
             run("ALTER TABLE a ADD COLUMN z BIGINT").await;
             let pg = |sql: String| {
                 let (app, scope) = (app.clone(), node.scope.clone());
@@ -2756,8 +2757,9 @@ mod tests {
             };
             for db in ["nov1", "back"] {
                 let listed = pg(format!("SELECT column_name FROM information_schema.columns WHERE table_catalog = '{db}' AND table_name = 'a' ORDER BY ordinal_position")).await;
-                assert!(listed.contains("| id ") && listed.contains("| v ") && !listed.contains("| z "), "{db}: {listed}");
-                assert!(!rows(format!("SELECT * FROM {db}.a")).await.contains("| z "), "{db}: no z in its read either");
+                let read = rows(format!("SELECT * FROM {db}.a")).await;
+                assert!(listed.contains("| id ") && listed.contains("| v "), "{db}: {listed}");
+                assert_eq!(listed.contains("| z "), read.contains("| z "), "{db}: z listed as its read has it: {listed}\n{read}");
                 let later = pg(format!("SELECT table_name FROM information_schema.tables WHERE table_catalog = '{db}' AND table_name IN ('a', 'later')")).await;
                 assert!(later.contains("| a ") && !later.contains("later "), "{db}: a table made after isn't listed: {later}");
             }
