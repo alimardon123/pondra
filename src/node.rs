@@ -6433,6 +6433,29 @@ mod tests {
         .await
     }
 
+    /// An answer of Postgres's catalog is remembered (L1, for the Data tree's refresh): under the lake's catalog version, its
+    /// speaker and the databases attached, so asked again it is the same answer, and after a new table, as another speaker
+    /// or in a session with a temporary table it is another (or none). One that sizes tables by the log's rows never is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catalog_answer_is_remembered_under_its_speaker_and_version() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (scope, q) = (&node.scope, "SELECT relname FROM pg_catalog.pg_class");
+            let first = app.remembers(q, scope).await.expect("remembered");
+            assert_eq!(app.remembers(q, scope).await, Some(first), "asked again: the same");
+            assert!(!matches!(crate::pg_catalog::speaking_as("ann", false, app.remembers(q, scope)).await, Some(v) if v == first), "another speaker's is its own");
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (x BIGINT)").unwrap(), None, &node).await.unwrap();
+            assert!(!matches!(app.remembers(q, scope).await, Some(v) if v == first), "a new table: another answer");
+            assert_eq!(app.remembers("SELECT relname, reltuples FROM pg_catalog.pg_class", scope).await, None, "sized by the log's rows: never");
+            in_session(&app, "s1", "CREATE TEMP TABLE tmp (a INT)").await.unwrap();
+            let in_s1 = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("s1".into())), app.remembers(q, scope)).await;
+            assert_eq!(in_s1, None, "a session with its own tables, made with no commit: never");
+            marks.abort();
+        })
+        .await
+    }
+
     async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
         if let Some(at) = crate::temp::sessions(&app.lake) {
             at.with(session, false, |_| Ok(()))?; // (held as a session, as a door holds one)

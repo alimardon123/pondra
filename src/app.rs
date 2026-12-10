@@ -841,7 +841,8 @@ impl App {
             let q = text.to_lowercase();
             (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.parts", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| q.contains(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
         };
-        let volatile = asks(query) || crate::pg_catalog::asked(query) // (Postgres's catalog: another answer to the same text)
+        let catalog = crate::pg_catalog::asked(query);
+        let volatile = asks(query) || (catalog && !crate::pg_catalog::rememberable(query)) // (Postgres's catalog: kept under its speaker too, below)
             || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
             || crate::set::any() // (and its settings may change the answer)
@@ -851,6 +852,14 @@ impl App {
             || scope.limits().and_then(|l| l.measure_checks()) == Some(crate::users::Checks::Off); // (a role that says MEASURE_CHECKS OFF is told nothing: an answer made for it isn't one for a reader the checks tell, or refuse)
         match volatile {
             true => None,
+            // (Postgres's catalog answers as its speaker, its session's path and every database attached say: kept under them too)
+            false if catalog => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.version_for(query, scope).await?.hash(&mut h);
+                crate::pg_catalog::kept_under(&self.lake, &mut h)?;
+                Some(h.finish())
+            }
             false => self.version_for(query, scope).await,
         }
     }
