@@ -271,7 +271,7 @@ fn session_for<'a>(lake: &'a Lake, views: &'a [String], scope: &'a crate::rights
 fn columns_in<'a>(ctx: &'a SessionContext, named: &'a str) -> BoxFuture<'a, Result<Vec<(String, String)>>> {
     Box::pin(async move {
         let df = crate::engine::sql(ctx, &format!("SELECT * FROM {named} LIMIT 0")).await?;
-        Ok(crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::answer::sql_name(f.data_type()))).collect())
+        Ok(crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::type_names::name(f.data_type()))).collect())
     })
 }
 

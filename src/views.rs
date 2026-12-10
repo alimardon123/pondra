@@ -1135,7 +1135,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     } else {
         Default::default()
     };
-    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&plan); entry };
+    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&not_null_read(lake, &plan).await?); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `outside::left_out`)
     if !expect.is_empty() {
         // (a whole-table rule's running totals follow a view whose rows only come and go: not one that replaces them)
@@ -1710,11 +1710,11 @@ fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
 
 /// A background view run, stopped as a statement is once it has run `PONDRA_VIEW_RUN_SECS` (3600; 0: none): its future
 /// dropped, its stop flag set (`audit::stoppable`), so a MATCH_RECOGNIZE search still running ends too; 57014.
-pub(crate) async fn bounded(f: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+pub(crate) async fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await
 }
 
-async fn bounded_by(most: std::time::Duration, f: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+async fn bounded_by<T>(most: std::time::Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if most.is_zero() {
         return crate::audit::stoppable(flag, f).await;
@@ -1726,21 +1726,27 @@ async fn bounded_by(most: std::time::Duration, f: impl std::future::Future<Outpu
 }
 
 /// Start `name`'s run if it is its turn here: in a task of its own on the queries' runtime (invariant 231), once a slot is
-/// free; the view read again then (dropped meanwhile: nothing; made again: the new one), the run bounded, how it went noted.
-fn hand_out<F, Fut>(lake: &Arc<Lake>, name: &str, of: &str, what: &'static str, run: F)
+/// free; the view read again then (dropped meanwhile: nothing; made again: the new one), the run bounded, how it went noted,
+/// and its row in the run log when it committed something or failed (`runs::recorded`: its kind `kind`, its job `job`).
+fn hand_out<F, Fut>(app: &crate::app::App, name: &str, of: &str, what: &'static str, kind: &'static str, job: String, run: F)
 where
     F: FnOnce(Arc<Lake>, String, View) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<crate::runs::Did>> + Send + 'static,
 {
+    let lake = &app.lake;
     let Some(turn) = turn(lake, name, of, what) else { return };
-    let (held, name) = (lake.clone(), name.to_string());
+    let how = crate::runs::Started { by: Some(format!("commit {}", lake.visible())), ..crate::runs::Started::of(kind) };
+    let (held, name) = (app.clone(), name.to_string());
     aside(lake, turn, async move {
-        let _slot = slot(&held).await;
-        match held.cat.get::<View>(&view_key(&name)).await {
-            Ok(Some(v)) => bounded(run(held.clone(), name.clone(), v)).await,
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let _slot = slot(&held.lake).await;
+        crate::runs::recorded(&held, how, &name, &job, async {
+            match held.lake.cat.get::<View>(&view_key(&name)).await {
+                Ok(Some(v)) => bounded(run(held.lake.clone(), name.clone(), v)).await,
+                Ok(None) => Ok(crate::runs::Did::Nothing),
+                Err(e) => Err(e),
+            }
+        })
+        .await
     });
 }
 
@@ -1772,11 +1778,12 @@ pub async fn emit_all(app: &crate::app::App) -> Result<()> {
             continue;
         }
         let (log, seq, lock) = (log.clone(), seq.clone(), app.lock.clone());
-        hand_out(lake, &key[2..], identity(&v), "emission of", move |lake, name, v| async move {
+        let job = format!("{}:{}", if v.matches.is_some() { "match" } else { "emit" }, &key[2..]);
+        hand_out(app, &key[2..], identity(&v), "emission of", "view.emit", job, move |lake, name, v| async move {
             match (&v.matches, &v.once) {
                 (Some(m), _) => crate::matches::run(&lake, &log, &seq, &lock, &name, &v, m).await,
                 (_, Some(o)) => crate::once::emit(&lake, &log, &name, &v, o).await,
-                _ => Ok(()),
+                _ => Ok(crate::runs::Did::Nothing),
             }
         });
     }
@@ -1828,13 +1835,15 @@ pub struct Ran {
 /// is free (`placed`), and a session view's bound written here after.
 fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
     let Some(turn) = turn(&app.lake, name, of, "emission of") else { return };
+    let how = crate::runs::Started { by: Some(format!("commit {}", app.lake.visible())), ..crate::runs::Started::of("view.emit") };
     let (held, name) = (app.clone(), name.to_string());
     aside(&app.lake, turn, async move {
         let app = held;
-        bounded(async {
+        let job = format!("emit:{name}");
+        crate::runs::recorded(&app, how, &name, &job, bounded(async {
             let lake = &app.lake;
-            let Some(v) = lake.cat.get::<View>(&view_key(&name)).await? else { return Ok(()) }; // (dropped meanwhile: nothing)
-            let Some((upto, done)) = due(lake, &name, &v).await? else { return Ok(()) };
+            let Some(v) = lake.cat.get::<View>(&view_key(&name)).await? else { return Ok(crate::runs::Did::Nothing) }; // (dropped meanwhile: nothing)
+            let Some((upto, done)) = due(lake, &name, &v).await? else { return Ok(crate::runs::Did::Nothing) };
             // (as of a commit after the one its watermark read: the rows of every window it ends are there)
             let away = Away { view: name.clone(), of: identity(&v).to_string(), at: lake.cat.committed(), run: Run::Emit { upto, done } };
             let ran = match placed(&app, &away, lake.state::<Kept>()?.bound(&name)).await? {
@@ -1847,8 +1856,12 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str) {
             if let Some(reach) = ran.open {
                 lake.cat.commit(vec![(open_key(&name), json(&reach))], &[]).await?; // (a lower bound: stale is safe, only slower)
             }
-            anyhow::Ok(())
-        })
+            // (the rows it appended; an emission that appended none and moved no watermark wrote nothing: no row)
+            anyhow::Ok(match (ran.rows, ran.open) {
+                (0, None) => crate::runs::Did::Nothing,
+                (n, _) => crate::runs::Did::Wrote(n as u64),
+            })
+        }))
         .await
     });
 }
@@ -2078,13 +2091,12 @@ async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, e: &Emit, upto: i6
 }
 
 /// `rows` into `table` (as its columns), with `src`: output and progress commit together. (A
-/// conflict: another leader emitted first; the next round catches up.)
-pub(crate) async fn append(lake: &Lake, log: &crate::log::Log, table: &str, src: crate::log::Src, rows: Vec<RecordBatch>) -> Result<()> {
+/// conflict: another leader emitted first; the next round catches up.) Its ack says what the lake did with them.
+pub(crate) async fn append(lake: &Lake, log: &crate::log::Log, table: &str, src: crate::log::Src, rows: Vec<RecordBatch>) -> Result<crate::log::Ack> {
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
     let s = meta.schema()?;
     let rows = datafusion::arrow::compute::concat_batches(&s, &rows.iter().map(|b| crate::query::conform(b, &s)).collect::<Result<Vec<_>>>()?)?;
-    log.append(table.to_string(), src, rows).await?;
-    Ok(())
+    Ok(log.append(table.to_string(), src, rows).await?)
 }
 
 /// The sessions of `view` the watermark `wm` (µs: `due`) has passed: each key's rows cut where a gap of
@@ -2143,6 +2155,17 @@ pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
     let (not, reworked) = follows(lake, table, true, true).await?;
     ensure!(not.is_empty(), "{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "));
     marked(lake, &reworked).await
+}
+
+/// Another engine's change to `table` (`adopt`): refused, naming them, where views kept from each change follow it (a keyed
+/// table's `TableMeta::taken_back`), whose rows its leader looks up by key as they land (`constraints::append`). Its rows aren't,
+/// so the views couldn't take back the rows it replaces (keyed views B3).
+pub async fn not_taken_back(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
+    if !meta.taken_back {
+        return Ok(());
+    }
+    let names: Vec<String> = lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.source == table).map(|(k, v)| v.shown(&k[2..]).to_string()).collect();
+    Err(crate::codes::coded("0A000", format!("{table} is keyed, and views kept from each change follow it ({}): another engine's change to it doesn't reach them, which take back the rows each change replaces. Write its rows through Pondra (INSERT, MERGE, COPY or a loader)", names.join(", "))))
 }
 
 /// An INSERT into `table`, which GROUP BY views join (`TableMeta::looked_up`, M18b): they work the groups it touches out
@@ -2813,7 +2836,8 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         // (a filling that fails is tried again after its backoff, and its error is the view's in `pondra.flows`, and
         // `ddl::settle`'s: CREATE says so instead of waiting for it; the views after it are filled meanwhile)
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
-        let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}));
+        let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}),
+            crate::runs::Started { by: Some(format!("commit {upto}")), ..crate::runs::Started::of("view.fill") });
         match fill_one(lake, log, name, &v, upto, producer).await {
             // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
             // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
@@ -3274,6 +3298,40 @@ fn null_sums(plan: &LogicalPlan) -> bool {
     })
 }
 
+/// `plan` with each scan's columns that its table declares NOT NULL read as never NULL, and every node above worked out again
+/// (an outer join's NULL side may still be): a table's provider says each column may be NULL, NOT NULL being the catalog's
+/// rule, checked as rows are written. For what the plan's nodes may give (`null_sums`), never to run it. A scan of no table
+/// of this lake is left as it is.
+async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    let mut names = std::collections::BTreeSet::new();
+    plan.apply(|p| {
+        if let LogicalPlan::TableScan(s) = p {
+            names.insert(s.table_name.to_string());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let mut held: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new(); // (each table's NOT NULL columns, by SQL name)
+    for name in names {
+        if let Some(m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? {
+            let not_null = m.sql_columns().into_iter().map(|(c, _)| c).filter(|c| m.stored(c).and_then(|s| m.col(s)).is_some_and(|col| col.not_null)).collect();
+            held.insert(name, not_null);
+        }
+    }
+    let read = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
+        match p {
+            LogicalPlan::TableScan(mut s) => {
+                let Some(not_null) = held.get(&s.table_name.to_string()).filter(|n| !n.is_empty()) else { return Ok(Transformed::no(LogicalPlan::TableScan(s))) };
+                let fields = s.projected_schema.iter().map(|(q, f)| (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(f.is_nullable() && !not_null.contains(f.name()))))).collect();
+                s.projected_schema = Arc::new(datafusion::common::DFSchema::new_with_metadata(fields, s.projected_schema.metadata().clone())?);
+                Ok(Transformed::yes(LogicalPlan::TableScan(s)))
+            }
+            p => Ok(Transformed::yes(p.recompute_schema()?)), // (a node above a scan read so: its schema worked out again)
+        }
+    };
+    Ok(plan.clone().transform_up(read)?.data)
+}
+
 /// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
 /// limit and filter nodes (aggregates inside joined tables don't count).
 pub(crate) fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
@@ -3333,7 +3391,8 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
 
 /// Leader, right after commits: every stream join view brought up to date, each whose turn it is in a task of its own
 /// (`hand_out`: a slot, bounded, backed off after failures).
-pub async fn join_all(lake: &Arc<Lake>, log: &Arc<crate::log::Log>) -> Result<()> {
+pub async fn join_all(app: &crate::app::App) -> Result<()> {
+    let (lake, log) = (&app.lake, app.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?);
     let views = lake.cat.scan::<View>("v/", "v0").await?;
     forget_runs(lake, &views);
     for (key, v) in views {
@@ -3341,10 +3400,11 @@ pub async fn join_all(lake: &Arc<Lake>, log: &Arc<crate::log::Log>) -> Result<()
             continue;
         }
         let log = log.clone();
-        hand_out(lake, &key[2..], identity(&v), "stream join", move |lake, name, v| async move {
+        let job = format!("join:{}", &key[2..]);
+        hand_out(app, &key[2..], identity(&v), "stream join", "view.join", job, move |lake, name, v| async move {
             match &v.join {
                 Some(j) => join(&lake, &log, &name, &v, j).await,
-                None => Ok(()),
+                None => Ok(crate::runs::Did::Nothing),
             }
         });
     }
@@ -3355,20 +3415,20 @@ pub async fn join_all(lake: &Arc<Lake>, log: &Arc<crate::log::Log>) -> Result<()
 /// and the other's new rows against the first's as of `done` — Δa ⋈ b ∪ a(done) ⋈ Δb, so each pair
 /// comes once. `_version` (the commit that wrote a row, `sys.rs`) tells new rows from old. The
 /// pairs and the progress (`join:{view}`) commit together: none lost, none twice.
-async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join) -> Result<()> {
+async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join) -> Result<crate::runs::Did> {
     use crate::text::VERSION;
     use datafusion::prelude::{col, lit};
     let producer = format!("join:{view}");
     let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
     let now = lake.visible();
     if now <= done {
-        return Ok(());
+        return Ok(crate::runs::Did::Nothing);
     }
     let (a, b, node) = (&j.tables[0], &j.tables[1], crate::auth::Principal::node().scope); // (the view's own work)
     let rows = session_for(lake, &format!("SELECT {VERSION} FROM {a}, {b}"), "", Some(now), &node).await?; // (with their system columns)
     let (new_a, new_b) = (versions(&rows, a, Some(done), now).await?.collect().await?, versions(&rows, b, Some(done), now).await?.collect().await?);
     if new_a.iter().chain(&new_b).all(|b| b.num_rows() == 0) {
-        return Ok(()); // (nothing new on either side: no run, no commit)
+        return Ok(crate::runs::Did::Nothing); // (nothing new on either side: no run, no commit)
     }
     // What the new rows of one side pair with: the other's rows up to a commit, and, bounded,
     // those within `within_secs` of the new rows' times.
@@ -3408,7 +3468,9 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
     let meta: TableMeta = lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?;
     let s = meta.schema()?;
     let out = out.iter().map(|b| crate::query::cast_as(b, &s)).collect::<Result<Vec<_>>>()?;
-    append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done), door: false, for_table: None }, out).await
+    let n = out.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
+    let ack = append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done), door: false, for_table: None }, out).await?;
+    Ok(crate::runs::Did::of(&ack, n))
 }
 
 /// Table `t`'s rows (in `ctx`, with system columns) written by commits (after, upto].

@@ -35,7 +35,7 @@ CREATE TABLE small (v VECTOR(0))
 query T
 SELECT replace(definition, chr(10), ' ') FROM pondra.objects WHERE name = 'emb'
 ----
-CREATE TABLE emb ( id INT, v VECTOR(3), f VECTOR(2), d DOUBLE[2] )
+CREATE TABLE emb ( id integer, v vector(3), f vector(2), d double precision[2] )
 
 query T
 SELECT arrow_typeof(CAST([1, 2, 3] AS VECTOR(3)))

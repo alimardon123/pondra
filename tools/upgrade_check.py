@@ -458,10 +458,40 @@ ARROW_SQL = {"Int8": "TINYINT", "Int16": "SMALLINT", "Int32": "INT", "Int64": "B
              "LargeBinary": "BYTEA", "BinaryView": "BYTEA", "Time32": "TIME", "Time64": "TIME", "Interval": "INTERVAL", "Duration": "INTERVAL"}
 
 
+# An older build's SQL names (`answer::sql_name` from #1161 to step 8's type names) by this build's one name
+# (`type_names::name`, Postgres's words).
+ONE_NAME = {"TINYINT": "tinyint", "SMALLINT": "smallint", "INT": "integer", "BIGINT": "bigint", "TINYINT UNSIGNED": "utinyint",
+            "SMALLINT UNSIGNED": "usmallint", "INT UNSIGNED": "uinteger", "BIGINT UNSIGNED": "ubigint", "REAL": "real",
+            "DOUBLE": "double precision", "VARCHAR": "text", "BOOLEAN": "boolean", "DATE": "date", "BYTEA": "bytea",
+            "TIME": "time without time zone", "INTERVAL": "interval"}
+
+
+def one_name(t):
+    """An older build's SQL name (`BIGINT`, `DECIMAL(10, 2)`, `TIMESTAMP(3) WITH TIME ZONE`, `VECTOR(3)`, `INT[]`) as this
+    build's one name (`bigint`, `numeric(10,2)`, `timestamp(3) with time zone`, `vector(3)`, `integer[]`); one of this
+    build's, or a name it doesn't know, as it is."""
+    if t.endswith("]"):
+        base, _, n = t[:-1].rpartition("[")
+        return f"{one_name(base)}[{n}]"
+    m = re.fullmatch(r"DECIMAL\((\d+),\s*(-?\d+)\)", t)
+    if m:
+        return f"numeric({m[1]},{m[2]})"
+    m = re.fullmatch(r"TIMESTAMP(\(\d\))?( WITH TIME ZONE)?", t)
+    if m:
+        return f"timestamp{m[1] or ''} {'with' if m[2] else 'without'} time zone"
+    m = re.fullmatch(r"VECTOR\((\d+)\)", t)
+    return f"vector({m[1]})" if m else ONE_NAME.get(t, t)
+
+
 def sql_named(t):
-    """A column's type by its SQL name, as `answer::sql_name` names it: a release before #1161 (12-02) said Arrow's in
-    information_schema (`Int64`, `Timestamp(Microsecond, None)`), this build `BIGINT`, `TIMESTAMP`. Both are read so here,
-    so a type that changed tells, and its new name doesn't. A name it doesn't know stays as it is."""
+    """A column's type by its one name (`one_name`), whichever its node said: a release before #1161 (12-02) said Arrow's in
+    information_schema (`Int64`, `Timestamp(Microsecond, None)`), one before step 8's type names `BIGINT`, `TIMESTAMP`,
+    this build `bigint`, `timestamp without time zone`. All are read so here, so a type that changed tells, and its new
+    name doesn't. A name it doesn't know stays as it is."""
+    return one_name(_old_sql(t))
+
+
+def _old_sql(t):
     t = t.strip()
     if t in ARROW_SQL.values() or not t:
         return t
@@ -518,7 +548,7 @@ def ask(n, v, ids=None):
             except Failed:
                 pass
         got = n.q(sql)
-        if name == "columns":  # (each type by its SQL name, whichever its node said: `sql_named`)
+        if name == "columns":  # (each type by its one name, whichever its node said: `sql_named`)
             got = [dict(r, data_type=sql_named(r["data_type"])) if isinstance(r, dict) and "data_type" in r else r for r in got]
         out[name] = canonical(got)
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
