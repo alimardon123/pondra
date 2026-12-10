@@ -697,12 +697,27 @@ pub async fn planned(ctx: &SessionContext, sql: &str) -> anyhow::Result<LogicalP
 /// (`parsed::already`, which a caller with none still goes by); its lambdas are read from it too (`friendly::lambdas`).
 /// `tree` is `sql`'s parse: the one-parse check holds it to DataFusion's parse of `sql` (`checked`).
 pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
+    planned_in(&ctx.state(), sql, tree).await // (one copy of the session's state: each is a clone of all of it, ~80K instructions a query)
+}
+
+/// A view's query planned as `sql` plans it, in `state`: a copy of its session's state taken once for every view a session
+/// registers (`query::register_views`), where `sql` made two for each, one of them a frame's.
+pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -> anyhow::Result<LogicalPlan> {
+    let plan = planned_in(state, sql, None).await?;
+    read_only().verify_plan(&plan)?;
+    Ok(match plan.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Union(..))) {
+        true => text_unions(datafusion::dataframe::DataFrame::new(state.clone(), plan))?.into_unoptimized_plan(), // (rare: as `run` gives it)
+        false => plan,
+    })
+}
+
+/// `planned_from`, in `state`.
+async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
-    let state = ctx.state(); // (one copy of the session's state: each is a clone of all of it, ~80K instructions a query)
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `pattern::reworded`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
-    let as_looks = parses_as_looks(&state);
+    let as_looks = parses_as_looks(state);
     let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
         Some(stmt) => (Some(stmt), false),
         None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
@@ -711,7 +726,7 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
         },
     };
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
-        datafusions_parse(&state, sql, stmt)?;
+        datafusions_parse(state, sql, stmt)?;
     }
     match stmt {
         Some(stmt) => state.statement_to_plan(stmt).await,
