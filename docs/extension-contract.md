@@ -73,6 +73,11 @@ removes or changes one of these fails.
   bytes that write a batch, and `write-finish` the file's last bytes. `options` are the caller's, a JSON object of strings.
 - **What `statement` answers:** `{"sql": […]}`, run in order as the caller; `{"put": {"kind", "name", "definition"}}`; or
   `{"drop": {"kind", "name"}}`. Later answers are additions.
+- **Who vouches for an extension:** three roots. Pondra's index signs what its CI built from source; the lake's admin key
+  loads only in that lake; after 1.0, repositories a lake names, each pinning its keys by fingerprint. Each signer is an
+  ed25519 key known by its fingerprint, and a node loads an unsigned extension only when its admin starts it with
+  `PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`. The record keeps where each extension came from and which key signed it, so a
+  new root changes no record; `extensions()` shows both as `installed_from` and `signed_by`.
 - **SQL and the request API**, as ADR-068 keeps them: what an extension says to Pondra through `request@1` is what a
   client may say through a door.
 

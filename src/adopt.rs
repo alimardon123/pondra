@@ -221,6 +221,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
             if !c.added.is_empty() {
                 crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
             }
+            if !c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty() {
+                crate::views::not_taken_back(lake, &c.table, &meta).await?; // (a keyed table's rows its views take back are looked up on the leader)
+            }
             if (!c.removed.is_empty() || !c.deleted.is_empty()) && meta.expect.iter().any(crate::rules::whole::is_whole) {
                 // (the rows its files took out would be read back to take theirs back: not yet)
                 return Err(crate::codes::coded("0A000", format!("{} keeps whole-table rules' running totals, which another engine's delete or rewrite of its files would leave wrong: change its rows through Pondra (DELETE, UPDATE)", c.table)));
@@ -255,9 +258,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
                     }
                 }
             }
-            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false }; // (the job, once)
+            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone() });
+            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
             let (record, lost) = match crate::copy::load_of(&c.job) {
                 Some(load) => crate::copy::entries(lake, &load, &c.job, c.added.iter().map(|f| f.rows).sum()).await?,
@@ -297,6 +300,7 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
         if m.looked_up {
             return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));
         }
+        crate::views::not_taken_back(lake, table, &m).await?; // (nor views that take back the rows it replaces: B3)
         if !m.expect.is_empty() || m.links().next().is_some() {
             return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach another engine's change to a keyed table yet")));
         }
@@ -308,7 +312,7 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
         lake.ids.refill(seq.block().await?);
     };
     let batch = crate::sys::stamp(&rows, first)?;
-    let append = Append { table: table.into(), src: Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] };
+    let append = Append { table: table.into(), src: Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
     loop {
         match seq.submit(crate::log::pack(lake, std::slice::from_ref(&append)).await?).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: derive again)

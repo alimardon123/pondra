@@ -5,7 +5,14 @@ says what Pondra does now and the date by which it is fixed or looked at again, 
 (pgx/B3). The run fails when a gap is past its date, when a gap now answers as DuckDB does (move it to FORMS), and when a
 gap said "refused" answers anything at all (a wrong answer is never a known gap).
 
-A form is a query, or a list: statements run first on both, then the query. The tables are SETUP's."""
+A form is a query, or a list: statements run first on both, then the query. The tables are SETUP's.
+
+A type's name is compared by its meaning: every door names a column's type by one name, Postgres's (`integer`, `text`,
+`double precision`), so DESCRIBE's column_type is checked with DuckDB's word read as that name (`one_name`). `typeof`,
+DuckDB's function, keeps DuckDB's words on purpose and is compared as it is (Postgres has none: a ported
+`typeof(x) = 'VARCHAR'` must answer as DuckDB's does)."""
+
+import re
 
 # (u, w: two small tables of other columns; t: a list and a struct column beside plain ones)
 SETUP = [
@@ -425,3 +432,42 @@ GAPS = {
     "intervals group by their fields": ("SELECT count(DISTINCT i) AS a FROM (VALUES (INTERVAL '1 day'), (INTERVAL '24 hours')) v(i)", "2027-03-01", "differs", "GROUP BY, DISTINCT, min, max, a join's keys and a window's ORDER BY take '1 day' and '24 hours' as two intervals; comparisons and ORDER BY compare spans (a month 30 days, a day 24 hours), as Postgres and DuckDB do everywhere"),
     "a REAL compared with a DECIMAL compares DOUBLEs": ("SELECT CAST(0.1 AS REAL) = 0.1 AS a", "2027-06-01", "differs", "a REAL meeting a DECIMAL in a comparison or arithmetic is read as a DOUBLE, as Postgres reads it (false); DuckDB compares FLOATs (true)"),
 }
+
+
+# DuckDB's type words by Pondra's one name for the type (`base/src/type_names.rs`, `name`).
+DUCK_WORDS = {"BOOLEAN": "boolean", "TINYINT": "tinyint", "SMALLINT": "smallint", "INTEGER": "integer", "BIGINT": "bigint",
+              "UTINYINT": "utinyint", "USMALLINT": "usmallint", "UINTEGER": "uinteger", "UBIGINT": "ubigint", "FLOAT": "real",
+              "DOUBLE": "double precision", "VARCHAR": "text", "BLOB": "bytea", "DATE": "date", "TIME": "time without time zone",
+              "TIMESTAMP": "timestamp without time zone", "TIMESTAMP_S": "timestamp(0) without time zone",
+              "TIMESTAMP_MS": "timestamp(3) without time zone", "TIMESTAMP_NS": "timestamp(9) without time zone",
+              "TIMESTAMP WITH TIME ZONE": "timestamp with time zone", "INTERVAL": "interval", "UUID": "uuid", '"NULL"': "unknown"}
+
+
+def _parts(t):
+    """A STRUCT's or a MAP's parts, split at its top-level commas."""
+    parts, depth, at = [], 0, 0
+    for i, c in enumerate(t):
+        depth += c in "([" and 1 or c in ")]" and -1 or 0
+        if c == "," and depth == 0:
+            parts.append(t[at:i].strip())
+            at = i + 1
+    return parts + [t[at:].strip()]
+
+
+def one_name(duck):
+    """DuckDB's name of a type as Pondra's one name for it (`DUCK_WORDS`; a list's, a struct's, a map's and a decimal's
+    from their parts', `FLOAT[n]` as pgvector's `vector(n)`). A word not listed is as it was, so it differs."""
+    t = duck.strip()
+    m = re.fullmatch(r"(.+)\[(\d*)\]", t)
+    if m:
+        return f"vector({m[2]})" if m[1] == "FLOAT" and m[2] else f"{one_name(m[1])}[{m[2]}]"
+    m = re.fullmatch(r"DECIMAL\((\d+),\s*(\d+)\)", t)
+    if m:
+        return f"numeric({m[1]},{m[2]})"
+    if t.startswith("MAP(") and t.endswith(")"):
+        return "map(" + ", ".join(one_name(p) for p in _parts(t[4:-1])) + ")"
+    if t.startswith("STRUCT(") and t.endswith(")"):
+        field = lambda p: (lambda m: f"{m[1]} {one_name(m[2])}")(re.fullmatch(r'("(?:[^"]|"")*"|\S+)\s+(.+)', p))
+        return "struct(" + ", ".join(field(p) for p in _parts(t[7:-1])) + ")"
+    return DUCK_WORDS.get(t, t)
+

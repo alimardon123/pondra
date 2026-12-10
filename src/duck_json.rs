@@ -15,13 +15,12 @@ use crate::pg_json_edit::position;
 use crate::pg_json_make::{as_text, fail, is_json_field, is_null_at, make, refuse, text_at, Arg};
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, GenericListArray, OffsetSizeTrait};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType, UInt64Type};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType, UInt64Type};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use regex::Regex;
 use serde::Serialize;
@@ -996,7 +995,7 @@ fn scalar_of(v: &Value, f: &Field, strict: Option<&str>) -> Result<ScalarValue> 
         (DataType::List(_), _) => wrong("an array"),
         _ => match (leaf(v, f), strict) {
             (Some(s), _) if !s.is_null() => Ok(s),
-            (_, Some(func)) => Err(refuse("22P02", format!("{func}: {} doesn't cast to {}", text(v), crate::answer::sql_name(f.data_type())))),
+            (_, Some(func)) => Err(refuse("22P02", format!("{func}: {} doesn't cast to {}", text(v), crate::type_names::name(f.data_type())))),
             (_, None) => ScalarValue::try_from(f.data_type()),
         },
     }
@@ -1156,11 +1155,11 @@ mod tests {
         register(&ctx);
         for (sql, code, words) in [
             ("SELECT json_transform_strict('{\"a\":1}', '{\"a\":\"INTEGER\",\"b\":\"VARCHAR\"}')", "22023", "no key \"b\""),
-            ("SELECT from_json_strict('{\"a\":\"x\"}', '{\"a\":\"INTEGER\"}')", "22P02", "\"x\" doesn't cast to INT"),
-            ("SELECT from_json_strict('{\"a\":300}', '{\"a\":\"TINYINT\"}')", "22P02", "300 doesn't cast to TINYINT"),
+            ("SELECT from_json_strict('{\"a\":\"x\"}', '{\"a\":\"INTEGER\"}')", "22P02", "\"x\" doesn't cast to integer"),
+            ("SELECT from_json_strict('{\"a\":300}', '{\"a\":\"TINYINT\"}')", "22P02", "300 doesn't cast to tinyint"),
             ("SELECT from_json_strict('5', '{\"a\":\"INTEGER\"}')", "22023", "expected an object, got 5"),
             ("SELECT from_json_strict('{\"a\":5}', '{\"a\":[\"INTEGER\"]}')", "22023", "expected an array, got 5"),
-            ("SELECT from_json_strict('5', '\"DATE\"')", "22P02", "5 doesn't cast to DATE"),
+            ("SELECT from_json_strict('5', '\"DATE\"')", "22P02", "5 doesn't cast to date"),
         ] {
             let e = match ctx.sql(sql).await {
                 Err(e) => e,

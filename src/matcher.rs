@@ -228,7 +228,7 @@ fn defines_of(spec: &Spec, syms: usize) -> Result<(Vec<Define>, Vec<SlotSpec>)> 
 
 /// The states a pattern may compile to. A count in `{n,m}` multiplies its body, so past this a pattern is refused by
 /// name rather than run slowly.
-const STATES: usize = 10_000;
+pub(crate) const STATES: usize = 10_000;
 
 /// The parts a pattern may compile to, each emit counted. An empty group pushes no state, so STATES doesn't see a nest of
 /// empty counts, which runs for hours; counting every part does. Past it the pattern is refused by name.
@@ -396,6 +396,14 @@ impl Compiler {
     }
 }
 
+/// A pattern's program, as text: a test's proof that two texts compile alike.
+#[cfg(test)]
+pub(crate) fn program(text: &str) -> Result<String> {
+    let mut c = Compiler { code: vec![], parts: 0 };
+    c.emit(&read(text)?.0, false)?;
+    Ok(format!("{:?}", c.code))
+}
+
 /// A Split that goes to `body` first when greedy, and to `exit` first when not.
 fn choice(body: usize, exit: usize, greedy: bool) -> Inst {
     match greedy {
@@ -405,7 +413,7 @@ fn choice(body: usize, exit: usize, greedy: bool) -> Inst {
 }
 
 /// The next order of positions after `v` in lexicographic order, or false when `v` was the last one.
-fn next_order(v: &mut [usize]) -> bool {
+pub(crate) fn next_order(v: &mut [usize]) -> bool {
     let Some(i) = (1..v.len()).rev().find(|&i| v[i - 1] < v[i]) else { return false };
     let j = (i..v.len()).rev().find(|&j| v[j] > v[i - 1]).unwrap_or(i);
     v.swap(i - 1, j);
@@ -505,7 +513,7 @@ fn num_add(acc: Option<Num>, v: &ScalarValue) -> Result<Num> {
         (None, ScalarValue::Int64(Some(x))) => Num::Int(*x),
         (Some(Num::Int(s)), ScalarValue::Int64(Some(x))) => Num::Int(s.checked_add(*x).ok_or_else(|| coded("22003", "bigint out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::UInt64(Some(x))) => Num::Uint(*x),
-        (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.checked_add(*x).ok_or_else(|| coded("22003", "UBIGINT out of range: a MATCH_RECOGNIZE sum"))?),
+        (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.checked_add(*x).ok_or_else(|| coded("22003", "ubigint out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(*x),
         (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.checked_add(*x).ok_or_else(|| coded("22003", "numeric out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Float64(Some(x))) => float_add(0.0, 0.0, *x),
@@ -1886,8 +1894,9 @@ fn first_int(column: &ArrayRef) -> Result<i64> {
 
 
 /// A PATTERN's text as a pattern, and the symbols it names in the order they first appear (a symbol's number is its place
-/// here: the DEFINE columns go by it, and so do the matcher's conditions). Read here, not by sqlparser, which refuses forms
-/// standard SQL has: `{- b -}` of more than a symbol, and PERMUTE of alternatives. A refusal is 42601 and quotes the pattern.
+/// here: the DEFINE columns go by it, and so do the matcher's conditions). The text is sqlparser's own of the clause's
+/// pattern (`pattern::clause_of`), the forms it refuses written as forms it reads (`pattern::spelled`). A refusal is 42601
+/// and quotes the pattern.
 pub fn read(text: &str) -> Result<(Pattern, Vec<String>)> {
     let mut p = Pat { src: text, at: 0, syms: vec![] };
     let node = p.alt()?;

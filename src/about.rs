@@ -746,6 +746,9 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
         };
         let has = |col: &str| outputs.iter().any(|n| n == col);
         levels_there(&c, &name, &has)?;
+        if c.set.iter().any(|(k, _)| k == crate::ddl::BINDING.name) {
+            crate::ddl::bindings_kept(lake).await?; // (12-09 audit L5)
+        }
         let (about, noted) = match &c.column {
             Some(col) => {
                 if !has(col) {

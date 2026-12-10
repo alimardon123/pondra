@@ -5,7 +5,7 @@
 // gives each in SQL and in Python. Kinds and actions are registries (`register.objectKind`,
 // `register.objectAction`): users, roles and grants (round 29, part 2), flows (round 30) and
 // an extension's own come in the same way. Loaded when the Data tree is first used.
-import { h, svg, S, R, run, rows, ident, quote, toast, menu, prompt, pop, confirmed, sqlType, call, moreStyle, MODE, fileUrl, fileSql, home } from './core.js';
+import { h, svg, S, R, run, rows, ident, quote, toast, menu, prompt, pop, confirmed, sqlType, typeKind, call, moreStyle, MODE, fileUrl, fileSql, home } from './core.js';
 import { highlighted } from './editor.js';
 import { copyText, fetchRows, downloadItems } from './grid.js';
 
@@ -51,7 +51,7 @@ const access = (on, ok = true) => ok ? { label: 'Who has access…', icon: 'user
 const py = s => /"""/.test(s) ? `'''\n${s}\n'''` : `"""\n${s}\n"""`;
 
 /** A value to start a column with, by its type (an INSERT's template). */
-const sample = d => /^(U?Int|Float|Decimal)/.test(d) ? '0' : /^Boolean/.test(d) ? 'false' : /^Date/.test(d) ? "DATE '2026-01-01'" : /^Timestamp/.test(d) ? "TIMESTAMP '2026-01-01 00:00:00'" : /^(Utf8|LargeUtf8|Utf8View)/.test(d) ? "''" : 'NULL';
+const sample = d => { const t = sqlType(d), k = typeKind(t); return /^(num|dec)$/.test(k) ? '0' : k === 'bool' ? 'false' : k === 'date' ? "DATE '2026-01-01'" : /^timestamp/i.test(t) ? "TIMESTAMP '2026-01-01 00:00:00'" : k === 'text' ? "''" : 'NULL'; }; // (by its kind: the catalog's one name, or Arrow's)
 const cols = t => t.columns.filter(c => !c.n.startsWith('_') || !/^_(row_id|version|created_at|updated_at|deleted)$/.test(c.n));
 const keyOf = t => t.o.key?.length ? t.o.key : [cols(t)[0]?.n].filter(Boolean);
 

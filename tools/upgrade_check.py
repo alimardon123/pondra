@@ -458,10 +458,40 @@ ARROW_SQL = {"Int8": "TINYINT", "Int16": "SMALLINT", "Int32": "INT", "Int64": "B
              "LargeBinary": "BYTEA", "BinaryView": "BYTEA", "Time32": "TIME", "Time64": "TIME", "Interval": "INTERVAL", "Duration": "INTERVAL"}
 
 
+# An older build's SQL names (`answer::sql_name` from #1161 to step 8's type names) by this build's one name
+# (`type_names::name`, Postgres's words).
+ONE_NAME = {"TINYINT": "tinyint", "SMALLINT": "smallint", "INT": "integer", "BIGINT": "bigint", "TINYINT UNSIGNED": "utinyint",
+            "SMALLINT UNSIGNED": "usmallint", "INT UNSIGNED": "uinteger", "BIGINT UNSIGNED": "ubigint", "REAL": "real",
+            "DOUBLE": "double precision", "VARCHAR": "text", "BOOLEAN": "boolean", "DATE": "date", "BYTEA": "bytea",
+            "TIME": "time without time zone", "INTERVAL": "interval"}
+
+
+def one_name(t):
+    """An older build's SQL name (`BIGINT`, `DECIMAL(10, 2)`, `TIMESTAMP(3) WITH TIME ZONE`, `VECTOR(3)`, `INT[]`) as this
+    build's one name (`bigint`, `numeric(10,2)`, `timestamp(3) with time zone`, `vector(3)`, `integer[]`); one of this
+    build's, or a name it doesn't know, as it is."""
+    if t.endswith("]"):
+        base, _, n = t[:-1].rpartition("[")
+        return f"{one_name(base)}[{n}]"
+    m = re.fullmatch(r"DECIMAL\((\d+),\s*(-?\d+)\)", t)
+    if m:
+        return f"numeric({m[1]},{m[2]})"
+    m = re.fullmatch(r"TIMESTAMP(\(\d\))?( WITH TIME ZONE)?", t)
+    if m:
+        return f"timestamp{m[1] or ''} {'with' if m[2] else 'without'} time zone"
+    m = re.fullmatch(r"VECTOR\((\d+)\)", t)
+    return f"vector({m[1]})" if m else ONE_NAME.get(t, t)
+
+
 def sql_named(t):
-    """A column's type by its SQL name, as `answer::sql_name` names it: a release before #1161 (12-02) said Arrow's in
-    information_schema (`Int64`, `Timestamp(Microsecond, None)`), this build `BIGINT`, `TIMESTAMP`. Both are read so here,
-    so a type that changed tells, and its new name doesn't. A name it doesn't know stays as it is."""
+    """A column's type by its one name (`one_name`), whichever its node said: a release before #1161 (12-02) said Arrow's in
+    information_schema (`Int64`, `Timestamp(Microsecond, None)`), one before step 8's type names `BIGINT`, `TIMESTAMP`,
+    this build `bigint`, `timestamp without time zone`. All are read so here, so a type that changed tells, and its new
+    name doesn't. A name it doesn't know stays as it is."""
+    return one_name(_old_sql(t))
+
+
+def _old_sql(t):
     t = t.strip()
     if t in ARROW_SQL.values() or not t:
         return t
@@ -518,7 +548,7 @@ def ask(n, v, ids=None):
             except Failed:
                 pass
         got = n.q(sql)
-        if name == "columns":  # (each type by its SQL name, whichever its node said: `sql_named`)
+        if name == "columns":  # (each type by its one name, whichever its node said: `sql_named`)
             got = [dict(r, data_type=sql_named(r["data_type"])) if isinstance(r, dict) and "data_type" in r else r for r in got]
         out[name] = canonical(got)
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
@@ -771,12 +801,12 @@ def until(what, secs, step=0.5):
 LISTS = 6  # every table's columns kept as one list (`format::LISTS`): an older lake moves there by itself
 BOUNDS = 8  # files' ranges kept typed (`format::BOUNDS`): an older lake moves there by itself while a node knows no more than 16
 TOLD = 20  # how each version changed its table and whose it is, in its record (`format::TOLD`, with each file's commits, `format::STAMPS`, 17): a new lake starts there, an older one moves there by itself once every node knows it
-FORMAT = 24  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`)
+FORMAT = 25  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`; 25: a keyed table that views kept from each change follow, only when one is made, `format::TAKEN_BACK`)
 
 
 def format_check(new_bin, work, port, old=None):
-    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=25:
-    this build's format, 24, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
+    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=26:
+    this build's format, 25, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
     against `old`, the release before (version, binary), this build posing as one that knows only format 5
     (so the lake doesn't move on to its column lists by itself)."""
     checks, info = {}, {}

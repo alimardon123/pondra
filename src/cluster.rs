@@ -272,7 +272,6 @@ impl Cluster {
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             let mut reached: Option<Instant> = None; // (since when we reach the bucket the leader says it can't)
             let mut missed = false; // (the last beat went unanswered)
-            let mut slow = false; // (…and wasn't refused at once: the leader may be there, slow to reach: `still_there`)
             let mut there_since: Option<Instant> = None; // (since when the leader, past its lease, is still there by its bell's answer)
             let mut ear: Option<Ear> = None; // (its bell, rung at the first slow beat: `still_there`)
             loop {
@@ -292,7 +291,7 @@ impl Cluster {
                 missed = !answer.as_ref().is_ok_and(|r| r.ok() || r.headers.contains_key(CUT_OFF_HEADER)); // (a leader cut off answers: its branch below keeps its pace)
                 // (refused at once: nothing listens at the leader's address. Answered with an error, or not in time: a
                 // process may be there, slow to reach)
-                slow = missed && (answer.is_ok() || sent.elapsed() >= Duration::from_secs(1));
+                let slow = missed && (answer.is_ok() || sent.elapsed() >= Duration::from_secs(1)); // (…and wasn't refused at once: the leader may be there, slow to reach: `still_there`)
                 if slow && ear.is_none() && self.may_lead {
                     // (rung now, not at the lease: its answer, a mark in `HEARD`, is in by then or soon after, so a
                     // frozen leader is passed about as soon as before)

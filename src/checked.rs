@@ -22,7 +22,6 @@ use datafusion::logical_expr::{
 };
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::sort_properties::ExprProperties;
-use datafusion::logical_expr::statistics::Distribution;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
@@ -142,9 +141,6 @@ impl PhysicalExpr for Negated {
     fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
         self.0.propagate_constraints(interval, children)
     }
-    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
-        self.0.evaluate_statistics(children)
-    }
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         self.0.get_properties(children)
     }
@@ -203,12 +199,6 @@ impl PhysicalExpr for Fast {
     }
     fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
         self.0.propagate_constraints(interval, children)
-    }
-    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
-        self.0.evaluate_statistics(children)
-    }
-    fn propagate_statistics(&self, parent: &Distribution, children: &[&Distribution]) -> Result<Option<Vec<Distribution>>> {
-        self.0.propagate_statistics(parent, children)
     }
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         self.0.get_properties(children)
@@ -442,7 +432,7 @@ fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if (lo..=hi).contains(&answer) {
         return None;
     }
-    let why = format!("{} out of range: {text}", crate::answer::sql_name(&t));
+    let why = format!("{} out of range: {text}", crate::type_names::name(&t));
     let null = ScalarValue::try_from(&t).ok()?;
     let call = ScalarUDF::new_from_impl(Overflowed(Signature::any(2, Volatility::Volatile)));
     Some(Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(call), vec![Expr::Literal(ScalarValue::Utf8(Some(why)), None), Expr::Literal(null, None)])))
@@ -598,7 +588,7 @@ impl AggregateUDFImpl for CheckedSum {
 const WIDE: DataType = DataType::Decimal128(38, 0);
 
 /// A UBIGINT sum past its range refuses in these words (the way out is a cast).
-const UBIGINT_WORDS: &str = "UBIGINT out of range: a sum past a UBIGINT (cast its values to DECIMAL(38, 0) to sum past it)";
+const UBIGINT_WORDS: &str = "ubigint out of range: a sum past a ubigint (cast its values to DECIMAL(38, 0) to sum past it)";
 
 fn over(words: &'static str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("22003", words))

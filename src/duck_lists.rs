@@ -65,6 +65,7 @@ pub fn with_aliases(inner: Arc<ScalarUDF>, name: &str, aliases: Vec<String>) -> 
 pub fn bigint(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Big, name, vec![]) }
 
 /// `inner`, under its own names, refused past `MOST` before it builds its answer (Spark's `space` and `array_repeat`, `fits`).
+#[cfg(feature = "spark")]
 pub(crate) fn sized(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Sized) }
 
 /// `inner`, under its own names, counting a list's items where it is given one.
@@ -203,7 +204,7 @@ impl Lists {
         let mut offsets = vec![0i32];
         for i in 0..n {
             if a.is_valid(i) && b.is_valid(i) {
-                out.extend(0, res.value_offsets()[i] as usize, res.value_offsets()[i + 1] as usize);
+                out.try_extend(0, res.value_offsets()[i] as usize, res.value_offsets()[i + 1] as usize)?;
             }
             offsets.push(out.len() as i32);
         }
@@ -282,7 +283,7 @@ impl Lists {
             let (s, e) = (l.value_offsets()[i] as usize, l.value_offsets()[i + 1] as usize);
             let m = if l.is_valid(i) { times(i) } else { None };
             for _ in 0..m.filter(|_| e > s).unwrap_or(0) {
-                out.extend(0, s, e);
+                out.try_extend(0, s, e)?;
             }
             offsets.push(out.len() as i32);
             valid.push(m.is_some());

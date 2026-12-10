@@ -1946,8 +1946,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    columns to the table's types). Written as it was, a table with an `INTERVAL` column never left
    the log, and its `DROP TABLE` failed (the 0.33.0 gates). `harness.py tiering`: "INTERVAL columns
    tiered, merged and changed, read back exactly".
-258. **One table's tiering round failing stops no other table's** (`app::each`, in `app::App::tier_all`):
-   each table's fold, purge and maintenance is its own, and the round names every table that failed
+258. **One table's tiering round failing stops no other table's** (`app::each`, in `app::App::tier_step` and `compact_step`):
+   each table's fold, purge and maintenance is its own, and each step names every table that failed
    once the rest are done. With one round for all, a table with an `INTERVAL` column stopped every
    table of the lake from leaving the log. (No test makes a table's round fail now that 257 holds;
    `harness.py tiering` runs the per-table path, its `spans` table beside the others.)
@@ -3403,13 +3403,17 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    its median alone, or 5 ms, and none waits a tenth of it, or 1 s: not the p99, which a shared disk's syncs move;
    key lookups' and a dashboard's p99 within 2x). `cargo test --lib pace merges_wait`
 489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
-   round lets the lock go after its folds, purges and first publish; each table's merge reads its files as its entry
+   round's tier step (`App::tier_step`) holds the lock for its folds, purges and publish; its compaction step (`App::compact_step`,
+   the job kind `compaction`) merges outside it: each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
    and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
    waits for a big compaction. A keyed table keeping its past merges so too, the versions it let go swapped into its
    history with its files (its history tidied under the lock after), and a change to whether it keeps one lets the merge
-   go. One round's merges at a time (`App::merging`); CHECKPOINT, and a table with struct ids to check, do it all under
-   the lock. `cargo test --lib a_merge_runs_outside`, `a_keyed_tables_merge_beside_the_writes`
+   go. One compaction step's merges at a time (`App::merging`). The paced `tiering` kind's tier step leaves a table
+   being merged out where it would let the merge go (`tier::BeingMerged`: no purge, and no fold where its folds shadow
+   its older files or its purge is due); /tier, CHECKPOINT and the `tiering backlog` kind leave none out (a merge they
+   let go goes again). CHECKPOINT, and a table with struct ids to check, do it all under the lock.
+   `cargo test --lib a_merge_runs_outside`, `a_keyed_tables_merge_beside_the_writes`, `a_tier_step_leaves_a_table_being_merged`
 490. **A view's rows read the tables it joins as of the commit they were packed as of** (`Flush::packed`, M18b2). A GROUP
    BY view that joins other tables (`View::looks_up`) derives an append's rows from them as its node has them; a flush
    packed before one of them was written since goes back to be packed again (`log::commit`, `Owes::joins`), and so does
@@ -3645,7 +3649,13 @@ turn on auto-merge before its run starts. Three pull requests' runs go at once (
 account's runners are shared with the owner's other work, 2026-10-16; three on GitHub Pro, 2026-10-17;
 the repository variable `CI_SLOTS` changes it), and a run does only what its
 change touches (build.yml's `plan`: a change no check reads runs nothing; one that leaves the crate
-alone skips its unit tests).
+alone skips its unit tests). Within that, a pull request's own `ci` run (not the train's, not main's, not `full-ci`)
+runs only the harness sections, suite checks, upgrade steps and resilience parts its changes can reach:
+`tools/impact.py` takes each changed line to the function it is in and runs the units that ran that function on
+main's coverage map (`impact.yml`, nightly: the program built with coverage runs every unit, `tools/cover.py`), and
+anything it can't place (a public const, a macro, a file main added since the map, a check's helper) runs every unit.
+The run's summary says what it picked and why. The train runs every check before main has the change. A new harness
+section always runs on its pull request; `full-ci` runs everything.
 
 Add `--s3` to any of them with a simulated-R2 bucket to see the object-storage behaviour:
 
@@ -3660,7 +3670,7 @@ python3 tools/cluster.py failover --s3 --flag ack=replicated   # recovery of ack
 
 **A tiering failure is silent in the correctness tests** — reads stay correct, the log just stops
 draining — so it shows up as a throughput drop in `tools/bench/run.py live` (and as
-`tiering:` on the leader's stderr (once while it repeats) and `pondra_background_failures_total{job="tiering"}`), not as a test failure. `harness.py tiering`
+`tiering:` or `compaction:` on the leader's stderr (once while it repeats; a slow step's `slow tiering:` or `slow compaction:` line too) and `pondra_background_failures_total{job="tiering"}`), not as a test failure. `harness.py tiering`
 checks the log drains and the file count stays bounded; watch the live benchmark for the rest.
 
 **`failover` and `users` are the tests that catch read-consistency bugs.** `failover` fails about

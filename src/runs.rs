@@ -555,7 +555,7 @@ async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut 
         int(&|_| None),
     ];
     let batch = RecordBatch::try_new(schema, columns)?;
-    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false }, batch).await?;
+    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false, for_table: None }, batch).await?;
     Ok(())
 }
 
