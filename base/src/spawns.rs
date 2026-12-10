@@ -169,30 +169,53 @@ fn lock(list: &std::sync::Mutex<Started>) -> std::sync::MutexGuard<'_, Started> 
 /// its abort (a keep-alive would send one mark after its node gave its term back: 11-29 audit L3). Its handle then says it was
 /// cancelled, as an aborted task's does. The lock is held while it spawns, so `end` comes before or after, never between.
 fn track<T: Send + 'static>(list: &std::sync::Arc<std::sync::Mutex<Started>>, start: impl FnOnce(Leaves) -> tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
-    let mut started = lock(list);
-    if started.ended {
+    // (generic only in what it spawns: the list's part is `Place`'s, made once, not again in every spawn's copy)
+    let Some(place) = Place::take(list) else {
         let none = tokio::task::spawn(std::future::pending::<T>()); // (a handle, of a task that does nothing: aborted)
         none.abort();
         return none;
-    }
-    let slot = started.free.pop().unwrap_or_else(|| {
-        started.tasks.push(None);
-        started.tasks.len() - 1
-    });
-    struct Starting; // (this thread is starting it until this goes, by a panic too)
-    impl Drop for Starting {
-        fn drop(&mut self) { STARTING.with(|s| s.set((false, false))) }
-    }
-    STARTING.with(|s| s.set((true, false)));
-    let starting = Starting;
-    let t = start(Leaves { list: std::sync::Arc::downgrade(list), slot });
-    let gone = STARTING.with(|s| s.get().1);
-    drop(starting);
-    match gone {
-        true => started.free.push(slot),
-        false => started.tasks[slot] = Some(t.abort_handle()),
-    }
+    };
+    let t = start(place.leaves());
+    place.keep(t.abort_handle());
     t
+}
+
+/// A task's place in its list as it starts (`track`): the list's lock, held while it spawns, and its slot. This thread is
+/// starting a task (`STARTING`) until the place goes, by a panic too.
+struct Place<'a> {
+    list: &'a std::sync::Arc<std::sync::Mutex<Started>>,
+    started: std::sync::MutexGuard<'a, Started>,
+    slot: usize,
+}
+
+impl<'a> Place<'a> {
+    /// None once the list has ended (`Started::end`).
+    fn take(list: &'a std::sync::Arc<std::sync::Mutex<Started>>) -> Option<Self> {
+        let mut started = lock(list);
+        if started.ended {
+            return None;
+        }
+        let slot = started.free.pop().unwrap_or_else(|| {
+            started.tasks.push(None);
+            started.tasks.len() - 1
+        });
+        STARTING.with(|s| s.set((true, false)));
+        Some(Place { list, started, slot })
+    }
+
+    fn leaves(&self) -> Leaves { Leaves { list: std::sync::Arc::downgrade(self.list), slot: self.slot } }
+
+    /// The task started: its handle kept in its slot, or the slot free again when its future went at once.
+    fn keep(mut self, t: tokio::task::AbortHandle) {
+        match STARTING.with(|s| s.get().1) {
+            true => self.started.free.push(self.slot),
+            false => self.started.tasks[self.slot] = Some(t),
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) { STARTING.with(|s| s.set((false, false))) }
 }
 
 impl Started {
@@ -233,9 +256,9 @@ pub fn said(p: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// `f`, the node's own vital work ([`Vital::Stop`]): a panic in it stops the node (its `life`'s `stop`), and unwinds on.
-/// Where it runs (a task of the node's, or a job's run on the queries' runtime) is the caller's. (not an `async` fn: one that awaits the future it is given holds it twice, `leaving`)
-pub fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> impl Future<Output = T> {
-    AssertUnwindSafe(f).catch_unwind().map(move |r| match r {
+/// Where it runs (a task of the node's, or a job's run on the queries' runtime) is the caller's.
+pub async fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T>) -> T {
+    match AssertUnwindSafe(f).catch_unwind().await {
         Ok(v) => v,
         Err(p) => {
             // (a library's node restarting in place unwinds the task that asked for it, and its supervisor has been
@@ -246,7 +269,7 @@ pub fn stops_the_node<T>(life: crate::lifecycle::Life, f: impl Future<Output = T
             }
             std::panic::resume_unwind(p)
         }
-    })
+    }
 }
 
 tokio::task_local! {
@@ -303,9 +326,11 @@ impl Tasks {
     /// `stop`) when `vital` is [`Vital::Stop`], and ends only the task otherwise.
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, life) = (as_node(f), self.life.clone());
-        let f = match vital {
-            Vital::Stop => futures::future::Either::Left(stops_the_node(life, f)),
-            Vital::Own => futures::future::Either::Right(f),
+        let f = async move {
+            match vital {
+                Vital::Stop => stops_the_node(life, f).await,
+                Vital::Own => f.await,
+            }
         };
         track(&self.started, |leaves| tokio::spawn(leaving(f, leaves)))
     }
