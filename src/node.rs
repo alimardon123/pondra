@@ -2600,22 +2600,22 @@ mod tests {
             // (three rows, all in the log)
             run("INSERT INTO o VALUES ('a', 5), ('d', 6), ('d', 7)".into()).await;
             let now = lake.visible();
-            let (moved, c) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
+            let (moved, c, _) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
             assert_eq!((moved, c), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "all in the log");
-            assert_eq!(crate::rerun::sized(&lake, "med", &tables, now, now).await.unwrap(), (false, Change::default()), "nothing moved: nothing counted");
+            assert_eq!(crate::rerun::sized(&lake, "med", &tables, now, now).await.unwrap(), (false, Change::default(), false), "nothing moved: nothing counted");
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&c).1);
             // (the same three, in files now)
             app.tier_all(0).await.unwrap();
-            assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "in files now");
+            assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }, false), "in files now");
             caught_up("three rows").await;
             let done = mark(&lake, "med").await;
             // (thirty rows, most of the table: run whole)
             let thirty = (0..30).map(|i| format!("('{}', {i})", ["a", "b", "e"][i % 3])).collect::<Vec<_>>().join(", ");
             run(format!("INSERT INTO o VALUES {thirty}")).await;
             let now = lake.visible();
-            let (moved, c) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
+            let (moved, c, _) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
             assert!(moved, "{c:?}");
             assert_eq!((c.wrote, c.took, c.tables), (30, 0, 37), "{c:?}");
             assert_eq!(pick(&c).0, Pick::Whole, "{}", pick(&c).1);
@@ -2624,7 +2624,7 @@ mod tests {
             assert_eq!(why, pick(&c).1);
             // (none of the thirty is 'c': they touch no key of `low`, whose WHERE may leave them out of every key)
             let d = mark(&lake, "low").await;
-            let (_, l) = crate::rerun::sized(&lake, "low", &tables, d, now).await.unwrap();
+            let (_, l, _) = crate::rerun::sized(&lake, "low", &tables, d, now).await.unwrap();
             let (w, why) = ran(&lake, "low", d, now).await;
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&Change { cut: true, ..l }).1);
@@ -6119,6 +6119,137 @@ mod tests {
                     true => assert!(format!("{:#}", then.unwrap_err()).contains("keeps only each key's newest version"), "set off: refused"),
                 }
             }
+        })
+        .await
+    }
+
+    /// `sql`'s one BIGINT column as `ctx` reads it, in order (J8 piece 2's as-of reads).
+    async fn bigints_in(ctx: datafusion::prelude::SessionContext, sql: &str) -> Vec<i64> {
+        use datafusion::arrow::array::AsArray;
+        let batches = crate::engine::sql(&ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).collect().await.unwrap();
+        batches.iter().flat_map(|b| b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>().values().to_vec()).collect()
+    }
+
+    /// J8 piece 2, F1: a read as of commit n (`query::session_as_of`) leaves out a row added after n that a tier round has
+    /// put in the table's files; `session_for` as of n, which reads the files as they are with the log to n, shows it.
+    #[tokio::test]
+    async fn session_as_of_leaves_out_a_row_added_since_after_a_tier_round() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE a (v BIGINT)", "INSERT INTO a VALUES (1)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let n = lake.visible();
+            run_sql(&app, &node, "INSERT INTO a VALUES (2)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("a")).await.unwrap().unwrap();
+            assert!(meta.rows_at > n, "the tier round moved a's files past {n}");
+            const SQL: &str = "SELECT v FROM a ORDER BY v";
+            assert_eq!(bigints_in(crate::query::session_for(&lake, SQL, "", Some(n), &node.scope).await.unwrap(), SQL).await, [1, 2], "its files as they are");
+            assert_eq!(bigints_in(crate::query::session_as_of(&lake, SQL, n, &node.scope).await.unwrap(), SQL).await, [1], "as of {n}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2, F1: once CHECKPOINT has purged a row deleted after commit n out of its file (`tier::purge`, by position),
+    /// `session_for` as of n no longer reads it; a read as of n (`query::session_as_of`) brings it back from `{t}$deleted`.
+    #[tokio::test]
+    async fn session_as_of_reads_a_row_deleted_since_after_a_purge() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE b (v BIGINT)", "INSERT INTO b VALUES (1), (2)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap(); // (its rows in its files)
+            let n = lake.visible();
+            run_sql(&app, &node, "DELETE FROM b WHERE v = 2").await.unwrap();
+            app.checkpoint().await.unwrap(); // (a tier round, then each changed table purged: `App::checkpoint`)
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("b")).await.unwrap().unwrap();
+            assert!(meta.purged() > n, "CHECKPOINT purged b past {n}");
+            const SQL: &str = "SELECT v FROM b ORDER BY v";
+            assert_eq!(bigints_in(crate::query::session_for(&lake, SQL, "", Some(n), &node.scope).await.unwrap(), SQL).await, [1], "its files as they are: the purged row is gone");
+            assert_eq!(bigints_in(crate::query::session_as_of(&lake, SQL, n, &node.scope).await.unwrap(), SQL).await, [1, 2], "as of {n}: back from b$deleted");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2, F1: a GROUP BY over joins reads each table as of its last run's commit d, so `rerun::whole(.., true)` is
+    /// false for a table that can't be read so (`past::as_of`): its past let go after d (false for any view), keyed with a
+    /// ttl (no past kept), or made again after d. A table changed since, but read as of d, is true.
+    #[tokio::test]
+    async fn whole_is_false_when_a_joined_tables_past_was_let_go_since() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE a (v BIGINT)", "CREATE TABLE b (v BIGINT)", "CREATE TABLE e (v BIGINT)", "CREATE TABLE k (id BIGINT PRIMARY KEY, ts TIMESTAMP)", "ALTER TABLE k SET (ttl = 'ts:60')", "INSERT INTO a VALUES (1)", "INSERT INTO b VALUES (1)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let d = lake.visible();
+            let meta = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap() }
+            };
+            // (a's past let go after d, as a purge's `settle` does once its retention has passed)
+            let mut m = meta("a").await;
+            m.past_from = Some((d + 1, crate::log::now_ms()));
+            lake.cat.commit(vec![(crate::store::table_key("a"), crate::store::json(&m))], &[]).await.unwrap();
+            // (b made again after d: a commit first, so the log's end is past d)
+            for sql in ["INSERT INTO e VALUES (1)", "DROP TABLE b", "CREATE TABLE b (v BIGINT)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert!(meta("b").await.made.is_some_and(|(v, _)| v > d), "b made again after {d}");
+            assert!(!crate::tier::keeps_past(&meta("k").await), "k, keyed with a ttl, keeps no past");
+            let whole = |t: &'static str, joined: bool| {
+                let lake = lake.clone();
+                async move { crate::rerun::whole(&lake, &[t.to_string()], d, joined).await.unwrap() }
+            };
+            assert!(!whole("a", false).await && !whole("a", true).await, "a's past let go after {d}: whole for no view");
+            assert!(whole("k", false).await && !whole("k", true).await, "k keeps no past: whole for a view of it alone, not for a join's steps");
+            assert!(whole("b", false).await && !whole("b", true).await, "b made again after {d}: not for a join's steps");
+            assert!(whole("e", false).await && whole("e", true).await, "e changed since {d}, and read as of it");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2, F1 item 6: another engine's commit that takes files out of a table (`adopt::file`) puts their rows in no
+    /// `$deleted`, so a read as of an earlier commit lacks them: `rerun::sized` says so for a range it falls in, and not for
+    /// a range of Pondra's own inserts and deletes.
+    #[tokio::test]
+    async fn sized_says_when_another_engines_commit_took_files_out() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE c (c_id BIGINT, seg VARCHAR)", "INSERT INTO c VALUES (1, 'a'), (2, 'b')"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let d = lake.visible();
+            for sql in ["INSERT INTO c VALUES (3, 'c')", "DELETE FROM c WHERE c_id = 1"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let tables = ["c".to_string()];
+            // (c stands for the view's own table too: `sized` reads only its entry)
+            let (moved, _, filed_out) = crate::rerun::sized(&lake, "c", &tables, d, lake.visible()).await.unwrap();
+            assert!(moved && !filed_out, "Pondra's own insert and delete: moved, nothing taken out by another engine");
+            app.tier_all(0).await.unwrap();
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c")).await.unwrap().unwrap();
+            let path = meta.files.first().expect("c's rows in a file").path.clone();
+            let d2 = lake.visible();
+            let out = crate::adopt::FileCommit { table: "c".into(), job: "another-engine-c".into(), removed: vec![path], ..Default::default() };
+            {
+                let _held = app.lock.lock().await; // (a file commit is the leader's, under the lake's lock, as `App::record_files` takes it)
+                crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[out]).await.unwrap();
+            }
+            assert!(lake.visible() > d2, "the file commit is a commit");
+            let (moved, _, filed_out) = crate::rerun::sized(&lake, "c", &tables, d2, lake.visible()).await.unwrap();
+            assert!(moved && filed_out, "another engine took a file of c out");
+            assert!(crate::rerun::sized(&lake, "c", &tables, d, lake.visible()).await.unwrap().2, "and over both ranges");
+            marks.abort();
         })
         .await
     }
