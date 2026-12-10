@@ -1,6 +1,6 @@
 //! Feeds (ADR-026): a materialized view over another Kafka cluster's topic
 //! (`CREATE MATERIALIZED VIEW orders_in AS SELECT … FROM k.orders`) is kept up to date as records
-//! arrive. Each partition of the topic is a shard, run on one live node (`place::runs_shard`):
+//! arrive. Each partition of the topic is a shard, run on one live node (`place::Shards`: dealt evenly):
 //! it fetches the records after the offset its view has, runs the view's query over them (it
 //! may join the lake's tables), and appends the rows with the offset it read up to as its
 //! producer's seq (`feed:{view}:{partition}`), the offset it started from as `prev`. The rows and
@@ -95,9 +95,9 @@ pub(crate) async fn look(app: App) -> Result<()> {
                 continue;
             }
         };
-        let job = format!("feed:{view}");
+        let shards = crate::place::Shards::here(&*app.members, &format!("feed:{view}"), parts.iter().max().map_or(0, |p| *p as usize + 1));
         for p in parts {
-            if crate::place::runs_shard(&*app.members, &job, p as u32) {
+            if shards.runs(p as u32) {
                 wanted.insert((view.clone(), p));
             }
         }

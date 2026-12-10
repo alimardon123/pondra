@@ -3985,8 +3985,6 @@ def finishes():
                                       "WHERE c.relname = 'stats' AND a.attnum > 0 ORDER BY a.attnum").fetchall()]
     star = list(q("SELECT * FROM stats WHERE region = 'east'")[0].keys())  # (a row with no NULL: the JSON leaves them out)
     refused = {
-        "median": _raises_text(lambda: q("CREATE MATERIALIZED VIEW m1 WITH (refresh = 'incremental') AS SELECT region, median(amount) AS m FROM sales GROUP BY region")),
-        "distinct": _raises_text(lambda: q("CREATE MATERIALIZED VIEW m2 WITH (refresh = 'incremental') AS SELECT region, count(DISTINCT store) AS s FROM sales GROUP BY region")),
         "detach": _raises_text(lambda: q("ALTER MATERIALIZED VIEW stats DETACH")),
         "final order": _raises_text(lambda: q("CREATE MATERIALIZED VIEW m4 AS SELECT date_bin(INTERVAL '1 minute', ts) AS minute, avg(amount) AS a FROM sales "
                                                "GROUP BY 1 ORDER BY a LIMIT 2 EMIT FINAL")),
@@ -4019,8 +4017,7 @@ def finishes():
         "SHOW CREATE gives the query as written; dropped and made again from it, the same answers": "avg(amount)" in shown and "stddev(amount)" in shown and again is True,
         "a restart: the same answers": _close(restarted, stored),
         "a view of one runs whole, == ad hoc": of_it,
-        "refused by name: median and DISTINCT asked to be incremental (else kept by key: `bykey`), DETACH, EMIT FINAL with ORDER BY, a renamed column": "needs every row" in refused["median"]
-            and "DISTINCT" in refused["distinct"] and "as it is read" in refused["detach"]
+        "refused by name: DETACH, EMIT FINAL with ORDER BY, a renamed column": "as it is read" in refused["detach"]
             and "ORDER BY" in refused["final order"] and refused["rename"] != "",
         "spread over three nodes == one node, the view read whole beside a sliced table": finishes_on_three(),
     }
@@ -4179,7 +4176,7 @@ def full_on_three():
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by, secs=60) for name, (query, by) in FULL_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
     taken = max(taken, _taken(A.port + i for i in range(3)))
     # REFRESH on a follower: the leader runs the view now, past its hour's lag, and the follower answers once it has (M17)
-    retry("CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders WHERE customer = 'now'", A.port + 1)
+    retry("CREATE MATERIALIZED VIEW hourly SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders WHERE customer = 'now'", A.port + 1)
     retry("INSERT INTO orders VALUES ('east', 'now', NULL, 1.0, TIMESTAMP '2026-10-06 00:00:00')", A.port + 2)
     held = retry("SELECT n FROM hourly", A.port + 2)
     retry("REFRESH MATERIALIZED VIEW hourly", A.port + 2)
@@ -4198,8 +4195,8 @@ def refreshed():
     after bulk and log INSERTs, UPDATEs and DELETEs (of the joined table too), a restart and on three
     nodes through a leader kill. A row that came out the same isn't written again; a view calling
     now() follows the clock with no write; what follows one takes its rows back; listed in
-    `pondra.flows` with why and what it follows; SHOW CREATE gives back `refresh = 'full'` when asked;
-    `lag` on an incremental view, and what each way can't do, refused by name. A view whose runs take
+    `pondra.flows` with why and what it follows; SHOW CREATE gives back what makes it;
+    `lag` and `refresh` refused by name (M16, M17). A view whose runs take
     a second answers a burst's last row within a few seconds of it (its tables gone still)."""
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=1).start()
@@ -4211,9 +4208,8 @@ def refreshed():
     q("INSERT INTO prices VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
     q("INSERT INTO orders " + ORDER_ROWS.format(1, 500))
     views = dict(FULL_VIEWS)
-    views["asked"] = ("SELECT region, sum(amount) AS total FROM orders GROUP BY region", "region")
     for name, (query, _) in views.items():
-        q(f"CREATE MATERIALIZED VIEW {name}{' WITH (refresh = ' + chr(39) + 'full' + chr(39) + ')' if name == 'asked' else ''} AS {query}")
+        q(f"CREATE MATERIALIZED VIEW {name} AS {query}")
     later = False
     same = lambda: {name: _bykey_same(q, name, query, by, secs=2 if not later else 30) for name, (query, by) in views.items()}
     made = same()  # (CREATE waited for the first run: no polling)
@@ -4244,7 +4240,7 @@ def refreshed():
     clock = first == 0 and until(lambda: q("SELECT n FROM clock")[0]["n"], 1, secs=20) == 1
     # REFRESH MATERIALIZED VIEW runs a view that runs its query again now, past its lag, and answers once it has (M17);
     # a view kept in each write's commit is current, so it answers at once
-    q("CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders WHERE customer = 'now'")
+    q("CREATE MATERIALIZED VIEW hourly SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders WHERE customer = 'now'")
     q("INSERT INTO orders VALUES ('east', 'now', NULL, 1.0, TIMESTAMP '2026-10-06 00:00:00')")
     held = q("SELECT n FROM hourly")
     q("REFRESH MATERIALIZED VIEW hourly")
@@ -4264,10 +4260,10 @@ def refreshed():
     # (schedules that never tick in a run: a '1 hour' task inserted a row of its own when a run crossed the hour)
     q("CREATE TASK load_more SCHEDULE 'cron 0 0 1 1 * UTC' AS INSERT INTO loaded VALUES (1)")
     q("CREATE TASK moves_yearly SCHEDULE 'cron 0 0 2 1 * UTC' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
-    q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
-    q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
-    if 60 - time.time() % 60 < 12:
-        time.sleep(60 - time.time() % 60 + 1)  # (a minute's tick isn't to fall between the write and the reads that it moved neither)
+    q("CREATE MATERIALIZED VIEW after_load AFTER load_more AS SELECT count(*) AS n FROM loaded")
+    q("CREATE MATERIALIZED VIEW at_minute SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
+    if not 6 <= time.time() % 60 <= 48:
+        time.sleep((66 - time.time() % 60) % 60)  # (no minute's tick, nor a late run of the last one, between the write and the reads that it moved neither)
     q("INSERT INTO loaded VALUES (1), (1)")
     time.sleep(3)
     moved = [q("SELECT n FROM after_load"), q("SELECT n FROM at_minute")]  # (still: a commit alone moves neither)
@@ -4277,16 +4273,18 @@ def refreshed():
     moves = {r["name"]: r["moves"] for r in q("SELECT name, moves FROM pondra.flows WHERE name IN ('after_load', 'at_minute', 'hourly', 'clock')")}
     shown_moves = [q(f"SHOW CREATE MATERIALIZED VIEW {v}")[0]["definition"] for v in ("after_load", "at_minute", "clock")]
     kept_task = _raises_text(lambda: q("DROP TASK load_more"))
+    # (M17a: a schedule on a view kept from each change keeps it by key: r5 is made, and its way read from pondra.flows)
+    q("CREATE MATERIALIZED VIEW r5 SCHEDULE '1 minute' AS SELECT region, sum(amount) AS t FROM orders GROUP BY region")
+    scheduled_way = q("SELECT refresh, reason, moves FROM pondra.flows WHERE name = 'r5'")
     moves_refused = {
-        "in commit": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r5 SCHEDULE '1 minute' AS SELECT region, sum(amount) AS t FROM orders GROUP BY region")),
-        "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'full') AFTER nobody AS SELECT count(*) AS n FROM orders")),
-        "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 WITH (refresh = 'full') SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
-        "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'full') SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
-        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 WITH (refresh = 'full') AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
+        "no task": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 AFTER nobody AS SELECT count(*) AS n FROM orders")),
+        "both": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r7 SCHEDULE '1 minute' AFTER load_more AS SELECT count(*) AS n FROM orders")),
+        "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
+        "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
-    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
+    q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP MATERIALIZED VIEW r5"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
-    q("CREATE MATERIALIZED VIEW held WITH (refresh = 'full') AS SELECT count(*) AS n FROM loaded")
+    q("CREATE MATERIALIZED VIEW held AS SELECT count(*) AS n FROM loaded")
     q("ALTER MATERIALIZED VIEW held SUSPEND")
     q("INSERT INTO loaded VALUES (1)")
     time.sleep(3)
@@ -4308,12 +4306,11 @@ def refreshed():
     follows = _bykey_same(q, "top_names", "SELECT customer FROM top WHERE amount > 150", "customer") and \
         _bykey_same(q, "top", views["top"][0], views["top"][1])
     listed = {r["name"]: r for r in q("SELECT name, kind, follows, refresh, reason FROM pondra.flows")}
-    shown = q("SHOW CREATE MATERIALIZED VIEW asked")[0]["definition"]
+    shown = q("SHOW CREATE MATERIALIZED VIEW top")[0]["definition"]
     refused = {
         "lag": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r1 WITH (lag = '1 minute') AS SELECT region, sum(amount) AS t FROM orders GROUP BY region")),
-        "incremental": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r2 WITH (refresh = 'incremental') AS SELECT customer FROM orders ORDER BY amount LIMIT 3")),
-        "final": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r3 WITH (refresh = 'full') AS SELECT date_bin(INTERVAL '1 day', ts) AS d, count(*) AS n FROM orders GROUP BY 1 EMIT FINAL")),
-        "nonsense": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r4 WITH (refresh = 'sometimes') AS SELECT * FROM orders")),
+        **{f"refresh {w}": _raises_text(lambda w=w: q(f"CREATE MATERIALIZED VIEW r_{w.replace(' ', '_')} WITH (refresh = '{w}') AS SELECT region, sum(amount) AS total FROM orders GROUP BY region"))
+           for w in ("incremental", "by key", "full", "sometimes")},
     }
     # (every view caught up with the last writes before its rows are kept: a view still running
     # behind them when it was read came back from the restart with the rows it then worked out)
@@ -4324,9 +4321,9 @@ def refreshed():
     restarted = all(settled.values()) and all(_close(q(f"SELECT * FROM {name} ORDER BY {by} NULLS FIRST"), stored[name]) for name, (_, by) in views.items())
     q("INSERT INTO orders " + ORDER_ROWS.format(3001, 3400))
     after_restart = same()
-    q("DROP MATERIALIZED VIEW top_names"); q("DROP MATERIALIZED VIEW asked")
+    q("DROP MATERIALIZED VIEW top_names"); q("DROP MATERIALIZED VIEW top")
     q(shown)
-    again = _bykey_same(q, "asked", views["asked"][0], "region")
+    again = _bykey_same(q, "top", views["top"][0], views["top"][1])
     # A burst's last rows aren't held back by the wait between runs: this view's runs take about a
     # second here (so ten seconds apart while rows come in), and it answers within a few seconds of
     # the burst's last row (eight or more without it).
@@ -4351,7 +4348,7 @@ def refreshed():
             sql(A.port, "CREATE TABLE orders (region VARCHAR, customer VARCHAR, amount DOUBLE)")
             t = time.time()
             try:
-                call(A.port, "POST", "/sql", b"CREATE MATERIALIZED VIEW hourly WITH (refresh = 'full') SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders", timeout=15)
+                call(A.port, "POST", "/sql", b"CREATE MATERIALIZED VIEW hourly SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders", timeout=15)
                 first_runs.append([round(time.time() - t, 2), sql(A.port, "SELECT n FROM hourly")])
             except Exception as e:
                 first_runs.append([round(time.time() - t, 2), str(e)[:200]])
@@ -4359,7 +4356,7 @@ def refreshed():
             fresh.kill()
     checks = {
         "right after CREATE: each view == its query (its first run works it out)": all(made.values()),
-        "ORDER BY … LIMIT, a window, DISTINCT, a subquery over its own table, a join with a median, a global aggregate, a keyed table's median, a sum asked == ad hoc after bulk and log INSERTs and upserts": all(inserted.values()),
+        "ORDER BY … LIMIT, a window, DISTINCT, a subquery over its own table, a join with a median, a global aggregate, a keyed table's median == ad hoc after bulk and log INSERTs and upserts": all(inserted.values()),
         "UPDATEs and DELETEs, of the joined table alone too: == ad hoc": all(changed.values()),
         "a row that came out the same isn't written again": kept_as_is and any(r["customer"] == "zz" for r in after),
         "a view calling now() follows the clock with no write (SCHEDULE '1 second')": clock,
@@ -4370,8 +4367,9 @@ def refreshed():
             and "load_more is waited for by materialized view after_load" in kept_task,
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
-        "refused by name: a schedule on a view kept in each commit, AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
-            "in its commit" in moves_refused["in commit"] and "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"]
+        "a schedule on a GROUP BY view kept from each change keeps it by key (M17)": scheduled_way[0]["refresh"] == "by key" and scheduled_way[0]["moves"] == "SCHEDULE '1 minute'" and "SCHEDULE '1 minute'" in scheduled_way[0]["reason"],
+        "refused by name: AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
+            "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"]
             and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
@@ -4382,13 +4380,13 @@ def refreshed():
         # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
         "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
             and "ORDER BY" in listed["top"]["reason"] and "window" in listed["ranks"]["reason"] and listed["kinds"]["refresh"] == "incremental"
-            and "twice" in listed["above"]["reason"] and "median()" in listed["by_tier"]["reason"] and "asked" in listed["asked"]["reason"]
+            and "twice" in listed["above"]["reason"] and "median()" in listed["by_tier"]["reason"]
             and sorted(listed["by_tier"]["follows"].split(", ")) == ["orders", "tiers"] and listed["by_tier"]["kind"] == "aggregate"
             and listed["price_med"]["follows"] == "prices" and "keyed" in listed["price_med"]["reason"],
-        "SHOW CREATE gives back what makes it (refresh = 'full' when asked)": "refresh = 'full'" in shown and again,
+        "SHOW CREATE gives back what makes it (a view run whole: its ORDER BY … LIMIT)": "LIMIT 5" in shown and again,
         "a restart: the same rows, and it goes on": restarted and all(after_restart.values()),
-        "refused by name: lag (now SCHEDULE), ORDER BY … LIMIT asked incremental, EMIT FINAL run whole, an unknown way":
-            "SCHEDULE '1 minute'" in refused["lag"] and "ORDER BY" in refused["incremental"] and "EMIT FINAL" in refused["final"] and "'full'" in refused["nonsense"],
+        "refused by name: lag (now SCHEDULE), and refresh in any word, 0A000 (retired: EXPLAIN CREATE says the way) (M16, M17)":
+            "SCHEDULE '1 minute'" in refused["lag"] and all(refused[f"refresh {w}"].startswith("501") and "refresh is retired" in refused[f"refresh {w}"] and "EXPLAIN CREATE MATERIALIZED VIEW" in refused[f"refresh {w}"] for w in ("incremental", "by key", "full", "sometimes")),
         "three nodes, rows written on followers through a leader kill: == ad hoc on every node; members worked out runs": full_on_three(),
         "a burst's last row is answered within a few seconds by a view whose runs take a second (ten apart while rows come in)": bool(burst) and burst < 5,
         "on a lake with no commit yet, CREATE of a view with a lag answers with its first run's rows (five fresh lakes)":
@@ -4406,12 +4404,12 @@ def refreshed():
 
 def bykey():
     """Materialized views kept by key (ADR-056): median, count(DISTINCT …), string_agg, array_agg,
-    HAVING, a NULL key and an expression key, and a sum asked to be kept by key. Each == its query
+    HAVING, a NULL key and an expression key, and a sum beside a count(DISTINCT …). Each == its query
     run ad hoc right after CREATE and after bulk and log INSERTs, UPDATEs moving rows between groups,
     DELETEs emptying one, a restart and on three nodes through a leader kill. A group that came out
     the same isn't written again; one that changed keeps its row's id; views of it follow; listed in
-    `pondra.flows` with why; SHOW CREATE gives back what makes it; what can't be kept by key refused
-    by name. Windows partitioned by columns the view selects (the latest row of each key, a top three
+    `pondra.flows` with why; SHOW CREATE gives back what makes it; what can't be kept by key run whole.
+    Windows partitioned by columns the view selects (the latest row of each key, a top three
     of each, two windows sharing a key, a top two over a join on the key) are kept by key too. Each key's
     first rows by a rank (row_number, rank, dense_rank) and the first rows of all (ORDER BY … LIMIT) are
     kept from the change while rows are only added, and from the table after an UPDATE or a DELETE."""
@@ -4425,10 +4423,10 @@ def bykey():
         q(s)
     q("INSERT INTO orders " + ORDER_ROWS.format(1, 500))  # (there before the views: their first run works every group out)
     views = dict(BYKEY_VIEWS)
-    views["totals"] = ("SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", "region")
+    views["totals"] = ("SELECT region, sum(amount) AS total, count(*) AS n, count(DISTINCT customer) AS customers FROM orders GROUP BY region", "region")
     views["regulars"] = ("SELECT region, count(DISTINCT customer) AS customers FROM orders GROUP BY region", "region")
     for name, (query, _) in views.items():
-        q(f"CREATE MATERIALIZED VIEW {name}{' WITH (refresh = ' + chr(39) + 'by key' + chr(39) + ')' if name == 'totals' else ''} AS {query}")
+        q(f"CREATE MATERIALIZED VIEW {name} AS {query}")
     same = lambda: {name: _bykey_same(q, name, query, by, secs=2 if not later else 30) for name, (query, by) in views.items()}
     later = False
     made = same()  # (CREATE waited for the first run: no polling)
@@ -4467,22 +4465,22 @@ def bykey():
     flows = all(follows[k] for k in ("busy", "sizes", "regulars"))
     listed = {r["name"]: r for r in q("SELECT name, kind, follows, refresh, reason FROM pondra.flows")}
     shown = q("SHOW CREATE MATERIALIZED VIEW totals")[0]["definition"]
-    by_key = " WITH (refresh = 'by key') AS "
-    refused = {
-        "order": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r1" + by_key + "SELECT region, median(amount) AS m FROM orders GROUP BY region ORDER BY m LIMIT 2")),
-        "join": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r2" + by_key + "SELECT o.region, median(p.amount) AS m FROM orders o JOIN prices p ON o.amount = p.id GROUP BY o.region")),
-        "now": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r3" + by_key + "SELECT region, median(amount) AS m FROM orders WHERE ts < now() GROUP BY region")),
-        "keyed": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r4" + by_key + "SELECT amount, count(DISTINCT id) AS n FROM prices GROUP BY amount")),
-        "unselected": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r5" + by_key + "SELECT median(amount) AS m FROM orders GROUP BY region")),
-        "window": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9" + by_key + "SELECT customer, rank() OVER (PARTITION BY region ORDER BY amount) AS r FROM orders")),
-        "every row": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r10" + by_key + "SELECT region, rank() OVER (ORDER BY amount) AS r FROM orders")),
-        "unjoined": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r11" + by_key + "SELECT customer, r FROM (SELECT o.customer, rank() OVER (PARTITION BY o.customer ORDER BY o.amount) AS r "
-                                           "FROM orders o JOIN managers m ON o.region = m.region)")),
-        "keyed join": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r12" + by_key + "SELECT region, r FROM (SELECT o.region, rank() OVER (PARTITION BY o.region ORDER BY o.amount) AS r "
-                                             "FROM orders o JOIN heads h ON o.region = h.region)")),
-        "incremental": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r6 WITH (refresh = 'incremental') AS SELECT region, median(amount) AS m FROM orders GROUP BY region")),
-        "final": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 WITH (refresh = 'by key') AS SELECT date_bin(INTERVAL '1 day', ts) AS d, count(*) AS n FROM orders GROUP BY 1 EMIT FINAL")),
-    }
+    # (refresh retired, M17: what by key can't keep, refused before when asked by key, is made and runs whole)
+    made_now = {}
+    for name, query in {
+        "r1": "SELECT region, median(amount) AS m FROM orders GROUP BY region ORDER BY m, region LIMIT 2",
+        "r2": "SELECT o.region, median(p.amount) AS m FROM orders o JOIN prices p ON o.amount = p.id GROUP BY o.region",
+        "r3": "SELECT region, median(amount) AS m FROM orders WHERE ts < now() GROUP BY region",
+        "r4": "SELECT amount, count(DISTINCT id) AS n FROM prices GROUP BY amount",
+        "r5": "SELECT median(amount) AS m FROM orders GROUP BY region",
+        "r9": "SELECT customer, rank() OVER (PARTITION BY region ORDER BY amount) AS r FROM orders",
+        "r10": "SELECT region, rank() OVER (ORDER BY amount) AS r FROM orders",
+        "r11": "SELECT customer, r FROM (SELECT o.customer, rank() OVER (PARTITION BY o.customer ORDER BY o.amount) AS r FROM orders o JOIN managers m ON o.region = m.region)",
+        "r12": "SELECT region, r FROM (SELECT o.region, rank() OVER (PARTITION BY o.region ORDER BY o.amount) AS r FROM orders o JOIN heads h ON o.region = h.region)",
+    }.items():
+        q(f"CREATE MATERIALIZED VIEW {name} AS {query}")
+        made_now[name] = _bykey_same(q, name, query, "1" if name == "r5" else "1, 2") and q(f"SELECT refresh FROM pondra.flows WHERE name = '{name}'")[0]["refresh"] == "full"
+        q(f"DROP MATERIALIZED VIEW {name}")
     # (a max over a view kept by key can't take its rows back from the rows alone: kept by key too)
     q("CREATE MATERIALIZED VIEW most AS SELECT region, max(customers) AS m FROM regulars GROUP BY region")
     most = _bykey_same(q, "most", "SELECT region, max(customers) AS m FROM regulars GROUP BY region", "region") and \
@@ -4503,30 +4501,27 @@ def bykey():
     node.kill()
     checks = {
         "right after CREATE: each view == its query (its first run works every group out)": all(made.values()),
-        "median, count(DISTINCT), string_agg, array_agg, HAVING, a NULL key, an expression key, a sum asked by key, windows within keys == ad hoc after bulk and log INSERTs": all(inserted.values()),
+        "median, count(DISTINCT), string_agg, array_agg, HAVING, a NULL key, an expression key, a sum beside a count(DISTINCT), windows within keys == ad hoc after bulk and log INSERTs": all(inserted.values()),
         "UPDATEs moving rows between groups and DELETEs: groups worked out again, an emptied one gone": all(changed.values()) and gone == 0,
         "a group that came out the same isn't written again; one that changed keeps its row's id": kept_as_is and kept_id,
         "what follows it takes its rows back (row by row; sums and counts)": flows,
         "pondra.flows: refresh 'by key' and why": listed["medians"]["refresh"] == "by key" and "median()" in listed["medians"]["reason"]
-            and listed["regulars"]["refresh"] == "by key" and "DISTINCT" in listed["regulars"]["reason"] and "asked" in listed["totals"]["reason"]
+            and listed["regulars"]["refresh"] == "by key" and "DISTINCT" in listed["regulars"]["reason"] and listed["totals"]["refresh"] == "by key" and "DISTINCT" in listed["totals"]["reason"]
             and listed["busy"]["refresh"] == "incremental"
             and all(listed[n]["refresh"] == "by key" and "window" in listed[n]["reason"] for n in ("latest", "top3", "led")) and listed["led"]["follows"] == "orders, managers"
             and all("kept from the change" in listed[n]["reason"] for n in ("latest", "ranks", "dense", "biggest")) and "kept from the change" not in listed["top3"]["reason"]
             and listed["biggest"]["refresh"] == "full",
-        "SHOW CREATE gives back what makes it (refresh = 'by key' when asked)": "refresh = 'by key'" in shown and again,
+        "SHOW CREATE gives back what makes it": "count(DISTINCT customer)" in shown and again,
         "a restart: the same rows, and it goes on": restarted and all(after_restart.values()),
-        "by key asked, refused by name: ORDER BY across groups, a join, now(), a keyed source, a key not selected (a window's too), a window over every row, a join not on the windows' key, a keyed table joined, incremental asked, EMIT FINAL; a max over one is kept by key":
-            "ORDER BY" in refused["order"] and "one table" in refused["join"] and "now()" in refused["now"] and "keyed" in refused["keyed"]
-            and "isn't selected" in refused["unselected"] and "needs every row" in refused["incremental"] and "EMIT FINAL" in refused["final"]
-            and "isn't selected" in refused["window"] and "all its rows" in refused["every row"] and "joined on" in refused["unjoined"] and "keyed table" in refused["keyed join"]
-            and all("refresh = 'full'" in refused[k] for k in ("order", "join", "now", "keyed", "unselected")) and most,
+        "what by key can't keep (ORDER BY … LIMIT, a join, now(), a keyed source, a key not selected, windows across keys or tables) runs whole, each == its query (M17); a max over one is kept by key":
+            all(made_now.values()) and most,
         "three nodes, rows written on followers through a leader kill: == ad hoc on every node; members worked out runs": bykey_on_three(),
     }
     ok = all(checks.values())
     print(json.dumps({"bykey": checks, "ok": ok}, indent=1))
     if not ok:
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "gone": gone, "before": before, "after": after, "follows": follows, "listed": listed,
-                          "shown": shown, "refused": refused}, indent=1, default=str)[-12000:])
+                          "shown": shown, "made_now": made_now}, indent=1, default=str)[-12000:])
         sys.exit(1)
     return "views kept by key (median, count(DISTINCT), string_agg, array_agg, HAVING, windows within keys): == ad hoc through changes, a restart and three nodes; unchanged groups not rewritten"
 
@@ -11839,7 +11834,7 @@ def vieworder():
     q("CREATE MATERIALIZED VIEW m1 AS SELECT g, x, y FROM s WHERE x > 0")
     q("CREATE MATERIALIZED VIEW m2 AS SELECT g, sum(x) AS sx, count(*) AS n FROM s GROUP BY g")
     q("CREATE MATERIALIZED VIEW m3 AS SELECT g, avg(x) AS ax, max(y) AS my FROM s GROUP BY g HAVING count(*) > 0")
-    q("CREATE MATERIALIZED VIEW m4 WITH (refresh = 'by key') AS SELECT g, median(x::DOUBLE) AS mx FROM s GROUP BY g")
+    q("CREATE MATERIALIZED VIEW m4 AS SELECT g, median(x::DOUBLE) AS mx FROM s GROUP BY g")
     until(lambda: rows("m4", ["g", "mx"]), [(1, 10.5), (2, 20.0)], 20)
     for stmt in ["ALTER MATERIALIZED VIEW m1 ALTER COLUMN y FIRST", "ALTER MATERIALIZED VIEW m2 ALTER COLUMN n FIRST",
                  "ALTER MATERIALIZED VIEW m3 ALTER COLUMN my AFTER g", "ALTER MATERIALIZED VIEW m4 ALTER COLUMN mx FIRST"]:
@@ -11863,8 +11858,8 @@ def vieworder():
     m1_ids = ids("m1")
     kept1 = q("CREATE OR REPLACE MATERIALIZED VIEW m1 AS SELECT x, y, g FROM s WHERE x > 0")
     kept3 = q("CREATE OR REPLACE MATERIALIZED VIEW m3 AS SELECT avg(x) AS ax, g, max(y) AS my FROM s GROUP BY g HAVING count(*) > 0")
-    again4 = q("CREATE OR REPLACE MATERIALIZED VIEW m4 WITH (refresh = 'by key') AS SELECT median(x::DOUBLE) AS med, g FROM s GROUP BY g")
-    again2 = q("CREATE OR REPLACE MATERIALIZED VIEW m2 WITH (refresh = 'full') AS SELECT g, sum(x) AS sx, count(*) AS n FROM s GROUP BY g")
+    again4 = q("CREATE OR REPLACE MATERIALIZED VIEW m4 AS SELECT median(x::DOUBLE) AS med, g FROM s GROUP BY g")
+    again2 = q("CREATE OR REPLACE MATERIALIZED VIEW m2 SCHEDULE '1 hour' AS SELECT g, sum(x) AS sx, count(*) AS n FROM s GROUP BY g")
     want_names.update({"m1": ["x", "y", "g"], "m3": ["ax", "g", "my"], "m4": ["med", "g"], "m2": ["g", "sx", "n"]})
     checks["CREATE OR REPLACE of the same query in another order keeps its rows (the same row ids), a plain one and an avg one"] = \
         "kept" in str(kept1) and "kept" in str(kept3) and names("m1") == ["x", "y", "g"] and ids("m1") == m1_ids and names("m3") == ["ax", "g", "my"] \
@@ -36980,7 +36975,7 @@ def patterns():
     (DataFusion has no MATCH_RECOGNIZE), so each check fails. Section 6, the views of a pattern kept by key (`pattern_views`,
     design-pattern-view-by-key.md): five views of a 1,000-symbol table (ONE ROW, ALL ROWS, TO NEXT ROW, WITHIN, nested windows)
     listed by key, equal to their queries through inserts, a late row, a delete, an UPDATE that moves rows between symbols, and
-    a restart, with the untouched symbols' rows kept; and 10 rows into a 1,000 x 1,000 table, by key against refresh = 'full'."""
+    a restart, with the untouched symbols' rows kept; and 10 rows into a 1,000 x 1,000 table, by key against the whole run (LIMIT)."""
     import patterns_check as pc
     import psycopg
     checks, info = {}, {}
@@ -37219,7 +37214,7 @@ def pattern_views():
     at the end, a late row that changes a symbol's match, a delete, and rows moved from one symbol to another by UPDATE on the
     plain table: each view == its query, and every row of a symbol none of those touched keeps its _row_id and _version.
     After a restart, the same. Last, 10 rows into one symbol of a 1,000 x 1,000 table: the view kept by key against
-    refresh = 'full', the seconds until the new match is in each, the median of three symbols. Returns (checks, info)."""
+    the whole run (LIMIT), the seconds until the new match is in each, the median of three symbols. Returns (checks, info)."""
     checks, info = {}, {}
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=1).start()
@@ -37257,7 +37252,7 @@ def pattern_views():
     node = Node(lake, A.port, tier_secs=1).start()
     restarted = {name: _bykey_same(q, name, query, key, secs=60) for name, query, key, cols in PV_VIEWS}
     info["ids kept across the restart"] = {name: _pv_snapshot(q, name, cols, key) == after[name] for name, query, key, cols in PV_VIEWS}
-    # 10 rows into one symbol of a 1,000 x 1,000 table: the view kept by key, and the same view refreshed whole. Each view
+    # 10 rows into one symbol of a 1,000 x 1,000 table: the view kept by key, and the same view run whole, by its LIMIT. Each view
     # reads a copy of the table of its own, and the writes go one after the other, so each run's time is its own (a write
     # to one copy never runs the other view)
     big_sql = ("SELECT 's' || lpad(CAST(s AS VARCHAR), 3, '0') AS symbol, CAST(d AS INT) AS day, "
@@ -37266,7 +37261,7 @@ def pattern_views():
     q(f"CREATE TABLE pv_big_b AS {big_sql}")
     big = PV_ONE.replace("FROM pv_ticks", "FROM pv_big_a")
     q(f"CREATE MATERIALIZED VIEW pv_big_key AS {big}")
-    q(f"CREATE MATERIALIZED VIEW pv_big_full WITH (refresh = 'full') AS {PV_ONE.replace('FROM pv_ticks', 'FROM pv_big_b')}")
+    q(f"CREATE MATERIALIZED VIEW pv_big_full AS {PV_ONE.replace('FROM pv_ticks', 'FROM pv_big_b')} LIMIT 1000000000")
     listed.update({r["name"]: r["refresh"] for r in q("SELECT name, refresh FROM pondra.flows WHERE name LIKE 'pv_big%'")})
     rounds, round_same = [], []
     for sym in ("s500", "s501", "s502"):
@@ -37291,17 +37286,17 @@ def pattern_views():
     big_same = _bykey_same(q, "pv_big_key", big, "symbol, start_day", secs=60) and \
         _bykey_same(q, "pv_big_full", PV_ONE.replace('FROM pv_ticks', 'FROM pv_big_b'), "symbol, start_day", secs=60)
     node.kill()
-    checks["pondra.flows lists each of the five views by key (the ticker's ONE ROW and ALL ROWS, TO NEXT ROW, WITHIN, nested windows), and the 1,000 x 1,000 view too"] = \
-        all(listed.get(name) == "by key" for name, *_ in PV_VIEWS) and listed.get("pv_big_key") == "by key"
+    checks["pondra.flows lists each of the five views by key (the ticker's ONE ROW and ALL ROWS, TO NEXT ROW, WITHIN, nested windows), the 1,000 x 1,000 view too, and its whole run as full"] = \
+        all(listed.get(name) == "by key" for name, *_ in PV_VIEWS) and listed.get("pv_big_key") == "by key" and listed.get("pv_big_full") == "full"
     checks["right after CREATE, each of the five views == its query (1,000 symbols)"] = all(made.values())
     checks["after new rows at the end, a late row that changes a match, a delete, and six rows moved to another symbol by UPDATE on the plain table: each of the five views == its query"] = \
         all(same.values()) and moved_ok and info["late row changes s003's matches"]
     checks["only the touched symbols' rows changed: every row of an untouched symbol (995 of the 1,000) keeps its _row_id and _version, in each of the five views"] = \
         all(kept.values()) and all(v > 0 for v in info["s003 rows changed"].values())
     checks["after a restart, each of the five views == its query again"] = all(restarted.values())
-    checks["10 rows into one symbol of a 1,000 x 1,000 table: each round's view kept by key == refresh = 'full' for that symbol, and both == their query"] = \
+    checks["10 rows into one symbol of a 1,000 x 1,000 table: each round's view kept by key == the whole run (LIMIT) for that symbol, and both == their query"] = \
         all(round_same) and big_same and all(a != float("inf") and b != float("inf") for _, a, b in rounds)
-    checks["10 rows into one symbol of a 1,000 x 1,000 table: the view kept by key takes at most half the time of refresh = 'full' (median of three symbols)"] = \
+    checks["10 rows into one symbol of a 1,000 x 1,000 table: the view kept by key takes at most half the time of the whole run (LIMIT) (median of three symbols)"] = \
         key_med * 2 <= full_med
     return checks, info
 
@@ -37591,11 +37586,9 @@ def matches():
         refused("NEXT", emit("r_n", mr(define="DEFINE down AS down.price < PREV(down.price), up AS NEXT(up.price) > up.price")), ["can't have NEXT"])
     checks["refused 0A000, with its words: no WITH UNMATCHED ROWS"] = \
         refused("WITH UNMATCHED ROWS", emit("r_u", mr(extra="ALL ROWS PER MATCH WITH UNMATCHED ROWS AFTER MATCH SKIP PAST LAST ROW")), ["can't take WITH UNMATCHED ROWS"])
-    options = [("refresh = 'by key'", emit("r_k", mr(), "WITH (refresh = 'by key') "), "EMIT FINAL keeps each match once"),
-               ("refresh = 'full'", emit("r_f", mr(), "WITH (refresh = 'full') "), "EMIT FINAL keeps each match once"),
-               ("SCHEDULE", emit("r_l", mr(), "SCHEDULE '5 seconds' "), "EMIT FINAL keeps each match once"),
+    options = [("SCHEDULE", emit("r_l", mr(), "SCHEDULE '5 seconds' "), "EMIT FINAL keeps each match once"),
                ("EXPECT", emit("r_e", mr(), "(CONSTRAINT pos EXPECT (start_day > 0)) "), "put checks on a view of the rows before it")]
-    checks["refused 0A000, with its words: no refresh, schedule or expectations"] = \
+    checks["refused 0A000, with its words: no schedule or expectations"] = \
         all([refused(label, stmt, [words]) for label, stmt, words in options])
     sources = [("a keyed table", emit("r_keyed", mr("keyed_src")), "is keyed: a new row replaces its key's row"),
                ("a history view", emit("r_hist", mr("hist_src")), "is a history view"),
@@ -37605,7 +37598,7 @@ def matches():
     checks["UPDATE and DELETE on the source are refused while the view follows it (\"can't change while these follow it\", naming late_v)"] = \
         all([refused(label, stmt, ["can't change while these follow it", "late_v"], code="2BP01")
              for label, stmt in [("UPDATE", "UPDATE late_src SET price = 1 WHERE day = 1"), ("DELETE", "DELETE FROM late_src WHERE day = 1")]])
-    q("CREATE MATERIALIZED VIEW r_bk WITH (refresh = 'by key') AS SELECT symbol, day, ts, max(price) AS price FROM late_src GROUP BY symbol, day, ts")
+    q("CREATE MATERIALIZED VIEW r_bk AS SELECT symbol, day, ts, max(price) AS price, median(price) AS m FROM late_src GROUP BY symbol, day, ts")
     checks["a view kept by key as the input is refused 0A000 (\"is kept by key\", its own source)"] = \
         refused("over a view kept by key", emit("r_kb", mr("r_bk")), ["is kept by key", "Make r_kb from r_bk's own source"])
     # (11-01 audit H7: a row-by-row view of a view kept by key has its rows replaced too, so each refusal reaches through it)

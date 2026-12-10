@@ -312,6 +312,9 @@ mod tests {
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
         assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
         assert!(get(&median, "node").contains(&"aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again".to_string()), "{median:?}");
+        // (M17: the way is chosen; asking for one is refused by name)
+        let asked = said("CREATE MATERIALIZED VIEW mid WITH (refresh = 'by key') AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await.expect_err("refresh is retired");
+        assert!(crate::codes::of(&asked) == "0A000" && format!("{asked:#}").contains("refresh is retired:"), "{asked:#}");
         let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
         assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
         assert!(get(&ranked, "node").iter().any(|n| n.starts_with("limit: first rows, ")) && get(&ranked, "node").iter().any(|n| n.starts_with("sort: first rows, ")), "{ranked:?}");

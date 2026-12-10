@@ -112,8 +112,8 @@ Depth by evidence, then the platform on top, each a part behind a small surface 
   as-of joins in views that wait for the looked-up table, a view's state split by key ranges across nodes, a range
   moved to another node in one commit with no state copied (the state is in the lake already; Arroyo's key-range
   rescaling is the reference);
-  `avg`, `count(DISTINCT)`, outer joins kept up in flows, and views refreshed whole when they can't
-  be (`WITH (refresh = …)`); a pattern view that resumes a search held open from its saved threads, so a run
+  `avg`, `count(DISTINCT)`, outer joins kept up in flows, and views run whole when they can't
+  be; a pattern view that resumes a search held open from its saved threads, so a run
   reads the new rows only, not the search's held rows again.
 - **F, distributed and storage:** adaptive stages, raced stragglers, stage-level recovery (ADR-003: a long job writes
   each stage's output to object storage, so a node lost mid-shuffle costs one stage, not the job; Ballista's shuffle-file
