@@ -2595,6 +2595,13 @@ mod tests {
             let listed = names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
             assert_eq!(got, want(format!("SELECT name, v FROM ks WHERE name IN ({listed})")).await);
             assert_eq!(got.len(), 40);
+            // (while other requests run, a lookup is one partition, `txn::looked_up_in`: the same rows)
+            let parts = || crate::txn::looked_up_in(&app.lake, datafusion::prelude::SessionContext::new()).state().config().target_partitions();
+            assert!(parts() > 1 || std::thread::available_parallelism().map_or(true, |n| n.get() == 1), "alone: split as any query is");
+            let (_a, _b) = (app.lake.node.drain.busy(), app.lake.node.drain.busy());
+            assert_eq!(parts(), 1, "beside other requests: one partition");
+            assert_eq!(found("ki", &["id", "g", "v"], Arc::new(Int32Array::from(ids.clone()))).await.len(), 25);
+            assert_eq!(found("ks", &["name", "v"], Arc::new(StringArray::from(names))).await, got);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
