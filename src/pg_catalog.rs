@@ -122,14 +122,33 @@ fn spoken<'a>(sql: &'a str, schema: impl FnOnce() -> String) -> (std::borrow::Co
     }
 }
 
-/// May an answer of Postgres's catalog to `sql` be remembered (`App::remembers`)? It is the same answer while the lake's
-/// catalog, the databases attached, the speaker and the session's path are (`kept_under`). Not while the session has
-/// temporary tables or views (`pg_temp`'s, made without a commit), nor for a statement that sizes tables by the log's rows
-/// (`n_live_tup`, `reltuples`, `pg_stat_…`: written with no new catalog version) or asks for the connection's own.
-pub fn rememberable(sql: &str) -> bool {
+/// May an answer of Postgres's catalog (or `pondra.parts`, `listed`) to `sql` be remembered (`App::remembers`)? It is the
+/// same answer while the lake's catalog, the databases attached, the speaker and the session's path are (`kept_under`).
+/// Not while the session has temporary tables or views (`pg_temp`'s, made without a commit), nor for a statement that
+/// sizes tables by the log's rows (`n_live_tup`, `reltuples`, `pg_stat_…`: written with no new catalog version) or asks
+/// for the connection's own; nor for one that lists columns while a view reads files (`columns_from_files`).
+pub async fn rememberable(lake: &Lake, sql: &str) -> bool {
     let (tables, views) = crate::temp::listed();
     let q = sql.to_lowercase();
+    let columns = ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges", "pondra.parts"].iter().any(|w| q.contains(w));
     tables.is_empty() && views.is_empty() && !["n_live_tup", "reltuples", "pg_stat", "pg_backend_pid", "inet_client", "inet_server"].iter().any(|w| q.contains(w))
+        && !(columns && columns_from_files(lake).await)
+}
+
+/// Does `sql` read `pondra.parts`, every column of every lake attached too, as the catalog lists them (`rememberable`)?
+pub fn listed(sql: &str) -> bool { sql.to_lowercase().contains("pondra.parts") }
+
+/// Does a view of this lake or of one attached read files (an external table, a view over a file: `ext_names`)? Its
+/// columns are the files', which change with no commit.
+async fn columns_from_files(lake: &Lake) -> bool {
+    let lakes: Vec<Arc<Lake>> = std::iter::once(lake.arc()).chain(lake.attached.read().unwrap().iter().map(|(_, l)| l.clone())).collect();
+    for l in lakes {
+        match l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await {
+            Ok(views) if !views.iter().any(|(_, v)| v.external || !crate::ext_names::names(&v.sql).is_empty()) => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// What a remembered catalog answer is kept under beside the lake's catalog version (`rememberable`): how the request
