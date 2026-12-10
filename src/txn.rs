@@ -422,8 +422,8 @@ impl Alter {
         use crate::ddl::Change;
         let change = match self {
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
-            Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|_| Some(Default::default())),
-            Alter::Nullable { column } => return crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|_| Some(Default::default())),
+            Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|puts| Some((puts, vec![]))),
+            Alter::Nullable { column } => return crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|puts| Some((puts, vec![]))),
             Alter::Place { column, place } => return crate::ddl::column_placed(lake, name, m, column, place).await,
             Alter::Rename { to, .. } => Change::Rename(to.clone()),
             Alter::Drop { if_exists, .. } => Change::Drop { if_exists: *if_exists },
