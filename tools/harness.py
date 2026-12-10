@@ -4236,6 +4236,11 @@ def refreshed():
     held = q("SELECT n FROM hourly")
     q("REFRESH MATERIALIZED VIEW hourly")
     asked_now = [held, q("SELECT n FROM hourly")]
+    # (a view kept by key's runs that committed are rows of pondra.runs, kind view.rerun, under its job; the REFRESH's says it
+    # was asked; the runner's looks at it that found nothing to do wrote none)
+    want_asked = [{"kind": "view.rerun", "job": "rerun:hourly", "status": "ok", "started_by": "asked"}]
+    hourly_asked = until(lambda: q("SELECT kind, job, status, started_by FROM pondra.runs WHERE routine = 'hourly' AND started_by = 'asked'")[:1], want_asked, 10)
+    hourly_all = q("SELECT kind, job FROM pondra.runs WHERE routine = 'hourly'")
     q("CREATE MATERIALIZED VIEW in_commit AS SELECT region, count(*) AS n FROM orders GROUP BY region")
     asked_now.append([_http_post(A.port, s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
                                            "REFRESH MATERIALIZED VIEW hourly WITH NO DATA", "REFRESH hourly", "REFRESH MATERIALIZED VIEW nope")])
@@ -4357,6 +4362,8 @@ def refreshed():
             and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
+        "pondra.runs: a view kept by key's runs, kind view.rerun, under its job (rerun:hourly); the REFRESH's started by asked; none for looks that found nothing to do":
+            hourly_asked == want_asked and 1 <= len(hourly_all) <= 3 and all(r["kind"] == "view.rerun" and r["job"] == "rerun:hourly" for r in hourly_all),
         "what follows it takes its rows back": follows,
         # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
         "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
@@ -7127,7 +7134,7 @@ def fills_big():
     want_rows = json.loads(thirds_want)[0]["c"]
     run, deadline = [], time.time() + 10
     while not run and time.time() < deadline:  # (the run log is written a moment after the run)
-        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND status <> 'running'")
+        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND kind = 'view.fill' AND status <> 'running'")
         time.sleep(0 if run else 0.3)
     node.kill()
     grown = peak - base
@@ -7310,7 +7317,7 @@ def fill_spread():
     want = q("SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k ORDER BY k")
     got = until(lambda: q("SELECT k, n, v FROM by_k ORDER BY k"), want, secs=30)
     deadline = time.time() + 10
-    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
+    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND kind = 'view.fill' AND status <> 'running'")) and time.time() < deadline:
         time.sleep(0.3)
     log, after = open(nodes[0].log).read(), shuffled()
     checks = {
