@@ -52,6 +52,7 @@
 """
 import http.client as http_client
 import argparse, atexit, glob as glob_, http.client, io, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
+import cover  # (tools/cover.py: what each section runs, for the impact map)
 
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 A = None  # parsed args
@@ -33764,14 +33765,18 @@ def use_path():
         all(st != 200 and code == "0A000" and "under USE of other: other is an attached lake" in str(body) for st, code, body in info["routine under USE other"]) \
         and info["routines here after"] == [{"m": 2, "f": 3, "t": "b"}]
     # Postgres's catalog under USE other is other's, as Postgres's is the connection's database's: it listed this lake's.
+    # (information_schema lists the other databases a session reads by name too, each under its own name, as the SQL door
+    # does: this lake's tables under its name, never as other's; step 8 D2a)
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as c:
         c.execute("USE other")
         info["catalog under USE other"] = c.execute("SELECT table_catalog, table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 2").fetchall()
         info["pg_class under USE other"] = c.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1").fetchall()
         c.execute("RESET search_path")
         info["catalog after"] = c.execute("SELECT DISTINCT table_catalog FROM information_schema.tables WHERE table_schema = 'public'").fetchall()
-    checks["over Postgres under USE other, information_schema.tables and pg_class are other's (ot, its catalog other), not this lake's; with the path reset, this lake's again"] = \
-        info["catalog under USE other"] == [("other", "ot")] and info["pg_class under USE other"] == [("ot",)] and info["catalog after"] == [(db_name,)]
+    checks["over Postgres under USE other, pg_class is other's (ot) and information_schema.tables lists ot as other's, this lake's tables under this lake's name only; with the path reset, this lake's and other's by name"] = \
+        ("other", "ot") in info["catalog under USE other"] and all((c == "other") == (t == "ot") for c, t in info["catalog under USE other"]) \
+        and {c for c, _ in info["catalog under USE other"]} == {"other", db_name} and info["pg_class under USE other"] == [("ot",)] \
+        and sorted(info["catalog after"]) == sorted([(db_name,), ("other",)])
     # What makes, drops or undrops a table, view, routine or sequence isn't carried to an attached lake: under USE other each
     # was refused with other words ("no table other.public.ot", a name check), and DROP TABLE IF EXISTS ot did nothing,
     # saying it was done. Each is refused naming the lake (0A000). ADD COLUMN, a table's own change, found no table: it is
@@ -39549,17 +39554,31 @@ def all_tests():
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
+    if A.only is not None:
+        # (a pull request's run: the sections what it changes can reach, tools/impact.py; dealt out as the whole suite is)
+        wanted = {x for x in A.only.split(",") if x}  # (not `names`: a section's name)
+        unknown = wanted - {t.__name__ for t in sections}
+        if unknown:
+            sys.exit(f"--only: no section {', '.join(sorted(unknown))}")
+        sections = tuple(t for t in sections if t.__name__ in wanted)
     out = {}
     for t in shard(sections, k, n):
         if t is load:
             A.secs = min(A.secs, 20)
         t0 = time.time()
-        try:
-            out[t.__name__] = t()
-        except SystemExit as e:
-            # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
-            # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
-            out[t.__name__] = e.code in (None, 0) or False
+        with cover.unit(f"harness.{t.__name__}") as said:  # (what it ran, for the impact map: nothing unless PONDRA_COVER_DIR)
+            try:
+                out[t.__name__] = t()
+            except SystemExit as e:
+                # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
+                # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
+                out[t.__name__] = e.code in (None, 0) or False
+            except Exception:
+                if not cover.DIR:
+                    raise
+                traceback.print_exc()  # (the map's run goes on: the section is marked failed, and always run)
+                out[t.__name__] = False
+            said["ok"] = out[t.__name__] is not False
         print(f"harness all: {t.__name__} took {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     print(json.dumps(out, indent=1))
     # (a section that answers False failed: it printed its checks and went on, so the rest still run)
@@ -39762,6 +39781,7 @@ if __name__ == "__main__":
     ap.add_argument("--secs", type=int, default=30)
     ap.add_argument("--flush-ms", type=int, default=250)
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
+    ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
         result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
