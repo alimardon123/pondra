@@ -4,18 +4,20 @@
 //! (`routines::expand`), as `FROM`-first and `ASOF JOIN` already are. A view, a frame, a spread
 //! query and every door then get plain SQL.
 //!
-//! - In the text, before it is parsed (`text`): the forms generic reads otherwise, digit groups (`1_000_000`), `^`,
-//!   `0x1F`, `@@version`, `* LIKE '…'`, a prefix alias (`d: id`).
+//! - In the text, before it is parsed (`text`): the forms generic's tokenizer reads otherwise, digit groups
+//!   (`1_000_000`), `^`, `0x1F`, a prefix alias (`d: id`): one text pass until after 1.0, counted
+//!   (`built_tests::dialect::the_lexer_forms_are_one_counted_text_pass`).
 //! - In the parse, hooks of the fallback dialect (`dialect.rs`): list comprehensions (`[x * 2 FOR x IN l IF x > 0]`) as
 //!   `array_transform(…, x -> …)`, `LAMBDA x: …` as `x -> …`, DuckDB's `PIVOT` and `UNPIVOT` statements as the
 //!   standard's (`reordered`), and `x [NOT] IN [list]` and `x [NOT] GLOB 'pattern'`; and, read from the statement's
 //!   tokens where no hook place reaches (`dialect::spliced`), DuckDB's FROM first with a WHERE and no SELECT, its
 //!   `ASOF JOIN … ON a.t >= b.t` as Snowflake's, `USING SAMPLE`, Postgres's `FOR NO KEY UPDATE` and `FOR KEY SHARE`, and
 //!   the forms other bases spell their own way (`respelled`: `LIMIT 25%`, `TABLESAMPLE 10%`, `STRUCT(a INT)`, a CTE's
-//!   `AS MATERIALIZED`, `FILTER (cond)`, dotted TBLPROPERTIES keys, `top` as a name).
+//!   `AS MATERIALIZED`, `FILTER (cond)`, dotted TBLPROPERTIES keys, `top` as a name, `* LIKE '…'`).
 //! - In the syntax tree (`rewrite`): `FETCH FIRST`, `ORDER BY ALL`, `({…}).a`, `max_by` and
 //!   `arg_max`, `split`, `::json`, `json_extract`, `payload->>'$.a'`, `PIVOT`, `UNPIVOT`, `TABLESAMPLE` (which
-//!   DataFusion ignored), `COLUMNS(…)`, `* RENAME`, a select's alias in its WHERE.
+//!   DataFusion ignored), `COLUMNS(…)`, `* RENAME`, `* ILIKE '…'`, `@@version`, POSITIONAL JOIN refused, a select's
+//!   alias in its WHERE.
 //! - Whole statements: `SUMMARIZE` (`summarize`).
 //! - Where a query is planned (`lambdas`): a higher-order function's `x -> …` as a lambda.
 //!
@@ -74,7 +76,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "pivot", "unpivot", "rename", "apply",
         "list_apply", "array_apply", "top", "int64", "float64", "number", "byteint", "within", "safe",
         "materialized", "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min",
-        "semi", "anti", "generate_series", "range",
+        "semi", "anti", "generate_series", "range", "positional", "ilike",
     ];
     forms.extend(CALLS);
     forms.extend(crate::dialect_fns::NAMES);
@@ -84,8 +86,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec!["positional", "like", "ilike", "similar"],
-            marks: vec![&["@@"], &["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            words: vec![],
+            marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             run: Run::Text(text),
         },
         // (forms no hook place reaches, read from the statement's tokens: `dialect::spliced`; before the other hooks, so a
@@ -121,7 +123,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.spelled",
             order: 7,
-            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top"],
+            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar"],
             marks: vec![&["%"]],
             run: Run::Parse(Parse {
                 claims: "spelled",
@@ -133,12 +135,13 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT count(*) FILTER (x > 1) AS n FROM t",
                     "ALTER TABLE t SET TBLPROPERTIES (write.delete.mode = 'merge-on-read', c = 2)",
                     "SELECT top.amount FROM t AS top",
+                    "SELECT x, * NOT ILIKE 'a%' FROM t",
                 ],
                 hook: Hook::Statement(respelled),
             }),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
-        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"]], run: Run::Wants(wants_forms) },
+        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"]], run: Run::Wants(wants_forms) },
         Pass {
             name: "friendly.marked",
             order: 20,
@@ -264,7 +267,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti)\s+join\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -364,14 +367,14 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\bpositional\s+join\b|\d_\d|@@\w|\b0[xob][0-9a-f]|\*\s*(?:not\s+)?(?:i?like|similar\s+to)\s*'|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\d_\d|\b0[xob][0-9a-f]|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, positional_join, carets, digit_groups, radix_numbers, at_at_words, star_patterns];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -912,17 +915,6 @@ fn asof_on(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserEr
     spliced(d, p, edits)
 }
 
-/// DuckDB's `a POSITIONAL JOIN b` (row n of each side, side by side), refused (0A000) with what to write: the parser
-/// read it as `a AS positional JOIN b`, a JOIN with no ON, so every row of a met every row of b (scales1201/D1). A
-/// table's rows have no order of their own here, so the rows to pair are numbered by the columns that order them.
-fn positional_join(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
-    let positional = |i: usize| matches!(&t.toks[i], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("positional"));
-    match (0..t.toks.len()).any(|i| positional(i) && t.word(t.next(i), Keyword::JOIN)) {
-        true => Err(crate::codes::coded("0A000", "POSITIONAL JOIN is DuckDB's: a table's rows have no order of their own in Pondra, so number each side's rows by what orders them and join on the number: SELECT * FROM (SELECT *, row_number() OVER (ORDER BY …) AS n FROM a) FULL JOIN (SELECT *, row_number() OVER (ORDER BY …) AS n FROM b) USING (n)")),
-        false => Ok(Vec::new()),
-    }
-}
-
 /// DuckDB 1.2's prefix alias, `name: expr` in a SELECT list and `name: table` in a FROM list, as the AS form DuckDB reads
 /// it to be: `SELECT d: id * 2 FROM u` is `SELECT id * 2 AS d FROM u`, `SELECT v.id FROM v: u` is `SELECT v.id FROM u AS v`,
 /// `SELECT d:1+2` is `SELECT 1+2 AS d`. A name before a colon is one when a space follows the colon, or the value after it
@@ -1147,8 +1139,16 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 /// - SQL Server's `TOP` where it is a name generic refuses (`SELECT top.amount`, `) top ON true`, `x top`): quoted, so the
 ///   parser reads an alias, a column or a table. After SELECT, DISTINCT, ALL, UPDATE, DELETE or INSERT, a `TOP` before a
 ///   number or a parenthesis is SQL Server's own (`SELECT TOP 3`, `TOP (3)`, `TOP 10 PERCENT`), and stays.
+/// - DuckDB's `SELECT * [NOT] LIKE | NOT ILIKE | [NOT] SIMILAR TO 'p'`, a select's columns whose names match: `COLUMNS('…')`
+///   over the names, LIKE's pattern as an anchored regular expression (`%` and `_`; ILIKE without case), SIMILAR TO's as
+///   written, matching anywhere in a name as DuckDB's does; NOT's as `COLUMNS(pondra_unlike('…'))`. Only a select item's
+///   `*` (after SELECT, DISTINCT, ALL or a comma) before a string; one with ESCAPE is left for generic to refuse. A plain
+///   `* ILIKE 'p'` (Snowflake's too) generic reads: `select_forms` takes it.
 ///
-/// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text.
+/// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
+/// generic reads as its tokens stand is left as generic reads it (`Rest::generic_reads`), whatever the forms in it: that
+/// holds only for forms generic never reads with another meaning, as each one here is. A form generic reads otherwise
+/// (`* ILIKE`, `@@version`, POSITIONAL JOIN) is the tree's to rewrite, not this hook's: check a new form against that.
 fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     use Keyword as K;
     let r = Rest::of(p);
@@ -1223,6 +1223,31 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                 }
             }
         }
+        // (a select item's star before a pattern: generic reads only a plain `* ILIKE`, `select_forms`'s)
+        if matches!(r.token(i), Token::Mul) && i > 0 && (matches!(r.token(i - 1), Token::Comma) || [K::SELECT, K::DISTINCT, K::ALL].iter().any(|&k| r.is(i - 1, k))) {
+            let not = r.is(i + 1, K::NOT);
+            let at = i + 1 + not as usize;
+            let (how, lit) = match () {
+                _ if r.is(at, K::LIKE) => ("like", at + 1),
+                _ if r.is(at, K::ILIKE) && not => ("ilike", at + 1),
+                _ if r.is(at, K::SIMILAR) && r.is(at + 1, K::TO) => ("similar", at + 2),
+                _ => ("", at),
+            };
+            if let (false, Token::SingleQuotedString(p), false) = (how.is_empty(), r.token(lit), r.is(lit + 1, K::ESCAPE)) {
+                // (DuckDB's patterns, the only base with this form: its SIMILAR TO a regular expression anywhere in the name
+                // (`* SIMILAR TO 'num'` takes num, number1 and acct_num_x, checked 12-06), its LIKE with no escape (`* LIKE
+                // 'a\_b'` takes the column named `a\_b`, checked 12-07); one that is no regular expression is written as it
+                // is, for `select_forms` to refuse)
+                let re = match how {
+                    "similar" => Ok(format!("(?:{p})")),
+                    _ => like_regex(p, how == "ilike", None),
+                };
+                if let Ok(re) = re {
+                    let call = if not { format!("COLUMNS(pondra_unlike({}))", quote(&re)) } else { format!("COLUMNS({})", quote(&re)) };
+                    edits.push(r.splice(i, lit + 1, vec![Piece::Text(call)]));
+                }
+            }
+        }
         // (`top` as a name, not SQL Server's TOP n)
         if r.named(i, "top") {
             let after_select = i > 0 && matches!(r.token(i - 1), Token::Word(p) if p.quote_style.is_none() && matches!(p.keyword, K::SELECT | K::DISTINCT | K::ALL | K::UPDATE | K::DELETE | K::INSERT));
@@ -1273,74 +1298,6 @@ fn from_first(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parse
         }
     }
     spliced(d, p, edits)
-}
-
-/// SQL Server's system variables: `@@version` (any case) at a code position (a word the tokens read: not in a string or
-/// a comment) is `version()`. Any other `@@x` is refused by name, with the way Pondra gives a setting; a call `@@x(…)` is
-/// a function's name and is left as it is.
-fn at_at_words(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
-    let mut edits = Vec::new();
-    for i in 0..t.toks.len() {
-        let Token::Word(w) = &t.toks[i] else { continue };
-        let Some(name) = w.value.strip_prefix("@@") else { continue };
-        if w.quote_style.is_some() || t.toks.get(t.next(i)) == Some(&Token::LParen) {
-            continue;
-        }
-        if name.eq_ignore_ascii_case("version") {
-            edits.push((t.start[i], t.end(i), "version()".to_string()));
-        } else {
-            let lower = name.to_lowercase();
-            return Err(crate::codes::coded("0A000", format!("@@{name} is SQL Server's: Pondra's settings are SHOW {lower} / current_setting('{lower}')")));
-        }
-    }
-    Ok(edits)
-}
-
-/// DuckDB's `SELECT * [NOT] LIKE | ILIKE | SIMILAR TO 'pattern'`, a select's columns whose names match: `COLUMNS('…')`
-/// over the names: LIKE's pattern as an anchored regular expression (`%` and `_`; ILIKE without case), SIMILAR TO's as
-/// written, matching anywhere in a name as DuckDB's does; NOT as `COLUMNS(pondra_unlike('…'))`. Snowflake's `* ILIKE`, which the parser reads and
-/// DataFusion ignored (every column, a silent wrong answer), so too. Only a select item's `*` (after SELECT, DISTINCT,
-/// ALL or a comma) before a string; one with ESCAPE is left as written, for the parser to refuse.
-fn star_patterns(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
-    let mut edits = Vec::new();
-    for i in (0..t.toks.len()).filter(|&i| matches!(t.toks[i], Token::Mul)) {
-        let before = (0..i).rev().find(|&j| !matches!(t.toks[j], Token::Whitespace(_)));
-        if !before.is_some_and(|j| matches!(t.toks[j], Token::Comma) || [Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL].iter().any(|&k| t.word(j, k))) {
-            continue;
-        }
-        let mut at = t.next(i);
-        let not = t.word(at, Keyword::NOT);
-        if not {
-            at = t.next(at);
-        }
-        let (how, lit) = match () {
-            _ if t.word(at, Keyword::LIKE) => ("like", t.next(at)),
-            _ if t.word(at, Keyword::ILIKE) => ("ilike", t.next(at)),
-            _ if t.word(at, Keyword::SIMILAR) && t.word(t.next(at), Keyword::TO) => ("similar", t.next(t.next(at))),
-            _ => continue,
-        };
-        let Some(Token::SingleQuotedString(p)) = t.toks.get(lit) else { continue };
-        if t.word(t.next(lit), Keyword::ESCAPE) {
-            continue;
-        }
-        // The star's patterns are DuckDB's, the only base with this form (Postgres refuses it): its SIMILAR TO a regular
-        // expression anywhere in the name (`* SIMILAR TO 'num'` takes num, number1 and acct_num_x, checked 12-06), its LIKE
-        // with no escape (`* LIKE 'a\_b'` takes the column named `a\_b`, checked 12-07). A lambda's are Postgres's, as a
-        // query's are (`name_holds`).
-        let re = match how {
-            "similar" => format!("(?:{p})"),
-            _ => like_regex(p, how == "ilike", None)?,
-        };
-        if Regex::new(&re).is_err() {
-            return Err(crate::codes::coded("2201B", format!("* SIMILAR TO {}: not a regular expression", quote(p))));
-        }
-        let call = match not {
-            true => format!("COLUMNS(pondra_unlike({}))", quote(&re)),
-            false => format!("COLUMNS({})", quote(&re)),
-        };
-        edits.push((t.start[i], t.end(lit), call));
-    }
-    Ok(edits)
 }
 
 /// A call whose window frame ends in `EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS` (SQL's, as Postgres and DuckDB
@@ -1752,6 +1709,9 @@ impl VisitorMut for Friendly {
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
+        if let Err(e) = select_forms(s) {
+            return ControlFlow::Break(e);
+        }
         // (DuckDB's `SEMI JOIN` and `ANTI JOIN`: Spark's `LEFT SEMI` and `LEFT ANTI`, which the planner has: the left side's
         // rows with a match, or with none (a NULL key matching nothing, as NOT EXISTS has it))
         for j in s.from.iter_mut().flat_map(|t| t.joins.iter_mut()) {
@@ -3151,6 +3111,14 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::Like { pattern, escape_char, .. } | Expr::ILike { pattern, escape_char, .. } = e {
         return like_escape(pattern, escape_char);
     }
+    // (SQL Server's `@@version`, which generic reads as a name: Pondra's version(); another `@@x` refused by name)
+    if let Expr::Identifier(Ident { value, quote_style: None, .. }) = e {
+        if let Some(name) = value.strip_prefix("@@") {
+            ensure!(name.eq_ignore_ascii_case("version"), crate::codes::coded("0A000", format!("@@{name} is SQL Server's: Pondra's settings are SHOW {lower} / current_setting('{lower}')", lower = name.to_lowercase())));
+            *e = templated("version()", &[]);
+            return Ok(());
+        }
+    }
     // (Postgres's and DuckDB's `~x`, bitwise NOT, which DataFusion's SQL has no operator for: `pondra_bit_not`, in x's type)
     if let Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr } = e {
         *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
@@ -3685,6 +3653,56 @@ fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
         _ => format!("SELECT * FROM ({inner}) AS __unpivot WHERE {value} IS NOT NULL"),
     };
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(query(&q)?), alias: alias.clone(), sample: None })
+}
+
+/// The forms generic reads in a select with another meaning: DuckDB's POSITIONAL JOIN, which it reads as a table named
+/// `positional` joined to the next (refused by name, D1), and Snowflake's `* ILIKE 'p'`, which it reads and DataFusion
+/// ignored (every column, a silent wrong answer): `COLUMNS('…')`, the columns whose names match, as DuckDB's `* LIKE`
+/// (the hook `friendly.spelled`'s, `respelled`). A `COLUMNS('…')` whose pattern is no regular expression is refused (2201B):
+/// a `* SIMILAR TO` the hook read among them.
+fn select_forms(s: &mut Select) -> Result<()> {
+    s.from.iter().try_for_each(no_positional_join)?;
+    for item in s.projection.iter_mut() {
+        if let SelectItem::Wildcard(WildcardAdditionalOptions { opt_ilike: Some(IlikeSelectItem { pattern }), opt_exclude: None, opt_except: None, opt_replace: None, opt_rename: None, opt_alias: None, .. }) = item {
+            *item = SelectItem::UnnamedExpr(templated("COLUMNS($_1)", &[Expr::value(Value::SingleQuotedString(like_regex(pattern, true, None)?))]));
+        }
+        if let SelectItem::UnnamedExpr(Expr::Function(f)) | SelectItem::ExprWithAlias { expr: Expr::Function(f), .. } = item {
+            if function_name(f) == "columns" {
+                let pattern = match args(f).as_slice() {
+                    [Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(re), .. })] => Some(re.clone()),
+                    [Expr::Function(g)] if function_name(g) == "pondra_unlike" => match args(g).as_slice() {
+                        [Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(re), .. })] => Some(re.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(Err(e)) = pattern.as_deref().map(Regex::new) {
+                    bail!(crate::codes::coded("2201B", format!("{f}: its pattern is no regular expression ({})", e.to_string().lines().last().unwrap_or_default().trim())));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A FROM item with no POSITIONAL JOIN, in parentheses too: a relation whose alias is a bare `positional` (no AS, no
+/// quotes) before a JOIN is one.
+fn no_positional_join(t: &TableWithJoins) -> Result<()> {
+    let relations = || std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation));
+    for r in relations() {
+        if let TableFactor::NestedJoin { table_with_joins, .. } = r {
+            no_positional_join(table_with_joins)?;
+        }
+    }
+    for (r, j) in relations().zip(&t.joins) {
+        let alias = match r {
+            TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } | TableFactor::NestedJoin { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::UNNEST { alias, .. } => alias.as_ref(),
+            _ => None,
+        };
+        let positional = alias.is_some_and(|a| !a.explicit && a.columns.is_empty() && a.name.quote_style.is_none() && a.name.value.eq_ignore_ascii_case("positional"));
+        ensure!(!(positional && matches!(j.join_operator, JoinOperator::Join(_))), crate::codes::coded("0A000", "POSITIONAL JOIN is DuckDB's: a table's rows have no order of their own in Pondra, so number each side's rows by what orders them and join on the number: SELECT * FROM (SELECT *, row_number() OVER (ORDER BY …) AS n FROM a) FULL JOIN (SELECT *, row_number() OVER (ORDER BY …) AS n FROM b) USING (n)"));
+    }
+    Ok(())
 }
 
 /// What a `COLUMNS(…)` call picks: a regular expression over the names, or every column.
@@ -4805,6 +4823,52 @@ mod tests {
         assert!(shared("SELECT id FROM t LIMIT pondra_limit_percent(NULL)").unwrap().contains("FLOOR(__pondra_c * NULL / 100.0)"));
     }
 
+    /// What generic reads in a select with another meaning, as the rewrite's visitor takes it: DuckDB's POSITIONAL JOIN
+    /// (read as `t AS positional JOIN q`, every row with every row) refused by name, D1; Snowflake's and DuckDB's `* ILIKE`
+    /// (read, and ignored by DataFusion: every column) as COLUMNS(…), a COLUMNS whose pattern is no regular expression
+    /// refused; SQL Server's `@@version` (read as a name) as version(), another `@@x` refused by name.
+    #[test]
+    fn select_forms_and_at_at_words() {
+        let forms = |sql: &str| -> Result<String> {
+            let mut q = query(sql)?;
+            let SetExpr::Select(s) = q.body.as_mut() else { panic!("{sql}: a select") };
+            select_forms(s)?;
+            Ok(q.to_string())
+        };
+        let refused = forms("SELECT * FROM t POSITIONAL JOIN q").unwrap_err();
+        assert_eq!(crate::codes::of(&refused), "0A000");
+        assert!(refused.to_string().starts_with("POSITIONAL JOIN is DuckDB's"), "{refused}");
+        for sql in ["select * from t positional\njoin q", "SELECT * FROM a, t positional JOIN q", "SELECT * FROM a JOIN (SELECT 1) positional JOIN q ON true", "SELECT * FROM (t positional JOIN q)", "SELECT * FROM t positional JOIN q ON true"] {
+            assert!(forms(sql).is_err(), "{sql}");
+        }
+        let same = |sql: &str, wrote: &str| assert_eq!(forms(sql).unwrap(), query(wrote).unwrap().to_string(), "{sql}");
+        for kept in [
+            "SELECT positional FROM t JOIN q ON true", "SELECT * FROM t \"positional\" JOIN q ON true", "SELECT * FROM t AS positional JOIN q ON true",
+            "SELECT * FROM t positional LEFT JOIN q ON true", "SELECT * FROM t positional, q", "SELECT * EXCLUDE (a) FROM t", "SELECT COLUMNS('^i') FROM t",
+        ] {
+            same(kept, kept);
+        }
+        same("SELECT DISTINCT * ILIKE 'A_' FROM t", "SELECT DISTINCT COLUMNS('(?i)^(?s:A.)$') FROM t");
+        same("SELECT x, * ILIKE 'a.b%' FROM t", "SELECT x, COLUMNS('(?i)^(?s:a\\.b.*)$') FROM t");
+        for bad in ["SELECT COLUMNS('(?:()') FROM t", "SELECT x, COLUMNS(pondra_unlike('(?:(')) AS y FROM t"] {
+            assert_eq!(crate::codes::of(&forms(bad).unwrap_err()), "2201B", "{bad}");
+        }
+        // (a code position's, any case; not in a string or a quoted name; a call `@@x(…)` is a function's name)
+        let at_at = |sql: &str| -> Result<String> {
+            let mut e = expr(sql)?;
+            expression(&mut e)?;
+            Ok(e.to_string())
+        };
+        assert_eq!(at_at("@@VERSION").unwrap(), "version()");
+        assert_eq!(at_at("@@Version").unwrap(), "version()");
+        for kept in ["'@@x'", "\"@@x\"", "@@x(1)"] {
+            assert_eq!(at_at(kept).unwrap(), expr(kept).unwrap().to_string(), "{kept}");
+        }
+        let spid = at_at("@@spid").unwrap_err();
+        assert_eq!(crate::codes::of(&spid), "0A000");
+        assert!(spid.to_string().contains("@@spid is SQL Server's: Pondra's settings are SHOW spid"), "{spid}");
+    }
+
     #[test]
     fn texts() {
         // (list comprehensions and LAMBDA are the fallback dialect's: `dialect::tests`)
@@ -4817,30 +4881,11 @@ mod tests {
         // (DuckDB's ASOF JOIN … ON, USING SAMPLE and FROM first with a WHERE, and Postgres's weaker locks, are statement
         // hooks of the fallback dialect: `built_tests::dialect::the_spliced_forms_read_as_their_text_pass_wrote`)
         assert_eq!(text("SELECT * FROM t USING SAMPLE 10% WHERE x > 1").unwrap(), "SELECT * FROM t USING SAMPLE 10% WHERE x > 1");
-        // (POSITIONAL JOIN was read as `t AS positional JOIN q`, every row with every row: refused by name, D1)
-        let refused = text("SELECT * FROM t POSITIONAL JOIN q").unwrap_err();
-        assert_eq!(crate::codes::of(&refused), "0A000");
-        assert!(refused.to_string().starts_with("POSITIONAL JOIN is DuckDB's"), "{refused}");
-        assert!(text("select * from t positional\njoin q").is_err());
-        assert_eq!(text("SELECT positional FROM t JOIN q ON true").unwrap(), "SELECT positional FROM t JOIN q ON true");
-        assert_eq!(text("SELECT * FROM t \"positional\" JOIN q ON true").unwrap(), "SELECT * FROM t \"positional\" JOIN q ON true");
-        // (DuckDB's `* LIKE`, `* ILIKE`, `* SIMILAR TO` and their NOT: a select's columns by name, as COLUMNS(…); only a select
-        // item's star before a string: `2 * like` is a column named like)
-        assert_eq!(text("SELECT * LIKE 'i%' FROM t").unwrap(), "SELECT COLUMNS('^(?s:i.*)$') FROM t");
-        assert_eq!(text("SELECT DISTINCT * ILIKE 'A_' FROM t").unwrap(), "SELECT DISTINCT COLUMNS('(?i)^(?s:A.)$') FROM t");
-        assert_eq!(text("SELECT x, * NOT LIKE 'a.b%' FROM t").unwrap(), "SELECT x, COLUMNS(pondra_unlike('^(?s:a\\.b.*)$')) FROM t");
-        assert_eq!(text("SELECT * SIMILAR TO '(id|k)' FROM t").unwrap(), "SELECT COLUMNS('(?:(id|k))') FROM t");
-        assert_eq!(text("SELECT 2 * like FROM t WHERE y LIKE 'a%'").unwrap(), "SELECT 2 * like FROM t WHERE y LIKE 'a%'");
-        assert_eq!(text("SELECT * LIKE 'a!%' ESCAPE '!' FROM t").unwrap(), "SELECT * LIKE 'a!%' ESCAPE '!' FROM t");
-        assert_eq!(crate::codes::of(&text("SELECT * SIMILAR TO '(' FROM t").unwrap_err()), "2201B");
+        // (POSITIONAL JOIN, `* LIKE` and `@@version` are the parse's and the tree's: `select_forms_and_at_at_words`)
         // (DuckDB's PIVOT and UNPIVOT statements are the fallback dialect's: `pivot_hooks_read_as_the_old_pass_wrote`)
         assert_eq!(text("PIVOT t ON g USING sum(x) GROUP BY id").unwrap(), "PIVOT t ON g USING sum(x) GROUP BY id");
         assert_eq!(text("SELECT 'a lambda: no', 1").unwrap(), "SELECT 'a lambda: no', 1");
         // (Spark's dotted TBLPROPERTIES keys are the hook `friendly.spelled`'s: `built_tests::dialect`)
-        // (SQL Server's @@version at a code position, any case; not in a string or a comment; another @@x refused by name)
-        assert_eq!(text("SELECT @@VERSION AS version, @@Version").unwrap(), "SELECT version() AS version, version()");
-        assert_eq!(text("SELECT '@@x', 1 -- @@y").unwrap(), "SELECT '@@x', 1 -- @@y");
-        assert!(text("SELECT @@spid").unwrap_err().to_string().contains("@@spid is SQL Server's: Pondra's settings are SHOW spid"));
         // (a window frame's EXCLUDE, read by the fallback dialect with its call: the call's first argument marked)
         assert_eq!(
             read("SELECT sum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t"),

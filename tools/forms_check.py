@@ -68,6 +68,18 @@ class Nodes:
         said = body.decode(errors="replace")
         return None if status < 300 else (f"PUT /files/{path}: {status} {said[:300]}", head.get("x-pondra-sqlstate"), said)
 
+    def said(self):
+        """The last lines each node wrote to its stderr, for a request that failed: a wait past its time says there what
+        it waited for (a CREATE's filling, `ddl::filled`)."""
+        tails = []
+        for node in self.nodes:
+            try:
+                with open(node.log) as f:
+                    tails += [f"{node.port}: {t[:300]}" for t in f.read().splitlines()[-8:]]
+            except (OSError, AttributeError):
+                pass
+        return "".join(f"\n     | {t}" for t in tails)
+
     def close(self):
         [node.kill() for node in self.nodes]
         harness.clean_up()
@@ -103,6 +115,9 @@ class InProcess:
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w") as f:
             f.write(text)
+
+    def said(self):
+        return ""
 
     def close(self):
         if self.db:
@@ -187,10 +202,11 @@ def run_file(name, form, path, refusal):
     form.open()
     try:
         for n, (kind, header, text, expected, line) in enumerate(records):
+            tail = ""
             try:
                 bad = outcome(form, session, kind, header, text, expected)
             except Exception as e:
-                bad = (f"the request failed: {e}", None, "")
+                bad, tail = (f"the request failed: {e}", None, ""), form.said()  # (a timeout: what the node said meanwhile)
             if bad is None:
                 passed += 1
                 continue
@@ -200,7 +216,7 @@ def run_file(name, form, path, refusal):
             if refusal:
                 why += f" (forms.json lists a refusal here: {refusal['sqlstate']} saying {refusal['says']!r})"
                 refusal = None  # (counted once: the rest of the file is judged as any other)
-            failures.append({"form": name, "file": os.path.basename(path), "line": line, "sql": text[:300], "why": why[:600]})
+            failures.append({"form": name, "file": os.path.basename(path), "line": line, "sql": text[:300], "why": why[:600] + tail})
     finally:
         form.close()
     if refusal:

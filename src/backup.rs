@@ -85,7 +85,7 @@ fn own(k: &str) -> bool {
         || ["pn/", "x/", "i/"].iter().any(|p| k.starts_with(p))
 }
 
-pub use crate::frozen::{frozen, may_write, refused};
+pub use crate::frozen::{frozen, refused};
 
 /// What a backup's leader still takes: a run, pins (a clone of it, a backup of it), and a backup of
 /// it somewhere else.

@@ -1921,7 +1921,6 @@ mod tests {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::ScalarValue;
         use datafusion::logical_expr::function::AccumulatorArgs;
-        use datafusion::logical_expr::Accumulator;
         use std::sync::Arc;
         // (one accumulator of `udf`, over a column of `typ`, fed `values` once, and its answer: a DOUBLE or NULL)
         let answer = |udf: datafusion::logical_expr::AggregateUDF, typ: DataType, values: ArrayRef| -> Option<f64> {
