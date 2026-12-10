@@ -2028,7 +2028,7 @@ mod tests {
                 let printed_here = |s: &super::ast::Statement| matches!(s, super::ast::Statement::Query(_)) || !crate::statement::pondra_s_own(one.trim());
                 for s in stmts.into_iter().filter(printed_here) {
                     trees += 1;
-                    let printed = s.to_string();
+                    let printed = crate::text::print(&s); // (as the session prints it: `text::print`, under `text::text_kept`)
                     // (read back as the generic parser reads it, or as Pondra's SQL does, its dialect's hooks after: a lambda's
                     // `LAMBDA x: …` is the arrow there, and `unnest(…) AS u (v)` in FROM is another tree, which prints the same
                     // words but its keyword's case, `UNNEST(…)`)

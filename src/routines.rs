@@ -46,10 +46,10 @@ pub fn key(name: &str) -> String { format!("r/{name}") }
 
 /// `CREATE [OR REPLACE] MACRO …`, as sqlparser reads it.
 pub fn of_macro(args: &Option<Vec<ast::MacroArg>>, def: &ast::MacroDefinition) -> Routine {
-    let params = args.iter().flatten().map(|a| Param { name: ident(&a.name), ty: None, default: a.default_expr.as_ref().map(|e| e.to_string()) }).collect();
+    let params = args.iter().flatten().map(|a| Param { name: ident(&a.name), ty: None, default: a.default_expr.as_ref().map(crate::text::print) }).collect();
     let (kind, body) = match def {
-        ast::MacroDefinition::Expr(e) => (Kind::Macro, e.to_string()),
-        ast::MacroDefinition::Table(q) => (Kind::Table, q.to_string()),
+        ast::MacroDefinition::Expr(e) => (Kind::Macro, crate::text::print(e)),
+        ast::MacroDefinition::Table(q) => (Kind::Table, crate::text::print(&**q)),
     };
     grouped(Routine { kind, params, language: String::new(), body, returns: None, with: Options::default() })
 }
@@ -184,7 +184,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 r.returns = Some(p.parse_data_type()?.to_string());
             }
         } else if !procedure && p.parse_keyword(Keyword::RETURN) {
-            (body, expression) = (Some(p.parse_expr()?.to_string()), true);
+            (body, expression) = (Some(crate::text::print(&p.parse_expr()?)), true);
         } else if p.parse_keyword(Keyword::AS) {
             body = match text_of(p)? {
                 Some(t) => Some(t),
@@ -195,11 +195,11 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 }
                 None if p.parse_keyword(Keyword::TABLE) => {
                     r.kind = Kind::Table; // (DuckDB's: CREATE FUNCTION f(x) AS TABLE SELECT …)
-                    Some(p.parse_query()?.to_string())
+                    Some(crate::text::print(&p.parse_query()?))
                 }
                 None => {
                     expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1)
-                    Some(p.parse_expr()?.to_string())
+                    Some(crate::text::print(&p.parse_expr()?))
                 }
             };
         } else if let Some(k) = p.parse_one_of_keywords(&[Keyword::IMMUTABLE, Keyword::STABLE, Keyword::VOLATILE]) {
