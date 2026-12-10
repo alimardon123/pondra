@@ -1070,7 +1070,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     }
     if way.step == Some(Step::Keyed) {
         ensure!(plain && refresh.is_none(), "{cause}: let {name} run its query again (no refresh = 'incremental', windows, history or checks)");
-        return rerun(way.view, way.reason).await;
+        return rerun(way.view, way.reason, how).await;
     }
     let (sql, planned, plan, finish, key, merge) = match kept {
         Ok(k) => k,
