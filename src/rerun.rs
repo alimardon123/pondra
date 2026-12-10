@@ -270,6 +270,10 @@ pub fn keys(plan: &LogicalPlan) -> Result<Vec<String>> {
         return window_keys(plan);
     }
     let top = peeled(plan);
+    // (a GROUP BY over joins: kept by key from J8 piece 2's P7 on; until then it runs whole, for the reason it had)
+    if matches!(stacked(top, &mut vec![]), Ok(LogicalPlan::Join(_))) {
+        bail!("it reads more than one table");
+    }
     let k = keyed(plan)?;
     let names = k.by.iter().map(|key| {
         (0..top.schema().fields().len()).find(|&j| to_base(top, &column_at(top.schema(), j)).as_ref() == Some(key)).map(|j| top.schema().field(j).name().clone())
@@ -409,29 +413,35 @@ fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Co
     if tables.len() < 2 {
         return None;
     }
-    // (each key's class: the columns equal to it)
-    let classes: Vec<Vec<Column>> = by.iter().map(|c| {
-        let mut class = vec![c.clone()];
-        while let Some(more) = pairs.iter().find_map(|(l, r)| match (class.contains(l), class.contains(r)) {
-            (true, false) => Some(r.clone()),
-            (false, true) => Some(l.clone()),
-            _ => None,
-        }) {
-            class.push(more);
-        }
-        class
-    }).collect();
-    let typed = |c: &Column, s: &datafusion::common::DFSchema| {
-        s.qualified_field_from_column(c).ok().map(|(_, f)| match f.data_type() {
-            DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
-            DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
-            t => t.clone(),
-        })
-    };
+    let classes: Vec<Vec<Column>> = by.iter().map(|c| class_of(c.clone(), &pairs)).collect();
+    let typed = |c: &Column, s: &datafusion::common::DFSchema| s.qualified_field_from_column(c).ok().map(|(_, f)| key_kind(f.data_type()));
     tables.into_iter().map(|t| {
         let cols = by.iter().zip(&classes).map(|(k, class)| class.iter().find(|c| t.schema().has_column(c) && typed(c, t.schema()) == typed(k, input.schema())).cloned());
         Some((t.clone(), cols.collect::<Option<Vec<_>>>()?))
     }).collect()
+}
+
+/// A key column's type as keys compare: strings of any kind alike (a table read from files has string views, one from
+/// the log plain strings), and binaries alike.
+fn key_kind(t: &DataType) -> DataType {
+    match t {
+        DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+        DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
+        t => t.clone(),
+    }
+}
+
+/// The columns equal to `root` through `pairs` (each an equality of two columns), `root` first.
+fn class_of(root: Column, pairs: &[(Column, Column)]) -> Vec<Column> {
+    let mut class = vec![root];
+    while let Some(more) = pairs.iter().find_map(|(l, r)| match (class.contains(l), class.contains(r)) {
+        (true, false) => Some(r.clone()),
+        (false, true) => Some(l.clone()),
+        _ => None,
+    }) {
+        class.push(more);
+    }
+    class
 }
 
 /// `input` past the projections and aliases over a join, and `by` as the columns under them: a view of
@@ -488,6 +498,8 @@ fn traced(plan: &LogicalPlan, i: usize) -> Option<usize> {
 /// the lowest node's order. `low`: the lowest key node's input, and `low_by`: `by` as that node writes
 /// them over `low` (what `touched` reads: only the rows under the lowest node). `grouped`: a `GROUP BY`
 /// is a node.
+/// Over joins (a GROUP BY's, J8 piece 2: `stacked`), the keys are over the rows of the first join under the key nodes,
+/// as it gives them (`to_base`), and `low` holds that join.
 struct Keyed {
     low: LogicalPlan,
     by: Vec<Expr>,
@@ -495,8 +507,8 @@ struct Keyed {
     grouped: bool,
 }
 
-/// The keys of `plan`'s stack (its top past an ORDER BY with no LIMIT), over one table: `Keyed`, or why
-/// it isn't key-local.
+/// The keys of `plan`'s stack (its top past an ORDER BY with no LIMIT), over one table or, under GROUP BYs, over the
+/// first join's rows (`stacked`): `Keyed`, or why it isn't key-local.
 fn keyed(plan: &LogicalPlan) -> Result<Keyed> {
     let top = peeled(plan);
     let mut nodes = vec![];
@@ -520,7 +532,10 @@ fn keyed(plan: &LogicalPlan) -> Result<Keyed> {
 
 /// A stack from its top down to its table, which it returns: each node key-local (a projection, filter,
 /// alias, unnest, window or GROUP BY, with no expression that reads other rows), with the key nodes
-/// pushed to `nodes`, top down. A LIMIT, a DISTINCT or a join looks across keys.
+/// pushed to `nodes`, top down. A LIMIT or a DISTINCT looks across keys, and so does a join with no GROUP
+/// BY over it, or under a window. Under GROUP BYs it stops at the first join, which it returns: their keys
+/// are over its rows, and what is under it (a lake table's query, inlined in a run's plan: a keyed table's
+/// newest rows) is the join's to read, never a key node (J8 piece 2, F4 item 1: `cuts`).
 fn stacked<'a>(plan: &'a LogicalPlan, nodes: &mut Vec<&'a LogicalPlan>) -> Result<&'a LogicalPlan> {
     ensure!(!plan.expressions().iter().any(reads_other_rows), "a subquery or an outer reference reads other rows than a key's");
     match plan {
@@ -542,6 +557,7 @@ fn stacked<'a>(plan: &'a LogicalPlan, nodes: &mut Vec<&'a LogicalPlan>) -> Resul
         LogicalPlan::Join(_) if nodes.iter().any(|n| matches!(n, LogicalPlan::Window(_))) => {
             bail!("it reads more than one table: windows over a join are kept by key only over tables joined on every column they partition by, with no keyed table or outer join")
         }
+        LogicalPlan::Join(_) if !nodes.is_empty() => Ok(plan),
         LogicalPlan::Join(_) => bail!("it reads more than one table"),
         _ => bail!("it reads its rows another way than a key's own"),
     }
@@ -574,12 +590,13 @@ fn node_keys(n: &LogicalPlan) -> Vec<(Expr, Expr)> {
     }
 }
 
-/// `e`, an expression over `p`'s output, as one over the table's columns: through the nodes under `p`.
-/// None where a column isn't carried unchanged from the table (a window's or GROUP BY's result, an
-/// unnested column, a join's column).
+/// `e`, an expression over `p`'s output, as one over the table's columns: through the nodes under `p`,
+/// down to its table or to the first join (whose rows a GROUP BY over joins is keyed over, `stacked`).
+/// None where a column isn't carried unchanged from there (a window's or GROUP BY's result, an
+/// unnested column).
 fn to_base(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
     match p {
-        LogicalPlan::TableScan(_) => Some(e.clone()),
+        LogicalPlan::TableScan(_) | LogicalPlan::Join(_) => Some(e.clone()),
         LogicalPlan::Filter(f) => to_base(&f.input, e),
         LogicalPlan::Projection(pr) => subst(e, p.schema(), &|j: usize| to_base(&pr.input, &pr.expr.get(j)?.clone().unalias_nested().data)),
         LogicalPlan::SubqueryAlias(s) => subst(e, p.schema(), &|j: usize| to_base(&s.input, &column_at(s.input.schema(), j))),
@@ -622,6 +639,157 @@ fn cut_scan(plan: &LogicalPlan, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>)
         LogicalPlan::TableScan(_) => f(plan),
         _ => Ok(plan.with_new_exprs(plan.expressions(), vec![cut_scan(plan.inputs()[0], f)?])?),
     }
+}
+
+/// The first join under `p`'s single-input nodes, if there is one (the join `stacked` stops at).
+fn join_under(p: &LogicalPlan) -> Option<&LogicalPlan> {
+    match p {
+        LogicalPlan::Join(_) => Some(p),
+        _ => match p.inputs()[..] {
+            [one] => join_under(one),
+            _ => None,
+        },
+    }
+}
+
+/// Where a GROUP BY over joins is cut to the groups a run works out again (J8 piece 2, F4 item 3), worked out on the
+/// view's shape (`shape`: each table an empty scan): `leaves`, the tables
+/// under the GROUP BY (each read once), in order; and `cuts`.
+#[cfg_attr(not(test), allow(dead_code))] // (read outside the tests from P3b's `restrict` on)
+struct Cuts {
+    leaves: Vec<TableReference>,
+    cuts: Vec<Cut>,
+}
+
+/// Table `leaf` read at its rows whose `column` is a touched value of key `key` (`IS NOT DISTINCT FROM`).
+#[cfg_attr(not(test), allow(dead_code))] // (as `Cuts`)
+struct Cut {
+    leaf: TableReference,
+    key: usize,
+    column: Expr,
+}
+
+/// `Cuts` of `shape`, a GROUP BY over joins as `shape` plans it, or why there are none. Each key cuts its own table (the
+/// one it is worked out of) unless a join pads that table with NULLs, whose group NULL would then hold rows without one of
+/// its rows; and, when the key is a column, every table with a column equal to it through inner equalities
+/// (`under_joins`): each row out holds that column equal to the key, so the table's other rows meet only other groups'
+/// rows. Such a table may be on a padded side: the inner equality over it drops what cutting it pads.
+#[cfg_attr(not(test), allow(dead_code))] // (its first callers outside the tests: P3b's `restrict`, P5's `joins`)
+fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
+    let k = keyed(shape)?;
+    let join = join_under(&k.low).context("it reads one table")?;
+    let (mut leaves, mut pairs) = (vec![], vec![]);
+    under_joins(&k.low, &mut leaves, &mut pairs)?;
+    let mut tables: Vec<TableReference> = vec![];
+    for l in &leaves {
+        let LogicalPlan::TableScan(s) = l else { bail!("a join of tables") };
+        ensure!(leaves.iter().filter(|o| names(o, &s.table_name)).count() == 1, "it reads {} twice: a change to it would meet itself", s.table_name);
+        tables.push(s.table_name.clone());
+    }
+    // (an equality of two types makes no class: a key's values are of its own type, as `joined` reads them)
+    let typed = |c: &Column| leaves.iter().find_map(|l| l.schema().qualified_field_from_column(c).ok()).map(|(_, f)| key_kind(f.data_type()));
+    pairs.retain(|(l, r)| typed(l).is_some() && typed(l) == typed(r));
+    let mut cuts = vec![];
+    for (i, by) in k.by.iter().enumerate() {
+        let Some(base) = on_leaf(join, by) else { continue };
+        let refs = base.column_refs();
+        let of: Vec<usize> = (0..leaves.len()).filter(|&t| refs.iter().any(|c| leaves[t].schema().has_column(c))).collect();
+        // (a key of no table, or worked out of two, cuts none; nor one of a table a join pads with NULLs)
+        let &[t] = of.as_slice() else { continue };
+        if nulled(&k.low, leaves[t]) {
+            continue;
+        }
+        cuts.push(Cut { leaf: tables[t].clone(), key: i, column: base.clone() });
+        let Expr::Column(root) = base else { continue };
+        for c in class_of(root, &pairs).into_iter().skip(1) {
+            if let Some(t) = leaves.iter().position(|l| l.schema().has_column(&c)) {
+                cuts.push(Cut { leaf: tables[t].clone(), key: i, column: Expr::Column(c) });
+            }
+        }
+    }
+    ensure!(!cuts.is_empty(), "none of its tables can be cut to the groups a change touches: each key is worked out of two tables, or of one a join pads with NULLs");
+    Ok(Cuts { leaves: tables, cuts })
+}
+
+/// The tables under `p` (a GROUP BY's input over joins, in `shape`'s plan: each a scan), in order, to `leaves`; and to
+/// `pairs`, the columns its inner equalities hold equal, each as its table's (`on_leaf`): `a = b` of two columns in an
+/// inner join's `on` (unless it matches NULL to NULL) or filter, or in a filter. Never an outer join's ON (a row that
+/// fails it comes out padded) nor `IS NOT DISTINCT FROM` (NULL equals NULL). Each node is a plain join's
+/// (`rules_of_change::plain_join_node`).
+fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs: &mut Vec<(Column, Column)>) -> Result<()> {
+    ensure!(crate::rules_of_change::plain_join_node(p, None), "under its join it works rows out (a GROUP BY, a window, a DISTINCT, a UNION, a subquery): only a plain join's tables are cut to a key's rows");
+    match p {
+        LogicalPlan::TableScan(_) => leaves.push(p),
+        LogicalPlan::Filter(f) => equal_pairs(&f.predicate, &f.input, pairs),
+        LogicalPlan::Join(j) if j.join_type == JoinType::Inner => {
+            if j.null_equality == datafusion::common::NullEquality::NullEqualsNothing {
+                for (l, r) in &j.on {
+                    if let (Some(Expr::Column(l)), Some(Expr::Column(r))) = (on_leaf(&j.left, l), on_leaf(&j.right, r)) {
+                        pairs.push((l, r));
+                    }
+                }
+            }
+            if let Some(f) = &j.filter {
+                equal_pairs(f, p, pairs);
+            }
+        }
+        _ => {}
+    }
+    for input in p.inputs() {
+        under_joins(input, leaves, pairs)?;
+    }
+    Ok(())
+}
+
+/// To `pairs`, the `a = b` of two columns among `e`'s conjuncts (over `over`'s rows), each column as its table's.
+fn equal_pairs(e: &Expr, over: &LogicalPlan, pairs: &mut Vec<(Column, Column)>) {
+    for c in datafusion::logical_expr::utils::split_conjunction(e) {
+        if let Expr::BinaryExpr(b) = c {
+            if b.op == Operator::Eq {
+                if let (Some(Expr::Column(l)), Some(Expr::Column(r))) = (on_leaf(over, &b.left), on_leaf(over, &b.right)) {
+                    pairs.push((l, r));
+                }
+            }
+        }
+    }
+}
+
+/// `e`, an expression over `p`'s rows (under a GROUP BY over joins), as one over its tables' columns: through
+/// projections, filters, aliases and joins (each column to its side's). None where a column isn't carried unchanged.
+fn on_leaf(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
+    match p {
+        LogicalPlan::TableScan(_) => Some(e.clone()),
+        LogicalPlan::Filter(f) => on_leaf(&f.input, e),
+        LogicalPlan::Projection(pr) => subst(e, p.schema(), &|j: usize| on_leaf(&pr.input, &pr.expr.get(j)?.clone().unalias_nested().data)),
+        LogicalPlan::SubqueryAlias(s) => subst(e, p.schema(), &|j: usize| on_leaf(&s.input, &column_at(s.input.schema(), j))),
+        LogicalPlan::Join(j) => {
+            let n = j.left.schema().fields().len();
+            subst(e, p.schema(), &|i: usize| match i < n {
+                true => on_leaf(&j.left, &column_at(j.left.schema(), i)),
+                false => on_leaf(&j.right, &column_at(j.right.schema(), i - n)),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Is `leaf`, a node of `p`, on a side of a join under `p` that comes out padded with NULLs (a LEFT JOIN's right, a RIGHT
+/// JOIN's left, either side of a FULL JOIN: `rules_of_change::null_side`'s rule)? By the node, not its name: an alias may
+/// name another table.
+fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> bool {
+    let holds = |side: &LogicalPlan| side.exists(|n| Ok(std::ptr::eq(n, leaf))).unwrap_or(true);
+    p.exists(|n| {
+        Ok(match n {
+            LogicalPlan::Join(j) => match j.join_type {
+                JoinType::Left => holds(j.right.as_ref()),
+                JoinType::Right => holds(j.left.as_ref()),
+                JoinType::Full => holds(j.left.as_ref()) || holds(j.right.as_ref()),
+                _ => false,
+            },
+            _ => false,
+        })
+    })
+    .unwrap_or(true)
 }
 
 /// The columns of a projection over `agg` that are its `GROUP BY` expressions, in their order, if
@@ -2977,6 +3145,193 @@ mod tests {
         assert_eq!(or_whole::<u8>(Err(coded("40001", "could not serialize access to t"))).unwrap(), None);
         assert_eq!(or_whole::<u8>(Err(coded("40001", "could not serialize access to t").context("a step"))).unwrap(), None, "under a context too");
         assert!(or_whole::<u8>(Err(anyhow::anyhow!("boom"))).is_err(), "any other error fails the run");
+    }
+
+    /// `sql`'s plan as `rerun::shape` plans a view (J8 piece 2), unoptimized, over empty tables: o (o_id, c_id, amt, day),
+    /// c (c_id, seg), k (c_id, tier), l, p and q (k, v), m (c_id INT), kf0 and kf1 (c_id, tier) and kh (c_id, tier, v),
+    /// strings `Utf8` and the rest `BIGINT`. `views` first (`CREATE OR REPLACE VIEW …`: one may take a table's name, as a
+    /// run's real plan has a lake table's query inlined where the shape scans it).
+    async fn joined_plan(sql: &str, views: &[&str]) -> Result<LogicalPlan> {
+        let ctx = SessionContext::new();
+        let (i, s) = (DataType::Int64, DataType::Utf8);
+        let tables: Vec<(&str, Vec<(&str, DataType)>)> = vec![
+            ("o", vec![("o_id", i.clone()), ("c_id", i.clone()), ("amt", i.clone()), ("day", i.clone())]),
+            ("c", vec![("c_id", i.clone()), ("seg", s.clone())]),
+            ("k", vec![("c_id", i.clone()), ("tier", s.clone())]),
+            ("l", vec![("k", i.clone()), ("v", i.clone())]),
+            ("p", vec![("k", i.clone()), ("v", i.clone())]),
+            ("q", vec![("k", i.clone()), ("v", i.clone())]),
+            ("m", vec![("c_id", DataType::Int32)]),
+            ("kf0", vec![("c_id", i.clone()), ("tier", s.clone())]),
+            ("kf1", vec![("c_id", i.clone()), ("tier", s.clone())]),
+            ("kh", vec![("c_id", i.clone()), ("tier", s.clone()), ("v", i.clone())]),
+        ];
+        for (name, fields) in tables {
+            let schema = Arc::new(Schema::new(fields.into_iter().map(|(f, t)| Field::new(f, t, true)).collect::<Vec<_>>()));
+            ctx.register_table(name, Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![RecordBatch::new_empty(schema)]])?))?;
+        }
+        for v in views {
+            ctx.sql(v).await?;
+        }
+        Ok(ctx.sql(sql).await?.into_unoptimized_plan())
+    }
+
+    /// `c`'s cuts as `table:key:column`, sorted.
+    fn cut_said(c: &Cuts) -> Vec<String> {
+        let mut said: Vec<String> = c.cuts.iter().map(|c| format!("{}:{}:{}", c.leaf, c.key, c.column)).collect();
+        said.sort();
+        said
+    }
+
+    /// A keyed table k's query as a lake inlines it (`query::newest_of`): of its parts kf0 and kf1 (the newer), each key's
+    /// row of the newest part that has it.
+    const K_NEWEST: &str = "CREATE OR REPLACE VIEW k AS SELECT a.c_id, a.tier FROM (SELECT c_id, tier, 0 AS part FROM kf0 UNION ALL SELECT c_id, tier, 1 AS part FROM kf1) a LEFT ANTI JOIN (SELECT c_id, max(part) AS part FROM (SELECT c_id, 0 AS part FROM kf0 UNION ALL SELECT c_id, 1 AS part FROM kf1) u GROUP BY c_id) b ON a.c_id = b.c_id AND a.part < b.part";
+
+    /// k read as of a commit (`past::keyed`): each key's newest version in kh.
+    const K_PAST: &str = "CREATE OR REPLACE VIEW k AS SELECT c_id, tier FROM (SELECT c_id, tier, row_number() OVER (PARTITION BY c_id ORDER BY v DESC) AS rn FROM kh) h WHERE rn = 1";
+
+    /// J8 piece 2, F4 items 1 and 3: a GROUP BY over an inner join is keyed over the join's rows, and each key cuts its own
+    /// table and every table with a column equal to it (`o.c_id = c.c_id`), however the equality is written; never a
+    /// column of another type (risk 9).
+    #[tokio::test]
+    async fn a_keys_class_cuts_each_table_joined_on_it() -> Result<()> {
+        for sql in [
+            "SELECT o.c_id, c.seg, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY o.c_id, c.seg",
+            "SELECT o.c_id, c.seg, count(*) AS n FROM o, c WHERE o.c_id = c.c_id GROUP BY o.c_id, c.seg",
+            "SELECT o.c_id, c.seg, count(*) AS n FROM o JOIN c USING (c_id) GROUP BY o.c_id, c.seg",
+        ] {
+            let c = cuts(&joined_plan(sql, &[]).await?)?;
+            assert_eq!(cut_said(&c), ["c:0:c.c_id", "c:1:c.seg", "o:0:o.c_id"], "{sql}");
+            assert_eq!(c.leaves, [TableReference::bare("o"), TableReference::bare("c")], "{sql}");
+        }
+        let c = cuts(&joined_plan("SELECT o.c_id, count(*) AS n FROM o JOIN m ON o.c_id = m.c_id GROUP BY o.c_id", &[]).await?)?;
+        assert_eq!(cut_said(&c), ["o:0:o.c_id"], "m's INT column is no BIGINT key's");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 3 (risks 4 and 5): an outer join's padded side is never cut by a key of its own (its group NULL
+    /// holds padded rows) nor through the outer join's ON: a LEFT or a RIGHT JOIN cuts its preserved side only, and a key
+    /// of the padded side alone cuts nothing.
+    #[tokio::test]
+    async fn an_outer_joins_null_side_is_never_cut_by_its_own_key_or_its_on() -> Result<()> {
+        for sql in [
+            "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5",
+            "SELECT c.c_id, count(o.o_id) AS n FROM o RIGHT JOIN c ON o.c_id = c.c_id GROUP BY c.c_id",
+        ] {
+            assert_eq!(cut_said(&cuts(&joined_plan(sql, &[]).await?)?), ["c:0:c.c_id"], "{sql}");
+        }
+        let sql = "SELECT o.c_id, count(c.seg) AS n FROM o LEFT JOIN c ON c.c_id = o.c_id GROUP BY o.c_id";
+        assert_eq!(cut_said(&cuts(&joined_plan(sql, &[]).await?)?), ["o:0:o.c_id"], "c isn't cut through the LEFT JOIN's ON");
+        let sql = "SELECT c.c_id, count(*) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id WHERE o.c_id = c.c_id GROUP BY c.c_id";
+        assert_eq!(cut_said(&cuts(&joined_plan(sql, &[]).await?)?), ["c:0:c.c_id", "o:0:o.c_id"], "o cut through the WHERE's equality above the LEFT JOIN");
+        // (swapped aliases: `nulled` goes by the plan node, never by a name)
+        let sql = "SELECT c.c_id, count(*) AS n FROM o AS c LEFT JOIN c AS o ON o.c_id = c.c_id GROUP BY c.c_id";
+        assert_eq!(cut_said(&cuts(&joined_plan(sql, &[]).await?)?), ["o:0:o.c_id"], "table o, as c, is the preserved side");
+        let sql = "SELECT c.c_id, count(*) AS n FROM c AS o LEFT JOIN o AS c ON c.c_id = o.c_id GROUP BY c.c_id";
+        assert!(cuts(&joined_plan(sql, &[]).await?).is_err(), "table o, as c, is the padded side: never cut by its own key");
+        let sql = "SELECT c.seg, count(*) AS n FROM o LEFT JOIN c ON o.c_id = c.c_id GROUP BY c.seg";
+        let e = cuts(&joined_plan(sql, &[]).await?).err().expect("a key of the padded side alone cuts nothing");
+        assert!(format!("{e:#}").contains("none of its tables can be cut"), "{e:#}");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 3: a FULL JOIN pads both its sides, so a key of one cuts nothing; under an inner join, a table
+    /// on its side is cut through the inner equality above it, as every row out holds the key there.
+    #[tokio::test]
+    async fn a_full_join_is_cut_only_through_an_inner_equality_above_it() -> Result<()> {
+        let sql = "SELECT p.k, count(*) AS n FROM p FULL JOIN q ON p.k = q.k GROUP BY p.k";
+        assert!(cuts(&joined_plan(sql, &[]).await?).is_err(), "{sql}");
+        let sql = "SELECT l.k, count(*) AS n FROM p FULL JOIN q ON p.k = q.k JOIN l ON l.k = p.k GROUP BY l.k";
+        assert_eq!(cut_said(&cuts(&joined_plan(sql, &[]).await?)?), ["l:0:l.k", "p:0:p.k"], "{sql}");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 3 (risk 21): a null-safe equality makes no class. `l.k IS NOT DISTINCT FROM p.k`, or a join
+    /// matching NULL to NULL, holds for a padded p row and l's NULL key, so p cut by l's keys would lose group NULL's rows.
+    #[tokio::test]
+    async fn a_null_safe_equality_makes_no_class() -> Result<()> {
+        let sql = |on: &str| format!("SELECT l.k, count(*) AS n FROM q LEFT JOIN p ON q.k = p.k JOIN l ON {on} GROUP BY l.k");
+        assert_eq!(cut_said(&cuts(&joined_plan(&sql("l.k IS NOT DISTINCT FROM p.k"), &[]).await?)?), ["l:0:l.k"]);
+        assert_eq!(cut_said(&cuts(&joined_plan(&sql("l.k = p.k"), &[]).await?)?), ["l:0:l.k", "p:0:p.k"]);
+        // (the join's pairs as `on`, matching NULL to NULL or not: what the optimizer makes of the two)
+        let qp = joined_plan("SELECT * FROM q LEFT JOIN p ON q.k = p.k", &[]).await?;
+        let l = joined_plan("SELECT * FROM l", &[]).await?;
+        for (nulls, said) in [(datafusion::common::NullEquality::NullEqualsNull, vec!["l:0:l.k"]), (datafusion::common::NullEquality::NullEqualsNothing, vec!["l:0:l.k", "p:0:p.k"])] {
+            let on = (vec![Column::new(Some("p"), "k")], vec![Column::new(Some("l"), "k")]);
+            let plan = LogicalPlanBuilder::from(qp.clone()).join_detailed(l.clone(), JoinType::Inner, on, None, nulls)?.aggregate(vec![Expr::Column(Column::new(Some("l"), "k"))], Vec::<Expr>::new())?.build()?;
+            assert_eq!(cut_said(&cuts(&plan)?), said, "{said:?}");
+        }
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 items 1 and 3: a key worked out of two tables cuts neither; one worked out of one table cuts it, by
+    /// its expression, with no class. A GROUP BY under the join, or a table read twice (risk 10), isn't cut at all.
+    #[tokio::test]
+    async fn a_key_cuts_only_the_one_table_it_is_worked_out_of() -> Result<()> {
+        let sql = "SELECT o.c_id + c.c_id AS s, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY o.c_id + c.c_id";
+        assert!(cuts(&joined_plan(sql, &[]).await?).is_err(), "{sql}");
+        let sql = "SELECT o.c_id + 1 AS s, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY o.c_id + 1";
+        let c = cuts(&joined_plan(sql, &[]).await?)?;
+        assert!(c.cuts.len() == 1 && c.cuts[0].leaf == TableReference::bare("o") && !matches!(c.cuts[0].column, Expr::Column(_)), "{:?}", cut_said(&c));
+        let sql = "SELECT x.c_id, count(*) AS n FROM (SELECT c_id, sum(amt) AS s FROM o GROUP BY c_id) x JOIN c ON x.c_id = c.c_id GROUP BY x.c_id";
+        let e = cuts(&joined_plan(sql, &[]).await?).err().expect("a GROUP BY under the join");
+        assert!(format!("{e:#}").contains("plain join"), "{e:#}");
+        let sql = "SELECT a.c_id, count(*) AS n FROM o a JOIN o b ON a.c_id = b.c_id GROUP BY a.c_id";
+        let e = cuts(&joined_plan(sql, &[]).await?).err().expect("o read twice");
+        assert!(format!("{e:#}").contains("twice"), "{e:#}");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 1 (risk 7): the keys are the lowest GROUP BY's, read at its input, the join; a HAVING or an
+    /// ORDER BY over the groups is above it. A GROUP BY over another's groups keeps the keys both have.
+    #[tokio::test]
+    async fn keys_are_read_at_the_lowest_group_bys_input() -> Result<()> {
+        let plan = joined_plan("SELECT c.c_id, count(o.o_id) AS n FROM c JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) >= 2 ORDER BY n", &[]).await?;
+        assert!(matches!(keyed(&plan)?.low, LogicalPlan::Join(_)), "the lowest GROUP BY's input");
+        assert_eq!(cut_said(&cuts(&plan)?), ["c:0:c.c_id", "o:0:o.c_id"]);
+        let sql = "SELECT seg, max(n) AS m FROM (SELECT c.seg, c.c_id, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg, c.c_id) x GROUP BY seg";
+        assert_eq!(cut_said(&cuts(&joined_plan(sql, &[]).await?)?), ["c:0:c.seg"], "{sql}");
+        Ok(())
+    }
+
+    /// J8 piece 2, F4 item 1 (risk 22): in a run's real plan a keyed table is its query inlined under the join (its parts'
+    /// newest rows: a UNION, an anti join and a GROUP BY; or, read as of a commit, a window). The view's keys stop at the
+    /// join, so that query is one table's, never taken for the view's GROUP BY.
+    #[tokio::test]
+    async fn a_keyed_tables_query_under_the_join_is_one_table() -> Result<()> {
+        const SQL: &str = "SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier";
+        for view in [K_NEWEST, K_PAST] {
+            let plan = joined_plan(SQL, &[view]).await?;
+            let inlined = plan.exists(|p| Ok(matches!(p, LogicalPlan::Window(_)) || matches!(p, LogicalPlan::Join(j) if j.join_type == JoinType::LeftAnti)))?;
+            assert!(inlined, "k's query is inlined: {view}");
+            let k = keyed(&plan)?;
+            let Some(LogicalPlan::Join(j)) = join_under(&k.low) else { panic!("the join of o and k: {view}") };
+            assert!(super::names(&j.right, &TableReference::bare("k")), "{view}");
+            assert_eq!(k.by, [Expr::Column(Column::new(Some("k"), "tier"))], "{view}");
+            assert!(k.low.schema().has_column(&Column::new(Some("o"), "amt")), "the lowest GROUP BY reads the join's rows: {view}");
+            assert_eq!(keys(&plan).err().expect("not by key yet").to_string(), "it reads more than one table", "{view}");
+        }
+        assert_eq!(cut_said(&cuts(&joined_plan(SQL, &[]).await?)?), ["k:0:k.tier"], "on the shape, k is a table");
+        Ok(())
+    }
+
+    /// J8 piece 2, until P7: a GROUP BY over joins isn't kept by key yet. `keys`, which `create` and
+    /// `rules_of_change::fits_by_key` read, refuses it word for word as before, though its cuts are worked out; a GROUP BY
+    /// of one table is kept by key as before.
+    #[tokio::test]
+    async fn a_group_by_over_joins_is_not_kept_by_key_yet() -> Result<()> {
+        for sql in [
+            "SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg",
+            "SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg",
+            "SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier",
+            "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5",
+        ] {
+            let plan = joined_plan(sql, &[]).await?;
+            assert_eq!(keys(&plan).err().expect("refused").to_string(), "it reads more than one table", "{sql}");
+            assert!(cuts(&plan).is_ok(), "{sql}");
+        }
+        assert_eq!(keys(&joined_plan("SELECT c_id, sum(amt) AS s FROM o GROUP BY c_id", &[]).await?)?, ["c_id"]);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
