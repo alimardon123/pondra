@@ -109,10 +109,7 @@ pub struct Loops(std::sync::Arc<std::sync::Mutex<Started>>);
 impl Loops {
     /// Starts `f`, ended when this list goes, if it hasn't ended by itself.
     pub fn spawn<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) {
-        drop(track(&self.0, |leaves| tokio::spawn(async move {
-            let _leaves = leaves;
-            f.await
-        })));
+        drop(track(&self.0, |leaves| tokio::spawn(leaving(f, leaves))));
     }
 }
 
@@ -153,6 +150,16 @@ impl Drop for Leaves {
             lock(&list).leave(self.slot);
         }
     }
+}
+
+/// `f`, with its place in its list: let go as it ends, or as it is dropped unfinished (with the closure that holds it). Not an
+/// `async` block that awaits `f`: one keeps the future it captured beside the one it awaits, so a task's cell took the future
+/// twice (an idle Postgres connection's 27.5 KB became 34.3 KB, #1556's first CI run).
+fn leaving<F: Future>(f: F, leaves: Leaves) -> impl Future<Output = F::Output> {
+    f.map(move |out| {
+        drop(leaves);
+        out
+    })
 }
 
 fn lock(list: &std::sync::Mutex<Started>) -> std::sync::MutexGuard<'_, Started> { list.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -296,13 +303,13 @@ impl Tasks {
     /// `stop`) when `vital` is [`Vital::Stop`], and ends only the task otherwise.
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, life) = (as_node(f), self.life.clone());
-        track(&self.started, |leaves| tokio::spawn(async move {
-            let _leaves = leaves;
+        let f = async move {
             match vital {
                 Vital::Stop => stops_the_node(life, f).await,
                 Vital::Own => f.await,
             }
-        }))
+        };
+        track(&self.started, |leaves| tokio::spawn(leaving(f, leaves)))
     }
 
     /// The lifecycle a vital task's panic stops the node by (`stops_the_node`).
@@ -312,10 +319,7 @@ impl Tasks {
     /// node's.
     pub fn spawn_as<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let f = who.carry(f);
-        track(&self.started, |leaves| tokio::spawn(async move {
-            let _leaves = leaves;
-            f.await
-        }))
+        track(&self.started, |leaves| tokio::spawn(leaving(f, leaves)))
     }
 
     /// Start work that reads and writes as queries do (a view running its query again) on the queries' runtime, as `who`
@@ -324,10 +328,7 @@ impl Tasks {
     pub fn aside<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, one_runtime) = (who.carry(f), self.one_runtime);
         track(&self.started, move |leaves| {
-            let f = async move {
-                let _leaves = leaves;
-                f.await
-            };
+            let f = leaving(f, leaves);
             match queries_here(false).filter(|_| !one_runtime) {
                 Some(q) => q.spawn(f),
                 None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
