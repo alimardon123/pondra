@@ -52,6 +52,7 @@
 """
 import http.client as http_client
 import argparse, atexit, glob as glob_, http.client, io, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
+import cover  # (tools/cover.py: what each section runs, for the impact map)
 
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 A = None  # parsed args
@@ -9550,7 +9551,7 @@ def temps():
     shown = [rows("SHOW CREATE VIEW mine"), rows("SHOW CREATE TABLE picked"), _raises_text(lambda: rows("SHOW CREATE VIEW mine", other))]
     checks["SHOW CREATE of a session's temporary view or table makes it again, over HTTP and Postgres; another session's isn't shown"] = \
         shown[0][0]["definition"].startswith("CREATE TEMPORARY VIEW mine AS SELECT") and "picked" in shown[0][0]["definition"] and \
-        shown[1][0]["definition"].startswith("CREATE TEMPORARY TABLE picked (\n  id BIGINT,\n  note ") and "no view mine" in shown[2] and \
+        shown[1][0]["definition"].startswith("CREATE TEMPORARY TABLE picked (\n  id bigint,\n  note ") and "no view mine" in shown[2] and \
         shown_pg[0][0] == "CREATE TEMPORARY VIEW tv1 AS SELECT a FROM t1;"
     fns = _temps_functions(checks, A.port, db, other)  # (CREATE TEMP FUNCTION / TEMP MACRO: the session's own)
     session = db.session
@@ -9724,7 +9725,7 @@ def _temps_typed(checks, port):
     checks["a temporary view's || over a temporary table's jsonb merges the objects, as Postgres does (not the two texts joined)"] = \
         merged == ['{"a": 9, "b": 2}', '{"a": 9}']
     checks["SHOW CREATE of a temporary table gives each column's own type (UUID, JSON, JSONB, VARCHAR(n))"] = \
-        all(w in shown for w in ("doc JSONB", "j JSON", "u UUID", "v VARCHAR(3)"))
+        all(w in shown for w in ("doc jsonb", "j json", "u uuid", "v varchar(3)"))
     checks["a Postgres connection's temporary table: an upper-case uuid reads back as a uuid, a bad JSON is refused 22P02"] = \
         type(row[0]).__name__ == "UUID" and str(row[0]) == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" and row[1] == {"a": 1} and port_refused == "22P02"
     if not all(list(checks.values())[before:]):
@@ -25600,7 +25601,7 @@ def uuids():
         shown = text_of(q("SHOW CREATE TABLE u2"))
         info["COPY: rows read back, 'nope' (sqlstate); CREATE TABLE u2 AS: psycopg row and type codes, 'nope' (status, sqlstate), SHOW CREATE"] = [got, bad, row, codes, nope, shown]
         return (got == {"cp-a": a, "cp-b": b} and bad == "22P02" and row == [(uuid.UUID(a), "cp-a")] and codes == [2950, 25]
-                and nope[1] == "22P02" and bool(re.search(r'\bref"?\s+UUID\b', shown)))
+                and nope[1] == "22P02" and bool(re.search(r'\bref"?\s+uuid\b', shown)))
 
     def casts():
         up = q("SELECT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid AS a")[0].get("a")
@@ -25751,7 +25752,7 @@ def uuids():
     def show_create():
         shown = text_of(q("SHOW CREATE TABLE u"))
         info["SHOW CREATE TABLE u"] = shown
-        shows = re.search(r'\bid"?\s+UUID\b', shown) and re.search(r'\bref"?\s+UUID\b', shown)
+        shows = re.search(r'\bid"?\s+uuid\b', shown) and re.search(r'\bref"?\s+uuid\b', shown)
         q("DROP TABLE u")
         q(shown)  # the text again: a table of its own, with its uuid columns
         bad = err("INSERT INTO u (id, name) VALUES ('nope', 'shown-bad')")
@@ -25802,7 +25803,7 @@ def uuids():
         info["ALTER COLUMN name TYPE UUID (status, sqlstate); other TYPE UUID; parent TYPE TEXT; 'nope' into parent; "
              "type codes of parent, other; CREATE OR ALTER other VARCHAR; 'nope' into other; SHOW CREATE"] = [to_uuid[:2], same, to_text, nope, codes, declared, other, shown]
         return (to_uuid[1] == "42804" and same == to_text == nope == declared == other == 200 and codes == [25, 2950]
-                and re.search(r'\bid"?\s+UUID\b', shown) and not re.search(r'\b(parent|other)"?\s+UUID\b', shown))
+                and re.search(r'\bid"?\s+uuid\b', shown) and not re.search(r'\b(parent|other)"?\s+uuid\b', shown))
 
     try:
         node = Node(lake, port, pg=f"127.0.0.1:{pg}").start()
@@ -26856,7 +26857,7 @@ def jsons():
     def show_create():
         shown = text_of(q("SHOW CREATE TABLE j"))
         info["SHOW CREATE TABLE j"] = shown
-        shows = re.search(r'\bdoc"?\s+JSON\b', shown) and re.search(r'\bdocb"?\s+JSONB\b', shown)
+        shows = re.search(r'\bdoc"?\s+json\b', shown) and re.search(r'\bdocb"?\s+jsonb\b', shown)
         q("DROP TABLE j")
         q(shown)  # the text again: a table of its own, with its json columns
         same = attrs("j") == CATALOG
@@ -30399,8 +30400,8 @@ def measures():
         and any(l.startswith("    orders }o..|| customers : \"") for l in concept_lines) \
         and isinstance(concept_pg, list) and [r.get("definition") for r in concept_pg] == [concept]
     checks["… level = 'logical': every table and view with its columns, keys, links and measures"] = \
-        isinstance(logical, str) and "    notes {\n        varchar body\n    }" in logical \
-        and "    customers {\n        bigint id PK\n        varchar email UK\n    }" in logical \
+        isinstance(logical, str) and "    notes {\n        text body\n    }" in logical \
+        and "    customers {\n        bigint id PK\n        text email UK\n    }" in logical \
         and "        bigint customer_id FK\n" in logical and "revenue \"measure sum(amount)\"" in logical \
         and isinstance(plain, str) and plain.startswith("CREATE SCHEMA")
     mermaid_refusals = [
@@ -39563,17 +39564,31 @@ def all_tests():
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
+    if A.only is not None:
+        # (a pull request's run: the sections what it changes can reach, tools/impact.py; dealt out as the whole suite is)
+        wanted = {x for x in A.only.split(",") if x}  # (not `names`: a section's name)
+        unknown = wanted - {t.__name__ for t in sections}
+        if unknown:
+            sys.exit(f"--only: no section {', '.join(sorted(unknown))}")
+        sections = tuple(t for t in sections if t.__name__ in wanted)
     out = {}
     for t in shard(sections, k, n):
         if t is load:
             A.secs = min(A.secs, 20)
         t0 = time.time()
-        try:
-            out[t.__name__] = t()
-        except SystemExit as e:
-            # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
-            # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
-            out[t.__name__] = e.code in (None, 0) or False
+        with cover.unit(f"harness.{t.__name__}") as said:  # (what it ran, for the impact map: nothing unless PONDRA_COVER_DIR)
+            try:
+                out[t.__name__] = t()
+            except SystemExit as e:
+                # (a section run alone may exit with its verdict, as `rejects` did: here it is that section's, and the rest
+                # of the part still run; 11-08 to 12-04, the ten sections dealt after it in its part never ran on CI)
+                out[t.__name__] = e.code in (None, 0) or False
+            except Exception:
+                if not cover.DIR:
+                    raise
+                traceback.print_exc()  # (the map's run goes on: the section is marked failed, and always run)
+                out[t.__name__] = False
+            said["ok"] = out[t.__name__] is not False
         print(f"harness all: {t.__name__} took {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
     print(json.dumps(out, indent=1))
     # (a section that answers False failed: it printed its checks and went on, so the rest still run)
@@ -39776,6 +39791,7 @@ if __name__ == "__main__":
     ap.add_argument("--secs", type=int, default=30)
     ap.add_argument("--flush-ms", type=int, default=250)
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
+    ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
         result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
