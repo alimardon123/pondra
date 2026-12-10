@@ -1449,19 +1449,25 @@ pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext
     crate::spawns::light(light(&plan), gather(plan, task, takes)).await
 }
 
-/// The rows a light plan's scans read at most, in all (`light`): over them, `regexp_replace`, as slow per row as any
-/// built-in function, takes under 50 ms on one core.
+/// The rows a light plan's scans read at most, in all (`light`), and their bytes (as Arrow holds them): what bounds how
+/// long its partitions hold the node's threads. Over 100,000 rows of 40-character text, the CPU a statement takes (12-10,
+/// 4 cores): 4-25 ms for plain functions (`lower`, `sha256`, `md5`, `SIMILAR TO`, `regexp_match`, `->>`), 40 for
+/// `regexp_count`, 138 for `regexp_replace` with 'g' and groups, 185 for `levenshtein`, 292 for `to_char` of a timestamp:
+/// at worst about 75 ms on each of the node's threads, where a heartbeat waits seconds before it counts as missed. A
+/// function's cost goes about with its bytes, so the bytes bound the long texts that the rows don't.
 pub const LIGHT_ROWS: usize = 100_000;
+pub const LIGHT_BYTES: usize = 8 << 20;
 
 /// Is `plan` light: is each poll of its run short, so that its partitions may run on the node's own runtime, where they
 /// start at once, rather than wake a thread of the queries' runtime (`spawns::off_node`, which keeps the node's own work
-/// from waiting behind a poll of seconds: a big join's build)? Its scans' rows are known (exact) and `LIGHT_ROWS` at most
-/// in all, and it has nothing whose work a row count doesn't bound: a join, a recursive query, rows a table function makes
+/// from waiting behind a poll of seconds: a big join's build)? Its scans' rows and bytes are known (exact: not a file's
+/// bytes, which are its compressed ones) and `LIGHT_ROWS` and `LIGHT_BYTES` at most in all, and it has nothing whose work
+/// they don't bound: a join, a recursive query, rows a table function makes
 /// (`range`, `generate_series`) or an unnest, a function of the lake's own (Python's or a Flight server's, which run apart,
 /// `AsyncFuncExec`; an extension's, `extension::own`). A function made in SQL is SQL in the query by now (`expander`).
 pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     use datafusion::common::stats::Precision;
-    fn walk(p: &Arc<dyn ExecutionPlan>, rows: &mut usize) -> bool {
+    fn walk(p: &Arc<dyn ExecutionPlan>, read: &mut (usize, usize)) -> bool {
         let name = p.name();
         let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
         if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || calls_own(p) {
@@ -1470,17 +1476,17 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
         let children = p.children();
         if children.is_empty() {
             let args = datafusion::physical_plan::statistics::StatisticsArgs::new();
-            return match p.statistics_from_inputs(&[], &args).map(|s| s.num_rows) {
-                Ok(Precision::Exact(n)) => {
-                    *rows += n;
-                    *rows <= LIGHT_ROWS
+            return match p.statistics_from_inputs(&[], &args).map(|s| (s.num_rows, s.total_byte_size)) {
+                Ok((Precision::Exact(rows), Precision::Exact(bytes))) => {
+                    (read.0, read.1) = (read.0 + rows, read.1 + bytes);
+                    read.0 <= LIGHT_ROWS && read.1 <= LIGHT_BYTES
                 }
-                _ => false, // (estimated, or not known: a table another engine counts, a stream, a remote part)
+                _ => false, // (estimated, or not known: files, a table another engine counts, a stream, a remote part)
             };
         }
-        children.into_iter().all(|c| walk(c, rows))
+        children.into_iter().all(|c| walk(c, read))
     }
-    walk(plan, &mut 0)
+    walk(plan, &mut (0, 0))
 }
 
 /// Does `p` call a function of an extension's (`extension::own`), in its expressions or as one of its aggregates?
@@ -2906,8 +2912,8 @@ pub async fn deleted_rows(lake: &Lake, seg: &Segment, table: &str) -> Result<Vec
 mod tests {
 
     /// A light plan's partitions run on the runtime its query runs on, where they start at once, and so do the tasks they
-    /// spawn; a plan that may hold a thread long (a join, scans over `LIGHT_ROWS` rows) has its partitions on the queries'
-    /// runtime (`spawns::off_node`), as has every task outside a run. Heavy whatever its rows: a recursive query, rows a
+    /// spawn; a plan that may hold a thread long (a join, scans over `LIGHT_ROWS` rows or `LIGHT_BYTES`) has its partitions
+    /// on the queries' runtime (`spawns::off_node`), as has every task outside a run. Heavy whatever its rows: a recursive query, rows a
     /// table function makes, an unnest, a function that runs apart (Python's, a Flight server's).
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_light_plans_partitions_run_where_its_query_runs() -> anyhow::Result<()> {
@@ -2928,6 +2934,11 @@ mod tests {
         let big = (0..4).map(|p| rows(p * quarter, quarter).map(|b| vec![b])).collect::<Result<Vec<_>, _>>()?;
         ctx.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), t)?))?;
         ctx.register_table("big", Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), big)?))?;
+        // (wide: 16 rows, 4 a partition, of text a ninth of the byte line each: light by its rows, not by its bytes)
+        let texts = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        let long = "x".repeat(super::LIGHT_BYTES / 9);
+        let wide = (0..4).map(|_| RecordBatch::try_new(texts.clone(), vec![Arc::new(StringArray::from(vec![long.as_str(); 4])) as ArrayRef]).map(|b| vec![b])).collect::<Result<Vec<_>, _>>()?;
+        ctx.register_table("wide", Arc::new(datafusion::datasource::MemTable::try_new(texts.clone(), wide)?))?;
         // (where a value is worked out: its thread)
         ctx.register_udf(create_udf("at", vec![DataType::Int64], DataType::Utf8, Volatility::Volatile, Arc::new(|args: &[ColumnarValue]| {
             let n = match &args[0] { ColumnarValue::Array(a) => a.len(), ColumnarValue::Scalar(_) => 1 };
@@ -2955,6 +2966,7 @@ mod tests {
             ("SELECT max(at(v)) FROM t WHERE v % 2 = 0", true),
             ("SELECT max(at(a.v)) FROM t a JOIN t b ON a.v = b.v + 1", false),
             ("SELECT max(at(v)) FROM big WHERE v % 2 = 0", false),
+            ("SELECT max(at(CAST(length(v) AS BIGINT))) FROM wide", false),
         ] {
             let p = plan(sql).await?;
             assert_eq!(super::light(&p), light, "{sql}");
