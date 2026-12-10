@@ -1052,7 +1052,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             // `SELECT … INTO t FROM …`: CREATE TABLE t AS SELECT … FROM …
             let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
             let into = s.into.take()?;
-            return parse(&format!("CREATE {}TABLE {} AS {q}", if into.temporary { "TEMP " } else { "" }, into.name));
+            return parse(&format!("CREATE {}TABLE {} AS {}", if into.temporary { "TEMP " } else { "" }, into.name, crate::text::print(&*q)));
         }
         Statement::CreateMacro { or_replace, temporary: true, name, args, definition } => Stmt::TempRoutine(object(&name), Box::new(crate::routines::of_macro(&args, &definition)), or_replace, false), // (the session's: `temp.rs`)
         Statement::CreateMacro { or_replace, name, args, definition, .. } => Stmt::Ddl(vec![Ddl::CreateRoutine { name: object(&name), routine: crate::routines::of_macro(&args, &definition), replace: or_replace }]),

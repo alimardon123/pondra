@@ -57,7 +57,7 @@ impl Whole {
         let ast::SetExpr::Select(s) = q.body.as_mut() else { bail!("a rule's finish is a SELECT: {sql}") };
         s.projection.push(ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(ast::Ident::with_quote('"', TAKEN)))); // (a pick taken back: worked out from the table)
         let columns = [(KEY, "Boolean"), (HOLDS, "Boolean"), (TAKEN, "Int64")].map(|(c, t)| (c.to_string(), t.to_string())).to_vec();
-        Ok(crate::table_record::Finish { sql: q.to_string(), columns, ..Default::default() })
+        Ok(crate::table_record::Finish { sql: crate::text::print(&*q), columns, ..Default::default() })
     }
 }
 
