@@ -298,12 +298,29 @@ struct Lakes {
 /// `information_schema.routines` and `parameters` list them: one row a return type, and a signature's arguments by `rid`.
 /// `information_schema` lists them under `pg_catalog`, as Postgres lists its built-ins, beside the lake's own (`Lakes::routines`):
 /// one listing for both doors and `SHOW FUNCTIONS` (step 8 R). Read only for a statement that names one of the two, and
-/// kept for the lake (`Listed`).
-#[derive(Default)]
+/// kept for the lake (`Listed`) as `information_schema` lists them, in its columns (`ROUTINES`, `PARAMETERS`).
 pub struct Functions {
-    routines: Vec<RecordBatch>,
-    parameters: Vec<RecordBatch>,
+    routines: RecordBatch,
+    parameters: RecordBatch,
 }
+
+impl Default for Functions {
+    fn default() -> Self {
+        Functions { routines: RecordBatch::new_empty(catalog_schema(ROUTINES)), parameters: RecordBatch::new_empty(catalog_schema(PARAMETERS)) }
+    }
+}
+
+/// `information_schema.routines`' columns: Postgres's, then DataFusion's `function_type`, `description` and `syntax_example`.
+const ROUTINES: &[(&str, DataType)] = &[("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("routine_catalog", TEXT), ("routine_schema", TEXT),
+    ("routine_name", TEXT), ("routine_type", TEXT), ("data_type", TEXT), ("routine_body", TEXT), ("routine_definition", TEXT), ("external_language", TEXT), ("is_deterministic", TEXT),
+    ("function_type", TEXT), ("description", TEXT), ("syntax_example", TEXT)];
+
+/// `information_schema.parameters`' columns: Postgres's, then DataFusion's `is_variadic` and `rid`.
+const PARAMETERS: &[(&str, DataType)] = &[("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("ordinal_position", INT4), ("parameter_mode", TEXT),
+    ("is_result", TEXT), ("as_locator", TEXT), ("parameter_name", TEXT), ("data_type", TEXT), ("parameter_default", TEXT), ("is_variadic", BOOL), ("rid", DataType::UInt8)];
+
+/// A built-in's `specific_name` (Postgres's `name_oid`).
+fn builtin(name: &str) -> String { format!("{name}_{}", oid("fn", name)) }
 
 /// The session's functions as `functions` read them, kept for the lake with the names they were read from (`names`): read
 /// again only when a session's functions differ (a Python function made or dropped, a session that registered fewer
@@ -842,6 +859,12 @@ impl Cols {
 
 /// A table of `columns` (name, type) and `rows` (a NULL where a value is `ScalarValue::Null`).
 fn table(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<Arc<MemTable>> {
+    let b = batch(columns, rows)?;
+    Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?))
+}
+
+/// `rows` as one batch of a catalog table's `columns` (`table`).
+fn batch(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<RecordBatch> {
     // (a row of the wrong width would drop or shift values without a word: refused instead, naming the
     // table by its columns)
     if let Some(bad) = rows.iter().find(|r| r.len() != columns.len()) {
@@ -864,7 +887,7 @@ fn table(columns: &[(&str, DataType)], rows: Vec<Vec<ScalarValue>>) -> Result<Ar
         }).collect::<Result<Vec<_>, _>>()?;
         Ok(if values.is_empty() { new_null_array(t, 0) } else { ScalarValue::iter_to_array(values)? })
     }).collect::<Result<Vec<ArrayRef>>>()?;
-    Ok(Arc::new(MemTable::try_new(schema.clone(), vec![vec![RecordBatch::try_new(schema, arrays)?]])?))
+    Ok(RecordBatch::try_new(schema, arrays)?)
 }
 
 fn o(v: u32) -> ScalarValue { ScalarValue::UInt32(Some(v)) }
@@ -1378,10 +1401,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
         use crate::expander::Kind;
         use datafusion::arrow::array::AsArray;
         let own: std::collections::HashSet<String> = l.routines.iter().flat_map(|(_, schema, name, _)| [name.clone(), format!("{schema}.{name}")]).collect();
-        let mut said = HashMap::new();
         let declared = |t: &str| l.format_type(sql_oid(t), -1).map_or_else(n, s);
-        let text = |b: &RecordBatch, c: &str, i: usize| b.column_by_name(c).and_then(|a| a.as_string_opt::<i32>()).filter(|a| a.is_valid(i)).map(|a| a.value(i).to_string());
-        let builtin = |name: &str| format!("{name}_{}", oid("fn", name));
         let mut routines = vec![];
         let mut parameters = vec![];
         for (oid, schema, name, r) in &l.routines {
@@ -1400,34 +1420,27 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                 parameters.push(vec![db(), s(schema.clone()), s(specific), i4(1), s("OUT"), s("YES"), s("NO"), n(), returns, n(), b(false), ScalarValue::UInt8(Some(0))]);
             }
         }
-        for batch in &l.functions.routines {
-            let deterministic = batch.column_by_name("is_deterministic").and_then(|a| a.as_boolean_opt().cloned());
-            for i in 0..batch.num_rows() {
-                let Some(name) = text(batch, "routine_name", i).filter(|name| !own.contains(name)) else { continue }; // (the lake's own row says it)
-                let yes = deterministic.as_ref().filter(|a| a.is_valid(i)).map_or_else(n, |a| s(if a.value(i) { "YES" } else { "NO" }));
-                routines.push(vec![db(), s("pg_catalog"), s(builtin(&name)), db(), s("pg_catalog"), s(name), s("FUNCTION"),
-                    text(batch, "data_type", i).map_or_else(n, |t| s(pg_word(l, &mut said, &t))), s("EXTERNAL"), n(), s("INTERNAL"), yes,
-                    text(batch, "function_type", i).map_or_else(n, s), text(batch, "description", i).map_or_else(n, s), text(batch, "syntax_example", i).map_or_else(n, s)]);
+        // (the built-ins, kept in these columns (`functions`), less any the lake's own row says: a Python function a session registered)
+        let theirs: std::collections::HashSet<String> = own.iter().map(|name| builtin(name)).collect();
+        let built = |kept: &RecordBatch, catalogs: &[usize]| -> Result<RecordBatch> {
+            let names = kept.column(2).as_string::<i32>(); // (`specific_name`, in both tables)
+            let keep: datafusion::arrow::array::BooleanArray = names.iter().map(|name| Some(!name.is_some_and(|name| theirs.contains(name)))).collect();
+            let kept = match keep.true_count() == kept.num_rows() {
+                true => kept.clone(),
+                false => datafusion::arrow::compute::filter_record_batch(kept, &keep)?,
+            };
+            // (the database each is listed in, by this reader's name for it)
+            let database: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from_iter_values(std::iter::repeat_n(&l.database, kept.num_rows())));
+            let mut columns = kept.columns().to_vec();
+            catalogs.iter().for_each(|&c| columns[c] = database.clone());
+            Ok(RecordBatch::try_new(kept.schema(), columns)?)
+        };
+        for (name, columns, own, kept, catalogs) in [("routines", ROUTINES, routines, &l.functions.routines, &[0, 3][..]), ("parameters", PARAMETERS, parameters, &l.functions.parameters, &[0][..])] {
+            if want(name) {
+                let own = batch(columns, own)?;
+                out.push((name, Arc::new(MemTable::try_new(own.schema(), vec![vec![own, built(kept, catalogs)?]])?)));
             }
         }
-        for batch in &l.functions.parameters {
-            let (at, variadic, rid) = (batch.column_by_name("ordinal_position"), batch.column_by_name("is_variadic"), batch.column_by_name("rid"));
-            let at = at.and_then(|a| a.as_primitive_opt::<datafusion::arrow::datatypes::UInt64Type>().cloned());
-            let variadic = variadic.and_then(|a| a.as_boolean_opt().cloned());
-            let rid = rid.and_then(|a| a.as_primitive_opt::<datafusion::arrow::datatypes::UInt8Type>().cloned());
-            for i in 0..batch.num_rows() {
-                let Some(name) = text(batch, "specific_name", i).filter(|name| !own.contains(name)) else { continue };
-                let out = text(batch, "parameter_mode", i).unwrap_or_default();
-                parameters.push(vec![db(), s("pg_catalog"), s(builtin(&name)), at.as_ref().map_or_else(n, |a| i4(a.value(i) as i32)), s(out.clone()), s(if out == "OUT" { "YES" } else { "NO" }), s("NO"),
-                    text(batch, "parameter_name", i).map_or_else(n, s), text(batch, "data_type", i).map_or_else(n, |t| s(pg_word(l, &mut said, &t))), text(batch, "parameter_default", i).map_or_else(n, s),
-                    variadic.as_ref().map_or_else(n, |a| b(a.value(i))), rid.as_ref().map_or_else(n, |a| ScalarValue::UInt8(Some(a.value(i))))]);
-            }
-        }
-        add!("routines", &[("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("routine_catalog", TEXT), ("routine_schema", TEXT), ("routine_name", TEXT),
-            ("routine_type", TEXT), ("data_type", TEXT), ("routine_body", TEXT), ("routine_definition", TEXT), ("external_language", TEXT), ("is_deterministic", TEXT),
-            ("function_type", TEXT), ("description", TEXT), ("syntax_example", TEXT)], routines);
-        add!("parameters", &[("specific_catalog", TEXT), ("specific_schema", TEXT), ("specific_name", TEXT), ("ordinal_position", INT4), ("parameter_mode", TEXT), ("is_result", TEXT),
-            ("as_locator", TEXT), ("parameter_name", TEXT), ("data_type", TEXT), ("parameter_default", TEXT), ("is_variadic", BOOL), ("rid", DataType::UInt8)], parameters);
     }
     add!("sequences", &[("sequence_catalog", TEXT), ("sequence_schema", TEXT), ("sequence_name", TEXT), ("data_type", TEXT), ("numeric_precision", INT4),
         ("numeric_precision_radix", INT4), ("numeric_scale", INT4), ("start_value", TEXT), ("minimum_value", TEXT), ("maximum_value", TEXT), ("increment", TEXT), ("cycle_option", TEXT)],
@@ -1895,7 +1908,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         l.others = others(lake, &l.database, user, columns, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     if words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t)) {
-        l.functions = functions(ctx, lake).await?;
+        l.functions = functions(ctx, lake, &l).await?;
         crate::query::mark("catalog's functions listed");
     }
     let l = Arc::new(l);
@@ -1919,18 +1932,47 @@ const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information
 
 /// The session's functions as DataFusion's own `information_schema` lists them (`Functions`): the statement's session
 /// registered every one (`engine::Calls::every`: it names `information_schema`).
-async fn functions(ctx: &SessionContext, lake: &Lake) -> Result<Arc<Functions>> {
+async fn functions(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<Arc<Functions>> {
     let (names, kept) = (names(ctx), lake.state::<Listed>()?);
     if let Some((at, listed)) = &*kept.0.lock().unwrap() {
         if *at == names {
             return Ok(listed.clone());
         }
     }
+    use datafusion::arrow::array::AsArray;
     let read = |sql: &'static str| async move { crate::engine::collect(crate::engine::sql(ctx, sql).await?).await };
-    let listed = Arc::new(Functions {
-        routines: read("SELECT routine_name, is_deterministic, data_type, function_type, description, syntax_example FROM information_schema.routines").await?,
-        parameters: read("SELECT specific_name, ordinal_position, parameter_mode, parameter_name, data_type, parameter_default, is_variadic, rid FROM information_schema.parameters").await?,
-    });
+    let routines = read("SELECT routine_name, is_deterministic, data_type, function_type, description, syntax_example FROM information_schema.routines").await?;
+    let parameters = read("SELECT specific_name, ordinal_position, parameter_mode, parameter_name, data_type, parameter_default, is_variadic, rid FROM information_schema.parameters").await?;
+    let db = n; // (the database: the reader's name for it, set as they're listed, `information_schema`)
+    let mut said = HashMap::new();
+    let text = |b: &RecordBatch, c: &str, i: usize| b.column_by_name(c).and_then(|a| a.as_string_opt::<i32>()).filter(|a| a.is_valid(i)).map(|a| a.value(i).to_string());
+    let mut rows = vec![];
+    for batch in &routines {
+        let deterministic = batch.column_by_name("is_deterministic").and_then(|a| a.as_boolean_opt().cloned());
+        for i in 0..batch.num_rows() {
+            let Some(name) = text(batch, "routine_name", i) else { continue };
+            let yes = deterministic.as_ref().filter(|a| a.is_valid(i)).map_or_else(n, |a| s(if a.value(i) { "YES" } else { "NO" }));
+            rows.push(vec![db(), s("pg_catalog"), s(builtin(&name)), db(), s("pg_catalog"), s(name), s("FUNCTION"),
+                text(batch, "data_type", i).map_or_else(n, |t| s(pg_word(l, &mut said, &t))), s("EXTERNAL"), n(), s("INTERNAL"), yes,
+                text(batch, "function_type", i).map_or_else(n, s), text(batch, "description", i).map_or_else(n, s), text(batch, "syntax_example", i).map_or_else(n, s)]);
+        }
+    }
+    let routines = batch(ROUTINES, rows)?;
+    let mut rows = vec![];
+    for batch in &parameters {
+        let (at, variadic, rid) = (batch.column_by_name("ordinal_position"), batch.column_by_name("is_variadic"), batch.column_by_name("rid"));
+        let at = at.and_then(|a| a.as_primitive_opt::<datafusion::arrow::datatypes::UInt64Type>().cloned());
+        let variadic = variadic.and_then(|a| a.as_boolean_opt().cloned());
+        let rid = rid.and_then(|a| a.as_primitive_opt::<datafusion::arrow::datatypes::UInt8Type>().cloned());
+        for i in 0..batch.num_rows() {
+            let Some(name) = text(batch, "specific_name", i) else { continue };
+            let out = text(batch, "parameter_mode", i).unwrap_or_default();
+            rows.push(vec![db(), s("pg_catalog"), s(builtin(&name)), at.as_ref().map_or_else(n, |a| i4(a.value(i) as i32)), s(out.clone()), s(if out == "OUT" { "YES" } else { "NO" }), s("NO"),
+                text(batch, "parameter_name", i).map_or_else(n, s), text(batch, "data_type", i).map_or_else(n, |t| s(pg_word(l, &mut said, &t))), text(batch, "parameter_default", i).map_or_else(n, s),
+                variadic.as_ref().map_or_else(n, |a| b(a.value(i))), rid.as_ref().map_or_else(n, |a| ScalarValue::UInt8(Some(a.value(i))))]);
+        }
+    }
+    let listed = Arc::new(Functions { routines, parameters: batch(PARAMETERS, rows)? });
     *kept.0.lock().unwrap() = Some((names, listed.clone()));
     Ok(listed)
 }
