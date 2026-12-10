@@ -318,7 +318,7 @@ reads it as a frame.
 | `materialized: true` | keep it up to date with each new row (`CREATE MATERIALIZED VIEW`) instead of running the query when it is read |
 | `temporary: true` | a temporary view (`CREATE OR REPLACE TEMP VIEW`): this connection's alone, gone when it closes. A materialized view can't be one |
 | `replace` | for a stored view, `false` refuses to replace one that exists |
-| other options | the options of a materialized view: `lateness`, `idle`, `emit`, `refresh`, `lag`, `history`, `sequence_by`, `delete_when`, `join`, `time`, `within_secs`. They need `materialized: true`. See [table options](/pondra/sql/table-options/#materialized-views) |
+| other options | the options of a materialized view: `lateness`, `idle`, `emit`, `history`, `sequence_by`, `delete_when`, `join`, `time`, `within_secs`. They need `materialized: true`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```js
 import { connect } from "pondra";

@@ -226,7 +226,7 @@ statement ok
 INSERT INTO rr_bk VALUES ('a'), ('b')
 
 statement ok
-CREATE MATERIALIZED VIEW rr_bkm WITH (refresh = 'by key') AS SELECT v, count(*) AS n FROM rr_bk GROUP BY v
+CREATE MATERIALIZED VIEW rr_bkm AS SELECT v, count(*) AS n, median(length(v)) AS m FROM rr_bk GROUP BY v
 
 statement ok
 ALTER MATERIALIZED VIEW rr_bkm SUSPEND

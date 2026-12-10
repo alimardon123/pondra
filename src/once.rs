@@ -14,7 +14,7 @@
 use crate::codes::coded;
 use crate::ddl::Ddl;
 use crate::store::*;
-use crate::views::{Once, Options, Refresh, Sessions, View};
+use crate::views::{Once, Options, Sessions, View};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
@@ -62,8 +62,8 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
     if !o.expect.is_empty() {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
-    if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none() && o.moves.is_empty()) {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or on a schedule")));
+    if o.lag_secs.is_some() || !o.moves.is_empty() {
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not on a schedule or after tasks")));
     }
     Ok(())
 }
