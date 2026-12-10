@@ -435,7 +435,13 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         });
         let typed = enums.chain(held_types(&l)).collect();
         let comment = notes.get(&format!("relation/{name}")).cloned();
-        let comments = l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("column/{name}/{}", m.stored(c)?))?.clone()))).collect();
+        // (its columns' comments, looked up only when it has one: a key made and a column found by name for each of 20,000
+        // columns of a lake of 1,000 tables was 6% of this listing)
+        let column_notes = format!("column/{name}/");
+        let comments = match notes.range(column_notes.clone()..).next().is_some_and(|(k, _)| k.starts_with(&column_notes)) {
+            true => l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("{column_notes}{}", m.stored(c)?))?.clone()))).collect(),
+            false => BTreeMap::new(),
+        };
         rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: Some(rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes });
     }
     crate::query::mark("catalog's tables listed");
