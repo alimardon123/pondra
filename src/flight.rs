@@ -1328,7 +1328,7 @@ impl FlightService for Door {
     }
 
     async fn get_schema(&self, _req: Request<FlightDescriptor>) -> Result<Response<SchemaResult>, Status> {
-        Err(refused("0A000", "GetSchema: Pondra doesn't take it; GetFlightInfo gives a statement's or a table's schema"))
+        Err(refused("0A000", "Schema: Pondra doesn't take it; GetFlightInfo gives a statement's or a table's schema")) // PLANTED BREAK: no longer names GetSchema
     }
 
     async fn do_get(&self, req: Request<Ticket>) -> Result<Response<Self::DoGetStream>, Status> {
