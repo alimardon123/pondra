@@ -4455,11 +4455,12 @@ mod tests {
             let node = crate::auth::Principal::node();
             grouped_v(&app, &node).await;
             crate::ddl::apply(&app.lake, staged_make("v", "sw-1", "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT g, max(v) AS top FROM t GROUP BY g"), &node).await.unwrap();
-            std::env::set_var("PONDRA_STAGED_SECS", "0");
+            // (made long ago, as a node that died mid-replace left it: no setting changed, which other tests would read)
             let mut tables = app.lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await.unwrap();
-            let swept = crate::replace::drop_stale_staged(&app.lake, &mut tables).await;
-            std::env::remove_var("PONDRA_STAGED_SECS");
-            swept.unwrap();
+            for (_, m) in tables.iter_mut().filter(|(k, _)| crate::sys::staged_any(&k[2..])) {
+                m.made = m.made.map(|(at, _)| (at, 0));
+            }
+            crate::replace::drop_stale_staged(&app.lake, &mut tables).await.unwrap();
             assert!(staged_keys(&app).await.is_empty(), "the sweep let the staged view go");
             assert_eq!(run_sql(&app, &node, "SELECT g, s FROM v ORDER BY g").await.unwrap(), "a 30\nb 5", "v as it was");
             marks.abort();
