@@ -146,6 +146,16 @@ pub(crate) enum Wakes {
     Every(Duration),
     /// By a commit, and at most this long apart without one (its own time, not `start`'s `quiet`).
     CommitsOr(Duration),
+    /// By a loud commit (one a read sees: `Catalog::version` moves past what its last run left), no sooner than a round
+    /// (`Paces::round`) after its last run BEGAN, and at least every five rounds: the paced tiering round's pace. The
+    /// history's commits (the statements' log, written every second while anyone queries) never move `Catalog::version`,
+    /// and neither does a round's own commit once it is over, so they set no pace: a round woken by each one held the
+    /// lake's next write back up to a round (freshness.py: Delta and Iceberg 1 s after the ack instead of 30 ms). A
+    /// commit that came while it ran counts once it ends (`Due::from`: any commit, since its own round may have made
+    /// one). A round runs on the queries' runtime (`Tasks::aside`): its sorts and merges keep cores busy, and the
+    /// requests this node serves don't wait for them (a key lookup 20-560 ms for 3 s after a 2M-row upsert, on the
+    /// node's runtime).
+    Round,
 }
 
 /// Where a kind of job runs.
@@ -155,6 +165,17 @@ pub(crate) enum On {
     Leader,
     /// Every node that writes: not a reader.
     Writers,
+    /// The leader, where the node tiers by itself (`Paces::round`).
+    Rounds,
+}
+
+/// The node's paces for its kinds: `quiet` (how long a `Commits` kind waits for a commit at most: the node's `task_ms`),
+/// and `round` (a tiering round's period: the node's `tier_secs`; None when the node tiers only when asked: /tier,
+/// CHECKPOINT).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Paces {
+    pub(crate) quiet: Duration,
+    pub(crate) round: Option<Duration>,
 }
 
 /// A run of a kind of job: its own future, on a clone of the node's `App`.
@@ -171,6 +192,11 @@ pub(crate) struct Kind {
     pub(crate) run: Run,
     /// The extension that adds it.
     pub(crate) extension: &'static str,
+    /// Runs on a backup too (`gated`): its run does a backup's part itself (`App::tier_step`: `backup::tend`).
+    pub(crate) backups: bool,
+    /// A panic in its run stops the node, as a `Vital::Stop` loop's did (tiering's and compaction's crash points: tier.rs
+    /// `maybe_crash`, which the sim's crash test relies on).
+    pub(crate) vital: bool,
 }
 
 /// The registry's section of job kinds: each once, by name (`start` runs them).
@@ -228,7 +254,7 @@ pub(crate) fn ask(lake: &crate::store::Lake, kind: &str) {
 /// as `node::keep` decides them). Woken by a commit, an ask (`ask`) or the soonest due time; `quiet`: how long a `Commits`
 /// kind waits for a commit at most (the node's `task_ms`). A failure is noted (logged once while it repeats: "{kind}: {error}"),
 /// counted under the kind's `counted`, and backs the kind off.
-pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Duration) {
+pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Paces) {
     let r = match app.lake.state::<Runner>() {
         Ok(r) => r,
         Err(e) => {
@@ -237,7 +263,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Du
         }
     };
     let kinds: Vec<&'static Kind> = crate::registry::get().section::<Kinds>().all().iter().copied()
-        .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader }).collect();
+        .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader, On::Rounds => leader && paces.round.is_some() }).collect();
     if kinds.is_empty() {
         return;
     }
@@ -247,25 +273,32 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Du
         let mut commits = app.lake.hwm.subscribe();
         loop {
             let now = crate::clock::now();
-            let held = gated(&app.lake); // (a backup runs none: looked at again after `quiet`)
-            for k in kinds.iter().copied().filter(|_| !held) {
+            let held = gated(&app.lake); // (a backup runs only the kinds that `backups`: the others are looked at again after `quiet`)
+            for k in kinds.iter().copied().filter(|k| !held || k.backups) {
                 // (its turn when it is due and its backoff is over; the start noted: no commit since, started now)
                 let ready = |x: &mut Runs<Due>| {
-                    let go = due(k.wakes, &x.own, now, quiet) && x.own.after.is_none_or(|t| t <= now);
+                    let go = due(k.wakes, &x.own, now, &paces) && x.own.after.is_none_or(|t| t <= now);
                     if go {
-                        (x.own.dirty, x.own.last) = (false, Some(now));
+                        (x.own.dirty, x.own.last, x.own.began, x.own.from) = (false, Some(now), Some(now), *app.lake.hwm.borrow());
                     }
                     go
                 };
                 let Some(mut turn) = r.turns.take(k.name, k.name, std::mem::take, ready) else { continue };
                 let (a, r) = (app.clone(), r.clone());
                 app.lake.node.tasks.aside(crate::spawns::Node, async move {
-                    let out = (k.run)(a.clone()).await;
-                    if out.is_err() {
+                    let run = (k.run)(a.clone());
+                    let out = if k.vital { crate::spawns::stops_the_node(a.lake.node.tasks.life(), run).await } else { run.await };
+                    let failed = out.is_err();
+                    if failed {
                         a.lake.node.metrics.job_failed(k.counted);
                     }
                     turn.end(|x| {
                         x.own.last = Some(crate::clock::now()); // (its next time counts from its end, as today's loops slept after each pass)
+                        if k.wakes == Wakes::Round {
+                            // (a failed round goes again once its backoff is over, and a commit that came while it ran counts: `Due::from`)
+                            x.own.left = a.lake.cat.version();
+                            x.own.dirty |= failed || *a.lake.hwm.borrow() != x.own.from;
+                        }
                         x.failed.note(k.name, out.err().map(|e| format!("{e:#}")));
                         x.own.after = (x.failed.failures > 0).then(|| crate::clock::now() + x.failed.backoff());
                     });
@@ -273,11 +306,15 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Du
                 });
             }
             // (the next wake: a commit, a run's end, or the soonest time a kind not running is due by)
-            let next = if held { None } else { kinds.iter().filter_map(|k| r.turns.with(k.name, |x| if x.running { None } else { next_due(k.wakes, &x.own, quiet) }).flatten()).min() };
-            let at = next.unwrap_or(now + quiet).max(now + Duration::from_millis(20));
+            let next = kinds.iter().filter(|k| !held || k.backups).filter_map(|k| r.turns.with(k.name, |x| if x.running { None } else { next_due(k.wakes, &x.own, &paces) }).flatten()).min();
+            let at = next.unwrap_or(now + paces.quiet).max(now + Duration::from_millis(20));
             tokio::select! {
                 changed = commits.changed() => match changed {
-                    Ok(()) => kinds.iter().filter(|k| matches!(k.wakes, Wakes::Commits | Wakes::CommitsOr(_))).for_each(|k| r.turns.with_new(k.name, |x| x.own.dirty = true)),
+                    Ok(()) => kinds.iter().for_each(|k| match k.wakes {
+                        Wakes::Commits | Wakes::CommitsOr(_) => r.turns.with_new(k.name, |x| x.own.dirty = true),
+                        Wakes::Round => r.turns.with_new(k.name, |x| if !x.running { x.own.dirty |= app.lake.cat.version() != x.own.left }), // (only a loud commit after its run: the history's and its own leave `version` as it was)
+                        Wakes::Every(_) => {}
+                    }),
                     Err(_) => return, // (the lake closed)
                 },
                 () = r.wake.notified() => {}
@@ -287,36 +324,56 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, quiet: Du
     });
 }
 
-/// A kind's pace in its runs (`Runs::own`): a commit since its last start (`dirty`), when its last run ended (set to its
-/// start while it runs, so a run isn't started twice), and the backoff.
+/// A kind's pace in its runs (`Runs::own`): a commit since its last start (`dirty`), when its last run started (`began`,
+/// and `from`: the log's last committed segment then) and ended (`last`, `left`: the catalog's version then), and the
+/// backoff. Set to its start while it runs, so a run isn't started twice.
 #[derive(Default)]
 pub(crate) struct Due {
     dirty: bool,
     last: Option<crate::clock::Instant>,
     after: Option<crate::clock::Instant>,
+    began: Option<crate::clock::Instant>,
+    from: u64,
+    left: Option<u64>,
 }
 
 /// How long after its last run a kind woken by `wakes` is due by time alone: `quiet` for a `Commits` kind, its own for an
-/// `Every` or `CommitsOr` one.
-fn period(wakes: Wakes, quiet: Duration) -> Duration {
+/// `Every` or `CommitsOr` one. (A `Round`'s pace is `due`'s.)
+fn period(wakes: Wakes, paces: &Paces) -> Duration {
     match wakes {
-        Wakes::Commits => quiet,
+        Wakes::Commits => paces.quiet,
         Wakes::Every(p) | Wakes::CommitsOr(p) => p,
+        Wakes::Round => unreachable!("a round's pace is due's"),
     }
 }
 
 /// Whether a kind woken by `wakes` is due at `now` (`d` its pace): never run; dirty (a commit since its last run, for a
-/// `Commits` or `CommitsOr` kind, or an ask: any kind); else its `period` since its last run ended.
-fn due(wakes: Wakes, d: &Due, now: crate::clock::Instant, quiet: Duration) -> bool {
+/// `Commits` or `CommitsOr` kind, or an ask: any kind); else its `period` since its last run ended. A `Round` is due a round
+/// after its last run began, and then only when dirty or four rounds after its run ended (`Wakes::Round`).
+fn due(wakes: Wakes, d: &Due, now: crate::clock::Instant, paces: &Paces) -> bool {
+    if wakes == Wakes::Round {
+        return match (d.began, paces.round) {
+            (None, _) => true,
+            (_, None) => false,
+            (Some(b), Some(r)) => now >= b + r && (d.dirty || now >= d.last.map_or(b + r, |end| end.max(b + r)) + 4 * r),
+        };
+    }
     match d.last {
         None => true,
-        Some(last) => d.dirty || now >= last + period(wakes, quiet),
+        Some(last) => d.dirty || now >= last + period(wakes, paces),
     }
 }
 
-/// When a kind woken by `wakes` is next due by time alone (`period`'s), or its backoff ends, whichever is later.
-fn next_due(wakes: Wakes, d: &Due, quiet: Duration) -> Option<crate::clock::Instant> {
-    let at = d.last.map(|last| last + period(wakes, quiet))?;
+/// When a kind woken by `wakes` is next due by time alone (`period`'s, a `Round`'s as `due`'s), or its backoff ends,
+/// whichever is later.
+fn next_due(wakes: Wakes, d: &Due, paces: &Paces) -> Option<crate::clock::Instant> {
+    let at = match wakes {
+        Wakes::Round => {
+            let (b, r) = (d.began?, paces.round?);
+            if d.dirty { b + r } else { d.last.map_or(b + r, |end| end.max(b + r)) + 4 * r }
+        }
+        _ => d.last.map(|last| last + period(wakes, paces))?,
+    };
     Some(d.after.map_or(at, |a| a.max(at)))
 }
 
@@ -422,45 +479,77 @@ mod tests {
     fn a_kind_is_due_after_a_commit_or_its_time() {
         let now = crate::clock::now();
         let quiet = Duration::from_millis(1000);
+        let paces = Paces { quiet, round: None };
         let mut d = Due::default();
-        assert!(due(Wakes::Commits, &d, now, quiet), "never run: due");
+        assert!(due(Wakes::Commits, &d, now, &paces), "never run: due");
         d.last = Some(now);
-        assert!(!due(Wakes::Commits, &d, now, quiet), "clean since its last run: not due");
+        assert!(!due(Wakes::Commits, &d, now, &paces), "clean since its last run: not due");
         d.dirty = true;
-        assert!(due(Wakes::Commits, &d, now, quiet), "a commit since: due");
+        assert!(due(Wakes::Commits, &d, now, &paces), "a commit since: due");
         d.dirty = false;
         d.last = Some(now - quiet);
-        assert!(due(Wakes::Commits, &d, now, quiet), "its time (quiet) since its last run: due");
+        assert!(due(Wakes::Commits, &d, now, &paces), "its time (quiet) since its last run: due");
         let period = Duration::from_millis(500);
         d.last = Some(now - Duration::from_millis(400));
-        assert!(!due(Wakes::Every(period), &d, now, quiet), "400 ms of 500: not due");
+        assert!(!due(Wakes::Every(period), &d, now, &paces), "400 ms of 500: not due");
         d.last = Some(now - period);
-        assert!(due(Wakes::Every(period), &d, now, quiet), "its period since its last run: due");
+        assert!(due(Wakes::Every(period), &d, now, &paces), "its period since its last run: due");
         d.last = Some(now - Duration::from_millis(400));
-        assert!(!due(Wakes::CommitsOr(period), &d, now, quiet), "400 ms of 500, no commit: not due (quiet is not its time)");
+        assert!(!due(Wakes::CommitsOr(period), &d, now, &paces), "400 ms of 500, no commit: not due (quiet is not its time)");
         d.dirty = true;
-        assert!(due(Wakes::CommitsOr(period), &d, now, quiet), "a commit since: due");
-        assert!(due(Wakes::Every(period), &d, now, quiet), "an ask (dirty) makes any kind due, within its period too");
+        assert!(due(Wakes::CommitsOr(period), &d, now, &paces), "a commit since: due");
+        assert!(due(Wakes::Every(period), &d, now, &paces), "an ask (dirty) makes any kind due, within its period too");
         d.dirty = false;
         d.last = Some(now - period);
-        assert!(due(Wakes::CommitsOr(period), &d, now, quiet), "its period since its last run: due");
+        assert!(due(Wakes::CommitsOr(period), &d, now, &paces), "its period since its last run: due");
+    }
+
+    #[test]
+    fn a_round_waits_a_round_then_a_loud_commit_or_five() {
+        let now = crate::clock::now();
+        let round = Duration::from_millis(500);
+        let paces = Paces { quiet: Duration::from_millis(50), round: Some(round) };
+        let run = |began: u64, ended: u64, dirty: bool| Due {
+            dirty,
+            began: Some(now - Duration::from_millis(began)),
+            last: Some(now - Duration::from_millis(ended)),
+            ..Default::default()
+        };
+        let d = run(400, 300, true);
+        assert!(!due(Wakes::Round, &d, now, &paces), "began 400 ms ago, a round is 500: not due, though dirty");
+        assert_eq!(next_due(Wakes::Round, &d, &paces), Some(now + Duration::from_millis(100)), "a round after it began");
+        assert!(due(Wakes::Round, &run(500, 400, true), now, &paces), "a round since it began, and dirty: due");
+        let d = run(500, 400, false);
+        assert!(!due(Wakes::Round, &d, now, &paces), "clean: not due until four rounds after its end");
+        assert_eq!(next_due(Wakes::Round, &d, &paces), Some(now + Duration::from_millis(2000)), "its began + 2.5 s");
+        assert!(due(Wakes::Round, &run(2500, 2400, false), now, &paces), "four rounds after its end: due");
+        let d = run(3000, 1000, false);
+        assert!(!due(Wakes::Round, &d, now, &paces), "a long round rests four rounds after its end");
+        assert_eq!(next_due(Wakes::Round, &d, &paces), Some(now + Duration::from_millis(1000)), "its end + 2 s");
+        let none = Paces { quiet: Duration::from_millis(50), round: None };
+        assert!(!due(Wakes::Round, &run(3000, 1000, true), now, &none), "no round: never due");
+        assert_eq!(next_due(Wakes::Round, &run(3000, 1000, true), &none), None, "no round: no time of its own");
+        let mut backed = run(400, 300, true);
+        backed.after = Some(now + Duration::from_secs(3));
+        assert_eq!(next_due(Wakes::Round, &backed, &paces), Some(now + Duration::from_secs(3)), "its backoff, later than began + round");
     }
 
     #[test]
     fn next_due_waits_out_the_backoff() {
         let now = crate::clock::now();
-        let d = Due { dirty: false, last: Some(now), after: Some(now + Duration::from_secs(2)) };
-        assert_eq!(next_due(Wakes::Every(Duration::from_millis(500)), &d, Duration::from_millis(50)), Some(now + Duration::from_secs(2)));
-        let d = Due { dirty: false, last: Some(now), after: None };
-        assert_eq!(next_due(Wakes::CommitsOr(Duration::from_secs(5)), &d, Duration::from_millis(50)), Some(now + Duration::from_secs(5)), "CommitsOr: its own time");
+        let paces = Paces { quiet: Duration::from_millis(50), round: None };
+        let d = Due { dirty: false, last: Some(now), after: Some(now + Duration::from_secs(2)), ..Default::default() };
+        assert_eq!(next_due(Wakes::Every(Duration::from_millis(500)), &d, &paces), Some(now + Duration::from_secs(2)));
+        let d = Due { dirty: false, last: Some(now), after: None, ..Default::default() };
+        assert_eq!(next_due(Wakes::CommitsOr(Duration::from_secs(5)), &d, &paces), Some(now + Duration::from_secs(5)), "CommitsOr: its own time");
         let never = Due::default();
-        assert_eq!(next_due(Wakes::Commits, &never, Duration::from_millis(50)), None, "never run: no time of its own");
+        assert_eq!(next_due(Wakes::Commits, &never, &paces), None, "never run: no time of its own");
     }
 
     #[test]
     fn two_kinds_of_one_name_are_refused() {
         use crate::registry::Section;
-        static K: Kind = Kind { name: "k", wakes: Wakes::Commits, on: On::Writers, counted: "tasks", run: |_| Box::pin(async { Ok(()) }), extension: "a" };
+        static K: Kind = Kind { name: "k", wakes: Wakes::Commits, on: On::Writers, counted: "tasks", run: |_| Box::pin(async { Ok(()) }), extension: "a", backups: false, vital: false };
         let mut kinds = Kinds::default();
         kinds.add(&K);
         assert!(kinds.check(&crate::registry::Registry::default()).is_ok(), "one kind of its name");

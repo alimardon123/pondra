@@ -79,6 +79,7 @@ jobs:
       binary: ${{ steps.plan.outputs.binary }}
       event: ${{ steps.plan.outputs.event }}
       profile: ${{ steps.plan.outputs.profile }}
+      measure: ${{ steps.plan.outputs.measure }}
       lto: ${{ steps.plan.outputs.lto }}
       packages: ${{ steps.plan.outputs.packages }}
       unit: ${{ steps.plan.outputs.unit }}
@@ -95,6 +96,11 @@ jobs:
       web: ${{ steps.plan.outputs.web }}
       forms: ${{ steps.plan.outputs.forms }}
       dbt: ${{ steps.plan.outputs.dbt }}
+      lean: ${{ steps.plan.outputs.lean }}
+      part: ${{ steps.plan.outputs.part }}
+      upgrade_legs: ${{ steps.plan.outputs.upgrade_legs }}
+      upgrade_units: ${{ steps.plan.outputs.upgrade_units }}
+      resilience_legs: ${{ steps.plan.outputs.resilience_legs }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -196,6 +202,19 @@ jobs:
             echo "linux-x64 in the dist profile, against glibc 2.17: this changes the lock file, a build script or the dist profile, which only that build tries." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
+          # (the release profile's program beside a dist linux-x64, `release-size`: a change's, a pull request's or a train
+          # car's, held to the release line; main's own, measured alone, when its commit kept no size-linux-x64-release)
+          measure=
+          if [ "$event" = pull_request ] && [ "$profile" = dist ]; then measure=check; fi
+          if [ "$event" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            kept=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=size-linux-x64-release&per_page=100" --jq "[.artifacts[] | select(.workflow_run.head_sha == \"$GITHUB_SHA\" and (.expired | not))] | length") || kept=0
+            if [ "$kept" = 0 ]; then measure=keep; fi
+          fi
+          echo "measure=$measure" >> "$GITHUB_OUTPUT"
+          case $measure in
+            check) echo "The release profile's program is built beside it too (\`release-size\`), held to the release line (and kept, on a train)." >> "$GITHUB_STEP_SUMMARY" ;;
+            keep) echo "The release profile's program is measured too (\`release-size\`): this commit's train kept none, and the release line follows main." >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
           # (a release's packages, a version commit's or a run started by hand, link with fat LTO, his pick 11-14: TPC-DS at
           # SF10 2.4% faster, TPC-H even, the library 6% smaller, but 38 minutes to build against thin's 24, so every other
           # build stays thin: single-node-wip/STATE.md)
@@ -228,6 +247,10 @@ jobs:
           if has "$bin|^python/dbt-pondra/|$self"; then dbt=true; fi
           if [ "$FULL" = true ] && has '^(deploy/|install\.(sh|ps1)$|src/service\.rs$|tools/(image|deploy_check|distribute|sign|package)\.py$|tools/ci_(artifact|build)\.sh$|\.github/workflows/(deploy|deploy-check|build)\.yml$)'; then deploy=true; fi
           if [ "$FULL" = true ] && { [ "$code" = true ] || [ "$deploy" = true ]; }; then full=true; fi
+          # (the lean build, built and run: on main and with `full-ci` when the code changes, as the other platforms; and a
+          # pull request's or a train's when Cargo.toml's parts or the smoke that runs it change)
+          lean=$full
+          if has "^(Cargo\.toml|tools/smoke\.py)\$|$self"; then lean=true; fi
           upgrade=false; resilience=false; sharing=false; sso=false
           # (and the upgrade checks on a release's run too: two pull requests that passed apart are checked together
           # before a tag, on the build the tag publishes)
@@ -240,11 +263,33 @@ jobs:
           fi
           binary=false
           if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ "$sharing" = true ] || [ "$sso" = true ] || [ "$forms" = true ] || [ "$dbt" = true ]; then binary=true; fi
-          suite=$(jq -nc --argjson h "$harness" --argjson d "$docs" '{include: ((if $h then [range(1; 6) | {part: "harness, \(.) of 5", shard: "\(.)/5"}] else [] end) + (if $d then [{part: "frames, console, docs, failover"}] else [] end))}')
-          printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\n' \
-            "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" >> "$GITHUB_OUTPUT"
+          shards=$(jq -nc --argjson h "$harness" 'if $h then [range(1; 6) | {part: "harness, \(.) of 5", shard: "\(.)/5"}] else [] end')
+          # A pull request's own run (not the train's, not main's, not one with `full-ci`) runs only the checks its changes
+          # can reach: tools/impact.py, by main's coverage map (impact.yml, nightly): the harness's sections, the suite's
+          # other part's checks, upgrade's steps and resilience's parts that ran a function the change is in. Whatever it
+          # can't place, or with no map, every check. The train runs every check on its cars before they land, and main
+          # after, so a check this leaves out still runs before main has the change. (`part`, `upgrade_legs`,
+          # `upgrade_units`, `resilience_legs`: empty for every one.)
+          part=; upgrade_legs=; upgrade_units=; resilience_legs=; with_part=$docs
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$FULL" != true ] && [ "$files" != ALL ] && { [ "$docs" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ]; }; then
+            picked=$(python3 tools/impact.py select | python3 tools/impact.py plan) || picked= # (the merge's main and its own: HEAD^1, HEAD)
+            if [ -n "$picked" ]; then jq -r .summary <<< "$picked" >> "$GITHUB_STEP_SUMMARY"; fi
+            if [ -n "$picked" ] && [ "$(jq -r .every <<< "$picked")" = false ]; then
+              if [ "$harness" = true ]; then shards=$(jq -c .harness <<< "$picked"); fi
+              part=" $(jq -r .part <<< "$picked") "
+              if [ "$part" = "  " ]; then with_part=false; fi
+              upgrade_legs=$(jq -c .upgrade_legs <<< "$picked"); upgrade_units=" $(jq -r .upgrade_units <<< "$picked") "
+              if [ "$upgrade_legs" = "[]" ] && [ "$release" != true ]; then upgrade=false; fi
+              resilience_legs=$(jq -c .resilience_legs <<< "$picked")
+              if [ "$resilience_legs" = "[]" ]; then resilience=false; fi
+            fi
+          fi
+          suite=$(jq -nc --argjson s "$shards" --argjson d "$with_part" '{include: ($s + (if $d then [{part: "frames, console, docs, failover"}] else [] end))}')
+          if [ "$suite" = '{"include":[]}' ]; then docs=false; fi # (the suite's job runs on `docs`: with no part, none)
+          printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\nlean=%s\npart=%s\nupgrade_legs=%s\nupgrade_units=%s\nresilience_legs=%s\n' \
+            "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" "$lean" "$part" "$upgrade_legs" "$upgrade_units" "$resilience_legs" >> "$GITHUB_OUTPUT"
           runs=
-          for k in binary full unit harness docs site web forms dbt upgrade resilience sharing sso deploy; do
+          for k in binary full unit harness docs site web forms dbt upgrade resilience sharing sso deploy lean; do
             if [ "${!k}" = true ]; then runs="$runs $k"; fi
           done
           echo "Runs:${runs:- nothing (no check reads what this changes)}$([ "$files" != ALL ] || echo ' (everything: started by hand, or no passed run of main found)')." >> "$GITHUB_STEP_SUMMARY"
@@ -512,6 +557,53 @@ jobs:
       BIN: target/${{ matrix.target }}/dist/pondra${{ matrix.exe }}
     steps: *build
 
+  # The release profile's program where linux-x64 builds the dist one (a change to the lock file, a build script or the
+  # dist profile, and a train's cars stacked behind one, `plan`): built beside it, held to the release line as linux-x64
+  # holds a pull request's, and kept as a car's `size-linux-x64-release`. Without it such a car kept none, so the line
+  # (main's newest measured program plus 2%, tools/size_line.py) stayed on the car before it while main grew, and once
+  # main had outgrown it every pull request failed it: 12-09, the base and catalog crates' cars (1bd81b60a to 009485cbe)
+  # held every merge from 03:00 to 11:30 UTC, until the file's line was raised by hand. A run on main whose commit kept
+  # none (a push no car built) measures it too, and keeps it without holding it to the line.
+  release-size:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.measure != '' }}
+    name: linux-x64 release size
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # (tools/size_line.py reads the cars' size-linux-x64-release)
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: unit # (the release profile's dependencies, which a pull request's linux-x64 reads too)
+          save-if: false # (the unit tests' job saves them, on main)
+      - name: Build # (as linux-x64 builds a pull request's, without PKG_CONFIG_PATH: that step says why)
+        run: env -u PKG_CONFIG_PATH cargo build --release --workspace
+      - name: main's program, as CI last measured it (the release line follows it, tools/size_line.py)
+        if: needs.plan.outputs.measure == 'check'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/size_line.py --platform linux-x64-release | tee main-size.json
+      - name: The program within the release line # (tools/size_check.py, as linux-x64's)
+        env:
+          MEASURE: ${{ needs.plan.outputs.measure }}
+        run: |
+          if [ "$MEASURE" = check ]; then
+            python3 tools/size_check.py --bin target/release/pondra --platform linux-x64-release --main main-size.json --out size.txt
+          else # (main's own: what the line follows from here, not held to the line before it)
+            python3 tools/size_check.py --bin target/release/pondra --platform linux-x64-release --out size.txt || true
+          fi
+      - uses: actions/upload-artifact@v6 # (a car's or main's, never a pull request's, as linux-x64's)
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        with:
+          name: size-linux-x64-release
+          path: size.txt
+          retention-days: 30
+
   # The crate's own unit tests, and a node opened in a host's process (ADR-061), beside linux-x64's
   # build (they need builds of their own: the release profile on this machine, not the dist one zig
   # links for glibc 2.17). The crate is built twice, for its own tests and for a host's, so on two
@@ -569,6 +661,43 @@ jobs:
       - if: needs.plan.outputs.event != 'pull_request'
         run: cargo build --release --workspace
 
+  # The lean build (Cargo.toml: `--no-default-features --features server`, without the extension host and Spark SQL, a
+  # tenth of the program), built and run, not only compiled: 12-09's compiled and then panicked on its first query (a
+  # registry section only Spark SQL fills, read as one every build has). smoke.py runs it as each platform's program
+  # is run (a shell, a node, SQL), checks that it refuses INSTALL and Spark SQL's functions and language by name, saying
+  # the standard program has them, and with linux-x64's program (the full build) that one lake goes both ways: what the
+  # full build wrote the lean one reads and writes, and the full one reads it all again (a part is had by changing the
+  # program, never the lake). On main as the other platforms (a failure is said on the pull request that broke it:
+  # `red`), and a pull request's when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
+  lean:
+    needs: [plan, linux]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' && needs.linux.result == 'success' }}
+    name: lean build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: unit # (the release profile's dependencies, main's: the host's job saves them)
+          save-if: false
+      - run: cargo build --release --no-default-features --features server --bin pondra
+      - name: Its size
+        run: |
+          strip -o pondra-lean target/release/pondra
+          echo "The lean program (release profile, stripped): $(stat -c %s pondra-lean) bytes, $(gzip -6 -c pondra-lean | wc -c) gzipped." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v7 # (linux-x64's, this run's own: the full build)
+        with:
+          name: ${{ needs.plan.outputs.packages }}-linux-x64
+          path: dist
+      - run: mkdir -p full && tar xzf dist/pondra-linux-x64.tar.gz -C full
+      - run: python3 tools/smoke.py target/release/pondra --lean --full full/pondra
+
   # The suite, on linux-x64's very binary, in six parts side by side: the quick correctness suite
   # (upserts, split brain, crashes, clients, Kafka, windows, sums, schemas, files on S3, lakes on
   # GCS and Azure, scale, Flight…) in five, each section dealt by its measured time
@@ -619,25 +748,37 @@ jobs:
           if [ "${{ steps.kafka.outputs.cache-hit }}" != "true" ]; then
             (curl -sSfL https://dlcdn.apache.org/kafka/4.3.1/kafka_2.13-4.3.1.tgz || curl -sSfL https://archive.apache.org/dist/kafka/4.3.1/kafka_2.13-4.3.1.tgz) | tar xz -C ~
           fi
-          python3 tools/harness.py all --shard ${{ matrix.shard }}
+          python3 tools/harness.py all --shard ${{ matrix.shard }} ${{ matrix.only && format('--only {0}', matrix.only) || '' }}
       - name: What 1.0 keeps (ADR-068), against main's list
         if: ${{ !matrix.shard }}
         run: |
           git fetch --depth 1 origin main && git show FETCH_HEAD:docs/surface.json > "$RUNNER_TEMP/main-surface.json" || true
           python3 tools/surface.py --bin "$PONDRA_BIN" --check docs/surface.json --base "$RUNNER_TEMP/main-surface.json"
+      # (each of the part's checks, a unit of tools/impact.py's: a pull request's run runs those its changes reach, `part`;
+      # the train's and main's, every one)
       - name: A node stopped gives its term back, also while it starts (ADR-061)
-        if: ${{ !matrix.shard }}
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' node_check ')) }}
         run: python3 tools/node_check.py --bin "$PONDRA_BIN"
-      - name: Frames, the console, the website's examples, a failover
-        if: ${{ !matrix.shard }}
+      - name: Frames against Polars
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' frames ')) }}
+        run: python3 tools/frames_check.py
+      - name: The mark and colours from brand/ only (ADR-032)
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' brand ')) }}
+        run: python3 tools/brand_check.py --node
+      - name: The console in Chromium
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' console ')) }}
         run: |
-          python3 tools/frames_check.py
-          python3 tools/brand_check.py --node   # (the mark and colours from brand/ only: ADR-032)
-          npm install --no-save --prefix tools axe-core@4.13.0   # (console_check's accessibility audit)
+          npm install --no-save --prefix tools axe-core@4.13.0   # (its accessibility audit)
           python3 tools/console_check.py
-          python3 tools/docs_check.py   # (every example on the website runs)
-          python3 tools/cluster.py failover --secs 30
-          python3 tools/cluster.py isolate   # (a leader no follower hears but that is there keeps its term; a dead one is passed)
+      - name: Every example on the website runs
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' docs ')) }}
+        run: python3 tools/docs_check.py
+      - name: A cluster loses its leader twice
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' failover ')) }}
+        run: python3 tools/cluster.py failover --secs 30
+      - name: A leader no follower hears but that is there keeps its term; a dead one is passed
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' isolate ')) }}
+        run: python3 tools/cluster.py isolate
       - name: The nodes' logs, when a check failed
         if: failure()
         uses: actions/upload-artifact@v6
@@ -730,6 +871,7 @@ jobs:
     uses: ./.github/workflows/resilience.yml
     with:
       artifact: ${{ needs.plan.outputs.packages }}-linux-x64
+      legs: ${{ needs.plan.outputs.resilience_legs }} # (a pull request's: the parts its changes reach; empty, every one)
   upgrade:
     needs: [plan, linux]
     if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.upgrade == 'true' }}
@@ -737,6 +879,8 @@ jobs:
     uses: ./.github/workflows/upgrade.yml
     with:
       artifact: ${{ needs.plan.outputs.packages }}-linux-x64
+      legs: ${{ needs.plan.outputs.upgrade_legs }} # (a pull request's: the steps its changes reach; empty, every one)
+      units: ${{ needs.plan.outputs.upgrade_units }}
   sharing:
     needs: [plan, linux]
     if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.sharing == 'true' }}
@@ -763,7 +907,7 @@ jobs:
   # its lane looks, so a platform that only main builds (the pull request merged on Linux alone) is
   # fixed at once, by whoever merged it. Also in the run's summary, and as an error.
   red:
-    needs: [plan, site, web, forms, dbt, linux, build, unit, host, suite, resilience, upgrade, sharing, sso, deploy]
+    needs: [plan, site, web, forms, dbt, linux, release-size, build, unit, host, lean, suite, resilience, upgrade, sharing, sso, deploy]
     if: ${{ always() && needs.plan.outputs.event == 'push' && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-24.04
     permissions:

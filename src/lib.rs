@@ -66,6 +66,7 @@ mod div;
 mod interval_text;
 mod letter_case;
 mod radix;
+#[cfg(feature = "spark")]
 mod sparksql;
 use pondra_base::parsed;
 use pondra_base::context;
@@ -107,6 +108,7 @@ mod unnest_deep;
 mod lateral_join;
 mod tried;
 mod list_reduce;
+mod sort_by;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the one writer of a measures query: the front's pass and a node's doors call it)
 mod measure_query;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
@@ -138,13 +140,11 @@ mod pg_json_edit;
 mod pg_json_sets;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 mod pg_text;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the length and category columns are the node's catalog's: a page's pg_typeof reads names)
-mod pg_oids;
 mod pg_casts;
 mod pg_trace;
 pub mod pg_bytea;
 mod lifted;
-mod type_names;
+use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
 mod set_all;
 mod checked;
@@ -247,7 +247,10 @@ mod table_record;
 #[cfg(feature = "lake")] mod layout;
 #[cfg(feature = "lake")] mod learned;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
+#[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
+#[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)
 #[cfg(feature = "lake")] mod lineage; // (`pondra.lineage`: the edges the catalog, the history and the measures record, step 12)
+#[cfg(feature = "lake")] mod column_lineage; // (the columns each column's values come from: tags that follow the data, Q3)
 #[cfg(feature = "lake")] mod iceberg;
 #[cfg(feature = "doors")] mod iceberg_rest;
 #[cfg(feature = "lake")] mod inbox;
@@ -303,7 +306,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod txn;
 #[cfg(feature = "lake")] mod returning;
 #[cfg(feature = "lake")] mod with_writes;
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1)
+#[cfg(feature = "wasm-host")] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1, a lean build none)
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
 #[cfg(feature = "lake")] mod past;
@@ -327,6 +330,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod python;
 #[cfg(feature = "lake")] mod runs;
 #[cfg(feature = "lake")] mod join_filters;
+#[cfg(feature = "lake")] #[cfg_attr(not(test), allow(dead_code))] mod place; // (its callers: the exchange by key, J8, and by-key runs)
 #[cfg(feature = "lake")] mod skew;
 #[cfg(feature = "lake")] mod replace;
 #[cfg(feature = "lake")] mod routines;
@@ -377,6 +381,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod keep_load;
 #[cfg(feature = "lake")] mod write_outside;
 #[cfg(feature = "lake")] mod workspace;
+mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
 
 /// The extensions this build has, in the order the registry adds them (`registry::get`): the host decides, so the
 /// floors below never name one. The node's own settings come first, so an extension's may build on them. A session gets
@@ -386,8 +391,8 @@ mod table_record;
 /// (Flight's, Python's), so a function of theirs keeps its name in a statement that names it. The semantic layer's adds
 /// `AS MEASURE`.
 
-pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
-    static BUILT_IN: &[&dyn registry::Extension] = &[
+pub(crate) fn built_in() -> &'static registry::Built {
+    static BUILT_IN: registry::Built = registry::Built { unit_tests: cfg!(test), extensions: &[
         &settings::SETTINGS,
         &kept::KEPT,
         &dialect_stmts::DIALECT_STMTS,
@@ -408,6 +413,7 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &sharing_client::SHARING,
         #[cfg(feature = "lake")]
         &sso::SSO,
+        #[cfg(feature = "spark")]
         &sparksql::SPARK,
         &engine::ENGINE,
         &pg_functions::POSTGRES,
@@ -445,13 +451,14 @@ pub(crate) fn built_in() -> &'static [&'static dyn registry::Extension] {
         &sharing::SHARING_DOOR,
         #[cfg(feature = "doors")]
         &origins::WEB_ORIGINS,
-    ];
-    BUILT_IN
+    ] };
+    &BUILT_IN
 }
 
-/// What base's registry asks the linker for (`registry::Extensions`): this program's extensions.
+/// What base's registry asks the linker for (`registry::Extensions`): this program's extensions, and whether it is this
+/// crate's unit tests (the integration tests link the library as a host does).
 #[unsafe(no_mangle)]
-fn pondra_built_in() -> &'static [&'static dyn registry::Extension] { built_in() }
+fn pondra_built_in() -> &'static registry::Built { built_in() }
 const _: registry::Extensions = pondra_built_in;
 
 // The base floor's tests that read the whole build's registry (their floors fill it; base's own binary links none).

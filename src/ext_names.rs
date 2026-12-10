@@ -474,7 +474,7 @@ pub async fn formats_into(lake: &crate::store::Lake, ctx: &SessionContext, forma
     match host.and_then(|h| h.loads) {
         Some(loads) => loads(lake, ctx, format).await,
         None if installed_formats(lake).await?.iter().any(|f| f.name == format) => {
-            Err(crate::codes::coded("0A000", format!("{format} is a file format an installed extension adds, and extensions in the page come after 1.0 (X3 in the plan): read it on a node")))
+            Err(crate::codes::coded("0A000", format!("{format} is a file format an installed extension adds, and this build runs no extension (a lean build leaves their host out, and a page's comes after 1.0: X3 in the plan): {}", crate::codes::IN_THE_STANDARD_BUILD)))
         }
         None => Ok(()),
     }
@@ -935,7 +935,6 @@ mod tests {
     async fn a_files_footer_is_parsed_once_for_its_queries() {
         use datafusion::arrow::array::Int64Array;
         use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion::execution::cache::Cache;
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
         let ctx = SessionContext::new();

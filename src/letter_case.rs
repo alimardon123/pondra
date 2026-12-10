@@ -158,6 +158,7 @@ pub fn register(ctx: &SessionContext) {
 
 /// DataFusion's own `upper`, `lower` and `initcap` under the names `spark_upper`, `spark_lower` and `spark_initcap` (no
 /// aliases), Spark SQL's: Java's full Unicode mapping (`spark_upper('straße')` is `STRASSE`).
+#[cfg(feature = "spark")]
 pub fn originals() -> [ScalarUDF; 3] {
     use crate::duck_lists::alone;
     use datafusion::functions::{string, unicode};

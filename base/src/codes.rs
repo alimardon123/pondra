@@ -210,6 +210,11 @@ impl std::fmt::Display for Coded {
 
 impl std::error::Error for Coded {}
 
+/// How a lean build (the main crate's Cargo.toml: `--no-default-features --features server`) ends its refusal (0A000) of a
+/// part it leaves out, Spark SQL or the extension host: where the part is, and that getting it moves nothing. The lean
+/// refusals that are fixed text (`kept.rs`) end with the same words, and smoke.py --lean reads them in each.
+pub const IN_THE_STANDARD_BUILD: &str = "the standard pondra program has it, and opens the same lake and settings as they are";
+
 /// `code`: an error with that SQLSTATE.
 pub fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error { anyhow::Error::new(Coded(code, message.into())) }
 

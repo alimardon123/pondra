@@ -146,6 +146,12 @@ impl AsyncFileReader for Reader {
         async move { self.0.get_range(&self.1, range).await.map_err(|e| datafusion::parquet::errors::ParquetError::External(Box::new(e))) }.boxed()
     }
 
+    /// Ranges of the file together (a row's pages, one per column): the store merges near ones and fetches the rest at
+    /// once (`ObjectStore::get_ranges`), where parquet's own default awaits each in turn, a round trip apiece.
+    fn get_byte_ranges(&mut self, ranges: Vec<std::ops::Range<u64>>) -> BoxFuture<'_, datafusion::parquet::errors::Result<Vec<bytes::Bytes>>> {
+        async move { self.0.get_ranges(&self.1, &ranges).await.map_err(|e| datafusion::parquet::errors::ParquetError::External(Box::new(e))) }.boxed()
+    }
+
     /// The footer as `options` ask for it, with the page index they name, as Parquet's own readers read it: without it a
     /// row read by its place (`read_rows`) reads its row group's every column whole.
     fn get_metadata<'a>(&'a mut self, options: Option<&'a ArrowReaderOptions>) -> BoxFuture<'a, datafusion::parquet::errors::Result<Arc<ParquetMetaData>>> {
@@ -472,6 +478,77 @@ mod tests {
         let paged = footer.1.get().expect("read again for its pages");
         let pages = &paged.metadata().offset_index().expect("its pages' places")[0][1];
         assert!(pages.page_locations().len() > 10, "{} pages", pages.page_locations().len());
+        Ok(())
+    }
+
+    /// A store that counts the reads it is asked (`get_opts`: a range, a whole object, a HEAD), each `delay` late as a bucket's.
+    #[derive(Debug)]
+    struct Asked(Arc<dyn datafusion::object_store::ObjectStore>, std::sync::atomic::AtomicUsize, std::time::Duration);
+
+    impl std::fmt::Display for Asked {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Display::fmt(&self.0, f) }
+    }
+
+    #[async_trait::async_trait]
+    impl datafusion::object_store::ObjectStore for Asked {
+        async fn put_opts(&self, at: &datafusion::object_store::path::Path, body: datafusion::object_store::PutPayload, opts: datafusion::object_store::PutOptions) -> datafusion::object_store::Result<datafusion::object_store::PutResult> {
+            self.0.put_opts(at, body, opts).await
+        }
+        async fn put_multipart_opts(&self, at: &datafusion::object_store::path::Path, opts: datafusion::object_store::PutMultipartOptions) -> datafusion::object_store::Result<Box<dyn datafusion::object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(at, opts).await
+        }
+        async fn get_opts(&self, at: &datafusion::object_store::path::Path, opts: datafusion::object_store::GetOptions) -> datafusion::object_store::Result<datafusion::object_store::GetResult> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(self.2).await;
+            self.0.get_opts(at, opts).await
+        }
+        fn delete_stream(&self, at: futures::stream::BoxStream<'static, datafusion::object_store::Result<datafusion::object_store::path::Path>>) -> futures::stream::BoxStream<'static, datafusion::object_store::Result<datafusion::object_store::path::Path>> {
+            self.0.delete_stream(at)
+        }
+        fn list(&self, prefix: Option<&datafusion::object_store::path::Path>) -> futures::stream::BoxStream<'static, datafusion::object_store::Result<datafusion::object_store::ObjectMeta>> {
+            self.0.list(prefix)
+        }
+        fn list_with_offset(&self, prefix: Option<&datafusion::object_store::path::Path>, offset: &datafusion::object_store::path::Path) -> futures::stream::BoxStream<'static, datafusion::object_store::Result<datafusion::object_store::ObjectMeta>> {
+            self.0.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&datafusion::object_store::path::Path>) -> datafusion::object_store::Result<datafusion::object_store::ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &datafusion::object_store::path::Path, to: &datafusion::object_store::path::Path, opts: datafusion::object_store::CopyOptions) -> datafusion::object_store::Result<()> {
+            self.0.copy_opts(from, to, opts).await
+        }
+    }
+
+    /// A row read by its place asks for its pages together: one round trip for near pages, not one per column's page (lnk1209/R1).
+    #[tokio::test]
+    async fn a_rows_pages_are_fetched_together() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+        use std::sync::atomic::Ordering::Relaxed;
+        let fields = std::iter::once(Field::new("id", DataType::Int64, false)).chain((0..25).map(|j| Field::new(format!("c{j}"), DataType::Utf8, true))).collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let props = WriterProperties::builder().set_data_page_row_count_limit(64).set_write_batch_size(64).build();
+        let mut w = ArrowWriter::try_new(vec![], schema.clone(), Some(props))?;
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..1_000))];
+        columns.extend((0..25).map(|j| Arc::new(StringArray::from_iter_values((0..1_000).map(|i| format!("{j}-{}", i % 50)))) as ArrayRef));
+        w.write(&RecordBatch::try_new(schema, columns)?)?;
+        let bytes = w.into_inner()?;
+        let inner: Arc<dyn datafusion::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("t/a.parquet");
+        inner.put(&path, bytes.clone().into()).await?;
+        let asked = Arc::new(Asked(inner, 0.into(), std::time::Duration::from_millis(20)));
+        let file = Stored { store: asked.clone(), path, bytes: bytes.len() as u64 };
+        let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
+        footer.read_rows(&file, 0, 637, 1).await?; // (its footer's pages, read once)
+        let before = asked.1.load(Relaxed);
+        let t = std::time::Instant::now();
+        let row = footer.read_rows(&file, 0, 637, 1).await?;
+        let asked_now = asked.1.load(Relaxed) - before;
+        eprintln!("a row's read: {asked_now} requests, {:?}", t.elapsed());
+        assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
+        assert_eq!(row.column(4).as_string::<i32>().value(0), "3-37"); // (`c3`: after `id`, `c0`..`c2`)
+        assert!(asked_now <= 3, "a row's pages in {asked_now} requests (one per page was 26 or more)");
         Ok(())
     }
 }

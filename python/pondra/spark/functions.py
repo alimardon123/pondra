@@ -883,6 +883,22 @@ def _session_zone():
     return None if not zone or zone in _UTC else zone
 
 
+def _text_zone():
+    """The zone text and dates are read in as instants: the session's, or UTC where it is UTC or unset. An offset the text names
+    is kept in every zone, as Spark reads it (12-09 audit H2): Pondra's own cast and write read a TIMESTAMP's text as the
+    wall-clock time it writes, its zone dropped, as Postgres does."""
+    return _session_zone() or "UTC"
+
+
+# A date and maybe a time as Pondra writes one, no zone after it: UTC reads it as Pondra's own cast does (src/sparksql/zones.rs's `plain_time`).
+_PLAIN_TIME = re.compile(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?)?")
+
+
+def _plain(value):
+    """Whether a literal reads the same unmarked in UTC: anything but text, text with no digit, or `_PLAIN_TIME`'s."""
+    return not isinstance(value, str) or _PLAIN_TIME.fullmatch(value) is not None or not any(c.isdigit() for c in value)
+
+
 def _zoned(text):
     """Spark SQL text as the node's Spark front reads it (`spark_sql`, `spark_expr`, `spark_sql_text`): with the session's zone,
     where it isn't UTC, as its second string, so the front reads text, parts and fields in it as F's functions do
@@ -896,17 +912,16 @@ def _zoned(text):
 
 
 def _stored(sql):
-    """A value a write gives, in the session's zone where it isn't UTC: marked with it (`spark_stored`), so text or a date
-    written into a TIMESTAMP column is wall-clock time there, as the node reads an INSERT's in Spark SQL (12-05 audit H3)."""
-    z = _session_zone()
-    return sql if z is None or _default(sql) else f"spark_stored({sql}, {_lit(z).sql})"
+    """A value a write gives, in the session's zone (UTC's where it is unset): marked with it (`spark_stored`), so text or a
+    date written into a TIMESTAMP column is wall-clock time there, an offset it names kept, as the node reads an INSERT's in
+    Spark SQL (12-05 audit H3, 12-09 H2)."""
+    return sql if _default(sql) else f"spark_stored({sql}, {_lit(_text_zone()).sql})"
 
 
 def _set(sql, column):
-    """A SET's value for `column`, in the session's zone where it isn't UTC: as a comparison with the column reads it
+    """A SET's value for `column`, in the session's zone (UTC's where it is unset): as a comparison with the column reads it
     (`spark_compared`: text or a date is its instant there where the column is a TIMESTAMP), as the node reads Spark SQL's."""
-    z = _session_zone()
-    return sql if z is None or _default(sql) else f"spark_compared({sql}, {column}, {_lit(z).sql})"
+    return sql if _default(sql) else f"spark_compared({sql}, {column}, {_lit(_text_zone()).sql})"
 
 
 def _default(sql):
@@ -1380,7 +1395,8 @@ def from_json(col, schema, options=None):
     x = _col(col)
     if options or kind[0] == "map":  # (the node reads a MAP, and the options; its answers are Spark's)
         args = f"{x.sql}, {_lit(ddl).sql}" + (f", {_json_options_sql(options, 'from_json')}" if options else "")
-        return Column(f"spark_from_json({args})", f"from_json({x._name})")
+        node = "spark_from_json_last_win" if _last_win() else "spark_from_json"  # (a MAP's key given twice: the session's policy)
+        return Column(f"{node}({args})", f"from_json({x._name})")
     return Column(_json_top(kind, x.sql), f"from_json({x._name})")
 
 

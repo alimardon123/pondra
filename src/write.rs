@@ -722,10 +722,14 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     }
     // CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL: each group once, when it's over.
     if let Some(rest) = crate::once::emit_final(sql) {
-        let wrong = || match crate::pattern::wanted(&rest) {
-            true => Stmt::Invalid("EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name, CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL".into()),
-            false => Stmt::Invalid("EMIT FINAL ends a materialized view's query: CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL".into()),
+        let matched = crate::pattern::under_emit_final(&rest);
+        let wrong = || match matched {
+            Some(_) => Stmt::Invalid("EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name, CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL".into()),
+            None => Stmt::Invalid("EMIT FINAL ends a materialized view's query: CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL".into()),
         };
+        if matched == Some(true) {
+            return Some(wrong()); // (a subquery before MATCH_RECOGNIZE, which the fallback dialect reads as a CTE: the view's words)
+        }
         return Some(match parse(&rest) {
             Some(Stmt::Ddl(mut d)) if d.len() == 1 => match crate::once::mark(&mut d[0]) {
                 true => Stmt::Ddl(d),
@@ -2645,7 +2649,7 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
     let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
-    let append = Append { table: table.into(), src, batch, ack, placed, rules, also };
+    let append = Append { table: table.into(), src, batch, ack, placed, rules, also, followed: None, replaces: false };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -2720,7 +2724,16 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
-        crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await
+        // (what its columns come from, in its table's entry before its rows; a CREATE TABLE … AS's once its table is there: Q3)
+        if let Some(w) = crate::column_lineage::write_of(&stmt) {
+            Box::pin(crate::column_lineage::note(app, w)).await;
+        }
+        let made = crate::column_lineage::made_by(&stmt);
+        let out = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?;
+        if let Some(w) = made {
+            Box::pin(crate::column_lineage::note(app, w)).await;
+        }
+        Ok(out)
     })
 }
 
@@ -3019,7 +3032,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -3272,7 +3285,10 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     // (a write to a table a GROUP BY view joins is carried out as a change, under the lake's lock, so the view works out the
     // groups it touches again in its commit: a keyed table's UPDATE, DELETE and one-key MERGE too, M18b)
     let joined = meta.as_ref().is_some_and(|m| m.looked_up);
-    if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined) {
+    // (and a keyed table's UPDATE, DELETE and MERGE where views kept from each change follow it (`TableMeta::taken_back`): the
+    // change hands them the rows it replaces, `change::appends`. Its plain INSERT only adds keys)
+    let followed = here && !matches!(stmt, Stmt::Insert(..)) && meta.as_ref().is_some_and(|m| m.taken_back);
+    if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined || followed) {
         if m.point_upsert(table, stored, scope).is_some() {
             return Ok(None);
         }
@@ -3285,7 +3301,7 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
         // (a plain INSERT into a keyed table is no change here: `on_node_listed` sends it to `txn::autocommit`, under its locks)
         Stmt::Insert(..) if !checked && !joined => None,
         Stmt::Insert(..) => stmt.change_sql(),
-        _ if append || checked || joined || matches!(stmt, Stmt::Merge(_)) => stmt.change_sql(),
+        _ if append || checked || joined || followed || matches!(stmt, Stmt::Merge(_)) => stmt.change_sql(),
         _ => None,
     })
 }
@@ -3457,15 +3473,19 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
-        out = match &d {
-            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,
-            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await?,
-            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await?,
+        let done = match &d {
+            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await,
+            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await,
+            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
             _ => match &app.seq {
-                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await?,
-                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await?,
+                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await,
+                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await,
             },
         };
+        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
+            let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
+        }
+        out = done?;
         app.settle(&d).await?;
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
@@ -3694,14 +3714,14 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None };
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
                 _ => found.unreached(table).map(|_| vec![])?,
             };
             let rule_ids = Some(stored.as_ref().expect("a table").rule_ids().map(str::to_string).collect()); // (the rules its rows were checked against: `Part::rules`)
-            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also };
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also, followed: None, replaces: false };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {

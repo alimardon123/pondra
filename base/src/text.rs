@@ -172,12 +172,29 @@ pub fn text(stmts: &[Statement]) -> String { stmts.iter().map(sql).collect::<Vec
 /// the engine (`engine::planned`) take the tree rather than parse the text again (step 8's one parse). A statement written
 /// with a fix for the reader (a doubled minus, a macro's `()`) parses back to another tree: then the text is parsed again.
 pub fn text_kept(stmts: Vec<Statement>) -> String {
-    let parts = stmts.iter().map(printed).collect::<Vec<_>>();
-    let text = parts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(";\n");
-    if parts.iter().all(|(_, itself)| *itself) {
+    let (text, itself) = text_itself(&stmts);
+    if itself {
         crate::parsed::keep(&text, stmts);
     }
     text
+}
+
+/// `stmts` as SQL text, and whether each prints as itself, for a tree handed down with its print rather than kept as its
+/// parse (`sys::planned_front`): one that does is held to it as `text_kept` holds a tree it keeps (`parsed::held`, under
+/// the one-parse check), so the tree it plans is the one the nodes it is sent to read in the text.
+pub fn text_held(stmts: &[Statement]) -> (String, bool) {
+    let (text, itself) = text_itself(stmts);
+    if itself {
+        crate::parsed::held(&text, stmts);
+    }
+    (text, itself)
+}
+
+/// `stmts` as SQL text (`text`), and whether each prints as itself (`printed`): only then does the text parse back to
+/// `stmts`, so that a tree kept or handed on with it is the one the text's reader makes (`text_kept`, `text_held`).
+fn text_itself(stmts: &[Statement]) -> (String, bool) {
+    let parts = stmts.iter().map(printed).collect::<Vec<_>>();
+    (parts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(";\n"), parts.iter().all(|(_, itself)| *itself))
 }
 
 /// A statement as SQL text again. sqlparser writes `- -3` (or `- $x`, `$x` bound to -3) as `--3`,
