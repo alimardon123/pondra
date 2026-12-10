@@ -127,10 +127,9 @@ pub struct Hop {
 
 pub use crate::table_record::{Expect, History, OnViolation};
 
-/// The column a history view's stored rows say a delete by (its `delete_when`): readers don't see it. Each version's
-/// start and end, which they do see, are `versions::START` and `versions::END`. The one home of these names for
-/// `history_view` and the catalogs' listing of a history view (`TableMeta::as_read`).
-pub const DELETE: &str = "__delete";
+/// The column a history view's stored rows say a delete by (its `delete_when`): readers don't see it. Its home, with
+/// each version's `START` and `END`, is `table_record`.
+pub use crate::table_record::DELETE;
 
 /// A history view's table as it is read: its versions, each with `__start_at` and `__end_at`. Its versions are read
 /// under a name of their own for the moment it is planned: the context's catalog is the query's, so one query that
@@ -587,7 +586,7 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
     if let Some(c) = n.key.iter().chain(n.sequence_by.iter()).find(|c| !has(c)) {
         bail!("{c}: {} name columns the view's query gives", said());
     }
-    if let Some(c) = [crate::rerun::CHANGED, "__newest", "__delete"].into_iter().find(|c| has(c)) {
+    if let Some(c) = [crate::rerun::CHANGED, "__newest", DELETE].into_iter().find(|c| has(c)) {
         bail!("{c} is a name a view of each key's newest row keeps for itself: name your column something else");
     }
     if let Some(v) = versions {

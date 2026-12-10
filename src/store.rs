@@ -1548,17 +1548,17 @@ impl TableMeta {
     }
 
     /// `described()`, a history view's columns as it is read (`views::history_view`): its versions' without `__delete`
-    /// (`views::DELETE`), then each version's `__start_at` and `__end_at` (`versions::START`, `END`), of `sequence_by`'s
+    /// (`table_record::DELETE`), then each version's `__start_at` and `__end_at` (`START`, `END`), of `sequence_by`'s
     /// type. What the catalogs list of it (`pg_catalog`, `pondra.parts`), as the SQL door's listing did before step 8 D2b;
     /// `views::tests::a_history_views_listing_is_what_it_reads` holds the two to each other.
     pub fn as_read(&self) -> TableMeta {
-        use crate::versions::{END, START};
+        use crate::table_record::{DELETE, END, START};
         let mut t = self.described();
         let Some(h) = &self.history else { return t };
         let mut list = t.list().clone();
         let at = list.columns.iter().find(|c| c.name == h.sequence_by).cloned();
-        let gone: Vec<u32> = list.columns.iter().filter(|c| c.name == crate::views::DELETE).map(|c| c.id).collect();
-        list.columns.retain(|c| c.name != crate::views::DELETE);
+        let gone: Vec<u32> = list.columns.iter().filter(|c| c.name == DELETE).map(|c| c.id).collect();
+        list.columns.retain(|c| c.name != DELETE);
         list.order.retain(|id| !gone.contains(id));
         if let Some(at) = at {
             let next = list.columns.iter().map(|c| c.id).max().unwrap_or(0);
@@ -7389,7 +7389,7 @@ pub(crate) mod tests {
         let columns = |cs: &[(&str, &str)]| cs.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect::<Vec<_>>();
         let mut m = TableMeta::with_columns(columns(&[("id", "Int64"), ("name", "Utf8"), ("at", "Int64"), ("__delete", "Boolean")]));
         assert_eq!(m.as_read().to_columns(), m.described().to_columns());
-        m.history = Some(crate::views::History { key: vec!["id".into()], sequence_by: "at".into(), deletes: true });
+        m.history = Some(crate::table_record::History { key: vec!["id".into()], sequence_by: "at".into(), deletes: true });
         assert_eq!(m.as_read().to_columns(), columns(&[("id", "Int64"), ("name", "Utf8"), ("at", "Int64"), ("__start_at", "Int64"), ("__end_at", "Int64")]));
     }
 }
