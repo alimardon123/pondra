@@ -1130,7 +1130,7 @@ impl Backend {
             let b = crate::pg_copy::typed(cols, &schema).map_err(&err)?;
             let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
             let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
-            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false };
+            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None };
             // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
             // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
             // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
