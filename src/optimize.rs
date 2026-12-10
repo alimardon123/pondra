@@ -179,30 +179,53 @@ impl Looked {
     /// expression parts in one pass over the step's expressions.
     fn found(&self, plan: &LogicalPlan, config: &ConfigOptions, asked: u64) -> Result<u64> {
         let mut found = 0u64;
-        plan.apply_with_subqueries(|step| {
-            for (i, rule) in self.rules.iter().enumerate() {
-                let bit = 1u64 << i;
-                if asked & bit != 0 && found & bit == 0 && rule.looks(step, config) {
-                    found |= bit;
-                }
-            }
-            if asked & !found != 0 {
-                step.apply_expressions(|e| {
-                    e.apply(|x| {
-                        for (i, rule) in self.rules.iter().enumerate() {
-                            let bit = 1u64 << i;
-                            if asked & bit != 0 && found & bit == 0 && rule.looks_in(x, config) {
-                                found |= bit;
-                            }
-                        }
-                        Ok(if asked & !found == 0 { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-                    })
-                })?;
-            }
-            Ok(if asked & !found == 0 { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })?;
+        self.found_in(plan, config, asked, &mut found)?;
         Ok(found)
     }
+
+    /// `found`'s walk: each step's parts, then one pass over its expressions that asks their parts and walks a subquery's
+    /// plan where it stands, as `apply_with_subqueries` gives it (the `Subquery` step, then its plan's), without that
+    /// walk's second pass over every step's expressions to find them. Only the rules still unfound are asked.
+    fn found_in(&self, plan: &LogicalPlan, config: &ConfigOptions, asked: u64, found: &mut u64) -> Result<TreeNodeRecursion> {
+        use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
+        plan.apply(|step| {
+            for i in bits(asked & !*found) {
+                if self.rules[i].looks(step, config) {
+                    *found |= 1 << i;
+                }
+            }
+            if asked & !*found == 0 {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            step.apply_expressions(|e| {
+                e.apply(|x| {
+                    for i in bits(asked & !*found) {
+                        if self.rules[i].looks_in(x, config) {
+                            *found |= 1 << i;
+                        }
+                    }
+                    match x {
+                        _ if asked & !*found == 0 => Ok(TreeNodeRecursion::Stop),
+                        Expr::Exists(Exists { subquery, .. }) | Expr::InSubquery(InSubquery { subquery, .. }) | Expr::SetComparison(SetComparison { subquery, .. }) | Expr::ScalarSubquery(subquery) => {
+                            self.found_in(&LogicalPlan::Subquery(subquery.clone()), config, asked, found)
+                        }
+                        _ => Ok(TreeNodeRecursion::Continue),
+                    }
+                })
+            })
+        })
+    }
+}
+
+/// The places of `m`'s set bits, lowest first.
+fn bits(mut m: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (m != 0).then(|| {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            i
+        })
+    })
 }
 
 impl AnalyzerRule for Looked {
