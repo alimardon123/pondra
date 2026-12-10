@@ -41,6 +41,7 @@ pub struct Pins(Vec<Pin>);
 
 impl Pins {
     pub fn add(&mut self, p: Pin) { self.0.push(p) }
+    #[cfg(test)]
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ { self.0.iter().map(|p| p.name) }
 }
 

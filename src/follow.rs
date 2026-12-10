@@ -139,7 +139,7 @@ type Made<V> = tokio::sync::OnceCell<(V, usize)>;
 /// A step a follower took, kept for the followers that come after it to the same position for as long as this is held:
 /// a follower holds the last it took until it takes the next, or leaves.
 #[derive(Default)]
-pub struct Held(Option<Arc<dyn std::any::Any + Send + Sync>>);
+pub struct Held(#[allow(dead_code)] Option<Arc<dyn std::any::Any + Send + Sync>>); // (never read: held, it keeps the step)
 
 impl<V> Default for Shared<V> {
     fn default() -> Self {

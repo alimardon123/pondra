@@ -330,6 +330,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod python;
 #[cfg(feature = "lake")] mod runs;
 #[cfg(feature = "lake")] mod join_filters;
+#[cfg(feature = "lake")] #[cfg_attr(not(test), allow(dead_code))] mod place; // (its callers: the exchange by key, J8, and by-key runs)
 #[cfg(feature = "lake")] mod skew;
 #[cfg(feature = "lake")] mod replace;
 #[cfg(feature = "lake")] mod routines;
