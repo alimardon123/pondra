@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 /// Replaces `sum` in a session, a BIGINT's checked (`checked::sum`: DataFusion's wraps round).
 pub fn register(ctx: &SessionContext) {
-    let words = "bigint out of range: a sum past a BIGINT (cast its values to DECIMAL(38, 0) to sum past it)";
+    let words = "bigint out of range: a sum past a bigint (cast its values to DECIMAL(38, 0) to sum past it)";
     ctx.register_udaf(crate::checked::sum("sum", words, AggregateUDF::from(ExactSum::default())));
 }
 
