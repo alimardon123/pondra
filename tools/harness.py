@@ -4076,9 +4076,11 @@ def _bykey_same(q, name, query, by, secs=30):
 def bykey_on_three():
     """`bykey`'s cluster part: rows written on followers while the leader is killed and comes back;
     every view == its query, read on every node; the members worked out some of the runs
-    (`rerun::worked`). The runs split (`PONDRA_SPLIT_KEYS=1`), so every part goes through `views::fanned`."""
+    (`rerun::worked`). The runs split (`PONDRA_SPLIT_KEYS=1`), so every part goes through `views::fanned`.
+    The third node refuses every part (`PONDRA_TEST_REFUSE_PARTS`), so a part sent there is worked out on the member
+    that split the run, and the views must still equal their queries."""
     lake = new_lake()
-    nodes = [Node(lake, A.port + i, tier_secs=0.5, env={"PONDRA_SPLIT_KEYS": "1"}).start() for i in range(3)]
+    nodes = [Node(lake, A.port + i, tier_secs=0.5, env={"PONDRA_SPLIT_KEYS": "1", **({"PONDRA_TEST_REFUSE_PARTS": "1"} if i == 2 else {})}).start() for i in range(3)]
     q = lambda s, port=A.port: sql(port, s)
     q("CREATE TABLE orders (region VARCHAR, customer VARCHAR, coupon VARCHAR, amount DOUBLE, ts TIMESTAMP)")
     q("INSERT INTO orders " + ORDER_ROWS.format(1, 300))

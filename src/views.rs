@@ -2019,6 +2019,9 @@ pub(crate) fn part_bound(lake: &Lake, view: &str) -> std::time::Duration {
 /// another node or runs it itself (`placed`).
 pub async fn taken(app: &crate::app::App, a: Away) -> Result<Ran> {
     let busy = |why: &str| coded("53300", format!("{why}: the leader runs {}'s turn elsewhere", a.view));
+    if matches!(a.run, Run::Part { .. }) && crate::env::is_set("PONDRA_TEST_REFUSE_PARTS") {
+        return Err(busy("this node refuses parts (PONDRA_TEST_REFUSE_PARTS)")); // (a test's: the part is worked out where the run was split)
+    }
     let (Some(_), Some(_slot)) = (&app.log, free_slot(&app.lake)) else { return Err(busy("no view slot free here")) };
     if !crate::write::holds(&app.lake, a.at, std::time::Duration::from_secs(5)).await {
         return Err(busy("this node is behind the leader"));

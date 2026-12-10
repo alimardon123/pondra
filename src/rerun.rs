@@ -1664,8 +1664,8 @@ pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Op
     let Some((work, why)) = to_run(lake, view, v, r, done, now, false, due).await? else { return Ok(None) };
     tr(&why);
     if let Work::Keys(keys) = &work {
-        if let Some(changed) = split(app, view, v, at, now, keys, &why).await? {
-            return Ok(Some(changed));
+        if let Split::Done(changed) = split(app, view, v, at, now, keys, &why).await? {
+            return Ok(changed);
         }
     }
     let (scanned, none) = as_scan(&work).await?;
@@ -1673,53 +1673,67 @@ pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Op
     Ok(Some(Changed::of(seen, changed, Some(why))?))
 }
 
+/// What `split` did: the run doesn't split (worked out whole, as before), or it split and here is its one change (None:
+/// the view was dropped or made again meanwhile, so nothing commits, as a whole run of it would find).
+enum Split { Whole, Done(Option<Changed>) }
+
 /// A big run's touched keys split by key range over the members that work runs (`Ranges` over the alike members but the
 /// leader, dealt once for the whole run, so a member that joins or leaves meanwhile can't split one key two ways): each
 /// other member's keys handed to it (`views::fanned`), this member's own and every part not worked out there worked out
-/// here in one go, and the parts unioned into the one `Changed` the leader commits. None when the run doesn't split:
+/// here in one go, and the parts unioned into the one `Changed` the leader commits. `Split::Whole` when the run doesn't split:
 /// fewer keys than the line (`split_line`), or fewer than two members to split over.
-async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], why: &str) -> Result<Option<Changed>> {
+async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], why: &str) -> Result<Split> {
     let n: usize = keys.iter().map(|b| b.num_rows()).sum();
     if n == 0 || n < split_line() {
-        return Ok(None);
+        return Ok(Split::Whole);
     }
     let me = app.members.me();
     let leader = app.members.leader().addr.clone();
     let over: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
     if over.len() < 2 || !over.iter().any(|m| m == me) {
-        return Ok(None);
+        return Ok(Split::Whole);
     }
     let job = crate::views::job_id(view, v);
     let ranges = crate::place::Ranges::of(job, &over)?;
     let all = datafusion::arrow::compute::concat_batches(&keys[0].schema(), keys)?;
     let cols: Vec<usize> = (0..all.num_columns()).collect();
     let parts = ranges.split(&all, &cols)?;
-    let (mut away, mut sent, mut mine) = (vec![], vec![], vec![]);
+    let (mut away, mut sent, mut own) = (vec![], vec![], vec![]);
     for (i, part) in parts.into_iter().enumerate() {
         if part.num_rows() == 0 {
             continue;
         }
         let node = ranges.members()[i].clone();
         if node == me {
-            mine.push(part);
+            own.push(part);
         } else {
             away.push((node.clone(), crate::views::Away::part(view, v, at, now, &part)?));
             sent.push((node, part));
         }
     }
-    let answers = crate::views::fanned(app, away, crate::views::part_bound(&app.lake, view)).await;
+    let (own_is_empty, parts_count) = (own.is_empty(), own.len() + sent.len());
+    let bound = crate::views::part_bound(&app.lake, view);
+    let own_part = async { if own.is_empty() { Ok(None) } else { worked_part_of(&app.lake, view, v, now, own).await.map(Some) } };
+    let (answers, own_changed) = tokio::join!(crate::views::fanned(app, away, bound), own_part);
     let mut got = vec![];
-    for (answer, (node, part)) in answers.into_iter().zip(sent) {
+    if let Some(c) = own_changed? {
+        got.push(c);
+    }
+    let (mut back, mut here) = (vec![], usize::from(!own_is_empty));
+    for (answer, (_, part)) in answers.into_iter().zip(sent) {
         match answer {
             Some(ran) => match ran.changed {
                 Some(c) => got.push(c),
-                None => bail!("{view} changed while its run was split (its part on {node})"),
+                None => return Ok(Split::Done(None)), // (the view was dropped or made again there: nothing commits, as a whole run of it finds)
             },
-            None => mine.push(part), // (refused, or late: worked out here)
+            None => {
+                back.push(part); // (refused, or late: worked out here)
+                here += 1;
+            }
         }
     }
-    if !mine.is_empty() {
-        got.push(worked_part_of(&app.lake, view, v, now, mine).await?);
+    if !back.is_empty() {
+        got.push(worked_part_of(&app.lake, view, v, now, back).await?);
     }
     let (mut seen, mut olds, mut news) = (u64::MAX, vec![], vec![]);
     for c in got {
@@ -1728,10 +1742,11 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
         olds.push(old);
         news.push(new);
     }
-    let (Some(first_old), Some(first_new)) = (olds.first(), news.first()) else { return Ok(None) };
+    let (Some(first_old), Some(first_new)) = (olds.first(), news.first()) else { return Ok(Split::Whole) };
     let old = datafusion::arrow::compute::concat_batches(&first_old.schema(), &olds)?;
     let new = datafusion::arrow::compute::concat_batches(&first_new.schema(), &news)?;
-    Ok(Some(Changed::of(seen, (old, new), Some(format!("{why}; its {n} keys split over {} members", over.len())))?))
+    let why = format!("{why}; its {n} keys split over {} members, {here} of {parts_count} parts worked out on this one", over.len());
+    Ok(Split::Done(Some(Changed::of(seen, (old, new), Some(why))?)))
 }
 
 /// A member's part of a split run (`views::Run::Part`): the keys given, worked out as of `now`, without a `to_run` of its own.
