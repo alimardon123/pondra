@@ -643,7 +643,7 @@ pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: cr
                         crate::write::on_node_as(&app, crate::write::Stmt::Ddl(vec![make.clone()]), None, false, &crate::auth::Principal::node()).await?; // (made, or given the columns this build adds)
                     }
                     made = true;
-                    app.log()?.append(table.into(), crate::log::Src { producer: producer.clone(), seq, prev: None, door: false }, rows).await
+                    app.log()?.append(table.into(), crate::log::Src { producer: producer.clone(), seq, prev: None, door: false, for_table: None }, rows).await
                 };
                 match append.await {
                     Ok(_) => break,

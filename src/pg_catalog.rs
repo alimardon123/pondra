@@ -7,7 +7,7 @@
 //! Every object keeps its oid from one query to the next (a hash of its name), so a client that
 //! looks a table up and then asks about its columns by oid gets the same table.
 use crate::pg_functions::{int_arg, text_arg, texts_out};
-use crate::pg_oids::{arrays, format_type, pg_of, schema, PgType, TYPES};
+use crate::type_names::{arrays, format_type, pg_of, schema, PgType, TYPES};
 use crate::store::{Lake, TableMeta};
 use crate::users::On;
 use anyhow::Result;
@@ -373,7 +373,7 @@ fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ 
         "uuid" => Some((c, (UUID, -1))),
         "json" => Some((c, (JSON, -1))),
         "jsonb" => Some((c, (JSONB, -1))),
-        "inet" => Some((c, (crate::pg_oids::INET, -1))),
+        "inet" => Some((c, (crate::type_names::INET, -1))),
         "file" => Some((c, (JSONB, -1))), // (a FILE is a jsonb at the Postgres door: `pg::field_type`)
         t => crate::rules::typed::length(t).map(|n| (c, (1043, n as i32 + 4))),
     })
