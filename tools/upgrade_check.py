@@ -747,6 +747,12 @@ def lake_check(v, old_bin, new_bin, work, port):
     settle(n, v)
     again_opened, _ = ask(n, v, dict(ids))
     diff = differences(after, again_opened, columns_of_old=False)
+    # (the run log is history: a run's line reaches it at its log's next flush, so one that ended before the kill may show only
+    # after it, as a later read would have shown it anyway. After a kill it may hold more lines, never fewer)
+    runs = diff.get("rows of pondra.runs")
+    if isinstance(runs, dict) and not runs["only before"] and runs["rows"][0] <= runs["rows"][1]:
+        info["run log lines that came after the read before the kill"] = runs["rows"][1] - runs["rows"][0]
+        del diff["rows of pondra.runs"]
     info["answered differently after a kill"] = diff
     checks["killed and opened again: the same answers"] = not diff
     outside = outside_reads(lake)
