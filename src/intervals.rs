@@ -16,7 +16,7 @@ use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExp
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{cast, lit, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
-use crate::optimize::Looks;
+use crate::optimize::{wants, Looks};
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use std::sync::{Arc, LazyLock};
 
@@ -168,10 +168,10 @@ impl AnalyzerRule for IntervalSpans {
         "pondra_interval_spans"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         use crate::optimize::{expr_up, exprs_mapped, plans_up};
         plans_up(plan, &mut |plan| {
-            if !spans(&plan) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (most steps of most queries: no interval can meet anything there)
             }
             let mut schema = merge_schema(&plan.inputs());

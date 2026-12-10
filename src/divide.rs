@@ -331,14 +331,14 @@ fn division(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 #[derive(Debug)]
 pub struct Quotients;
 
-/// Whether a step has a division or Spark's `spark_divide` among its expressions: the rule's skip, and its look.
-pub(crate) fn divides(step: &LogicalPlan) -> bool {
-    crate::optimize::any_expr(step, &mut |e| matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME))
+/// Whether an expression is a division or Spark's `spark_divide` call: the expression part of the look, and of the rule's skip.
+fn divides(e: &Expr) -> bool {
+    matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME)
 }
 
 impl Looks for Quotients {
-    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        divides(step)
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        divides(e)
     }
 }
 
@@ -347,9 +347,9 @@ impl AnalyzerRule for Quotients {
         "pondra_decimal_quotients"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
-            if !divides(&plan) {
+            if !crate::optimize::wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no division in it)
             }
             let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());

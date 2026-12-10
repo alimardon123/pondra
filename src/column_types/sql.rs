@@ -275,15 +275,26 @@ fn touches(plan: &LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
+/// Whether a plan node's schema has a column of a type whose storage isn't text: the step part of `Casts`' look.
+pub(crate) fn typed_in_schema(p: &LogicalPlan) -> bool {
+    p.schema().fields().iter().any(|f| typed_field(f).is_some())
+}
+
+/// Whether an expression is a cast to a type whose storage isn't text: the expression part of `Casts`' look.
+pub(crate) fn typed_cast(e: &Expr) -> bool {
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if typed_field(field).is_some())
+}
+
 /// Whether a plan node has a value of a type whose storage isn't text in it: a column of one in its schema, or a cast to one
-/// among its expressions. `Casts` changes a plan only when one of its nodes has (`touches`), so this is the rule's look too.
+/// among its expressions (`typed_in_schema` and `typed_cast`, which are `Casts`' look). `Casts` changes a plan only when one
+/// of its nodes has (`touches`).
 pub(crate) fn touches_step(p: &LogicalPlan) -> bool {
-    if p.schema().fields().iter().any(|f| typed_field(f).is_some()) {
+    if typed_in_schema(p) {
         return true;
     }
     let mut found = false;
     let _ = p.apply_expressions(|e| {
-        found = e.exists(|x| Ok(matches!(x, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if typed_field(field).is_some())))?;
+        found = e.exists(|x| Ok(typed_cast(x)))?;
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found

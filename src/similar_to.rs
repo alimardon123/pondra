@@ -56,14 +56,9 @@ impl ScalarUDFImpl for Escape {
 #[derive(Debug)]
 pub struct SimilarTo;
 
-/// Whether a step has a SIMILAR TO among its expressions: the rule's skip, and its look.
-fn has_similar(step: &LogicalPlan) -> bool {
-    crate::optimize::any_expr(step, &mut |e| matches!(e, Expr::SimilarTo(_)))
-}
-
 impl Looks for SimilarTo {
-    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        has_similar(step)
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        matches!(e, Expr::SimilarTo(_)) // (its look, and the rule's skip, which asks `wants`)
     }
 }
 
@@ -72,10 +67,10 @@ impl AnalyzerRule for SimilarTo {
         "pondra_similar_to"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{expr_up, exprs_mapped, plans_up};
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        use crate::optimize::{expr_up, exprs_mapped, plans_up, wants};
         plans_up(plan, &mut |plan| {
-            if !has_similar(&plan) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no SIMILAR TO in it)
             }
             let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)

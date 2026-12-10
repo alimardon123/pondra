@@ -134,13 +134,28 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules
 }
 
-/// An analyzer rule of Pondra's that changes only what its look finds. A plan none of whose steps its look finds (the
-/// steps of its subqueries included) comes back from `analyze` exactly as it went in, Ok. `Looked` runs such rules side
-/// by side over one read-only walk; `env::front_checked` holds every rule to that.
+/// An analyzer rule of Pondra's that changes only what its look finds. Its look has two parts: `looks` of a step, and
+/// `looks_in` of each expression of a step (`wants` asks both). A plan where no step has `looks` and no expression of any
+/// step has `looks_in` (the steps of its subqueries included) comes back from `analyze` exactly as it went in, Ok. `Looked`
+/// runs such rules side by side over one read-only walk; `env::front_checked` holds every rule to that.
 pub trait Looks: AnalyzerRule + Send + Sync {
-    /// Whether the rule may change this step: from the step alone (its kind, its own expressions, its inputs' schemas).
-    /// A superset of the rule's own look is right; a look that can fail says yes.
-    fn looks(&self, step: &LogicalPlan, config: &ConfigOptions) -> bool;
+    /// Whether the rule may change this step: from the step alone (its kind, its schema, its inputs' schemas). A test that
+    /// needs a step's expressions AND something else of the step goes here too, whole. A superset of the rule's own look is
+    /// right; a look that can fail says yes.
+    fn looks(&self, _step: &LogicalPlan, _config: &ConfigOptions) -> bool {
+        false
+    }
+    /// Whether the rule may change a step holding this expression: asked of every expression of a step's own expressions,
+    /// nested ones too (not of a subquery's plan, whose steps are steps of the walk).
+    fn looks_in(&self, _e: &Expr, _config: &ConfigOptions) -> bool {
+        false
+    }
+}
+
+/// Whether `rule` may change `step`: its step part, or one of the step's expressions' parts. Each rule's skip asks this,
+/// so the skip and the look are one definition.
+pub(crate) fn wants(rule: &dyn Looks, step: &LogicalPlan, config: &ConfigOptions) -> bool {
+    rule.looks(step, config) || any_expr(step, &mut |e| rule.looks_in(e, config))
 }
 
 /// A group of analyzer rules that run where their looks find something (`Looks`), over one walk for each run of rules
@@ -160,7 +175,8 @@ impl Looked {
     }
 
     /// The rules among `asked` (bits) whose look finds a step of `plan`, its subqueries' steps too: one walk, which stops
-    /// once every rule asked is found.
+    /// once every rule asked is found. At each step the step parts are asked first, then, if a rule is still not found, the
+    /// expression parts in one pass over the step's expressions.
     fn found(&self, plan: &LogicalPlan, config: &ConfigOptions, asked: u64) -> Result<u64> {
         let mut found = 0u64;
         plan.apply_with_subqueries(|step| {
@@ -170,7 +186,20 @@ impl Looked {
                     found |= bit;
                 }
             }
-            Ok(if (asked & !found) == 0 { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            if asked & !found != 0 {
+                step.apply_expressions(|e| {
+                    e.apply(|x| {
+                        for (i, rule) in self.rules.iter().enumerate() {
+                            let bit = 1u64 << i;
+                            if asked & bit != 0 && found & bit == 0 && rule.looks_in(x, config) {
+                                found |= bit;
+                            }
+                        }
+                        Ok(if asked & !found == 0 { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+                    })
+                })?;
+            }
+            Ok(if asked & !found == 0 { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
         Ok(found)
     }
@@ -212,10 +241,14 @@ impl AnalyzerRule for Looked {
     }
 }
 
-/// The look of `column_types`' rule (`sql::Casts`): its per-step fn, which lives there, as its skip does.
+/// The look of `column_types`' rule (`sql::Casts`): its two parts, which live there, as its skip does (`touches_step`).
 impl Looks for crate::column_types::sql::Casts {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        crate::column_types::sql::touches_step(step)
+        crate::column_types::sql::typed_in_schema(step)
+    }
+
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        crate::column_types::sql::typed_cast(e)
     }
 }
 
@@ -321,14 +354,15 @@ fn folded(e: &Expr) -> Option<ScalarValue> {
     }
 }
 
-/// Whether a step holds a function with a folded cast as an argument: the step `Folding` changes (its look, and its skip).
-fn folds_step(plan: &LogicalPlan) -> bool {
-    any_expr(plan, &mut |e| matches!(e, Expr::ScalarFunction(f) if f.args.iter().any(|a| folded(a).is_some())))
+/// Whether an expression is a function with a folded cast as an argument: the expression `Folding` changes (its look, and
+/// its skip).
+fn folds_at(e: &Expr) -> bool {
+    matches!(e, Expr::ScalarFunction(f) if f.args.iter().any(|a| folded(a).is_some()))
 }
 
 impl Looks for FoldedCasts {
-    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        folds_step(step)
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        folds_at(e)
     }
 }
 
@@ -357,7 +391,7 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
 
     fn f_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let below = self.0.pop().unwrap_or(false);
-        let has = folds_step(&plan);
+        let has = any_expr(&plan, &mut folds_at); // (Folding has no config: its skip is the look's expression part alone)
         let t = match has {
             false => Transformed::no(plan), // (nearly every step: no function of a literal's cast)
             true => {
@@ -472,14 +506,15 @@ impl AnalyzerRule for Runnable {
 #[derive(Debug)]
 struct WholeLiterals;
 
-/// Whether a step holds a number with an exponent in it: `WholeLiterals` changes only such a step (its look and its skip).
-fn has_whole(plan: &LogicalPlan) -> bool {
-    any_expr(plan, &mut |e| matches!(e, Expr::Literal(v, _) if whole(v).is_some()))
+/// Whether an expression is a number with an exponent in it: `WholeLiterals` changes only a step holding one (its look
+/// (`looks_in`), and the rule's skip).
+fn whole_at(e: &Expr) -> bool {
+    matches!(e, Expr::Literal(v, _) if whole(v).is_some())
 }
 
 impl Looks for WholeLiterals {
-    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        has_whole(step)
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        whole_at(e)
     }
 }
 
@@ -488,9 +523,9 @@ impl AnalyzerRule for WholeLiterals {
         "pondra_whole_literals"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
-            if !has_whole(&plan) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no number with an exponent in it)
             }
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
@@ -724,7 +759,11 @@ struct FloatsWin;
 
 impl Looks for FloatsWin {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        may_float(step)
+        may_float_step(step)
+    }
+
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        may_float_at(e)
     }
 }
 
@@ -733,9 +772,9 @@ impl AnalyzerRule for FloatsWin {
         "pondra_floats_win"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         plans_up(plan, &mut |plan| {
-            if !may_float(&plan) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (most steps of most queries: no float can meet anything there)
             }
             let plan = match plan {
@@ -766,23 +805,25 @@ impl AnalyzerRule for FloatsWin {
 /// answer, a subquery's, a parameter, an outer query's column, an unnested list). Nothing else
 /// makes one, so a step with none is left as it is without working out its types: working them
 /// out for every step cost join-heavy queries 3–7% more planning (TPC-H q8 2.9 ms).
-fn may_float(plan: &LogicalPlan) -> bool {
+fn may_float_step(plan: &LogicalPlan) -> bool {
     let floats = |s: &DFSchema| s.fields().iter().any(|f| f.data_type().is_floating());
     let scanned = match plan {
         LogicalPlan::TableScan(ts) => !ts.filters.is_empty() && ts.source.schema().fields().iter().any(|f| f.data_type().is_floating()),
         _ => false,
     };
-    if scanned || plan.inputs().into_iter().any(|p| floats(p.schema())) {
-        return true;
-    }
-    any_expr(plan, &mut |e| match e {
+    scanned || plan.inputs().into_iter().any(|p| floats(p.schema()))
+}
+
+/// Whether an expression may be a float, or hold one's answer: the expression part of `FloatsWin`'s look.
+fn may_float_at(e: &Expr) -> bool {
+    match e {
         Expr::Literal(v, _) => v.data_type().is_floating(),
         Expr::Cast(c) => c.field.data_type().is_floating(),
         Expr::TryCast(c) => c.field.data_type().is_floating(),
         Expr::ScalarVariable(f, _) => f.data_type().is_floating(),
         Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
         _ => false,
-    })
+    }
 }
 
 /// `e` with its operands as doubles where a float meets a decimal among them.

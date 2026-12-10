@@ -39,7 +39,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::Window;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
-use crate::optimize::Looks;
+use crate::optimize::{wants, Looks};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::{Arc, LazyLock};
 
@@ -158,9 +158,9 @@ impl AnalyzerRule for ZeroSorts {
         "pondra_zero_sorts"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         crate::optimize::plans_up(plan, &mut |plan| match plan {
-            plan if !zero_sorted(&plan) => Ok(Transformed::no(plan)), // (a step it changes nothing in: both arms below leave it as it is)
+            plan if !wants(self, &plan, config) => Ok(Transformed::no(plan)), // (a step it changes nothing in: both arms below leave it as it is)
             LogicalPlan::Sort(mut sort) => {
                 let mut changed = false;
                 for k in &mut sort.expr {

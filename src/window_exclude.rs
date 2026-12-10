@@ -59,24 +59,25 @@ fn refused(words: &str) -> datafusion::error::DataFusionError {
 #[derive(Debug)]
 pub struct Excluded;
 
-/// Whether a step has a marked window call among its expressions: the rule's skip, and its look.
-fn marks(step: &LogicalPlan) -> bool {
-    crate::optimize::any_expr(step, &mut |e| matches!(e, Expr::WindowFunction(w) if marked(w)))
+/// Whether an expression is a window call with a marked first argument: the expression `Excluded` changes (its look, and its
+/// skip).
+fn marks(e: &Expr) -> bool {
+    matches!(e, Expr::WindowFunction(w) if marked(w))
 }
 
 impl Looks for Excluded {
-    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        marks(step)
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        marks(e)
     }
 }
 
 impl AnalyzerRule for Excluded {
     fn name(&self) -> &str { "pondra_window_exclude" }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{expr_up, exprs_mapped, plans_up, settled};
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        use crate::optimize::{expr_up, exprs_mapped, plans_up, settled, wants};
         plans_up(plan, &mut |plan| {
-            if !marks(&plan) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every plan: no marker in it)
             }
             let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)

@@ -35,7 +35,7 @@ use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
-use crate::optimize::{any_expr, Looks};
+use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
 use std::sync::{Arc, LazyLock};
@@ -859,15 +859,15 @@ pub fn register(ctx: &SessionContext) {
 #[derive(Debug)]
 pub struct Rounds;
 
-/// Whether a step casts something to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, or compares a
-/// map's literal key (its expressions, nested ones too): what `Rounds` changes (its look, and the rule's skip).
-fn rounds_at(step: &LogicalPlan) -> bool {
-    any_expr(step, &mut |e| to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e))
+/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, or compares a map's
+/// literal key: what `Rounds` changes (its look, and the rule's skip).
+fn rounds_at(e: &Expr) -> bool {
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e)
 }
 
 impl Looks for Rounds {
-    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        rounds_at(step)
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        rounds_at(e)
     }
 }
 
@@ -876,10 +876,10 @@ impl AnalyzerRule for Rounds {
         "pondra_casts_round"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
             // (most plans cast nothing to an integer: their inputs' schemas aren't merged for nothing)
-            if !rounds_at(&plan) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
@@ -937,15 +937,11 @@ fn wall_on(config: &ConfigOptions) -> bool {
     !crate::zones::is_utc(config.execution.time_zone.as_deref())
 }
 
-/// Whether a step casts something to text, or a zoned timestamp to a plain one where the wall clock is on (`wall`), or
-/// is a cast an extension's reader takes: its expressions, nested ones too (its look, and the rule's skip).
-fn text_at(step: &LogicalPlan, wall: bool, readers: &[CastReader]) -> bool {
-    any_expr(step, &mut |e| to_text(e) || (wall && to_local(e)) || readers.iter().any(|r| (r.takes)(e)))
-}
-
 impl Looks for TextCasts {
-    fn looks(&self, step: &LogicalPlan, config: &ConfigOptions) -> bool {
-        text_at(step, wall_on(config), &self.0)
+    /// Whether an expression casts to text, or is a cast an extension's reader takes, or a zoned timestamp's cast to a plain one
+    /// where the wall clock is on (asked last: it reads the zone). Its look, and the rule's skip, ask it of each expression.
+    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
+        to_text(e) || self.0.iter().any(|r| (r.takes)(e)) || (to_local(e) && wall_on(config))
     }
 }
 
@@ -959,7 +955,7 @@ impl AnalyzerRule for TextCasts {
         let wall = wall_on(config).then(|| crate::zones::udf(config));
         plan.transform_up_with_subqueries(|plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
-            if !text_at(&plan, wall.is_some(), &self.0) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
