@@ -2176,12 +2176,7 @@ fn after_moved(lake: &Lake, renames: &[(&str, &str)], producers: &[String]) {
 /// stream join run is held off while it moves (`views::hold_runs`), and an append to a table that is gone is refused. Its tables are held (`still`) until the entries have moved, and a source's flush that derives rows for them goes back
 /// to be sent again (`log`, step 1).
 async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate::views::View, said: &[(&str, Binding)], staying: &[&str]) -> Result<Value> {
-    // (a view made before has no id: its positions are under its entry's name, which becomes its id here, so they stay where they
-    // are; a node from before would read them under the new name: `format::JOB_IDS`)
-    if view.id.is_none() {
-        crate::format::require(lake, crate::format::JOB_IDS, "a materialized view's rename").await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))?;
-    }
-    let _runs = held_still(lake, name, entry, &view, "rename").await?;
+    let _runs = runs_held(lake, name, entry, &view, "rename").await?;
     let r = renaming(lake, name, to, entry, view, said, staying, &[]).await?;
     lake.cat.commit(r.puts, &r.gone).await?;
     let renames: Vec<(&str, &str)> = r.renames.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
@@ -2198,7 +2193,7 @@ async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate
 /// of it appends under its name, else the hold the caller keeps until its commit. Refused while the view is still being filled,
 /// or while one of its runs is going, saying what to do again (`verb`: "rename" or "replace"). Its tables are not held here
 /// (`renaming`, `still`).
-async fn held_still(lake: &Lake, name: &str, entry: &str, view: &crate::views::View, verb: &str) -> Result<Option<crate::jobs::Turn<Option<crate::clock::Instant>>>> {
+async fn runs_held(lake: &Lake, name: &str, entry: &str, view: &crate::views::View, verb: &str) -> Result<Option<crate::jobs::Turn<Option<crate::clock::Instant>>>> {
     ensure!(!crate::views::unfilled(lake, entry, view).await?,
         crate::codes::coded("55006", format!("{name} is still being filled from its source's rows: {verb} it once it's filled (pondra.flows says when)")));
     // (no run of it goes on under the old name while it moves: an emission's, a session's or a stream join's append there would land
@@ -2224,11 +2219,16 @@ struct Renaming {
     readers: Vec<String>,
 }
 
-/// `rename_view`'s work up to its commit, which the caller makes. `freed` are the table names that the same commit deletes (a
+/// `rename_view`'s work up to its commit, which the caller makes, its runs held first (`runs_held`). `freed` are the table names that the same commit deletes (a
 /// swap's `here`, `swap_in`; none for a rename). A table of the view's may take one of them, as the commit takes it away, but
 /// every name is still asked `unclaimed`. `freed` and their `$deleted` are held (`still`) with the view's own tables, so an append
 /// to them can't land between the read and the commit.
 async fn renaming(lake: &Lake, name: &str, to: &str, entry: &str, view: crate::views::View, said: &[(&str, Binding)], staying: &[&str], freed: &[String]) -> Result<Renaming> {
+    // (a view made before has no id: its positions are under its entry's name, which becomes its id here, so they stay where they
+    // are; a node from before would read them under the new name: `format::JOB_IDS`)
+    if view.id.is_none() {
+        crate::format::require(lake, crate::format::JOB_IDS, "a materialized view's rename").await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))?;
+    }
     let tables = view_tables(entry, &view);
     let new_entry = match entry == name {
         true => to.to_string(),
@@ -4357,14 +4357,14 @@ pub(crate) async fn swap_in(lake: &Lake, here: &str, staged: &str) -> Result<Val
     // (what `here` is now: a materialized view's tables, which the commit deletes, and its runs held; or a plain view's query)
     let here_view = materialized_entry(lake, here).await?;
     let (freed, here_runs) = match &here_view {
-        Some((old_entry, old_view)) => (view_tables(old_entry, old_view), held_still(lake, here, old_entry, old_view, "replace").await?),
+        Some((old_entry, old_view)) => (view_tables(old_entry, old_view), runs_held(lake, here, old_entry, old_view, "replace").await?),
         None => {
             ensure!(lake.cat.get::<StoredView>(&query_key(here)).await?.is_some(), "no view {here} to replace");
             made_from(lake, here, "replace", &[]).await?;
             (vec![here.to_string()], None)
         }
     };
-    let staged_runs = held_still(lake, staged, &entry, &view, "replace").await?;
+    let staged_runs = runs_held(lake, staged, &entry, &view, "replace").await?;
     // (`staged`'s move comes before the drop's read, so the drop reads the catalog under the hold `renaming` takes)
     let Renaming { mut puts, mut gone, renames, producers, held, readers } = renaming(lake, staged, here, &entry, view, &[], &[], &freed).await?;
     let mut dropping = match here_view.is_some() {
