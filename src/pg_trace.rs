@@ -92,7 +92,7 @@ impl Ty {
     }
 
     /// The type a field's mark says (`mark`, `pg_types::marked`), if the port names it.
-    #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (an answer's marks: only a node makes them)
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (an answer's marks: only the Postgres port reads them back)
     pub fn marked(mark: &str) -> Option<Ty> {
         match mark.strip_prefix(ENUM) {
             Some(name) => Some(Ty::Enum(name.into())),
