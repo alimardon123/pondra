@@ -1110,17 +1110,21 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     if want("columns") {
         let yes = |v: bool| Some(if v { "YES" } else { "NO" });
         let mut cols = Cols::new(&columns, every().map(|(_, rels)| rels.iter().map(|r| r.columns.len()).sum::<usize>()).sum());
+        // (a type's `data_type` and `udt_name`, said once for every column of it: a lake of 1,000 tables of 20 columns has a
+        // few types)
+        let mut said: std::collections::HashMap<u32, (String, String)> = std::collections::HashMap::new();
         for (db, r) in every().flat_map(|(db, rels)| rels.iter().map(move |r| (db, r))) {
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
                 let (typ, typmod, _) = r.column_type(name, t);
-                // (an array's oid, by its type's row: `arrays()` makes two names of every array type for each column it
-                // looks at, most of what this table cost on a lake of 1,000 tables of 20 columns)
-                let array = TYPES.iter().any(|t| t.5 != 0 && t.5 == typ);
-                let data_type = match (r.typed.get(name).is_some_and(|t| l.enum_type(t.0).is_some()), array) {
-                    (true, _) => "USER-DEFINED".to_string(), // (an enum: its type's schema and name, below)
-                    (false, true) => "ARRAY".to_string(),
-                    (false, false) => l.format_type(typ, -1).unwrap_or_else(|| "text".into()),
-                };
+                let (data_type, udt) = said.entry(typ).or_insert_with(|| {
+                    // (an array's oid, by its type's row: `arrays()` makes two names of every array type for each oid it
+                    // looks at)
+                    let array = TYPES.iter().any(|t| t.5 != 0 && t.5 == typ);
+                    let data_type = if array { "ARRAY".to_string() } else { l.format_type(typ, -1).unwrap_or_else(|| "text".into()) };
+                    (data_type, type_name(typ).unwrap_or_else(|| "text".into()))
+                });
+                let enumed = r.typed.get(name).and_then(|t| l.enum_type(t.0));
+                let data_type = if enumed.is_some() { "USER-DEFINED" } else { data_type.as_str() }; // (an enum: its type's schema and name, below)
                 let (precision, scale, radix) = match t {
                     DataType::Int16 | DataType::Int8 | DataType::UInt8 => (Some(16), Some(0), Some(2)),
                     DataType::Int32 | DataType::UInt16 => (Some(32), Some(0), Some(2)),
@@ -1131,9 +1135,9 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     _ => (None, None, None),
                 };
                 let datetime = if matches!(typ, 1082) { Some(0) } else if matches!(typ, 1083 | 1114 | 1184) { Some(6) } else { None };
-                let (udt_schema, udt) = match r.typed.get(name).and_then(|t| l.enum_type(t.0)) {
-                    Some(e) => (e.schema.clone(), e.name.clone()),
-                    None => ("pg_catalog".to_string(), type_name(typ).unwrap_or_else(|| "text".into())),
+                let (udt_schema, udt) = match enumed {
+                    Some(e) => (e.schema.as_str(), e.name.as_str()),
+                    None => ("pg_catalog", udt.as_str()),
                 };
                 // An identity column's options, from its sequence (the standard's identity_* columns).
                 let identity = r.identity.get(name);
@@ -1148,10 +1152,10 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     (25 | 1043, _) => (None, Some(1_073_741_824)),
                     _ => (None, None),
                 };
-                cols.str(db).str(&r.schema).str(&r.name).str(name).int4(Some(i as i32 + 1)).text(default.as_deref()).text(yes(!(*not_null || r.key.contains(name)))).str(&data_type)
+                cols.str(db).str(&r.schema).str(&r.name).str(name).int4(Some(i as i32 + 1)).text(default.as_deref()).text(yes(!(*not_null || r.key.contains(name)))).str(data_type)
                     .int4(chars).int4(octets).int4(precision).int4(radix).int4(scale).int4(datetime)
                     .text(None).int4(None).text(None).text(None).text(None).text(None).text(None).text(None).text(None).text(None).text(None) // (interval_type … domain_name)
-                    .str(db).str(&udt_schema).str(&udt).text(None).text(None).text(None).int4(None).str(&(i + 1).to_string()).str("NO").text(yes(identity.is_some()))
+                    .str(db).str(udt_schema).str(udt).text(None).text(None).text(None).int4(None).str(&(i + 1).to_string()).str("NO").text(yes(identity.is_some()))
                     .text(generation).text(start.as_deref()).text(increment.as_deref()).text(maximum.as_deref()).text(minimum.as_deref()).text(cycle)
                     .str("NEVER").text(None).text(yes(r.kind == 'r'));
             }
