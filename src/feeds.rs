@@ -174,7 +174,7 @@ async fn shard(app: App, view: String, p: i32, scope: &crate::rights::Scope) -> 
         let rows = datafusion::arrow::compute::concat_batches(&out_schema, &df.collect().await?)?;
         let target = lake.cat.get::<TableMeta>(&table_key(&view)).await?.context("the view's table is gone")?.schema()?;
         let rows = crate::query::cast_as(&rows, &target)?;
-        let src = crate::log::Src { producer: producer.clone(), seq: next as u64, prev: Some(done), door: false }; // (the rows and the offset, if the offset is still `done`)
+        let src = crate::log::Src { producer: producer.clone(), seq: next as u64, prev: Some(done), door: false, for_table: None }; // (the rows and the offset, if the offset is still `done`)
         let ack = app.log()?.append(view.clone(), src, rows).await?;
         if ack.conflict || ack.duplicate {
             at = None; // (another run got there first: on from what it committed)

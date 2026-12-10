@@ -2644,12 +2644,12 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     // (its entry there now, each batch: a table whose rows its leader checks under its lock (`log::routed`) is refused by
     // name, as a flush from here would commit around that check and its joined views would miss the rows: 12-06 audit H3)
     if other.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)) {
-        return Err(crate::codes::coded("0A000", format!("{table} is another database's table with an enforced UNIQUE or GROUP BY views that join it: its rows are checked by its leader, which a row door here doesn't reach yet: write them with INSERT")));
+        return Err(crate::codes::coded("0A000", format!("{table} is another database's table with an enforced UNIQUE, GROUP BY views that join it, or views that take back the rows its keys' new rows replace: its rows go through its leader, which a row door here doesn't reach yet: write them with INSERT")));
     }
     let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
     let (ack, _) = tokio::sync::oneshot::channel();
     let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
-    let append = Append { table: table.into(), src, batch, ack, placed, rules, also };
+    let append = Append { table: table.into(), src, batch, ack, placed, rules, also, followed: None };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some(_) => seen_there(other, mark).await,
@@ -3032,7 +3032,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -3285,6 +3285,9 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     // (a write to a table a GROUP BY view joins is carried out as a change, under the lake's lock, so the view works out the
     // groups it touches again in its commit: a keyed table's UPDATE, DELETE and one-key MERGE too, M18b)
     let joined = meta.as_ref().is_some_and(|m| m.looked_up);
+    // (a keyed table that views kept from each change follow (`TableMeta::taken_back`) is not one: its node works its INSERT,
+    // UPDATE, DELETE and one-key MERGE out under its key locks (`txn::autocommit`), and their rows go through the leader's lock
+    // (`log::routed`), which looks up the rows they replace and hands them to the views, as for a loader's: keyed views B3)
     if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined) {
         if m.point_upsert(table, stored, scope).is_some() {
             return Ok(None);
@@ -3470,15 +3473,19 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
         crate::branch::door(lake, &mut d, by).await?;
         crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
-        out = match &d {
-            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await?,
-            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await?,
-            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await?,
+        let done = match &d {
+            crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await,
+            crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await,
+            _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
             _ => match &app.seq {
-                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await?,
-                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await?,
+                Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await,
+                None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone())).await,
             },
         };
+        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
+            let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
+        }
+        out = done?;
         app.settle(&d).await?;
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
@@ -3674,7 +3681,10 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
     // `change::run`, where the log's new versions would leave them. A node's own is a transaction of its own, under its
     // locks: `txn::autocommit`)
     let moves = matches!(stmt, Stmt::Update(..) | Stmt::Merge(_)) && target.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::txn::sets_key(&m.logical_ref(), stmt));
-    let change = match moves {
+    // (a keyed table views kept from each change follow: its rows go through the leader's lock (`log::routed`), which a flush from
+    // here would commit around, so every write of it is the leader's change, which hands them the rows it replaces)
+    let followed = matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) | Stmt::Insert(..)) && target.cat.meta(&table_key(table)).await?.is_some_and(|m| m.taken_back);
+    let change = match moves || followed {
         true => stmt.change_sql(),
         false => changes_in(target, true, table, stmt, scope).await?,
     };
@@ -3707,14 +3717,14 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None };
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
                 _ => found.unreached(table).map(|_| vec![])?,
             };
             let rule_ids = Some(stored.as_ref().expect("a table").rule_ids().map(str::to_string).collect()); // (the rules its rows were checked against: `Part::rules`)
-            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also };
+            let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules: rule_ids, also, followed: None };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
         (_, Stmt::Insert(_, sql)) => {

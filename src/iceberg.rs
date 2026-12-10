@@ -279,8 +279,10 @@ impl Layout {
 
     fn spec(&self) -> Value { spec_of(self.parts()) }
 
+    #[cfg(test)]
     fn avro(&self) -> Vec<Value> { avro_of(self.parts()) }
 
+    #[cfg(test)]
     fn record(&self, part: &str) -> Result<Vec<u8>> { record_of(self.parts(), part) }
 }
 
@@ -2661,7 +2663,7 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
         let meta: TableMeta = lake.cat.get(&crate::store::table_key(&c.table)).await?.context("no table")?;
         anyhow::ensure!(!c.adopt || crate::adopt::fits_as_written(&meta), "{CONFLICT}: {} was altered since the writer read it", c.table);
         if changes {
-            crate::views::can_follow(lake, &c.table, true).await.map_err(|e| anyhow::anyhow!("{REFUSED}: {e:#}"))?;
+            crate::views::can_follow(lake, &c.table).await.map_err(|e| anyhow::anyhow!("{REFUSED}: {e:#}"))?;
         }
         still_deleting(lake, c, &meta).await?;
         let (added, also) = match (&c.written, c.adopt) {

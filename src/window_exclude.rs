@@ -18,7 +18,7 @@ use datafusion::common::{exec_err, not_impl_err, Result, ScalarValue};
 use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::function::{AccumulatorArgs, PartitionEvaluatorArgs, WindowUDFFieldArgs};
-use datafusion::logical_expr::type_coercion::functions::{fields_with_udf, fields_with_window_udf};
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{AggregateUDF, ColumnarValue, Expr, LogicalPlan, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFunctionDefinition, WindowUDF, WindowUDFImpl};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::physical_expr::expressions::Column;
@@ -183,7 +183,7 @@ impl WindowUDFImpl for Excluding {
         let fields: Vec<FieldRef> = types[..n].iter().map(|t| Arc::new(Field::new("", t.clone(), true))).collect();
         let coerced = match &self.of {
             Of::Aggregate(a) => fields_with_udf(&fields, a.as_ref())?,
-            Of::Window(w) => fields_with_window_udf(&fields, w.as_ref())?,
+            Of::Window(w) => fields_with_udf(&fields, w.as_ref())?,
         };
         let mut out: Vec<DataType> = coerced.iter().map(|f| f.data_type().clone()).collect();
         if self.filtered {

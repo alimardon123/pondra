@@ -34,19 +34,27 @@ pub(crate) fn said(rows: &[(String, String)]) -> String {
 /// Whether CREATE MATERIALIZED VIEW `name` of `sql`, with `options`, would be made: every check it makes, with nothing
 /// made (`tried`), and what its outputs say inline (`said`) on the entry it would have (`about::said_fits`). A replace asks
 /// it before the view it replaces goes, so a query that can't be kept (a typo too) leaves that view as it was. A topic's
-/// feed is its own reader's (`feeds::create`), and isn't tried.
+/// view is tried as its feed is made (`ddl::feed_made`).
 pub(crate) async fn plans(lake: &Lake, name: &str, sql: &str, options: &std::collections::BTreeMap<String, String>, said: &[crate::about::Change], scope: &Scope) -> Result<()> {
-    if crate::views::topic(sql).is_some() {
-        return Ok(());
-    }
     let mut options = options.clone();
     let (facts, _) = crate::about::said_apart(&mut options)?;
-    crate::views::followable(sql)?;
-    crate::facts::measures_checked(lake, sql).await?;
-    let (scratch, puts) = Box::pin(tried(lake, name, sql, crate::views::options(&options)?, scope)).await?;
+    let scratch = scratch_for(lake, name).await?;
+    let puts = match crate::views::topic(sql) {
+        // (a topic's feed, made aside as CREATE makes it: its option, its columns planned over the topic's; 12-09 audit H1)
+        Some(topic) => aside(name, &scratch, Box::pin(crate::ddl::feed_made(lake, &scratch, sql, &topic, &options))).await?,
+        None => {
+            crate::views::followable(sql)?;
+            crate::facts::measures_checked(lake, sql).await?;
+            aside(name, &scratch, Box::pin(crate::views::create(lake, &scratch, sql, crate::views::options(&options)?, scope))).await?
+        }
+    };
     // (what its outputs say inline, on the entry it would have: refused now, not once the view it replaces is gone, 12-08 audit H3)
     let key = table_key(&scratch);
-    let Some((_, entry)) = puts.iter().rev().find(|(k, _)| *k == key) else { return Ok(()) };
+    let Some((_, entry)) = puts.iter().rev().find(|(k, _)| *k == key) else {
+        // (every view CREATE makes keeps one, a topic's too: 12-09 audit H1)
+        anyhow::ensure!(facts.is_empty() && said.is_empty(), "{name} keeps no table under its own name: its key facts and what its outputs say have nowhere to go");
+        return Ok(());
+    };
     let entry: TableMeta = serde_json::from_slice(entry)?;
     let expect: Vec<String> = [view_key(&scratch), view_key(&crate::once::open(&scratch))].iter()
         .find_map(|k| puts.iter().rev().find(|(p, _)| p == k)).and_then(|(_, v)| serde_json::from_slice::<View>(v).ok())
@@ -59,25 +67,36 @@ pub(crate) async fn plans(lake: &Lake, name: &str, sql: &str, options: &std::col
 /// what it would write aside (`DRY`): those writes, and the name it was made under, one no one has when `name` is taken.
 /// A refusal names `name`.
 async fn tried(lake: &Lake, name: &str, sql: &str, o: crate::views::Options, scope: &Scope) -> Result<(String, Vec<(String, Vec<u8>)>)> {
+    let scratch = scratch_for(lake, name).await?;
+    let puts = aside(name, &scratch, Box::pin(crate::views::create(lake, &scratch, sql, o, scope))).await?;
+    Ok((scratch, puts))
+}
+
+/// The name a trial of view `name` is made under: `name`, or one no one has when it is taken.
+async fn scratch_for(lake: &Lake, name: &str) -> Result<String> {
     let taken = lake.cat.get::<serde_json::Value>(&table_key(name)).await?.is_some() || lake.cat.get::<serde_json::Value>(&view_key(name)).await?.is_some()
         || lake.cat.get::<serde_json::Value>(&view_key(&crate::once::open(name))).await?.is_some();
-    let scratch = match taken {
+    Ok(match taken {
         true => match name.rsplit_once('.') {
             Some((schema, _)) => format!("{schema}.explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             None => format!("explained_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
         },
         false => name.to_string(),
-    };
+    })
+}
+
+/// What `made` (a CREATE under `scratch`) would write, kept aside (`DRY`). A refusal names `name`.
+async fn aside(name: &str, scratch: &str, made: impl std::future::Future<Output = Result<()>>) -> Result<Vec<(String, Vec<u8>)>> {
     let kept = Arc::new(Mutex::new(vec![]));
-    if let Err(e) = DRY.scope(kept.clone(), Box::pin(crate::views::create(lake, &scratch, sql, o, scope))).await {
-        let words = format!("{e:#}").replace(&scratch, name);
+    if let Err(e) = DRY.scope(kept.clone(), made).await {
+        let words = format!("{e:#}").replace(scratch, name);
         return Err(match e.chain().find_map(|c| c.downcast_ref::<Coded>()) {
             Some(c) => coded(c.0, words),
             None => anyhow::anyhow!(words),
         });
     }
     let puts = std::mem::take(&mut *kept.lock().unwrap());
-    Ok((scratch, puts))
+    Ok(puts)
 }
 
 /// What `EXPLAIN [ANALYZE] <stmt>` says of the view `stmt` makes.
@@ -278,6 +297,10 @@ mod tests {
         // groups are worked out again, `TableMeta::null_sums`)
         let nullable = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
         assert!(get(&nullable, "changes")[0].ends_with("worked out again in its own commit"), "{nullable:?}");
+        // (but a sum of a column its table declares NOT NULL does: such a group with rows never sums to NULL)
+        crate::write::create_table(&lake, "paid", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]], "not_null": ["amount"]}"#).await?;
+        let not_null = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM paid GROUP BY region", false).await?;
+        assert!(get(&not_null, "kept")[0].starts_with("from each change") && get(&not_null, "changes").is_empty(), "{not_null:?}");
         let most = said("CREATE MATERIALIZED VIEW top AS SELECT region, max(amount) AS most FROM orders GROUP BY region", false).await?;
         assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].ends_with("worked out again in its own commit"), "{most:?}");
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;

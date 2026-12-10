@@ -10,8 +10,7 @@
 //!
 //! Distributed state: `shards` splits a task by the hash of `shard_by`; shard `s` runs on the
 //! `s % n`-th live node and only ever touches its own keys, so shards never conflict.
-use crate::log::{Log, Src};
-use crate::members::Members;
+use crate::log::Src;
 use crate::query::{over, session_for, tail};
 use crate::answer::schema;
 use crate::store::*;
@@ -174,7 +173,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 }
             };
             kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let src = Src { producer, seq: hwm, prev: Some(done), door: false }; // output + progress, if progress is still `done`
+            let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone() }; // output + progress, if progress is still `done`, into the target it read
             let target = task.target.clone();
             let (rows_out, name) = (batch.num_rows() as u64, key[2..].to_string());
             runs.push(async move {

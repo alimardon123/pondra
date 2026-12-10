@@ -921,6 +921,13 @@ pub struct TableMeta {
     /// lake's lock, so the view works out the groups it touches again in its commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looked_up: bool,
+    /// A keyed table that views kept from each change follow (`views::made`): its UPDATE, DELETE and upserts are carried out
+    /// on the leader, and its INSERTs' and loaders' rows go through the leader's lock (`log::routed`), which hands those views
+    /// the rows each replaces (`write::changes_in`, `constraints::append`, `change::appends`, `log::Append::followed`); rows a
+    /// node sent without it are stale (`log::commit`). Another engine's change to it is refused (`views::not_taken_back`).
+    /// Set only once the lake is at `format::TAKEN_BACK`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_back: bool,
     /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
     /// its rows could leave a group's sum 0 where SQL says NULL (every value it summed gone), so it doesn't subtract one, it
     /// works the groups out again (`views::subtracts`).
@@ -2157,6 +2164,7 @@ pub type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 pub struct EngineHooks {
     pub session: Option<fn(datafusion::prelude::SessionConfig, Arc<RuntimeEnv>) -> datafusion::prelude::SessionContext>,
     pub sessions: Option<fn(&Lake, usize, Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext>,
+    #[allow(dead_code)] // (read on a page alone: `made`)
     pub on_a_page: Option<fn(datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext>,
     pub roots: Option<fn() -> (Option<usize>, Option<usize>)>,
     pub wake: Option<fn()>,
@@ -3645,7 +3653,7 @@ pub struct Catalog {
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
     metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
     segs: Arc<ParsedCell<Segment>>,    // log segments' entries as parsed (`segments`)
-    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`backup::may_write`)
+    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`frozen::may_write`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
