@@ -460,7 +460,7 @@ fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&Scalar
     };
     let back = (h.size_secs - h.slide_secs) as i64 * 1_000_000; // (from a window's start to its last pane)
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-    let (w, e) = (q(&o.column), q(&h.end));
+    let w = q(&o.column);
     let offsets = (0..h.size_secs / h.slide_secs).map(|i| format!("(INTERVAL '{} seconds')", i * h.slide_secs)).collect::<Vec<_>>().join(", ");
     let cols = meta.columns().filter(|(c, _)| *c != "_deleted").map(|(c, _)| match (meta.key.iter().any(|k| k == c), meta.merge.get(c).map(String::as_str)) {
         (true, _) if *c == o.column || *c == h.end => format!("{0} - __o AS {0}", q(c)),

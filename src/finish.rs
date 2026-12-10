@@ -18,6 +18,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility};
 use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+use crate::rules_of_change::{ChangeRules, Partial};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -44,9 +45,6 @@ pub fn merged(kind: &str, col: &str, t: &str) -> String {
         f => format!("{f}({col})"),
     }
 }
-
-/// The aggregates a view keeps as rows arrive, as the error names them.
-const KEPT: &str = "count, sum, avg, min, max, stddev, variance, bool_and and bool_or";
 
 /// A GROUP BY query, split in two: `partial`, a GROUP BY of counts, sums, mins, maxes and moments,
 /// which the view's table keeps; and its finish, a SELECT over that table.
@@ -107,7 +105,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
         }
     }
     let plain = |e: &ast::Expr| match e {
-        ast::Expr::Function(f) => matches!(lower(&f.name).as_str(), "count" | "sum" | "min" | "max") && f.over.is_none() && f.within_group.is_empty() && !distinct(f),
+        ast::Expr::Function(f) => matches!(ChangeRules::get().aggregate(&lower(&f.name)).map(|a| a.kept), Some(Partial::Merged(_))) && f.over.is_none() && f.within_group.is_empty() && !distinct(f),
         _ => false,
     };
     let needed = s.having.is_some() || s.qualify.is_some() || q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || !hidden.is_empty()
@@ -269,7 +267,7 @@ impl Parts {
     fn of(&mut self, f: &ast::Function) -> Result<ast::Expr> {
         let fname = lower(&f.name);
         if distinct(f) || !f.within_group.is_empty() {
-            bail!("{fname}(DISTINCT …) needs every row, not a running total: keep {KEPT} in a view, and work it out when you read (a stored view)");
+            bail!("{fname}(DISTINCT …) needs every row, not a running total: keep {} in a view, and work it out when you read (a stored view)", ChangeRules::get().kept());
         }
         let renamed = |to: &str| {
             let mut g = f.clone();
@@ -277,19 +275,19 @@ impl Parts {
             ast::Expr::Function(g)
         };
         let col = |n: String| ast::Expr::Identifier(ast::Ident::with_quote('"', n));
-        Ok(match fname.as_str() {
-            "count" | "sum" | "min" | "max" => col(self.column(ast::Expr::Function(f.clone()), kind(&fname))),
-            "bool_and" => col(self.column(renamed("min"), "min")),
-            "bool_or" => col(self.column(renamed("max"), "max")),
+        let needs = || anyhow::anyhow!("{fname}() needs every row, not a running total: a view keeps {} as rows arrive. Work {fname}() out when you read (a stored view), or keep what it needs here", ChangeRules::get().kept());
+        Ok(match ChangeRules::get().aggregate(&fname).map(|a| a.kept).ok_or_else(needs)? {
+            Partial::Merged(kind) => col(self.column(ast::Expr::Function(f.clone()), kind)),
+            Partial::As(kind) => col(self.column(renamed(kind), kind)),
             // (the query's own state, answered as the query answers it; in parentheses, so `avg(a) / avg(b)` divides by
             // the whole second average, 11-06 audit H3)
-            "avg" | "mean" if self.parts => {
+            Partial::Average if self.parts => {
                 let m = self.column(renamed(crate::fvar::MEAN_PARTS), crate::fvar::MEAN_PARTS);
                 crate::expander::grouped(expr(&format!("pondra_parts_answer(\"{m}\", 'avg')"))?)
             }
-            "var" | "var_samp" | "var_sample" | "variance" | "var_pop" | "var_population" | "stddev" | "stddev_samp" | "std" | "stddev_pop" if self.parts => {
+            Partial::Spread { pop, root } if self.parts => {
                 let m = self.column(renamed(crate::fvar::VAR_PARTS), crate::fvar::VAR_PARTS);
-                let answer = match (fname.starts_with("std"), fname.ends_with("pop") || fname.ends_with("population")) {
+                let answer = match (root, pop) {
                     (false, false) => "var_samp",
                     (false, true) => "var_pop",
                     (true, false) => "stddev_samp",
@@ -297,33 +295,23 @@ impl Parts {
                 };
                 crate::expander::grouped(expr(&format!("pondra_parts_answer(\"{m}\", '{answer}')"))?)
             }
-            "avg" | "mean" => {
+            Partial::Average => {
                 let (s, n) = (self.column(renamed("sum"), "sum"), self.column(renamed("count"), "count"));
                 expr(&format!("{AVG}(\"{s}\", \"{n}\")"))?
             }
-            "var" | "var_samp" | "var_sample" | "variance" | "var_pop" | "var_population" | "stddev" | "stddev_samp" | "std" | "stddev_pop" => {
+            Partial::Spread { pop, root } => {
                 let m = self.column(renamed(MOMENTS), MOMENTS);
                 let field = |f: &str| format!("get_field(\"{m}\", '{f}')");
                 let n = field("n");
                 let m2 = format!("({} - {} * {} / {n})", field("s2"), field("s1"), field("s1"));
-                let pop = fname.ends_with("pop") || fname.ends_with("population");
                 let var = match pop {
                     true => format!("CASE WHEN {n} > 0 THEN greatest({m2} / {n}, 0) END"),
                     false => format!("CASE WHEN {n} > 1 THEN greatest({m2} / ({n} - 1), 0) END"),
                 };
-                expr(&if fname.starts_with("std") { format!("sqrt({var})") } else { var })?
+                expr(&if root { format!("sqrt({var})") } else { var })?
             }
-            other => bail!("{other}() needs every row, not a running total: a view keeps {KEPT} as rows arrive. Work {other}() out when you read (a stored view), or keep what it needs here"),
+            Partial::State => return Err(needs()),
         })
-    }
-}
-
-fn kind(f: &str) -> &'static str {
-    match f {
-        "count" => "count",
-        "sum" => "sum",
-        "min" => "min",
-        _ => "max",
     }
 }
 

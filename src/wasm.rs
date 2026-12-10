@@ -648,6 +648,7 @@ impl Loaded {
     pub fn asked_by(&self, asker: Arc<dyn Asks>) -> Loaded { Loaded { given: Given { asker: Some(asker), ..self.given.clone() }, ..self.clone() } }
 
     /// The hosts its calls' requests reach (`granted`).
+    #[cfg(test)]
     pub fn network(&self) -> &[String] { &self.given.network }
 
     /// This part, its calls reading the settings a session `set` (by their own names, `SET` having taken each) over their

@@ -252,7 +252,7 @@ fn allowed<T>(_: &App, req: &Request<T>, need: Role) -> Result<Role, Status> {
     }
 }
 
-/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who`); or a name and
+/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who_at`); or a name and
 /// password (`Basic`: what ADBC's and pyarrow's handshakes send), a token as the password whatever the name. Signed in as
 /// every door signs in (`signin::Attempt`: the lock, the count, 400 ms, the audit). With nothing sent, or on a node
 /// nothing locks, nothing is refused: anyone is the open node's admin, else no one (`Gate` refuses what needs a sign-in).

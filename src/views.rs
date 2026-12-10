@@ -567,7 +567,7 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<(St
 /// (`rerun::Newest::query`), by `sequence_by`, else by the commit that changed each (`rerun::with_changed`; a query that
 /// can't say it, or its tables can't, ranks none: each of its keys has one row). What it then keeps is chosen as for any
 /// query: by key, its newest rows kept from the change while rows are only added (`top.rs`), or whole.
-async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
+pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
     let planned = crate::sys::planned(sql)?;
     let ctx = session_for(lake, &planned, "", None, scope).await?;
     let columns: Vec<String> = crate::engine::sql(&ctx, &planned).await?.schema().fields().iter().map(|f| f.name().clone()).collect();
@@ -3229,16 +3229,14 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
             [Expr::Literal(v, _)] => !v.is_null(),
             _ => false,
         };
-        let mut m = match a.func.name() {
-            "count" if rows => "count", // (added up like a sum; a group whose count is 0 is gone: a change emptied it)
-            "count" => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
-            "sum" => "sum",
-            "min" => "min",
-            "max" => "max",
-            crate::finish::MOMENTS => crate::finish::MOMENTS, // (a variance's: `finish.rs`)
-            crate::fvar::MEAN_PARTS => crate::fvar::MEAN_PARTS, // (an average's and a variance's: the query's own state)
-            crate::fvar::VAR_PARTS => crate::fvar::VAR_PARTS,
-            other => bail!("{other}() can't be combined from partial results here: a view keeps count, sum, avg, min, max, stddev, variance, bool_and and bool_or, grouped by plain expressions"),
+        // (its column as the change rules' table keeps it: an average or a variance is a split's, `finish::split`, whose
+        // partial query keeps its states, each merged under its own name)
+        let rules = crate::rules_of_change::ChangeRules::get();
+        let mut m = match rules.aggregate(a.func.name()).map(|r| (r.names[0], r.kept)) {
+            Some((_, crate::rules_of_change::Partial::Merged("count"))) if !rows => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
+            Some((_, crate::rules_of_change::Partial::Merged(kind))) => kind, // (count(*) added up like a sum; a group whose count is 0 is gone: a change emptied it)
+            Some((state, crate::rules_of_change::Partial::State)) => state,
+            _ => bail!("{}() can't be combined from partial results here: a view keeps {}, grouped by plain expressions", a.func.name(), rules.kept()),
         };
         if let Some((source, up)) = up {
             let of = match &a.params.args[..] {
@@ -3265,8 +3263,6 @@ fn of_keys(e: &Expr, m: &TableMeta) -> bool {
     e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
 }
 
-/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
-/// limit and filter nodes (aggregates inside joined tables don't count).
 /// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
 /// FILTER, which can leave a group with rows and no value: taken back to 0, its sum would read 0 for SQL's NULL.
 fn null_sums(plan: &LogicalPlan) -> bool {
@@ -3312,7 +3308,9 @@ async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan.clone().transform_up(read)?.data)
 }
 
-fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
+/// limit and filter nodes (aggregates inside joined tables don't count).
+pub(crate) fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     match plan {
         LogicalPlan::Aggregate(_) => Some(plan),
         LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Filter(_) => top_aggregate(plan.inputs()[0]),
