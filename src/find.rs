@@ -67,6 +67,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope,
         false => session_for(lake, &views, scope).await,
     };
     let state = session.as_ref().map(|s| s.state()); // (one copy of its state for every view: each is a clone of all of it)
+    crate::query::mark("parts' views' session");
     for o in objects {
         let Some(l) = lakes.get(&o.lake) else { continue };
         let partial = match matches!(o.kind, "table" | "view" | "materialized view" | "external table") {
@@ -648,12 +649,15 @@ fn quote_ident(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 
 /// `pondra.objects` and, when `parts` (a query names it), `pondra.parts`, as batches of `all`'s rows.
 pub async fn batches(lake: &Lake, all: &[Object], (parts, tags): (bool, bool), scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
+    crate::query::mark("objects listed");
     let mut out = vec![("objects", objects_batch(all)?)];
     if parts || tags {
         // (a column's tags are shown where the column is, `partial_columns`; its views planned only for `pondra.parts`)
         let rows = looked(lake, all, scope, parts).await?;
+        crate::query::mark("parts found");
         if parts {
             out.push(("parts", parts_batch(&rows)?));
+            crate::query::mark("parts' batch");
         }
         if tags {
             let taken = crate::column_lineage::inherited(lake).await?; // (the tags columns take from their values' columns: Q3)
