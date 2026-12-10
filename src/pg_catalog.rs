@@ -2035,8 +2035,16 @@ SELECT DISTINCT *, basetype::regtype::text AS basetype_name, elemtype::regtype::
 FROM tree ORDER BY depth DESC";
 
 /// The query Pondra answers in place of a driver's own catalog query that DataFusion can't plan as written (`ASYNCPG_TYPES`),
-/// known by its words: the same columns, read the lake's way.
-pub(crate) fn driver_query(sql: &str) -> Option<&'static str> { (sql.contains("typeinfo_tree") && sql.contains("attrtypoids")).then_some(ASYNCPG_TYPES) }
+/// known by its words: the same columns, read the lake's way, over the same list of oids: `$1` where the statement is
+/// described, the value bound in its place where it runs (`pg::bind` writes it into the driver's text first).
+pub(crate) fn driver_query(sql: &str) -> Option<String> {
+    if !(sql.contains("typeinfo_tree") && sql.contains("attrtypoids")) {
+        return None;
+    }
+    let at = sql.find("any(")? + "any(".len();
+    let list = &sql[at..at + sql[at..].find("::oid[])")?];
+    Some(ASYNCPG_TYPES.replace("$1", list.trim()))
+}
 
 /// `sql` with what only Postgres says said so DataFusion takes it: catalog tables by their
 /// schema, `OPERATOR(pg_catalog.~)` as `~`, `::regclass` and its kin as functions, `COLLATE`

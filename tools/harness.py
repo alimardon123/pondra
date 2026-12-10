@@ -23450,8 +23450,8 @@ def enums():
         cur = conn.execute("SELECT c, c::text AS t, id FROM paint")
         sent = [[d.type_code for d in cur.description], cur.fetchall(), conn.execute("SELECT oid FROM pg_type WHERE typname = 'shade'").fetchone()[0]]
         from psycopg.types.enum import EnumInfo
-        info = EnumInfo.fetch(conn, "shade")
-        sent.append(info and (info.oid, info.labels))
+        found = EnumInfo.fetch(conn, "shade")
+        sent.append(found and (found.oid, found.labels))
         ty = conn.execute("SELECT typtype, typcategory, typlen, typbyval, typinput, typreceive, typarray <> 0 FROM pg_type WHERE typname = 'shade'").fetchall()
         lab = conn.execute("SELECT e.enumsortorder, e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'shade' ORDER BY e.enumsortorder").fetchall()
         col = conn.execute("SELECT format_type(a.atttypid, a.atttypmod), a.atttypid = (SELECT oid FROM pg_type WHERE typname = 'shade') FROM pg_attribute a WHERE a.attrelid = 'paint'::regclass AND a.attname = 'c'").fetchall()

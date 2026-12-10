@@ -1193,7 +1193,8 @@ fn pg_said<'a>(sql: &'a str, user: &str, schema: impl FnOnce() -> String) -> (st
     let (mut said, rewritten) = match crate::pg_catalog::wanted(sql) {
         true => {
             // (a driver's own catalog query Pondra answers in its own words: asyncpg's type lookup)
-            let r = crate::pg_catalog::rewrite(crate::pg_catalog::driver_query(sql).unwrap_or(sql), user, &schema());
+            let driver = crate::pg_catalog::driver_query(sql);
+            let r = crate::pg_catalog::rewrite(driver.as_deref().unwrap_or(sql), user, &schema());
             let changed = r != sql;
             (Cow::Owned(r), changed)
         }
@@ -3031,6 +3032,9 @@ mod tests {
         let mut sent = vec![Type::TEXT]; // (its parameter goes as oid[], whose codec asyncpg has without a lookup of its own)
         cast_types(&types, &mut sent);
         assert_eq!(sent, [Type::OID_ARRAY]);
+        let lookup = "WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any([23, 25]::oid[])";
+        let (bound, _) = said(lookup); // (as it runs: the list bound in its parameter's place is the answer's)
+        assert!(bound.contains("CAST([23, 25] AS INT UNSIGNED[])") && !bound.contains("$1"), "{bound}");
     }
 
     /// Where each of a query's statements stands in it (`stands`), so a spot in one is said in the query as Postgres's
