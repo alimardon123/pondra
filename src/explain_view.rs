@@ -311,6 +311,12 @@ mod tests {
         let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
         assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
         assert!(get(&ranked, "node").iter().any(|n| n.starts_with("limit: first rows, ")) && get(&ranked, "node").iter().any(|n| n.starts_with("sort: first rows, ")), "{ranked:?}");
+        // (a join's nodes, each side under it: its source's scan and the other table's)
+        crate::write::create_table(&lake, "regions", r#"{"columns": [["region", "Utf8"], ["team", "Utf8"]]}"#).await?;
+        let joined = said("CREATE MATERIALIZED VIEW teams AS SELECT r.team, max(o.amount) AS most FROM orders o JOIN regions r ON o.region = r.region GROUP BY r.team", false).await?;
+        let row = "row by row; per changed row, that row alone";
+        assert_eq!(get(&joined, "node"), [format!("projection: {row}"), "aggregate: adds up; per changed row, one merge into its group's row".into(), "inner join: the join rule; per changed row, the other side's rows it matches".into(),
+            format!("alias: {row}"), format!("scan of its source: {row}"), format!("alias: {row}"), format!("scan of another table: {row}")], "{joined:?}");
         let checked = said("CREATE MATERIALIZED VIEW good (CHECK (amount > 0) ON VIOLATION DROP ROW, CHECK (id < 100)) AS SELECT * FROM orders", true).await?;
         assert_eq!(get(&checked, "check"), ["good_amount_check CHECK (amount > 0) ON VIOLATION DROP ROW: drops 0 of the rows there are now", "good_id_check CHECK (id < 100): no row there is now breaks it"], "{checked:?}");
         assert_eq!(get(&checked, "rows"), ["0 from the rows there are now"]);
