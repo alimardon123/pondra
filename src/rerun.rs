@@ -1063,7 +1063,7 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         let how = crate::runs::Started { by: Some(by), ..crate::runs::Started::of("view.rerun") };
         let (app, seq) = (app.clone(), seq.clone());
         lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
-            let r = crate::runs::recorded(&app, how, &name, &producer(&job), crate::views::bounded(run(&app, &seq, &name, &v, &turn))).await;
+            let r = crate::runs::recorded_why(&app, how, &name, &producer(&job), crate::views::bounded(run(&app, &seq, &name, &v, &turn))).await;
             turn.ended(&r);
         });
     }
@@ -1317,7 +1317,7 @@ pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64
 /// to a member of the cluster when one takes it (`views::placed`): the member works out what comes
 /// out different (`worked`), and only its commit is here (`commit_away`), so a busy view's reads and
 /// sorts leave the leader, which takes every write. Else it runs here once a slot is free (`here`).
-async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: &View, turn: &Turn) -> Result<crate::runs::Did> {
+async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: &View, turn: &Turn) -> Result<(crate::runs::Did, Option<String>)> {
     let lake = &app.lake;
     let r = v.rerun.as_ref().context("not run again")?;
     let job = crate::views::job_id(view, v);
@@ -1330,7 +1330,7 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
             turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
             return match ran.changed {
                 Some(c) => commit_away(lake, seq, &app.lock, view, job, r, done, now, c, &turn.waited).await,
-                None => Ok(crate::runs::Did::Nothing), // (nothing it reads changed there: no commit)
+                None => Ok((crate::runs::Did::Nothing, None)), // (nothing it reads changed there: no commit)
             };
         }
     }
@@ -1560,13 +1560,16 @@ pub struct Changed {
     pub rows: usize,
     old: String,
     new: String,
+    /// The pick's words (`to_run`) for the run this change is of (a member from before sends none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl Changed {
-    fn of(seen: u64, (old, new): (RecordBatch, RecordBatch)) -> Result<Changed> {
+    fn of(seen: u64, (old, new): (RecordBatch, RecordBatch), why: Option<String>) -> Result<Changed> {
         use base64::Engine;
         let code = |b: RecordBatch| -> Result<String> { Ok(base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[b])?)) };
-        Ok(Changed { seen, rows: old.num_rows() + new.num_rows(), old: code(old)?, new: code(new)? })
+        Ok(Changed { seen, rows: old.num_rows() + new.num_rows(), old: code(old)?, new: code(new)?, why })
     }
 
     fn parts(self) -> Result<(u64, RecordBatch, RecordBatch)> {
@@ -1594,7 +1597,7 @@ pub(crate) async fn worked(lake: &Lake, view: &str, v: &View, done: Option<u64>,
     tr(&why);
     let (scanned, none) = as_scan(&work).await?;
     let (_, seen, _, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
-    Ok(Some(Changed::of(seen, changed)?))
+    Ok(Some(Changed::of(seen, changed, Some(why))?))
 }
 
 /// The leader's part of a run a member worked out (`worked`): under the lake's lock, committed when
@@ -1602,11 +1605,12 @@ pub(crate) async fn worked(lake: &Lake, view: &str, v: &View, done: Option<u64>,
 /// commit has changed its table since `seen`, and its columns are the same). Else the run fails, and
 /// is tried again at its next turn (only another run of its own moves those rows: a leader's before
 /// this one, after a failover).
-async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, job: &str, r: &Rerun, done: Option<u64>, now: u64, c: Changed, waited: &std::sync::atomic::AtomicU64) -> Result<crate::runs::Did> {
+async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, job: &str, r: &Rerun, done: Option<u64>, now: u64, c: Changed, waited: &std::sync::atomic::AtomicU64) -> Result<(crate::runs::Did, Option<String>)> {
+    let why = c.why.clone();
     let (seen, old, new) = c.parts()?;
     let _guard = waiting(waited, lock.lock()).await;
     if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
-        return Ok(crate::runs::Did::Nothing);
+        return Ok((crate::runs::Did::Nothing, why));
     }
     let meta: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
     crate::change::companion(lake, view, &meta).await?; // (its `$deleted`, which every run names)
@@ -1614,7 +1618,7 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let (olds, news) = diff(&meta, &r.keys, &[], &[])?; // (the shapes its change has, by its columns now)
     let shaped = old.schema().fields() == olds.schema().fields() && new.schema().fields() == news.schema().fields();
     ensure!(shaped && !moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?, "materialized view {view}: its rows moved while a member worked out its run; the next run works them out again");
-    commit(lake, seq, view, job, &meta, old, new, done, now, waited).await
+    Ok((commit(lake, seq, view, job, &meta, old, new, done, now, waited).await?, why))
 }
 
 /// A run's change (`diff`) committed as of `now`, following its last run's `done`: its old rows out
@@ -1654,7 +1658,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
 }
 
 /// A run here (`run`).
-async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, turn: &Turn) -> Result<crate::runs::Did> {
+async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, turn: &Turn) -> Result<(crate::runs::Did, Option<String>)> {
     let (due, waited) = (turn.due, &turn.waited);
     let r = v.rerun.as_ref().context("not run again")?;
     // (each step's time since the run began, to stderr: where a slow view's runs go)
@@ -1670,7 +1674,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
     let mut fresh = done.is_some_and(|d| d >= now); // (nothing committed since its last run)
     if fresh && !due {
-        return Ok(crate::runs::Did::Nothing);
+        return Ok((crate::runs::Did::Nothing, None));
     }
     if let Some(vs) = &r.versions {
         // (each key's versions come from the commits since its last run, one by one: a timed run with none does nothing)
@@ -1681,9 +1685,9 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
                 did = moved;
             }
         }
-        return Ok(did);
+        return Ok((did, None));
     }
-    let Some((work, why)) = to_run(lake, view, v, r, done, now, fresh, due).await? else { return Ok(crate::runs::Did::Nothing) };
+    let Some((work, why)) = to_run(lake, view, v, r, done, now, fresh, due).await? else { return Ok((crate::runs::Did::Nothing, None)) };
     let rows = |bs: &[RecordBatch]| bs.iter().map(|b| b.num_rows()).sum::<usize>();
     let what = match &work {
         Work::Every => "every group".to_string(),
@@ -1703,7 +1707,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         let guard = waiting(waited, lock.lock()).await;
         tr("locked");
         if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
-            return Ok(crate::runs::Did::Nothing);
+            return Ok((crate::runs::Did::Nothing, Some(why.clone())));
         }
         let meta: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
         crate::change::companion(lake, view, &meta).await?; // (its `$deleted`, which every run names)
@@ -1720,7 +1724,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         };
         if fresh {
             if old.num_rows() == 0 && new.num_rows() == 0 {
-                return Ok(crate::runs::Did::Nothing); // (a timed run, nothing new here, and the same answer: nothing to say)
+                return Ok((crate::runs::Did::Nothing, Some(why.clone()))); // (a timed run, nothing new here, and the same answer: nothing to say)
             }
             // (its answer moved with time alone: a commit of its own to be as of, and again)
             drop(guard);
@@ -1731,7 +1735,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         tr("appends");
         let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, old, new, done, now, waited).await?;
         tr("committed");
-        return Ok(did);
+        return Ok((did, Some(why)));
     }
 }
 

@@ -101,13 +101,14 @@ struct Line {
     started_by: Option<String>,
     attempt: Option<u32>,
     parent: Option<String>,
+    why: Option<String>,
 }
 
 /// What a run is, beside its routine and caller (the run log's columns since step 11 J4): its `kind` (`call`: a procedure,
 /// a DO block or a file's run; `task`: a task's tick; `view.fill`: a view's filling), what started it (`by`: `asked`,
 /// `tick {ms}`, `after {run ids}`, `commit {n}`), its try (`attempt`, from 1: a task's retries) and the run of its graph
-/// it is part of (`parent`: the first task's run). P6's room: `step`, `place`, `why` and `peak_memory` are written empty
-/// until pipelines, places (C1), a view run's pick (G1d) and its peak (J9) fill them.
+/// it is part of (`parent`: the first task's run), and why a view run went its way (`why`, G1d: its pick). P6's room:
+/// `step`, `place` and `peak_memory` are written empty until pipelines, places (C1) and its peak (J9) fill them.
 #[derive(Clone)]
 pub(crate) struct Started {
     pub(crate) kind: &'static str,
@@ -150,10 +151,11 @@ impl Did {
 /// says: `ok` with what it did, or `failed` with its error; none for one that found nothing to do, so a kind looked at every
 /// 500 ms writes no row for a look with nothing in it. A failure is written as it ends; an ok run that a commit started folds
 /// into its job's row for the minute (`Fold`). `routine`: the object it ran for; `job`: its producer.
-pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64, out: &Result<Did>) {
+pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64, out: &Result<Did>, why: Option<&str>) {
     let foldable = how.by.as_deref().is_some_and(|by| by.starts_with("commit "));
     let mut line = Line::new(app, routine, how.kind.to_string(), Some(job), "{}".into(), None, how);
     (line.started, line.ended) = (began, Some(now_ms()));
+    line.why = why.map(String::from);
     match out {
         Ok(Did::Nothing) => {}
         Ok(did) => {
@@ -176,9 +178,17 @@ pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64,
 
 /// A job kind's run (`ran`) as `run` ends, its row written as it ends; how it went stays its caller's.
 pub(crate) async fn recorded(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<Did>>) -> Result<()> {
+    recorded_why(app, how, routine, job, async { run.await.map(|d| (d, None)) }).await
+}
+
+/// `recorded`, for a kind whose run says why it went its way (view.rerun: `rerun::to_run`'s pick), written as its row's `why`.
+pub(crate) async fn recorded_why(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<(Did, Option<String>)>>) -> Result<()> {
     let began = now_ms();
-    let out = run.await;
-    ran(app, how, routine, job, began, &out);
+    let (out, why) = match run.await {
+        Ok((did, why)) => (Ok(did), why),
+        Err(e) => (Err(e), None),
+    };
+    ran(app, how, routine, job, began, &out, why.as_deref());
     out.map(|_| ())
 }
 
@@ -187,7 +197,7 @@ impl Line {
     fn new(app: &App, routine: &str, caller: String, job: Option<&str>, args: String, id: Option<String>, how: Started) -> Line {
         Line { id: id.unwrap_or_else(new_id), routine: routine.into(), caller, node: app.members.me().to_string(), job: job.map(String::from),
                args: cut(args), started: now_ms(), ended: None, status: "running", notices: None, error: None,
-               kind: Some(how.kind.to_string()), started_by: how.by, attempt: how.attempt, parent: how.parent }
+               kind: Some(how.kind.to_string()), started_by: how.by, attempt: how.attempt, parent: how.parent, why: None }
     }
 }
 
@@ -354,6 +364,7 @@ impl Fold {
         };
         self.line.ended = self.line.ended.max(line.ended);
         self.last_by = line.started_by;
+        if line.why.is_some() { self.line.why = line.why; } // (a folded minute keeps its last run's why)
     }
 
     /// The fold's row: `ok`, its notices, and (for more than one run) the commits it was over, `commits {first}..{last}`.
@@ -535,12 +546,12 @@ async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut 
         text(&|l| l.error.clone()),
         Arc::new(datafusion::arrow::array::BooleanArray::from(vec![None; lines.len()])) as ArrayRef,
         text(&|l| l.kind.clone()),
-        text(&|_| None), // step (P6), place (C1), why (G1d), peak_memory (J9): room
+        text(&|_| None), // step (P6), place (C1), peak_memory (J9): room
         int(&|l| l.attempt.map(i64::from)),
         text(&|l| l.parent.clone()),
         text(&|l| l.started_by.clone()),
         text(&|_| None),
-        text(&|_| None),
+        text(&|l| l.why.clone()),
         int(&|_| None),
     ];
     let batch = RecordBatch::try_new(schema, columns)?;
@@ -647,7 +658,7 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
                 log(app, Line { id: id.value(r).into(), routine: routine.value(r).into(), caller: caller.value(r).into(), node: by.into(), job: job.is_valid(r).then(|| job.value(r).into()),
                     args: args.value(r).into(), started: at, ended: Some(now_ms()), status: "stopped", notices: None, error: Some(why),
                     kind: kind.is_valid(r).then(|| kind.value(r).into()), started_by: started_by.is_valid(r).then(|| started_by.value(r).into()),
-                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()) }, None);
+                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()), why: None }, None);
             }
         }
     }
@@ -1615,11 +1626,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folded_minute_keeps_its_last_runs_why() {
+        let run = |at: u64, why: Option<&str>| Line {
+            id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
+            started: at, ended: Some(at + 5), status: "ok", notices: None, error: None, kind: Some("view.rerun".into()),
+            started_by: Some("commit 1".into()), attempt: None, parent: None, why: why.map(String::from),
+        };
+        let mut fold = Fold::new(run(120_000, Some("first")), Did::Ran);
+        fold.add(run(120_100, Some("last")), Did::Ran);
+        assert_eq!(fold.close().why.as_deref(), Some("last"), "the fold's row says its last run's why");
+        let mut fold = Fold::new(run(120_000, Some("first")), Did::Ran);
+        fold.add(run(120_100, None), Did::Ran);
+        assert_eq!(fold.close().why.as_deref(), Some("first"), "a run with no why keeps the one before");
+    }
+
+    #[test]
     fn the_fold_of_a_minute_closes_once_past_it() {
         let run = |at: u64, by: &str| Line {
             id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
             started: at, ended: Some(at + 5), status: "ok", notices: None, error: None, kind: Some("view.rerun".into()),
-            started_by: Some(by.into()), attempt: None, parent: None,
+            started_by: Some(by.into()), attempt: None, parent: None, why: None,
         };
         let (mut folds, mut lines, mut dones) = (HashMap::new(), vec![], vec![]);
         let base = 120_000; // (the minute from 120 s to 180 s)
