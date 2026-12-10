@@ -356,7 +356,7 @@ impl App {
             let took = here.elapsed(); // (an answer handed in pieces: its time includes the client's reading, so it says nothing)
             if self.members.nodes().len() > 1 && crate::query::handed().is_none() {
                 let bytes = match took >= Duration::from_millis(20) {
-                    true => crate::spmd::reads_sql(&self.lake, query, scope).await.unwrap_or(0),
+                    true => crate::spmd::reads_sql(&self.lake, query, parse.get(), scope).await.unwrap_or(0),
                     false => 0,
                 };
                 crate::guard::ran_here(&self.lake, query, bytes, took);

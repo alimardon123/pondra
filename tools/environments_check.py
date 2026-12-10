@@ -334,7 +334,7 @@ def environments_check(bin, work, port, root):
     dev = Node(bin, dev_dir, port + 1, work, "--retain-secs", "1", env=env).start()  # (nothing of prod's files in its memory)
     checks["while prod merges, purges, drops and lets its past go, dev's files stay: dev answers as before after a restart"] = \
         same("dev's sales.orders after a restart", rows(dev, every), dev_rows) \
-        and same("dev's k after a restart", rows(dev, keyed), before_k + [(rows(dev, "SELECT _row_id FROM k WHERE id = 4")[0][0], 4, "dev")])
+        and same("dev's k after a restart", rows(dev, keyed), sorted(before_k + [(rows(dev, "SELECT _row_id FROM k WHERE id = 4")[0][0], 4, "dev")], key=lambda r: r[1]))  # (by id, as `keyed` orders: prod's task may have run before the branch, its row 99 after dev's 4)
 
     # REFRESH: a table and what follows it, as prod has it now (its log tail too); dev's own rows of
     # it go; what dev writes after is newer (an upsert wins, row ids stay unique).

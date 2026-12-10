@@ -10,7 +10,7 @@ import { btn, moreBtn } from './files.js';
 await moreStyle();
 
 const ICON = { table: 'table', view: 'view', 'materialized view': 'matview', files: 'files' };
-const CAST = /^(BIGINT|INT|SMALLINT|TINYINT|DOUBLE|REAL|DECIMAL.*|DATE|TIMESTAMP|TIMESTAMPTZ|TIME|BOOLEAN)$/;
+const CAST = /^(bigint|int|integer|smallint|tinyint|double( precision)?|real|decimal.*|numeric.*|date|timestamp.*|timestamptz|time.*|boolean)$/i; // (a one name, or an older node's word)
 /** A value as SQL writes it into its column: text cast to the column's type, so the node reads it as typed. */
 const lit = (v, c) => { if (v == null) return 'NULL'; const t = sqlType(c.type), s = quote(typeof v === 'object' ? JSON.stringify(v) : String(v)); return CAST.test(t) ? `CAST(${s} AS ${t})` : s; };
 /** What a column of a kind takes (what can't be is refused before anything is sent). */

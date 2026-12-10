@@ -1433,7 +1433,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
     let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false, for_table: None };
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
-    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None, replaces: false };
+    let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None };
     let mut pending = vec![];
     // (a keyed table's change hands its views the rows it replaces only once views that take them back follow it, `taken_back`)
     if old.is_some() && (meta.key.is_empty() || meta.taken_back) {
@@ -1444,7 +1444,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
             companion(lake, &view, &vmeta).await?; // (its rows of the old ones go there: `views::derive`)
         }
     }
-    let mut taken = None; // (a keyed table's old rows: `Append::followed`, once its rows have their ids)
+    let mut taken = None; // (a keyed table that views kept from each change follow: the rows its change found, for `Append::followed`)
     if meta.key.is_empty() {
         pending.push(append(table, new.unwrap_or_else(|| RecordBatch::new_empty(ids)), src(""))); // (empty: its producer's seq still advances)
         if let Some(old) = old {
@@ -1455,7 +1455,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         let (old, new) = (old.as_ref().map_or(none, std::slice::from_ref), new.as_ref().map_or(none, std::slice::from_ref));
         if let Some(batch) = upserts(meta, old, new)? {
             pending.push(append(table, batch, src("")));
-            taken = old.first().filter(|_| meta.taken_back).map(|o| as_deleted(o)).transpose()?;
+            taken = meta.taken_back.then(|| old.first().cloned());
         }
     }
     for a in pending.iter_mut().filter(|a| a.batch.num_rows() > 0) {
@@ -1468,9 +1468,10 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         a.batch = sys::stamp(&a.batch, first)?;
     }
     // (the rows a keyed table's change replaces or deletes, which its upserts don't keep: the views that follow it take them
-    // back as an append table's `$deleted` rows, its delete markers no rows of theirs)
+    // back as an append table's `$deleted` rows, and take the rows the table keeps of its own, its delete markers none)
     if let (Some(old), Some(a)) = (taken, pending.first_mut()) {
-        a.followed = Some(vec![(table.to_string(), unmarked(&a.batch)?), (sys::deleted(table), old)]);
+        let (kept, back) = kept_and_replaced(meta, &a.batch, old.as_ref())?;
+        a.followed = Some(std::iter::once(Ok((table.to_string(), kept))).chain(back.map(|b| Ok((sys::deleted(table), as_deleted(&b)?)))).collect::<Result<_>>()?);
     }
     Ok((pending, (replaced, added, inserted)))
 }
@@ -1487,7 +1488,7 @@ pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, pr
         None => {
             let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false, for_table: None };
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also, followed: None, replaces: false });
+            pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also, followed: None });
         }
     }
     Ok(())
@@ -1557,13 +1558,50 @@ fn mark_deleted(b: &RecordBatch) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(b.schema(), cols)?)
 }
 
-/// A keyed table's rows without the ones `mark_deleted` marked (`_deleted` true): what its views take as its new rows, the
-/// marked keys' old rows coming back instead (`log::Append::followed`).
-fn unmarked(b: &RecordBatch) -> Result<RecordBatch> {
-    use datafusion::arrow::array::{Array, AsArray};
-    let Some(marks) = b.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) else { return Ok(b.clone()) };
-    let keep: BooleanArray = (0..marks.len()).map(|i| Some(!(marks.is_valid(i) && marks.value(i)))).collect();
-    Ok(datafusion::arrow::compute::filter_record_batch(b, &keep)?)
+/// What the views that follow a keyed table (`TableMeta::taken_back`) take from its change `batch` (stamped) and the rows it found
+/// (`old`, its keys' rows as the table held them): the batch's rows the table keeps, one per key as `query::latest_sql` reads it
+/// (its last, or by `order`, its greatest order_by, the last among ties), its delete markers none; and the found rows those
+/// replace. A key whose found row is newer by `order` (an event that came late) is in neither: the table keeps that row.
+fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
+    use datafusion::arrow::array::{make_comparator, Array, AsArray};
+    use datafusion::arrow::compute::SortOptions;
+    use std::cmp::Ordering;
+    let key = meta.sql_key();
+    let order = meta.order.as_deref().map(|o| meta.name_of(o).to_string());
+    let column = |b: &RecordBatch, c: &str| b.column_by_name(c).cloned().with_context(|| format!("no column {c}"));
+    let texts = crate::txn::key_texts(batch, &key)?;
+    let newer = match &order {
+        Some(o) => {
+            let c = column(batch, o)?;
+            Some(make_comparator(c.as_ref(), c.as_ref(), SortOptions::default())?) // (NULL first: below any value, as max() passes it over)
+        }
+        None => None,
+    };
+    let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(texts.len());
+    for (i, t) in texts.iter().enumerate() {
+        last.entry(t.as_str()).and_modify(|j| if newer.as_ref().is_none_or(|cmp| cmp(i, *j) != Ordering::Less) { *j = i }).or_insert(i);
+    }
+    let mut keep = vec![false; batch.num_rows()];
+    last.values().for_each(|&i| keep[i] = true);
+    let back = match old.filter(|o| o.num_rows() > 0) {
+        Some(o) => {
+            let mut back = vec![true; o.num_rows()];
+            if let Some(ord) = &order {
+                let cmp = make_comparator(column(o, ord)?.as_ref(), column(batch, ord)?.as_ref(), SortOptions::default())?;
+                for (r, t) in crate::txn::key_texts(o, &key)?.iter().enumerate() {
+                    if let Some(&i) = last.get(t.as_str()).filter(|&&i| cmp(r, i) == Ordering::Greater) {
+                        (back[r], keep[i]) = (false, false); // (the found row is newer: the table keeps it, and the views theirs)
+                    }
+                }
+            }
+            Some(datafusion::arrow::compute::filter_record_batch(o, &BooleanArray::from(back))?)
+        }
+        None => None,
+    };
+    if let Some(marks) = batch.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) {
+        keep.iter_mut().enumerate().for_each(|(i, k)| *k &= !(marks.is_valid(i) && marks.value(i)));
+    }
+    Ok((datafusion::arrow::compute::filter_record_batch(batch, &BooleanArray::from(keep))?, back))
 }
 
 fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {

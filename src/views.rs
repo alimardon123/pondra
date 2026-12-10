@@ -572,7 +572,7 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<(St
 /// (`rerun::Newest::query`), by `sequence_by`, else by the commit that changed each (`rerun::with_changed`; a query that
 /// can't say it, or its tables can't, ranks none: each of its keys has one row). What it then keeps is chosen as for any
 /// query: by key, its newest rows kept from the change while rows are only added (`top.rs`), or whole.
-async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
+pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
     let planned = crate::sys::planned(sql)?;
     let ctx = session_for(lake, &planned, "", None, scope).await?;
     let columns: Vec<String> = crate::engine::sql(&ctx, &planned).await?.schema().fields().iter().map(|f| f.name().clone()).collect();
@@ -1140,7 +1140,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     } else {
         Default::default()
     };
-    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&plan); entry };
+    let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&not_null_read(lake, &plan).await?); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `outside::left_out`)
     if !expect.is_empty() {
         // (a whole-table rule's running totals follow a view whose rows only come and go: not one that replaces them)
@@ -2187,6 +2187,17 @@ pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
     let (not, reworked) = follows(lake, table, true, true).await?;
     ensure!(not.is_empty(), "{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "));
     marked(lake, &reworked).await
+}
+
+/// Another engine's change to `table` (`adopt`): refused, naming them, where views kept from each change follow it (a keyed
+/// table's `TableMeta::taken_back`), whose rows its leader looks up by key as they land (`constraints::append`). Its rows aren't,
+/// so the views couldn't take back the rows it replaces (keyed views B3).
+pub async fn not_taken_back(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
+    if !meta.taken_back {
+        return Ok(());
+    }
+    let names: Vec<String> = lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.source == table).map(|(k, v)| v.shown(&k[2..]).to_string()).collect();
+    Err(crate::codes::coded("0A000", format!("{table} is keyed, and views kept from each change follow it ({}): another engine's change to it doesn't reach them, which take back the rows each change replaces. Write its rows through Pondra (INSERT, MERGE, COPY or a loader)", names.join(", "))))
 }
 
 /// An INSERT into `table`, which GROUP BY views join (`TableMeta::looked_up`, M18b): they work the groups it touches out
@@ -3309,8 +3320,6 @@ fn of_keys(e: &Expr, m: &TableMeta) -> bool {
     e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
 }
 
-/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
-/// limit and filter nodes (aggregates inside joined tables don't count).
 /// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
 /// FILTER, which can leave a group with rows and no value: taken back to 0, its sum would read 0 for SQL's NULL.
 fn null_sums(plan: &LogicalPlan) -> bool {
@@ -3322,7 +3331,43 @@ fn null_sums(plan: &LogicalPlan) -> bool {
     })
 }
 
-fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+/// `plan` with each scan's columns that its table declares NOT NULL read as never NULL, and every node above worked out again
+/// (an outer join's NULL side may still be): a table's provider says each column may be NULL, NOT NULL being the catalog's
+/// rule, checked as rows are written. For what the plan's nodes may give (`null_sums`), never to run it. A scan of no table
+/// of this lake is left as it is.
+async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    let mut names = std::collections::BTreeSet::new();
+    plan.apply(|p| {
+        if let LogicalPlan::TableScan(s) = p {
+            names.insert(s.table_name.to_string());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let mut held: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new(); // (each table's NOT NULL columns, by SQL name)
+    for name in names {
+        if let Some(m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? {
+            let not_null = m.sql_columns().into_iter().map(|(c, _)| c).filter(|c| m.stored(c).and_then(|s| m.col(s)).is_some_and(|col| col.not_null)).collect();
+            held.insert(name, not_null);
+        }
+    }
+    let read = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
+        match p {
+            LogicalPlan::TableScan(mut s) => {
+                let Some(not_null) = held.get(&s.table_name.to_string()).filter(|n| !n.is_empty()) else { return Ok(Transformed::no(LogicalPlan::TableScan(s))) };
+                let fields = s.projected_schema.iter().map(|(q, f)| (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(f.is_nullable() && !not_null.contains(f.name()))))).collect();
+                s.projected_schema = Arc::new(datafusion::common::DFSchema::new_with_metadata(fields, s.projected_schema.metadata().clone())?);
+                Ok(Transformed::yes(LogicalPlan::TableScan(s)))
+            }
+            p => Ok(Transformed::yes(p.recompute_schema()?)), // (a node above a scan read so: its schema worked out again)
+        }
+    };
+    Ok(plan.clone().transform_up(read)?.data)
+}
+
+/// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
+/// limit and filter nodes (aggregates inside joined tables don't count).
+pub(crate) fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     match plan {
         LogicalPlan::Aggregate(_) => Some(plan),
         LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Filter(_) => top_aggregate(plan.inputs()[0]),

@@ -139,7 +139,7 @@ pub struct Listed {
 }
 
 /// A listed column's type as SQL names it, for whoever writes SQL from the listing: as `SHOW CREATE` writes it
-/// (`types::shown`), so it reads back in a `CREATE TABLE` or a `CAST`: `BIGINT`, `VARCHAR(3)`, `DECIMAL(10, 2)`, `UUID`, an
+/// (`types::shown`), so it reads back in a `CREATE TABLE` or a `CAST`: `bigint`, `varchar(3)`, `numeric(10,2)`, `uuid`, an
 /// enum's type. `t`, the recorded type, for a column the table doesn't name (a system column).
 pub fn column_sql_type(m: &TableMeta, column: &str, t: &str) -> String { m.col(column).map_or_else(|| crate::objects::sql_type(t), crate::types::shown) }
 
@@ -2956,7 +2956,7 @@ fn not_held(column: &str, t: &str) -> String {
     if t == "uuid" {
         return format!("{column} can't become a uuid: a column is a uuid only from when it is made, since the rows there were never checked as uuids (a new UUID column can take them: UPDATE … SET new = {column}::uuid)");
     }
-    let shown = t.to_uppercase();
+    let shown = t.to_lowercase();
     format!("{column} can't become {shown}: a column is {shown} only from when it is made, since the rows there were never checked as {shown} (a new {shown} column can take them: UPDATE … SET new = {column}::{t})")
 }
 
@@ -3122,10 +3122,10 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                     (Some(k), Some(n)) if n == k => return Ok(None),
                     (Some(k), Some(n)) if n > k => {}
                     (Some(k), _) => return Err(crate::codes::coded("42804", format!("{column} is VARCHAR({k}): its length only grows, since its rows may be {k} characters long (VARCHAR({k}) or more, or TEXT)"))),
-                    (None, _) => return Err(crate::codes::coded("42804", format!("{column} can't take a length: a column's length holds only from when it is made, since the rows there were never checked against one (a new {} column can take them: UPDATE … SET new = {column})", wanted.to_uppercase()))),
+                    (None, _) => return Err(crate::codes::coded("42804", format!("{column} can't take a length: a column's length holds only from when it is made, since the rows there were never checked against one (a new {} column can take them: UPDATE … SET new = {column})", wanted.to_lowercase()))),
                 }
                 m.hold_column(&stored, Some(wanted.clone()));
-                j!({"column": column, "type": wanted.to_uppercase()})
+                j!({"column": column, "type": wanted.to_lowercase()})
             } else {
                 if old == new && (held.is_some() || m.col(&stored).is_some_and(|c| c.labels.is_some())) {
                     // (a uuid, a length or an enum is text held a way: as text, every row reads as it did, as Postgres casts them)
@@ -3135,7 +3135,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 }
                 if !(old == new || widens(&old, &new)) {
                     // (a type of the types section by its own name, a FILE's not its struct: `column_types`)
-                    let shown = held.as_deref().filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| old.to_string(), str::to_uppercase);
+                    let shown = held.as_deref().filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| crate::type_names::name(&old), str::to_lowercase);
                     return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, FLOAT to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
                 }
                 ensure!(old == new || !partition.contains(&stored), "{column} is {name}'s partition_by column: its type stays");
