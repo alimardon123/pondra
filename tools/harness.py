@@ -4264,8 +4264,8 @@ def refreshed():
     q("CREATE TASK moves_yearly SCHEDULE 'cron 0 0 2 1 * UTC' AS INSERT INTO loaded VALUES (2)")  # (another schedule: a view can't follow both)
     q("CREATE MATERIALIZED VIEW after_load WITH (refresh = 'full') AFTER load_more AS SELECT count(*) AS n FROM loaded")
     q("CREATE MATERIALIZED VIEW at_minute WITH (refresh = 'full') SCHEDULE 'cron * * * * * UTC' AS SELECT count(*) AS n FROM loaded")
-    if 60 - time.time() % 60 < 12:
-        time.sleep(60 - time.time() % 60 + 1)  # (a minute's tick isn't to fall between the write and the reads that it moved neither)
+    if not 6 <= time.time() % 60 <= 48:
+        time.sleep((66 - time.time() % 60) % 60)  # (no minute's tick, nor a late run of the last one, between the write and the reads that it moved neither)
     q("INSERT INTO loaded VALUES (1), (1)")
     time.sleep(3)
     moved = [q("SELECT n FROM after_load"), q("SELECT n FROM at_minute")]  # (still: a commit alone moves neither)
