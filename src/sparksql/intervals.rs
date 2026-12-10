@@ -9,7 +9,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Inter
 use datafusion::common::{exec_err, internal_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::type_coercion::functions::{fields_with_aggregate_udf, fields_with_udf};
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ColumnarValue, Expr, ReturnFieldArgs, ReversedUDAF, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -331,7 +331,7 @@ impl AggregateUDFImpl for Percentile {
             Some(t) if is_interval(t) => Ok(std::iter::once(INTERVAL).chain(types[1..].iter().map(|_| DataType::Float64)).collect()),
             _ => {
                 let fields = types.iter().map(|t| Arc::new(Field::new("", t.clone(), true))).collect::<Vec<FieldRef>>();
-                Ok(fields_with_aggregate_udf(&fields, &self.inner)?.iter().map(|f| f.data_type().clone()).collect())
+                Ok(fields_with_udf(&fields, &self.inner)?.iter().map(|f| f.data_type().clone()).collect())
             }
         }
     }

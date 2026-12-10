@@ -279,8 +279,10 @@ impl Layout {
 
     fn spec(&self) -> Value { spec_of(self.parts()) }
 
+    #[cfg(test)]
     fn avro(&self) -> Vec<Value> { avro_of(self.parts()) }
 
+    #[cfg(test)]
     fn record(&self, part: &str) -> Result<Vec<u8>> { record_of(self.parts(), part) }
 }
 

@@ -139,7 +139,7 @@ type Made<V> = tokio::sync::OnceCell<(V, usize)>;
 /// A step a follower took, kept for the followers that come after it to the same position for as long as this is held:
 /// a follower holds the last it took until it takes the next, or leaves.
 #[derive(Default)]
-pub struct Held(Option<Arc<dyn std::any::Any + Send + Sync>>);
+pub struct Held(#[allow(dead_code)] Option<Arc<dyn std::any::Any + Send + Sync>>); // (never read: held, it keeps the step)
 
 impl<V> Default for Shared<V> {
     fn default() -> Self {
@@ -361,9 +361,9 @@ mod tests {
         let seq = Sequencer::start(lake.clone(), None).await.expect("a sequencer");
         for k in 0..80i64 {
             let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(k * 1000..k * 1000 + 1000)) as ArrayRef)]).expect("a batch");
-            let src = Src { producer: format!("follow-test-{k}"), seq: 1, prev: None, door: false };
+            let src = Src { producer: format!("follow-test-{k}"), seq: 1, prev: None, door: false, for_table: None };
             let (ack, _) = tokio::sync::oneshot::channel();
-            let flush = crate::log::pack(&lake, &[Append { table: "t".into(), src, batch, ack, placed: None, rules: None, also: vec![], followed: None, replaces: false }]).await.expect("packed");
+            let flush = crate::log::pack(&lake, &[Append { table: "t".into(), src, batch, ack, placed: None, rules: None, also: vec![], followed: None }]).await.expect("packed");
             assert!(matches!(seq.submit(flush).await.expect("committed"), Outcome::Acks(_)), "commit {k}");
         }
         let mut stream = Box::pin(steps(lake.clone(), "t".into(), 0, Kind::Rows));
