@@ -1624,6 +1624,64 @@ mod tests {
         .await;
     }
 
+    /// Step 8 R3: `pg_proc` lists the built-ins too, as `information_schema.routines` does: under `pg_catalog`, one row a
+    /// signature, by kind (psql's `\dfS`, a tool's function tree, JDBC's `getFunctions`). Every name DataFusion's own listing
+    /// has; the lake's own once each; the type functions a driver joins a type's `typreceive` on (Npgsql's) once each; and
+    /// `\dfS`'s result and arguments for a built-in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_proc_lists_the_built_ins() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let scope = &node.scope;
+            for sql in ["CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2", "CREATE PROCEDURE noop() AS BEGIN SELECT 1; END"] {
+                let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
+                crate::write::on_node(&app, crate::write::parse(&text).expect("a statement"), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let rows = |b: anyhow::Result<Vec<datafusion::arrow::array::RecordBatch>>| -> Vec<Vec<String>> {
+                let b = b.unwrap_or_else(|e| panic!("{e:#}"));
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap()).collect())).collect()
+            };
+            let (app, rows) = (&app, &rows);
+            let pg = |sql: &'static str| async move { rows(crate::pg_catalog::over_http(&app.lake, sql, scope).await) };
+            let procs = pg("SELECT n.nspname, p.proname, p.prokind, p.proretset, p.provolatile, p.prorettype, p.pronargs, p.proargtypes, p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace").await;
+            let of = |name: &str| procs.iter().filter(|r| r[1] == name).collect::<Vec<_>>();
+            // (none lost: every name DataFusion's own listing has, under pg_catalog)
+            let theirs = rows(async { crate::engine::collect(crate::engine::sql(&crate::query::session_for(&app.lake, "SELECT DISTINCT routine_name FROM information_schema.routines", "", None, scope).await?, "SELECT DISTINCT routine_name FROM information_schema.routines").await?).await }.await);
+            assert!(theirs.len() > 300, "the session's every function: {}", theirs.len());
+            let lost: Vec<&Vec<String>> = theirs.iter().filter(|r| !procs.iter().any(|p| p[0] == "pg_catalog" && p[1] == r[0])).collect();
+            assert!(lost.is_empty(), "names DataFusion lists and pg_proc doesn't: {lost:?}");
+            let oids: std::collections::BTreeSet<&String> = procs.iter().map(|r| &r[8]).collect();
+            assert_eq!(oids.len(), procs.len(), "one oid a row");
+            let mut signatures = std::collections::BTreeMap::new();
+            procs.iter().for_each(|r| signatures.entry([&r[1], &r[2], &r[7]]).or_insert_with(Vec::new).push(r));
+            let twice: Vec<_> = signatures.values().filter(|rows| rows.len() > 1).collect();
+            assert!(twice.is_empty(), "one row a name, kind and argument types, as Postgres keeps one: {twice:?}");
+            eprintln!("PG_PROC abs {:?} upper {:?} sum {:?}", of("abs"), of("upper"), of("sum"));
+            assert!(of("abs").iter().all(|r| r[0] == "pg_catalog" && r[2] == "f"), "{:?}", of("abs"));
+            assert!(!of("sum").is_empty() && of("sum").iter().all(|r| r[2] == "a"), "an aggregate: {:?}", of("sum"));
+            assert!(!of("row_number").is_empty() && of("row_number").iter().all(|r| r[2] == "w"), "a window function: {:?}", of("row_number"));
+            assert!(of("generate_series").iter().any(|r| r[3] == "true" && r[5] == "2249"), "a table function returns a set of records: {:?}", of("generate_series"));
+            assert!(of("upper").iter().any(|r| r[5] == "25" && r[6] == "1" && r[7] == "25" && r[4] == "i"), "upper(text) returns text: {:?}", of("upper"));
+            assert!(of("random").iter().all(|r| r[4] == "v"), "random is volatile: {:?}", of("random"));
+            // (the lake's own, once each: its row, not a built-in's)
+            assert_eq!(of("twice").iter().map(|r| [r[0].as_str(), r[2].as_str(), r[5].as_str()]).collect::<Vec<_>>(), [["public", "f", "20"]]);
+            assert_eq!(of("noop").iter().map(|r| [r[0].as_str(), r[2].as_str()]).collect::<Vec<_>>(), [["public", "p"]]);
+            // (a type's receive function, once: Npgsql joins pg_type to pg_proc on it, `pg::pg_said`)
+            let joined = pg("SELECT count(*) FROM pg_type t LEFT JOIN pg_proc p ON p.proname = t.typreceive").await;
+            assert_eq!(joined, pg("SELECT count(*) FROM pg_type").await, "a type joins one function");
+            // (psql's `\dfS`, as psql 16 asks it)
+            let dfs = pg("SELECT n.nspname as \"Schema\", p.proname as \"Name\", pg_catalog.pg_get_function_result(p.oid) as \"Result data type\", pg_catalog.pg_get_function_arguments(p.oid) as \"Argument data types\", CASE p.prokind WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' WHEN 'p' THEN 'proc' ELSE 'func' END as \"Type\" FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE pg_catalog.pg_function_is_visible(p.oid) ORDER BY 1, 2, 4").await;
+            let shown = |name: &str| dfs.iter().filter(|r| r[1] == name).map(|r| r[2..].join(" | ")).collect::<Vec<_>>();
+            eprintln!("DFS upper {:?} sum {:?} generate_series {:?} twice {:?}", shown("upper"), shown("sum"), shown("generate_series"), shown("twice"));
+            assert!(shown("upper").iter().any(|r| r.starts_with("text | ") && r.ends_with("text | func")), "{:?}", shown("upper"));
+            assert!(shown("sum").iter().all(|r| r.ends_with("| agg")) && !shown("sum").is_empty(), "{:?}", shown("sum"));
+            assert!(shown("generate_series").iter().all(|r| r.starts_with("SETOF record |")), "{:?}", shown("generate_series"));
+            assert_eq!(shown("twice").iter().map(|r| r.to_lowercase()).collect::<Vec<_>>(), ["bigint | x bigint | func"]);
+        })
+        .await;
+    }
+
     /// A caller granted some of a table's columns (L1's check on D2b): `pondra.parts`, `information_schema.columns` (the SQL
     /// door's is the Postgres door's) and SHOW ALL TABLES name those columns alone, placed 1, 2, … among them, and name neither
     /// the column it may not read nor a table it has no grant on.

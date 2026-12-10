@@ -2186,7 +2186,9 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
     // and the matcher plans the DEFINE that reads the match with the session's functions, so it needs every one: a Python
     // one there is refused by name, 0A000, not as unknown)
     let matched = crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open");
-    let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(|t| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema"))));
+    // (and Postgres's `pg_proc`, which lists them too: `pg_catalog::Functions`)
+    let lists = |t: &datafusion::common::TableReference| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema")) || t.table().eq_ignore_ascii_case("pg_proc");
+    let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(lists));
     let wanted = crate::engine::Calls { named: &calls, every };
     for add in crate::registry::get().section::<crate::engine::Functions>().of_mentioned() {
         add(lake, &ctx, &wanted).await?;
