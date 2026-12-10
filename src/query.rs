@@ -2381,7 +2381,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             Some(meta) => named(&ctx, table_view(lake, &ctx, crate::runs::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
             None => crate::runs::no_runs()?,
         };
-        system.register_table("runs".into(), runs)?;
+        system.register_table("runs".into(), crate::runs::visible(lake, &ctx, runs, scope).await?)?;
         if crate::audit::check(&text, scope)? {
             // (a superuser's only: `audit.rs`)
             let audit = match lake.cat.meta(&crate::store::table_key(crate::audit::TABLE)).await? {

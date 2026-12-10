@@ -4249,8 +4249,8 @@ def refreshed():
     asked_now = [held, q("SELECT n FROM hourly")]
     # (a view kept by key's runs that committed are rows of pondra.runs, kind view.rerun, under its job; the REFRESH's says it
     # was asked; the runner's looks at it that found nothing to do wrote none)
-    want_asked = [{"kind": "view.rerun", "job": "rerun:hourly", "status": "ok", "started_by": "asked"}]
-    hourly_asked = until(lambda: q("SELECT kind, job, status, started_by FROM pondra.runs WHERE routine = 'hourly' AND started_by = 'asked'")[:1], want_asked, 10)
+    want_asked = [{"kind": "view.rerun", "status": "ok", "started_by": "asked"}]
+    hourly_asked = until(lambda: q("SELECT kind, status, started_by FROM pondra.runs WHERE routine = 'hourly' AND started_by = 'asked'")[:1], want_asked, 10)
     hourly_all = q("SELECT kind, job FROM pondra.runs WHERE routine = 'hourly'")
     q("CREATE MATERIALIZED VIEW in_commit AS SELECT region, count(*) AS n FROM orders GROUP BY region")
     asked_now.append([_http_post(A.port, s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
@@ -4373,8 +4373,9 @@ def refreshed():
             and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
-        "pondra.runs: a view kept by key's runs, kind view.rerun, under its job (rerun:hourly); the REFRESH's started by asked; none for looks that found nothing to do":
-            hourly_asked == want_asked and 1 <= len(hourly_all) <= 3 and all(r["kind"] == "view.rerun" and r["job"] == "rerun:hourly" for r in hourly_all),
+        "pondra.runs: a view kept by key's runs, kind view.rerun, under its job (rerun: and its id, not its name); the REFRESH's started by asked; none for looks that found nothing to do":
+            hourly_asked == want_asked and 1 <= len(hourly_all) <= 3 and all(r["kind"] == "view.rerun" for r in hourly_all) and len({r["job"] for r in hourly_all}) == 1
+            and hourly_all[0]["job"].startswith("rerun:") and hourly_all[0]["job"] != "rerun:hourly",
         "what follows it takes its rows back": follows,
         # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
         "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
@@ -7156,7 +7157,7 @@ def fills_big():
         "a view filled while DDL ran is its query's rows": thirds == thirds_want,
         "no DDL waited for the filling: the longest took under half of it": len(waits) > 1 and max(waits) < made.get("s", 0) / 2,
         "the filling is a run in pondra.runs, ok, saying the rows and files it wrote": len(run) == 1 and run[0]["caller"] == "fill" and run[0]["status"] == "ok"
-            and run[0]["job"] == "fill:thirds" and str(run[0]["notices"] or "").startswith(f"{want_rows} rows, ") and " files, " in str(run[0]["notices"]),
+            and str(run[0]["job"]).startswith("fill:") and run[0]["job"] != "fill:thirds" and str(run[0]["notices"] or "").startswith(f"{want_rows} rows, ") and " files, " in str(run[0]["notices"]),
     }
     ok = all(checks.values())
     print(json.dumps({"fills_big": checks, "grown_mb": grown >> 20, "base_mb": base >> 20, "filled_s": filled_s, "halves": halves, "per_k": per_k,
@@ -37322,9 +37323,19 @@ def _mx_us(stamp):  # a timestamp as the tables store it ('2026-10-01 00:01:00',
     return calendar.timegm(time.strptime(stamp, "%Y-%m-%d %H:%M:%S")) * 1_000_000
 
 
+def _mx_id(lake, view):  # a matches view's id (`View::id`, which its marks are keyed by; a view made before has its name), from its record
+    out = subprocess.run([BIN, "catalog", "--dir", lake, f"v/{view}"], capture_output=True, text=True, timeout=120).stdout
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if parts[:1] == [f"v/{view}"] and len(parts) == 2:
+            return json.loads(parts[1]).get("id") or view
+    return view
+
+
 def _mx_seq(lake, view):  # a view's watermark, as its producer's mark shows it in `pondra catalog` (None: no mark yet)
-    out = subprocess.run([BIN, "catalog", "--dir", lake, f"p/match:{view}"], capture_output=True, text=True, timeout=120).stdout
-    return next((int(line.split()[1]) for line in out.splitlines() if line.split()[:1] == [f"p/match:{view}"]), None)
+    job = f"match:{_mx_id(lake, view)}"
+    out = subprocess.run([BIN, "catalog", "--dir", lake, f"p/{job}"], capture_output=True, text=True, timeout=120).stdout
+    return next((int(line.split()[1]) for line in out.splitlines() if line.split()[:1] == [f"p/{job}"]), None)
 
 
 def _mx_settled(lake, view, want, secs=60):  # the view's watermark has reached `want`: the run for it has committed

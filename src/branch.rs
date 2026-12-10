@@ -1113,10 +1113,12 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let mut fills = vec![];
     for v in views {
         puts.push((crate::views::view_key(v), snap[&crate::views::view_key(v)].to_vec()));
-        let fill = crate::store::producer_key(&format!("fill:{v}"));
-        if let Some(p) = snap.get(&fill) {
-            puts.push((fill, p.to_vec()));
-            fills.push(format!("fill:{v}"));
+        let view: crate::views::View = serde_json::from_slice(&snap[&crate::views::view_key(v)])?;
+        let fill = format!("fill:{}", crate::views::job_id(v, &view));
+        let key = crate::store::producer_key(&fill);
+        if let Some(p) = snap.get(&key) {
+            puts.push((key, p.to_vec()));
+            fills.push(fill);
         }
     }
     lake.cat.commit(puts, &gone).await?;

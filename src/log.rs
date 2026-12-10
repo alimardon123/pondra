@@ -110,8 +110,8 @@ fn refused(e: &anyhow::Error) -> bool {
 pub struct Checks {
     /// Rows as the table (its rules, its name) holds them, checked: NOT NULL, CHECK, a held type in its own form (`rules::logged`).
     pub rows: Option<fn(&crate::table_record::Table, &str, RecordBatch) -> Result<RecordBatch>>,
-    /// A write the leader checks (`routed`), queued there (`constraints::routed`).
-    pub routed: Option<fn(Arc<Lake>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
+    /// A write the leader checks (`routed`), queued there (`constraints::routed`), with the table's entry the log read for it.
+    pub routed: Option<fn(Arc<Lake>, Arc<TableMeta>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
 }
 
 impl crate::registry::Section for Checks {
@@ -547,7 +547,7 @@ impl Log {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
                     // change follow: the rows its batch replaces handed back to them there, B3)
-                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), table, src, batch, also, Some(ids))?));
+                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, Some(ids))?));
                 }
                 (batch, ids)
             }
