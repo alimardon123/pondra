@@ -393,6 +393,11 @@ def carry_on(n, v):
     q("MERGE INTO pub USING (SELECT 1 AS id, 'ONE' AS v UNION ALL SELECT 5 AS id, 'five' AS v) s ON pub.id = s.id "
       "WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)")
     n.append("totals", "parts", 3, [{"k": "a", "n": 4, "lo": 1}, {"k": "c", "n": 1, "lo": 9}])
+    # (each view that appends through the log, renamed away and back: one made by the release takes its old name as its id and
+    # keeps its marks, J5; a rename refused while its run goes on, 55006, is asked again)
+    for view in ["visits", "tq"] + (["per_min_final"] if since(v, "0.34.0") else []):
+        for a, b in ((view, f"{view}_r"), (f"{view}_r", view)):
+            until(lambda: n.q(f"ALTER MATERIALIZED VIEW {a} RENAME TO {b}") is not None, 10)
     n.append("clicks", "web", 2, [{"user_id": 4, "page": "home", "ts": iso(300)}, {"user_id": 1, "page": "blog", "ts": iso(310)}])
     q("INSERT INTO trades VALUES ('abc', 11.0)")
     q("INSERT INTO pt VALUES (5, DATE '2026-01-02', 5.0)")
@@ -436,9 +441,13 @@ def questions(v):
     kind = ", table_type" if since(v, "0.26.0") else ""  # (before 0.26 a table was a VIEW there: invariant 132)
     # (`__versions` left out: a release before 12-01 left that name, which a history view's versions were read under, in
     # the catalog once one was read; this build takes it away once the view is planned, `views::history_view`)
-    shown = "table_schema NOT IN ('information_schema', 'pg_catalog') AND table_name <> '__versions'"
+    # (and an attached lake once, by its own name: an older build listed its tables again as a schema of this lake, which
+    # this build's, Postgres's, doesn't, step 8 D2b)
+    shown = ("table_schema NOT IN ('information_schema', 'pg_catalog') AND table_name <> '__versions'"
+             " AND table_schema NOT IN (SELECT catalog_name FROM information_schema.schemata)")
     qs["tables"] = f"SELECT table_schema, table_name{kind} FROM information_schema.tables WHERE {shown}"
-    qs["columns"] = f"SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE {shown}"
+    # (no is_nullable: an older build's, DataFusion's, said YES of a NOT NULL column; this build's says NO, as Postgres does)
+    qs["columns"] = f"SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE {shown}"
     qs["a macro"] = "SELECT plus1(41) AS a"
     if since(v, "0.24.0"):
         qs["a function"] = "SELECT twice(21) AS a"
@@ -489,6 +498,14 @@ def sql_named(t):
     this build `bigint`, `timestamp without time zone`. All are read so here, so a type that changed tells, and its new
     name doesn't. A name it doesn't know stays as it is."""
     return one_name(_old_sql(t))
+
+
+def postgres_word(t):
+    """A one name as Postgres's information_schema.columns says it (this build's, step 8 D2b): an array is `ARRAY`, and a
+    numeric's precision, a varchar's length and a time's precision are columns of their own."""
+    if re.search(r"\[\d*\]$", t) or t.startswith("vector("):
+        return "ARRAY"
+    return re.sub(r"^(numeric|character varying|character|timestamp|time)\(\d+(,\d+)?\)", r"\1", t)
 
 
 def _old_sql(t):
@@ -548,8 +565,8 @@ def ask(n, v, ids=None):
             except Failed:
                 pass
         got = n.q(sql)
-        if name == "columns":  # (each type by its one name, whichever its node said: `sql_named`)
-            got = [dict(r, data_type=sql_named(r["data_type"])) if isinstance(r, dict) and "data_type" in r else r for r in got]
+        if name == "columns":  # (each type in Postgres's information_schema words, whichever its node said: `sql_named`)
+            got = [dict(r, data_type=postgres_word(sql_named(r["data_type"]))) if isinstance(r, dict) and "data_type" in r else r for r in got]
         out[name] = canonical(got)
     mcp = n.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "ev", "after": 0}}})
     feed = json.loads(mcp["result"]["content"][0]["text"])
@@ -747,6 +764,12 @@ def lake_check(v, old_bin, new_bin, work, port):
     settle(n, v)
     again_opened, _ = ask(n, v, dict(ids))
     diff = differences(after, again_opened, columns_of_old=False)
+    # (the run log is history: a run's line reaches it at its log's next flush, so one that ended before the kill may show only
+    # after it, as a later read would have shown it anyway. After a kill it may hold more lines, never fewer)
+    runs = diff.get("rows of pondra.runs")
+    if isinstance(runs, dict) and not runs["only before"] and runs["rows"][0] <= runs["rows"][1]:
+        info["run log lines that came after the read before the kill"] = runs["rows"][1] - runs["rows"][0]
+        del diff["rows of pondra.runs"]
     info["answered differently after a kill"] = diff
     checks["killed and opened again: the same answers"] = not diff
     outside = outside_reads(lake)
@@ -803,12 +826,13 @@ def until(what, secs, step=0.5):
 LISTS = 6  # every table's columns kept as one list (`format::LISTS`): an older lake moves there by itself
 BOUNDS = 8  # files' ranges kept typed (`format::BOUNDS`): an older lake moves there by itself while a node knows no more than 16
 TOLD = 20  # how each version changed its table and whose it is, in its record (`format::TOLD`, with each file's commits, `format::STAMPS`, 17): a new lake starts there, an older one moves there by itself once every node knows it
-FORMAT = 26  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`; 25: a keyed table that views kept from each change follow, only when one is made, `format::TAKEN_BACK`; 26: what a table's columns were filled from, only when a write first feeds one, `format::FED`)
+JOB_IDS = 27  # a view's positions keyed by its id (`format::JOB_IDS`): a view made moves a lake there
+FORMAT = 27  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`; 25: a keyed table that views kept from each change follow, only when one is made, `format::TAKEN_BACK`; 26: what a table's columns were filled from, only when a write first feeds one, `format::FED`; 27: a view's positions keyed by its id, only when one is made or a view made before is renamed, `format::JOB_IDS`)
 
 
 def format_check(new_bin, work, port, old=None):
-    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=27:
-    this build's format, 26, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
+    """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=28:
+    this build's format, 27, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
     against `old`, the release before (version, binary), this build posing as one that knows only format 5
     (so the lake doesn't move on to its column lists by itself)."""
     checks, info = {}, {}
@@ -822,15 +846,15 @@ def format_check(new_bin, work, port, old=None):
     first.q("CREATE TABLE s (k VARCHAR, x INT)")
     first.q("INSERT INTO s VALUES ('a', 1), ('a', 2)")
     first.q("CREATE MATERIALIZED VIEW means AS SELECT k, avg(x) AS m FROM s GROUP BY k")  # (grouped: a view of one row keeps its query otherwise)
-    checks["…and a view of averages keeps its query's own state there (format 7's)"] = \
-        until(lambda: fmt(first) == TOLD, 3, step=0.1) and until(lambda: first.q("SELECT m FROM means") == [{"m": 1.5}], 10)
+    checks["…and a view of averages keeps its query's own state there (format 7's), its positions by its id (format 27's)"] = \
+        until(lambda: fmt(first) == JOB_IDS, 3, step=0.1) and until(lambda: first.q("SELECT m FROM means") == [{"m": 1.5}], 10)
     first.stop()
     a = Node(new_bin, lake, port, work, env=later, token=False).start()  # leads, and knows format 23 (this build's, plus one)
     b = Node(new_bin, lake, port + 1, work, env=unsealed, token=False).start()  # follows, and knows format 22 (this build's)
     time.sleep(22)  # (the leader's first two looks: it must not go past what the follower knows)
     info["with a node of each"] = {"leader's": fmt(a), "follower's": fmt(b), "releases": a.get("/stats")["releases"]}
-    # (by itself as far as `TOLD`, which every node knows; the leader's 23 waits for the follower to go)
-    checks["a lake moves on only to the newest format every node knows"] = fmt(a) == TOLD and fmt(b) == TOLD
+    # (at `JOB_IDS`, which its view took and every node knows; the leader's 28 waits for the follower to go)
+    checks["a lake moves on only to the newest format every node knows"] = fmt(a) == JOB_IDS and fmt(b) == JOB_IDS
     checks["…and reads as it did"] = all(z.q("SELECT count(*) AS n FROM t") == [{"n": 2}] and z.q("SELECT m FROM means") == [{"m": 1.5}] for z in (a, b))
     b.stop()
     checks["…and on again once the node that didn't know the next one has gone"] = until(lambda: fmt(a) == FORMAT + 1, 40)

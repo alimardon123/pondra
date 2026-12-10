@@ -889,11 +889,13 @@ pub(crate) struct Found {
 /// one after another on their lookups. None for a table no view takes rows back from (`TableMeta::taken_back`), and when the
 /// lookup fails: the lock's own lookup answers then.
 pub(crate) async fn found_before(lake: &Lake, table: &str, rows: &RecordBatch) -> Option<Found> {
-    if rows.num_rows() == 0 {
-        return None;
-    }
-    let meta = lake.cat.meta(&table_key(table)).await.ok()??;
-    if !meta.taken_back || meta.key.is_empty() {
+    found_in(lake, table, &*lake.cat.meta(&table_key(table)).await.ok()??, rows).await
+}
+
+/// `found_before`, by the table's entry its caller already read (`meta`: the log's, for a routed write, `constraints::queue`).
+/// An entry written since is no matter: the lock then looks the keys up again (`replaced_since`).
+pub(crate) async fn found_in(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch) -> Option<Found> {
+    if rows.num_rows() == 0 || !meta.taken_back || meta.key.is_empty() {
         return None;
     }
     let meta = meta.logical_ref();

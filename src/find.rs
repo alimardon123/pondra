@@ -24,6 +24,9 @@ pub struct PartRow {
     pub object: String,
     pub object_kind: &'static str,
     pub name: String,
+    /// A column's place among its relation's columns as the caller is shown them, from 1 (`information_schema.columns`'
+    /// `ordinal_position`); None for any other part.
+    pub position: Option<i32>,
     pub ty: Option<String>,
     pub comment: Option<String>,
     pub definition: Option<String>,
@@ -64,15 +67,28 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope,
         false => session_for(lake, &views, scope).await,
     };
     let state = session.as_ref().map(|s| s.state()); // (one copy of its state for every view: each is a clone of all of it)
+    crate::query::mark("parts' views' session");
+    // (each lake's column comments, read once: a read for each table was 1,000 reads of a lake of 1,000 tables)
+    let mut notes: HashMap<String, HashMap<String, HashMap<String, String>>> = HashMap::new();
+    for (name, l) in &lakes {
+        let by_table = notes.entry(name.clone()).or_default();
+        for (k, text) in l.cat.scan::<String>("cm/column/", "cm/column0").await? {
+            if let Some((table, stored)) = k["cm/column/".len()..].rsplit_once('/') {
+                by_table.entry(table.to_string()).or_default().insert(stored.to_string(), text);
+            }
+        }
+    }
+    let none = HashMap::new();
     for o in objects {
         let Some(l) = lakes.get(&o.lake) else { continue };
+        let comments = notes.get(&o.lake).and_then(|n| n.get(&o.local())).unwrap_or(&none);
         let partial = match matches!(o.kind, "table" | "view" | "materialized view" | "external table") {
             true => partial_columns(scope, o, &here),
             false => None,
         };
         let more = match o.kind {
-            "table" | "materialized view" => stored_parts(l, o, partial.as_ref(), scope).await?,
-            "view" | "external table" => view_parts(state.as_ref(), plan, l, o, &here, partial.as_ref(), scope).await?,
+            "table" | "materialized view" => stored_parts(l, o, partial.as_ref(), comments, scope).await?,
+            "view" | "external table" => view_parts(state.as_ref(), plan, l, o, &here, partial.as_ref(), comments, scope).await?,
             "function" | "macro" | "table function" | "procedure" => {
                 if !routines.contains_key(&o.lake) {
                     routines.insert(o.lake.clone(), crate::routines::listed(l).await?);
@@ -93,7 +109,7 @@ async fn parts_of(lake: &Lake, objects: &[Object], scope: &crate::rights::Scope,
 
 /// A part of `o`, placed inside it.
 fn part(o: &Object, kind: &'static str, name: String, ty: Option<String>, comment: Option<String>, definition: Option<String>) -> PartRow {
-    PartRow { kind, lake: o.lake.clone(), schema: o.schema.clone(), object: o.name.clone(), object_kind: o.kind, name, ty, comment, definition, about: None }
+    PartRow { kind, lake: o.lake.clone(), schema: o.schema.clone(), object: o.name.clone(), object_kind: o.kind, name, position: None, ty, comment, definition, about: None }
 }
 
 /// The columns of `o` that a limited caller may read, when it may read only some of them: None when
@@ -112,11 +128,16 @@ fn partial_columns(scope: &crate::rights::Scope, o: &Object, here: &str) -> Opti
 /// A table's or materialized view's parts: its columns (under their SQL names, with their comments),
 /// its key, its links and checks, and a materialized view's expectations. `partial`: the columns a
 /// limited caller may see (`partial_columns`), and then nothing else.
-async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, comments: &HashMap<String, String>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
-    let Some(meta) = l.cat.meta(&table_key(&local)).await? else { return Ok(vec![]) };
-    let d = meta.described();
-    let comments = column_comments(l, &local).await?;
+    let meta = match &o.entry {
+        Some(m) => m.clone(), // (as the listing read it: reading each again was a tenth of this listing on a lake of 1,000 tables)
+        None => match l.cat.meta(&table_key(&local)).await? {
+            Some(m) => m,
+            None => return Ok(vec![]),
+        },
+    };
+    let d = meta.as_read(); // (a history view's columns as it is read: `TableMeta::as_read`)
     let mut out = vec![];
     for c in &d.list().columns {
         let name = &c.name;
@@ -127,9 +148,11 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, s
         if partial.is_some_and(|cols| !cols.contains(name) && !cols.contains(stored)) {
             continue;
         }
-        let ty = crate::types::shown(c);
+        // (its type by its one name, as DESCRIBE names it: a declared one's where its Arrow type doesn't say it, step 8 D2b)
+        let ty = crate::types::one_name(c).unwrap_or_else(|| crate::types::shown(c));
         let comment = comments.get(stored).cloned();
-        out.push(PartRow { about: c.about.as_deref().cloned(), ..part(o, "column", name.clone(), Some(ty), comment, None) });
+        let position = Some(out.len() as i32 + 1);
+        out.push(PartRow { about: c.about.as_deref().cloned(), position, ..part(o, "column", name.clone(), Some(ty), comment, None) });
     }
     // A materialized view's facts and expectations are its definition: a caller who may not see code is not shown them.
     if partial.is_some() || (o.kind == "materialized view" && !scope.shows_code()) {
@@ -160,15 +183,9 @@ async fn expectations(l: &Lake, local: &str) -> Result<Vec<crate::views::Expect>
     Ok(view.map(|v| v.expect).unwrap_or_default())
 }
 
-/// A table's or view's column comments, by the column's stored name (`cm/column/{table}/{stored}`).
-async fn column_comments(l: &Lake, local: &str) -> Result<HashMap<String, String>> {
-    let (from, to) = (format!("cm/column/{local}/"), format!("cm/column/{local}0"));
-    Ok(l.cat.scan::<String>(&from, &to).await?.into_iter().map(|(k, text)| (k.rsplit('/').next().unwrap_or_default().to_string(), text)).collect())
-}
-
 /// A stored view's or external table's columns, as its query names and types them now, with their
 /// comments, planned in `session` (every view's, made once) under the name it is reached by there.
-async fn view_parts(session: Option<&datafusion::execution::session_state::SessionState>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
+async fn view_parts(session: Option<&datafusion::execution::session_state::SessionState>, plan: bool, l: &Lake, o: &Object, here: &str, partial: Option<&HashSet<String>>, comments: &HashMap<String, String>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
     let stored = l.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&local)).await?;
     let columns: Vec<(String, Option<String>)> = match (session, plan) {
@@ -176,20 +193,19 @@ async fn view_parts(session: Option<&datafusion::execution::session_state::Sessi
         (None, true) => vec![],
         (None, false) => stored.iter().flat_map(|v| v.about.keys()).map(|c| (c.clone(), None)).collect(), // (unplanned: those that say what they mean)
     };
-    let comments = column_comments(l, &local).await?;
     let measures: HashMap<String, String> = match &stored {
         Some(v) => crate::measures::listed(&v.sql).into_iter().collect(), // (a view's measures are parts of their own, with their expressions)
         None => HashMap::new(),
     };
     let columns = columns.into_iter().filter(|(name, _)| partial.is_none_or(|cols| cols.contains(name)));
-    let mut out: Vec<PartRow> = columns.map(|(name, ty)| {
+    let mut out: Vec<PartRow> = columns.enumerate().map(|(i, (name, ty))| {
         let comment = comments.get(&name).cloned();
         let about = stored.as_ref().and_then(|v| v.about.get(&name).cloned()); // (what it means: `about.rs`)
         let p = match measures.get(&name) {
             Some(e) => part(o, "measure", name, ty, comment, crate::views::code_for_caller(scope, || e.clone())),
             None => part(o, "column", name, ty, comment, None),
         };
-        PartRow { about, ..p }
+        PartRow { about, position: Some(i as i32 + 1), ..p }
     }).collect();
     // A view's key facts are listed as a table's are, unless a limited caller may not see the columns they name, or the
     // code they are written in (`views::code_for_caller`: a link names the table it refers to).
@@ -643,12 +659,15 @@ fn quote_ident(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 
 /// `pondra.objects` and, when `parts` (a query names it), `pondra.parts`, as batches of `all`'s rows.
 pub async fn batches(lake: &Lake, all: &[Object], (parts, tags): (bool, bool), scope: &crate::rights::Scope) -> Result<Vec<(&'static str, datafusion::arrow::array::RecordBatch)>> {
+    crate::query::mark("objects listed");
     let mut out = vec![("objects", objects_batch(all)?)];
     if parts || tags {
         // (a column's tags are shown where the column is, `partial_columns`; its views planned only for `pondra.parts`)
         let rows = looked(lake, all, scope, parts).await?;
+        crate::query::mark("parts found");
         if parts {
             out.push(("parts", parts_batch(&rows)?));
+            crate::query::mark("parts' batch");
         }
         if tags {
             let taken = crate::column_lineage::inherited(lake).await?; // (the tags columns take from their values' columns: Q3)
@@ -735,6 +754,7 @@ fn parts_batch(all: &[PartRow]) -> Result<datafusion::arrow::array::RecordBatch>
         ("object", p(&|p| Some(&p.object))),
         ("object_kind", p(&|p| Some(p.object_kind))),
         ("name", p(&|p| Some(&p.name))),
+        ("position", Arc::new(all.iter().map(|p| p.position).collect::<datafusion::arrow::array::Int32Array>()) as ArrayRef),
         ("type", p(&|p| p.ty.as_deref())),
         ("comment", p(&|p| p.comment.as_deref())),
         ("definition", p(&|p| p.definition.as_deref())),
@@ -751,11 +771,11 @@ mod tests {
     use super::*;
 
     fn object(kind: &'static str, name: &str, comment: Option<&str>) -> Object {
-        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None }
+        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None, entry: None }
     }
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {
-        PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None, about: None }
+        PartRow { kind: "column", lake: "lake".into(), schema: None, object: "sales".into(), object_kind: "table", name: name.into(), position: None, ty: Some("DOUBLE".into()), comment: comment.map(Into::into), definition: None, about: None }
     }
 
     /// `pondra.tags`: a row per tag, an object's own with no column_name, a column's with its object's kind, a value

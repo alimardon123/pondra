@@ -26,8 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A type 2 version's first and last moments: the commits that opened and closed it (NULL while it is current).
-pub const START: &str = "__start_at";
-pub const END: &str = "__end_at";
+pub use crate::table_record::{END, START};
 
 /// At most this many commits a run steps through: its progress goes as far as it got, and the next run goes on.
 const STEPS: usize = 64;
@@ -330,7 +329,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
     let meta = lake.cat.meta(&table_key(view)).await?.context("view without table")?;
     let stands = meta.columns().eq(before.columns()) && !rerun::moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?;
     ensure!(stands, "materialized view {view}: its rows moved while its run worked out their versions; the next run works them out again");
-    let did = rerun::commit(lake, seq, view, &meta, old, new, done, upto, waited).await?;
+    let did = rerun::commit(lake, seq, view, crate::views::job_id(view, v), &meta, old, new, done, upto, waited).await?;
     Ok(Some((upto, did)))
 }
 

@@ -4249,8 +4249,8 @@ def refreshed():
     asked_now = [held, q("SELECT n FROM hourly")]
     # (a view kept by key's runs that committed are rows of pondra.runs, kind view.rerun, under its job; the REFRESH's says it
     # was asked; the runner's looks at it that found nothing to do wrote none)
-    want_asked = [{"kind": "view.rerun", "job": "rerun:hourly", "status": "ok", "started_by": "asked"}]
-    hourly_asked = until(lambda: q("SELECT kind, job, status, started_by FROM pondra.runs WHERE routine = 'hourly' AND started_by = 'asked'")[:1], want_asked, 10)
+    want_asked = [{"kind": "view.rerun", "status": "ok", "started_by": "asked"}]
+    hourly_asked = until(lambda: q("SELECT kind, status, started_by FROM pondra.runs WHERE routine = 'hourly' AND started_by = 'asked'")[:1], want_asked, 10)
     hourly_all = q("SELECT kind, job FROM pondra.runs WHERE routine = 'hourly'")
     q("CREATE MATERIALIZED VIEW in_commit AS SELECT region, count(*) AS n FROM orders GROUP BY region")
     asked_now.append([_http_post(A.port, s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
@@ -4373,8 +4373,9 @@ def refreshed():
             and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
-        "pondra.runs: a view kept by key's runs, kind view.rerun, under its job (rerun:hourly); the REFRESH's started by asked; none for looks that found nothing to do":
-            hourly_asked == want_asked and 1 <= len(hourly_all) <= 3 and all(r["kind"] == "view.rerun" and r["job"] == "rerun:hourly" for r in hourly_all),
+        "pondra.runs: a view kept by key's runs, kind view.rerun, under its job (rerun: and its id, not its name); the REFRESH's started by asked; none for looks that found nothing to do":
+            hourly_asked == want_asked and 1 <= len(hourly_all) <= 3 and all(r["kind"] == "view.rerun" for r in hourly_all) and len({r["job"] for r in hourly_all}) == 1
+            and hourly_all[0]["job"].startswith("rerun:") and hourly_all[0]["job"] != "rerun:hourly",
         "what follows it takes its rows back": follows,
         # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
         "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
@@ -7156,7 +7157,7 @@ def fills_big():
         "a view filled while DDL ran is its query's rows": thirds == thirds_want,
         "no DDL waited for the filling: the longest took under half of it": len(waits) > 1 and max(waits) < made.get("s", 0) / 2,
         "the filling is a run in pondra.runs, ok, saying the rows and files it wrote": len(run) == 1 and run[0]["caller"] == "fill" and run[0]["status"] == "ok"
-            and run[0]["job"] == "fill:thirds" and str(run[0]["notices"] or "").startswith(f"{want_rows} rows, ") and " files, " in str(run[0]["notices"]),
+            and str(run[0]["job"]).startswith("fill:") and run[0]["job"] != "fill:thirds" and str(run[0]["notices"] or "").startswith(f"{want_rows} rows, ") and " files, " in str(run[0]["notices"]),
     }
     ok = all(checks.values())
     print(json.dumps({"fills_big": checks, "grown_mb": grown >> 20, "base_mb": base >> 20, "filled_s": filled_s, "halves": halves, "per_k": per_k,
@@ -13233,7 +13234,7 @@ def users():
         and run == [{"status": "failed"}] and as_(A.port, boss, "SELECT count(*) AS n FROM sales.refunds") == [{"n": 1}]
     # S27: a user is shown only the tables it may read, and no routine's code (an admin sees it all)
     as_(A.port, boss, "CREATE TASK tick SCHEDULE '1 hour' AS SELECT 1")  # (a task whose statement no user is shown)
-    # (information_schema.routines and pg_catalog are the Postgres port's: over HTTP they are DataFusion's own)
+    # (information_schema.routines is the Postgres port's: over HTTP it is DataFusion's own)
     def pg_as(u, p, q):
         try:
             with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user={u} password={p} dbname=lake", connect_timeout=10) as c:
@@ -13594,8 +13595,8 @@ def users():
         "location": as_(A.port, vee, "SELECT location FROM pondra.databases"), "boss_location": as_(A.port, boss, "SELECT location FROM pondra.databases"),
         "show_tables": as_(A.port, vee, "SHOW ALL TABLES"),
         "info_tables": as_(A.port, vee, "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'sales' ORDER BY 1"),
-        "info_views": as_(A.port, vee, "SELECT table_name, definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
-        "boss_info_views": as_(A.port, boss, "SELECT table_name, definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
+        "info_views": as_(A.port, vee, "SELECT table_name, view_definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
+        "boss_info_views": as_(A.port, boss, "SELECT table_name, view_definition FROM information_schema.views WHERE table_schema = 'sales' ORDER BY 1"),
         "columns": as_(A.port, vee, "SHOW COLUMNS FROM sales.v_orders"), "base_columns": as_(A.port, vee, "SHOW COLUMNS FROM sales.orders"),
         "select": as_(A.port, vee, "SELECT * FROM sales.v_orders"), "mat_rows": as_(A.port, vee, "SELECT item, n FROM sales.m_orders ORDER BY item"),
         "select_at": as_(A.port, vee, "SELECT * FROM sales.v_orders AT (OFFSET => 0)"), "boss_select_at": as_(A.port, boss, "SELECT id, item FROM sales.v_orders AT (OFFSET => 0) ORDER BY id"),
@@ -13633,8 +13634,8 @@ def users():
     checks["W50: SHOW ALL TABLES, information_schema.tables and SHOW COLUMNS FROM v list the granted view and its columns, and its unread base table not at all; a granted materialized view reads its rows"] = \
         {("sales", "v_orders"), ("sales", "m_orders")} <= shown_listing and ("sales", "orders") not in shown_listing \
         and [r.get("table_name") for r in rows(w50["info_tables"])] == ["m_orders", "v_orders"] and {r.get("table_name"): r.get("table_type") for r in rows(w50["info_tables"])}.get("v_orders") == "VIEW" \
-        and {r.get("table_name"): r.get("definition") for r in rows(w50["info_views"])} == {"m_orders": None, "v_orders": None} \
-        and "item = 'tea'" in str({r.get("table_name"): r.get("definition") for r in rows(w50["boss_info_views"])}.get("v_orders")) \
+        and {r.get("table_name"): r.get("view_definition") for r in rows(w50["info_views"])} == {"v_orders": None} \
+        and "item = 'tea'" in str({r.get("table_name"): r.get("view_definition") for r in rows(w50["boss_info_views"])}.get("v_orders")) \
         and [r.get("column_name") for r in rows(w50["columns"])] == ["id", "item"] and "card" not in str(w50["base_columns"]) \
         and "permission denied" in str(w50["select"]) and w50["mat_rows"] == [{"item": "cake", "n": 1}, {"item": "tea", "n": 1}]
     checks["W50 and V4: a view read AT (…) reads its base table as a plain read of it does: refused there for a user granted the view alone, its rows for an admin"] = \
@@ -23244,7 +23245,7 @@ def sqla():
     checks["DROP TABLE … PURGE takes its SERIAL sequence with it: nextval refused"] = purged[0] != 200
 
     # ?catalog=postgres (pondra.dbapi, SQLAlchemy's dialect over HTTP): Postgres's catalog as the port answers it;
-    # without it HTTP is as before (no pg_catalog; DataFusion's information_schema), and neither answer is the other's
+    # without it, a query naming pg_catalog or information_schema's tables (but routines) reads it too (step 8 D2b)
     def at(s, catalog=None):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         c.request("POST", "/sql" + (f"?catalog={catalog}" if catalog else ""), s.encode())
@@ -23257,8 +23258,7 @@ def sqla():
     port_rel = [list(r) for r in conn.execute(rel).fetchall()]
     port_typ = [list(r) for r in conn.execute(typ).fetchall()]
     info["catalog_postgres"] = [a[:2] + (a[2] if a[0] == 200 else a[2][:120],) for a in asked] + [port_rel, port_typ]
-    # (pg_catalog.pg_class means only Postgres's catalog, so every request reads it; information_schema is DataFusion's
-    # unless the request speaks Postgres)
+    # (pg_catalog.pg_class and information_schema.columns mean only Postgres's catalog, so every request reads it)
     checks["POST /sql?catalog=postgres answers pg_class and information_schema as the Postgres port does; without it pg_catalog.pg_class too, information_schema as before (the one type names), each asked twice; catalog=x 22023"] = \
         all(a[0] == 200 and [list(r.values()) for r in a[2]] == port_rel for a in asked[:3]) and port_rel == [["dv", "r"]] \
         and asked[3][2] == asked[5][2] == [{"data_type": "integer"}] and [list(r.values()) for r in asked[4][2]] == port_typ == [["integer"]] \
@@ -29371,6 +29371,8 @@ def listings():
             },
             "columns": {
                 "pondra.parts": rows("SELECT object, name FROM pondra.parts WHERE kind = 'column' AND object IN ('orders', 'notes', 'hr')", lambda x: (x["object"], x["name"])),
+                # (SHOW ALL TABLES' column_names, read from pondra.parts in their places: step 8 D2b)
+                "SHOW ALL TABLES": (lambda r: {(x["name"], c) for x in r if x.get("name") in ("orders", "notes", "hr") for c in x.get("column_names") or []} if isinstance(r, list) else str(r)[:300])(ask(auth, "SHOW ALL TABLES")),
                 "HTTP information_schema.columns": rows("SELECT table_name AS t, column_name AS c FROM information_schema.columns WHERE table_name IN ('orders', 'notes', 'hr')", lambda x: (x["t"], x["c"])),
                 "HTTP SHOW COLUMNS": described("SHOW COLUMNS FROM {t}", over_http),
                 "HTTP DESCRIBE": described("DESCRIBE {t}", over_http),
@@ -35696,7 +35698,9 @@ def friendly():
         typed = ours("SELECT CAST(x AS INT64) AS a, CAST(x AS FLOAT64) AS b, x::NUMBER(10,2) AS c, CAST(x AS NUMBER) AS d, CAST(k AS BYTEINT) AS e FROM t WHERE id < 50")
         plain = ours("SELECT CAST(x AS BIGINT) AS a, CAST(x AS DOUBLE) AS b, x::DECIMAL(10,2) AS c, CAST(x AS DECIMAL(38,0)) AS d, CAST(k AS TINYINT) AS e FROM t WHERE id < 50")
         sql(A.port, "CREATE TABLE spelled (id INT64, amount NUMBER(10,2), n NUMBER, f FLOAT64)")
-        cols = {r["column_name"]: r["data_type"] for r in sql(A.port, "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'spelled'")}
+        # (information_schema's, Postgres's: a numeric's precision and scale in columns of their own)
+        cols = {r["column_name"]: r["data_type"] + (f"({r['numeric_precision']},{r['numeric_scale']})" if r["data_type"] == "numeric" else "")
+                for r in sql(A.port, "SELECT column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_name = 'spelled'")}
         checks["INT64, FLOAT64, NUMBER(10,2), NUMBER and BYTEINT, in a cast and a CREATE TABLE: bigint, double precision, numeric(10,2), numeric(38,0), tinyint"] = \
             typed == plain and len(plain[1]) > 0 and cols == {"id": "bigint", "amount": "numeric(10,2)", "n": "numeric(38,0)", "f": "double precision"}
         if typed != plain or len(cols) != 4:
@@ -37319,9 +37323,19 @@ def _mx_us(stamp):  # a timestamp as the tables store it ('2026-10-01 00:01:00',
     return calendar.timegm(time.strptime(stamp, "%Y-%m-%d %H:%M:%S")) * 1_000_000
 
 
+def _mx_id(lake, view):  # a matches view's id (`View::id`, which its marks are keyed by; a view made before has its name), from its record
+    out = subprocess.run([BIN, "catalog", "--dir", lake, f"v/{view}"], capture_output=True, text=True, timeout=120).stdout
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if parts[:1] == [f"v/{view}"] and len(parts) == 2:
+            return json.loads(parts[1]).get("id") or view
+    return view
+
+
 def _mx_seq(lake, view):  # a view's watermark, as its producer's mark shows it in `pondra catalog` (None: no mark yet)
-    out = subprocess.run([BIN, "catalog", "--dir", lake, f"p/match:{view}"], capture_output=True, text=True, timeout=120).stdout
-    return next((int(line.split()[1]) for line in out.splitlines() if line.split()[:1] == [f"p/match:{view}"]), None)
+    job = f"match:{_mx_id(lake, view)}"
+    out = subprocess.run([BIN, "catalog", "--dir", lake, f"p/{job}"], capture_output=True, text=True, timeout=120).stdout
+    return next((int(line.split()[1]) for line in out.splitlines() if line.split()[:1] == [f"p/{job}"]), None)
 
 
 def _mx_settled(lake, view, want, secs=60):  # the view's watermark has reached `want`: the run for it has committed

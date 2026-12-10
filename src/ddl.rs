@@ -121,6 +121,8 @@ pub struct Listed {
     /// `table`, `view`, `materialized view` (a window view's `_final` table too) or `external table`.
     pub kind: &'static str,
     pub meta: Option<TableMeta>, // (a table's, as its users see it)
+    /// A table's entry as read (its stored names too): a listing of its parts reads its columns there, not again.
+    pub entry: Option<Arc<TableMeta>>,
     pub sql: Option<String>,     // (a view's definition; a materialized view's query: for a caller who may see code, `views::code_for_caller`)
     /// The columns the asker may read: None for every one, or those a grant in part names (`Scope::columns`, S27).
     pub shown: Option<std::collections::HashSet<String>>,
@@ -217,12 +219,13 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
+            let m = Arc::new(m);
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
         }
         for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
             let (schema, view) = split(&k[2..]);
             let about = about.get(&k[2..]).cloned();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
         }
     }
     if !scope.whole() {
@@ -1325,11 +1328,12 @@ async fn filled(lake: &Lake, name: &str) -> Result<()> {
     let name = name.to_string();
     let open = crate::once::open(&name);
     let name = if lake.cat.get::<crate::views::View>(&crate::views::view_key(&open)).await?.is_some() { open } else { name }; // (EMIT FINAL's)
-    let (filled, worked) = (crate::store::producer_key(&format!("fill:{name}")), crate::store::producer_key(&crate::rerun::producer(&name)));
     let (began, mut told) = (crate::clock::now(), 30); // (a wait past 30 s says why, then at 60, 120, … s)
     for _ in 0..12_000 {
         let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?;
         let Some(view) = view else { break };
+        let job = crate::views::job_id(&name, &view);
+        let (filled, worked) = (crate::store::producer_key(&format!("fill:{job}")), crate::store::producer_key(&crate::rerun::producer(job)));
         let ready = match (&view.fill, &view.rerun) {
             (Some(_), _) => &filled,
             (None, Some(_)) => &worked, // (kept by key: its first run works every group out)
@@ -2169,21 +2173,35 @@ fn after_moved(lake: &Lake, renames: &[(&str, &str)], producers: &[String]) {
 /// same commit, `followers`, as `index::follow` reads the view's table only). A streaming task that follows it is carried too, and
 /// so is one kept by key with changes still to run, which works every key out on its next run; refused are one still being
 /// filled, and a follower that would stay on the name (`binding = 'name'`).
-/// Its own keys move with it: its entry, its session bound (`w/`), and its producers' marks, which an emit, join or fill commit
-/// writes under (`views::producers`).
-/// Concurrency: a rerun, a version or a match re-checks `v/{view}` under the lake's lock, which this takes; an emit, join or
-/// session run commits under its producer mark, which moves (its expected mark is gone), and an append to a table that is gone is
-/// refused. Its tables are held (`still`) until the entries have moved, and a source's flush that derives rows for them goes back
+/// Its entry moves; its positions (its producers' marks, its session bound) are keyed by its id and stay (`views::job_id`; a view
+/// made before takes its old name as its id, `format::JOB_IDS`).
+/// Concurrency: a rerun, a version or a match re-checks `v/{view}` under the lake's lock, which this takes; an emission, session or
+/// stream join run is held off while it moves (`views::hold_runs`), and an append to a table that is gone is refused. Its tables are held (`still`) until the entries have moved, and a source's flush that derives rows for them goes back
 /// to be sent again (`log`, step 1).
 async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate::views::View, said: &[(&str, Binding)], staying: &[&str]) -> Result<Value> {
     let tables = view_tables(entry, &view);
     ensure!(!crate::views::unfilled(lake, entry, &view).await?,
         crate::codes::coded("55006", format!("{name} is still being filled from its source's rows: rename it once it's filled (pondra.flows says when)")));
+    // (a view made before has no id: its positions are under its entry's name, which becomes its id here, so they stay where they
+    // are; a node from before would read them under the new name: `format::JOB_IDS`)
+    if view.id.is_none() {
+        crate::format::require(lake, crate::format::JOB_IDS, "a materialized view's rename").await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))?;
+    }
+    // (no run of it goes on under the old name while it moves: an emission's, a session's or a stream join's append there would land
+    // in a table made under that name meanwhile. Views kept by key and matches re-check their entry under the lake's lock, which a
+    // matches run waits for: none is held)
+    let appends = (view.emit.is_some() || view.sessions.is_some() || view.once.is_some() || view.join.is_some()) && view.matches.is_none();
+    let _runs = match appends {
+        true => Some(crate::views::hold_runs(lake, entry, crate::views::identity(&view)).await?
+            .ok_or_else(|| crate::codes::coded("55006", format!("{name} is running: rename it again in a moment")))?),
+        false => None,
+    };
     let new_entry = match entry == name {
         true => to.to_string(),
         false => crate::once::open(to), // (EMIT FINAL's entry)
     };
     let mut renamed = view.clone();
+    renamed.id = Some(crate::views::job_id(entry, &view).to_string());
     if let Some(once) = renamed.once.as_mut() {
         once.into = to.to_string();
     }
@@ -2208,16 +2226,6 @@ async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate
     let (mut puts, mut gone, readers, producers) = moved(lake, &renames, &[], &said, &staying).await?;
     gone.push(crate::views::view_key(entry));
     puts.push((crate::views::view_key(&new_entry), json(&renamed)));
-    if let Some(open) = lake.cat.get::<Value>(&crate::views::open_key(entry)).await? {
-        gone.push(crate::views::open_key(entry));
-        puts.push((crate::views::open_key(&new_entry), json(&open)));
-    }
-    for (old, new) in crate::views::producers(entry).iter().zip(crate::views::producers(&new_entry)) {
-        if let Some(seq) = lake.cat.get::<u64>(&crate::store::producer_key(old)).await? {
-            gone.push(crate::store::producer_key(old));
-            puts.push((crate::store::producer_key(&new), json(&seq)));
-        }
-    }
     // (the indexes and comments on the tables move in this commit too: `index::follow` reads only the table a RENAME answers,
     // so the view's own answer would have it delete them)
     let moves: Vec<(&str, Option<&str>)> = renames.iter().map(|(f, t)| (*f, Some(*t))).collect();
@@ -2225,7 +2233,6 @@ async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate
     puts.extend(more);
     gone.extend(index_gone);
     lake.cat.commit(puts, &gone).await?;
-    crate::log::forget_producers(lake, crate::views::producers(entry));
     after_moved(lake, &renames, &producers);
     drop(held);
     let mut out = j!({"view": name, "renamed": to});
@@ -4256,8 +4263,9 @@ async fn view_dropping(lake: &Lake, name: &str, removal: Removal) -> Result<Opti
     followers.retain(|r| removal == Removal::User || !r.starts_with("view "));
     let cascade = (removal == Removal::User).then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
     ensure!(followers.is_empty(), still_used(shown, "followed", &followers, cascade));
-    let producers = crate::views::producers(name);
-    let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(name)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
+    let job = crate::views::job_id(name, &view);
+    let producers = crate::views::producers(job);
+    let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let mut tables: Vec<String> = view_tables(name, &view);
     tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
     let mut copies = vec![];
@@ -4331,8 +4339,9 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     // (a window view's `{name}_final`, `views::kept_table`: a user's table of that name beside a view that keeps none is not its)
     ensure!(crate::views::kept_table(name, &view).is_none(),
         "{name} keeps windows, and those still open would be left half counted: make a table of what it has (CREATE TABLE t AS SELECT * FROM {name}_final), then drop it");
-    let producers = crate::views::producers(name);
-    let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(name)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
+    let job = crate::views::job_id(name, &view);
+    let producers = crate::views::producers(job);
+    let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     if view.matches.is_some() {
         gone.extend(crate::matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
     }
