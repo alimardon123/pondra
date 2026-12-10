@@ -666,13 +666,26 @@ fn changing(plan: &LogicalPlan) -> Option<String> {
 }
 
 /// The first function in `plan` whose answer may change with nothing else changing (`changing`), in what decides which rows
-/// are in and what they count: every node's expressions but a projection's (`now() AS seen` stamps a row as it arrives).
+/// are in and what they count: every node's expressions but those of the projections it gives its rows through, above any
+/// node that decides (`now() AS seen` stamps a row as it arrives). A projection below a filter, a join or a GROUP BY may
+/// decide (`SELECT … FROM (SELECT ts > now() - INTERVAL '1 day' AS fresh …) WHERE fresh`: 12-10 audit L2).
 pub(crate) fn deciding(plan: &LogicalPlan) -> Option<String> {
-    first_changing(plan, |n| matches!(n, LogicalPlan::Projection(_)))
+    let (mut given, mut at) = (vec![], plan);
+    loop {
+        match at {
+            LogicalPlan::Projection(p) => {
+                given.push(at as *const LogicalPlan);
+                at = &p.input;
+            }
+            LogicalPlan::SubqueryAlias(s) => at = &s.input,
+            _ => break,
+        }
+    }
+    first_changing(plan, |n| given.contains(&(n as *const LogicalPlan)))
 }
 
 /// The walk `changing` and `deciding` share: the expressions of each node `skip` doesn't pass over.
-fn first_changing(plan: &LogicalPlan, skip: fn(&LogicalPlan) -> bool) -> Option<String> {
+fn first_changing(plan: &LogicalPlan, skip: impl Fn(&LogicalPlan) -> bool) -> Option<String> {
     let mut found = None;
     let _ = plan.apply_with_subqueries(|node| {
         if skip(node) {
@@ -902,6 +915,8 @@ struct Pace {
     asked: Vec<Asked>,
     /// The tick (ms), or run of the graph it follows, it last moved for (`Moves`; 0: none here yet).
     tick: u64,
+    /// Its newest run's pick here, as `to_run` said it (`pondra.flows.why`; the run log keeps each run's).
+    why: Option<String>,
 }
 
 /// How an asked run went, for its `REFRESH`.
@@ -1026,6 +1041,13 @@ pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
     lake.state::<Kept>().ok()?.pace.failing(view, of)
 }
 
+/// Why `view`'s newest run here went its way (`to_run`'s pick: by key and which keys, whole, a span…), as `pondra.flows`
+/// says it: kept by the node that paces its runs, as `failing` is, so none on another node, or before its first run since
+/// this one started. `pondra.runs` keeps every run's. `of`: the view's `identity`.
+pub fn why(lake: &Lake, view: &str, of: &str) -> Option<String> {
+    lake.state::<Kept>().ok()?.pace.with(view, |runs| (runs.of() == of).then(|| runs.own.why.clone()).flatten()).flatten()
+}
+
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
 /// its own on the queries' runtime (a run that reads many rows never holds up the others, the
 /// leader's other work, or appends and commits), or on a member of the cluster (`run`). A run is no
@@ -1063,7 +1085,14 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         let how = crate::runs::Started { by: Some(by), ..crate::runs::Started::of("view.rerun") };
         let (app, seq) = (app.clone(), seq.clone());
         lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
-            let r = crate::runs::recorded_why(&app, how, &name, &producer(&job), crate::views::bounded(run(&app, &seq, &name, &v, &turn))).await;
+            let ran = async {
+                let out = crate::views::bounded(run(&app, &seq, &name, &v, &turn)).await;
+                if let Ok((_, Some(why))) = &out {
+                    turn.job.with(|runs| runs.own.why = Some(why.clone())); // (`pondra.flows.why`: `why`)
+                }
+                out
+            };
+            let r = crate::runs::recorded_why(&app, how, &name, &producer(&job), ran).await;
             turn.ended(&r);
         });
     }
@@ -1457,6 +1486,21 @@ async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> 
     session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await
 }
 
+/// `plan`'s rows; under `PONDRA_TRACE_RERUN`, with each of its operators' bytes on stderr as it ends (DataFusion's own
+/// metrics, as `EXPLAIN ANALYZE` has them): the peaks a run's `peak_memory` is made of (J9), and what each spilled and read.
+async fn collected(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
+    let frame = ctx.execute_logical_plan(plan).await?;
+    if !crate::env::is_set("PONDRA_TRACE_RERUN") {
+        return Ok(frame.collect().await?);
+    }
+    let task = Arc::new(frame.task_ctx());
+    let physical = frame.create_physical_plan().await?;
+    let rows = datafusion::physical_plan::collect(physical.clone(), task).await?;
+    let bytes = Some(vec![datafusion::common::format::MetricCategory::Bytes]);
+    eprintln!("rerun: a statement's operators, their bytes\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).set_metric_categories(bytes).indent(true));
+    Ok(rows)
+}
+
 /// The first-rows `Top` of a view's query (`Top::of`), when it fits the run: whole (`whole`) it keeps no key's rows apart, by
 /// its keys (`keys`) otherwise, and not through joins (`joins`). The same answer at CREATE and at every run, so CREATE keeps
 /// it (`Rerun::top`).
@@ -1489,10 +1533,10 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     let first = match Top::beneath(&plan) {
         // (a window's: the rows under it read, and each key's first counted from them, not sorted whole by the window)
         Some((under, shown)) => {
-            let input = ctx.execute_logical_plan(over_rows(&under)?).await?.collect().await?;
+            let input = collected(&ctx, over_rows(&under)?).await?;
             vec![top.rows(&Arc::new(peeled(&plan).schema().as_arrow().clone()), &input, &shown)?]
         }
-        None => ctx.execute_logical_plan(over_rows(&plan)?).await?.collect().await?,
+        None => collected(&ctx, over_rows(&plan)?).await?,
     };
     #[cfg(test)]
     FROM_CHANGE.lock().unwrap().insert(r.id.clone());
@@ -1793,14 +1837,14 @@ async fn touched_in(lake: &Lake, v: &View, done: u64, now: u64, spanned: bool) -
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
     let Some(f) = spanned.then(|| Frame::of(&plan)).flatten() else {
         let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
-        return Ok((ctx.execute_logical_plan(p).await?.collect().await?, None));
+        return Ok((collected(&ctx, p).await?, None));
     };
     use datafusion::arrow::array::AsArray;
     use datafusion::functions_aggregate::expr_fn::{bool_or, max, min};
     let n = keys.len();
     let values = [min(f.order.clone()).alias("__lo"), max(f.order.clone()).alias("__hi"), bool_or(f.order.clone().is_null()).alias("__none")];
     let p = LogicalPlanBuilder::from(low).aggregate(keys, values)?.build()?;
-    let got = ctx.execute_logical_plan(p).await?.collect().await?;
+    let got = collected(&ctx, p).await?;
     let touched = got.iter().map(|b| b.project(&(0..n).collect::<Vec<_>>())).collect::<Result<Vec<_>, _>>()?;
     let column = |i: usize| got.iter().map(|b| b.column(i).clone()).collect::<Vec<ArrayRef>>();
     let none = got.iter().any(|b| b.column(n + 2).as_boolean().true_count() > 0);
@@ -2076,7 +2120,7 @@ fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{
 /// the `GROUP BY` or the windows), or of every key.
 pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
     let (ctx, plan) = work_plan(lake, v, now, touched).await?;
-    Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
+    collected(&ctx, plan).await
 }
 
 /// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e).
@@ -2185,7 +2229,7 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
         }
         plan = semi(&plan, &keys.iter().map(|k| ident(k)).collect::<Vec<_>>(), t)?;
     }
-    Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
+    collected(&ctx, plan).await
 }
 
 /// The view's rows `old` as a run reads them (`old_rows`), in one batch of its table's columns, then `_row_id`,
@@ -2306,7 +2350,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
     };
     let low = cut_scan(&k.low, &|_: &LogicalPlan| Ok(changed.clone()))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
-    let touched = some(&ctx.execute_logical_plan(LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?.collect().await?);
+    let touched = some(&collected(&ctx, LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?);
     if touched.is_empty() {
         return Ok(vec![]);
     }
@@ -2332,7 +2376,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         Some(n) => union(after, n)?,
         None => after,
     };
-    Ok(ctx.execute_logical_plan(semi(&after, &k.by, &touched)?).await?.collect().await?)
+    collected(&ctx, semi(&after, &k.by, &touched)?).await
 }
 
 /// A table a write changed, as a GROUP BY view that reads it works its groups out again (M18b, `views::rework`): its
@@ -2504,7 +2548,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             let on: Vec<Expr> = keys.iter().map(|k| same(Expr::Column(Column::new(Some("__now"), k)), Expr::Column(Column::new(Some("__touched"), k)))).collect();
             let plan = LogicalPlanBuilder::from(now.into_unoptimized_plan()).alias("__now")?.join_on(groups, JoinType::LeftSemi, on)?.build()?;
             let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
-            ctx.execute_logical_plan(plan).await?.collect().await?
+            collected(&ctx, plan).await?
         }
     };
     Ok((touched, rows))

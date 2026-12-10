@@ -300,6 +300,74 @@ pub fn pipeline_part(word: &str, next: Option<&str>) -> Option<&'static str> {
 /// the name a Flight server's function is registered under (`POST /functions/<name>`).
 pub fn function_named(name: &str) -> Option<&'static str> { FUNCTIONS.iter().find(|f| name.eq_ignore_ascii_case(f.name)).map(|f| f.says) } // (no `{}` in its words)
 
+/// The functions the spark set adds to a plain DataFusion session under Spark's plain names (`pmod`, `format_string`,
+/// `parse_url`, `hour`, `sha2`, …) and under Pondra's `spark_` names (`spark_zoned`, `spark_typeof`, a view made in Spark SQL keeps them in its text),
+/// lower-case and sorted. A build without the set refuses each by name (`spark_function`), so a call that reaches it reads as
+/// Spark's, not as an unknown function. The test `sparksql::functions::tests::spark_names_are_listed` checks this list is what
+/// `add` registers.
+#[cfg_attr(feature = "spark", allow(dead_code))]
+pub(crate) static SPARK_NAMES: &[&str] = &[
+    "add_months", "array", "base64", "bin", "bit_get", "bitmap_bit_position",
+    "bitmap_bucket_number", "bitmap_count", "bitwise_not", "char", "collect_list", "collect_set",
+    "crc32", "csc", "date_add", "date_diff", "date_sub", "dateadd",
+    "datediff", "elt", "expm1", "format_string", "from_utc_timestamp", "getbit",
+    "hex", "hour", "hypot", "if", "ilike", "is_valid_utf8",
+    "json_tuple", "last_day", "like", "luhn_check", "make_dt_interval", "make_interval",
+    "make_valid_utf8", "map_from_arrays", "map_from_entries", "minute", "mod", "negative",
+    "next_day", "parse_url", "pmod", "printf", "quote", "rint",
+    "sec", "second", "sha", "sha1", "sha2", "shiftleft",
+    "shiftright", "shiftrightunsigned", "shuffle", "size", "slice", "soundex",
+    "space", "spark_abs", "spark_add", "spark_aes_decrypt", "spark_aes_encrypt", "spark_array_contains",
+    "spark_array_insert", "spark_array_intersect", "spark_array_repeat", "spark_ascii", "spark_assert_true", "spark_atan2",
+    "spark_bit_count", "spark_bitmap_construct_agg", "spark_bitmap_or_agg", "spark_bround", "spark_cast", "spark_cast_text",
+    "spark_ceil", "spark_compared", "spark_concat", "spark_concat_ws", "spark_contains", "spark_conv",
+    "spark_date_part", "spark_date_trunc", "spark_day", "spark_dayname", "spark_dayofmonth", "spark_dayofweek",
+    "spark_dayofyear", "spark_decode", "spark_divide", "spark_element_at", "spark_element_index", "spark_encode",
+    "spark_endswith", "spark_factorial", "spark_floor", "spark_format_number", "spark_from_csv", "spark_from_json",
+    "spark_from_json_last_win", "spark_from_xml", "spark_generate", "spark_hash", "spark_initcap", "spark_instant",
+    "spark_interval_div", "spark_json_text", "spark_kurtosis", "spark_length", "spark_lower", "spark_lpad",
+    "spark_make_timestamp", "spark_make_timestamp_ltz", "spark_make_timestamp_ntz", "spark_map_from_arrays_last_win", "spark_map_from_entries_last_win", "spark_mask",
+    "spark_median", "spark_month", "spark_monthname", "spark_months_between", "spark_multiply", "spark_percentile_cont",
+    "spark_pow", "spark_product", "spark_quarter", "spark_raise_error", "spark_regexp_extract_all", "spark_reverse",
+    "spark_round", "spark_rpad", "spark_schema_of_csv", "spark_schema_of_json", "spark_schema_of_xml", "spark_sentences",
+    "spark_sequence", "spark_session_window", "spark_sessions", "spark_sign", "spark_skewness", "spark_sql_text",
+    "spark_startswith", "spark_stored", "spark_str_to_map_last_win", "spark_subscript", "spark_subscript_index", "spark_substring",
+    "spark_subtract", "spark_sum", "spark_timestamp", "spark_to_binary", "spark_to_char", "spark_to_csv",
+    "spark_to_json", "spark_to_number", "spark_to_xml", "spark_trunc", "spark_try_add", "spark_try_aes_decrypt",
+    "spark_try_avg", "spark_try_divide", "spark_try_element_at", "spark_try_make_timestamp", "spark_try_make_timestamp_ltz", "spark_try_make_timestamp_ntz",
+    "spark_try_multiply", "spark_try_subtract", "spark_try_timestamp", "spark_try_to_binary", "spark_try_to_number", "spark_try_validate_utf8",
+    "spark_typeof", "spark_upper", "spark_url_decode", "spark_url_encode", "spark_validate_utf8", "spark_wall",
+    "spark_weekday", "spark_weekofyear", "spark_window_time", "spark_windows", "spark_xpath", "spark_xpath_boolean",
+    "spark_xpath_double", "spark_xpath_float", "spark_xpath_int", "spark_xpath_long", "spark_xpath_number", "spark_xpath_short",
+    "spark_xpath_string", "spark_year", "spark_zoned", "str_to_map", "time_trunc", "to_utc_timestamp",
+    "try_parse_url", "try_sum", "try_url_decode", "unbase64", "unhex", "unix_date",
+    "unix_micros", "unix_millis", "unix_seconds", "width_bucket", "xxhash64",
+];
+
+/// The names of Spark's functions that are Pondra's SQL around their arguments (`sparksql::rules::RULES`: `spark_lcase`,
+/// `spark_count_if`, …), which a view made in Spark SQL keeps in its text; sorted. A build without the set refuses each by
+/// name too (`spark_function`). The test `sparksql::rules::tests::rule_names_are_listed` checks this list is the rules'.
+#[cfg_attr(feature = "spark", allow(dead_code))]
+pub(crate) static SPARK_RULE_NAMES: &[&str] = &[
+    "spark_approx_count_distinct", "spark_array_append", "spark_array_position", "spark_array_prepend", "spark_array_remove", "spark_array_sort",
+    "spark_btrim", "spark_count_if", "spark_date_from_unix_date", "spark_dense_rank", "spark_e", "spark_equal_null",
+    "spark_every", "spark_first", "spark_from_unixtime", "spark_get", "spark_get_json_object", "spark_isnotnull",
+    "spark_isnull", "spark_json_array_length", "spark_json_object_keys", "spark_last", "spark_lcase", "spark_left",
+    "spark_levenshtein", "spark_listagg", "spark_locate", "spark_log1p", "spark_make_ym_interval", "spark_map_contains_key",
+    "spark_max_by", "spark_min_by", "spark_nullifzero", "spark_overlay", "spark_percent_rank", "spark_percentile",
+    "spark_positive", "spark_rank", "spark_regexp_replace", "spark_regexp_substr", "spark_right", "spark_rint",
+    "spark_rlike", "spark_some", "spark_sort_array", "spark_split", "spark_std", "spark_timestamp_micros",
+    "spark_timestamp_millis", "spark_timestamp_seconds", "spark_try_make_interval", "spark_try_mod", "spark_ucase",
+];
+
+/// What a call of a function the spark set adds says, in a build without it (`spark_built` false): the name is Spark SQL's and
+/// the build leaves it out, with the words that say where it is. None where the name is none of the set's, or the set is built.
+pub(crate) fn spark_function(name: &str, spark_built: bool) -> Option<String> {
+    let lower = name.to_lowercase();
+    let listed = SPARK_NAMES.contains(&lower.as_str()) || SPARK_RULE_NAMES.contains(&lower.as_str());
+    (!spark_built && listed).then(|| format!("function {name} is Spark SQL's, which this lean build leaves out (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD))
+}
+
 /// The front's pass of this module (`passes.rs`): `refused`, triggered by a refused entry's first word, a pipeline's
 /// part, a kept type's name, or a kept function's (a lock's `advisory`, `pg_notify`).
 pub(crate) fn pass() -> crate::passes::Pass {
@@ -484,5 +552,16 @@ mod tests {
         for sql in ["SELECT 'pg_advisory_lock(1)'", "SELECT advisory FROM t", "SELECT * FROM listen_log", "SELECT \"pg_advisory_lock\" FROM t"] {
             assert_eq!(refusal(sql), None, "{sql}");
         }
+    }
+
+    /// A function of the spark set, refused by name in a build without it (`spark_function`), and not in one with it.
+    #[test]
+    fn names_the_spark_functions_a_lean_build_leaves_out() {
+        let said = spark_function("pmod", false).expect("pmod is the spark set's");
+        assert!(said.contains("this lean build leaves out") && said.contains("Spark SQL") && said.contains(crate::codes::IN_THE_STANDARD_BUILD), "{said}");
+        assert!(spark_function("PMOD", false).is_some(), "a name in any case");
+        assert!(spark_function("spark_lcase", false).is_some(), "a rule's name a Spark SQL view keeps");
+        assert_eq!(spark_function("pmod", true), None);
+        assert_eq!(spark_function("length", false), None);
     }
 }

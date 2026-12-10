@@ -89,6 +89,8 @@ pub struct Object {
     pub definition: Option<String>,
     /// What it means (`about.rs`): a table's, a view's or a schema's label, synonyms, instructions and hierarchy.
     pub about: Option<About>,
+    /// A table's or materialized view's entry, when its listing read it: its parts are read from it (`find`).
+    pub entry: Option<Arc<crate::store::TableMeta>>,
 }
 
 impl Object {
@@ -97,7 +99,7 @@ impl Object {
             Some("relation" | "routine" | "task" | "type") => split(name),
             _ => ("", name),
         };
-        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None }
+        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None, entry: None }
     }
     /// Its name in its lake's catalog: `schema.name`, or `name` in public.
     pub(crate) fn local(&self) -> String { self.schema.as_deref().map_or_else(|| self.name.clone(), |s| join(s, &self.name)) }
@@ -232,7 +234,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             };
             let def = def.filter(|_| !partial);
             let kind = all_kinds().find(|k| k.name == o.kind).map_or("table", |k| k.name);
-            Object { about: Some(o.own).filter(|a| !a.is_empty()), ..Object::new(kind, &o.lake, &local, def) }
+            Object { about: Some(o.own).filter(|a| !a.is_empty()), entry: o.entry, ..Object::new(kind, &o.lake, &local, def) }
         }).collect())
     })
 }

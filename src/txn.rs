@@ -338,6 +338,7 @@ struct Kept {
     altered: Vec<Altered>,   // the tables it altered, in the order of their first ALTER: its own until COMMIT
     renamed: Vec<Renamed>,   // the tables it renamed (RENAME TO), in order: under their new names to it until COMMIT
     indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT, written at once by `made_at_once`
+    fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>, // the writes whose column lineage is noted at COMMIT (`fed_at_commit`): ROLLBACK forgets them
 }
 
 impl Txn {
@@ -422,8 +423,8 @@ impl Alter {
         use crate::ddl::Change;
         let change = match self {
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
-            Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|_| Some(Default::default())),
-            Alter::Nullable { column } => return crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|_| Some(Default::default())),
+            Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|puts| Some((puts, vec![]))),
+            Alter::Nullable { column } => return crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|puts| Some((puts, vec![]))),
             Alter::Place { column, place } => return crate::ddl::column_placed(lake, name, m, column, place).await,
             Alter::Rename { to, .. } => Change::Rename(to.clone()),
             Alter::Drop { if_exists, .. } => Change::Drop { if_exists: *if_exists },
@@ -650,6 +651,25 @@ pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable)
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::SESSION.try_with(|s| s.as_ref().is_some_and(|n| held(&n.at, &n.name))).unwrap_or(false) }
 
+/// A write's column lineage, kept by the session's open transaction until its COMMIT notes it (`commit`), so a ROLLBACK
+/// (or one to a savepoint before it) notes nothing. Given back when no transaction keeps the write's rows (none open, or
+/// a statement run at once), for the caller to note now.
+pub fn fed_at_commit(w: crate::column_lineage::Write, scope: &crate::rights::Scope) -> Option<crate::column_lineage::Write> {
+    if once() {
+        return Some(w);
+    }
+    let mut w = Some(w);
+    with_txn(|t| t.kept.fed.push((w.take().expect("taken once"), scope.clone())));
+    w
+}
+
+/// What a committed transaction's writes' columns came from (`fed_at_commit`), noted now.
+async fn noted(app: &crate::app::App, fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>) {
+    for (w, scope) in fed {
+        Box::pin(crate::column_lineage::note(app, w, &scope)).await;
+    }
+}
+
 /// Does the session have a transaction in `at`'s book (open, or ended)? Keeps its temporary tables.
 pub fn held(at: &crate::temp::Sessions, session: &str) -> bool { at.book.lock().unwrap().txns.contains_key(session) }
 
@@ -851,6 +871,85 @@ pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows
         true => vec![],
         false => vec![datafusion::arrow::compute::concat_batches(&target, &found)?],
     })
+}
+
+/// What a batch's keys found before its leader's lock (`found_before`): `replaced_by` as of commit `at`, with its table's entry
+/// then: the commit that wrote it (`TableMeta::at`), its `marks` and key. `replaced_since` brings it up to the lock's commit from
+/// the log alone.
+pub(crate) struct Found {
+    at: u64,
+    entry: u64,
+    marks: Option<String>,
+    key: Vec<String>,
+    rows: Vec<RecordBatch>,
+}
+
+/// The rows `rows`' keys find in `table` now, looked up before the leader's lock (`constraints::queue`, `leader`), while the
+/// batches ahead of it commit: the lock then reads only the log since (`replaced_since`), so a keyed table's loaders don't wait
+/// one after another on their lookups. None for a table no view takes rows back from (`TableMeta::taken_back`), and when the
+/// lookup fails: the lock's own lookup answers then.
+pub(crate) async fn found_before(lake: &Lake, table: &str, rows: &RecordBatch) -> Option<Found> {
+    found_in(lake, table, &*lake.cat.meta(&table_key(table)).await.ok()??, rows).await
+}
+
+/// `found_before`, by the table's entry its caller already read (`meta`: the log's, for a routed write, `constraints::queue`).
+/// An entry written since is no matter: the lock then looks the keys up again (`replaced_since`).
+pub(crate) async fn found_in(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch) -> Option<Found> {
+    if rows.num_rows() == 0 || !meta.taken_back || meta.key.is_empty() {
+        return None;
+    }
+    let meta = meta.logical_ref();
+    let at = lake.visible();
+    let found = replaced_by(lake, table, &meta, rows, at).await.ok()?;
+    Some(Found { at, entry: meta.at, marks: meta.marks.clone(), key: meta.key.clone(), rows: found })
+}
+
+/// `replaced_by` now (under the leader's lock), from what the keys found before it (`found`): those rows, with what the log
+/// committed since for the keys (each segment's rows as a read derives them, `row_stamps::derive`) taken over them as the table
+/// keeps a key's row (`change::kept_and_replaced`: the last, or by `order_by` the greatest, a delete marker none). Rows reach a
+/// table through the log alone without writing its entry: every other change writes it (a file commit, rows deleted by
+/// position, TRUNCATE, an ALTER, tiering, a restore or a table made again under the name). So the whole lookup again when
+/// nothing was found before or the entry was written since, and for a table whose rows a TTL ends (by the clock, with no
+/// commit) or whose columns were renamed (the log keeps stored names).
+pub(crate) async fn replaced_since(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, found: Option<Found>) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::compute::{concat_batches, filter_record_batch};
+    let now = lake.visible();
+    let Some(f) = found.filter(|f| f.entry == meta.at && f.marks == meta.marks && f.key == meta.key && meta.ttl.is_none() && !meta.mapped()) else {
+        return replaced_by(lake, table, meta, rows, now).await;
+    };
+    if f.at >= now {
+        return Ok(f.rows);
+    }
+    let target = row_schema(meta)?;
+    let marked: datafusion::arrow::datatypes::SchemaRef = Arc::new(Schema::new([target.fields().to_vec(), vec![Arc::new(datafusion::arrow::datatypes::Field::new("_deleted", DataType::Boolean, true))]].concat()));
+    let keys: HashSet<String> = key_texts(rows, &meta.key)?.into_iter().collect();
+    let stored = stored_as(lake, table);
+    let mut since = vec![];
+    for (n, seg) in lake.segments_after(f.at).await?.into_iter().filter(|(n, _)| *n <= now) {
+        let mut pos = 0;
+        for b in lake.segment_rows(n, &seg, stored.as_deref().unwrap_or(table)).await?.iter() {
+            let ours = BooleanArray::from(key_texts(b, &meta.key)?.iter().map(|k| Some(keys.contains(k))).collect::<Vec<_>>());
+            let b_ours = filter_record_batch(&crate::row_stamps::derive(b, n, pos, seg.ts_ms)?, &ours)?;
+            pos += b.num_rows() as u64;
+            if b_ours.num_rows() > 0 {
+                since.push(crate::query::conform(&b_ours, &marked)?);
+            }
+        }
+    }
+    if since.is_empty() {
+        return Ok(f.rows);
+    }
+    let since = concat_batches(&marked, &since)?;
+    let before = concat_batches(&target, &f.rows.iter().map(|b| crate::query::conform(b, &target)).collect::<Result<Vec<_>>>()?)?;
+    // (a key's row found before stands unless the log since has rows of the key: then the one the table keeps of them all)
+    let touched: HashSet<String> = key_texts(&since, &meta.key)?.into_iter().collect();
+    let hit = key_texts(&before, &meta.key)?.iter().map(|k| touched.contains(k)).collect::<Vec<_>>();
+    let pick = |want: bool| BooleanArray::from(hit.iter().map(|h| Some(*h == want)).collect::<Vec<_>>());
+    let (stands, over) = (filter_record_batch(&before, &pick(false))?, filter_record_batch(&before, &pick(true))?);
+    let (kept, back) = crate::change::kept_and_replaced(meta, &since, Some(&over))?;
+    let gone: HashSet<String> = back.as_ref().map(|b| key_texts(b, &meta.key)).transpose()?.unwrap_or_default().into_iter().collect();
+    let still = BooleanArray::from(key_texts(&over, &meta.key)?.iter().map(|k| Some(!gone.contains(k))).collect::<Vec<_>>());
+    Ok(vec![stands, filter_record_batch(&over, &still)?, crate::query::conform(&kept, &target)?].into_iter().filter(|b| b.num_rows() > 0).collect())
 }
 
 /// The most keys `replaced_by` reads as one `IN` filter: a list that long is still one hash set in the plan.
@@ -3224,6 +3323,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     }
     if t.kept.made.is_empty() && t.kept.dropped.is_empty() && t.kept.altered.is_empty() && t.kept.renamed.is_empty() && t.kept.indexes.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty() && c.found.is_empty()) {
         release_txn(&t); // (it only read)
+        noted(app, std::mem::take(&mut t.kept.fed)).await; // (a write of no rows: noted as one outside a transaction is)
         return Ok(("COMMIT", None, j!({})));
     }
     let local = app.seq.is_some(); // (this node leads: its rows go to `commit_here` as they are)
@@ -3264,6 +3364,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
     }
     let sent = sent?;
+    noted(app, std::mem::take(&mut t.kept.fed)).await;
     // (the tables its staged CREATE TABLEs made are named now: those it dropped since go as `t` does, `Staged`)
     for s in t.staged.iter_mut().filter(|s| t.kept.renamed.iter().any(|r| r.made && r.from == s.name)) {
         s.drop = None;
