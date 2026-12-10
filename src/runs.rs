@@ -101,13 +101,14 @@ struct Line {
     started_by: Option<String>,
     attempt: Option<u32>,
     parent: Option<String>,
+    peak_memory: Option<i64>,
 }
 
 /// What a run is, beside its routine and caller (the run log's columns since step 11 J4): its `kind` (`call`: a procedure,
 /// a DO block or a file's run; `task`: a task's tick; `view.fill`: a view's filling), what started it (`by`: `asked`,
 /// `tick {ms}`, `after {run ids}`, `commit {n}`), its try (`attempt`, from 1: a task's retries) and the run of its graph
-/// it is part of (`parent`: the first task's run). P6's room: `step`, `place`, `why` and `peak_memory` are written empty
-/// until pipelines, places (C1), a view run's pick (G1d) and its peak (J9) fill them.
+/// it is part of (`parent`: the first task's run). P6's room: `step`, `place` and `why` are written empty until pipelines,
+/// places (C1) and a view run's pick (G1d) fill them. A job kind's run has its `peak_memory` (J9: `ran`).
 #[derive(Clone)]
 pub(crate) struct Started {
     pub(crate) kind: &'static str,
@@ -149,11 +150,12 @@ impl Did {
 /// The row of a job kind's run (a view's, a streaming task's shard's) that began at `began` (`now_ms`) and ended as `out`
 /// says: `ok` with what it did, or `failed` with its error; none for one that found nothing to do, so a kind looked at every
 /// 500 ms writes no row for a look with nothing in it. A failure is written as it ends; an ok run that a commit started folds
-/// into its job's row for the minute (`Fold`). `routine`: the object it ran for; `job`: its producer.
-pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64, out: &Result<Did>) {
+/// into its job's row for the minute (`Fold`). `routine`: the object it ran for; `job`: its producer; `peak`: the most its
+/// statements held at once, in bytes (`query::peaked`), a fold's the most of its runs'.
+pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64, peak: usize, out: &Result<Did>) {
     let foldable = how.by.as_deref().is_some_and(|by| by.starts_with("commit "));
     let mut line = Line::new(app, routine, how.kind.to_string(), Some(job), "{}".into(), None, how);
-    (line.started, line.ended) = (began, Some(now_ms()));
+    (line.started, line.ended, line.peak_memory) = (began, Some(now_ms()), Some(peak as i64));
     match out {
         Ok(Did::Nothing) => {}
         Ok(did) => {
@@ -174,11 +176,12 @@ pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64,
     }
 }
 
-/// A job kind's run (`ran`) as `run` ends, its row written as it ends; how it went stays its caller's.
+/// A job kind's run (`ran`) as `run` ends, its row written as it ends with its statements' peak (`query::peaked`); how it
+/// went stays its caller's.
 pub(crate) async fn recorded(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<Did>>) -> Result<()> {
     let began = now_ms();
-    let out = run.await;
-    ran(app, how, routine, job, began, &out);
+    let (out, peak) = crate::query::peaked(&app.lake.rt.memory_pool, run).await;
+    ran(app, how, routine, job, began, peak, &out);
     out.map(|_| ())
 }
 
@@ -187,7 +190,7 @@ impl Line {
     fn new(app: &App, routine: &str, caller: String, job: Option<&str>, args: String, id: Option<String>, how: Started) -> Line {
         Line { id: id.unwrap_or_else(new_id), routine: routine.into(), caller, node: app.members.me().to_string(), job: job.map(String::from),
                args: cut(args), started: now_ms(), ended: None, status: "running", notices: None, error: None,
-               kind: Some(how.kind.to_string()), started_by: how.by, attempt: how.attempt, parent: how.parent }
+               kind: Some(how.kind.to_string()), started_by: how.by, attempt: how.attempt, parent: how.parent, peak_memory: None }
     }
 }
 
@@ -352,7 +355,7 @@ impl Fold {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
         };
-        self.line.ended = self.line.ended.max(line.ended);
+        (self.line.ended, self.line.peak_memory) = (self.line.ended.max(line.ended), self.line.peak_memory.max(line.peak_memory));
         self.last_by = line.started_by;
     }
 
@@ -535,13 +538,13 @@ async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut 
         text(&|l| l.error.clone()),
         Arc::new(datafusion::arrow::array::BooleanArray::from(vec![None; lines.len()])) as ArrayRef,
         text(&|l| l.kind.clone()),
-        text(&|_| None), // step (P6), place (C1), why (G1d), peak_memory (J9): room
+        text(&|_| None), // step (P6), place (C1), why (G1d): room
         int(&|l| l.attempt.map(i64::from)),
         text(&|l| l.parent.clone()),
         text(&|l| l.started_by.clone()),
         text(&|_| None),
         text(&|_| None),
-        int(&|_| None),
+        int(&|l| l.peak_memory),
     ];
     let batch = RecordBatch::try_new(schema, columns)?;
     app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false, for_table: None }, batch).await?;
@@ -647,7 +650,7 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
                 log(app, Line { id: id.value(r).into(), routine: routine.value(r).into(), caller: caller.value(r).into(), node: by.into(), job: job.is_valid(r).then(|| job.value(r).into()),
                     args: args.value(r).into(), started: at, ended: Some(now_ms()), status: "stopped", notices: None, error: Some(why),
                     kind: kind.is_valid(r).then(|| kind.value(r).into()), started_by: started_by.is_valid(r).then(|| started_by.value(r).into()),
-                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()) }, None);
+                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()), peak_memory: None }, None);
             }
         }
     }
@@ -1619,7 +1622,7 @@ mod tests {
         let run = |at: u64, by: &str| Line {
             id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
             started: at, ended: Some(at + 5), status: "ok", notices: None, error: None, kind: Some("view.rerun".into()),
-            started_by: Some(by.into()), attempt: None, parent: None,
+            started_by: Some(by.into()), attempt: None, parent: None, peak_memory: Some(at as i64 % 1000 + 1),
         };
         let (mut folds, mut lines, mut dones) = (HashMap::new(), vec![], vec![]);
         let base = 120_000; // (the minute from 120 s to 180 s)
@@ -1632,6 +1635,7 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].notices.as_deref(), Some("3 runs, 5 rows written"));
         assert_eq!(closed[0].started_by.as_deref(), Some("commits 1..3"));
+        assert_eq!(closed[0].peak_memory, Some(201), "a fold's peak is the most of its runs'");
         assert!(close(&mut folds, u64::MAX).is_empty(), "closed once");
         let mut out = vec![];
         take(&mut folds, &mut out, &mut dones, (run(base, "commit 1"), None, Some(Did::Ran)));

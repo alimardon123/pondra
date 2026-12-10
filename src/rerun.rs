@@ -1445,6 +1445,21 @@ async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> 
     session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await
 }
 
+/// `plan`'s rows; under `PONDRA_TRACE_RERUN`, with each of its operators' bytes on stderr as it ends (DataFusion's own
+/// metrics, as `EXPLAIN ANALYZE` has them): the peaks a run's `peak_memory` is made of (J9), and what each spilled and read.
+async fn collected(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
+    let frame = ctx.execute_logical_plan(plan).await?;
+    if !crate::env::is_set("PONDRA_TRACE_RERUN") {
+        return Ok(frame.collect().await?);
+    }
+    let task = Arc::new(frame.task_ctx());
+    let physical = frame.create_physical_plan().await?;
+    let rows = datafusion::physical_plan::collect(physical.clone(), task).await?;
+    let bytes = Some(vec![datafusion::common::format::MetricCategory::Bytes]);
+    eprintln!("rerun: a statement's operators, their bytes\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).set_metric_categories(bytes).indent(true));
+    Ok(rows)
+}
+
 /// The first-rows `Top` of a view's query (`Top::of`), when it fits the run: whole (`whole`) it keeps no key's rows apart, by
 /// its keys (`keys`) otherwise, and not through joins (`joins`). The same answer at CREATE and at every run, so CREATE keeps
 /// it (`Rerun::top`).
@@ -1477,10 +1492,10 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     let first = match Top::beneath(&plan) {
         // (a window's: the rows under it read, and each key's first counted from them, not sorted whole by the window)
         Some((under, shown)) => {
-            let input = ctx.execute_logical_plan(over_rows(&under)?).await?.collect().await?;
+            let input = collected(&ctx, over_rows(&under)?).await?;
             vec![top.rows(&Arc::new(peeled(&plan).schema().as_arrow().clone()), &input, &shown)?]
         }
-        None => ctx.execute_logical_plan(over_rows(&plan)?).await?.collect().await?,
+        None => collected(&ctx, over_rows(&plan)?).await?,
     };
     #[cfg(test)]
     FROM_CHANGE.lock().unwrap().insert(r.id.clone());
@@ -1764,7 +1779,7 @@ pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Resul
     let low = cut_scan(&k.low, &|scan: &LogicalPlan| in_place_of(scan, &rows))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
     let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
-    Ok(ctx.execute_logical_plan(p).await?.collect().await?)
+    collected(&ctx, p).await
 }
 
 /// May a row commits write to view `v`'s source touch no key of it (`rules_of_change::Change::cut`): a WHERE or an unnest
@@ -1877,7 +1892,7 @@ pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<
         }
         None => plan,
     };
-    Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
+    collected(&ctx, plan).await
 }
 
 /// `plan` with its table's scan read at the touched keys' rows only: a semi join on the keys
@@ -1960,7 +1975,7 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
         kept_as_written(&ctx);
         plan = semi(&plan, &keys.iter().map(|k| ident(k)).collect::<Vec<_>>(), t)?;
     }
-    Ok(ctx.execute_logical_plan(plan).await?.collect().await?)
+    collected(&ctx, plan).await
 }
 
 /// The view's rows `old` as a run reads them (`old_rows`), in one batch of its table's columns, then `_row_id`,
@@ -2081,7 +2096,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
     };
     let low = cut_scan(&k.low, &|_: &LogicalPlan| Ok(changed.clone()))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
-    let touched = some(&ctx.execute_logical_plan(LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?.collect().await?);
+    let touched = some(&collected(&ctx, LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?);
     if touched.is_empty() {
         return Ok(vec![]);
     }
@@ -2107,7 +2122,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         Some(n) => union(after, n)?,
         None => after,
     };
-    Ok(ctx.execute_logical_plan(semi(&after, &k.by, &touched)?).await?.collect().await?)
+    collected(&ctx, semi(&after, &k.by, &touched)?).await
 }
 
 /// A table a write changed, as a GROUP BY view that reads it works its groups out again (M18b, `views::rework`): its
@@ -2279,7 +2294,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             let on: Vec<Expr> = keys.iter().map(|k| same(Expr::Column(Column::new(Some("__now"), k)), Expr::Column(Column::new(Some("__touched"), k)))).collect();
             let plan = LogicalPlanBuilder::from(now.into_unoptimized_plan()).alias("__now")?.join_on(groups, JoinType::LeftSemi, on)?.build()?;
             let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
-            ctx.execute_logical_plan(plan).await?.collect().await?
+            collected(&ctx, plan).await?
         }
     };
     Ok((touched, rows))
