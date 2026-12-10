@@ -246,20 +246,26 @@ fn all<'a>(es: impl IntoIterator<Item = &'a Arc<dyn PhysicalExpr>>, any: &mut bo
         .collect()
 }
 
-/// `p` rebuilt with its expressions checked, where it has any arithmetic (a node of a kind not listed is left as it is).
+/// `p` rebuilt with its expressions checked, where it has any arithmetic: a node with nothing to check comes back as `p` itself,
+/// before anything is built (a node of a kind not listed is left as it is).
 fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let mut any = false;
     let new: Arc<dyn ExecutionPlan> = if let Some(x) = p.downcast_ref::<ProjectionExec>() {
         let es = all(x.expr().iter().map(|e| &e.expr), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         let named = es.into_iter().zip(x.expr()).map(|(e, old)| ProjectionExpr::new(e, old.alias.clone()));
         Arc::new(ProjectionExec::try_new_with_schema_metadata(named, Arc::clone(x.input()), &x.schema())?)
     } else if let Some(x) = p.downcast_ref::<FilterExec>() {
         let e = all([x.predicate()], &mut any)?.remove(0);
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(FilterExecBuilder::from(x).with_predicate(e).build()?)
     } else if let Some(x) = p.downcast_ref::<AggregateExec>() {
         let g = x.group_expr();
         let groups = all(g.expr().iter().map(|(e, _)| e), &mut any)?;
-        let groups = PhysicalGroupBy::new(groups.into_iter().zip(g.expr()).map(|(e, (_, n))| (e, n.clone())).collect(), g.null_expr().to_vec(), g.groups().to_vec(), g.has_grouping_set());
         let filters: Vec<Option<Arc<dyn PhysicalExpr>>> = x.filter_expr().iter().map(|f| f.as_ref().map(|f| all([f], &mut any).map(|mut v| v.remove(0))).transpose()).collect::<Result<_>>()?;
         let aggregates = x
             .aggr_expr()
@@ -290,30 +296,49 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
                 })
             })
             .collect::<Result<_>>()?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
+        let groups = PhysicalGroupBy::new(groups.into_iter().zip(g.expr()).map(|(e, (_, n))| (e, n.clone())).collect(), g.null_expr().to_vec(), g.groups().to_vec(), g.has_grouping_set());
         Arc::new(AggregateExec::try_new(*x.mode(), groups, aggregates, filters, Arc::clone(x.input()), x.input_schema())?)
     } else if let Some(x) = p.downcast_ref::<SortExec>() {
         let es = all(x.expr().iter().map(|s| &s.expr), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         let Some(order) = LexOrdering::new(es.into_iter().zip(x.expr().iter()).map(|(expr, s)| PhysicalSortExpr { expr, options: s.options })) else {
             return Ok(Transformed::no(p));
         };
         Arc::new(SortExec::new(order, Arc::clone(x.input())).with_fetch(x.fetch()).with_preserve_partitioning(x.preserve_partitioning()))
     } else if let Some(x) = p.downcast_ref::<BoundedWindowAggExec>() {
         let ws = windows(x.window_expr(), &x.input().schema(), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(BoundedWindowAggExec::try_new(ws, Arc::clone(x.input()), x.input_order_mode.clone(), repartitions(config))?)
     } else if let Some(x) = p.downcast_ref::<WindowAggExec>() {
         let ws = windows(x.window_expr(), &x.input().schema(), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(WindowAggExec::try_new(ws, Arc::clone(x.input()), repartitions(config))?)
     } else if let Some(x) = p.downcast_ref::<HashJoinExec>() {
         let on = x.on().iter().map(|(l, r)| Ok((all([l], &mut any)?.remove(0), all([r], &mut any)?.remove(0)))).collect::<Result<_>>()?;
         let filter = x.filter().map(|f| join_filter(f, &mut any)).transpose()?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         x.builder().with_on(on).with_filter(filter).build_exec()?
     } else if let Some(x) = p.downcast_ref::<NestedLoopJoinExec>() {
         let filter = x.filter().map(|f| join_filter(f, &mut any)).transpose()?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(NestedLoopJoinExecBuilder::from(x).with_filter(filter).build()?)
     } else {
         return Ok(Transformed::no(p));
     };
-    Ok(if any { Transformed::yes(new) } else { Transformed::no(p) })
+    Ok(Transformed::yes(new))
 }
 
 /// A window's functions with their arguments, partitions and orders checked, over `input`'s rows. DataFusion rebuilds a
@@ -966,6 +991,27 @@ mod tests {
             got => wrong.push(format!("{sql}: {got:?}, not 22003")),
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A plan with nothing to check comes back as the same `Arc` at every node: a filter, two aggregates, a sort and a projection
+    /// with no `+`, `-` or `*` (`Checked` builds nothing). With them, the plan is rebuilt once, and running `Checked` on that
+    /// again returns it as it is (a checked `+` is a `Fast`, which it doesn't check again).
+    #[tokio::test]
+    async fn a_plan_with_nothing_to_check_comes_back_as_the_same_plan() -> anyhow::Result<()> {
+        use super::Checked;
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        let ctx = SessionContext::new(); // (a bare session: none of Pondra's rules)
+        let from = "(VALUES (1, 2), (1, 3), (2, 4)) v(k, x)";
+        let plain = ctx.sql(&format!("SELECT k, count(*), sum(x) FROM {from} WHERE x > 1 GROUP BY k ORDER BY k")).await?.create_physical_plan().await?;
+        let same = Checked.optimize(plain.clone(), ctx.state().config_options())?;
+        assert!(Arc::ptr_eq(&plain, &same), "a plan with nothing to check was rebuilt");
+
+        let arithmetic = ctx.sql(&format!("SELECT k, count(*), sum(x + 1) FROM {from} WHERE x > 1 GROUP BY k ORDER BY k * 2")).await?.create_physical_plan().await?;
+        let checked = Checked.optimize(arithmetic.clone(), ctx.state().config_options())?;
+        assert!(!Arc::ptr_eq(&arithmetic, &checked), "a plan with `+` and `*` was not rebuilt");
+        let again = Checked.optimize(checked.clone(), ctx.state().config_options())?;
+        assert!(Arc::ptr_eq(&checked, &again), "a plan with nothing left to check was rebuilt");
+        Ok(())
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)
