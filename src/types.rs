@@ -181,12 +181,12 @@ pub async fn columns(lake: &Lake, cols: &[ast::ColumnDef]) -> Result<(Vec<ast::C
     Ok((out, enums, sql_types))
 }
 
-/// A column's type as SQL writes it (`SHOW CREATE`, `pondra.parts`): an enum's, `UUID`, or what its
-/// Arrow type is (`objects::sql_type`).
+/// A column's type as SQL writes it (`SHOW CREATE`, `pondra.parts`): an enum's, `uuid`, or what its
+/// Arrow type is (`objects::sql_type`), in the one case every door gives a type in (`type_names`).
 pub fn shown(c: &crate::store::Col) -> String {
     match (&c.labels, &c.held) {
         (Some(e), _) => e.sql(),
-        (None, Some(t)) => t.to_uppercase(),
+        (None, Some(t)) => t.to_lowercase(),
         (None, None) => crate::objects::sql_type(&c.dtype),
     }
 }
