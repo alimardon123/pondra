@@ -2328,9 +2328,10 @@ mod tests {
                     assert!(!views.iter().any(|(name, _)| crate::rerun::running(&app.lake, name)), "a run still going after {after}");
                 }
             };
-            // (a view's producer's mark: its last run's `done`)
+            // (a view's producer's mark, by its job id (J5a): its last run's `done`)
             async fn mark(lake: &crate::store::Lake, name: &str) -> u64 {
-                lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(name))).await.unwrap().unwrap()
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(crate::views::job_id(name, &v)))).await.unwrap().unwrap()
             }
             // (what a run of `name` as of `now` works out from its last run's `done`, and why)
             async fn ran(lake: &crate::store::Lake, name: &str, done: u64, now: u64) -> (Work, String) {
