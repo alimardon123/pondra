@@ -1547,21 +1547,23 @@ impl TableMeta {
         }
     }
 
-    /// `described()`, a history view's columns as it is read (`views::history_view`): its versions' without `__delete`,
-    /// then each version's `__start_at` and `__end_at`, of `sequence_by`'s type. What the catalogs list of it
-    /// (`pg_catalog`, `pondra.parts`), as the SQL door's listing did before step 8 D2b.
+    /// `described()`, a history view's columns as it is read (`views::history_view`): its versions' without `__delete`
+    /// (`views::DELETE`), then each version's `__start_at` and `__end_at` (`versions::START`, `END`), of `sequence_by`'s
+    /// type. What the catalogs list of it (`pg_catalog`, `pondra.parts`), as the SQL door's listing did before step 8 D2b;
+    /// `views::tests::a_history_views_listing_is_what_it_reads` holds the two to each other.
     pub fn as_read(&self) -> TableMeta {
+        use crate::versions::{END, START};
         let mut t = self.described();
         let Some(h) = &self.history else { return t };
         let mut list = t.list().clone();
         let at = list.columns.iter().find(|c| c.name == h.sequence_by).cloned();
-        let gone: Vec<u32> = list.columns.iter().filter(|c| c.name == "__delete").map(|c| c.id).collect();
-        list.columns.retain(|c| c.name != "__delete");
+        let gone: Vec<u32> = list.columns.iter().filter(|c| c.name == crate::views::DELETE).map(|c| c.id).collect();
+        list.columns.retain(|c| c.name != crate::views::DELETE);
         list.order.retain(|id| !gone.contains(id));
         if let Some(at) = at {
             let next = list.columns.iter().map(|c| c.id).max().unwrap_or(0);
-            for (id, name) in [(next + 1, "__start_at"), (next + 2, "__end_at")] {
-                let not_null = name == "__start_at" && at.not_null; // (the next version's start: none for the last)
+            for (id, name) in [(next + 1, START), (next + 2, END)] {
+                let not_null = name == START && at.not_null; // (the end is the next version's start: none for the last)
                 list.columns.push(Col { id, name: name.into(), stored: None, not_null, default: None, identity: None, labels: None, about: None, ..at.clone() });
                 if !list.order.is_empty() {
                     list.order.push(id);

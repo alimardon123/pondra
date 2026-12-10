@@ -127,6 +127,11 @@ pub struct Hop {
 
 pub use crate::table_record::{Expect, History, OnViolation};
 
+/// The column a history view's stored rows say a delete by (its `delete_when`): readers don't see it. Each version's
+/// start and end, which they do see, are `versions::START` and `versions::END`. The one home of these names for
+/// `history_view` and the catalogs' listing of a history view (`TableMeta::as_read`).
+pub const DELETE: &str = "__delete";
+
 /// A history view's table as it is read: its versions, each with `__start_at` and `__end_at`. Its versions are read
 /// under a name of their own for the moment it is planned: the context's catalog is the query's, so one query that
 /// reads two history views (one entity's history from several sources) would name them both.
@@ -134,11 +139,12 @@ pub async fn history_view(ctx: &datafusion::prelude::SessionContext, base: std::
     let versions = format!("__versions_{}", uuid::Uuid::new_v4().simple());
     let aux = datafusion::prelude::SessionContext::new_with_state(ctx.state());
     aux.register_table(versions.as_str(), base.clone())?;
-    let keep: Vec<String> = base.schema().fields().iter().map(|f| f.name().clone()).filter(|n| n != "__delete" && (sys || !crate::text::NAMES.contains(&n.as_str()))).map(|n| quoted(&n)).collect();
+    let keep: Vec<String> = base.schema().fields().iter().map(|f| f.name().clone()).filter(|n| n != DELETE && (sys || !crate::text::NAMES.contains(&n.as_str()))).map(|n| quoted(&n)).collect();
     let key = h.key.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
     let seq = quoted(&h.sequence_by);
-    let shown = if h.deletes { "WHERE NOT coalesce(\"__delete\", false)" } else { "" };
-    let sql = format!("SELECT {}, \"__start_at\", \"__end_at\" FROM (SELECT *, {seq} AS \"__start_at\", lead({seq}) OVER (PARTITION BY {key} ORDER BY {seq}) AS \"__end_at\" FROM \"{versions}\") AS __h {shown}", keep.join(", "));
+    let shown = if h.deletes { format!("WHERE NOT coalesce(\"{DELETE}\", false)") } else { String::new() };
+    let (start, end) = (crate::versions::START, crate::versions::END);
+    let sql = format!("SELECT {}, \"{start}\", \"{end}\" FROM (SELECT *, {seq} AS \"{start}\", lead({seq}) OVER (PARTITION BY {key} ORDER BY {seq}) AS \"{end}\" FROM \"{versions}\") AS __h {shown}", keep.join(", "));
     let view = crate::engine::sql(&aux, &sql).await.map(|d| d.into_view()); // (its plan holds the table: the name can go)
     aux.deregister_table(versions.as_str())?;
     view
@@ -1126,7 +1132,8 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         if let Some(c) = h.key.iter().chain([&h.sequence_by]).find(|c| !has(c)) {
             bail!("{c}: PRIMARY KEY ({}) and sequence_by = {} name columns the view's query gives", h.key.join(", "), h.sequence_by);
         }
-        ensure!(!has("__start_at") && !has("__end_at"), "__start_at and __end_at are a history view's own columns: name yours something else");
+        let (start, end) = (crate::versions::START, crate::versions::END);
+        ensure!(!has(start) && !has(end), "{start} and {end} are a history view's own columns: name yours something else");
     }
     if finish.is_some() {
         // (0.32 would read its partial rows as the view's: ADR-055)
@@ -3771,6 +3778,28 @@ mod tests {
         let said = retired(&kv(&[("history", "id"), ("sequence_by", "at"), ("delete_when", "op = 'D'")])).unwrap_err();
         assert!(format!("{said:#}").contains("CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''')"), "{said:#}");
         assert!(retired(&kv(&[(KEY, "id")])).is_err(), "the key goes in the list, not WITH");
+    }
+
+    /// A history view's columns as the catalogs list them (`TableMeta::as_read`: `pg_catalog`, `information_schema`,
+    /// `pondra.parts`) are the ones its readers get (`history_view`, through the SQL door's session): the same names and
+    /// types in the same order, so the two can't drift.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_history_views_listing_is_what_it_reads() -> Result<()> {
+        use datafusion::arrow::datatypes::DataType;
+        let lake = Lake::open(&format!("memory://history-listed-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "changes_in", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["op", "Utf8"], ["at", "Int64"]]}"#).await?;
+        let made = "CREATE MATERIALIZED VIEW people (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, op, at FROM changes_in";
+        let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(made) else { panic!("{made}") };
+        crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
+        let meta = lake.cat.meta(&table_key("people")).await?.expect("people's entry");
+        assert!(meta.history.is_some(), "a history view");
+        let listed: Vec<(String, DataType)> = meta.as_read().list().columns.iter().map(|c| (c.name.clone(), crate::answer::dtype(&c.dtype).unwrap())).collect();
+        let ctx = session_for(&lake, "SELECT * FROM people", "", None, &crate::rights::Scope::everything()).await?;
+        let read: Vec<(String, DataType)> = ctx.table("people").await?.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
+        assert_eq!(listed, read, "listed as it is read");
+        let names: Vec<&str> = read.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(names, ["id", "name", "op", "at", crate::versions::START, crate::versions::END], "no {DELETE}");
+        Ok(())
     }
 
     /// One query reads two history views (an entity's history from several sources: the flows guide): each is read under
