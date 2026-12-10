@@ -1066,6 +1066,10 @@ mod tests {
             ("recent_rows", "SELECT id, amount FROM o WHERE ts > now() - INTERVAL '1 day'", "full", w("now() answers otherwise as time passes")),
             ("recent_counts", "SELECT g, count(*) AS n FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("now() answers otherwise as time passes")),
             ("recent_flags", "SELECT g, sum(CASE WHEN ts > now() - INTERVAL '1 day' THEN 1 ELSE 0 END) AS n FROM o GROUP BY g", "full", w("now() answers otherwise as time passes")),
+            // (12-10 audit L2: a projection it gives its rows through only stamps them; one below a filter or a GROUP BY decides)
+            ("stamped_below", "SELECT id, seen FROM (SELECT id, now() AS seen FROM o) s", "incremental", None),
+            ("fresh_below", "SELECT id FROM (SELECT id, ts > now() - INTERVAL '1 day' AS fresh FROM o) s WHERE fresh", "full", w("now() answers otherwise as time passes")),
+            ("fresh_groups", "SELECT fresh, count(*) AS n FROM (SELECT ts > now() - INTERVAL '1 day' AS fresh FROM o) s GROUP BY fresh", "full", w("now() answers otherwise as time passes")),
             // each other branch of made's tree
             ("ranked", "SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", "full", k("ORDER BY or LIMIT over orders looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),

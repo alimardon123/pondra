@@ -121,7 +121,7 @@ pub(crate) fn params(p: &mut Parser) -> Result<Vec<Param>> {
         })?;
         let (name, ty) = match unnamed {
             Some(ast::DataType::Custom(n, m)) if m.is_empty() && n.0.len() == 1 && !crate::text::loose(Some(&n.to_string())) => (object(&n), None), // (`f(x)`: a name, untyped, as DuckDB's)
-            Some(t) => (i.to_string(), Some(t.to_string())),
+            Some(t) => (i.to_string(), Some(crate::text::print(&t))),
             None => {
                 let name = match p.peek_token().token {
                     Token::Placeholder(n) if n.len() > 1 && !n[1..].starts_with(|c: char| c.is_ascii_digit()) => {
@@ -131,11 +131,11 @@ pub(crate) fn params(p: &mut Parser) -> Result<Vec<Param>> {
                     _ => ident(&p.parse_identifier()?),
                 };
                 let typed = !matches!(p.peek_token().token, Token::Comma | Token::RParen | Token::Eq) && !matches!(p.peek_token().token, Token::Word(ref w) if w.keyword == Keyword::DEFAULT);
-                (name, if typed { Some(p.parse_data_type()?.to_string()) } else { None })
+                (name, if typed { Some(crate::text::print(&p.parse_data_type()?)) } else { None })
             }
         };
         let default = match p.parse_keyword(Keyword::DEFAULT) || p.consume_token(&Token::Eq) {
-            true => Some(p.parse_expr()?.to_string()),
+            true => Some(crate::text::print(&p.parse_expr()?)),
             false => None,
         };
         Ok(Param { name, ty, default })
@@ -178,7 +178,7 @@ pub fn columns_of(returns: &str) -> Result<Vec<(String, String)>> {
     let inner = returns.trim().strip_prefix("TABLE").context("not a table")?.trim();
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(inner)?;
     p.expect_token(&Token::LParen)?;
-    let cols = p.parse_comma_separated(|p| Ok((ident(&p.parse_identifier()?), p.parse_data_type()?.to_string())))?;
+    let cols = p.parse_comma_separated(|p| Ok((ident(&p.parse_identifier()?), crate::text::print(&p.parse_data_type()?))))?;
     p.expect_token(&Token::RParen)?;
     Ok(cols)
 }
@@ -264,7 +264,7 @@ pub(crate) fn values_apart(q: &mut ast::Query, own: usize) -> bool {
     if &*q.body as *const ast::SetExpr as usize == own || crate::walk::visit_expressions(&v.rows, sub).is_continue() {
         return false;
     }
-    let select = |row: &[Expr]| format!("SELECT {}", row.iter().enumerate().map(|(i, e)| format!("{e} AS column{}", i + 1)).collect::<Vec<_>>().join(", "));
+    let select = |row: &[Expr]| format!("SELECT {}", row.iter().enumerate().map(|(i, e)| format!("{} AS column{}", crate::text::print(e), i + 1)).collect::<Vec<_>>().join(", "));
     let Ok(union) = parse_query(&v.rows.iter().map(|r| select(&r.content)).collect::<Vec<_>>().join(" UNION ALL ")) else { return false };
     q.body = union.body;
     true
@@ -997,7 +997,7 @@ impl VisitorMut for Expander<'_> {
                 let cols = columns_of(ret)?;
                 let quoted = |c: &str| ast::Ident::with_quote('"', c).to_string();
                 let select = cols.iter().map(|(c, t)| format!("CAST({} AS {t}) AS {}", quoted(c), quoted(c))).collect::<Vec<_>>().join(", ");
-                parse_query(&format!("SELECT {select} FROM ({q}) AS \"_f\"({})", cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
+                parse_query(&format!("SELECT {select} FROM ({}) AS \"_f\"({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
             }
             None => Ok(q),
         });
@@ -1035,6 +1035,8 @@ pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_from_first_query_is_seen_wherever_duckdb_takes_one() {
         let seen = |s: &str| super::FROM_FIRST.is_match(s);
@@ -1053,5 +1055,32 @@ mod tests {
         for s in ["SELECT a FROM t", "DELETE FROM t", "UPDATE t SET a = 1 FROM u", "INSERT INTO t SELECT a FROM u", "INSERT INTO t (a) SELECT a FROM u", "SELECT * EXCEPT (a) FROM t"] {
             assert!(!seen(s), "{s}");
         }
+    }
+
+    /// A RETURNS TABLE function whose body selects a quoted literal answers it as written: `'a''''b'` is `a''b`.
+    #[tokio::test]
+    async fn a_table_functions_body_selecting_a_quoted_literal_answers_as_written() -> Result<()> {
+        use datafusion::arrow::util::pretty::pretty_format_batches;
+        use datafusion::prelude::SessionContext;
+        let r = Routine {
+            kind: Kind::Table,
+            params: vec![],
+            language: "sql".into(),
+            body: "SELECT 'a''''b' AS x".into(),
+            returns: Some("TABLE (x VARCHAR)".into()),
+            with: Options::default(),
+        };
+        let all = HashMap::from([("f".to_string(), r)]);
+        let (lake, views, columns) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut ex = Expander { name: "", all: &all, lake: &lake, views: &views, outside: &[], formats: &[], depth: 0, own: 0, columns: &columns, scopes: vec![] };
+        let mut q = parse_query("SELECT * FROM f() AS f")?;
+        if let std::ops::ControlFlow::Break(e) = crate::walk::visit_mut(&mut q, &mut ex) {
+            return Err(e);
+        }
+        let sql = crate::text::print(&q);
+        let batches = SessionContext::new().sql(&sql).await?.collect().await?;
+        let text = pretty_format_batches(&batches)?.to_string();
+        assert!(text.contains("a''b"), "{sql}\n{text}");
+        Ok(())
     }
 }

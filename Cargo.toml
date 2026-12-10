@@ -30,8 +30,9 @@ doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "d
 # wasmtime and Cranelift are 6.5% of the shipped program's code (12-09, step 16's lean pass).
 wasm-host = ["lake", "dep:wasmtime"]
 # Spark SQL: its language (`SET language = spark`, `spark_sql('…')`) and PySpark's functions (`sparksql/`, datafusion-spark).
-# A page has it (web/ asks for it). A build without it refuses Spark SQL by name (`kept.rs`); Pondra's own SQL keeps
-# every function it had, `mode` among them (`quantiles::Mode`). Spark's part is 2.0% of the shipped program's code (12-09).
+# A page has it (web/ asks for it). A build without it refuses Spark SQL by name (`kept.rs`), and also refuses by name each
+# function the spark set adds (`kept::SPARK_NAMES`: `pmod`, `format_string`, and the `spark_` names a view made in Spark SQL
+# keeps); `mode` and `list_mode` are the core's (`quantiles::Mode`). Spark's part is 2.0% of the shipped program's code (12-09).
 spark = ["dep:datafusion-spark", "dep:quick-xml"]
 # jemalloc's heap profiling and statistics built in (Linux), for a soak whose nodes dump their
 # heaps: soak.yml's `binary: heap`, read by tools/heap_report.py. Off unless asked: a node built

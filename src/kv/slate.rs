@@ -73,6 +73,7 @@ pub(crate) struct Writer {
     wal: Arc<WholeWal>,
     flush_now: bool, // a local lake's writer: each write's WAL flushed at once (`write`)
     node: Arc<crate::node_state::NodeState>, // whose: its flushes and upkeep are on its list, and end with it (its `serving` says the upkeep may start)
+    tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
 
 /// A follower's view of the bucket: SlateDB's reader, which follows the manifest and never writes.
@@ -80,6 +81,7 @@ pub(crate) struct Reader {
     r: DbReader,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
+    tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
 
 impl Writer {
@@ -127,7 +129,7 @@ impl Writer {
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
         // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
         let upkeep = upkeep(wal.clone() as Store, lake, compactor_options.unwrap_or_default(), garbage_collector_options.unwrap_or_default(), local, &node);
-        Ok(Writer { db, upkeep, blocks, wal, flush_now: local, node })
+        Ok(Writer { db, upkeep, blocks, wal, flush_now: local, node, tasks: tokio::runtime::Handle::current() })
     }
 }
 
@@ -140,7 +142,7 @@ impl Reader {
         let (cache, blocks) = caches();
         let wal = WholeWal::over(store);
         let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
-        Ok(Reader { r, blocks, wal })
+        Ok(Reader { r, blocks, wal, tasks: tokio::runtime::Handle::current() })
     }
 }
 
@@ -232,8 +234,11 @@ impl Kv for Writer {
     }
 
     async fn close(&self) -> Result<(), Error> {
+        if ended(&self.tasks).await {
+            return Err(stopped_unclosed()); // (nothing to stop or flush: its tasks are gone, and SlateDB's close would wait for them forever)
+        }
         self.upkeep.stop().await;
-        Ok(self.db.close().await?)
+        Ok(guarded(self.db.close()).await?)
     }
 }
 
@@ -275,7 +280,10 @@ impl Kv for Reader {
     }
 
     async fn close(&self) -> Result<(), Error> {
-        Ok(self.r.close().await?)
+        if ended(&self.tasks).await {
+            return Err(stopped_unclosed());
+        }
+        Ok(guarded(self.r.close()).await?)
     }
 }
 
@@ -287,7 +295,7 @@ impl crate::ledger::Charged for Reader {
 
 impl Written for WriteHandle {
     fn durable(&self) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(async move { self.await_durable().await.map_err(Error::from) })
+        Box::pin(async move { guarded(self.await_durable()).await })
     }
 }
 
@@ -304,13 +312,25 @@ impl Written for WriteHandle {
 async fn guarded<T>(call: impl std::future::Future<Output = Result<T, slatedb::Error>>) -> Result<T, Error> {
     match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(call)).await {
         Ok(r) => Ok(r?),
-        Err(p) if crate::spawns::said(&*p).contains(CLOSED_SEND) => Err(Error::new(false, "the catalog's store stopped without being closed (the runtime its tasks ran on ended)")),
+        Err(p) if crate::spawns::said(&*p).contains(CLOSED_SEND) => Err(stopped_unclosed()),
         Err(p) => std::panic::resume_unwind(p),
     }
 }
 
 /// SlateDB's words for a send to its tasks once they are gone with no close said (`guarded`).
 const CLOSED_SEND: &str = "Failed to send message to unbounded channel";
+
+/// Has the runtime the store's tasks run on ended under them, with no close (`guarded`'s case)? A task spawned on an ended
+/// runtime is cancelled at once. SlateDB's close then never returns (it waits for a result its dropped tasks never write),
+/// so a close asks this first.
+async fn ended(tasks: &tokio::runtime::Handle) -> bool {
+    tasks.spawn(async {}).await.is_err_and(|e| e.is_cancelled())
+}
+
+/// The error of a store whose tasks ended with no close (`guarded`, `ended`): not a closed one, which is a fence.
+fn stopped_unclosed() -> Error {
+    Error::new(false, "the catalog's store stopped without being closed (the runtime its tasks ran on ended)")
+}
 
 fn whole() -> ScanOptions {
     const AHEAD: usize = 1 << 20;
@@ -886,7 +906,8 @@ mod tests {
     /// A catalog whose SlateDB tasks ended without a close (their runtime dropped under them, as a test's is at its end
     /// while a job's run on the queries' runtime still writes) refuses a write with an error, not a panic: SlateDB panics
     /// on its closed channel, and that panic in the node's own work stopped #1480's unit tests mid-run (12-09). Not a closed
-    /// error either: that is a fence, which a writer restarts for.
+    /// error either: that is a fence, which a writer restarts for. Its close answers with the same error, where SlateDB's
+    /// close waits for its gone tasks forever.
     #[test]
     fn a_catalog_whose_tasks_ended_unclosed_refuses_a_write() {
         let store: Store = Arc::new(object_store::memory::InMemory::new());
@@ -898,6 +919,10 @@ mod tests {
         here.block_on(async move {
             let wrote = tokio::time::timeout(Duration::from_secs(10), w.write(&[("after".into(), Bytes::from_static(b"v"))], &[])).await.expect("an answer, not a wait");
             let e = wrote.err().expect("refused");
+            assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
+            // (12-10 audit L9: its close answers too, with the same error, where SlateDB's close waited for its gone tasks forever)
+            let closed = tokio::time::timeout(Duration::from_secs(10), w.close()).await.expect("an answer, not a wait");
+            let e = closed.err().expect("refused");
             assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
             drop(w);
         });

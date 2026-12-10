@@ -151,7 +151,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
             let Some(turn) = kept.turns.take(&producer, &producer, std::mem::take, |x| x.own.is_none_or(|t| t <= now)) else { continue }; // (running, or backing off)
             let began = crate::log::now_ms();
             let how = crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
-            let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch)>> = async {
+            let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch, usize)>> = async {
                 let rows = tail(lake, &task.source, done, Some(hwm), false).await?;
                 if rows.iter().all(|b| b.num_rows() == 0) {
                     return Ok(None); // nothing new for this task: no run, no commit
@@ -160,17 +160,17 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 // commit names, so a RENAME of the target and a CREATE under its name while the query runs don't take the rows:
                 // 12-10 audit M2)
                 let meta = lake.table_meta(&task.target).await?;
-                let rows = run(lake, task, s as u32, rows).await?;
-                let batch = target_rows(&meta, task, &rows)?;
-                Ok(Some((meta, batch)))
+                let (rows, peak) = crate::query::peaked(&lake.rt.memory_pool, run(lake, task, s as u32, rows)).await; // (its row's peak_memory, J9)
+                let batch = target_rows(&meta, task, &rows?)?;
+                Ok(Some((meta, batch, peak)))
             }
             .await;
-            let (meta, batch) = match read {
+            let (meta, batch, peak) = match read {
                 Ok(Some(read)) => read,
                 Ok(None) => continue, // (its turn ends as it drops, with nothing noted)
                 Err(e) => {
                     let out: Result<crate::runs::Did> = Err(e);
-                    crate::runs::ran(app, how, &key[2..], &producer, began, &out, None); // (its row in the run log says why)
+                    crate::runs::ran(app, how, &key[2..], &producer, began, 0, &out, None); // (its row in the run log says why)
                     ended(app, turn, &out.map(|_| ()));
                     continue;
                 }
@@ -182,13 +182,13 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
             runs.push(async move {
                 // (its row in the run log as it ends: the rows it appended, or why it failed; a look with nothing new has none)
                 let job = src.producer.clone();
-                let out: Result<crate::runs::Did> = async {
+                let (out, shaped_peak): (Result<crate::runs::Did>, _) = crate::query::peaked(&lake.rt.memory_pool, async {
                     let shaped = shape(lake, &meta, &target, batch, &src.producer).await?;
                     let ack = log.queue_shaped(target, src, shaped).await?.await?;
                     Ok(crate::runs::Did::of(&ack, rows_out))
-                }
+                })
                 .await;
-                crate::runs::ran(app, how, &name, &job, began, &out, None);
+                crate::runs::ran(app, how, &name, &job, began, peak.max(shaped_peak), &out, None);
                 let out = out.map(|_| ()); // (output, its checks' findings and progress in one commit; a run whose rows a check refuses fails alone, as before)
                 ended(app, turn, &out);
                 out

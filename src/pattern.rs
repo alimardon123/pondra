@@ -560,7 +560,7 @@ fn within_interval(e: &Expr) -> Result<String> {
         Expr::Interval(Interval { value, .. })
             if matches!(value.as_ref(), Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Number(..), .. })) =>
         {
-            Ok(e.to_string())
+            Ok(crate::text::print(e))
         }
         _ => Err(coded("42601", "MATCH_RECOGNIZE: WITHIN takes an interval, as INTERVAL '1' HOUR")),
     }
@@ -588,8 +588,8 @@ fn clause_of<'a>(pattern: &MatchRecognizePattern, symbols: &'a [SymbolDefinition
         }
     }
     Ok(match symbols.split_first() {
-        Some((w, rest)) if w.symbol.quote_style.is_none() && w.symbol.value == WITHIN => (pattern.to_string(), Some(Cow::Borrowed(&w.definition)), rest),
-        _ => (pattern.to_string(), None, symbols),
+        Some((w, rest)) if w.symbol.quote_style.is_none() && w.symbol.value == WITHIN => (crate::text::print(pattern), Some(Cow::Borrowed(&w.definition)), rest),
+        _ => (crate::text::print(pattern), None, symbols),
     })
 }
 
@@ -780,7 +780,7 @@ pub fn open(sql: &str, lake: &HashMap<String, Vec<String>>, functions: &dyn Func
     let TableFactor::Derived { subquery, .. } = layer(&clause, lake, true)? else {
         bail!("MATCH_RECOGNIZE: open mode gave no derived table");
     };
-    let inner = format!("SELECT * FROM ({subquery}) AS __mr_open");
+    let inner = format!("SELECT * FROM ({}) AS __mr_open", crate::text::print(&*subquery));
     let outer = match plain {
         true => None,
         false => {
@@ -797,7 +797,7 @@ pub fn open(sql: &str, lake: &HashMap<String, Vec<String>>, functions: &dyn Func
                 *a = alias.clone();
             }
             s.from[0].relation = relation;
-            Some(query.to_string())
+            Some(crate::text::print(&query))
         }
     };
     Ok(Open { inner, outer, table: input, time, part, look: look_of(measures, symbols)?, within: within.is_some() })
@@ -1124,14 +1124,14 @@ fn layer(t: &TableFactor, lake: &HashMap<String, Vec<String>>, open: bool) -> Re
         }
     }
     let has_row = input_cols.is_some_and(|c| c.iter().any(|x| x == ROW_ID));
-    let part_written: Vec<String> = partition_by.iter().map(|e| e.to_string()).collect();
+    let part_written: Vec<String> = partition_by.iter().map(crate::text::print).collect();
     let part: Vec<String> = partition_by.iter().map(column_name).collect::<Result<Vec<String>>>()?;
     let order_names: Vec<String> = match all {
         true => order_by.iter().map(|o| order_column(&o.expr)).collect::<Result<Vec<String>>>()?,
         false => vec![],
     };
     let dirs: Vec<String> = order_by.iter().map(|o| direction(&o.options)).collect();
-    let mut order_w: Vec<String> = order_by.iter().zip(&dirs).map(|(o, d)| format!("{}{d}", o.expr)).collect();
+    let mut order_w: Vec<String> = order_by.iter().zip(&dirs).map(|(o, d)| format!("{}{d}", crate::text::print(&o.expr))).collect();
     if has_row {
         order_w.push(ROW_ID.to_string());
     }
@@ -1157,7 +1157,7 @@ fn layer(t: &TableFactor, lake: &HashMap<String, Vec<String>>, open: bool) -> Re
 
     // L1: the rows, with the keys, the conditions, the glue's columns and the navigation columns
     let row = if has_row { ", _row_id AS __mr_row" } else { "" };
-    let orders: String = order_by.iter().enumerate().map(|(i, o)| format!(", {} AS __mr_o{i}", o.expr)).collect();
+    let orders: String = order_by.iter().enumerate().map(|(i, o)| format!(", {} AS __mr_o{i}", crate::text::print(&o.expr))).collect();
     let defined: String = conds.iter().enumerate().map(|(k, c)| format!(", {c} AS __mr_d{k}")).collect();
     let glue_rows: String = cx.rows.iter().enumerate().map(|(j, r)| format!(", {r} AS __mr_r{j}")).collect();
     let glue_values: String = cx.values.iter().enumerate().map(|(j, v)| format!(", {v} AS __mr_v{j}")).collect();
@@ -1440,7 +1440,7 @@ fn glue_text(e: Expr, k: usize, cx: &mut Cx) -> Result<String> {
     if let Some(err) = glue.err {
         return Err(err);
     }
-    Ok(x.to_string())
+    Ok(crate::text::print(&x))
 }
 
 /// Walks a glue's expression in order, putting each node `glue_node` gives a name in place of the node.
@@ -1733,7 +1733,7 @@ fn plain(e: &Expr) -> String {
         }
         ControlFlow::<()>::Continue(())
     });
-    e.to_string()
+    crate::text::print(&e)
 }
 
 /// Whether an expression reads the match (a navigation, CLASSIFIER or MATCH_NUMBER) anywhere in it.
@@ -1801,13 +1801,13 @@ fn define_error(sym: &str, what: String) -> anyhow::Error {
 
 /// `x` as SQL, with each expression that `node` translates swapped for the translation, in parentheses (so the
 /// translation keeps its place among operators).
-fn written<T: VisitMut + Display>(mut x: T, cx: &mut Cx) -> Result<String> {
+fn written<T: VisitMut + Clone + Display>(mut x: T, cx: &mut Cx) -> Result<String> {
     let mut swap = Swap { cx, texts: vec![], err: None };
     let _ = crate::walk::visit_mut(&mut x, &mut swap);
     if let Some(e) = swap.err {
         return Err(e);
     }
-    let mut out = x.to_string();
+    let mut out = crate::text::print(&x);
     for (k, t) in swap.texts.iter().enumerate() {
         out = out.replace(&format!("__mr_p{k}__"), &format!("({t})"));
     }
@@ -1815,7 +1815,7 @@ fn written<T: VisitMut + Display>(mut x: T, cx: &mut Cx) -> Result<String> {
 }
 
 /// `x` read inside an aggregate (see `Mode::Aggregate`).
-fn inside<T: VisitMut + Display>(x: T, cx: &mut Cx) -> Result<String> {
+fn inside<T: VisitMut + Clone + Display>(x: T, cx: &mut Cx) -> Result<String> {
     let saved = std::mem::replace(&mut cx.mode, Mode::Aggregate);
     let text = written(x, cx);
     cx.mode = saved;
@@ -2114,7 +2114,7 @@ pub(crate) fn rewritten(sql: &str) -> anyhow::Result<String> {
             return Err(e);
         }
     }
-    Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+    Ok(stmts.iter().map(crate::text::print).collect::<Vec<_>>().join("; "))
 }
 
 #[cfg(test)]
@@ -2765,6 +2765,22 @@ mod tests {
                 "MATCH_RECOGNIZE: the measure price has the name of a column of its input; ALL ROWS PER MATCH gives both, so name the measure otherwise"
             );
         }
+        Ok(())
+    }
+
+    /// A quoted literal in a MEASURES of MATCH_RECOGNIZE is the value it was written as, after the rewrite prints it: `'a''''b'`
+    /// answers `a''b`.
+    #[tokio::test]
+    async fn a_quoted_literal_in_a_match_recognize_measure_answers_as_written() -> Result<()> {
+        use datafusion::execution::runtime_env::RuntimeEnv;
+        use datafusion::prelude::SessionConfig;
+        use std::sync::Arc;
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let sql = "WITH t(symbol, day, price) AS (VALUES ('a', 1, 10.0), ('a', 2, 11.0)) SELECT x FROM t MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY day MEASURES 'a''''b' AS x ONE ROW PER MATCH PATTERN (up) DEFINE up AS up.price > 0) AS m";
+        let out = rewritten(sql)?;
+        let batches = ctx.sql(&out).await?.collect().await?;
+        let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches)?.to_string();
+        assert!(text.contains("a''b"), "{sql}\n  became {out}\n{text}");
         Ok(())
     }
 }

@@ -121,6 +121,8 @@ pub struct Listed {
     /// `table`, `view`, `materialized view` (a window view's `_final` table too) or `external table`.
     pub kind: &'static str,
     pub meta: Option<TableMeta>, // (a table's, as its users see it)
+    /// A table's entry as read (its stored names too): a listing of its parts reads its columns there, not again.
+    pub entry: Option<Arc<TableMeta>>,
     pub sql: Option<String>,     // (a view's definition; a materialized view's query: for a caller who may see code, `views::code_for_caller`)
     /// The columns the asker may read: None for every one, or those a grant in part names (`Scope::columns`, S27).
     pub shown: Option<std::collections::HashSet<String>>,
@@ -217,12 +219,13 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
+            let m = Arc::new(m);
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
         }
         for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
             let (schema, view) = split(&k[2..]);
             let about = about.get(&k[2..]).cloned();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
         }
     }
     if !scope.whole() {
@@ -2749,7 +2752,7 @@ async fn reader_keys_in(lake: &Lake, name: &str, kept: bool) -> Result<std::coll
 }
 
 /// The entries that read table `name` (`reader_keys_in`), from the records where the catalog keeps them.
-async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
+pub(crate) async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
     reader_keys_in(lake, name, lake.cat.records_kept()).await
 }
 

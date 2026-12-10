@@ -1142,6 +1142,7 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
             let ctx = session_for(from, &sql, "", None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             let df = crate::engine::sql(&ctx, &sql).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
             planned = Some(ctx.clone());
             // (the types the query gives: the analyzer's rules make 1e15 a whole decimal and a float meeting a decimal a float, and the table must hold what the query gives)
             let fields = crate::query::run_schema(&ctx, df.logical_plan())?.fields().iter().cloned().collect::<Vec<_>>();
@@ -1529,7 +1530,11 @@ pub(crate) async fn filled(lake: &Lake, meta: &TableMeta, table: &str, query: &s
     let order = crate::rules::rows::row_columns(meta.sql_order(), &[]);
     let width = match crate::rules::rows::rows_width(query) {
         Some(w) => w,
-        None => crate::engine::sql(&session_for(lake, query, "", None, scope).await?, &crate::sys::planned(query)?).await?.schema().fields().len(),
+        None => {
+            let df = crate::engine::sql(&session_for(lake, query, "", None, scope).await?, &crate::sys::planned(query)?).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+            df.schema().fields().len()
+        }
     };
     if width > order.len() {
         return Err(crate::rules::rows::width_refused(table, order.len(), width));
@@ -1647,7 +1652,9 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
         }
         false => ctx,
     };
-    let batches = crate::engine::sql(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?).await?.collect().await?;
+    let df = crate::engine::sql(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?).await?;
+    crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+    let batches = df.collect().await?;
     let Some(first) = batches.first() else { return Ok(None) };
     Ok(Some(concat_batches(&first.schema(), &batches)?))
 }
@@ -2064,6 +2071,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
         async move {
             in_order(&ctx);
             let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
             match meta {
                 Some(meta) => write_rows_as(lake, &ctx, table, Some(meta), df, stamp).await,
                 None => write_rows(lake, &ctx, table, df, stamp).await,
@@ -2724,14 +2732,12 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
-        // (what its columns come from, in its table's entry before its rows; a CREATE TABLE … AS's once its table is there: Q3)
-        if let Some(w) = crate::column_lineage::write_of(&stmt) {
-            Box::pin(crate::column_lineage::note(app, w)).await;
-        }
-        let made = crate::column_lineage::made_by(&stmt);
+        // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
+        // rolls back, notes nothing. A CREATE TABLE … AS's once its table is there: Q3)
+        let fed = crate::column_lineage::write_of(&stmt).or_else(|| crate::column_lineage::made_by(&stmt));
         let out = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?;
-        if let Some(w) = made {
-            Box::pin(crate::column_lineage::note(app, w)).await;
+        if let Some(w) = fed.and_then(|w| crate::txn::fed_at_commit(w, &by.scope)) {
+            Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
         }
         Ok(out)
     })
@@ -3094,6 +3100,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
             }
             in_order(&ctx);
             let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
+            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
             let width = df.schema().fields().len();
             // (the columns its rows fill, as `whole_rows_of` works them out: the node reads the staged files by these names, so a
             // width that differs is refused here, in the words a node's own INSERT says it with)

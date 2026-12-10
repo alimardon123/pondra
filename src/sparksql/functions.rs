@@ -1905,4 +1905,24 @@ mod tests {
             assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
         }
     }
+
+    /// The names a session has as functions (scalar, aggregate, window and table), lower-cased and sorted.
+    fn function_names(ctx: &datafusion::prelude::SessionContext) -> std::collections::BTreeSet<String> {
+        let state = ctx.state();
+        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys())
+            .chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
+    }
+
+    /// The names `add` registers beyond a plain session's are the spark set's, and `kept::SPARK_NAMES` is them: the lean build
+    /// refuses each by name (`kept::spark_function`), so the list must stay the spark set's own. A mismatch prints the new names
+    /// as a Rust array literal, to paste into kept.rs.
+    #[test]
+    fn spark_names_are_listed() {
+        use datafusion::prelude::SessionContext;
+        let plain = function_names(&SessionContext::new());
+        let added: Vec<String> = function_names(&super::add(SessionContext::new())).difference(&plain).cloned().collect();
+        let listed = crate::kept::SPARK_NAMES.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let literal = added.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        assert_eq!(added, listed, "kept::SPARK_NAMES is out of date; the spark set adds: &[{literal}]");
+    }
 }

@@ -92,10 +92,26 @@ impl PhysicalOptimizerRule for Reuse {
 /// `plan` with each subplan that appears more than once alike, and `may` be, held for all its uses (`ReuseExec`), once
 /// it does real work (`worth`); with `keyed`, a use a join filters as the query runs keeps its own copy.
 fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn ExecutionPlan>, &Ids) -> bool) -> Result<Arc<dyn ExecutionPlan>> {
-    // (most plans read no table twice alike: they pay for a look at their scans alone)
+    // (most plans read no table twice alike: they pay for a look at their scans' shapes alone, the node's name and its
+    // columns' names and types, and `key` only for the scans whose shape another scan shares; `key` sees no more than that)
+    let all = leaves(&plan);
+    if all.len() < 2 {
+        return Ok(plan);
+    }
+    let shape = |leaf: &Arc<dyn ExecutionPlan>| {
+        let columns: Vec<String> = leaf.schema().fields().iter().map(|f| format!("{}: {}", f.name(), f.data_type())).collect();
+        (leaf.name().to_string(), columns)
+    };
+    let shapes: Vec<_> = all.iter().map(shape).collect();
+    let mut alike: HashMap<&(String, Vec<String>), usize> = HashMap::new();
+    for s in &shapes {
+        *alike.entry(s).or_default() += 1;
+    }
     let mut scans: HashMap<String, usize> = HashMap::new();
-    for leaf in leaves(&plan) {
-        *scans.entry(key(&leaf)).or_default() += 1;
+    for (leaf, s) in all.iter().zip(&shapes) {
+        if alike[s] > 1 {
+            *scans.entry(key(leaf)).or_default() += 1;
+        }
     }
     if scans.values().all(|&n| n < 2) {
         return Ok(plan);
@@ -888,6 +904,27 @@ mod tests {
                    SELECT count(*) FROM sales WHERE item IN (SELECT item FROM t) AND item IN (SELECT item FROM t WHERE amount > 10)";
         let (_, plan) = answer(&ctx, sql).await?;
         assert!(!plan.contains("ReuseExec"), "{plan}");
+        Ok(())
+    }
+
+    /// A plan whose scans can't be alike (one table, or two tables of different shapes) is left as it is: `hold` settles it
+    /// on the scans' shapes alone, and counts no `key` for them.
+    #[tokio::test]
+    async fn a_plan_whose_scans_cant_be_alike_is_left_as_it_is() -> Result<()> {
+        let ctx = session(Arc::new(RuntimeEnv::default()), true).await?;
+        ctx.sql("CREATE TABLE few AS SELECT v AS item, v % 3 AS kind FROM generate_series(1, 30) AS t(v)").await?.collect().await?;
+        let state = ctx.state();
+        let config = state.config_options();
+        for sql in [
+            "SELECT item, count(*) AS n, sum(amount) AS total FROM sales WHERE amount > 10 GROUP BY item ORDER BY item",
+            "SELECT few.kind, sum(sales.amount) AS total FROM sales JOIN few ON sales.item = few.item GROUP BY few.kind ORDER BY few.kind",
+        ] {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let again = Reuse.optimize(plan.clone(), config)?;
+            assert!(Arc::ptr_eq(&plan, &again), "{sql}");
+            let shown = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(!shown.contains("ReuseExec"), "{shown}");
+        }
         Ok(())
     }
 
