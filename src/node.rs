@@ -6473,13 +6473,11 @@ mod tests {
             // the files', which change with no commit)
             let parts = "SELECT object, name FROM pondra.parts";
             assert!(app.remembers(parts, scope).await.is_some(), "pondra.parts: remembered");
-            let file = std::env::temp_dir().join(format!("parts-{}.csv", uuid::Uuid::new_v4().simple()));
-            std::fs::write(&file, "a,b\n1,2\n").unwrap();
-            let view = format!("CREATE VIEW f AS SELECT * FROM '{}'", file.display());
-            crate::write::on_node(&app, crate::write::parse(&view).unwrap(), None, &node).await.unwrap();
+            // (a view of files as CREATE EXTERNAL TABLE stores it: a node here may not name a path on its own disk)
+            let f = crate::ddl::StoredView { sql: "SELECT 1 AS a".into(), external: true, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] };
+            app.lake.cat.commit(vec![(crate::ddl::query_key("f"), crate::store::json(&f))], &[]).await.unwrap();
             assert_eq!(app.remembers(parts, scope).await, None, "a view of a file: its columns move with no commit");
             assert!(app.remembers("SELECT relname FROM pg_catalog.pg_class", scope).await.is_some(), "a listing of no columns still is");
-            let _ = std::fs::remove_file(&file);
             marks.abort();
         })
         .await
