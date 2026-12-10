@@ -2043,7 +2043,7 @@ def upkeep():
     to keep (a keyed one, `PONDRA_KEYED_PAST`) merges under the lock. `pondra_merges_total` counts the
     three, and the report says them. Checked: each table's files, the append table's share of rows deleted by position and
     the log's untiered rows stay under fixed bounds and don't climb (the last third's median within the middle third's
-    most), the log drains once the writer stops, merges keep landing to the end, and both tables end equal to a model of
+    most, the log's within it and a round's rows), the log drains once the writer stops, merges keep landing to the end, and both tables end equal to a model of
     every change (the untouched copy, kept in Python).
 
     After compaction (`upkeep_reads`): reads by key, by another column and whole, before and after one big compaction
@@ -2110,8 +2110,15 @@ def upkeep():
     got_ap = ints(q("SELECT count(*) AS c, count(DISTINCT id) AS d, sum(id) AS s, sum(g) AS sg, sum(v) AS sv, sum(id * v) AS x FROM ap")[0])
     want_ap = {"c": len(ap), "d": len(ap), "s": sum(ap), "sg": sum(i % 100 for i in ap), "sv": sum(ap.values()), "x": sum(i * v for i, v in ap.items())}
     thirds = lambda k: ([s[k] for s in samples if secs / 3 <= s["t"] < 2 * secs / 3], [s[k] for s in samples if s["t"] >= 2 * secs / 3])
-    # (under a fixed bound, and not climbing: a steady climb's last third has a median past its middle third's most)
-    level = lambda k, most: (lambda mid, last: bool(mid) and bool(last) and max(mid + last) <= most and statistics.median(last) <= max(mid))(*thirds(k))
+    # (under a fixed bound, and not climbing: a steady climb's last third has a median past its middle third's most, and
+    # `slack` past it)
+    level = lambda k, most, slack=0: (lambda mid, last: bool(mid) and bool(last) and max(mid + last) <= most and statistics.median(last) <= max(mid) + slack)(*thirds(k))
+    # (a round writes about 7,000 of the log's rows: 2,000 merged, a thousand inserted and a thousand deleted, about 2,000
+    # updated and a few hundred more deleted. A sample taken after a round's writes and before the next tier pass sees
+    # that round untiered, and with the writer's round and the sampler's 2 s in step, sample after sample does: 12-10,
+    # 6,950 for 24 s at the end of a run whose middle third read 0, each pass still clearing the log (6 when the step
+    # slid, drained at the end). One round behind is level; a climb passes it within seconds, and the 60,000 bound.)
+    round_rows = 7000
     mid, last = thirds("swapped")
     end = samples[-1] if samples else {"swapped": 0, "let_go": 0, "under_lock": 0}
     checks = {
@@ -2120,7 +2127,7 @@ def upkeep():
         "the append table ends equal to the model of every INSERT, UPDATE and DELETE (its rows' count and sums)": got_ap == want_ap,
         "each table's files stay level under the writer (kv 24 at most, ap 64)": level("kv_files", 24) and level("ap_files", 64),
         "the append table's rows deleted by position stay level, a quarter of its rows at most (a file a tenth deleted is merged)": level("ap_deleted", 0.25),
-        "the log's untiered rows stay level (60,000 at most), and drain once the writer stops": level("untiered", 60000) and drained,
+        "the log's untiered rows stay level (60,000 at most), and drain once the writer stops": level("untiered", 60000, round_rows) and drained,
         "merges beside the writes keep landing to the end (more swapped in during the last third)": bool(mid) and bool(last) and max(last) > max(mid),
         "none waits under the lake's lock, the keyed table's (keeping its past) none either": end["under_lock"] == 0,
     }
