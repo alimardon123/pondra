@@ -44,6 +44,7 @@ from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import cover  # (tools/cover.py)
 import harness
 from harness import Node, call
 from faulty_s3 import Faulty
@@ -1375,10 +1376,13 @@ if __name__ == "__main__":
         ap.error(f"no such part: {', '.join(unknown)}")
     for PART in A.parts or list(PARTS):
         print(f"-- {PART}", flush=True)
-        try:
-            PARTS[PART](A)
-        except Exception as e:
-            check("ran to its end", False, repr(e)[-2000:])
+        failed = sum(not v for v in checks.values())
+        with cover.unit(f"resilience.{PART}") as said:  # (what it ran, for the impact map: nothing unless PONDRA_COVER_DIR)
+            try:
+                PARTS[PART](A)
+            except Exception as e:
+                check("ran to its end", False, repr(e)[-2000:])
+            said["ok"] = sum(not v for v in checks.values()) == failed
     ok = bool(checks) and all(checks.values())
     print(json.dumps({"resilience": checks, "ok": ok, "info": info}, indent=1, default=str))
     sys.exit(0 if ok else 1)
