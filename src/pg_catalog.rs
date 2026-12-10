@@ -440,19 +440,19 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let views = lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await?;
     // (a view's columns are its query's: planned only when a client asks for columns, in a
     // session that has every table)
+    // (planned in one copy of its state, typed as `query::run_schema` types them, with no frame made: a frame and
+    // `run_schema` each copy the whole state, twice for each view)
     let every = match columns && !views.is_empty() {
-        true => Some(crate::query::session_for(lake, "information_schema", "", None, scope).await?),
+        true => Some(crate::query::session_for(lake, "information_schema", "", None, scope).await?.state()),
         false => None,
     };
     for (k, v) in views {
         let name = &k[2..];
         let (schema, view) = crate::text::split(name);
         let cols: Vec<(String, DataType, bool, Option<String>)> = match &every {
-            Some(ctx) => match ctx.sql(&format!("SELECT * FROM \"{schema}\".\"{view}\" LIMIT 0")).await {
-                Ok(df) => match crate::query::run_schema(ctx, df.logical_plan()) {
-                    Ok(s) => s.fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), false, None)).collect(),
-                    Err(_) => vec![],
-                },
+            Some(state) => match state.create_logical_plan(&format!("SELECT * FROM \"{schema}\".\"{view}\" LIMIT 0")).await
+                .and_then(|plan| state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})) {
+                Ok(plan) => plan.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), false, None)).collect(),
                 Err(_) => vec![],
             },
             None => vec![],
