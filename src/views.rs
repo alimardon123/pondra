@@ -3304,6 +3304,33 @@ fn null_sums(plan: &LogicalPlan) -> bool {
     })
 }
 
+/// The GROUP BY views that may sum NULL once a column of table `table` may be NULL (`ALTER COLUMN … DROP NOT NULL`,
+/// `defaults::changed`): each that reads it, or a view of it, and sums, with its table's `null_sums` set, to go in the ALTER's
+/// own commit, so a change from then on works the groups it touches out again (`subtracts`), never taking a sum to 0 where
+/// SQL gives NULL (12-10 audit H1). Not asked which column it sums: one summing another column of `table` works its groups
+/// out again too after this rare ALTER, slower on a change of old rows, never wrong. A view of a materialized view reads its
+/// table's columns as nullable already (`not_null_read`), so it is not followed.
+pub(crate) async fn sums_nullable(lake: &Lake, table: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let (mut puts, mut asked, mut follow) = (vec![], std::collections::BTreeSet::new(), vec![table.to_string()]);
+    while let Some(read) = follow.pop() {
+        for key in crate::ddl::reader_keys(lake, &read).await? {
+            if !asked.insert(key.clone()) {
+                continue;
+            }
+            if let Some(view) = key.strip_prefix("q/") {
+                follow.push(view.to_string()); // (a view of it: what reads that reads it too)
+            } else if let Some(view) = key.strip_prefix("v/") {
+                let at = table_key(view);
+                if let Some(mut m) = lake.cat.get::<TableMeta>(&at).await?.filter(|m| !m.null_sums && m.merge.values().any(|f| f == "sum")) {
+                    m.null_sums = true;
+                    puts.push((at, json(&m)));
+                }
+            }
+        }
+    }
+    Ok(puts)
+}
+
 /// `plan` with each scan's columns that its table declares NOT NULL read as never NULL, and every node above worked out again
 /// (an outer join's NULL side may still be): a table's provider says each column may be NULL, NOT NULL being the catalog's
 /// rule, checked as rows are written. For what the plan's nodes may give (`null_sums`), never to run it. A scan of no table
@@ -3505,8 +3532,9 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
 
 /// `pondra.flows` (a row per materialized view: what it follows, its kind, what else it reads,
 /// its checks, and `error`: the last error of its runs on the node that runs them, once two
-/// in a row failed; NULL while they work) and `pondra.checks` (a row per check of each view: its object, rule,
-/// condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
+/// in a row failed; NULL while they work; `why`: its newest run's pick (by key, whole, a span…) on the node that paces
+/// its runs, as `error` is: NULL elsewhere, and until its first run since that node started) and `pondra.checks` (a row
+/// per check of each view: its object, rule, condition, on_violation and the rows that broke it: `counts`, the rows of `pondra$expectations`; `object`, so a
 /// table's checks can be listed there too). What a user may read only. A row per check of each view, and per check, link
 /// and FOREIGN KEY of each table (one no write checks: 'unchecked').
 pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, std::sync::Arc<dyn datafusion::catalog::TableProvider>)>> {
@@ -3565,6 +3593,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
             }
             std::sync::Arc::new(how.finish()) as datafusion::arrow::array::ArrayRef
         }),
+        ("why", s(&|_, (n, v)| code_for_caller(scope, || v.rerun.as_ref().and_then(|_| crate::rerun::why(lake, n, identity(v)))).flatten())), // (its newest run's pick, on the node that paces its runs: `rerun::why`)
         ("moves", s(&|_, (_, v)| v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)))), // (SCHEDULE '…' or AFTER …: M17)
         ("suspended", std::sync::Arc::new(views.iter().map(|(_, v)| Some(v.rerun.as_ref().is_some_and(|b| b.suspended))).collect::<datafusion::arrow::array::BooleanArray>())),
         ("reads", s(&|_, (_, v)| code_for_caller(scope, || reads(v)).flatten())),

@@ -256,6 +256,17 @@ class Tokens(unittest.TestCase):
         self.assertEqual(impact.items("impl<T> From<T> for X<T> {}\n")[0].trait, "From")
         self.assertFalse(impact.items("fn f() -> impl Fn(u32) -> u32 { |x| x }\n")[1:])  # (no `impl` item in a return type)
 
+
+class MainsMap(unittest.TestCase):
+    def test_only_mains_own_push_or_schedule(self):
+        # (12-10 audit L10: a fork's pull request may name its branch main; its run's map is never main's)
+        art = lambda i, branch="main", head=1: {"id": i, "expired": False, "workflow_run": {"id": 100 + i, "head_branch": branch, "repository_id": 1, "head_repository_id": head}}
+        events = {101: "push", 102: "pull_request", 104: "schedule", 105: "push"}.get
+        fork, own_pr, other, nightly = art(1, head=9), art(2), art(3, branch="dev"), art(4)
+        self.assertIs(impact.main_map_artifact([fork, own_pr, other, nightly], events), nightly)
+        self.assertIsNone(impact.main_map_artifact([fork, own_pr, other], events))
+        self.assertIsNone(impact.main_map_artifact([{**art(5), "expired": True}], events))
+
     def test_line_map(self):
         at = impact.line_map([(3, 0, 4, 2), (10, 2, 12, 1)])  # (two lines inserted after 3; 10-11 became 12)
         self.assertEqual([at(x) for x in (1, 3, 4, 5, 6, 11, 12, 13)], [1, 3, None, None, 4, 9, None, 12])
