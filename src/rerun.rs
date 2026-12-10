@@ -1551,7 +1551,7 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     if unfollow(&src).is_some() {
         return Ok(None);
     }
-    let (rows, gone) = change(lake, &v.source, done, now).await?;
+    let (rows, gone) = change(lake, &v.source, done, now, false).await?;
     if let Some(g) = gone {
         if g.count().await? > 0 {
             return Ok(None); // (a row deleted or replaced: the next one up is in the table alone)
@@ -2186,7 +2186,7 @@ fn in_place_of(scan: &LogicalPlan, rows: &LogicalPlan) -> Result<LogicalPlan> {
 /// (`_version` says which commit wrote a row, `sys.rs`), the old versions they put in
 /// `{source}$deleted`, and the rows file commits took out.
 async fn changed(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<DataFrame> {
-    let (wrote, gone) = change(lake, source, after, upto).await?;
+    let (wrote, gone) = change(lake, source, after, upto, false).await?;
     Ok(match gone {
         Some(g) => wrote.union(g)?,
         None => wrote,
@@ -2194,11 +2194,16 @@ async fn changed(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<Dat
 }
 
 /// `changed` in two: the rows commits (after, upto] wrote, and those they took away (old versions, rows taken out of
-/// files), when the table may have any.
-async fn change(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<(DataFrame, Option<DataFrame>)> {
+/// files), when the table may have any. `exact`: the table read exactly as of `upto` (`query::session_as_of`: a step of
+/// a GROUP BY over joins, `moved_rows`); else its files as they are, with the log to `upto` (a run by key's change).
+async fn change(lake: &Lake, source: &str, after: u64, upto: u64, exact: bool) -> Result<(DataFrame, Option<DataFrame>)> {
     let meta: TableMeta = lake.cat.get(&table_key(source)).await?.with_context(|| format!("no table {source}"))?;
     let node = crate::auth::Principal::node().scope; // (the node's own work)
-    let ctx = session_for(lake, &format!("SELECT {VERSION} FROM {}", crate::write::sql_name(source)), "", Some(upto), &node).await?;
+    let sql = format!("SELECT {VERSION} FROM {}", crate::write::sql_name(source));
+    let ctx = match exact {
+        true => crate::query::session_as_of(lake, &sql, upto, &node).await?,
+        false => session_for(lake, &sql, "", Some(upto), &node).await?,
+    };
     let within = |df: DataFrame| df.filter(ident(VERSION).gt(lit(after as i64)).and(ident(VERSION).lt_eq(lit(upto as i64))));
     let new = within(ctx.table(table_ref(source)).await?)?;
     let columns: Vec<(String, DataType)> = meta.logical_columns().iter().map(|(c, _)| Ok((c.clone(), new.schema().field_with_unqualified_name(c)?.data_type().clone()))).collect::<Result<_>>()?;
@@ -2235,6 +2240,61 @@ async fn change(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<(Dat
         add(pick(ctx.read_batches(out)?)?)?;
     }
     Ok((wrote, gone))
+}
+
+/// What a GROUP BY over joins reads of one of its tables as a step's change (J8 piece 2, F2): the rows commits (done,
+/// now] added to it and those they took away, in its SQL columns (`TableMeta::sql_columns`), as a run puts them in one
+/// `MemTable` (F3 item 6).
+#[cfg_attr(not(test), allow(dead_code))] // (its first reader outside the tests is J8 piece 2's join steps, P5)
+pub(crate) struct Moved {
+    pub(crate) added: Vec<RecordBatch>,
+    pub(crate) gone: Vec<RecordBatch>,
+}
+
+/// `Moved` of `table` over commits (done, now], each read exactly as of its commit (`query::session_as_of`): an append
+/// table's rows as `change` reads them; a keyed table's rows of the keys those commits wrote (a delete's too: the log's
+/// upserts, `query::tail`), as of `done` (gone: each key's old row) and as of `now` (added: its new row, none for a key
+/// deleted), so a row that moved its key to another group leaves the old one. A table that can't be read so refuses
+/// (40001: the run works every key out, `or_whole`), never an empty change.
+#[cfg_attr(not(test), allow(dead_code))] // (as `Moved`)
+pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64) -> Result<Moved> {
+    let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
+    let schema = crate::answer::schema(&meta.sql_columns())?;
+    let shaped = |b: Vec<RecordBatch>| -> Result<Vec<RecordBatch>> { b.iter().filter(|b| b.num_rows() > 0).map(|b| crate::query::conform(b, &schema)).collect() };
+    if meta.key.is_empty() {
+        let (wrote, gone) = change(lake, table, done, now, true).await?;
+        let gone = match gone {
+            Some(g) => frame_rows(g).await?,
+            None => vec![],
+        };
+        return Ok(Moved { added: shaped(frame_rows(wrote).await?)?, gone: shaped(gone)? });
+    }
+    let by: Vec<String> = meta.key.iter().map(|c| meta.name_of(c).to_string()).collect(); // (SQL's names, as the log's rows have them)
+    let written = crate::query::tail(lake, table, done, Some(now), false).await?;
+    let keys = written.iter().filter(|b| b.num_rows() > 0).map(|b| Ok(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<_>>>()?;
+    if keys.is_empty() {
+        return Ok(Moved { added: vec![], gone: vec![] });
+    }
+    let named: Vec<Expr> = by.iter().enumerate().map(|(i, c)| ident(c).alias(format!("__k{i}"))).collect();
+    let keys = scan(SessionContext::new().read_batches(keys)?.select(named)?.distinct()?.collect().await?.into_iter().filter(|b| b.num_rows() > 0).collect())?;
+    Ok(Moved { gone: shaped(of_keys(lake, table, &by, &keys, done).await?)?, added: shaped(of_keys(lake, table, &by, &keys, now).await?)? })
+}
+
+/// `table`'s rows of the touched `keys` (`scan`'s, `__k0`, … in key column `by`'s order) exactly as of commit `at`, as a
+/// run by key reads them (`semi`): each key first kept to the keys' range, which DataFusion pushes under a keyed
+/// table's past (its window partitions by the key).
+async fn of_keys(lake: &Lake, table: &str, by: &[String], keys: &Touched, at: u64) -> Result<Vec<RecordBatch>> {
+    let node = crate::auth::Principal::node().scope; // (the node's own work)
+    let ctx = crate::query::session_as_of(lake, &format!("SELECT * FROM {}", crate::write::sql_name(table)), at, &node).await?;
+    kept_as_written(&ctx);
+    let rows = ctx.table(table_ref(table)).await?.into_unoptimized_plan();
+    collected(&ctx, semi(&rows, &by.iter().map(|c| ident(c)).collect::<Vec<_>>(), keys)?).await
+}
+
+/// A frame's rows, read as `collected` reads them.
+async fn frame_rows(df: DataFrame) -> Result<Vec<RecordBatch>> {
+    let (state, plan) = df.into_parts();
+    collected(&SessionContext::new_with_state(state), plan).await
 }
 
 /// The keys a run works out again: a table of them to join with, and each key's least and

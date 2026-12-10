@@ -6952,6 +6952,123 @@ mod tests {
         .await
     }
 
+    /// `batches`' columns `cols` as text, a row a line (`,` between values), sorted (J8 piece 2's moved rows).
+    fn moved_text(batches: &[datafusion::arrow::array::RecordBatch], cols: &[&str]) -> Vec<String> {
+        use datafusion::arrow::util::display::array_value_to_string;
+        let mut rows: Vec<String> = batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| cols.iter().map(|c| array_value_to_string(b.column_by_name(c).expect("a moved row's column"), r).unwrap()).collect::<Vec<_>>().join(","))).collect();
+        rows.sort();
+        rows
+    }
+
+    /// J8 piece 2, F2: what a step reads of an append table that commits (d, n] inserted into and deleted from
+    /// (`rerun::moved_rows`): the row inserted as added, the row deleted as gone, in the table's SQL columns only.
+    #[tokio::test]
+    async fn moved_rows_of_an_append_table_are_its_inserts_and_deletes() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE a (v BIGINT, w VARCHAR)", "INSERT INTO a VALUES (1, 'x'), (2, 'y')"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let d = lake.visible();
+            for sql in ["INSERT INTO a VALUES (3, 'z')", "DELETE FROM a WHERE v = 1"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let moved = crate::rerun::moved_rows(&lake, "a", d, lake.visible()).await.unwrap();
+            assert_eq!(moved_text(&moved.added, &["v", "w"]), ["3,z"]);
+            assert_eq!(moved_text(&moved.gone, &["v", "w"]), ["1,x"]);
+            for b in moved.added.iter().chain(&moved.gone) {
+                assert_eq!(b.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["v", "w"], "the table's SQL columns, nothing more");
+            }
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2, F2 (risk 2): a step reads the rows commits (d, n] added exactly as of n. Once CHECKPOINT has purged a
+    /// row added in (d, n] and deleted after n out of its file, the table's files with the log to n have lost it;
+    /// `moved_rows` still reads it (`change` through `query::session_as_of`), and nothing gone.
+    #[tokio::test]
+    async fn moved_rows_reads_a_row_added_then_purged_since() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE a (v BIGINT)", "INSERT INTO a VALUES (1)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let d = lake.visible();
+            run_sql(&app, &node, "INSERT INTO a VALUES (2)").await.unwrap();
+            let n = lake.visible();
+            app.tier_all(0).await.unwrap(); // (row 2 in a file)
+            run_sql(&app, &node, "DELETE FROM a WHERE v = 2").await.unwrap();
+            app.checkpoint().await.unwrap(); // (a tier round, then each changed table purged: `App::checkpoint`)
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("a")).await.unwrap().unwrap();
+            assert!(meta.purged() > n, "CHECKPOINT purged a past {n}");
+            let moved = crate::rerun::moved_rows(&lake, "a", d, n).await.unwrap();
+            assert_eq!(moved_text(&moved.added, &["v"]), ["2"], "as of {n}: back from a$deleted");
+            assert!(moved.gone.is_empty(), "nothing taken away in ({d}, {n}]");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2, F2 (risks 2 and 3): what a step reads of a keyed table whose commits (d, n] moved key 1 to another group
+    /// and deleted key 2, read after a tier round: its rows of those keys as of d (gone: key 1's old row and key 2's) and
+    /// as of n (added: key 1's new row). Key 3, untouched, is in neither.
+    #[tokio::test]
+    async fn moved_rows_of_a_keyed_table_are_its_keys_rows_then_and_now() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)", "INSERT INTO k VALUES (1, 'silver'), (2, 'gold'), (3, 'bronze')"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let d = lake.visible();
+            for sql in ["UPDATE k SET tier = 'gold' WHERE c_id = 1", "DELETE FROM k WHERE c_id = 2"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let n = lake.visible();
+            app.tier_all(0).await.unwrap(); // (its files past d: read as of d through its past, `past::keyed`)
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            assert!(crate::tier::keeps_past(&meta) && meta.rows_at > d, "k keeps its past, and a tier round moved its files past {d}");
+            let moved = crate::rerun::moved_rows(&lake, "k", d, n).await.unwrap();
+            assert_eq!(moved_text(&moved.gone, &["c_id", "tier"]), ["1,silver", "2,gold"], "as of {d}");
+            assert_eq!(moved_text(&moved.added, &["c_id", "tier"]), ["1,gold"], "as of {n}");
+            let none = crate::rerun::moved_rows(&lake, "k", n, n).await.unwrap();
+            assert!(none.added.is_empty() && none.gone.is_empty(), "no commit in ({n}, {n}]: no key, no rows");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2, F2 (risk 12): a keyed table whose past was let go after d can't be read as of d. `moved_rows` refuses
+    /// with 40001 (the run then works every key out, `or_whole`), never an empty change.
+    #[tokio::test]
+    async fn moved_rows_of_a_keyed_table_without_its_past_refuses() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in ["CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)", "INSERT INTO k VALUES (1, 'silver')"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let d = lake.visible();
+            run_sql(&app, &node, "UPDATE k SET tier = 'gold' WHERE c_id = 1").await.unwrap();
+            let n = lake.visible();
+            app.tier_all(0).await.unwrap();
+            // (its past let go after n, as a purge's `settle` does once its retention has passed)
+            let mut m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            m.past_from = Some((n + 1, crate::log::now_ms()));
+            lake.cat.commit(vec![(crate::store::table_key("k"), crate::store::json(&m))], &[]).await.unwrap();
+            assert!(!crate::past::as_of(&m, d) && m.rows_at > d, "k can't be read as of {d}, and its files moved past it");
+            let e = crate::rerun::moved_rows(&lake, "k", d, n).await.err().expect("refused");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// I2's keyed past, PR C (his pick 11-29: exact to the statement): a keyed table that keeps its past is read as it
     /// was at every commit since it began to, through folds, merges, two changes to a key in one round, deletes and a key
     /// that comes back, as of a version and as of a time. Before its past was whole it is refused, and RESTORE takes it
