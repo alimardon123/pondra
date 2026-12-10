@@ -502,12 +502,14 @@ fn held_elsewhere(arrays: &Arc<Vec<ArrayRef>>) -> bool { Arc::strong_count(array
 
 /// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
 fn size(arrays: &[ArrayRef]) -> usize {
-    fn add(d: &ArrayData, seen: &mut HashSet<usize>) -> usize {
-        let own: usize = d.buffers().iter().chain(d.nulls().map(|n| n.buffer())).filter(|b| seen.insert(b.data_ptr().as_ptr() as usize)).map(|b| b.capacity()).sum();
-        own + d.child_data().iter().map(|c| add(c, seen)).sum::<usize>()
-    }
     let mut seen = HashSet::new();
-    arrays.iter().map(|a| add(&a.to_data(), &mut seen)).sum()
+    arrays.iter().map(|a| unseen_bytes(&a.to_data(), &mut seen)).sum()
+}
+
+/// The bytes of `d`'s buffers that `seen` hasn't counted yet (by where each allocation starts), counted now.
+fn unseen_bytes(d: &ArrayData, seen: &mut HashSet<usize>) -> usize {
+    let own: usize = d.buffers().iter().chain(d.nulls().map(|n| n.buffer())).filter(|b| seen.insert(b.data_ptr().as_ptr() as usize)).map(|b| b.capacity()).sum();
+    own + d.child_data().iter().map(|c| unseen_bytes(c, seen)).sum::<usize>()
 }
 
 /// A file's name here: its path, and for a file read without its deleted rows, which deletes it
@@ -1152,16 +1154,18 @@ impl std::fmt::Debug for HotSource {
 /// The statistics slots of a source: one per partition, and one for all of them.
 fn stats_for(partitions: usize) -> Arc<[std::sync::OnceLock<Arc<Statistics>>]> { (0..=partitions).map(|_| std::sync::OnceLock::new()).collect() }
 
-/// The rows, bytes and each projected column's nulls of the batches `list` names, as `compute_record_batch_statistics`
-/// adds them up, worked out from the held arrays (no batch is built).
+/// The rows, bytes and each projected column's nulls of the batches `list` names, worked out from the held arrays (no
+/// batch is built). The bytes are what the arrays hold, each buffer once (`whole`): the batches of a file share their
+/// strings' page, which each batch counted as its own made the page count once for each batch (and a table of 100,000
+/// short strings not light, `query::light`).
 fn statistics_of(files: &[Held], list: impl Iterator<Item = (u32, u32)>, projection: &[usize]) -> Statistics {
-    let (mut rows, mut bytes, mut nulls) = (0, 0, vec![0; projection.len()]);
+    let (mut rows, mut bytes, mut nulls, mut seen) = (0, 0, vec![0; projection.len()], HashSet::new());
     for (file, batch) in list {
         let (held, batch) = (&files[file as usize], batch as usize);
         rows += held.rows[batch];
         for (n, &c) in nulls.iter_mut().zip(projection) {
             let array = &held.columns[c][batch];
-            bytes += array.get_array_memory_size();
+            bytes += unseen_bytes(&array.to_data(), &mut seen);
             *n += array.logical_nulls().map_or(0, |nulls| nulls.null_count());
         }
     }
@@ -1877,6 +1881,19 @@ mod tests {
         let out = whole(vec![empties(), empties()]);
         assert_eq!(ptr(&out[0]), ptr(&out[1]));
         assert!(out.iter().all(|a| a.len() == 8192 && a.as_string_view().iter().all(|s| s == Some(""))));
+    }
+
+    #[test]
+    fn a_sources_bytes_count_the_strings_its_batches_share_once() {
+        // Four batches of 1,000 strings of 20 bytes, their views pointing into the same pages (as the Parquet reader's do).
+        let all: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..4000).map(|i| format!("a string of row {i:04}"))));
+        let arrays = whole((0..4).map(|b| all.slice(b * 1000, 1000)).collect());
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, false)]));
+        let held = Held { columns: vec![Arc::new(arrays.clone())], rows: Arc::new(vec![1000; 4]), ranges: Default::default() };
+        let source = HotSource::new(schema, vec![held], 2, Default::default(), Default::default());
+        // Each batch's views and the pages once: what the arrays hold, not the pages once for each batch.
+        assert_eq!(source.partition_statistics(None).unwrap().total_byte_size, Precision::Exact(size(&arrays)));
+        assert!(size(&arrays) < arrays.iter().map(|a| a.get_array_memory_size()).sum::<usize>() / 2);
     }
 
     #[test]
