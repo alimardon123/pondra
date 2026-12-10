@@ -1340,6 +1340,22 @@ async fn filled(lake: &Lake, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A staged replace's wait for its new view (`replace::view_staged`, outside the lake's lock): first until `staged` shows in this
+/// node's catalog (a guest writing through the inbox may not see it yet, and `filled` returns at once for a view it can't see),
+/// bounded as `filled` is; refused if it never shows. Then `filled`.
+pub(crate) async fn staged_filled(lake: &Lake, staged: &str) -> Result<()> {
+    let open = crate::once::open(staged);
+    for _ in 0..12_000 {
+        let shown = lake.cat.get::<crate::views::View>(&crate::views::view_key(staged)).await?.is_some()
+            || lake.cat.get::<crate::views::View>(&crate::views::view_key(&open)).await?.is_some(); // (EMIT FINAL's entry)
+        if shown {
+            return filled(lake, staged).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    bail!("{staged}: its new view never showed in this node's catalog")
+}
+
 /// After this node sent an `ATTACH` or `DETACH`: once its catalog shows it, as it does here. After
 /// `CREATE MATERIALIZED VIEW`, or an UNDROP that makes one again: once it is filled from the rows
 /// already there (`views::fill_all`).

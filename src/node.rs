@@ -4182,7 +4182,8 @@ mod tests {
             let e = run_sql(&app, &node, "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n FROM v").await.expect_err("v reads itself");
             assert!(format!("{e:#}").contains("can't be made again from a query that reads it"), "{e:#}");
             v_stands(&app, &node, "reads itself").await;
-            run_sql(&app, &node, "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n FROM pv").await.expect_err("through pv, after the drop");
+            // (a new query reading v through pv is refused before anything is dropped: the staged way (`Ddl::Staged`) finds it so too)
+            run_sql(&app, &node, "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id, n FROM pv").await.expect_err("through pv");
             v_stands(&app, &node, "through pv").await;
             assert!(app.lake.cat.get::<String>(&crate::objects::comment_key("relation", "v")).await.unwrap().is_some_and(|c| c == "kept"), "the comment stands");
             assert_eq!(run_sql(&app, &node, "SELECT n FROM pv ORDER BY id").await.unwrap(), "10\n20", "pv reads v");
@@ -4214,6 +4215,15 @@ mod tests {
             assert_eq!(format!("{e:#}"), "a fill failed");
             let s = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("s")).await.unwrap().unwrap();
             assert!(s.rerun.is_some_and(|r| r.suspended), "s is still suspended");
+            // (a view whose table publishes is never replaced the staged way: its back-up puts it back as today's path does)
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW pubv AS SELECT id, n FROM t").await.unwrap();
+            let mut pub_table = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("pubv")).await.unwrap().unwrap();
+            pub_table.publish = vec!["delta".into()];
+            app.lake.cat.commit(vec![(crate::store::table_key("pubv"), crate::store::json(&pub_table))], &[]).await.unwrap();
+            let e = crate::ddl::failed_after_drop(&app.lake, "pubv", anyhow::anyhow!("a fill failed"), &node).await.unwrap();
+            assert_eq!(format!("{e:#}"), "a fill failed");
+            filled(&app, "pubv").await;
+            assert_eq!(run_sql(&app, &node, "SELECT n FROM pubv ORDER BY id").await.unwrap(), "10\n20", "pubv is back with its rows");
             marks.abort();
         })
         .await
@@ -4386,6 +4396,94 @@ mod tests {
             let made = crate::ddl::apply(&app.lake, staged_make("m", "fb-4", "CREATE OR REPLACE MATERIALIZED VIEW m AS SELECT id, n FROM t WHERE n > 0"), &node).await.unwrap();
             assert!(made.get("staged").is_none(), "a view that publishes: {made}");
             assert_eq!(run_sql(&app, &node, "SELECT n FROM m ORDER BY id").await.unwrap(), "10\n20");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// CREATE OR REPLACE MATERIALIZED VIEW through SQL takes the staged steps (`replace::view_staged`): a new query whose first run fails
+    /// is refused naming `v`, not the staged view, and `v` is as it was: its id, its rows, `t/v`'s `made`; no staged key is left, and an
+    /// insert still reaches `v`.
+    #[tokio::test]
+    async fn a_failed_replace_leaves_the_view_as_it_was() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            grouped_v(&app, &node).await;
+            let before = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("v")).await.unwrap().unwrap();
+            let made = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v")).await.unwrap().unwrap().made;
+            let e = run_sql(&app, &node, "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT g, sum(100 / (v - v)) AS s, count(*) AS n FROM t GROUP BY g").await.expect_err("its first run divides by zero");
+            assert!(!format!("{e:#}").contains("$next-"), "{e:#}");
+            assert!(format!("{e:#}").contains("v"), "{e:#}");
+            let now = app.lake.cat.get::<crate::views::View>(&crate::views::view_key("v")).await.unwrap().unwrap();
+            assert_eq!(now.id, before.id, "v's id");
+            assert_eq!(run_sql(&app, &node, "SELECT g, s FROM v ORDER BY g").await.unwrap(), "a 30\nb 5", "v's rows");
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v")).await.unwrap().unwrap();
+            assert_eq!(meta.made, made, "t/v's made");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            run_sql(&app, &node, "INSERT INTO t VALUES (4, 'b', 7)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT g, s FROM v ORDER BY g").await.unwrap(), "a 30\nb 12", "an insert still reaches v");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A SQL replace of a materialized view answers the new view under its own name, with no staged key, and a grant on it stays: a
+    /// user reads the new view after the swap. A second replace works too, and `v`'s folder is a new one (the staged table's).
+    #[tokio::test]
+    async fn a_replace_swaps_the_new_view_in() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            grouped_v(&app, &node).await;
+            run_sql(&app, &node, "CREATE USER ann PASSWORD 'ann-password-1'").await.unwrap();
+            run_sql(&app, &node, "GRANT SELECT ON v TO ann").await.unwrap();
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            let sql = "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT g, max(v) AS top FROM t GROUP BY g";
+            let answer = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap();
+            assert_eq!(answer["view"], "v", "{answer}");
+            assert!(answer.get("staged").is_none(), "{answer}");
+            assert_eq!(run_sql(&app, &node, "SELECT g, top FROM v ORDER BY g").await.unwrap(), "a 20\nb 5", "v answers the new query");
+            assert_eq!(run_sql(&app, &ann, "SELECT g, top FROM v ORDER BY g").await.unwrap(), "a 20\nb 5", "ann reads it after the swap");
+            assert_eq!(run_sql(&app, &node, "SELECT on_name FROM pondra.grants WHERE grantee = 'ann'").await.unwrap(), "v", "ann's grant on v stays");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            let first = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v")).await.unwrap().unwrap().folder("v").to_string();
+            let sql = "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT g, min(v) AS low FROM t GROUP BY g";
+            let again = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap();
+            assert!(again.get("staged").is_none() && again["view"] == "v", "{again}");
+            assert_eq!(run_sql(&app, &node, "SELECT g, low FROM v ORDER BY g").await.unwrap(), "a 10\nb 5", "a second replace works");
+            let second = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v")).await.unwrap().unwrap().folder("v").to_string();
+            assert_ne!(first, second, "v's folder differs from the first replace's");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// An EMIT FINAL view and a window view replaced through SQL (`_final` is a window view's table): each answers its new view under its
+    /// own name, with no staged key left.
+    #[tokio::test]
+    async fn an_emit_final_and_a_window_view_replace_through_sql() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            per1_made(&app, &node).await;
+            let sql = "CREATE OR REPLACE MATERIALIZED VIEW per1 WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM clicks GROUP BY 1, 2 EMIT FINAL";
+            let answer = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap();
+            assert_eq!(answer["view"], "per1", "{answer}");
+            assert!(answer.get("staged").is_none(), "{answer}");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            emit_until(&app, &node, "SELECT count(*) AS c FROM per1", "3").await;
+            let options = std::collections::BTreeMap::from([("window".to_string(), "w".to_string()), ("size_secs".to_string(), "60".to_string())]);
+            let body = "SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM clicks GROUP BY 1".to_string();
+            let made = |name: &str| crate::ddl::Ddl::CreateMaterialized { name: name.into(), sql: body.clone(), options: options.clone(), text: None };
+            crate::write::on_node(&app, crate::write::Stmt::Ddl(vec![made("wv")]), None, &node).await.unwrap();
+            let replacing = crate::ddl::Ddl::Replacing { name: "wv".into(), then: Box::new(made("wv")) };
+            let answer = crate::write::on_node(&app, crate::write::Stmt::Ddl(vec![replacing]), None, &node).await.unwrap();
+            assert_eq!(answer["view"], "wv", "{answer}");
+            assert!(answer.get("staged").is_none(), "{answer}");
+            assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("wv_final")).await.unwrap().is_some(), "wv keeps wv_final");
+            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            run_sql(&app, &node, "SELECT count(*) AS c FROM wv").await.unwrap();
             marks.abort();
         })
         .await
