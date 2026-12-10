@@ -1843,6 +1843,9 @@ impl VisitorMut for Friendly {
         if self.collecting() {
             return ControlFlow::Continue(());
         }
+        if let Err(e) = no_positional_join_in_writes(s) {
+            return ControlFlow::Break(e);
+        }
         arrays(s); // (after the select's COLUMNS are expanded: `COLUMNS([…])` reads its list as written)
         // (a share of the rows is a query's: a DELETE's or an UPDATE's LIMIT, MySQL's, takes a number of rows)
         if let Statement::Delete(Delete { limit: Some(Expr::Function(f)), .. }) | Statement::Update(Update { limit: Some(Expr::Function(f)), .. }) = &*s {
@@ -3756,8 +3759,29 @@ fn select_forms(s: &mut Select) -> Result<()> {
     Ok(())
 }
 
+/// The FROM items of an UPDATE's FROM and a DELETE's FROM and USING, with no POSITIONAL JOIN (12-10 audit L8).
+fn no_positional_join_in_writes(s: &Statement) -> Result<()> {
+    match s {
+        Statement::Update(u) => {
+            no_positional_join(&u.table)?;
+            if let Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)) = &u.from {
+                from.iter().try_for_each(no_positional_join)?;
+            }
+        }
+        Statement::Delete(d) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &d.from;
+            from.iter().try_for_each(no_positional_join)?;
+            if let Some(using) = &d.using {
+                using.iter().try_for_each(no_positional_join)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A FROM item with no POSITIONAL JOIN, in parentheses too: a relation whose alias is a bare `positional` (no AS, no
-/// quotes) before a JOIN is one.
+/// quotes) before a JOIN is one. (An UPDATE's FROM and a DELETE's FROM and USING are checked too: `no_positional_join_in_writes`.)
 fn no_positional_join(t: &TableWithJoins) -> Result<()> {
     let relations = || std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation));
     for r in relations() {
@@ -4978,6 +5002,22 @@ mod tests {
         let spid = at_at("@@spid").unwrap_err();
         assert_eq!(crate::codes::of(&spid), "0A000");
         assert!(spid.to_string().contains("@@spid is SQL Server's: Pondra's settings are SHOW spid"), "{spid}");
+    }
+
+    #[test]
+    fn a_positional_join_in_a_write_is_refused() {
+        let writes = |sql: &str| -> Result<()> {
+            let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+            stmts.iter().try_for_each(no_positional_join_in_writes)
+        };
+        for sql in ["UPDATE t SET x = 1 FROM a positional JOIN b WHERE t.id = a.id", "DELETE FROM t USING a positional JOIN b WHERE t.id = a.id"] {
+            let refused = writes(sql).unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "0A000", "{sql}");
+            assert!(refused.to_string().starts_with("POSITIONAL JOIN is DuckDB's"), "{sql}: {refused}");
+        }
+        for sql in ["UPDATE t SET x = 1 FROM a AS positional JOIN b ON true WHERE t.id = a.id", "DELETE FROM t USING a positional, b WHERE t.id = a.id"] {
+            assert!(writes(sql).is_ok(), "{sql}");
+        }
     }
 
     #[test]

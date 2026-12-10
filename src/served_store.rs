@@ -81,6 +81,20 @@ pub async fn wait_up(at: &str) {
     }
 }
 
+/// A request its holder never answered: nothing listened at its address, or the link broke before an answer came (a holder
+/// stopping, or starting again). A node opening its lake through the door waits for its holder again on one (`node::run`).
+#[derive(Debug)]
+pub struct Unreached(String);
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Unreached {}
+
+/// Is `e`, or an error it came from, a request its holder never answered (`Unreached`)?
+pub fn unreached(e: &anyhow::Error) -> bool { e.chain().any(|c| c.is::<Unreached>()) }
+
 /// What one request sends: its method, URL and headers, and its body (none, or a payload a try sends
 /// again: a `PutPayload` is cheap to copy). `conditional`: a write a second try could find its own
 /// first write of.
@@ -101,6 +115,7 @@ impl Link {
     /// headers 30 s at most, and a second more for each MiB sent. A try that fails is sent again after
     /// 100 ms and then 400 ms: 3 tries in all. A conditional write is sent again only when it never
     /// left this node, since a second try could find its own first write: a timeout or a 503 is its error.
+    /// An answer that never came is `Unreached`.
     async fn send(&self, ask: Ask) -> object_store::Result<HttpResponse> {
         let mib = ask.body.as_ref().map_or(0, |b| b.content_length() as u64 / MIB);
         let wait = Duration::from_secs(30 + mib);
@@ -117,7 +132,10 @@ impl Link {
             };
             match gaps.next() {
                 Some(gap) if again => tokio::time::sleep(gap).await,
-                _ => return answer.map_err(|e| generic(&self.at, format!("{} {} failed: {e}", ask.method, ask.url.path()))),
+                _ => return answer.map_err(|e| {
+                    let why = std::iter::successors(std::error::Error::source(&e), |s| s.source()).map(|s| format!(": {s}")).collect::<String>(); // (reqwest's "error sending request" hides its cause)
+                    E::Generic { store: "pondra", source: Box::new(Unreached(format!("pondra://{} {} {} failed: {e}{why}", self.at, ask.method, ask.url.path()))) }
+                }),
             }
         }
     }

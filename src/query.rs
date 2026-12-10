@@ -2536,6 +2536,41 @@ pub fn task_with_peak(state: &SessionState, peak: &Arc<PeakRecordingPool>) -> Re
     Ok(Arc::new(TaskContext::from(state).with_runtime(rt)))
 }
 
+/// A job's run's pool (`peaked`), over the lake's (`lake`), and the lake's session states over it by their partitions:
+/// each made once a run (`job_state`), where a statement's own would make its state again (7% of a short query).
+struct JobPeak {
+    lake: Pool,
+    peak: Arc<PeakRecordingPool>,
+    states: std::sync::Mutex<std::collections::HashMap<usize, SessionState>>,
+}
+
+tokio::task_local! {
+    /// The job's run being made (`peaked`).
+    static JOB_PEAK: Arc<JobPeak>;
+}
+
+/// `run`, every session made in it over `lake`'s pool (`lake.rt`) taking one pool over it (`job_state`, `engine::sessions`),
+/// with the most its statements held at once: a job's run's peak (its `pondra.runs` row's `peak_memory`, J9). A run in a
+/// run is the outer one's too: its pool is over the outer's.
+pub(crate) async fn peaked<T>(lake: &Pool, run: impl std::future::Future<Output = T>) -> (T, usize) {
+    let outer = JOB_PEAK.try_with(|j| same_pool(&j.lake, lake).then(|| j.peak.clone() as Pool)).ok().flatten();
+    let peak = Arc::new(PeakRecordingPool::new(outer.unwrap_or_else(|| lake.clone())));
+    let job = Arc::new(JobPeak { lake: lake.clone(), peak: peak.clone(), states: Default::default() });
+    let out = JOB_PEAK.scope(job, run).await;
+    (out, peak.peak_reserved())
+}
+
+/// `kept`, a lake's session state of `partitions`, over the pool of the job's run being made over that lake's (`peaked`):
+/// `over` makes it from that pool, once a run (a state the lake makes again meanwhile, after a CREATE FUNCTION, is the next
+/// run's). None outside a run, or for another lake.
+pub(crate) fn job_state(kept: &SessionState, partitions: usize, over: impl FnOnce(Pool) -> SessionState) -> Option<SessionState> {
+    let job = JOB_PEAK.try_with(|j| j.clone()).ok().filter(|j| same_pool(&j.lake, &kept.runtime_env().memory_pool))?;
+    let mut states = job.states.lock().unwrap();
+    Some(states.entry(partitions).or_insert_with(|| over(job.peak.clone())).clone())
+}
+
+fn same_pool(a: &Pool, b: &Pool) -> bool { std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)) }
+
 /// Whether a query ran out of memory, so a frugal run may help (DataFusion's "Resources exhausted", 53200).
 /// A spill past its cap carries the same words (53100), and a frugal run would spill to the cap again.
 pub fn exhausted(e: &anyhow::Error) -> bool { format!("{e:#}").contains("Resources exhausted") && crate::codes::of(e) != "53100" }
@@ -2707,14 +2742,17 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
     let scope = &crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the session's: none, nothing)
     let (mut failed, mut planned_only) = (None, vec![]);
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
+    // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
+    // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
+    let state = ctx.state();
     while !views.is_empty() {
         let before = views.len();
         let mut left = vec![];
         for (name, sql) in views {
-            match self::sql(ctx, &crate::sys::planned(&sql)?).await {
-                Ok(df) => {
+            match crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await {
+                Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
-                    let view = Arc::new(datafusion::catalog::view::ViewTable::new(df.into_unoptimized_plan(), Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
+                    let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
                     match guarded(scope, &name, view.clone(), listing, &asked) {
                         Some(v) => ctx.register_table(table_ref(&name), v)?,
                         None => {
