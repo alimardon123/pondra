@@ -156,8 +156,11 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 if rows.iter().all(|b| b.num_rows() == 0) {
                     return Ok(None); // nothing new for this task: no run, no commit
                 }
+                // (read once, before its query runs: its columns for the rows, its rules for their checks, and its id, which its
+                // commit names, so a RENAME of the target and a CREATE under its name while the query runs don't take the rows:
+                // 12-10 audit M2)
+                let meta = lake.table_meta(&task.target).await?;
                 let rows = run(lake, task, s as u32, rows).await?;
-                let meta = lake.table_meta(&task.target).await?; // (read once: its columns for the rows, its rules for their checks)
                 let batch = target_rows(&meta, task, &rows)?;
                 Ok(Some((meta, batch)))
             }
