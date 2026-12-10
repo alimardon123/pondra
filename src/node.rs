@@ -1440,6 +1440,8 @@ mod tests {
                 let b = b.unwrap_or_else(|e| panic!("{e:#}"));
                 b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap()).collect())).collect()
             };
+            let app = &app;
+            let rows = &rows;
             let datafusion = |sql: &'static str| async move { crate::engine::collect(crate::engine::sql(&crate::query::session_for(&app.lake, sql, "", None, scope).await?, sql).await?).await };
             let both = |sql: &'static str| async move {
                 let (door, pg) = (rows(app.query(sql, Some("0"), scope).await), rows(crate::pg_catalog::over_http(&app.lake, sql, scope).await));
