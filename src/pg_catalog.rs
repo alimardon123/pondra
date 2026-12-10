@@ -227,6 +227,16 @@ struct Lakes {
     visible: Vec<String>, // (this lake's schemas on the session's search path: `path.rs`; public when none is set)
     members: Vec<Member>, // the users and roles the caller may see (`pg_roles`, `pg_auth_members`, the grants)
     code: bool, // (the caller may see code: a routine's body, `Scope::shows_code`)
+    others: Vec<Other>, // (the other databases the session reads by name, for information_schema: `others`)
+}
+
+/// Another database a session reads by name: a lake attached, one attached as it was at a moment (`ATTACH … AT`), a
+/// catalog attached. `information_schema` lists its schemas, tables, views and columns under its name, as the SQL door's
+/// listing always did; Postgres's own catalog (`pg_class`, `pg_attribute`) keeps to the connection's database.
+struct Other {
+    name: String,
+    schemas: Vec<String>,
+    rels: Vec<Rel>,
 }
 
 /// A user or role of the lake, as far as the catalog reads it.
@@ -540,7 +550,47 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake), members, code: scope.shows_code() })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake), members, code: scope.shows_code(), others: vec![] })
+}
+
+/// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
+/// each catalog the SQL door's listing session has (`query::session_for` of a listing, which reads them as a query of them
+/// does, with the caller's rights), its tables' and views' columns as their providers say. Asked for only when the lake has
+/// one attached (a listing session reads every table).
+async fn others(lake: &Lake, here: &str, scope: &crate::rights::Scope) -> Result<Vec<Other>> {
+    use datafusion::logical_expr::TableType;
+    if lake.attached.read().unwrap().is_empty() && crate::attach_at::all(lake).await?.is_empty() {
+        return Ok(vec![]);
+    }
+    let ctx = crate::query::session_for(lake, "SELECT * FROM information_schema.tables", "", None, scope).await?;
+    let (home, catalogs) = (crate::ddl::lake_name(lake), ctx.catalog_names());
+    let mut out = vec![];
+    for name in catalogs.iter().filter(|c| *c != here) {
+        let Some(catalog) = ctx.catalog(name) else { continue };
+        let mut other = Other { name: name.clone(), schemas: vec![], rels: vec![] };
+        for s in catalog.schema_names() {
+            // (DataFusion's own, and a database attached, which a two-part name reads as a schema of this lake's: listed under its own name)
+            if ["information_schema", "pg_catalog", PG_INFO].contains(&s.as_str()) || (*name == home && catalogs.contains(&s)) {
+                continue;
+            }
+            let Some(schema) = catalog.schema(&s) else { continue };
+            let mut names = schema.table_names();
+            names.sort();
+            for t in names {
+                let Some(p) = schema.table(&t).await? else { continue };
+                let kind = if p.table_type() == TableType::View { 'v' } else { 'r' };
+                let columns = p.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), !f.is_nullable(), None)).collect();
+                let sql = p.get_table_definition().filter(|_| kind == 'v' && scope.shows_code()).map(str::to_string);
+                other.rels.push(Rel { oid: 0, schema: s.clone(), name: t, kind, columns, key: vec![], sql, identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: None, bytes: 0 });
+            }
+            other.schemas.push(s);
+        }
+        if !other.schemas.is_empty() {
+            out.push(other);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
 }
 
 /// A column's default as Postgres shows it: a text column's string literal gets the `::text` that
@@ -960,13 +1010,21 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
         };
     }
     add!("schemata", &[("catalog_name", TEXT), ("schema_name", TEXT), ("schema_owner", TEXT), ("default_character_set_catalog", TEXT), ("default_character_set_schema", TEXT),
-        ("default_character_set_name", TEXT), ("sql_path", TEXT)], l.schemas.iter().map(|(_, sc)| vec![db(), s(sc.clone()), s(l.user.clone()), n(), n(), n(), n()]).collect());
+        ("default_character_set_name", TEXT), ("sql_path", TEXT)], l.schemas.iter().map(|(_, sc)| (&l.database, sc)).chain(l.others.iter().flat_map(|o| o.schemas.iter().map(move |sc| (&o.name, sc))))
+        .map(|(db, sc)| vec![s(db.clone()), s(sc.clone()), s(l.user.clone()), n(), n(), n(), n()]).collect());
+    // (each database's relations: this one's, then each other one's a session reads by name, `Other`)
+    let every = || std::iter::once((&l.database, &l.rels)).chain(l.others.iter().map(|o| (&o.name, &o.rels)));
     add!("tables", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("table_type", TEXT), ("self_referencing_column_name", TEXT), ("reference_generation", TEXT),
         ("user_defined_type_catalog", TEXT), ("user_defined_type_schema", TEXT), ("user_defined_type_name", TEXT), ("is_insertable_into", TEXT), ("is_typed", TEXT), ("commit_action", TEXT)],
-        l.rels.iter().map(|r| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(if r.kind == 'v' { "VIEW" } else { "BASE TABLE" }), n(), n(), n(), n(), n(), yes(r.kind == 'r'), s("NO"), n()]).collect());
+        every().flat_map(|(db, rels)| {
+            // (its relations, then `information_schema`'s own views, as Postgres lists them too)
+            let own = rels.iter().map(move |r| (db, r.schema.as_str(), r.name.as_str(), if r.kind == 'v' { "VIEW" } else { "BASE TABLE" }, r.kind == 'r'));
+            own.chain(info_listed().map(move |t| (db, "information_schema", t, "VIEW", false)))
+        }).map(|(db, sc, t, kind, insertable)| vec![s(db.clone()), s(sc), s(t), s(kind), n(), n(), n(), n(), n(), yes(insertable), s("NO"), n()]).collect());
     let mut cols = vec![];
     if want("columns") {
-        for r in &l.rels {
+        for (db, r) in every().flat_map(|(db, rels)| rels.iter().map(move |r| (db, r))) {
+            let db = || s(db.clone());
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
                 let (typ, typmod, _) = r.column_type(name, t);
                 let array = arrays().find(|a| a.0 == typ);
@@ -1017,7 +1075,8 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
         ("identity_maximum", TEXT), ("identity_minimum", TEXT), ("identity_cycle", TEXT), ("is_generated", TEXT), ("generation_expression", TEXT), ("is_updatable", TEXT)], cols);
     add!("views", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("view_definition", TEXT), ("check_option", TEXT), ("is_updatable", TEXT),
         ("is_insertable_into", TEXT), ("is_trigger_updatable", TEXT), ("is_trigger_deletable", TEXT), ("is_trigger_insertable_into", TEXT)],
-        l.rels.iter().filter(|r| r.kind == 'v').map(|r| vec![db(), s(r.schema.clone()), s(r.name.clone()), r.sql.clone().map(s).unwrap_or_else(n), s("NONE"), s("NO"), s("NO"), s("NO"), s("NO"), s("NO")]).collect());
+        every().flat_map(|(db, rels)| rels.iter().filter(|r| r.kind == 'v').map(move |r| (db, r)))
+            .map(|(db, r)| vec![s(db.clone()), s(r.schema.clone()), s(r.name.clone()), r.sql.clone().map(s).unwrap_or_else(n), s("NONE"), s("NO"), s("NO"), s("NO"), s("NO"), s("NO")]).collect());
     // Each table's key, then its declared constraints, as the standard lists them.
     let yes = |b: bool| s(if b { "YES" } else { "NO" });
     let keyed: Vec<&Rel> = l.rels.iter().filter(|r| !r.key.is_empty()).collect();
@@ -1477,7 +1536,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
     // and its name as `table_catalog` and `current_database`'s row; the list of databases stays this node's)
-    let l = match crate::path::current(lake) {
+    let mut l = match crate::path::current(lake) {
         Some(p) if p.database() != p.here => {
             let db = p.database();
             let shown = crate::ddl::database(lake, db).await?.ok_or_else(|| anyhow::anyhow!("no database {db}"))?;
@@ -1488,6 +1547,9 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         }
         _ => lakes(lake, user, columns, counts, &scope, None).await?,
     };
+    if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
+        l.others = others(lake, &l.database, &scope).await?; // (the other databases a session reads by name: `Other`)
+    }
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
     let pg = Arc::new(MemorySchemaProvider::new());
@@ -1506,6 +1568,17 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
 }
 
 const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
+
+/// The tables of `information_schema` that list the other databases a session reads by name too (`Other`): what names them.
+const OTHERS_LISTED: [&str; 4] = ["schemata", "tables", "columns", "views"];
+
+/// The tables `information_schema.tables` lists in each database's `information_schema`: Postgres's (`INFO_TABLES`) and the two
+/// only DataFusion has (a statement naming them reads DataFusion's own).
+fn info_listed() -> impl Iterator<Item = &'static str> {
+    let mut all: Vec<&str> = INFO_TABLES.iter().copied().chain(["df_settings", "parameters"]).collect();
+    all.sort_unstable();
+    all.into_iter()
+}
 
 /// `sql`'s code, lowercased, for the words of the tables it reads: its strings and comments left out (a quoted name is
 /// code). dbt's list of what reads what says `'information_schema'` in a string: every view was planned for its columns,
@@ -1578,7 +1651,7 @@ fn regproc(e: &ast::Expr) -> bool {
 
 fn boolean(e: &ast::Expr) -> bool {
     static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![] };
         tables(&empty, &|_| true).unwrap_or_default().iter().flat_map(|(_, t)| datafusion::datasource::TableProvider::schema(t.as_ref()).fields().iter().filter(|f| *f.data_type() == DataType::Boolean).map(|f| f.name().clone()).collect::<Vec<_>>()).collect()
     });
     let name = match e {
@@ -2201,7 +2274,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true,
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![],
         }
     }
 
