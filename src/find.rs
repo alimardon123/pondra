@@ -130,7 +130,13 @@ fn partial_columns(scope: &crate::rights::Scope, o: &Object, here: &str) -> Opti
 /// limited caller may see (`partial_columns`), and then nothing else.
 async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, comments: &HashMap<String, String>, scope: &crate::rights::Scope) -> Result<Vec<PartRow>> {
     let local = o.local();
-    let Some(meta) = l.cat.meta(&table_key(&local)).await? else { return Ok(vec![]) };
+    let meta = match &o.entry {
+        Some(m) => m.clone(), // (as the listing read it: reading each again was a tenth of this listing on a lake of 1,000 tables)
+        None => match l.cat.meta(&table_key(&local)).await? {
+            Some(m) => m,
+            None => return Ok(vec![]),
+        },
+    };
     let d = meta.described();
     let mut out = vec![];
     for c in &d.list().columns {
@@ -765,7 +771,7 @@ mod tests {
     use super::*;
 
     fn object(kind: &'static str, name: &str, comment: Option<&str>) -> Object {
-        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None }
+        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None, entry: None }
     }
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {

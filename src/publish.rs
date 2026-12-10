@@ -368,7 +368,7 @@ mod tests {
             part("sales", "measure", "revenue", Some("DECIMAL(20,2)"), Some("sum(amount)")),
             part("Odd Name", "column", "1st value", Some("TIMESTAMP WITH TIME ZONE"), None),
         ];
-        let relation = |name: &str, kind: &'static str| Object { kind, lake: "lake".into(), schema: Some("shop".into()), name: name.into(), comment: None, definition: None, about: None };
+        let relation = |name: &str, kind: &'static str| Object { kind, lake: "lake".into(), schema: Some("shop".into()), name: name.into(), comment: None, definition: None, about: None, entry: None };
         let relations = [relation("orders", "table"), relation("customers", "table"), relation("lines", "table"), relation("sales", "view"), relation("Odd Name", "view")];
         model_of("lake", "shop", &relations, &parts)
     }
