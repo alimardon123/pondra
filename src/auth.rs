@@ -137,7 +137,7 @@ tokio::task_local! {
 /// token's, and `rights::scope` is whole. Work with neither is refused and sees nothing, so work a request starts and loses
 /// its caller (spawned without `carried`) gets no rights. Each loop of the node's says so where it starts: a spawned task
 /// keeps no task-local (`tools/scope_check.py` counts them).
-pub async fn as_node<F: std::future::Future>(f: F) -> F::Output { crate::spawns::as_node(f).await }
+pub fn as_node<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> { crate::spawns::as_node(f) }
 
 /// Is this the node's own work (`as_node`)?
 pub fn node_work() -> bool { crate::spawns::node_work() }
@@ -156,17 +156,7 @@ pub fn holder() -> String { current().map_or_else(|| "node".to_string(), |p| for
 /// `f` as the request that makes it, for work it starts and doesn't wait for (`pondra.start`): the
 /// same user (its grants) and session. A spawned task keeps no task-local, and with no principal a
 /// started procedure ran with its role's every right, past the user's grants.
-pub fn carried<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
-    let Carried { who, node, session, reads } = caller();
-    async move {
-        let f = crate::query::with_reads(reads, crate::temp::SESSION.scope(session, f));
-        match who {
-            Some(p) => WHO.scope(p, f).await,
-            None if node => as_node(f).await,
-            None => f.await,
-        }
-    }
-}
+pub fn carried<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> { caller().wrap(f) }
 
 /// The request being served, as work it starts and doesn't wait for carries it (`spawns::Tasks::spawn_as`): its
 /// principal, whether it is the node's own work, and its session, as [`carried`] keeps them.
@@ -180,19 +170,25 @@ pub struct Carried {
 /// The caller now, to carry into work it starts ([`Carried`]).
 pub fn caller() -> Carried { Carried { who: current(), node: node_work(), session: crate::temp::here(), reads: crate::query::READS.try_with(std::sync::Arc::clone).ok() } }
 
+impl Carried {
+    /// `f` as this caller: its principal (or the node's own work), its session and its run's recorder. (not an `async` fn: one that awaits the future it is given holds it twice, `spawns::leaving`)
+    fn wrap<F: std::future::Future>(self, f: F) -> impl std::future::Future<Output = F::Output> {
+        use futures::future::Either;
+        let f = crate::query::with_reads(self.reads, crate::temp::SESSION.scope(self.session, f));
+        match self.who {
+            Some(p) => Either::Left(WHO.scope(p, f)),
+            None if self.node => Either::Right(Either::Left(as_node(f))),
+            None => Either::Right(Either::Right(f)),
+        }
+    }
+}
+
 impl crate::spawns::Carry for Carried {
     fn carry<F: std::future::Future + Send + 'static>(self, f: F) -> impl std::future::Future<Output = F::Output> + Send + 'static
     where
         F::Output: Send,
     {
-        async move {
-            let f = crate::query::with_reads(self.reads, crate::temp::SESSION.scope(self.session, f));
-            match self.who {
-                Some(p) => WHO.scope(p, f).await,
-                None if self.node => as_node(f).await,
-                None => f.await,
-            }
-        }
+        self.wrap(f)
     }
 }
 

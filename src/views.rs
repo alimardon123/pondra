@@ -1858,6 +1858,14 @@ impl Away {
     pub(crate) fn rerun(view: &str, v: &View, at: u64, done: Option<u64>, now: u64, due: bool) -> Away {
         Away { view: view.to_string(), of: identity(v).to_string(), at, run: Run::Rerun { done, now, due } }
     }
+
+    /// A member's part of a split run (`rerun::split`): the keys `keys` (a batch), worked out as of `now`; `at`: the leader's
+    /// commit the run is at.
+    pub(crate) fn part(view: &str, v: &View, at: u64, now: u64, keys: &RecordBatch) -> Result<Away> {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(std::slice::from_ref(keys))?);
+        Ok(Away { view: view.to_string(), of: identity(v).to_string(), at, run: Run::Part { now, keys: encoded } })
+    }
 }
 
 /// What a run away does.
@@ -1869,6 +1877,10 @@ enum Run {
     /// A view kept by key's: its rows that come out different, worked out there and committed by the leader under its
     /// lock when the view's rows still stand as that node read them (`rerun::worked`, `rerun::commit`).
     Rerun { done: Option<u64>, now: u64, due: bool },
+    /// One member's part of a view kept by key's run, split by key range on the member that took the run (`rerun::worked`):
+    /// the keys it works out (Arrow IPC, base64), as of `now`, which it reads at the run's version `at` first. It answers
+    /// a `Changed` for those keys alone; the member that split the run unions the parts.
+    Part { now: u64, keys: String },
 }
 
 /// What a run did (`Away`): the rows it appended, and a session view's bound for its next read (`open_key`), which only
@@ -1900,7 +1912,7 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
                 Some(ran) => ran,
                 None => {
                     let _slot = slot(lake).await;
-                    run_here(lake, app.log.as_ref().context("read-only node")?, &away).await?
+                    run_here(&app, &away).await?
                 }
             };
             if let Some(reach) = ran.open {
@@ -1932,60 +1944,107 @@ pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Du
     let first = kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for i in 0..others.len() {
         let (node, began) = (&others[(first + i) % others.len()], crate::clock::Instant::now());
-        let hand = crate::tier::hand(lake, node, a.clone());
-        tokio::pin!(hand);
-        let mut waited = 1;
-        let ran = loop {
-            match tokio::time::timeout(bound, &mut hand).await {
-                Ok(ran) => break Some(ran),
-                Err(_) if waited < WAITS && app.members.nodes().contains(node) => {
-                    if waited == 1 {
-                        eprintln!("{}'s run on {node} is past {bound:?}: waited for, as the node still beats", a.view);
-                    }
-                    waited += 1;
-                }
-                Err(_) => break None,
-            }
-        };
-        match ran {
-            None => eprintln!("{}'s run on {node} took over {:?} (the node stopped beating, or {WAITS} times its bound): tried elsewhere", a.view, bound * waited),
-            Some(ran) => {
-                if let Some(ran) = ran? {
-                    crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
-                    kept.runs.with(&a.view, |run| run.took = began.elapsed());
-                    return Ok(Some(ran));
-                }
+        if let Some(ran) = handed(app, node, a, bound).await {
+            if let Some(ran) = ran? {
+                crate::metrics::add(&lake.node.metrics.view_runs_sent, 1);
+                kept.runs.with(&a.view, |run| run.took = began.elapsed());
+                return Ok(Some(ran));
             }
         }
     }
     Ok(None)
 }
 
+/// `a` handed to `node`, waited for up to `bound`, and again while `node` still beats, up to `WAITS` bounds (`placed`).
+/// None when it took longer (the node stopped beating, or `WAITS` bounds); else the node's answer (an Err: refused).
+async fn handed(app: &crate::app::App, node: &str, a: &Away, bound: std::time::Duration) -> Option<Result<Option<Ran>>> {
+    let hand = crate::tier::hand(&app.lake, node, a.clone());
+    tokio::pin!(hand);
+    let mut waited = 1;
+    loop {
+        match tokio::time::timeout(bound, &mut hand).await {
+            Ok(ran) => return Some(ran),
+            Err(_) if waited < WAITS && app.members.nodes().iter().any(|n| n == node) => {
+                if waited == 1 {
+                    eprintln!("{}'s run on {node} is past {bound:?}: waited for, as the node still beats", a.view);
+                }
+                waited += 1;
+            }
+            Err(_) => {
+                eprintln!("{}'s run on {node} took over {:?} (the node stopped beating, or {WAITS} times its bound): not waited for", a.view, bound * waited);
+                return None;
+            }
+        }
+    }
+}
+
+/// The parts of one run handed out at once (J7, and J8's ΔA by key): each `(node, part)` to its node (`handed`, each with
+/// `bound`). Each answer in order: Some(ran) when its node worked it out, None when it refused (busy, behind: 53300),
+/// wasn't reached, or took too long: the caller works that part out itself. A late answer is dropped with its future,
+/// so no part's answer is taken for another run's.
+pub(crate) async fn fanned(app: &crate::app::App, parts: Vec<(String, Away)>, bound: std::time::Duration) -> Vec<Option<Ran>> {
+    let answers = futures::future::join_all(parts.iter().map(|(node, part)| handed(app, node, part, bound))).await;
+    parts
+        .iter()
+        .zip(answers)
+        .map(|((node, part), answer)| {
+            let why = match answer {
+                Some(Ok(Some(ran))) => {
+                    crate::metrics::add(&app.lake.node.metrics.view_runs_sent, 1);
+                    return Some(ran);
+                }
+                Some(Ok(None)) => "refused or not reached".to_string(),
+                Some(Err(e)) => format!("{e:#}"),
+                None => "took too long".to_string(),
+            };
+            eprintln!("{}'s part on {node} was not worked out there ({why}): worked out here", part.view);
+            None
+        })
+        .collect()
+}
+
 /// How long a run on a member may take (`placed`), its last having taken `took`: twice that, at least 30 s.
 pub(crate) fn run_bound(took: std::time::Duration) -> std::time::Duration { (took * 2).max(std::time::Duration::from_secs(30)) }
+
+/// How long a split run's part may take on a member (`fanned`): the view's `run_bound` from its last run there (`Kept::bound`).
+pub(crate) fn part_bound(lake: &Lake, view: &str) -> std::time::Duration {
+    match lake.state::<Kept>() {
+        Ok(k) => k.bound(view),
+        Err(_) => run_bound(Default::default()),
+    }
+}
 
 /// `POST /cluster/job`'s view run (`tier::hand`): the leader's `a`, run here when one of this node's view slots is
 /// free now and its reads hold the leader's commit `a.at` within a few seconds. Else refused 53300, and the leader asks
 /// another node or runs it itself (`placed`).
 pub async fn taken(app: &crate::app::App, a: Away) -> Result<Ran> {
     let busy = |why: &str| coded("53300", format!("{why}: the leader runs {}'s turn elsewhere", a.view));
-    let (Some(log), Some(_slot)) = (&app.log, free_slot(&app.lake)) else { return Err(busy("no view slot free here")) };
+    if matches!(a.run, Run::Part { .. }) && crate::env::is_set("PONDRA_TEST_REFUSE_PARTS") {
+        return Err(busy("this node refuses parts (PONDRA_TEST_REFUSE_PARTS)")); // (a test's: the part is worked out where the run was split)
+    }
+    let (Some(_), Some(_slot)) = (&app.log, free_slot(&app.lake)) else { return Err(busy("no view slot free here")) };
     if !crate::write::holds(&app.lake, a.at, std::time::Duration::from_secs(5)).await {
         return Err(busy("this node is behind the leader"));
     }
     crate::metrics::add(&app.lake.node.metrics.view_runs_taken, 1);
-    crate::auth::as_node(run_here(&app.lake, log, &a)).await // (the node's own work, as on the leader: `aside`)
+    crate::auth::as_node(run_here(app, &a)).await // (the node's own work, as on the leader: `aside`)
 }
 
-/// `a`'s run here: its view read again (dropped or made again since: nothing), its rows appended through `log`.
-async fn run_here(lake: &Lake, log: &crate::log::Log, a: &Away) -> Result<Ran> {
+/// `a`'s run here: its view read again (dropped or made again since: nothing), its rows appended through the app's log.
+async fn run_here(app: &crate::app::App, a: &Away) -> Result<Ran> {
+    let lake = &app.lake;
+    let log = app.log.as_ref().context("read-only node")?;
     let Some(v) = lake.cat.get::<View>(&view_key(&a.view)).await?.filter(|v| identity(v) == a.of) else { return Ok(Ran::default()) };
     match (&a.run, &v.emit, &v.sessions) {
         (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, job_id(&a.view, &v), e, upto, done).await?, ..Default::default() }),
         (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done).await.map(|(rows, reach)| Ran { rows, open: Some(reach), ..Default::default() }),
         (&Run::Rerun { done, now, due }, _, _) => {
-            let changed = crate::rerun::worked(lake, &a.view, &v, done, now, due).await?;
+            let changed = crate::rerun::worked(app, &a.view, &v, done, now, due, a.at).await?;
             Ok(Ran { rows: changed.as_ref().map_or(0, |c| c.rows), changed, ..Default::default() })
+        }
+        (Run::Part { now, keys }, _, _) => {
+            let changed = crate::rerun::worked_part(lake, &a.view, &v, *now, keys).await?;
+            Ok(Ran { rows: changed.rows, changed: Some(changed), ..Default::default() })
         }
         _ => Ok(Ran::default()),
     }
@@ -3606,7 +3665,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray};
     use datafusion::datasource::MemTable;
     let mut views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
-    views.retain(|(name, v)| scope.sees(crate::rights::Object::Table(v.shown(name))));
+    views.retain(|(name, v)| scope.sees(crate::rights::Object::Table(v.shown(name))) && !crate::sys::staged_view(name)); // (a staged view is a leftover's or a replace's: not listed)
     let (mut kinds, mut histories) = (vec![], std::collections::HashSet::new());
     for (name, v) in &views {
         let meta = lake.cat.meta(&table_key(name)).await?;

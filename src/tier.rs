@@ -1417,9 +1417,9 @@ pub async fn expire(lake: &Lake, grace_ms: u64) -> Result<()> {
 /// writes follow what is due, not the number of tables (step 5, piece 10f), and of the log what its last pass didn't read.
 pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Option<&mut LogPass>) -> Result<()> {
     let cutoff = crate::log::now_ms().saturating_sub(grace_ms);
-    // (a staged table a node left: let go, and not read below. Its name says it is one: `sys::staged_for`)
+    // (a staged table or view a node left: let go, and not read below. Its name says it is one: `sys::staged_any`)
     let mut staged = vec![];
-    for name in briefs.keys().filter(|n| crate::sys::staged_for(n).is_some()) {
+    for name in briefs.keys().filter(|n| crate::sys::staged_any(n)) {
         if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
             staged.push((table_key(name), m));
         }

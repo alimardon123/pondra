@@ -404,7 +404,7 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, params:
         return Err(crate::statement::refused(sql).unwrap_or_else(|| crate::codes::coded("25006", "this changes data or a transaction: use the write tool")));
     }
     let req = crate::statement::Request { sql: sql.to_string(), params: params.as_object().map(|o| o.clone().into_iter().collect()).unwrap_or_default(), ..Default::default() };
-    let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
+    let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: true };
     let who = crate::statement::Who::signed(who.clone(), who.role, false);
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
     // what it printed is known)
@@ -463,7 +463,7 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
         return Err(crate::codes::coded("0A000", "a transaction needs a session: send initialize and keep the Mcp-Session-Id it gives"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
-    let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None, read: None, placed: false };
+    let how = crate::statement::How { job: job.as_deref(), spread: None, after: None, stale: None, read: None, placed: false, types: true };
     let who = crate::statement::Who::signed(who.clone(), who.role, false);
     crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await
 }
@@ -472,7 +472,7 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
 /// Pondra SQL, so no session's language reads it (`statement::run_rows`).
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>) -> Result<String> {
     let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
-    let how = crate::statement::How { job, spread: None, after: None, stale: None, read: None, placed: false };
+    let how = crate::statement::How { job, spread: None, after: None, stale: None, read: None, placed: false, types: true };
     let who = crate::statement::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::statement::with_notices(crate::statement::run_rows(app, req, how, who)).await;
     answer(app, out, heard)
