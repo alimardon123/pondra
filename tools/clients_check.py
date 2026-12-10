@@ -592,7 +592,7 @@ def npgsql_check(pg, work):
 
 # ---------------------------------------------------------------- types (varchar(n) and an enum, beside Postgres 16)
 
-TYPES_SETUP = ["CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE TABLE typed_w (id INT, v VARCHAR(3), m mood)", "INSERT INTO typed_w VALUES (1, 'ab', 'ok')"]
+TYPES_SETUP = ["CREATE TYPE feeling AS ENUM ('sad', 'ok')", "CREATE TABLE typed_w (id INT, v VARCHAR(3), m feeling)", "INSERT INTO typed_w VALUES (1, 'ab', 'ok')"]
 TYPES_QUERY = "SELECT v, m, upper(v) AS u, m::text AS t FROM typed_w"
 
 TYPES_JAVA = r"""
@@ -651,12 +651,12 @@ def _types_psycopg(port, db, user):
     read as a Python Enum once EnumInfo (pg_type and pg_enum) is registered."""
     from psycopg.types.enum import EnumInfo, register_enum
     with _psycopg(port, db, user) as c:
-        oid = c.execute("SELECT oid FROM pg_type WHERE typname = 'mood'").fetchone()[0]
+        oid = c.execute("SELECT oid FROM pg_type WHERE typname = 'feeling'").fetchone()[0]
         cur = c.execute(TYPES_QUERY)
-        described = [(d.name, "mood's oid" if d.type_code == oid else d.type_code, d.display_size) for d in cur.description]
+        described = [(d.name, "feeling's oid" if d.type_code == oid else d.type_code, d.display_size) for d in cur.description]
         text = cur.fetchall()
         binary = c.cursor(binary=True).execute(TYPES_QUERY).fetchall()
-        info = EnumInfo.fetch(c, "mood")
+        info = EnumInfo.fetch(c, "feeling")
         register_enum(info, c)
         member = c.execute("SELECT m FROM typed_w").fetchone()[0]
         return {"described": described, "text": text, "binary": binary, "enum info": (info.name, info.oid == oid, info.labels), "registered": (type(member).__name__, member.name)}
@@ -703,7 +703,8 @@ def _types_npgsql(port, db, user, work, version):
 def types_check(pg, work, pg16=None):
     """A varchar(n) and a named enum column, as psql, psycopg 3, asyncpg, pgjdbc and Npgsql (4.0 and 8) read them, each
     beside the same on Postgres 16 (--pg16, else one started here): the type each says (an enum's oid differs, so it is
-    compared as pg_type's oid for the type), the length, and the value by default and as a string."""
+    compared as pg_type's oid for the type), the length, and the value by default and as a string. (The type is `feeling`:
+    SETUP's `mood` is psql's.)"""
     ref = pg16 or pg + 1
     jar = os.environ.get("PGJDBC_JAR") or os.path.join(os.path.expanduser("~"), ".cache", "pondra", "postgresql-42.7.4.jar")
     with open(os.path.join(work, "Typed.java"), "w") as f:
@@ -713,7 +714,7 @@ def types_check(pg, work, pg16=None):
         for s in TYPES_SETUP:
             sql(harness.A.port, s)
         with _psycopg(ref, "postgres", "postgres") as c:
-            for s in ["DROP TABLE IF EXISTS typed_w", "DROP TYPE IF EXISTS mood"] + TYPES_SETUP:
+            for s in ["DROP TABLE IF EXISTS typed_w", "DROP TYPE IF EXISTS feeling"] + TYPES_SETUP:
                 c.execute(s)
         sides = {"pondra": (pg, "lake", "u"), "postgres 16": (ref, "postgres", "postgres")}
         clients = {"psql": lambda p, d, u: _types_psql(p, u, d), "psycopg": _types_psycopg, "asyncpg": _types_asyncpg}

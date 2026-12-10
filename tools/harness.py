@@ -23445,17 +23445,36 @@ def enums():
     q("CREATE TABLE paint (id INT, c shade)")
     q("INSERT INTO paint VALUES (1, 'dark')")
     with psycopg.connect(f"host=127.0.0.1 port={pg} user=u dbname=lake", autocommit=True) as conn:
-        # (a column of it is sent as the type's oid, pg_type's, its value as its label's text; an expression over it is text)
+        # (a column of it is sent as the type's oid, pg_type's, its value as its label's text; an expression over it is text;
+        # psycopg's EnumInfo finds it by name, to_regtype's, with its labels)
         cur = conn.execute("SELECT c, c::text AS t, id FROM paint")
         sent = [[d.type_code for d in cur.description], cur.fetchall(), conn.execute("SELECT oid FROM pg_type WHERE typname = 'shade'").fetchone()[0]]
+        from psycopg.types.enum import EnumInfo
+        info = EnumInfo.fetch(conn, "shade")
+        sent.append(info and (info.oid, info.labels))
+    # (asyncpg reads it too: it looks the oid up with its own catalog query, which Pondra answers, `pg_catalog::driver_query`;
+    # asyncpg has no fallback, so a lookup not answered fails the read)
+    import asyncio, asyncpg
+    async def apg():
+        c = await asyncpg.connect(host="127.0.0.1", port=pg, user="u", database="lake", password="x")
+        try:
+            st = await c.prepare("SELECT c, id FROM paint")
+            return [(a.name, a.type.name, a.type.kind, a.type.schema) for a in st.get_attributes()], [tuple(r) for r in await st.fetch()]
+        finally:
+            await c.close()
+    try:
+        sent.append(asyncio.run(apg()))
+    except Exception as e:  # noqa: BLE001 (a read that fails is the answer)
+        sent.append(f"{type(e).__name__}: {e}")
         ty = conn.execute("SELECT typtype, typcategory, typlen, typbyval, typinput, typreceive, typarray <> 0 FROM pg_type WHERE typname = 'shade'").fetchall()
         lab = conn.execute("SELECT e.enumsortorder, e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'shade' ORDER BY e.enumsortorder").fetchall()
         col = conn.execute("SELECT format_type(a.atttypid, a.atttypmod), a.atttypid = (SELECT oid FROM pg_type WHERE typname = 'shade') FROM pg_attribute a WHERE a.attrelid = 'paint'::regclass AND a.attname = 'c'").fetchall()
         ic = conn.execute("SELECT data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'paint' AND column_name = 'c'").fetchall()
     info["catalog"] = [ty, lab, col, ic, sent]
-    checks["Postgres's catalog shows the enum type: pg_type, pg_enum, the column's type; the Postgres door sends a column of it as that type"] = \
+    checks["Postgres's catalog shows the enum type: pg_type, pg_enum, the column's type; the Postgres door sends a column of it as that type, which psycopg's EnumInfo and asyncpg read"] = \
         ty == [("e", "E", 4, True, "enum_in", "enum_recv", True)] and lab == [(1.0, "light"), (2.0, "dark")] and col == [("shade", True)] and ic == [("USER-DEFINED", "public", "shade")] and \
-        sent == [[sent[2], 25, 23], [("dark", "dark", 1)], sent[2]] and sent[2] >= 16384
+        sent[:3] == [[sent[2], 25, 23], [("dark", "dark", 1)], sent[2]] and sent[2] >= 16384 and sent[3] == (sent[2], ["light", "dark"]) and \
+        sent[4] == ([("c", "shade", "scalar", "public"), ("id", "int4", "scalar", "pg_catalog")], [("dark", 1)])
     # DROP TYPE … CASCADE is the plain drop: with no column using the type it is dropped; with one, CASCADE,
     # RESTRICT and a plain DROP are all refused (2BP01) naming the column, and the type stays as it was
     q("CREATE TYPE rank AS ENUM ('low', 'high')")

@@ -1192,7 +1192,8 @@ fn pg_said<'a>(sql: &'a str, user: &str, schema: impl FnOnce() -> String) -> (st
     let sql = sql.trim().trim_end_matches(';');
     let (mut said, rewritten) = match crate::pg_catalog::wanted(sql) {
         true => {
-            let r = crate::pg_catalog::rewrite(sql, user, &schema());
+            // (a driver's own catalog query Pondra answers in its own words: asyncpg's type lookup)
+            let r = crate::pg_catalog::rewrite(crate::pg_catalog::driver_query(sql).unwrap_or(sql), user, &schema());
             let changed = r != sql;
             (Cow::Owned(r), changed)
         }
@@ -1416,9 +1417,10 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
 /// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value of one is at
 /// most `n` characters: `rules::typed`, and `each_row` for a row kept before writes cut trailing spaces); -1 for the rest.
 fn typmod(f: &datafusion::arrow::datatypes::Field) -> i32 {
-    match crate::pg_types::marked_type(f) {
-        Some(Ty::Varchar(n)) => i32::try_from(n).map_or(-1, |n| n.saturating_add(4)),
-        _ => -1,
+    // (a varchar(n)'s mark is its held text, `varchar(n)`: read as it is, with no `Ty` made, since each batch asks)
+    match f.metadata().get(crate::column_types::MARK).and_then(|m| crate::rules::typed::length(m)) {
+        Some(n) => i32::try_from(n).map_or(-1, |n| n.saturating_add(4)),
+        None => -1,
     }
 }
 
@@ -3021,6 +3023,9 @@ mod tests {
         assert!(insert.contains("'ann'") && rewritten, "{insert}");
         let (cast, rewritten) = said("SELECT 't'::regclass");
         assert!(cast.contains("pondra_regclass('t')") && rewritten, "{cast}");
+        // (asyncpg's type lookup, known by its words, is answered by the lake's own walk, its parameter a list of oids)
+        let (types, rewritten) = said("WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any($1::oid[])");
+        assert!(types.contains("tree AS") && types.contains("CAST($1 AS BIGINT[])") && !types.contains("typeinfo_tree") && rewritten, "{types}");
     }
 
     /// Where each of a query's statements stands in it (`stands`), so a spot in one is said in the query as Postgres's
