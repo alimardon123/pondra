@@ -9,10 +9,10 @@
 //! comparisons, as Spark's sort does, in fewer than 2n calls of the lambda.
 //!
 //! Elements may be NULL: the comparator sees them as they are. A comparator's answer that is NULL is an error, as
-//! Spark's is (`COMPARATOR_RETURNS_NULL`), and the answer is cast to BIGINT before it is read.
+//! Spark's is (`COMPARATOR_RETURNS_NULL`), and the answer is cast to DOUBLE before its sign is read.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, LargeListArray, ListArray, UInt32Array};
-use datafusion::arrow::compute::{can_cast_types, cast, take, take_arrays};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use datafusion::arrow::compute::{cast, take, take_arrays};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{
@@ -155,8 +155,8 @@ impl HigherOrderUDFImpl for SortBy {
     fn return_field_from_args(&self, args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
         let list = list_type(list_of(args.arg_fields)?.data_type())?;
         if let ValueOrLambda::Lambda(answer) = &args.arg_fields[1] {
-            if !can_cast_types(answer.data_type(), &DataType::Int64) {
-                return plan_err!("spark_sort_by's comparator answers a {}, not an integer (a negative, zero or positive one)", answer.data_type());
+            if !(answer.data_type().is_numeric() || answer.data_type() == &DataType::Null) {
+                return plan_err!("spark_sort_by's comparator answers a {}, not a number (a negative one for less, zero for equal, a positive one for greater)", answer.data_type());
             }
         }
         Ok(Arc::new(Field::new("", list, true)))
@@ -187,13 +187,18 @@ impl HigherOrderUDFImpl for SortBy {
             let params: [&dyn Fn() -> Result<ArrayRef>; 2] = [&a, &b];
             let of_rows = UInt32Array::from(rows.to_vec());
             let answer = lambda.evaluate(&params, |captured| Ok(take_arrays(captured, &of_rows, None)?))?.into_array(lefts.len())?;
-            let ints = cast(&answer, &DataType::Int64)?;
-            let ints = ints.as_primitive::<Int64Type>();
-            if let Some(p) = (0..ints.len()).find(|&p| ints.is_null(p)) {
+            let floats = cast(&answer, &DataType::Float64)?;
+            let floats = floats.as_primitive::<Float64Type>();
+            if let Some(p) = (0..floats.len()).find(|&p| floats.is_null(p)) {
                 let (lv, rv) = (array_value_to_string(&l, p)?, array_value_to_string(&r, p)?);
                 return exec_err!("[COMPARATOR_RETURNS_NULL] The comparator has returned a NULL for a comparison between {lv} and {rv}. It should return a positive integer for \"greater than\", 0 for \"equal\" and a negative integer for \"less than\".");
             }
-            Ok(ints.values().to_vec())
+            if let Some(p) = (0..floats.len()).find(|&p| floats.value(p).is_nan()) {
+                let (lv, rv) = (array_value_to_string(&l, p)?, array_value_to_string(&r, p)?);
+                return exec_err!("[COMPARATOR_RETURNS_NAN] The comparator has returned NaN for a comparison between {lv} and {rv}. It should return a positive number for \"greater than\", 0 for \"equal\" and a negative number for \"less than\".");
+            }
+            // (only its sign counts: a DOUBLE comparator's -0.3 is "less", which a cast to an integer made 0, "equal")
+            Ok(floats.values().iter().map(|&x| if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }).collect())
         };
         let order = sorted_positions(&spans, items.len(), &mut compare)?;
         let values = take(&items, &UInt32Array::from(order), None)?;
@@ -259,5 +264,29 @@ mod tests {
         let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         let err = column(&ctx, "SELECT spark_sort_by(make_array(1, 2), (l, r) -> CAST(NULL AS INT))").await.unwrap_err();
         assert!(err.contains("[COMPARATOR_RETURNS_NULL] The comparator has returned a NULL for a comparison between 1 and 2."), "{err}");
+    }
+
+    /// A comparator's answer is read by its sign alone, so a fraction (0.5 - 0.2 is positive, 0.2 - 0.5 negative) sorts
+    /// as it should, and a DECIMAL answer sorts too.
+    #[tokio::test]
+    async fn a_comparator_answering_a_fraction_sorts_by_its_sign() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, want) in [
+            ("SELECT spark_sort_by(make_array(0.5, 0.2, 0.9), (l, r) -> l - r)", vec!["[0.2, 0.5, 0.9]"]),
+            ("SELECT spark_sort_by(make_array(0.5, 0.2, 0.9), (l, r) -> r - l)", vec!["[0.9, 0.5, 0.2]"]),
+            ("SELECT spark_sort_by(make_array(3, 1, 2), (l, r) -> CAST(l - r AS DECIMAL(10, 2)) / 10)", vec!["[1, 2, 3]"]),
+        ] {
+            assert_eq!(column(&ctx, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")), want, "{sql}");
+        }
+    }
+
+    /// A comparator whose answer is not a number (a boolean, a string) is refused at planning, before any list is sorted.
+    #[tokio::test]
+    async fn a_comparator_that_answers_no_number_is_refused() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for sql in ["SELECT spark_sort_by(make_array(1, 2), (l, r) -> l < r)", "SELECT spark_sort_by(make_array(1, 2), (l, r) -> 'x')"] {
+            let err = column(&ctx, sql).await.unwrap_err();
+            assert!(err.contains("not a number"), "{sql}: {err}");
+        }
     }
 }

@@ -28,7 +28,7 @@ where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
     let fill = |staged: String| -> futures::future::BoxFuture<'static, Option<Result<Value>>> {
-        let insert = c.query.as_ref().map(|q| run(Stmt::Insert(staged, q.to_string())));
+        let insert = c.query.as_ref().map(|q| run(Stmt::Insert(staged, crate::text::print(&**q))));
         Box::pin(async move { Some(insert?.await) })
     };
     replacing_with(run, lake, New::Create(c), name, job, files, armed, scope, fill).await

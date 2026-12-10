@@ -846,10 +846,10 @@ pub(super) fn before(e: &mut ast::Expr, z: &str, pairs: bool, walls: bool) -> an
         // (in UTC with no zone given, a literal that Pondra's cast reads as Spark does stays one: `plain_in_utc`)
         ast::Expr::TypedString(_) if !walls && plain_in_utc(e) => None,
         ast::Expr::Cast { expr: x, data_type, format: None, .. } if !walls && instant_type(data_type) && plain_text(x) => None,
-        ast::Expr::TypedString(t) if instant_type(&t.data_type) => Some(super::expr(&format!("spark_timestamp({}, {q})", t.value))?),
+        ast::Expr::TypedString(t) if instant_type(&t.data_type) => Some(super::expr(&format!("spark_timestamp({}, {q})", crate::text::print(&ast::Expr::Value(t.value.clone()))))?),
         ast::Expr::Cast { kind, expr: x, data_type, format: None, .. } if instant_type(data_type) => Some(super::expr(&match kind {
-            ast::CastKind::TryCast | ast::CastKind::SafeCast => tried(&x.to_string(), &q),
-            _ => format!("spark_timestamp({x}, {q})"),
+            ast::CastKind::TryCast | ast::CastKind::SafeCast => tried(&crate::text::print(&**x), &q),
+            _ => format!("spark_timestamp({}, {q})", crate::text::print(&**x)),
         })?),
         ast::Expr::Cast { expr: x, data_type, format: None, .. } if walls && wall_type(data_type) => {
             **x = called("spark_wall", x, z)?;
@@ -1033,14 +1033,14 @@ pub(super) fn after(e: &ast::Expr) -> Option<Option<ast::Expr>> {
 
 /// `f(x, zone)`, a function of the zone's (`spark_wall`, `spark_instant`).
 pub(super) fn called(f: &str, x: &ast::Expr, z: &str) -> anyhow::Result<ast::Expr> {
-    super::expr(&format!("{f}({x}, {})", quoted(z)))
+    super::expr(&format!("{f}({}, {})", crate::text::print(x), quoted(z)))
 }
 
 /// `spark_instant(x, zone[, near])`: wall-clock time `x` as its instant in the zone, keeping `near`'s offset in an overlap
 /// (`after`).
 pub(super) fn instant_of(x: &ast::Expr, z: &str, near: Option<&ast::Expr>) -> anyhow::Result<ast::Expr> {
     match near {
-        Some(near) => super::expr(&format!("spark_instant({x}, {}, {near})", quoted(z))),
+        Some(near) => super::expr(&format!("spark_instant({}, {}, {})", crate::text::print(x), quoted(z), crate::text::print(near))),
         None => called("spark_instant", x, z),
     }
 }
@@ -1082,7 +1082,7 @@ pub(super) fn text_read(e: &mut ast::Expr) -> anyhow::Result<()> {
     for &i in at.iter() {
         if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))) = list.args.get_mut(i) {
             if matches!(x, ast::Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_))) {
-                *x = super::expr(&format!("CAST({x} AS {kind})"))?;
+                *x = super::expr(&format!("CAST({} AS {kind})", crate::text::print(&*x)))?;
             }
         }
     }
@@ -1113,7 +1113,7 @@ fn function(f: &mut ast::Function, z: &str, walls: bool) -> anyhow::Result<Optio
         time_zone_option(&name, list, z)?;
         return Ok(None);
     }
-    let args = list.args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let args = list.args.iter().map(crate::text::print).collect::<Vec<_>>();
     let t = |x: &str| format!("spark_timestamp({x}, {q})");
     let sql = match (name.as_str(), &args[..]) {
         ("current_date" | "curdate", []) => format!("CAST(spark_wall(now(), {q}) AS DATE)"),
@@ -1310,5 +1310,23 @@ mod tests {
             let (walled, input) = (run(&ctx, &sql).await, run(&ctx, &plain).await);
             assert_eq!(walled.schema().field(0).data_type(), input.schema().field(0).data_type(), "{sql}");
         }
+    }
+
+    /// A quoted pattern in a Spark timestamp call is the pattern it was written as, after the rewrite prints it: the SQL
+    /// `'yyyy-MM-dd''''HH:mm'` is the pattern `yyyy-MM-dd''HH:mm`, whose `''` is one quote in the text (`java_format`),
+    /// so `2024-01-02'03:00` reads as 03:00 UTC. Printed as sqlparser prints it, the pattern would be `yyyy-MM-dd'HH:mm`,
+    /// its time quoted away. (The minute is there because chrono reads an hour alone as no time: the date's midnight.)
+    #[tokio::test]
+    async fn a_quoted_pattern_in_a_spark_timestamp_rewrite_answers_as_written() -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::TimestampMicrosecondType;
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let mut call = crate::expander::parse_expr("to_timestamp('2024-01-02''03:00', 'yyyy-MM-dd''''HH:mm')")?;
+        let ast::Expr::Function(f) = &mut call else { panic!("a call") };
+        let rewritten = function(f, "UTC", false)?.expect("the call is rewritten");
+        let sql = format!("SELECT {} AS t", crate::text::print(&rewritten));
+        let batch = ctx.sql(&sql).await?.collect().await?.remove(0);
+        assert_eq!(batch.column(0).as_primitive::<TimestampMicrosecondType>().value(0), utc("2024-01-02 03:00:00"), "{sql}");
+        Ok(())
     }
 }
