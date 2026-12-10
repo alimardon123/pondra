@@ -2707,14 +2707,17 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
     let scope = &crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the session's: none, nothing)
     let (mut failed, mut planned_only) = (None, vec![]);
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
+    // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
+    // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
+    let state = ctx.state();
     while !views.is_empty() {
         let before = views.len();
         let mut left = vec![];
         for (name, sql) in views {
-            match self::sql(ctx, &crate::sys::planned(&sql)?).await {
-                Ok(df) => {
+            match crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await {
+                Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
-                    let view = Arc::new(datafusion::catalog::view::ViewTable::new(df.into_unoptimized_plan(), Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
+                    let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
                     match guarded(scope, &name, view.clone(), listing, &asked) {
                         Some(v) => ctx.register_table(table_ref(&name), v)?,
                         None => {
