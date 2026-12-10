@@ -1581,6 +1581,36 @@ mod tests {
             }
             let (sums, maybes) = (lake.cat.meta(&crate::store::table_key("sums")).await.unwrap().unwrap(), lake.cat.meta(&crate::store::table_key("maybes")).await.unwrap().unwrap());
             assert!(!sums.null_sums && maybes.null_sums, "NOT NULL: {}, nullable: {}", sums.null_sums, maybes.null_sums);
+            // (12-10 audit H1: a DROP NOT NULL lets the column be NULL, so the views that sum it work the groups a change touches out
+            // again from then on, a group whose values are all NULL summing NULL, not 0: at once, through a view of the table, and
+            // in a transaction's commit; one that only counts still subtracts)
+            run("CREATE VIEW pv AS SELECT k, amount AS a FROM p".into()).await;
+            let via = "SELECT k, count(*) AS n, sum(a) AS s FROM pv GROUP BY k";
+            run(format!("CREATE MATERIALIZED VIEW via AS {via}")).await;
+            run("CREATE MATERIALIZED VIEW counted AS SELECT k, count(*) AS n FROM p GROUP BY k".into()).await;
+            let null_sums = |name: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap().null_sums }
+            };
+            assert!(!null_sums("via").await, "through a view of p: amount is NOT NULL");
+            run("ALTER TABLE p ALTER COLUMN amount DROP NOT NULL".into()).await;
+            assert!(null_sums("sums").await && null_sums("via").await && !null_sums("counted").await, "sums: {}, via: {}, counted: {}", null_sums("sums").await, null_sums("via").await, null_sums("counted").await);
+            for sql in ["INSERT INTO p VALUES (10, 'z', NULL, NULL), (11, 'z', 5, NULL)", "DELETE FROM p WHERE id = 11", "tier", "UPDATE p SET amount = NULL WHERE k = 'a'"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                let sums = "SELECT k, count(*) AS n, sum(amount) AS s, sum(amount * 2) AS d FROM p WHERE id > 0 GROUP BY k"; // (the view's query)
+                assert_eq!(rows("SELECT k, n, s, d FROM sums ORDER BY k".into()).await, rows(format!("{sums} ORDER BY k")).await, "the sums once NULL, after {sql}");
+                assert_eq!(rows("SELECT k, n, s FROM via ORDER BY k".into()).await, rows(format!("{via} ORDER BY k")).await, "through pv, after {sql}");
+            }
+            run("CREATE TABLE p2 (id BIGINT, k VARCHAR, amount BIGINT NOT NULL)".into()).await;
+            let sums2 = "SELECT k, count(*) AS n, sum(amount) AS s FROM p2 GROUP BY k";
+            run(format!("CREATE MATERIALIZED VIEW sums2 AS {sums2}")).await;
+            run_sql(&app, &node, "BEGIN; ALTER TABLE p2 ALTER COLUMN amount DROP NOT NULL; INSERT INTO p2 VALUES (1, 'z', NULL), (2, 'z', 5); COMMIT").await.unwrap();
+            assert!(null_sums("sums2").await, "set in the transaction's commit");
+            run("DELETE FROM p2 WHERE id = 2".into()).await;
+            assert_eq!(rows("SELECT k, n, s FROM sums2 ORDER BY k".into()).await, rows(format!("{sums2} ORDER BY k")).await, "a sum NULL again after the transaction's DROP NOT NULL");
             let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
             assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
             // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)
@@ -1996,6 +2026,43 @@ mod tests {
                 run_sql(&app, &node, &format!("DROP MATERIALIZED VIEW {v}")).await.unwrap();
             }
             assert!(!flagged("kt").await, "no view kept from each change follows kt");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// What a table's columns were filled from is kept only once the lake is at `format::FED` (12-10 audit L5): below it a write
+    /// that feeds a column keeps nothing and is not refused; once every node knows the format, the same write keeps its sources.
+    #[test]
+    fn fed_columns_wait_for_their_format() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fed_format_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn fed_format_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
+            for sql in ["CREATE TABLE people (id BIGINT, email TEXT)", "INSERT INTO people VALUES (1, 'a@x.com')", "CREATE TABLE copy (id BIGINT, address TEXT)"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let fed = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("copy")).await.unwrap().expect("copy").fed };
+            let feed = "INSERT INTO copy SELECT id, email FROM people";
+            crate::format::as_if_a_node_knew(&lake, crate::format::FED - 1);
+            Box::pin(in_session(&app, "s", feed)).await.expect("a write below the format is not refused");
+            assert!(fed().await.is_empty(), "below format {}, none kept", crate::format::FED);
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::FED);
+            crate::format::as_if_a_node_knew(&lake, crate::format::FED);
+            Box::pin(in_session(&app, "s", feed)).await.unwrap();
+            assert!(!fed().await.is_empty(), "kept once every node knows format {}", crate::format::FED);
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::FED);
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -7212,6 +7279,49 @@ mod tests {
         .await
     }
 
+    /// A write's column lineage is noted once it ran (`column_lineage::note`, under the writer's rights): a refused `INSERT …
+    /// SELECT` (its writer may not read the source) notes none, a ROLLBACK forgets what its transaction's writes would
+    /// note, and a COMMIT notes what `t`'s column came from.
+    #[test]
+    fn a_refused_or_rolled_back_write_notes_no_lineage() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(refused_write_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn refused_write_steps() {
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
+            for sql in ["CREATE TABLE hidden_hr (ssn VARCHAR)", "INSERT INTO hidden_hr VALUES ('123')", "ALTER TABLE hidden_hr ALTER COLUMN ssn SET TAG pii = 'ssn'", "CREATE TABLE t (c VARCHAR)"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (ann may write t, and may not read hidden_hr)
+            let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "insert".into(), on: On::Table("t".into()), columns: vec![], rows: None }]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Write) }.asking();
+            let refused = crate::write::parse("INSERT INTO t SELECT ssn FROM hidden_hr").unwrap();
+            assert!(Box::pin(crate::write::on_node(&app, refused, None, &ann)).await.is_err(), "a write from a table its writer may not read: refused");
+            assert!(fed_of_t(&app).await.is_empty(), "a refused write notes no lineage");
+            for sql in ["BEGIN", "INSERT INTO t SELECT ssn FROM hidden_hr", "ROLLBACK"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert!(fed_of_t(&app).await.is_empty(), "a ROLLBACK notes no lineage");
+            for sql in ["BEGIN", "INSERT INTO t SELECT ssn FROM hidden_hr", "COMMIT"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(fed_of_t(&app).await, [("hidden_hr".to_string(), "ssn".to_string())], "a COMMIT notes what t's column came from");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// An answer of Postgres's catalog is remembered (L1, for the Data tree's refresh): under the lake's catalog version, its
     /// speaker and the databases attached, so asked again it is the same answer, and after a new table, as another speaker
     /// or in a session with a temporary table it is another (or none). One that sizes tables by the log's rows never is.
@@ -7260,6 +7370,12 @@ mod tests {
             marks.abort();
         })
         .await
+    }
+
+    /// The columns `t`'s entry says it is fed from (`TableMeta::fed`), each as `(object, column)`.
+    async fn fed_of_t(app: &crate::app::App) -> Vec<(String, String)> {
+        let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
+        meta.fed.values().flatten().cloned().collect()
     }
 
     async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
@@ -8550,9 +8666,9 @@ mod tests {
             let (app, marks) = lake_app().await;
             let how = || Started { by: Some("asked".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
-            ran(&app, how(), "idle", "rerun:idle", began, &Ok(Did::Nothing), None);
-            ran(&app, how(), "busy", "rerun:busy", began, &Ok(Did::Wrote(5)), Some("every group"));
-            ran(&app, how(), "broken", "rerun:broken", began, &Err(anyhow::anyhow!("boom")), None);
+            ran(&app, how(), "idle", "rerun:idle", began, 0, &Ok(Did::Nothing), None);
+            ran(&app, how(), "busy", "rerun:busy", began, 0, &Ok(Did::Wrote(5)), Some("every group"));
+            ran(&app, how(), "broken", "rerun:broken", began, 0, &Err(anyhow::anyhow!("boom")), None);
             let sql = "SELECT routine || ' ' || status || ' ' || job || ' ' || coalesce(notices, error) || ' / ' || coalesce(why, '-') FROM pondra.runs WHERE kind = 'view.rerun' ORDER BY routine";
             let want = vec![Some("broken failed rerun:broken boom / -".to_string()), Some("busy ok rerun:busy 5 rows written / every group".to_string())];
             let mut got = vec![];
@@ -8579,10 +8695,10 @@ mod tests {
             let (app, marks) = lake_app().await;
             let how = || Started { by: Some("commit 1".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
-            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(2)), None);
-            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Ran), None);
-            ran(&app, how(), "folded", "rerun:folded", began, &Ok(Did::Wrote(3)), None);
-            ran(&app, how(), "folded", "rerun:folded", began, &Err(anyhow::anyhow!("boom")), None);
+            ran(&app, how(), "folded", "rerun:folded", began, 0, &Ok(Did::Wrote(2)), None);
+            ran(&app, how(), "folded", "rerun:folded", began, 0, &Ok(Did::Ran), None);
+            ran(&app, how(), "folded", "rerun:folded", began, 0, &Ok(Did::Wrote(3)), None);
+            ran(&app, how(), "folded", "rerun:folded", began, 0, &Err(anyhow::anyhow!("boom")), None);
             crate::history::end_writers(&app.lake).await;
             let sql = "SELECT status || ' ' || job || ' ' || coalesce(notices, error) FROM pondra.runs WHERE kind = 'view.rerun' AND routine = 'folded' ORDER BY status";
             let want = vec![Some("failed rerun:folded boom".to_string()), Some("ok rerun:folded 3 runs, 5 rows written".to_string())];
@@ -8595,6 +8711,46 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
             assert_eq!(got, want, "the minute's ok runs are one row");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+    }
+
+    /// J9: a view kept by key's run has the most its statements held at once (`query::peaked`: one pool for the run's
+    /// sessions) as its row's `peak_memory`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_by_key_runs_row_has_its_peak_memory() -> anyhow::Result<()> {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE o (g VARCHAR, v BIGINT)", "INSERT INTO o VALUES ('a', 1), ('a', 2), ('b', 3), ('c', 4)", "CREATE MATERIALIZED VIEW med AS SELECT g, median(v) AS m FROM o GROUP BY g",
+                        "INSERT INTO o VALUES ('a', 5), ('d', 6), ('d', 7)"] {
+                let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                crate::write::on_node(&app, stmt, None, &node).await?;
+            }
+            let v: crate::views::View = app.lake.cat.get(&crate::views::view_key("med")).await?.expect("med");
+            assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_none()), "kept by key");
+            let sql = "SELECT g FROM med WHERE g = 'd'";
+            for _ in 0..400 {
+                app.run_tasks().await?;
+                if run_log_texts(&app, sql).await? == [Some("d".to_string())] && !crate::rerun::running(&app.lake, "med") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(run_log_texts(&app, sql).await?, [Some("d".to_string())], "the run took the new rows in");
+            crate::history::end_writers(&app.lake).await; // (its ok run waits in its minute's fold until then)
+            let sql = "SELECT CAST(peak_memory AS VARCHAR) FROM pondra.runs WHERE kind = 'view.rerun' AND routine = 'med'";
+            let mut got = vec![];
+            for _ in 0..34 {
+                got = run_log_texts(&app, sql).await?;
+                if !got.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert!(!got.is_empty() && got.iter().all(|p| p.as_deref().and_then(|p| p.parse::<i64>().ok()).is_some_and(|p| p > 0)), "each run's peak: {got:?}");
             marks.abort();
             Ok::<(), anyhow::Error>(())
         })
