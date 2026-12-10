@@ -4494,7 +4494,7 @@ async fn make_staged(lake: &Lake, here: &str, staged: &str, d: Ddl, by: &crate::
         }
         Err(e) => {
             let _ = drop_view(lake, staged, true, Removal::Replaced).await; // (nothing kept: the first error answers)
-            Err(e)
+            Err(crate::replace::named(e, staged, here)) // (said of the view the statement replaces, not its staged name)
         }
     }
 }

@@ -4459,10 +4459,10 @@ mod tests {
         .await
     }
 
-    /// An EMIT FINAL view and a window view replaced through SQL (`_final` is a window view's table): each answers its new view under its
-    /// own name, with no staged key left.
+    /// An EMIT FINAL view replaced through SQL answers its new view under its own name, with no staged key left. (A window view's
+    /// `window` option is retired: SQL makes none, so the EMIT FINAL view is the case with more than one table.)
     #[tokio::test]
-    async fn an_emit_final_and_a_window_view_replace_through_sql() {
+    async fn an_emit_final_view_replaces_through_sql() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
@@ -4473,17 +4473,6 @@ mod tests {
             assert!(answer.get("staged").is_none(), "{answer}");
             assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
             emit_until(&app, &node, "SELECT count(*) AS c FROM per1", "3").await;
-            let options = std::collections::BTreeMap::from([("window".to_string(), "w".to_string()), ("size_secs".to_string(), "60".to_string())]);
-            let body = "SELECT date_bin(INTERVAL '1 minute', ts) AS w, count(*) AS n FROM clicks GROUP BY 1".to_string();
-            let made = |name: &str| crate::ddl::Ddl::CreateMaterialized { name: name.into(), sql: body.clone(), options: options.clone(), text: None };
-            crate::write::on_node(&app, crate::write::Stmt::Ddl(vec![made("wv")]), None, &node).await.unwrap();
-            let replacing = crate::ddl::Ddl::Replacing { name: "wv".into(), then: Box::new(made("wv")) };
-            let answer = crate::write::on_node(&app, crate::write::Stmt::Ddl(vec![replacing]), None, &node).await.unwrap();
-            assert_eq!(answer["view"], "wv", "{answer}");
-            assert!(answer.get("staged").is_none(), "{answer}");
-            assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("wv_final")).await.unwrap().is_some(), "wv keeps wv_final");
-            assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
-            run_sql(&app, &node, "SELECT count(*) AS c FROM wv").await.unwrap();
             marks.abort();
         })
         .await

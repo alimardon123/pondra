@@ -292,21 +292,17 @@ where
 {
     let Ddl::Replacing { name, .. } = &d else { anyhow::bail!("a staged replace makes a CREATE OR REPLACE MATERIALIZED VIEW") };
     let (name, job) = (name.clone(), job.to_string());
-    // (`here` and the staged name are what the leader makes of them: `new_name`, then `sys::next` of the job; a failed step's error
-    // names the staged view, so both are known before the first step)
-    let here = crate::ddl::new_name(&app.lake, &name).await?;
-    let staged = crate::sys::next(&here, &job);
     let step = |what: Step| Ddl::Staged { name: name.clone(), job: job.clone(), step: what };
     let mut made = match send(step(Step::Make(Box::new(d)))).await {
         Ok(made) => made,
         Err(e) => {
-            let _ = send(step(Step::Drop)).await; // (harmless when nothing was made)
-            return Err(named(e, &staged, &here));
+            let _ = send(step(Step::Drop)).await; // (harmless when nothing was made; the leader said its error of the view replaced)
+            return Err(e);
         }
     };
-    if made["staged"].is_null() {
-        return Ok(made); // (today's path ran: no staged view)
-    }
+    // (the staged name is the leader's, as it answered it: this node's mapping of the name may differ from the leader's)
+    let Some(staged) = made["staged"].as_str().map(str::to_string) else { return Ok(made) }; // (today's path ran: no staged view)
+    let here = crate::sys::next_for(&staged).unwrap_or(&name).to_string();
     if let Err(e) = app.keeping(crate::ddl::staged_filled(&app.lake, &staged)).await {
         let _ = send(step(Step::Drop)).await;
         return Err(named(e, &staged, &here));
