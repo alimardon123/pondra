@@ -14,6 +14,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+use crate::rules_of_change::ChangeRules;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -95,9 +96,8 @@ pub fn format(rules: &[Expect]) -> u32 {
     }
 }
 
-/// The aggregates a rule's running total keeps, as a refusal names them.
-const KEPT: &str = "count, sum, avg, min, max, bool_and and bool_or";
-const KEPT_NAMES: [&str; 7] = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or"];
+/// Whether aggregate `name` is kept as a rule's running total (`rules_of_change::Partial::totals`).
+fn kept(name: &str) -> bool { ChangeRules::get().aggregate(name).is_some_and(|a| a.kept.totals()) }
 
 /// The session's aggregate functions' names (`finish::split` takes them as a set).
 fn aggregates(base: &SessionContext) -> HashSet<String> { base.state_ref().read().aggregate_functions().keys().cloned().collect() }
@@ -107,7 +107,7 @@ fn lower(n: &ast::ObjectName) -> String { n.0.last().map(|p| p.to_string().trim_
 /// `check` as a whole-table rule, when it reads an aggregate (None: a row's rule). Refused, in Postgres's codes: a column
 /// read outside an aggregate (42803: the table is one group), an aggregate inside another (42803), a window function
 /// (42P20), a subquery (0A000, step 9 Q1c), and an aggregate that can't be kept as a running total (0A000: DISTINCT, a
-/// variance, …, which `finish::split` and `KEPT` name).
+/// variance, …, which `finish::split` and the change rules' `totals` name).
 pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
     let Ok(mut e) = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()) else { return Ok(None) }; // (its planning says why)
     let is_aggregate = |f: &ast::Function| f.over.is_none() && base.state_ref().read().aggregate_functions().contains_key(&lower(&f.name));
@@ -118,10 +118,10 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
             ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in a rule (a rule reading another table comes with step 9 Q1c)")),
             ast::Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in a rule")),
             ast::Expr::Function(f) if is_aggregate(f) && matches!(&f.args, ast::FunctionArguments::List(l) if l.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct)) => {
-                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: {KEPT} are kept", lower(&f.name))))
+                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: {} are kept", lower(&f.name), ChangeRules::get().totals())))
             }
-            ast::Expr::Function(f) if is_aggregate(f) && !KEPT_NAMES.contains(&lower(&f.name).as_str()) => {
-                Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: {KEPT} are", lower(&f.name))))
+            ast::Expr::Function(f) if is_aggregate(f) && !kept(&lower(&f.name)) => {
+                Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: {} are", lower(&f.name), ChangeRules::get().totals())))
             }
             ast::Expr::Function(f) if is_aggregate(f) => {
                 any = true;
@@ -190,7 +190,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
         Err(e) => return Err(crate::codes::coded("0A000", format!("EXPECT ({check}): {e:#}"))),
     };
     if let Some((call, _, _)) = split.columns.iter().find(|(_, _, kind)| !matches!(*kind, "count" | "sum" | "min" | "max")) {
-        return Err(crate::codes::coded("0A000", format!("{call} isn't kept as a rule's running total: {KEPT} are")));
+        return Err(crate::codes::coded("0A000", format!("{call} isn't kept as a rule's running total: {} are", ChangeRules::get().totals())));
     }
     let picks = split.columns.iter().any(|(_, _, kind)| matches!(*kind, "min" | "max"));
     Ok(Some(Whole { split, picks }))

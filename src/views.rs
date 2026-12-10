@@ -2073,7 +2073,7 @@ async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, e: &Emit, upto: i6
     };
     let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
     let n = rows.iter().map(RecordBatch::num_rows).sum();
-    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done), door: false }, rows).await?;
+    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done), door: false, for_table: None }, rows).await?;
     Ok(n)
 }
 
@@ -2120,7 +2120,7 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
     let with = sessionized(&v.sql)?;
     let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, extended(&src, &s.time)?, closed, &with, &crate::auth::Principal::node().scope).await?, &with).await?.collect().await?;
     let n = out.iter().map(RecordBatch::num_rows).sum();
-    append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, out).await?;
+    append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, out).await?;
     // Read from a gap before the earliest open session: a row that comes later, behind the
     // watermark, still belongs to a session that ends after it (its own, or an open one it reaches
     // back to), as Flink's rule has it. From the open session's start, a new key's such row was
@@ -2901,15 +2901,15 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
     for (t, rows) in also {
         // (once each, as the filling is: its counts, and each whole-table rule's partial row)
         let part = if t == EXPECTED { "expect".to_string() } else { t.clone() };
-        log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false }, rows).await?;
+        log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false, for_table: None }, rows).await?;
     }
     if let Some(rejected) = rejected.filter(|r| r.num_rows() > 0) {
         if let Some(with_id) = crate::rejects::takes(lake).await? {
-            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false }, crate::rejects::as_taken(rejected, with_id)?).await?;
+            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false, for_table: None }, crate::rejects::as_taken(rejected, with_id)?).await?;
         }
     }
     let rows = out.num_rows() as u64;
-    log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None, door: false }, out).await?;
+    log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None, door: false, for_table: None }, out).await?;
     Ok(Filling::Done(Filled { rows, ..Default::default() }))
 }
 
@@ -2978,11 +2978,11 @@ impl Streamed {
                 true => ("expect".to_string(), all),
                 false => (t.clone(), crate::rules::whole::combined(&all)?),
             };
-            log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false }, all).await?;
+            log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false, for_table: None }, all).await?;
         }
         if let (Some(first), Some(with_id)) = (rejected.first(), crate::rejects::takes(lake).await?) {
             let all = datafusion::arrow::compute::concat_batches(&first.schema(), &rejected)?;
-            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false }, crate::rejects::as_taken(all, with_id)?).await?;
+            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false, for_table: None }, crate::rejects::as_taken(all, with_id)?).await?;
         }
         let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
         let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
@@ -3240,16 +3240,14 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
             [Expr::Literal(v, _)] => !v.is_null(),
             _ => false,
         };
-        let mut m = match a.func.name() {
-            "count" if rows => "count", // (added up like a sum; a group whose count is 0 is gone: a change emptied it)
-            "count" => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
-            "sum" => "sum",
-            "min" => "min",
-            "max" => "max",
-            crate::finish::MOMENTS => crate::finish::MOMENTS, // (a variance's: `finish.rs`)
-            crate::fvar::MEAN_PARTS => crate::fvar::MEAN_PARTS, // (an average's and a variance's: the query's own state)
-            crate::fvar::VAR_PARTS => crate::fvar::VAR_PARTS,
-            other => bail!("{other}() can't be combined from partial results here: a view keeps count, sum, avg, min, max, stddev, variance, bool_and and bool_or, grouped by plain expressions"),
+        // (its column as the change rules' table keeps it: an average or a variance is a split's, `finish::split`, whose
+        // partial query keeps its states, each merged under its own name)
+        let rules = crate::rules_of_change::ChangeRules::get();
+        let mut m = match rules.aggregate(a.func.name()).map(|r| (r.names[0], r.kept)) {
+            Some((_, crate::rules_of_change::Partial::Merged("count"))) if !rows => "sum", // (count(x) adds up like a sum: a group of rows whose x is all NULL has 0, and stays)
+            Some((_, crate::rules_of_change::Partial::Merged(kind))) => kind, // (count(*) added up like a sum; a group whose count is 0 is gone: a change emptied it)
+            Some((state, crate::rules_of_change::Partial::State)) => state,
+            _ => bail!("{}() can't be combined from partial results here: a view keeps {}, grouped by plain expressions", a.func.name(), rules.kept()),
         };
         if let Some((source, up)) = up {
             let of = match &a.params.args[..] {
@@ -3421,7 +3419,7 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
     let meta: TableMeta = lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?;
     let s = meta.schema()?;
     let out = out.iter().map(|b| crate::query::cast_as(b, &s)).collect::<Result<Vec<_>>>()?;
-    append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done), door: false }, out).await
+    append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done), door: false, for_table: None }, out).await
 }
 
 /// Table `t`'s rows (in `ctx`, with system columns) written by commits (after, upto].

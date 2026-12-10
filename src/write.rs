@@ -3032,7 +3032,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -3717,7 +3717,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None };
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)

@@ -1431,7 +1431,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         crate::constraints::check(lake, table, meta, old.as_ref(), new.as_ref(), plain, shaped).await?; // (under the lake's lock: no other write of the table between)
     }
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
-    let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false };
+    let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false, for_table: None };
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
     let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None };
     let mut pending = vec![];
@@ -1486,7 +1486,7 @@ pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, pr
     match pending.iter_mut().find(|a| a.table == table) {
         Some(a) => a.also.extend(also),
         None => {
-            let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false };
+            let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false, for_table: None };
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
             pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also, followed: None });
         }

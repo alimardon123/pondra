@@ -1862,7 +1862,7 @@ mod tests {
             let mut seq = 0;
             let mut send = |t: &'static str, rows: Vec<Row>| {
                 seq += 1;
-                let (app, node, src) = (app.clone(), node.clone(), crate::log::Src { producer: format!("door-{t}"), seq, prev: None, door: false });
+                let (app, node, src) = (app.clone(), node.clone(), crate::log::Src { producer: format!("door-{t}"), seq, prev: None, door: false, for_table: None });
                 async move {
                     let batch = RecordBatch::try_from_iter([
                         ("id", Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef),
@@ -2492,7 +2492,7 @@ mod tests {
                     _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
                 };
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
-                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
@@ -3526,6 +3526,25 @@ mod tests {
         emit_until(app, node, "SELECT count(*) AS c FROM per1", "3").await;
     }
 
+    /// A view that ends in EMIT FINAL takes the forms only a parse hook reads, as any view does: a column's inline settings
+    /// (`front::expand_front` hands it to `write` as written, which reads it without those words).
+    #[tokio::test]
+    async fn an_emit_final_view_takes_a_columns_inline_settings() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            crate::format::require(&app.lake, crate::format::LISTS, "a view's label").await.unwrap(); // (a label is a table's meaning: format 6)
+            run_sql(&app, &node, "CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW per1 WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n WITH (label = 'Count') FROM clicks GROUP BY 1, 2 EMIT FINAL").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO clicks VALUES ('a', '2026-01-01 10:00:10'), ('b', '2026-01-01 10:00:20'), ('a', '2026-01-01 10:01:05'), ('c', '2026-01-01 10:02:30')").await.unwrap();
+            emit_until(&app, &node, "SELECT count(*) AS c FROM per1", "3").await;
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("per1")).await.unwrap().unwrap();
+            assert!(meta.output_about("n").is_some_and(|a| a.get("label") == Some(&serde_json::json!("Count"))), "its label");
+            marks.abort();
+        })
+        .await
+    }
+
     /// 12-09 audit H1: a replace refused by its topic's trial (its options, its columns, its key facts or its inline settings)
     /// leaves the materialized view it replaces as it was: the trial is made before the drop, a topic's too.
     #[tokio::test]
@@ -4517,7 +4536,7 @@ mod tests {
     #[tokio::test]
     async fn usage_counts_each_objects_statements_from_the_history() {
         use crate::users::{Access, Grant, On};
-        use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+        use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray};
         use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
         use datafusion::arrow::util::display::array_value_to_string;
         use std::sync::Arc;
@@ -6565,7 +6584,7 @@ mod tests {
             give_checks(&app, "t").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1, 500, -3]))]).unwrap();
-            let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: false };
+            let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: false, for_table: None };
             let send = |batch: RecordBatch, src: crate::log::Src| {
                 let (app, node) = (app.clone(), node.clone());
                 async move {
@@ -6598,7 +6617,7 @@ mod tests {
             give_checks(&app, "u").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1, 500, -3]))]).unwrap();
-            let src = crate::log::Src { producer: "door-2".into(), seq: 1, prev: None, door: false };
+            let src = crate::log::Src { producer: "door-2".into(), seq: 1, prev: None, door: false, for_table: None };
             let w = crate::writer::Writer::open(&app, Some(node.clone()), "u", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false })
                 .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
             let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
@@ -6750,7 +6769,7 @@ mod tests {
             give_checks(&app, "t").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1]))]).unwrap();
-            let src = crate::log::Src { producer: "task-1".into(), seq: 1, prev: None, door: false };
+            let src = crate::log::Src { producer: "task-1".into(), seq: 1, prev: None, door: false, for_table: None };
             let e = match app.log().unwrap().append("t".into(), src, batch).await {
                 Ok(_) => panic!("a row no door shaped is refused"),
                 Err(e) => e,
@@ -6887,7 +6906,7 @@ mod tests {
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
             let orphan = || {
                 let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)]).unwrap();
-                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![], followed: None }
+                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![], followed: None }
             };
             let f = crate::log::pack(&app.lake, &[orphan()]).await.unwrap();
             let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
@@ -6940,7 +6959,7 @@ mod tests {
                 .unwrap()
             };
             let leader = |batch: RecordBatch, producer: &str, rules: Option<Vec<String>>| {
-                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false };
+                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None };
                 crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], rules)
             };
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)

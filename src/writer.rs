@@ -578,7 +578,7 @@ impl Writer {
     /// ""), after `prev`: a door's producer, whose mark is the table's (`log::Src::door`).
     #[cfg(feature = "doors")]
     pub async fn put_sent(&self, batch: datafusion::arrow::record_batch::RecordBatch, left_out: crate::rules::LeftOut, producer: String, seq: u64, prev: Option<u64>) -> Result<Queued, Refused> {
-        self.put(Rows::Named(batch, left_out), Src { producer, seq, prev, door: true }).await
+        self.put(Rows::Named(batch, left_out), Src { producer, seq, prev, door: true, for_table: None }).await
     }
 
     /// One batch shaped for the table. First `rules::shape`: the columns it leaves out take their DEFAULT, the rest are

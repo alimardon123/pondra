@@ -17,6 +17,12 @@ on:
       artifact: # (build.yml's packages of linux-x64: pondra-linux-x64, or pr-linux-x64 for a pull request's release-profile build)
         type: string
         default: pondra-linux-x64
+      legs: # (the legs and their parts to run, as JSON: a pull request's, those its changes reach, tools/impact.py; empty, every one)
+        type: string
+        default: ""
+      cover: # (impact.yml's run: the program built with coverage, each part's counts kept, tools/cover.py)
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -33,18 +39,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix: # (each part's seconds on 10-25: storage 113, cutoff 65, server 29 | restart 69, clients 34, doors 37, flight 32, disk 66, cache 72, cli 17)
-        include:
-          - name: a bucket
-            parts: storage cutoff catalog acks server
-          - name: nodes, clients, disks
-            parts: restart clients doors flight disk cache cli
+        # (the legs as tools/impact.py's RESILIENCE_LEGS has them)
+        include: ${{ fromJSON(inputs.legs != '' && inputs.legs || '[{"name":"a bucket","parts":"storage cutoff catalog acks server"},{"name":"nodes, clients, disks","parts":"restart clients doors flight disk cache cli"}]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      PONDRA_COVER_DIR: ${{ inputs.cover && '/tmp/cover' || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - name: LLVM's profile tools, for the counts (impact.yml)
+        if: inputs.cover
+        run: rustup component add llvm-tools
       - name: The checks' Python packages (tools/requirements.txt's versions)
         run: pip install --no-compile -r <(grep -iE '^(moto|boto3|psycopg\[|confluent-kafka|pyarrow)' tools/requirements.txt)
       # (Called from build.yml: its run's own packages, with no API call, whatever started that run. By hand: a build run's.)
@@ -67,4 +75,10 @@ jobs:
         with:
           name: resilience-logs-${{ strategy.job-index }}
           path: /tmp/pondra-*.stderr
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v6
+        if: always() && inputs.cover
+        with:
+          name: cover-resilience-${{ strategy.job-index }}
+          path: /tmp/cover/*.*
           if-no-files-found: ignore
