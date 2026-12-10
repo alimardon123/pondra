@@ -68,10 +68,7 @@ The full guide, with each step: [Upgrading to 0.80](https://alimardon123.github.
 - `connect()` replaces Python's `pondra.local()` and `pondra.open()` and JavaScript's `local()`, which still work, with a warning, until 1.0.
 - `from pondra import *` no longer replaces Python's `sum`, `len`, `max`, `min` and `all`. JavaScript's `local()` takes `timeout` in seconds.
 - `EXECUTE TASK` runs the task's whole graph, suspended tasks too; a scheduled run still skips a suspended task and what follows it.
-- `WITH (refresh = …)` on a materialized view is refused (`0A000`): Pondra picks how a view is kept from its query, and
-`EXPLAIN CREATE MATERIALIZED VIEW` says which before it is made. A view made with it keeps its way, and `SHOW CREATE`
-gives it without the option. `SCHEDULE '1 hour'` or `AFTER load` before `AS` moves a view at ticks instead of at each
-commit, worked out by key or whole.
+- `WITH (refresh = …)` on a materialized view is refused (`0A000`): Pondra picks how a view is kept from its query, and `EXPLAIN CREATE MATERIALIZED VIEW` says which before it is made. A view made with it keeps its way, and `SHOW CREATE` gives it without the option. `SCHEDULE '1 hour'` or `AFTER load` before `AS` moves a view at ticks instead of at each commit, worked out by key or whole.
 
 **Memory, disks and metrics**
 
