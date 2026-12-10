@@ -247,6 +247,8 @@ mod dialect {
             ("CREATE TABLE t (x INT) TBLPROPERTIES (write.format.default = 'parquet', k = 1)", "CREATE TABLE t (x INT) TBLPROPERTIES ('write.format.default' = 'parquet', k = 1)"),
             ("SELECT top.x FROM t AS top", "SELECT \"top\".x FROM t AS \"top\""),
             ("SELECT top FROM t", "SELECT \"top\" FROM t"),
+            // (a column named `value` after CASE or NOT in a call: generic reads a named argument's VALUE there)
+            ("SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END), coalesce(NOT VALUE IS NULL, false) FROM range(0, 5)", "SELECT sum(CASE \"value\" WHEN 3 THEN 1 ELSE 0 END), coalesce(NOT \"value\" IS NULL, false) FROM range(0, 5)"),
             // (DuckDB's star before a pattern: COLUMNS over the names, NOT's through pondra_unlike; one that is no regular
             // expression is written as it is, for the tree pass to refuse, 2201B: `friendly::select_forms`)
             ("SELECT * LIKE 'i%' FROM t", "SELECT COLUMNS('^(?s:i.*)$') FROM t"),

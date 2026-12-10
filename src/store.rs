@@ -1016,8 +1016,8 @@ pub struct TableMeta {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub about: About,
     /// The columns each column's values were written from, by column id: `(object, column)`, added before each write that
-    /// read others' (`column_lineage.rs`, Q3), so their tags follow a copy. (A node from before this that writes the entry
-    /// again drops it: the next such write adds it back.)
+    /// read others' (`column_lineage.rs`, Q3), so their tags follow a copy. Kept only once the lake is at `format::FED`: a node
+    /// from before drops it as it writes the entry again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fed: BTreeMap<u32, std::collections::BTreeSet<(String, String)>>,
     /// The commit (the catalog's `c`) that wrote this entry last (`stamps::stamp`): the table's version. 0: last written

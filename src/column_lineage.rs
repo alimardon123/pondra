@@ -5,10 +5,11 @@
 //!
 //! - A view's or materialized view's columns come from its query's plan, worked out when `pondra.tags` is read: no
 //!   record of their own, so a view replaced is followed at once.
-//! - A table's come from the writes that filled it from other tables' and views' columns: before such a write runs, its
-//!   query is planned and the leader adds what it reads to the table's entry (`TableMeta::fed`, by column id, through
-//!   `Ddl::Fed`), so the copy stays tagged after the statement is gone from the history. `INSERT … SELECT` fills by
-//!   place, `MERGE` by name; `CREATE TABLE … AS` is noted once its table is there.
+//! - A table's come from the writes that filled it from other tables' and views' columns: once such a write has committed
+//!   (its transaction's COMMIT, inside one), its query is planned under the writer's rights and the leader adds what it
+//!   reads to the table's entry (`TableMeta::fed`, by column id, through `Ddl::Fed`), so the copy stays tagged after the
+//!   statement is gone from the history, and a write that was refused or rolled back notes nothing. `INSERT … SELECT`
+//!   fills by place, `MERGE` by name; `CREATE TABLE … AS` is noted once its table is there.
 //!
 //! `pondra.tags` (`find.rs`) shows each tag a column takes this way as `inherited`, with the column it is set on
 //! (`source`), worked out over the whole lake, so what a user sees doesn't depend on what else it may read.
@@ -107,10 +108,10 @@ fn local(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
 }
 
 /// Each column `sql` answers, by name, with the columns its values come from, planned in a session of everything it
-/// names (as the node: lineage is the data's, not an asker's). None: it doesn't plan here.
-pub(crate) async fn of_query(lake: &Lake, sql: &str) -> Option<Vec<(String, Sources)>> {
-    let node = crate::auth::Principal::node().scope;
-    let ctx = crate::query::session_for(lake, sql, "", None, &node).await.ok()?;
+/// names, under `scope` (the writer's, for a write: `note`; the node's for a view's columns, which are the lake's). None:
+/// it doesn't plan here.
+pub(crate) async fn of_query(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<Vec<(String, Sources)>> {
+    let ctx = crate::query::session_for(lake, sql, "", None, scope).await.ok()?;
     let df = crate::engine::sql(&ctx, sql).await.ok()?;
     let catalog = ctx.state().config().options().catalog.clone();
     let names = df.schema().fields().iter().map(|f| f.name().clone());
@@ -119,6 +120,7 @@ pub(crate) async fn of_query(lake: &Lake, sql: &str) -> Option<Vec<(String, Sour
 
 /// What a write fills its target's columns from: its rows' query, and the target's columns they go to, by place (an
 /// `INSERT`'s, none: the table's in order) or by name (None: a `MERGE`'s source).
+#[derive(Clone)]
 pub(crate) struct Write {
     pub target: String,
     pub query: String,
@@ -152,10 +154,11 @@ impl crate::lake_state::LakeState for Noted {
     fn make() -> Self { Noted::default() }
 }
 
-/// Before `w` runs: the columns its query reads that its target's entry doesn't name yet, added by the leader
-/// (`Ddl::Fed`). Best kept: a query that doesn't plan here (a session's temporary table) notes nothing, and never stops
-/// the write.
-pub(crate) async fn note(app: &crate::app::App, w: Write) {
+/// After `w` ran and committed (`write::on_node_listed`, or its transaction's COMMIT: `txn::fed_at_commit`): the columns
+/// its query reads that its target's entry doesn't name yet, added by the leader (`Ddl::Fed`), planned under the writer's
+/// `scope`, so a write that was refused, or rolled back, notes nothing. Best kept: a query that doesn't plan here (a
+/// session's temporary table) notes nothing, and never stops the write.
+pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights::Scope) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&w.target, &w.query, &w.into).hash(&mut h);
@@ -168,7 +171,7 @@ pub(crate) async fn note(app: &crate::app::App, w: Write) {
         None => {
             // (one that doesn't plan here is kept as filling nothing: a door's same statement, many times a second, isn't
             // planned each time)
-            let fed = of_query(&app.lake, &w.query).await.map(|columns| filled(&meta, &w, columns)).unwrap_or_default();
+            let fed = of_query(&app.lake, &w.query, scope).await.map(|columns| filled(&meta, &w, columns)).unwrap_or_default();
             let mut seen = noted.0.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() >= 10_000 {
                 seen.clear(); // (a bound: what goes is planned once more)
@@ -237,6 +240,9 @@ pub async fn keep(lake: &Lake, table: &str, columns: BTreeMap<String, Sources>) 
         }
     }
     if changed {
+        // (a node from before would drop them as it writes the entry again: kept only once every node knows them, and never
+        // waited for, as a write's own after-step: the next write that feeds them asks again)
+        crate::format::require_now(lake, crate::format::FED, "keeping what a table's columns were filled from").await?;
         lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await?;
     }
     Ok(serde_json::json!({"table": table}))
@@ -289,7 +295,7 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
         }
         reached.extend(more);
         for (name, sql) in now {
-            for (column, sources) in Box::pin(of_query(lake, &sql)).await.unwrap_or_default() {
+            for (column, sources) in Box::pin(of_query(lake, &sql, &crate::auth::Principal::node().scope)).await.unwrap_or_default() {
                 edges.push(((name.clone(), column), sources));
             }
             reached.insert(name);
