@@ -134,6 +134,8 @@ and `fill` as its `caller`, which says what it wrote, or why it failed (a fillin
 again, a row each time). So is each run of a view kept by key, a stream join or an emission, and each run of a
 streaming task's shard, that wrote something or failed (one that found nothing to do has none); a job's ok runs
 that a commit started are one row a minute for the job, its notices saying how many runs and rows (`3 runs, 5 rows written`).
+A user reads the runs of the views it may read, and of the streaming tasks that write a table it may read; a call's
+and a task's tick's rows are everyone's, as before.
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -154,7 +156,7 @@ that a commit started are one row a minute for the job, its notices saying how m
 | `parent` | `VARCHAR` | a task that runs `AFTER` others: its graph's first run (that row's `id`); null for the rest |
 | `started_by` | `VARCHAR` | what started it: `asked` (a call, `EXECUTE TASK`), `tick 1733616000000` (a schedule's tick, in ms), `after task-load-…` (the runs it followed), `commit 412` (the commit a filling is as of) |
 | `place` | `VARCHAR` | null for now |
-| `why` | `VARCHAR` | null for now |
+| `why` | `VARCHAR` | a view's run (`view.rerun`): why it went the way it did, its pick of the work (the groups a change touches, every group, its whole query); null for the rest |
 | `peak_memory` | `BIGINT` | null for now |
 
 ```sql
