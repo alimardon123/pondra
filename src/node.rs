@@ -5823,7 +5823,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
                 let (app, node) = (&app, &node);
-                async move { crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) }
+                async move { run_sql(app, node, sql).await.map_err(|e| (crate::codes::of(&e), format!("{e:#}"))) } // (REFRESH too: the whole statement path)
             };
             let rows = |sql: &'static str| {
                 let (app, node) = (&app, &node);
