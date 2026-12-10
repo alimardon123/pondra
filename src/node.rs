@@ -4783,6 +4783,43 @@ mod tests {
         .await
     }
 
+    /// What a table's columns were filled from is kept only once the lake is at `format::FED` (12-10 audit L5): below it a write
+    /// that feeds a column keeps nothing and is not refused; once every node knows the format, the same write keeps its sources.
+    #[test]
+    fn fed_columns_wait_for_their_format() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fed_format_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn fed_format_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
+            for sql in ["CREATE TABLE people (id BIGINT, email TEXT)", "INSERT INTO people VALUES (1, 'a@x.com')", "CREATE TABLE copy (id BIGINT, address TEXT)"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let fed = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("copy")).await.unwrap().expect("copy").fed };
+            let feed = "INSERT INTO copy SELECT id, email FROM people";
+            crate::format::as_if_a_node_knew(&lake, crate::format::FED - 1);
+            Box::pin(in_session(&app, "s", feed)).await.expect("a write below the format is not refused");
+            assert!(fed().await.is_empty(), "below format {}, none kept", crate::format::FED);
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::FED);
+            crate::format::as_if_a_node_knew(&lake, crate::format::FED);
+            Box::pin(in_session(&app, "s", feed)).await.unwrap();
+            assert!(!fed().await.is_empty(), "kept once every node knows format {}", crate::format::FED);
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::FED);
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// `pondra.lineage` (step 12, G1) joins up the edges Pondra records, from where the data comes to where it goes: the
     /// catalog's (a view, a materialized view, a task's source and target; not a share's, an index's or a call's), a view's
     /// measures defined from others (`how` = `measure`, the measures in the column columns; a private one is no end), and
