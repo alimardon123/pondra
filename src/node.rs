@@ -8391,12 +8391,12 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
             assert_eq!(got, want, "the node reads every view's runs");
-            let ann = crate::signin::again(&app, &Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await?;
+            let ann = crate::signin::again(&app, &Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await.map_err(anyhow::Error::msg)?;
             let mut read = vec![];
             for b in app.query(sql, None, &ann.scope).await? {
                 let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?;
                 let c = c.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().expect("text");
-                read.extend((0..c.len()).map(|i| c.value(i).to_string()));
+                read.extend((0..datafusion::arrow::array::Array::len(c)).map(|i| c.value(i).to_string()));
             }
             assert_eq!(read, vec!["seen".to_string()], "ann sees seen alone, so reads its runs alone");
             marks.abort();
