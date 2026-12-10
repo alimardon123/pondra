@@ -1458,20 +1458,25 @@ pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext
 pub const LIGHT_ROWS: usize = 100_000;
 pub const LIGHT_BYTES: usize = 8 << 20;
 
+/// The functions whose answer grows with an argument's value, not with the rows or bytes they read (`repeat('x', n)`,
+/// `range(n)`): a plan that calls one is never light, as its scans' counts don't bound how long a poll builds its value.
+const GROWS: &[&str] = &["repeat", "space", "lpad", "rpad", "array_repeat", "array_resize", "range", "generate_series", "sequence"];
+
 /// Is `plan` light: is each poll of its run short, so that its partitions may run on the node's own runtime, where they
 /// start at once, rather than wake a thread of the queries' runtime (`spawns::off_node`, which keeps the node's own work
 /// from waiting behind a poll of seconds: a big join's build)? Its scans' rows and bytes are known (exact: not a file's
 /// bytes, which are its compressed ones) and `LIGHT_ROWS` and `LIGHT_BYTES` at most in all, and it has nothing whose work
 /// they don't bound: a join, a recursive query, rows a table function makes
 /// (`range`, `generate_series`) or an unnest, a function of the lake's own (Python's or a Flight server's, which run apart,
-/// `AsyncFuncExec`; an extension's, `OwnCode`). A function made in SQL is SQL in the query by now (`expander`).
+/// `AsyncFuncExec`; an extension's, `OwnCode`), or one whose answer grows with an argument (`GROWS`). A function made in
+/// SQL is SQL in the query by now (`expander`).
 pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     use datafusion::common::stats::Precision;
     let own = crate::registry::get().find::<OwnCode>();
     fn walk(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>, read: &mut (usize, usize)) -> bool {
         let name = p.name();
         let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
-        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || own.is_some_and(|own| own.called(p)) {
+        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || own.is_some_and(|own| own.called(p)) || grows(p) {
             return false;
         }
         let children = p.children();
@@ -1488,6 +1493,19 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
         children.into_iter().all(|c| walk(c, own, read))
     }
     walk(plan, own, &mut (0, 0))
+}
+
+/// Does `p` call a function of `GROWS` in its expressions?
+fn grows(p: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut grows = false;
+    let _ = p.apply_expressions(&mut |e| {
+        e.apply(|e| {
+            grows |= e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| GROWS.contains(&f.fun().name()));
+            Ok(if grows { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    });
+    grows
 }
 
 /// The functions that run code of their own, whatever the rows (an extension's: the extension host's parts), as the
@@ -3008,6 +3026,8 @@ mod tests {
             "SELECT value FROM range(10)",
             "SELECT unnest([v, v]) FROM t",
             "SELECT apart(v) FROM t",
+            "SELECT length(repeat('x', v)) FROM t",
+            "SELECT cardinality(range(v)) FROM t",
         ] {
             assert!(!super::light(&plan(sql).await?), "{sql}");
         }
