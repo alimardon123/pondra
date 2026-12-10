@@ -653,10 +653,11 @@ fn join_under(p: &LogicalPlan) -> Option<&LogicalPlan> {
 }
 
 /// Where a GROUP BY over joins is cut to the groups a run works out again (J8 piece 2, F4 item 3), worked out on the
-/// view's shape (`shape`: each table an empty scan): `leaves`, the tables
+/// view's shape (`shape`: each table an empty scan): `join`, the first join under its key nodes; `leaves`, the tables
 /// under the GROUP BY (each read once), in order; and `cuts`.
 #[cfg_attr(not(test), allow(dead_code))] // (read outside the tests from P3b's `restrict` on)
 struct Cuts {
+    join: LogicalPlan,
     leaves: Vec<TableReference>,
     cuts: Vec<Cut>,
 }
@@ -708,7 +709,7 @@ fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
         }
     }
     ensure!(!cuts.is_empty(), "none of its tables can be cut to the groups a change touches: each key is worked out of two tables, or of one a join pads with NULLs");
-    Ok(Cuts { leaves: tables, cuts })
+    Ok(Cuts { join: join.clone(), leaves: tables, cuts })
 }
 
 /// The tables under `p` (a GROUP BY's input over joins, in `shape`'s plan: each a scan), in order, to `leaves`; and to
@@ -3203,6 +3204,7 @@ mod tests {
             let c = cuts(&joined_plan(sql, &[]).await?)?;
             assert_eq!(cut_said(&c), ["c:0:c.c_id", "c:1:c.seg", "o:0:o.c_id"], "{sql}");
             assert_eq!(c.leaves, [TableReference::bare("o"), TableReference::bare("c")], "{sql}");
+            assert!(matches!(&c.join, LogicalPlan::Join(j) if j.join_type == JoinType::Inner), "{sql}: the join the keys are over");
         }
         let c = cuts(&joined_plan("SELECT o.c_id, count(*) AS n FROM o JOIN m ON o.c_id = m.c_id GROUP BY o.c_id", &[]).await?)?;
         assert_eq!(cut_said(&c), ["o:0:o.c_id"], "m's INT column is no BIGINT key's");
