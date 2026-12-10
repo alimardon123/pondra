@@ -373,6 +373,14 @@ aggregate: adds up; per changed row, one merge into its group's row
 scan of its source: row by row; per changed row, that row alone
 ```
 
+Its `why` says how its newest run went and why: a view kept by key says which rows it read again, and a view
+that runs row by row says none. It is NULL for a view with no run of that kind yet. Only a reader who may
+read the code sees it:
+
+```sql
+SELECT name, why FROM pondra.flows WHERE why IS NOT NULL
+```
+
 <Aside>
 A flow commits all its stages in one commit. The node that took the rows in computes each stage as
 it packs them, so no stage lags behind the one before it, and there are no checkpoints to keep. The

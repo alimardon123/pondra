@@ -2429,7 +2429,12 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
                 Some(meta) => ctx.read_table(table_view(lake, &ctx, crate::views::EXPECTED, &meta, false, upto, scope).await?)?.collect().await?,
                 None => vec![],
             };
-            for (name, table) in crate::views::system(lake, counts, upto, scope).await? {
+            // (each kept-by-key view's newest run's why: `pondra.flows.why`, read here since only `pondra.flows` shows it)
+            let whys = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
+                Some(meta) if text.to_lowercase().contains("pondra.flows") => ctx.read_table(table_view(lake, &ctx, crate::runs::TABLE, &meta, false, upto, scope).await?)?.filter(col("kind").eq(lit("view.rerun")).and(col("why").is_not_null()))?.select_columns(&["routine", "why", "ended"])?.collect().await?,
+                _ => vec![],
+            };
+            for (name, table) in crate::views::system(lake, counts, whys, upto, scope).await? {
                 system.register_table(name.into(), table)?;
             }
         }
