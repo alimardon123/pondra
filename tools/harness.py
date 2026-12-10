@@ -9550,7 +9550,7 @@ def temps():
     shown = [rows("SHOW CREATE VIEW mine"), rows("SHOW CREATE TABLE picked"), _raises_text(lambda: rows("SHOW CREATE VIEW mine", other))]
     checks["SHOW CREATE of a session's temporary view or table makes it again, over HTTP and Postgres; another session's isn't shown"] = \
         shown[0][0]["definition"].startswith("CREATE TEMPORARY VIEW mine AS SELECT") and "picked" in shown[0][0]["definition"] and \
-        shown[1][0]["definition"].startswith("CREATE TEMPORARY TABLE picked (\n  id BIGINT,\n  note ") and "no view mine" in shown[2] and \
+        shown[1][0]["definition"].startswith("CREATE TEMPORARY TABLE picked (\n  id bigint,\n  note ") and "no view mine" in shown[2] and \
         shown_pg[0][0] == "CREATE TEMPORARY VIEW tv1 AS SELECT a FROM t1;"
     fns = _temps_functions(checks, A.port, db, other)  # (CREATE TEMP FUNCTION / TEMP MACRO: the session's own)
     session = db.session
@@ -9724,7 +9724,7 @@ def _temps_typed(checks, port):
     checks["a temporary view's || over a temporary table's jsonb merges the objects, as Postgres does (not the two texts joined)"] = \
         merged == ['{"a": 9, "b": 2}', '{"a": 9}']
     checks["SHOW CREATE of a temporary table gives each column's own type (UUID, JSON, JSONB, VARCHAR(n))"] = \
-        all(w in shown for w in ("doc JSONB", "j JSON", "u UUID", "v VARCHAR(3)"))
+        all(w in shown for w in ("doc jsonb", "j json", "u uuid", "v varchar(3)"))
     checks["a Postgres connection's temporary table: an upper-case uuid reads back as a uuid, a bad JSON is refused 22P02"] = \
         type(row[0]).__name__ == "UUID" and str(row[0]) == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" and row[1] == {"a": 1} and port_refused == "22P02"
     if not all(list(checks.values())[before:]):
@@ -25601,7 +25601,7 @@ def uuids():
         shown = text_of(q("SHOW CREATE TABLE u2"))
         info["COPY: rows read back, 'nope' (sqlstate); CREATE TABLE u2 AS: psycopg row and type codes, 'nope' (status, sqlstate), SHOW CREATE"] = [got, bad, row, codes, nope, shown]
         return (got == {"cp-a": a, "cp-b": b} and bad == "22P02" and row == [(uuid.UUID(a), "cp-a")] and codes == [2950, 25]
-                and nope[1] == "22P02" and bool(re.search(r'\bref"?\s+UUID\b', shown)))
+                and nope[1] == "22P02" and bool(re.search(r'\bref"?\s+uuid\b', shown)))
 
     def casts():
         up = q("SELECT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid AS a")[0].get("a")
@@ -25752,7 +25752,7 @@ def uuids():
     def show_create():
         shown = text_of(q("SHOW CREATE TABLE u"))
         info["SHOW CREATE TABLE u"] = shown
-        shows = re.search(r'\bid"?\s+UUID\b', shown) and re.search(r'\bref"?\s+UUID\b', shown)
+        shows = re.search(r'\bid"?\s+uuid\b', shown) and re.search(r'\bref"?\s+uuid\b', shown)
         q("DROP TABLE u")
         q(shown)  # the text again: a table of its own, with its uuid columns
         bad = err("INSERT INTO u (id, name) VALUES ('nope', 'shown-bad')")
@@ -25803,7 +25803,7 @@ def uuids():
         info["ALTER COLUMN name TYPE UUID (status, sqlstate); other TYPE UUID; parent TYPE TEXT; 'nope' into parent; "
              "type codes of parent, other; CREATE OR ALTER other VARCHAR; 'nope' into other; SHOW CREATE"] = [to_uuid[:2], same, to_text, nope, codes, declared, other, shown]
         return (to_uuid[1] == "42804" and same == to_text == nope == declared == other == 200 and codes == [25, 2950]
-                and re.search(r'\bid"?\s+UUID\b', shown) and not re.search(r'\b(parent|other)"?\s+UUID\b', shown))
+                and re.search(r'\bid"?\s+uuid\b', shown) and not re.search(r'\b(parent|other)"?\s+uuid\b', shown))
 
     try:
         node = Node(lake, port, pg=f"127.0.0.1:{pg}").start()
@@ -26857,7 +26857,7 @@ def jsons():
     def show_create():
         shown = text_of(q("SHOW CREATE TABLE j"))
         info["SHOW CREATE TABLE j"] = shown
-        shows = re.search(r'\bdoc"?\s+JSON\b', shown) and re.search(r'\bdocb"?\s+JSONB\b', shown)
+        shows = re.search(r'\bdoc"?\s+json\b', shown) and re.search(r'\bdocb"?\s+jsonb\b', shown)
         q("DROP TABLE j")
         q(shown)  # the text again: a table of its own, with its json columns
         same = attrs("j") == CATALOG
@@ -30398,8 +30398,8 @@ def measures():
         and any(l.startswith("    orders }o..|| customers : \"") for l in concept_lines) \
         and isinstance(concept_pg, list) and [r.get("definition") for r in concept_pg] == [concept]
     checks["… level = 'logical': every table and view with its columns, keys, links and measures"] = \
-        isinstance(logical, str) and "    notes {\n        varchar body\n    }" in logical \
-        and "    customers {\n        bigint id PK\n        varchar email UK\n    }" in logical \
+        isinstance(logical, str) and "    notes {\n        text body\n    }" in logical \
+        and "    customers {\n        bigint id PK\n        text email UK\n    }" in logical \
         and "        bigint customer_id FK\n" in logical and "revenue \"measure sum(amount)\"" in logical \
         and isinstance(plain, str) and plain.startswith("CREATE SCHEMA")
     mermaid_refusals = [
