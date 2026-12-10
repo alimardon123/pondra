@@ -18,8 +18,9 @@ query's time moves that much from run to run on these machines), and every answe
 
 How it scales (DuckDB Scales review, S1): each query's speedup over one node (one node's time over at once's) and its
 efficiency (the speedup over the nodes), and the suite's, from the sums. The bar after step 11.4: the suite at least
---bar-suite (2x) on 3 nodes and no query under --bar-query (1.2x). `steps_gate.py --report gate-tpch.json` prints them
-for a run already made.
+--bar-suite (2x) on 3 nodes and no query under --bar-query (1.2x) among those big enough to spread: --bar-from (1 s) or
+more on one node. A smaller one is the guard's to keep on one node, so it is held only to not being slower spread than
+on one node beyond --slack (`small_slower`). `steps_gate.py --report gate-tpch.json` prints them for a run already made.
 """
 import argparse, json, os, re, subprocess, sys, time
 
@@ -84,9 +85,14 @@ def scaling(results, nodes):
         r["efficiency"] = round(r["speedup"] / nodes, 2)
     one, spread = sum(r["one_node_s"] for r in ok.values()), sum(r["at_once_s"] for r in ok.values())
     speedup = round(one / spread, 2) if spread else None
-    under = sorted((k for k, r in ok.items() if r["speedup"] < A.bar_query), key=lambda k: ok[k]["speedup"])
+    big = {k: r for k, r in ok.items() if r["one_node_s"] >= A.bar_from}
+    under = sorted((k for k, r in big.items() if r["speedup"] < A.bar_query), key=lambda k: ok[k]["speedup"])
+    # (a small query spread slower than on one node, past run-to-run noise: the guard spread what it should have kept)
+    small = sorted((k for k, r in ok.items() if k not in big and r["at_once_s"] > r["one_node_s"] * (1 + A.slack) + A.slack_s), key=lambda k: ok[k]["speedup"])
     return {"speedup": speedup, "efficiency": speedup and round(speedup / nodes, 2), "under_bar": {k: ok[k]["speedup"] for k in under},
-            "scales": bool(speedup and speedup >= A.bar_suite and not under), "bar": {"suite": A.bar_suite, "query": A.bar_query}}
+            "small_slower": {k: ok[k]["speedup"] for k in small}, "held": len(big),
+            "scales": bool(speedup and speedup >= A.bar_suite and not under and not small),
+            "bar": {"suite": A.bar_suite, "query": A.bar_query, "from_s": A.bar_from}}
 
 
 def report(path):
@@ -95,7 +101,7 @@ def report(path):
     for k, r in out["queries"].items():
         if "speedup" in r:
             print(f"{k:<5} one node {r['one_node_s']:>8.2f}s  {out['nodes']} nodes {r['at_once_s']:>8.2f}s  x{r['speedup']:<5} efficiency {r['efficiency']:.2f}"
-                  f"{'  UNDER ' + str(A.bar_query) + 'x' if k in s['under_bar'] else ''}")
+                  f"{'  UNDER ' + str(A.bar_query) + 'x' if k in s['under_bar'] else '  SMALL, SLOWER SPREAD' if k in s['small_slower'] else ''}")
     print(json.dumps({"suite": out["suite"], "nodes": out["nodes"]} | s))
 
 
@@ -161,6 +167,7 @@ if __name__ == "__main__":
     ap.add_argument("--report", help="print how a run already made scales (its gate.json), and run nothing")
     ap.add_argument("--bar-suite", type=float, default=2.0, help="the suite's speedup over one node to reach")
     ap.add_argument("--bar-query", type=float, default=1.2, help="the speedup over one node no query may be under")
+    ap.add_argument("--bar-from", type=float, default=1.0, help="seconds on one node from which a query is held to --bar-query")
     ap.add_argument("--stepped-at", type=int, default=1, help="the node (its index in --nodes) started with PONDRA_DEBUG_STEPPED=1")
     ap.add_argument("--suite", choices=sorted(TABLES), default="tpch")
     ap.add_argument("--queries", default=os.path.join(HERE, "..", "bench", "tpch-queries"))
