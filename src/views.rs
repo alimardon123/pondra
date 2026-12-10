@@ -877,7 +877,7 @@ async fn writing_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Res
     if let ControlFlow::Break(e) = crate::walk::visit_mut(q.as_mut(), &mut In { scopes: vec![], opened: vec![], views: &views, depth: 0, read: &read }) {
         return Err(e);
     }
-    Ok((q.to_string(), read.into_inner()))
+    Ok((crate::text::print(q.as_ref()), read.into_inner()))
 }
 
 /// The table a view follows, by its name in this lake (`ddl::resolve`): refused 0A000 when it names another lake's.

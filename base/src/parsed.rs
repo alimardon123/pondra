@@ -88,7 +88,7 @@ pub fn signed_all(mut stmts: Vec<Statement>) -> Vec<Statement> {
 /// that prints as the same text (a print sqlparser reads back to another tree of the same text). A print that a comment
 /// or a quote cut short reads back as less, or not at all.
 pub fn reads_back(s: &Statement) -> bool {
-    let printed = s.to_string();
+    let printed = crate::text::print(s); // (its literals as they read back; not `text::sql`, whose other fixes would hide a print that misreads)
     // (parsed here, not by `generic`: its check would ask this of the print again)
     match Parser::parse_sql(&GenericDialect {}, &printed).map(signed_all).as_deref() {
         Ok([back]) => back == s || back.to_string() == printed,
@@ -246,5 +246,13 @@ mod tests {
         }
         assert!(differ.is_empty(), "{} of {} print as a text that reads otherwise:\n{}", differ.len(), texts.len(), differ[..differ.len().min(5)].join("\n"));
         assert!(minus > 0 || texts.len() < 1000, "the texts have a minus before a minus, as the generator writes: none among {}", texts.len());
+    }
+
+    #[test]
+    fn reads_back_holds_the_print_of_held_literals_to_their_text() {
+        let sql = r"SELECT 'a''''b' AS x, 'it\''s' AS y, N'p''''q' AS z, 'it''s' AS v, 'plain' AS w";
+        assert!(reads_back(&generic(sql).unwrap()[0]));
+        let sql = r"SELECT * FROM spark_sql('SELECT ''it\''s'' AS j, locate('''', ''abc'', 9) AS k')";
+        assert!(reads_back(&generic(sql).unwrap()[0]));
     }
 }
