@@ -134,7 +134,7 @@ pub async fn run_all(lake: &Lake, members: &dyn Members, log: &Log) -> Result<()
             if let Ok(kept) = lake.state::<Kept>() {
                 kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let src = Src { producer, seq: hwm, prev: Some(done), door: false }; // output + progress, if progress is still `done`
+            let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone() }; // output + progress, if progress is still `done`, into the target it read
             let target = task.target.clone();
             runs.push(async move {
                 let shaped = shape(lake, &meta, &target, batch, &src.producer).await?;

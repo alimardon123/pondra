@@ -436,7 +436,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
-        return crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await;
+        return crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await;
     }
     use datafusion::prelude::{ident, lit};
     let g = ident(&o.column);
@@ -445,7 +445,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
         rows = rows.filter(g.clone().gt_eq(lit(lo)))?;
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
-    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await
+    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await
 }
 
 /// A sliding window's query (`Once::hop`) over its panes (`__open`): each window that starts on a pane is the panes it
@@ -460,7 +460,7 @@ fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&Scalar
     };
     let back = (h.size_secs - h.slide_secs) as i64 * 1_000_000; // (from a window's start to its last pane)
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-    let (w, e) = (q(&o.column), q(&h.end));
+    let w = q(&o.column);
     let offsets = (0..h.size_secs / h.slide_secs).map(|i| format!("(INTERVAL '{} seconds')", i * h.slide_secs)).collect::<Vec<_>>().join(", ");
     let cols = meta.columns().filter(|(c, _)| *c != "_deleted").map(|(c, _)| match (meta.key.iter().any(|k| k == c), meta.merge.get(c).map(String::as_str)) {
         (true, _) if *c == o.column || *c == h.end => format!("{0} - __o AS {0}", q(c)),

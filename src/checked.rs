@@ -22,7 +22,6 @@ use datafusion::logical_expr::{
 };
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::sort_properties::ExprProperties;
-use datafusion::logical_expr::statistics::Distribution;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
@@ -142,9 +141,6 @@ impl PhysicalExpr for Negated {
     fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
         self.0.propagate_constraints(interval, children)
     }
-    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
-        self.0.evaluate_statistics(children)
-    }
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         self.0.get_properties(children)
     }
@@ -203,12 +199,6 @@ impl PhysicalExpr for Fast {
     }
     fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
         self.0.propagate_constraints(interval, children)
-    }
-    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
-        self.0.evaluate_statistics(children)
-    }
-    fn propagate_statistics(&self, parent: &Distribution, children: &[&Distribution]) -> Result<Option<Vec<Distribution>>> {
-        self.0.propagate_statistics(parent, children)
     }
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         self.0.get_properties(children)
