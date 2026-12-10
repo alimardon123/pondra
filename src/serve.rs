@@ -113,8 +113,8 @@ impl Point {
             + self.params.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
     }
 
-    /// Which types its columns are (`pg_types`: a uuid, json or jsonb): its table's own, by name.
-    pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> { self.names.iter().map(|n| self.meta.col(n).and_then(|c| c.held.as_deref()).and_then(crate::pg_types::Ty::of)).collect() }
+    /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.
+    pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> { self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect() }
 
     /// Its parameters' types (`$1`…, in order), as the key columns they stand for.
     pub fn parameters(&self, sql: &str) -> Vec<datafusion::arrow::datatypes::DataType> {

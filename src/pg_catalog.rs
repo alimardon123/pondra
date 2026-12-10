@@ -429,6 +429,10 @@ fn oid(kind: &str, name: &str) -> u32 {
     16384 + h % 2_000_000_000
 }
 
+/// An enum type's oid, by its name as the lake keeps it (`schema.name`, or `name` in public): `pg_type`'s, `pg_attribute`'s
+/// and the port's for a column of it (`pg::field_type`). Its name's alone, so every node and every restart says the same.
+pub(crate) fn enum_oid(name: &str) -> u32 { oid("ty", name) }
+
 const TEMP: &str = "pg_temp_1"; // (a session's temporary tables' schema)
 
 /// An enum column's type, as Postgres's catalog has it (`types.rs`): 4 bytes, passed by value.
@@ -556,7 +560,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         // (an enum column is the type it was declared with, when the lake still has that type; a uuid column is
         // uuid; a VARCHAR(n) column character varying(n), its typmod n + 4 as Postgres keeps it)
         let enums = l.list().columns.iter().filter_map(|c| {
-            let t = oid("ty", c.labels.as_ref()?.of.as_deref()?);
+            let t = enum_oid(c.labels.as_ref()?.of.as_deref()?);
             types.iter().any(|x| x.oid == t).then(|| (c.name.clone(), (t, -1)))
         });
         let typed = enums.chain(held_types(&l)).collect();
@@ -798,7 +802,7 @@ async fn enum_types(lake: &Lake) -> Result<Vec<EnumType>> {
     Ok(all.into_iter().map(|(k, t)| {
         let name = &k[3..]; // (the type's name as the lake has it: `schema.name`, or `name` in public)
         let (schema, short) = crate::text::split(name);
-        EnumType { oid: oid("ty", name), array: oid("ta", name), schema: schema.into(), name: short.into(), labels: t.labels }
+        EnumType { oid: enum_oid(name), array: oid("ta", name), schema: schema.into(), name: short.into(), labels: t.labels }
     }).collect())
 }
 
