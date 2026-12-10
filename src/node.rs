@@ -4381,6 +4381,7 @@ mod tests {
             }
             let made = crate::ddl::apply(&app.lake, staged_make("pv", "fb-1", "CREATE OR REPLACE MATERIALIZED VIEW pv AS SELECT id, n FROM t"), &node).await.unwrap();
             assert!(made.get("staged").is_none(), "a plain view made materialized: {made}");
+            filled(&app, "pv").await; // (made by `ddl::apply`, which doesn't wait for the fill: a statement's settle does)
             assert_eq!(run_sql(&app, &node, "SELECT n FROM pv ORDER BY id").await.unwrap(), "10\n20");
             const K: &str = "'kafka://127.0.0.1:9/clicks'";
             let topic = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["kafka://127.0.0.1:9/clicks".into()], format: "kafka".into(), options: Default::default() });
@@ -4395,6 +4396,7 @@ mod tests {
             app.lake.cat.commit(vec![(crate::store::table_key("m"), crate::store::json(&table))], &[]).await.unwrap();
             let made = crate::ddl::apply(&app.lake, staged_make("m", "fb-4", "CREATE OR REPLACE MATERIALIZED VIEW m AS SELECT id, n FROM t WHERE n > 0"), &node).await.unwrap();
             assert!(made.get("staged").is_none(), "a view that publishes: {made}");
+            filled(&app, "m").await;
             assert_eq!(run_sql(&app, &node, "SELECT n FROM m ORDER BY id").await.unwrap(), "10\n20");
             marks.abort();
         })
