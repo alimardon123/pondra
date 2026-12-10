@@ -574,4 +574,12 @@ mod tests {
             }
         }
     }
+
+    /// `kept::SPARK_RULE_NAMES` (what a lean build refuses by name) is every rule's name, sorted.
+    #[test]
+    fn rule_names_are_listed() {
+        let mut names: Vec<&str> = super::RULES.iter().map(|(n, _)| *n).collect();
+        names.sort();
+        assert_eq!(names, crate::kept::SPARK_RULE_NAMES, "kept::SPARK_RULE_NAMES is out of date");
+    }
 }

@@ -111,7 +111,7 @@ def main():
         checks["…the lean build reads and writes it, the view of Spark SQL too, and refuses the extension's functions by name"] = \
             "| 3 " in lean.stdout and "| 7 " in lean.stdout and "leaves out the extension host" in lean.stderr and STANDARD in lean.stderr
         checks["…a view of Spark SQL's pmod and lcase: the lean build refuses its query by name, the full build reads it"] = \
-            "pmod is Spark SQL's" in lean.stderr and STANDARD in lean.stderr and "| x " in again.stdout and "| 2 " in again.stdout
+            " is Spark SQL's, which this lean build leaves out" in lean.stderr and STANDARD in lean.stderr and "| x " in again.stdout and "| 2 " in again.stdout
         checks["…and the full build reads it all again, the lean build's row with it"] = again.returncode == 0 and "| 43 " in again.stdout and "| 7 " in again.stdout and "hello, Ada" in again.stdout
     port = 8099
     log = open(os.path.join(work, "node.log"), "w")

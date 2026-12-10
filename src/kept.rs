@@ -344,11 +344,28 @@ pub(crate) static SPARK_NAMES: &[&str] = &[
     "unix_micros", "unix_millis", "unix_seconds", "width_bucket", "xxhash64",
 ];
 
+/// The names of Spark's functions that are Pondra's SQL around their arguments (`sparksql::rules::RULES`: `spark_lcase`,
+/// `spark_count_if`, …), which a view made in Spark SQL keeps in its text; sorted. A build without the set refuses each by
+/// name too (`spark_function`). The test `sparksql::rules::tests::rule_names_are_listed` checks this list is the rules'.
+#[cfg_attr(feature = "spark", allow(dead_code))]
+pub(crate) static SPARK_RULE_NAMES: &[&str] = &[
+    "spark_approx_count_distinct", "spark_array_append", "spark_array_position", "spark_array_prepend", "spark_array_remove", "spark_array_sort",
+    "spark_btrim", "spark_count_if", "spark_date_from_unix_date", "spark_dense_rank", "spark_e", "spark_equal_null",
+    "spark_every", "spark_first", "spark_from_unixtime", "spark_get", "spark_get_json_object", "spark_isnotnull",
+    "spark_isnull", "spark_json_array_length", "spark_json_object_keys", "spark_last", "spark_lcase", "spark_left",
+    "spark_levenshtein", "spark_listagg", "spark_locate", "spark_log1p", "spark_make_ym_interval", "spark_map_contains_key",
+    "spark_max_by", "spark_min_by", "spark_nullifzero", "spark_overlay", "spark_percent_rank", "spark_percentile",
+    "spark_positive", "spark_rank", "spark_regexp_replace", "spark_regexp_substr", "spark_right", "spark_rint",
+    "spark_rlike", "spark_some", "spark_sort_array", "spark_split", "spark_std", "spark_timestamp_micros",
+    "spark_timestamp_millis", "spark_timestamp_seconds", "spark_try_make_interval", "spark_try_mod", "spark_ucase",
+];
+
 /// What a call of a function the spark set adds says, in a build without it (`spark_built` false): the name is Spark SQL's and
 /// the build leaves it out, with the words that say where it is. None where the name is none of the set's, or the set is built.
 pub(crate) fn spark_function(name: &str, spark_built: bool) -> Option<String> {
     let lower = name.to_lowercase();
-    (!spark_built && SPARK_NAMES.contains(&lower.as_str())).then(|| format!("function {name} is Spark SQL's (datafusion-spark's), which this lean build leaves out (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD))
+    let listed = SPARK_NAMES.contains(&lower.as_str()) || SPARK_RULE_NAMES.contains(&lower.as_str());
+    (!spark_built && listed).then(|| format!("function {name} is Spark SQL's, which this lean build leaves out (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD))
 }
 
 /// The front's pass of this module (`passes.rs`): `refused`, triggered by a refused entry's first word, a pipeline's
@@ -543,6 +560,7 @@ mod tests {
         let said = spark_function("pmod", false).expect("pmod is the spark set's");
         assert!(said.contains("this lean build leaves out") && said.contains("Spark SQL") && said.contains(crate::codes::IN_THE_STANDARD_BUILD), "{said}");
         assert!(spark_function("PMOD", false).is_some(), "a name in any case");
+        assert!(spark_function("spark_lcase", false).is_some(), "a rule's name a Spark SQL view keeps");
         assert_eq!(spark_function("pmod", true), None);
         assert_eq!(spark_function("length", false), None);
     }
