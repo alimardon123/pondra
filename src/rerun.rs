@@ -2530,6 +2530,47 @@ pub(crate) struct Written {
     pub new: Vec<RecordBatch>,
 }
 
+/// How a step of a change taken one table a step reads a table (F3, J8 piece 2): as it is after the change (`Now`), as
+/// its change (`Change`), or as it was before (`Done`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Read {
+    Now,
+    Change,
+    Done,
+}
+
+/// The order a change of the tables a view joins is taken in, one table a step (F3, J8 piece 2): step i reads the
+/// tables before it in `order` as they are now, its own as its change, and the ones after it as they were, so the steps
+/// add up to the whole change. A table not in `order` didn't change: it reads as it is now. `after_writes` takes its
+/// writes in their order; a step run on another node carries it (`Run::Delta`), so each reads alike.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Steps {
+    pub(crate) order: Vec<String>,
+}
+
+impl Steps {
+    pub(crate) fn read(&self, step: usize, table: &str) -> Read {
+        match self.order.iter().position(|t| t == table).map(|i| i.cmp(&step)) {
+            Some(std::cmp::Ordering::Equal) => Read::Change,
+            Some(std::cmp::Ordering::Less) | None => Read::Now,
+            Some(std::cmp::Ordering::Greater) => Read::Done,
+        }
+    }
+}
+
+/// The keys `by` one step of a change touches (F3): `plan`, the view's query with its tables read as `Steps::read` says
+/// and `table` read as `changed` (its change), made by the join rule to give the rows the change adds or takes away
+/// (`rules_of_change::delta`; `was` and `is`, `table` as it was and as it is, for an outer join's NULL-padded rows), and
+/// `by` over them, each once. None when the rule can't (`table` read on both sides of a join): the caller works every
+/// group out. `changed` is the very provider `plan` scans, a `MemTable`: `delta` finds its scan by that pointer, and a
+/// `ViewTable` is inlined, so no scan would hold it.
+pub(crate) async fn step_keys(state: datafusion::execution::SessionState, plan: LogicalPlan, by: &[Expr], table: &str, changed: &Arc<dyn datafusion::catalog::TableProvider>, was: &Arc<dyn datafusion::catalog::TableProvider>, is: &Arc<dyn datafusion::catalog::TableProvider>) -> Result<Option<Vec<RecordBatch>>> {
+    let Some(plan) = crate::rules_of_change::delta(plan, table, changed, was, is)? else {
+        return Ok(None);
+    };
+    Ok(Some(DataFrame::new(state, plan).select(by.to_vec())?.distinct()?.collect().await?))
+}
+
 /// A write to tables a GROUP BY view reads besides its source alone (the tables it joins: M18b): the groups it touches
 /// and those groups' rows after it, as of commit `at`. The groups: the view's `keys` over the rows its query gives or
 /// loses as each written table, in turn, goes from its rows as of `at` to its rows after (the tables before it read as
@@ -2641,12 +2682,15 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     let mut touched: Vec<RecordBatch> = vec![];
     if plain {
         // (each written table in turn: the ones before it as they are now, the ones after it as they were: one table's
-        // write each step, which the join rule takes exactly, `rules_of_change::delta`)
+        // write each step, which the join rule takes exactly, `Steps`, `step_keys`. The written tables are distinct, so a
+        // table's place in `order` is its place in `after`)
+        let steps = Steps { order: after.iter().map(|(w, ..)| w.table.clone()).collect() };
+        let by: Vec<Expr> = keys.iter().map(|k| ident(k)).collect();
         let as_of = |i: usize, rows: Arc<dyn datafusion::catalog::TableProvider>| -> Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> {
-            after.iter().enumerate().map(|(j, (o, _, kept, was, ..))| (o.table.clone(), match j.cmp(&i) {
-                std::cmp::Ordering::Equal => rows.clone(),
-                std::cmp::Ordering::Less => view(kept),
-                std::cmp::Ordering::Greater => view(was),
+            after.iter().map(|(o, _, kept, was, ..)| (o.table.clone(), match steps.read(i, &o.table) {
+                Read::Change => rows.clone(),
+                Read::Now => view(kept),
+                Read::Done => view(was),
             })).collect()
         };
         for (i, (w, schema, kept, was, old, new)) in after.iter().enumerate() {
@@ -2656,12 +2700,12 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             }
             let written: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(schema.clone(), vec![rows])?);
             let (state, plan) = with(as_of(i, written.clone())).await?.into_parts();
-            let Some(plan) = crate::rules_of_change::delta(plan, &w.table, &written, &view(was), &view(kept))? else {
+            let Some(found) = step_keys(state, plan, &by, &w.table, &written, &view(was), &view(kept)).await? else {
                 plain = false; // (its rows meet themselves: every group, below)
                 touched.clear();
                 break;
             };
-            touched.extend(DataFrame::new(state, plan).select(keys.iter().map(|k| ident(k)).collect::<Vec<_>>())?.distinct()?.collect().await?);
+            touched.extend(found);
         }
     }
     #[cfg(test)]
@@ -2845,6 +2889,21 @@ mod tests {
         assert_eq!(text(&gone), ["2,b,20,200,1", "3,c,30,300,1", "5,p,50,500,1", "NULL,n,60,600,1"]);
         assert_eq!(names(&put), ["k", "v", ROW_ID, CREATED]);
         assert_eq!(text(&put), ["4,d,NULL,NULL", "2,x,NULL,NULL", "5,r,NULL,NULL", "5,r,NULL,NULL", "NULL,m,NULL,NULL"]);
+    }
+
+    /// Step i of a change reads the tables before it as they are now, its own as its change, the ones after it as they
+    /// were; a table that didn't change, as it is now (F3, J8 piece 2). `Steps` goes over the wire as written.
+    #[test]
+    fn steps_read_before_now_after_done_and_unmoved_now() {
+        let steps = Steps { order: vec!["o".into(), "c".into(), "k".into()] };
+        let reads = |step: usize| ["o", "c", "k", "m"].map(|t| steps.read(step, t));
+        assert_eq!(reads(0), [Read::Change, Read::Done, Read::Done, Read::Now]);
+        assert_eq!(reads(1), [Read::Now, Read::Change, Read::Done, Read::Now]);
+        assert_eq!(reads(2), [Read::Now, Read::Now, Read::Change, Read::Now]);
+        assert_eq!(reads(3), [Read::Now, Read::Now, Read::Now, Read::Now], "past the last step, every table as it is now");
+        let json = serde_json::to_string(&steps).unwrap();
+        assert_eq!(json, r#"{"order":["o","c","k"]}"#);
+        assert_eq!(serde_json::from_str::<Steps>(&json).unwrap(), steps);
     }
 
     /// `sql`'s plan as a view's query is planned (a MATCH_RECOGNIZE rewritten first), over `ticker` (symbol,
