@@ -1571,7 +1571,7 @@ fn event_time(plan: &LogicalPlan, window: &str) -> Option<String> {
 
 /// What a lake's views keep (its state, `lake_state.rs`): each view's runs here (`turn`), the slots their background runs
 /// take (`slot`), its tables' newest event times (`newest_parts`, `watermark`), and its inline views as its sequencer holds
-/// flushes to them (`inline`).
+/// flushes to them (`inline`), and what follows each table a change of its rows was let through for (`followed`, `can_follow`).
 #[derive(Default)]
 pub struct Kept {
     runs: crate::jobs::Turns<Option<crate::clock::Instant>>, // (by view; its own: the next run not before, its failures' backoff, on a page's clock too)
@@ -1583,11 +1583,18 @@ pub struct Kept {
     bounded: std::sync::Mutex<Vec<String>>, // (the fills its sequencer set `upto` for)
     next: std::sync::atomic::AtomicUsize, // (the member the next run handed out goes to first: `placed`)
     passes: std::sync::Mutex<(Option<crate::clock::Instant>, Option<crate::clock::Instant>)>, // (when the leader's last filling pass began and ended: `fill_all`, for `waits`)
+    followed: std::sync::Mutex<std::collections::HashMap<String, Seen>>, // (by table: what `can_follow` let through, and what kept it)
+}
+
+#[cfg(test)]
+impl Kept {
+    /// Is `can_follow`'s answer for `table` kept, and does it still hold?
+    pub(crate) fn follows_kept(&self, cat: &Catalog, table: &str) -> bool { self.followed.lock().unwrap().get(table).is_some_and(|s| cat.still(s)) }
 }
 
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "views";
-    const ABOUT: &'static str = "its views' runs here and the slots they take, its tables' newest event times for their watermarks, and its inline views as its sequencer holds flushes to them";
+    const ABOUT: &'static str = "its views' runs here and the slots they take, its tables' newest event times for their watermarks, its inline views as its sequencer holds flushes to them, and what follows each table a change of its rows was let through for";
 
     fn make() -> Self {
         Kept::default()
@@ -2157,10 +2164,27 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
 /// The GROUP BY views among them that can't subtract what the change takes back (`subtracts`), and those that join the
 /// table (`View::looks_up`), have the groups it touches worked out again in its commit (`rework`): they are marked to take
 /// markers first (`marked`).
+/// Its answer is kept (`Kept::followed`) while nothing it was worked out from changes (`Catalog::seen`): the entries of the
+/// table and of the views it walked, and anything else a commit may change (a view, a task). A loader's batch writes the log
+/// alone, which changes none of them, so a keyed table's loaders work out what follows it once, not under the lock per batch.
 pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
-    let (not, reworked) = follows(lake, table, true, true).await?;
+    let kept = lake.state::<Kept>().ok();
+    if kept.as_ref().is_some_and(|k| k.followed.lock().unwrap().get(table).is_some_and(|s| lake.cat.still(s))) {
+        return Ok(());
+    }
+    let at = lake.cat.version(); // (before anything the answer is made from)
+    let mut read = vec![table.to_string()];
+    let (not, reworked) = follows(lake, table, true, true, &mut read).await?;
     ensure!(not.is_empty(), "{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "));
-    marked(lake, &reworked).await
+    marked(lake, &reworked).await?;
+    if let Some(k) = kept {
+        // (a view marked just now wrote its entry after `at`: the next answer is kept)
+        match at.and_then(|at| lake.cat.seen(read, Part::Entries, at)) {
+            Some(s) => k.followed.lock().unwrap().insert(table.to_string(), s),
+            None => k.followed.lock().unwrap().remove(table),
+        };
+    }
+    Ok(())
 }
 
 /// Another engine's change to `table` (`adopt`): refused, naming them, where views kept from each change follow it (a keyed
@@ -2179,7 +2203,7 @@ pub async fn not_taken_back(lake: &Lake, table: &str, meta: &TableMeta) -> Resul
 pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
     let (mut not, mut reworked) = (vec![], vec![]);
     for (k, _) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.looks_up.iter().any(|t| t == table)) {
-        let (n, r) = follows(lake, &k[2..], true, true).await?;
+        let (n, r) = follows(lake, &k[2..], true, true, &mut vec![]).await?;
         not.extend(n);
         reworked.extend(r);
     }
@@ -2191,17 +2215,18 @@ pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
 /// (a flow: a row-by-row view's rows change as its source's do; a GROUP BY view's partial rows
 /// taken back arrive as new ones), and its tasks.
 #[cfg(test)]
-pub(crate) async fn cannot_follow(lake: &Lake, table: &str) -> Result<Vec<String>> { Ok(follows(lake, table, true, true).await?.0) }
+pub(crate) async fn cannot_follow(lake: &Lake, table: &str) -> Result<Vec<String>> { Ok(follows(lake, table, true, true, &mut vec![]).await?.0) }
 
 /// `cannot_follow`'s list, and the GROUP BY views a change of `table`'s rows works groups of out again (`rework`), with
 /// what follows them: a view of such a view takes those groups' rows as they were and as they are now, a change of rows.
 /// `append`: `table` keeps rows as they come (a table's; a view's that isn't a GROUP BY's partial rows, or that works the groups a
 /// change touches out again); `old`: the change hands its followers the rows it takes back (a table's `$deleted`, a
-/// keyed table's as `Append::followed` gives them; a view's, as `append`).
-async fn follows(lake: &Lake, table: &str, append: bool, old: bool) -> Result<(Vec<String>, Vec<String>)> {
+/// keyed table's as `Append::followed` gives them; a view's, as `append`). `read`: the views whose entries it read, added to.
+async fn follows(lake: &Lake, table: &str, append: bool, old: bool, read: &mut Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
     let (mut not, mut reworked) = (vec![], vec![]);
     for (k, v) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.follows(table)) {
         let name = &k[2..];
+        read.push(name.to_string());
         let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
         match unfollowable(lake, &v, &meta, append).await? {
             Some(w) => not.push(format!("view {} ({w})", v.shown(name))),
@@ -2211,7 +2236,7 @@ async fn follows(lake: &Lake, table: &str, append: bool, old: bool) -> Result<(V
                     reworked.push(name.to_string());
                 }
                 let followed = rework || meta.merge.is_empty();
-                let (n, r) = Box::pin(follows(lake, name, followed, followed)).await?;
+                let (n, r) = Box::pin(follows(lake, name, followed, followed, read)).await?;
                 not.extend(n);
                 reworked.extend(r);
             }
