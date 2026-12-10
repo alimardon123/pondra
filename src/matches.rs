@@ -140,6 +140,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         authored: None,
         looks_up: vec![],
         defined: None,
+        how: vec![],
     };
     let mut puts = vec![
         (table_key(name), json(&view_meta)),
@@ -932,7 +933,7 @@ mod tests {
         let sql = "SELECT * FROM src_t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES A.ts AS t ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)";
         let v = crate::views::View {
             source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None,
-            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None,
+            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None, how: vec![],
             matches: Some(Matches { id: "m1".into(), time: "ts".into(), lateness_secs: 0, idle_secs: None, look: 0, part: vec!["k".into()], within: false, inner: "SELECT * FROM (SELECT * FROM src_t) AS __mr_open".into(), outer: Some("SELECT * FROM __matches".into()) }),
         };
         let r = v.tables_renamed(&edit, &name_of).expect("a MATCH_RECOGNIZE view's texts are moved");

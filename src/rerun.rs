@@ -742,7 +742,7 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 /// Make view `name` run again by key or whole (leader only): its table gets the query's columns,
 /// and its first run works every group out (`ddl::settle` waits for it). `why`: None when asked.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: Option<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: Option<String>, nodes: Vec<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
     let asked = why.is_none();
     for a in moves.after.iter_mut() {
         *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
@@ -790,7 +790,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let top = Some(fitting_top(plan, full.is_some(), &keys, &joins).is_some());
     let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked, lag_secs, moves, suspended: false, joins, newest, versions, top, renamed: None };
-    let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined };
+    let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined, how: nodes };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
 
