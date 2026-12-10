@@ -666,13 +666,26 @@ fn changing(plan: &LogicalPlan) -> Option<String> {
 }
 
 /// The first function in `plan` whose answer may change with nothing else changing (`changing`), in what decides which rows
-/// are in and what they count: every node's expressions but a projection's (`now() AS seen` stamps a row as it arrives).
+/// are in and what they count: every node's expressions but those of the projections it gives its rows through, above any
+/// node that decides (`now() AS seen` stamps a row as it arrives). A projection below a filter, a join or a GROUP BY may
+/// decide (`SELECT … FROM (SELECT ts > now() - INTERVAL '1 day' AS fresh …) WHERE fresh`: 12-10 audit L2).
 pub(crate) fn deciding(plan: &LogicalPlan) -> Option<String> {
-    first_changing(plan, |n| matches!(n, LogicalPlan::Projection(_)))
+    let (mut given, mut at) = (vec![], plan);
+    loop {
+        match at {
+            LogicalPlan::Projection(p) => {
+                given.push(at as *const LogicalPlan);
+                at = &p.input;
+            }
+            LogicalPlan::SubqueryAlias(s) => at = &s.input,
+            _ => break,
+        }
+    }
+    first_changing(plan, |n| given.contains(&(n as *const LogicalPlan)))
 }
 
 /// The walk `changing` and `deciding` share: the expressions of each node `skip` doesn't pass over.
-fn first_changing(plan: &LogicalPlan, skip: fn(&LogicalPlan) -> bool) -> Option<String> {
+fn first_changing(plan: &LogicalPlan, skip: impl Fn(&LogicalPlan) -> bool) -> Option<String> {
     let mut found = None;
     let _ = plan.apply_with_subqueries(|node| {
         if skip(node) {
