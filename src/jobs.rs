@@ -460,9 +460,12 @@ pub(crate) async fn changed(lake: &crate::store::Lake, input: &Input) -> anyhow:
 
 /// `wrote` as frames for a view's run (`rerun`): the rows its commits wrote, and those they took away (None: none), each in
 /// the table's columns and the commit that wrote it (`_version`, which a view of each key's newest row orders them by:
-/// `rerun::CHANGED`).
+/// `rerun::CHANGED`). A range past `few`'s line is read from the table's files by version instead (`scanned`).
 pub(crate) async fn change(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<(datafusion::prelude::DataFrame, Option<datafusion::prelude::DataFrame>)> {
     use datafusion::prelude::{cast, ident};
+    if !few(lake, input).await? {
+        return scanned(lake, input).await;
+    }
     let Wrote { added, gone, schema, meta } = wrote(lake, input).await?;
     let ctx = datafusion::prelude::SessionContext::new();
     let mut columns: Vec<_> = meta.logical_columns().iter().map(|(c, _)| ident(c)).collect();
@@ -476,6 +479,88 @@ pub(crate) async fn change(lake: &crate::store::Lake, input: &Input) -> anyhow::
         false => Some(frame(gone)?),
     };
     Ok((frame(added)?, gone))
+}
+
+/// How much of a range `change` reads from its commits (`wrote`): the segments that hold the table's rows (its own, its
+/// `$deleted`'s, its file commits'), at most `SEGMENTS` of them and `BYTES` of what they hold, as their records say (no
+/// segment is read to know). One round of fetches (`query::tail_segments` asks 32 at a time), and the rows held in
+/// memory at once. Past either, the table's own files are read by version (`scanned`), as a view's run always did: a
+/// long lag or a suspended view (2,000 one-row commits, tiered: from the commits 113-468 bucket reads and 124-130 ms a
+/// run, by version 2-3 and 37-40 ms; L1's check of 12-10), or a range too big to hold.
+const SEGMENTS: usize = 32;
+const BYTES: u64 = 64 << 20;
+
+/// Is `input`'s range within `change`'s line (`SEGMENTS`, `BYTES`)?
+pub(crate) async fn few(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<bool> {
+    let Input { table, after, upto, by: By::Commits } = input;
+    let begins = lake.cat.meta(&crate::store::table_key(table)).await?.map_or(0, |m| m.begins()); // (the log before it was made is another table's)
+    let deleted = crate::sys::deleted(table);
+    let (mut segments, mut bytes) = (0, 0);
+    for (_, seg) in lake.cat.segments(&crate::store::seg_key((*after).max(begins) + 1), &crate::store::seg_key(upto + 1)).await? {
+        let parts = [table, &deleted].into_iter().filter_map(|t| seg.parts.get(t.as_str())).flatten().map(|&(_, len, _)| len);
+        let files = seg.files.get(table.as_str()).into_iter().flat_map(|f| f.added.iter().chain(&f.removed).chain(f.deleted.iter().map(|(d, _)| d))).map(|d| d.bytes);
+        if !seg.parts.contains_key(table.as_str()) && !seg.parts.contains_key(&deleted) && !seg.files.contains_key(table.as_str()) {
+            continue;
+        }
+        segments += 1;
+        bytes += parts.chain(files).sum::<u64>();
+        if segments > SEGMENTS || bytes > BYTES {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `change` read from the table's files by version, `_version` in (after, upto] (a commit's rows are those it wrote), with the
+/// old versions its commits put in `{table}$deleted` and the rows file commits took out: lazily, as the plan reads them.
+async fn scanned(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<(datafusion::prelude::DataFrame, Option<datafusion::prelude::DataFrame>)> {
+    use crate::store::{table_key, TableMeta};
+    use crate::text::VERSION;
+    use anyhow::Context;
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    use datafusion::prelude::{cast, ident, lit, DataFrame};
+    let Input { table: source, after, upto, by: By::Commits } = input;
+    let (after, upto) = (*after, *upto);
+    let meta: TableMeta = lake.cat.get(&table_key(source)).await?.with_context(|| format!("no table {source}"))?;
+    let node = crate::auth::Principal::node().scope; // (the node's own work)
+    let ctx = crate::query::session_for(lake, &format!("SELECT {VERSION} FROM {}", crate::write::sql_name(source)), "", Some(upto), &node).await?;
+    let within = |df: DataFrame| df.filter(ident(VERSION).gt(lit(after as i64)).and(ident(VERSION).lt_eq(lit(upto as i64))));
+    let new = within(ctx.table(crate::query::table_ref(source)).await?)?;
+    let columns: Vec<(String, DataType)> = meta.logical_columns().iter().map(|(c, _)| Ok((c.clone(), new.schema().field_with_unqualified_name(c)?.data_type().clone()))).collect::<anyhow::Result<_>>()?;
+    let pick = |df: DataFrame| -> anyhow::Result<DataFrame> {
+        let mut exprs = columns.iter().map(|(c, t)| match df.schema().has_column_with_unqualified_name(c) {
+            true => Ok(cast(ident(c), t.clone()).alias(c)),
+            false => Ok(lit(ScalarValue::try_from(t)?).alias(c)), // (a column added since)
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        // (the commit that wrote each row, which a view of each key's newest row orders them by: `rerun::CHANGED`)
+        exprs.push(match df.schema().has_column_with_unqualified_name(VERSION) {
+            true => cast(ident(VERSION), DataType::Int64).alias(VERSION),
+            false => lit(ScalarValue::Int64(None)).alias(VERSION),
+        });
+        Ok(df.select(exprs)?)
+    };
+    let wrote = pick(new)?;
+    let mut gone: Option<DataFrame> = None;
+    let mut add = |df: DataFrame| -> anyhow::Result<()> {
+        gone = Some(match gone.take() {
+            Some(g) => g.union(df)?,
+            None => df,
+        });
+        Ok(())
+    };
+    let deleted = crate::sys::deleted(source);
+    if let (true, Some(dmeta)) = (meta.changed, lake.cat.get::<TableMeta>(&table_key(&deleted)).await?) {
+        let t = crate::query::table_view_once(lake, &ctx, &deleted, Arc::new(crate::sys::with_sys(&dmeta)), Some(upto), &node).await?;
+        add(pick(within(ctx.read_table(crate::query::named(&ctx, t, &dmeta, false)?)?)?)?)?;
+    }
+    let out = crate::change::taken_out(lake, source, after, Some(upto)).await?;
+    if out.iter().any(|b| b.num_rows() > 0) {
+        let stored = crate::sys::with_sys(&meta).schema()?;
+        let out = out.iter().map(|b| meta.to_logical(&crate::query::conform(b, &stored)?)).collect::<anyhow::Result<Vec<_>>>()?;
+        add(pick(ctx.read_batches(out)?)?)?;
+    }
+    Ok((wrote, gone))
 }
 
 #[cfg(test)]

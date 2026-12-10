@@ -982,6 +982,28 @@ mod tests {
             assert_eq!(new.iter().flat_map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>(), ["id".to_string(), "v".to_string()].into());
             assert_eq!(ids(rows(&new)), pairs(&[(2, "x")]));
             assert!(new.iter().all(|b| b.column_by_name("v").is_some_and(|c| c.null_count() == 0)));
+            // (a range past the line (`jobs::few`), 40 one-row commits and an UPDATE's, tiered: a view's run reads it from the
+            // table's files by version (`jobs::scanned`), the same rows its commits wrote and took away)
+            for i in 0..40 {
+                let sql = format!("INSERT INTO t VALUES ({}, 'n{i}')", 100 + i);
+                crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            crate::write::on_node(&app, crate::write::parse("UPDATE t SET v = 'y' WHERE id = 100").unwrap(), None, &node).await.unwrap();
+            let third = app.lake.visible();
+            app.tier_all(0).await.unwrap();
+            let long = crate::jobs::Input::commits("t", second, third);
+            assert!(crate::jobs::few(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap(), "two commits: read from them");
+            assert!(!crate::jobs::few(&app.lake, &long).await.unwrap(), "41 commits: past the line");
+            let from_commits = crate::jobs::wrote(&app.lake, &long).await.unwrap();
+            assert_eq!(rows(&from_commits.added).len(), 41, "40 inserts and the update's new version");
+            let (frame, taken) = crate::jobs::change(&app.lake, &long).await.unwrap();
+            // (by version a row written and replaced within the range is only taken away, where the commits give it on both
+            // sides (`Wrote`): a run touches the same keys either way)
+            let replaced = ids(rows(&from_commits.gone));
+            assert_eq!(replaced, pairs(&[(100, "n0")]), "the update's old version");
+            let kept: Vec<(i64, String, u64)> = rows(&from_commits.added).into_iter().filter(|(id, v, _)| !replaced.contains(&(*id, v.clone()))).collect();
+            assert_eq!(rows(&frame.collect().await.unwrap()), kept, "by version: the rows its commits wrote that the table holds, with their commit");
+            assert_eq!(ids(rows(&taken.expect("the update's old version").collect().await.unwrap())), replaced, "and the one they took away");
         })
         .await
     }
