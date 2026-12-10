@@ -2042,10 +2042,10 @@ pub(crate) async fn reading<T>(work: impl std::future::Future<Output = T>) -> (T
 fn noted(f: impl FnOnce(&mut Reads)) { let _ = READS.try_with(|r| f(&mut r.lock().unwrap())); }
 
 /// `work`, noting into the recorder `reads` when there is one (work a run started carries it: `auth::Carried`).
-pub(crate) async fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: impl std::future::Future<Output = T>) -> T {
+pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: impl std::future::Future<Output = T>) -> impl std::future::Future<Output = T> {
     match reads {
-        Some(r) => READS.scope(r, work).await,
-        None => work.await,
+        Some(r) => futures::future::Either::Left(READS.scope(r, work)),
+        None => futures::future::Either::Right(work), // (no `async` fn: one that awaits `work` holds it twice)
     }
 }
 
