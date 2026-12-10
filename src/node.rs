@@ -2006,18 +2006,33 @@ mod tests {
                 ("lt", vec![vec![(1, Some("x"), Some(3), 0, false), gone(2)], vec![(6, Some("a"), Some(1), 0, false), (1, Some("y"), Some(4), 0, false)]]),
                 ("lo", vec![vec![(1, Some("x"), Some(3), 5, false), (3, Some("a"), Some(1), 1, false)], vec![(1, Some("y"), Some(4), 10, false), (3, None, None, 0, true)]]),
             ];
+            let entry = |t: &'static str| { let lake = app.lake.clone(); async move { lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap() } };
+            let probe = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(1..8)) as ArrayRef)]).unwrap();
+            let brought_up = |t: &'static str, found: crate::txn::Found| {
+                let (lake, probe) = (app.lake.clone(), probe.clone());
+                async move {
+                    let meta = lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap();
+                    let now = crate::txn::replaced_by(&lake, t, &meta.logical_ref(), &probe, lake.visible()).await.unwrap();
+                    let brought = crate::txn::replaced_since(&lake, t, &meta.logical_ref(), &probe, Some(found)).await.unwrap();
+                    assert_eq!(rows_of(&brought), rows_of(&now), "{t}: found before, and what came since");
+                }
+            };
             for (t, more) in since {
-                let probe = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(1..8)) as ArrayRef)]).unwrap();
-                let found = crate::txn::found_before(&app.lake, t, &probe).await.expect("views take its rows back");
+                let (found, was) = (crate::txn::found_before(&app.lake, t, &probe).await.expect("views take its rows back"), entry(t).await.at);
                 for rows in more {
                     send(t, rows).await;
                 }
-                let meta = app.lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap();
-                let now = crate::txn::replaced_by(&app.lake, t, &meta.logical_ref(), &probe, app.lake.visible()).await.unwrap();
-                let brought = crate::txn::replaced_since(&app.lake, t, &meta.logical_ref(), &probe, Some(found)).await.unwrap();
-                assert_eq!(rows_of(&brought), rows_of(&now), "{t}: found before, and the log since");
+                assert_eq!(entry(t).await.at, was, "{t}: the log's rows write no entry, so the log since is what's read");
+                brought_up(t, found).await;
                 same(&app, &node, &views, t).await;
             }
+            // (SQL changes since, by a filter: the rows they replace go through the log too)
+            let found = crate::txn::found_before(&app.lake, "lt", &probe).await.expect("views take lt's rows back");
+            for sql in ["DELETE FROM lt WHERE v > 3", "UPDATE lt SET v = v + 10, g = 'c' WHERE g = 'a'", "INSERT INTO lt VALUES (7, 'b', 2, 0)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            brought_up("lt", found).await;
+            same(&app, &node, &views, "lt: SQL changes").await;
             let meta: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("lt")).await.unwrap().unwrap();
             let refused = crate::views::not_taken_back(&app.lake, "lt", &meta).await.expect_err("views take lt's rows back");
             assert!(format!("{refused:#}").contains("ltg") && format!("{refused:#}").contains("ltr"), "{refused:#}");

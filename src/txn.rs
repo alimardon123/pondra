@@ -853,10 +853,12 @@ pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows
     })
 }
 
-/// What a batch's keys found before its leader's lock (`found_before`): `replaced_by` as of commit `at`, with its table's entry's
-/// `marks` and key then. `replaced_since` brings it up to the lock's commit from the log alone.
+/// What a batch's keys found before its leader's lock (`found_before`): `replaced_by` as of commit `at`, with its table's entry
+/// then: the commit that wrote it (`TableMeta::at`), its `marks` and key. `replaced_since` brings it up to the lock's commit from
+/// the log alone.
 pub(crate) struct Found {
     at: u64,
+    entry: u64,
     marks: Option<String>,
     key: Vec<String>,
     rows: Vec<RecordBatch>,
@@ -877,19 +879,20 @@ pub(crate) async fn found_before(lake: &Lake, table: &str, rows: &RecordBatch) -
     let meta = meta.logical_ref();
     let at = lake.visible();
     let found = replaced_by(lake, table, &meta, rows, at).await.ok()?;
-    Some(Found { at, marks: meta.marks.clone(), key: meta.key.clone(), rows: found })
+    Some(Found { at, entry: meta.at, marks: meta.marks.clone(), key: meta.key.clone(), rows: found })
 }
 
 /// `replaced_by` now (under the leader's lock), from what the keys found before it (`found`): those rows, with what the log
 /// committed since for the keys (each segment's rows as a read derives them, `row_stamps::derive`) taken over them as the table
-/// keeps a key's row (`change::kept_and_replaced`: the last, or by `order_by` the greatest, a delete marker none). The whole
-/// lookup again when nothing was found before, or the table changed under it: rows past `at` tiered into files (they left the
-/// log; tiering up to `at` moves only rows the lookup read), another table under its name, another key, or renamed columns
-/// (the log keeps stored names).
+/// keeps a key's row (`change::kept_and_replaced`: the last, or by `order_by` the greatest, a delete marker none). Rows reach a
+/// table through the log alone without writing its entry: every other change writes it (a file commit, rows deleted by
+/// position, TRUNCATE, an ALTER, tiering, a restore or a table made again under the name). So the whole lookup again when
+/// nothing was found before or the entry was written since, and for a table whose rows a TTL ends (by the clock, with no
+/// commit) or whose columns were renamed (the log keeps stored names).
 pub(crate) async fn replaced_since(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, found: Option<Found>) -> Result<Vec<RecordBatch>> {
     use datafusion::arrow::compute::{concat_batches, filter_record_batch};
     let now = lake.visible();
-    let Some(f) = found.filter(|f| meta.tiered <= f.at && f.marks == meta.marks && f.key == meta.key && !meta.mapped()) else {
+    let Some(f) = found.filter(|f| f.entry == meta.at && f.marks == meta.marks && f.key == meta.key && meta.ttl.is_none() && !meta.mapped()) else {
         return replaced_by(lake, table, meta, rows, now).await;
     };
     if f.at >= now {
