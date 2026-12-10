@@ -338,6 +338,7 @@ struct Kept {
     altered: Vec<Altered>,   // the tables it altered, in the order of their first ALTER: its own until COMMIT
     renamed: Vec<Renamed>,   // the tables it renamed (RENAME TO), in order: under their new names to it until COMMIT
     indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT, written at once by `made_at_once`
+    fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>, // the writes whose column lineage is noted at COMMIT (`fed_at_commit`): ROLLBACK forgets them
 }
 
 impl Txn {
@@ -649,6 +650,18 @@ pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable)
 
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::SESSION.try_with(|s| s.as_ref().is_some_and(|n| held(&n.at, &n.name))).unwrap_or(false) }
+
+/// A write's column lineage, kept by the session's open transaction until its COMMIT notes it (`commit`), so a ROLLBACK
+/// (or one to a savepoint before it) notes nothing. Given back when no transaction keeps the write's rows (none open, or
+/// a statement run at once), for the caller to note now.
+pub fn fed_at_commit(w: crate::column_lineage::Write, scope: &crate::rights::Scope) -> Option<crate::column_lineage::Write> {
+    if once() {
+        return Some(w);
+    }
+    let mut w = Some(w);
+    with_txn(|t| t.kept.fed.push((w.take().expect("taken once"), scope.clone())));
+    w
+}
 
 /// Does the session have a transaction in `at`'s book (open, or ended)? Keeps its temporary tables.
 pub fn held(at: &crate::temp::Sessions, session: &str) -> bool { at.book.lock().unwrap().txns.contains_key(session) }
@@ -3262,6 +3275,10 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
     }
     let sent = sent?;
+    // (what its writes' columns came from, now they are committed: `fed_at_commit`)
+    for (w, scope) in std::mem::take(&mut t.kept.fed) {
+        Box::pin(crate::column_lineage::note(app, w, &scope)).await;
+    }
     // (the tables its staged CREATE TABLEs made are named now: those it dropped since go as `t` does, `Staged`)
     for s in t.staged.iter_mut().filter(|s| t.kept.renamed.iter().any(|r| r.made && r.from == s.name)) {
         s.drop = None;

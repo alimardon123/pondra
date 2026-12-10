@@ -2724,14 +2724,12 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
-        // (what its columns come from, in its table's entry before its rows; a CREATE TABLE … AS's once its table is there: Q3)
-        if let Some(w) = crate::column_lineage::write_of(&stmt) {
-            Box::pin(crate::column_lineage::note(app, w)).await;
-        }
-        let made = crate::column_lineage::made_by(&stmt);
+        // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
+        // rolls back, notes nothing. A CREATE TABLE … AS's once its table is there: Q3)
+        let fed = crate::column_lineage::write_of(&stmt).or_else(|| crate::column_lineage::made_by(&stmt));
         let out = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?;
-        if let Some(w) = made {
-            Box::pin(crate::column_lineage::note(app, w)).await;
+        if let Some(w) = fed.and_then(|w| crate::txn::fed_at_commit(w, &by.scope)) {
+            Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
         }
         Ok(out)
     })
