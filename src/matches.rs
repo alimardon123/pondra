@@ -304,11 +304,23 @@ fn most_rows() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_RUN_ROWS").max(1)
 fn most_held() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_HELD_ROWS").max(1) }
 
 /// One run of a matches view (leader only, `views::emit_all`): steps of about `most_rows()` new rows each, back to back
-/// for `STEPS_FOR` while a step has more to do.
-pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<()> {
+/// for `STEPS_FOR` while a step has more to do. `Ran` when its steps committed (whether they did is the producers' marks':
+/// a step that finds nothing new commits nothing and leaves them as they were), else `Nothing`.
+pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<crate::runs::Did> {
+    let marks = || async move {
+        let mut marks = vec![];
+        for p in producers(view) {
+            marks.push(lake.cat.get::<u64>(&producer_key(&p)).await?);
+        }
+        anyhow::Ok(marks)
+    };
+    let before = marks().await?;
     let started = crate::clock::Instant::now(); // (a page's clock too: std's Instant has none there)
     while step(lake, _log, seq, lock, view, v, m).await? && started.elapsed() < STEPS_FOR {}
-    Ok(())
+    Ok(match marks().await? != before {
+        true => crate::runs::Did::Ran,
+        false => crate::runs::Did::Nothing,
+    })
 }
 
 /// One step of a run: the watermark's new span, cut to about `most_rows()` rows (`next_cut`), read at the snapshot; the keys it
@@ -488,7 +500,7 @@ async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &
             0 => RecordBatch::new_empty(crate::views::expected_table(lake).schema()?),
             n => crate::once::late_batch(view, &m.id, n)?,
         };
-        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false });
+        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None });
     }
 
     // The commit, under the lake's lock: this view still the one this run is for.
@@ -710,7 +722,7 @@ fn nonempty(b: RecordBatch) -> Vec<RecordBatch> {
 /// part (its producer's seq must move with the flush, as `rerun` sends them).
 fn flush_parts(parts: Vec<Append>, table: &str, meta: &TableMeta, producer: &str, seq: u64, prev: u64) -> Result<Vec<Append>> {
     let mut parts = match parts.is_empty() {
-        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false }],
+        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
         false => parts,
     };
     for a in &mut parts {

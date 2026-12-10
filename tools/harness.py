@@ -2043,7 +2043,7 @@ def upkeep():
     to keep (a keyed one, `PONDRA_KEYED_PAST`) merges under the lock. `pondra_merges_total` counts the
     three, and the report says them. Checked: each table's files, the append table's share of rows deleted by position and
     the log's untiered rows stay under fixed bounds and don't climb (the last third's median within the middle third's
-    most), the log drains once the writer stops, merges keep landing to the end, and both tables end equal to a model of
+    most, the log's within it and a round's rows), the log drains once the writer stops, merges keep landing to the end, and both tables end equal to a model of
     every change (the untouched copy, kept in Python).
 
     After compaction (`upkeep_reads`): reads by key, by another column and whole, before and after one big compaction
@@ -2110,8 +2110,15 @@ def upkeep():
     got_ap = ints(q("SELECT count(*) AS c, count(DISTINCT id) AS d, sum(id) AS s, sum(g) AS sg, sum(v) AS sv, sum(id * v) AS x FROM ap")[0])
     want_ap = {"c": len(ap), "d": len(ap), "s": sum(ap), "sg": sum(i % 100 for i in ap), "sv": sum(ap.values()), "x": sum(i * v for i, v in ap.items())}
     thirds = lambda k: ([s[k] for s in samples if secs / 3 <= s["t"] < 2 * secs / 3], [s[k] for s in samples if s["t"] >= 2 * secs / 3])
-    # (under a fixed bound, and not climbing: a steady climb's last third has a median past its middle third's most)
-    level = lambda k, most: (lambda mid, last: bool(mid) and bool(last) and max(mid + last) <= most and statistics.median(last) <= max(mid))(*thirds(k))
+    # (under a fixed bound, and not climbing: a steady climb's last third has a median past its middle third's most, and
+    # `slack` past it)
+    level = lambda k, most, slack=0: (lambda mid, last: bool(mid) and bool(last) and max(mid + last) <= most and statistics.median(last) <= max(mid) + slack)(*thirds(k))
+    # (a round writes about 7,000 of the log's rows: 2,000 merged, a thousand inserted and a thousand deleted, about 2,000
+    # updated and a few hundred more deleted. A sample taken after a round's writes and before the next tier pass sees
+    # that round untiered, and with the writer's round and the sampler's 2 s in step, sample after sample does: 12-10,
+    # 6,950 for 24 s at the end of a run whose middle third read 0, each pass still clearing the log (6 when the step
+    # slid, drained at the end). One round behind is level; a climb passes it within seconds, and the 60,000 bound.)
+    round_rows = 7000
     mid, last = thirds("swapped")
     end = samples[-1] if samples else {"swapped": 0, "let_go": 0, "under_lock": 0}
     checks = {
@@ -2120,7 +2127,7 @@ def upkeep():
         "the append table ends equal to the model of every INSERT, UPDATE and DELETE (its rows' count and sums)": got_ap == want_ap,
         "each table's files stay level under the writer (kv 24 at most, ap 64)": level("kv_files", 24) and level("ap_files", 64),
         "the append table's rows deleted by position stay level, a quarter of its rows at most (a file a tenth deleted is merged)": level("ap_deleted", 0.25),
-        "the log's untiered rows stay level (60,000 at most), and drain once the writer stops": level("untiered", 60000) and drained,
+        "the log's untiered rows stay level (60,000 at most), and drain once the writer stops": level("untiered", 60000, round_rows) and drained,
         "merges beside the writes keep landing to the end (more swapped in during the last third)": bool(mid) and bool(last) and max(last) > max(mid),
         "none waits under the lake's lock, the keyed table's (keeping its past) none either": end["under_lock"] == 0,
     }
@@ -4236,6 +4243,11 @@ def refreshed():
     held = q("SELECT n FROM hourly")
     q("REFRESH MATERIALIZED VIEW hourly")
     asked_now = [held, q("SELECT n FROM hourly")]
+    # (a view kept by key's runs that committed are rows of pondra.runs, kind view.rerun, under its job; the REFRESH's says it
+    # was asked; the runner's looks at it that found nothing to do wrote none)
+    want_asked = [{"kind": "view.rerun", "job": "rerun:hourly", "status": "ok", "started_by": "asked"}]
+    hourly_asked = until(lambda: q("SELECT kind, job, status, started_by FROM pondra.runs WHERE routine = 'hourly' AND started_by = 'asked'")[:1], want_asked, 10)
+    hourly_all = q("SELECT kind, job FROM pondra.runs WHERE routine = 'hourly'")
     q("CREATE MATERIALIZED VIEW in_commit AS SELECT region, count(*) AS n FROM orders GROUP BY region")
     asked_now.append([_http_post(A.port, s)[0] for s in ("REFRESH MATERIALIZED VIEW in_commit", "REFRESH MATERIALIZED VIEW CONCURRENTLY hourly;", "REFRESH MATERIALIZED VIEW orders",
                                            "REFRESH MATERIALIZED VIEW hourly WITH NO DATA", "REFRESH hourly", "REFRESH MATERIALIZED VIEW nope")])
@@ -4357,6 +4369,8 @@ def refreshed():
             and "2 different schedules" in moves_refused["two schedules"],
         "REFRESH MATERIALIZED VIEW: a view that runs its query again runs now, past an hour's lag, and answers once it has; one kept in each commit at once; a table, extra words, a missing word refused":
             asked_now == [[{"n": 0}], [{"n": 1}], [200, 200, 400, 400, 400, 404]],
+        "pondra.runs: a view kept by key's runs, kind view.rerun, under its job (rerun:hourly); the REFRESH's started by asked; none for looks that found nothing to do":
+            hourly_asked == want_asked and 1 <= len(hourly_all) <= 3 and all(r["kind"] == "view.rerun" and r["job"] == "rerun:hourly" for r in hourly_all),
         "what follows it takes its rows back": follows,
         # (a SELECT DISTINCT is kept from each write since M18c2, #1237: `kinds` stays beside them, read == its query)
         "pondra.flows: refresh 'full', why, and every table it follows": all(listed[n]["refresh"] == "full" for n in FULL_VIEWS if n != "kinds")
@@ -7127,7 +7141,7 @@ def fills_big():
     want_rows = json.loads(thirds_want)[0]["c"]
     run, deadline = [], time.time() + 10
     while not run and time.time() < deadline:  # (the run log is written a moment after the run)
-        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND status <> 'running'")
+        run = q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'thirds' AND kind = 'view.fill' AND status <> 'running'")
         time.sleep(0 if run else 0.3)
     node.kill()
     grown = peak - base
@@ -7310,7 +7324,7 @@ def fill_spread():
     want = q("SELECT k, count(*) AS n, sum(v) AS v FROM src GROUP BY k ORDER BY k")
     got = until(lambda: q("SELECT k, n, v FROM by_k ORDER BY k"), want, secs=30)
     deadline = time.time() + 10
-    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND status <> 'running'")) and time.time() < deadline:
+    while not (ran := q("SELECT caller, status, job, notices FROM pondra.runs WHERE routine = 'by_k' AND kind = 'view.fill' AND status <> 'running'")) and time.time() < deadline:
         time.sleep(0.3)
     log, after = open(nodes[0].log).read(), shuffled()
     checks = {
@@ -33765,14 +33779,18 @@ def use_path():
         all(st != 200 and code == "0A000" and "under USE of other: other is an attached lake" in str(body) for st, code, body in info["routine under USE other"]) \
         and info["routines here after"] == [{"m": 2, "f": 3, "t": "b"}]
     # Postgres's catalog under USE other is other's, as Postgres's is the connection's database's: it listed this lake's.
+    # (information_schema lists the other databases a session reads by name too, each under its own name, as the SQL door
+    # does: this lake's tables under its name, never as other's; step 8 D2a)
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as c:
         c.execute("USE other")
         info["catalog under USE other"] = c.execute("SELECT table_catalog, table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 2").fetchall()
         info["pg_class under USE other"] = c.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1").fetchall()
         c.execute("RESET search_path")
         info["catalog after"] = c.execute("SELECT DISTINCT table_catalog FROM information_schema.tables WHERE table_schema = 'public'").fetchall()
-    checks["over Postgres under USE other, information_schema.tables and pg_class are other's (ot, its catalog other), not this lake's; with the path reset, this lake's again"] = \
-        info["catalog under USE other"] == [("other", "ot")] and info["pg_class under USE other"] == [("ot",)] and info["catalog after"] == [(db_name,)]
+    checks["over Postgres under USE other, pg_class is other's (ot) and information_schema.tables lists ot as other's, this lake's tables under this lake's name only; with the path reset, this lake's and other's by name"] = \
+        ("other", "ot") in info["catalog under USE other"] and all((c == "other") == (t == "ot") for c, t in info["catalog under USE other"]) \
+        and {c for c, _ in info["catalog under USE other"]} == {"other", db_name} and info["pg_class under USE other"] == [("ot",)] \
+        and sorted(info["catalog after"]) == sorted([(db_name,), ("other",)])
     # What makes, drops or undrops a table, view, routine or sequence isn't carried to an attached lake: under USE other each
     # was refused with other words ("no table other.public.ot", a name check), and DROP TABLE IF EXISTS ot did nothing,
     # saying it was done. Each is refused naming the lake (0A000). ADD COLUMN, a table's own change, found no table: it is

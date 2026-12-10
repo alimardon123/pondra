@@ -179,9 +179,11 @@ The same on local disk and on object storage:
 - **Retention:** replaced files and consumed log objects are deleted after `--retain-secs`.
   Objects no commit ever referenced are deleted after a day.
 - **The run log** (`pondra.runs`, ADR-027) is a keyed table of the lake's own, `pondra$runs`
-  (a `$` in the name keeps it out of listings): a row per procedure call, keyed by run id,
+  (a `$` in the name keeps it out of listings): a row per run (a procedure call, a task's
+  tick, a view's filling), keyed by run id,
   written by every node as one producer each; rows go after `PONDRA_RUNS_DAYS` (30) by its
-  `started` column's TTL. It is made the first time a node has a line for it.
+  `started` column's TTL. It is made the first time a node has a line for it. Its columns grow
+  at the end, once, as a newer build first writes to it.
 - **Skipping data:**
   - every append-table file's column ranges (its first 32 columns), kept in the catalog or its
     manifest: a query skips whole manifests, then files, before opening any Parquet footer;
