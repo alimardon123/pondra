@@ -347,6 +347,7 @@ pub(crate) fn sent(d: &Ddl) -> Result<()> {
     match d {
         Ddl::Backup(t) => ensure!(!t.fresh && !t.restore, crate::codes::coded("42501", "a backup's first run or a restore is led for its new place by the statement that asked (BACKUP DATABASE, RESTORE), never sent to a node")),
         Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => sent(then)?, // (what they wrap is applied as it is: ddl.rs)
+        Ddl::Staged { step: crate::ddl::Step::Make(then), .. } => sent(then)?,
         _ => {}
     }
     Ok(())
