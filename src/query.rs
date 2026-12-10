@@ -1464,13 +1464,14 @@ pub const LIGHT_BYTES: usize = 8 << 20;
 /// bytes, which are its compressed ones) and `LIGHT_ROWS` and `LIGHT_BYTES` at most in all, and it has nothing whose work
 /// they don't bound: a join, a recursive query, rows a table function makes
 /// (`range`, `generate_series`) or an unnest, a function of the lake's own (Python's or a Flight server's, which run apart,
-/// `AsyncFuncExec`; an extension's, `extension::own`). A function made in SQL is SQL in the query by now (`expander`).
+/// `AsyncFuncExec`; an extension's, `OwnCode`). A function made in SQL is SQL in the query by now (`expander`).
 pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     use datafusion::common::stats::Precision;
-    fn walk(p: &Arc<dyn ExecutionPlan>, read: &mut (usize, usize)) -> bool {
+    let own = crate::registry::get().find::<OwnCode>();
+    fn walk(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>, read: &mut (usize, usize)) -> bool {
         let name = p.name();
         let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
-        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || calls_own(p) {
+        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || own.is_some_and(|own| own.called(p)) {
             return false;
         }
         let children = p.children();
@@ -1484,23 +1485,42 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
                 _ => false, // (estimated, or not known: files, a table another engine counts, a stream, a remote part)
             };
         }
-        children.into_iter().all(|c| walk(c, read))
+        children.into_iter().all(|c| walk(c, own, read))
     }
-    walk(plan, &mut (0, 0))
+    walk(plan, own, &mut (0, 0))
 }
 
-/// Does `p` call a function of an extension's (`extension::own`), in its expressions or as one of its aggregates?
-fn calls_own(p: &Arc<dyn ExecutionPlan>) -> bool {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::physical_expr::ScalarFunctionExpr;
-    let mut own = false;
-    let _ = p.apply_expressions(&mut |e| {
-        e.apply(|e| {
-            own |= e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| crate::extension::own(f.fun()));
-            Ok(if own { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })
-    });
-    own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| crate::extension::own_aggregate(f.fun())))
+/// The functions that run code of their own, whatever the rows (an extension's: the extension host's parts), as the
+/// extensions that have them know them: a plan that calls one is never light (`light`).
+#[derive(Default)]
+pub struct OwnCode {
+    scalar: Vec<fn(&datafusion::logical_expr::ScalarUDF) -> bool>,
+    aggregate: Vec<fn(&datafusion::logical_expr::AggregateUDF) -> bool>,
+}
+
+impl crate::registry::Section for OwnCode {
+    const NAME: &'static str = "own code";
+}
+
+impl OwnCode {
+    pub fn add(&mut self, scalar: fn(&datafusion::logical_expr::ScalarUDF) -> bool, aggregate: fn(&datafusion::logical_expr::AggregateUDF) -> bool) {
+        self.scalar.push(scalar);
+        self.aggregate.push(aggregate);
+    }
+
+    /// Does `p` call one, in its expressions or as one of its aggregates?
+    fn called(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::physical_expr::ScalarFunctionExpr;
+        let mut own = false;
+        let _ = p.apply_expressions(&mut |e| {
+            e.apply(|e| {
+                own |= e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| self.scalar.iter().any(|is| is(f.fun())));
+                Ok(if own { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            })
+        });
+        own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| self.aggregate.iter().any(|is| is(f.fun()))))
+    }
 }
 
 /// `collect`'s loop. `send`: the answer may go to its door in pieces, as its door takes them (`collect_or_send`).

@@ -971,29 +971,6 @@ pub(crate) fn calling<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Is `f` one of an extension's functions (`call::Call`)? A plan that calls one is not light (`query::light`): the work of a
-/// call is its part's, which no row count bounds.
-pub fn own(f: &datafusion::logical_expr::ScalarUDF) -> bool {
-    #[cfg(feature = "wasm-host")]
-    return f.inner().is::<call::Call>();
-    #[cfg(not(feature = "wasm-host"))]
-    {
-        let _ = f;
-        false
-    }
-}
-
-/// Is `f` one of an extension's aggregates (`call::fold::Folded`)? As `own`.
-pub fn own_aggregate(f: &datafusion::logical_expr::AggregateUDF) -> bool {
-    #[cfg(feature = "wasm-host")]
-    return f.inner().is::<call::fold::Folded>();
-    #[cfg(not(feature = "wasm-host"))]
-    {
-        let _ = f;
-        false
-    }
-}
-
 /// How many extension calls a node runs at once: one a core.
 #[cfg(feature = "wasm-host")]
 static CALLS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::cores().max(1));
@@ -1656,6 +1633,8 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         {
             r.section_mut::<crate::statements::Installs>().set(asked::ask, keep_object, asked::claims);
             r.section_mut::<crate::ext_names::FormatHost>().loads(|lake, ctx, format| Box::pin(call::formats_into(lake, ctx, format)));
+            // (a call's work is its part's, which no row count bounds: a plan that makes one is never light)
+            r.section_mut::<crate::query::OwnCode>().add(|f| f.inner().is::<call::Call>(), |f| f.inner().is::<call::fold::Folded>());
         }
     },
 };
