@@ -436,6 +436,7 @@ pub enum Ddl {
     Shares(crate::shares::Change), // CREATE SHARE and RECIPIENT, GRANT SELECT ON SHARE (ADR-046: `shares.rs`)
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
+    Staged { name: String, job: String, step: Step }, // CREATE OR REPLACE MATERIALIZED VIEW in steps: the new one made under `sys::next(name, job)`, then swapped in (`write::ddl_listed`)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
     SuspendView { name: String, suspended: bool },            // ALTER MATERIALIZED VIEW v SUSPEND | RESUME: one that runs its query again holds still (M17)
     KeepView { name: String, set: Vec<(String, String)>, reset: Vec<String> }, // ALTER MATERIALIZED VIEW v SET (lateness = '…') | RESET (idle): how it's kept (M5)
@@ -448,6 +449,16 @@ pub enum Ddl {
     Index(crate::index::Change),                             // CREATE, ALTER, DROP INDEX (`index.rs`)
     Type(crate::types::Change),                              // CREATE TYPE … AS ENUM, ALTER TYPE, DROP TYPE (`types.rs`)
     Constraint { table: String, change: crate::constraints::Change }, // ALTER TABLE … ADD | DROP CONSTRAINT (`constraints.rs`)
+}
+
+/// One step of a staged replace (`Ddl::Staged`, audit 12-10 M1): `Make` holds the statement's `Ddl::Replacing` as sent; `Swap` takes
+/// the staged view's place in one commit; `Drop` lets the staged view go.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Make(Box<Ddl>),
+    Swap,
+    Drop,
 }
 
 /// What `ALTER TABLE` does to a column: rename it, drop it, or widen its type (a SQL type).
@@ -514,6 +525,8 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
         Ddl::CreateRoutine { name, routine, .. } => (if routine.kind == crate::expander::Kind::Procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, name),
         Ddl::DropRoutine { name, .. } => ("DROP FUNCTION", name), // (or a procedure: the text says which, the name is the same)
         Ddl::Sequence(crate::seq::Change::Create { name, .. }) => ("CREATE SEQUENCE", name),
+        Ddl::Staged { step: Step::Make(then), .. } => return in_another(lake, then),
+        Ddl::Staged { name, .. } => ("CREATE OR REPLACE MATERIALIZED VIEW", name),
         Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => return in_another(lake, then),
         _ => return None,
     };
@@ -567,6 +580,17 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::DropRoutine { name, if_exists } => Ddl::DropRoutine { name: here(name), if_exists },
         Ddl::Unless { name, kind, then } => Ddl::Unless { name: here(name), kind, then },
         Ddl::Replacing { name, then } => Ddl::Replacing { name: here(name), then },
+        Ddl::Staged { name, job, step } => Ddl::Staged {
+            name: here(name),
+            job,
+            step: match step {
+                Step::Make(d) => Step::Make(Box::new(match *d {
+                    Ddl::Replacing { name: asked, then } => Ddl::Replacing { name: here(asked), then }, // (the statement's name, as the staged step's check reads it)
+                    d => d,
+                })),
+                step => step,
+            },
+        },
         Ddl::DetachView { name } => Ddl::DetachView { name: here(name) },
         Ddl::SuspendView { name, suspended } => Ddl::SuspendView { name: here(name), suspended },
         Ddl::KeepView { name, set, reset } => Ddl::KeepView { name: here(name), set, reset },
@@ -594,22 +618,15 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 Ddl::CreateMaterialized { options, .. } => crate::about::taken(options)?,
                 _ => vec![],
             };
-            if let Ddl::CreateMaterialized { sql, options, text, .. } = &*then {
-                if let Some(kept) = reordered_in_place(lake, &here, sql, options, text.clone(), &said).await? {
-                    crate::about::said_on(lake, &here, said).await?;
-                    return Ok(kept); // (only its columns' order changes: its rows stay)
-                }
+            if let Some(kept) = reorder_only(lake, &here, &then, &said).await? {
+                return Ok(kept); // (only its columns' order changes: its rows stay)
             }
             if let Some(before) = lake.cat.get::<StoredView>(&query_key(&here)).await?.filter(|v| !v.external) {
                 return view_to_materialized(lake, &here, before, then, said, by).await;
             }
             let mut before = None; // (what the replace takes away, put back if anything after its drop fails: 12-09 audit H1)
             if is_materialized(lake, &here).await? {
-                if let Ddl::CreateMaterialized { sql, options, .. } = &*then {
-                    // (it couldn't be made once the view it replaces is gone: refused before anything is dropped; 12-09 audit H1)
-                    ensure!(!reads(lake, sql, &here), "{here} can't be made again from a query that reads it: the view it replaces goes first");
-                    crate::explain_view::plans(lake, &here, sql, options, &said, &by.scope).await?; // (a query that can't be kept, or an inline setting it can't take, is refused while the view it would replace stands)
-                }
+                replace_checks(lake, &here, &then, &said, by).await?;
                 before = Before::of(lake, &here).await?;
                 drop_view(lake, &here, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
             }
@@ -637,6 +654,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 }
             }
         }
+        Ddl::Staged { name, job, step } => staged(lake, &name, &job, step, by).await,
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
         Ddl::SuspendView { name, suspended } => crate::rerun::suspend(lake, &new_name(lake, &name).await?, suspended).await,
         Ddl::KeepView { name, set, reset } => crate::views::keep(lake, &new_name(lake, &name).await?, &set, &reset).await,
@@ -699,6 +717,10 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 with.extend(kind.map(|k| (k.to_string(), r.clone())));
             }
             for v in &views {
+                if crate::sys::staged_view(v) { // (a staged view is not kept: UNDROP would make it under a name `new_name` refuses)
+                    drop_view(lake, v, true, Removal::Replaced).await?;
+                    continue;
+                }
                 match drop_view(lake, v, true, Removal::Schema).await? {
                     (_, Some(kind)) => with.push((kind.to_string(), v.clone())),
                     (out, None) if out["dropped"] == true => lost.push(j!({"kind": "view", "name": v, "why": "a topic's view isn't kept (its offsets would start over): make it again from its topic"})),
@@ -740,51 +762,9 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             ensure!(replace || !taken, "{name} already exists (CREATE OR REPLACE EXTERNAL TABLE, or IF NOT EXISTS)");
             create_view(lake, &name, sql, replace, true, None, None, vec![], &by.scope).await
         }
-        Ddl::CreateMaterialized { name, sql, mut options, text } => {
+        Ddl::CreateMaterialized { name, sql, options, text } => {
             let name = new_name(lake, &name).await?;
-            let (facts, said) = crate::about::said_apart(&mut options)?; // (ALTER VIEW's facts in its list, `facts.rs`; what its outputs say inline, V5)
-            if let Some(v) = lake.cat.get::<StoredView>(&query_key(&name)).await? {
-                return Err(match v.external {
-                    true => external_table_taken(&name),
-                    false => crate::codes::coded("42P07", format!("{name} is a view: CREATE OR REPLACE MATERIALIZED VIEW {name} replaces it")),
-                });
-            }
-            if let Some(topic) = crate::views::topic(&sql) {
-                feed_made(lake, &name, &sql, &topic, &options).await?; // (a topic's records, as they arrive)
-                crate::views::forget(lake);
-                let made = match crate::facts::materialized(lake, &name, facts).await {
-                    Ok(()) => crate::about::said_on(lake, &name, said).await,
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = made {
-                    drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
-                    return Err(e);
-                }
-                return Ok(j!({"view": name, "feed": true}));
-            }
-            crate::views::followable(&sql)?;
-            crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key, as a view's: ADR-065 §3)
-            crate::views::create(lake, &name, &sql, crate::views::options(&options)?, &by.scope).await?;
-            let unwritten = match text {
-                Some(text) => !written_as(lake, &name, &text, &sql, &by.scope).await? && crate::authored::commented(&text), // (its query as written, comments kept: `authored.rs`)
-                None => false,
-            };
-            crate::views::forget(lake); // (the sequencer holds flushes to it from its next commit)
-            let made = match crate::facts::materialized(lake, &name, facts).await {
-                Ok(()) => crate::about::said_on(lake, &name, said).await, // (what its outputs say inline: V5)
-                Err(e) => Err(e),
-            };
-            if let Err(e) = made {
-                drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
-                return Err(e);
-            }
-            let mut out = j!({"view": name, "materialized": true});
-            if let Some(n) = lake.cat.get::<TableMeta>(&table_key(&name)).await?.and_then(|m| crate::outside::left_out(&name, &m)) {
-                out["notice"] = n.into();
-            } else if unwritten {
-                out["notice"] = crate::authored::UNKEPT.into();
-            }
-            Ok(out)
+            materialized(lake, &name, sql, options, text, by).await
         }
         Ddl::DropView { name, if_exists } => Ok(drop_view(lake, &name, if_exists, Removal::User).await?.0),
         Ddl::Attach { name, dir, read_only, endpoint } => {
@@ -1369,6 +1349,7 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
         // EXISTS a materialized view only: one there already was filled when it was made, and a
         // routine there already may differ from the one asked for)
         Ddl::Replacing { then, .. } => return Box::pin(settle(lake, then)).await,
+        Ddl::Staged { .. } => return Ok(()), // (nothing to wait for here: a staged replace's fill is waited for between its steps, `staged_filled`)
         Ddl::Unless { then, .. } if matches!(**then, Ddl::CreateMaterialized { .. }) => return Box::pin(settle(lake, then)).await,
         _ => {}
     }
@@ -4289,10 +4270,7 @@ async fn view_dropping(lake: &Lake, name: &str, removal: Removal) -> Result<Opti
     let kept = crate::views::kept_table(name, &view); // (what it keeps once, if it keeps anything)
     // (what follows it by name would be left without rows: a flow is dropped from its end. A schema's DROP takes its
     // plain views with it, and a replace leaves them, as they did: only a user's DROP refuses for a plain view)
-    let mut followers = view_followers(lake, name, shown, kept.as_deref()).await?;
-    followers.retain(|r| removal == Removal::User || !r.starts_with("view "));
-    let cascade = (removal == Removal::User).then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
-    ensure!(followers.is_empty(), still_used(shown, "followed", &followers, cascade));
+    followers_refuse(lake, name, &view, shown, removal).await?;
     let job = crate::views::job_id(name, &view);
     let producers = crate::views::producers(job);
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
@@ -4321,7 +4299,7 @@ async fn view_dropping(lake: &Lake, name: &str, removal: Removal) -> Result<Opti
 /// `DROP VIEW` or `DROP MATERIALIZED VIEW`: a stored view, or a live one with its tables and state
 /// (and out of the shares that hand them out). Unless `Replaced`, its definition is kept to be undropped, and the kind it is
 /// kept as comes back with what it answers. A topic's view isn't kept: its offsets start over when it is made again.
-async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -> Result<(Value, Option<&'static str>)> {
+pub(crate) async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -> Result<(Value, Option<&'static str>)> {
     let keep = removal != Removal::Replaced;
     if let Some(v) = lake.cat.get::<StoredView>(&query_key(name)).await? {
         if removal == Removal::User {
@@ -4339,6 +4317,209 @@ async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -
     };
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
     Ok(d.dropped(lake).await)
+}
+
+/// A materialized view made under `name` (a name `new_name` gives, or a staged replace's `sys::next`), as `CREATE MATERIALIZED VIEW`
+/// makes it: its query and options, its key facts and its inline say (`about::said_apart`), and what its statement says of its query.
+async fn materialized(lake: &Lake, name: &str, sql: String, mut options: std::collections::BTreeMap<String, String>, text: Option<String>, by: &crate::auth::Principal) -> Result<Value> {
+    let (facts, said) = crate::about::said_apart(&mut options)?; // (ALTER VIEW's facts in its list, `facts.rs`; what its outputs say inline, V5)
+    if let Some(v) = lake.cat.get::<StoredView>(&query_key(&name)).await? {
+        return Err(match v.external {
+            true => external_table_taken(&name),
+            false => crate::codes::coded("42P07", format!("{name} is a view: CREATE OR REPLACE MATERIALIZED VIEW {name} replaces it")),
+        });
+    }
+    if let Some(topic) = crate::views::topic(&sql) {
+        feed_made(lake, &name, &sql, &topic, &options).await?; // (a topic's records, as they arrive)
+        crate::views::forget(lake);
+        let made = match crate::facts::materialized(lake, &name, facts).await {
+            Ok(()) => crate::about::said_on(lake, &name, said).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
+            drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
+            return Err(e);
+        }
+        return Ok(j!({"view": name, "feed": true}));
+    }
+    crate::views::followable(&sql)?;
+    crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key, as a view's: ADR-065 §3)
+    crate::views::create(lake, &name, &sql, crate::views::options(&options)?, &by.scope).await?;
+    let unwritten = match text {
+        Some(text) => !written_as(lake, &name, &text, &sql, &by.scope).await? && crate::authored::commented(&text), // (its query as written, comments kept: `authored.rs`)
+        None => false,
+    };
+    crate::views::forget(lake); // (the sequencer holds flushes to it from its next commit)
+    let made = match crate::facts::materialized(lake, &name, facts).await {
+        Ok(()) => crate::about::said_on(lake, &name, said).await, // (what its outputs say inline: V5)
+        Err(e) => Err(e),
+    };
+    if let Err(e) = made {
+        drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
+        return Err(e);
+    }
+    let mut out = j!({"view": name, "materialized": true});
+    if let Some(n) = lake.cat.get::<TableMeta>(&table_key(&name)).await?.and_then(|m| crate::outside::left_out(&name, &m)) {
+        out["notice"] = n.into();
+    } else if unwritten {
+        out["notice"] = crate::authored::UNKEPT.into();
+    }
+    Ok(out)
+}
+
+/// The refusal of a replace whose new query reads the view it replaces: that one goes first, as the new one is made from its query.
+fn self_read(here: &str) -> String { format!("{here} can't be made again from a query that reads it: the view it replaces goes first") }
+
+/// The checks a replace of materialized view `here` makes while `here` still stands, in the order `Replacing`'s arm and a staged
+/// replace's `Make` make them: the new query may not read `here`, and it must be keepable under its options and inline settings
+/// (`explain_view::plans`). Refused before anything is dropped or made.
+async fn replace_checks(lake: &Lake, here: &str, then: &Ddl, said: &[crate::about::Change], by: &crate::auth::Principal) -> Result<()> {
+    if let Ddl::CreateMaterialized { sql, options, .. } = then {
+        // (it couldn't be made once the view it replaces is gone: refused before anything is dropped; 12-09 audit H1)
+        ensure!(!reads(lake, sql, here), self_read(here));
+        crate::explain_view::plans(lake, here, sql, options, said, &by.scope).await?; // (a query that can't be kept, or an inline setting it can't take, is refused while the view it would replace stands)
+    }
+    Ok(())
+}
+
+/// A replace that changes only the order of `here`'s columns (`reordered_in_place`), answered as it is, with what the statement says
+/// inline put on `here`. None: the replace goes on.
+async fn reorder_only(lake: &Lake, here: &str, then: &Ddl, said: &[crate::about::Change]) -> Result<Option<Value>> {
+    let Ddl::CreateMaterialized { sql, options, text, .. } = then else { return Ok(None) };
+    let Some(kept) = reordered_in_place(lake, here, sql, options, text.clone(), said).await? else { return Ok(None) };
+    crate::about::said_on(lake, here, said.to_vec()).await?;
+    Ok(Some(kept))
+}
+
+/// What follows materialized view `entry` (`shown`, its name) and so refuses its drop (`view_dropping`, and a staged replace before it
+/// makes anything, `make_staged`): a materialized view or a task reading it or its kept table, and for a user's DROP a plain view too.
+/// Refused (2BP01) while one does.
+async fn followers_refuse(lake: &Lake, entry: &str, view: &crate::views::View, shown: &str, removal: Removal) -> Result<()> {
+    let kept = crate::views::kept_table(entry, view); // (what it keeps once, if it keeps anything)
+    let mut followers = view_followers(lake, entry, shown, kept.as_deref()).await?;
+    followers.retain(|r| removal == Removal::User || !r.starts_with("view "));
+    let cascade = (removal == Removal::User).then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
+    ensure!(followers.is_empty(), still_used(shown, "followed", &followers, cascade));
+    Ok(())
+}
+
+/// A staged replace's step (`Ddl::Staged`, audit 12-10 M1): `Make` makes the statement's new view under `sys::next(here, job)` while
+/// `here` stands and answers; `Swap` takes its place in one commit; `Drop` lets the staged view go. The fill is waited for between two
+/// steps, outside the lake's lock (`staged_filled`), so no step waits under it.
+async fn staged(lake: &Lake, name: &str, job: &str, step: Step, by: &crate::auth::Principal) -> Result<Value> {
+    let here = new_name(lake, name).await?;
+    let staged = crate::sys::next(&here, job);
+    match step {
+        Step::Make(d) => {
+            ensure!(matches!(&*d, Ddl::Replacing { name: asked, then } if asked.as_str() == name && matches!(**then, Ddl::CreateMaterialized { .. })),
+                "{name}: a staged step makes a CREATE OR REPLACE MATERIALIZED VIEW, as the statement sends it");
+            make_staged(lake, &here, &staged, *d, by).await
+        }
+        Step::Swap => {
+            ensure!(materialized_entry(lake, &staged).await?.is_some(), "{here}: its new view is gone (its statement failed or expired): run the statement again");
+            swap_in(lake, &here, &staged).await
+        }
+        Step::Drop => {
+            let there = materialized_entry(lake, &staged).await?.is_some();
+            if there {
+                drop_view(lake, &staged, true, Removal::Replaced).await?; // (never kept for UNDROP)
+            }
+            Ok(j!({"view": here, "dropped": there.then_some(staged)}))
+        }
+    }
+}
+
+/// `Make`, step 1 of a staged replace: `d` (the statement's `Ddl::Replacing`, as sent) is made under `staged` while `here` stands and
+/// answers. Its checks run first, in the order a replace runs them, before anything is made (`reorder_only`, `replace_checks`, the
+/// followers); a failure after that drops only `staged`. Answers the made view with `staged` set. A replace that only moves columns, or
+/// one the staged way doesn't fit (`staged_fits`), is answered as a replace answers today, with no `staged` key.
+async fn make_staged(lake: &Lake, here: &str, staged: &str, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
+    // (a retry of a statement whose swap went through: `here`'s table keeps the staged name's folder, as the swap moves it)
+    if lake.cat.get::<TableMeta>(&table_key(here)).await?.is_some_and(|m| m.folder(here) == staged) {
+        return Ok(j!({"view": here, "materialized": true}));
+    }
+    if !staged_fits(lake, here, &d).await? {
+        return Box::pin(apply(lake, d, by)).await; // (today's path, unchanged)
+    }
+    let Ddl::Replacing { mut then, .. } = d else { bail!("{here}: a staged step makes a CREATE OR REPLACE MATERIALIZED VIEW") };
+    let said = match &mut *then { // (what the outputs say inline, taken as `Replacing`'s arm takes it: V5)
+        Ddl::CreateMaterialized { options, .. } => crate::about::taken(options)?,
+        _ => vec![],
+    };
+    if let Some(kept) = reorder_only(lake, here, &then, &said).await? {
+        return Ok(kept);
+    }
+    replace_checks(lake, here, &then, &said, by).await?;
+    let (entry, view) = materialized_entry(lake, here).await?.with_context(|| format!("no view {here} to replace"))?;
+    followers_refuse(lake, &entry, &view, here, Removal::Replaced).await?;
+    if materialized_entry(lake, staged).await?.is_some() {
+        drop_view(lake, staged, true, Removal::Replaced).await?; // (this job's earlier try, not swapped: let go)
+    }
+    // (what `here` meant is read here, and put on the staged view before the swap. A label set on `here` while the staged view fills
+    // is not carried: the swap leaves `here`'s inline settings as the statement that made them left them)
+    let meant = crate::about::before_replace(lake, here).await?;
+    let Ddl::CreateMaterialized { sql, options, text, .. } = *then else { bail!("{here}: a staged step makes a CREATE OR REPLACE MATERIALIZED VIEW") };
+    let made = async {
+        let made = materialized(lake, staged, sql, options, text, by).await?;
+        // (a new query that reads `here` through a view, a plain one over it or a view over that: refused, as a self-read is)
+        let through = readers_through(lake, here).await?;
+        ensure!(!through.contains(&format!("v/{staged}")) && !through.contains(&format!("v/{}", crate::once::open(staged))), self_read(here));
+        if let Some(meant) = meant {
+            crate::about::carry(lake, staged, meant).await?;
+        }
+        crate::about::said_on(lake, staged, said).await?;
+        Ok::<Value, anyhow::Error>(made)
+    }
+    .await;
+    match made {
+        Ok(mut made) => {
+            made["staged"] = staged.into();
+            Ok(made)
+        }
+        Err(e) => {
+            let _ = drop_view(lake, staged, true, Removal::Replaced).await; // (nothing kept: the first error answers)
+            Err(e)
+        }
+    }
+}
+
+/// Whether a staged replace fits (`make_staged`): `here` is a materialized view with an entry, not a topic's (`feed_of`), and the new
+/// query isn't a topic's; no table of `here` publishes copies, and the new view wouldn't (`store::default_publish`: a staged table would
+/// publish under its `$next-` name and keep publishing from that folder after the swap); and the lake's format has reached `JOB_IDS`
+/// and `NAMED`, which `renaming` requires. Otherwise the replace stays on today's path (drop, then make): a plain view made materialized
+/// (`view_to_materialized`, which handles its questions, hidden columns and `made_from`), a topic's view, a view that publishes.
+async fn staged_fits(lake: &Lake, here: &str, d: &Ddl) -> Result<bool> {
+    let Ddl::Replacing { then, .. } = d else { return Ok(false) };
+    let Ddl::CreateMaterialized { sql, .. } = &**then else { return Ok(false) };
+    let Some((entry, view)) = materialized_entry(lake, here).await? else { return Ok(false) };
+    if feed_of(lake, here).await?.is_some() || crate::views::topic(sql).is_some() || !crate::store::default_publish().is_empty() {
+        return Ok(false);
+    }
+    for table in view_tables(&entry, &view) {
+        if lake.cat.get::<TableMeta>(&table_key(&table)).await?.is_some_and(|m| !m.publish.is_empty()) {
+            return Ok(false);
+        }
+    }
+    // (`reached_now`, not `reached`: this runs under the lake's lock, where a wait for a leader to look is not taken)
+    Ok(crate::format::reached_now(lake, crate::format::JOB_IDS).await? && crate::format::reached_now(lake, crate::format::NAMED).await?)
+}
+
+/// Every reader key reached from `name` through the views that read it, plain or materialized, at any depth (`reader_keys`, followed
+/// from each `q/` and `v/` key to that view's readers): what a new view over `name` would read through them. Each view is asked once,
+/// so a loop ends.
+pub(crate) async fn readers_through(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
+    let (mut keys, mut asked, mut stack) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), vec![name.to_string()]);
+    while let Some(n) = stack.pop() {
+        for key in reader_keys(lake, &n).await? {
+            if let Some(view) = key.strip_prefix("q/").or_else(|| key.strip_prefix("v/")) {
+                if asked.insert(view.to_string()) {
+                    stack.push(view.to_string());
+                }
+            }
+            keys.insert(key);
+        }
+    }
+    Ok(keys)
 }
 
 /// Materialized view `staged` takes `here`'s place in one commit (audit 12-10 M1, the swap that a replace makes once its new view

@@ -2167,7 +2167,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
     for (key, raw) in entries {
         let name = &key[2..];
         // (a staged table is read only where the SQL names it quoted: its constraint checks, `constraints::held` and `kept`)
-        let staged = crate::sys::staged_for(name).is_some() && match &mentioned {
+        let staged = crate::sys::staged_any(name) && match &mentioned {
             Some(_) => quoted.contains(name),
             None => text.contains(&format!("\"{name}\"")),
         };

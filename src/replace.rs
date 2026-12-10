@@ -11,7 +11,7 @@
 //!   reads the old rows as `t`;
 //! - a staged table a node left behind is let go once older than `PONDRA_STAGED_SECS` (`drop_stale_staged`).
 
-use crate::ddl::{drop_table, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, StoredView};
+use crate::ddl::{drop_table, drop_view, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, Removal, StoredView};
 use crate::store::{table_key, Lake, TableMeta};
 use crate::write::{create_spec, made_by_job, undo_made, Stmt};
 use anyhow::{ensure, Result};
@@ -446,7 +446,11 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
         .map(|(key, _)| key[2..].to_string())
         .collect();
     for name in &stale {
-        drop_table(lake, name, true, true, None, &[]).await?;
+        if crate::sys::staged_view(name) {
+            drop_view(lake, name, true, Removal::Replaced).await?; // (a staged view: its entries and tables, as a replace's drop takes them)
+        } else {
+            drop_table(lake, name, true, true, None, &[]).await?;
+        }
     }
     tables.retain(|(key, _)| !stale.iter().any(|name| name.as_str() == &key[2..]));
     Ok(())
