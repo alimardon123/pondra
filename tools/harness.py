@@ -1189,9 +1189,11 @@ def _unchunk(rfile):
         rfile.readline()  # (the line that ends each chunk)
 
 
-def _forwarding_proxy(port, target, seen):
+def _forwarding_proxy(port, target, seen, refuse=None):
     """A proxy to `target` (moto) that passes each request on as it came. `seen` gets (method, path, access
-    key) for every one: the key it was signed with, so a test sees which key read or wrote a file."""
+    key) for every one: the key it was signed with, so a test sees which key read or wrote a file.
+    `refuse(method, path)`, if given, says which requests go unanswered: their connection is closed with no
+    answer, as a server that went away closes it."""
     import http.server, re, urllib.parse
     hop = {"connection", "keep-alive", "transfer-encoding", "expect", "content-length", "host"}  # (http.client sets the last two)
 
@@ -1207,6 +1209,8 @@ def _forwarding_proxy(port, target, seen):
                 body = self.rfile.read(int(self.headers.get("content-length", 0)))
             signed = re.search(r"Credential=([^/,]+)/", self.headers.get("authorization", ""))
             seen.append((self.command, urllib.parse.urlsplit(self.path).path, signed.group(1) if signed else None))
+            if refuse and refuse(self.command, urllib.parse.urlsplit(self.path).path):
+                return  # (no answer: the connection closes, as a server that went away closes it)
             conn = http.client.HTTPConnection("127.0.0.1", target, timeout=120)
             conn.request(self.command, self.path, body=body, headers={k: v for k, v in self.headers.items() if k.lower() not in hop})
             up = conn.getresponse()
@@ -16652,6 +16656,7 @@ def served():
     """A lake's store served by the node that holds it (ADR-072 §8, invariant 299): `pondra://host:port`
     opens the store through that node's door, and `--serve-store` makes the holder, which leads the lake.
     Followers never claim a term; one whose holder stops waits for it and answers again once it is back;
+    one whose holder goes away as it opens the lake waits for it too;
     a follower killed and started again reads every row; a lake in memory started again shows none of its
     old rows. Refused by name: a superuser's token at the door, a node without --serve-store, a reader
     holder, a folder of lakes, a second holder, a pondra:// node with no admin token."""
@@ -16659,6 +16664,7 @@ def served():
     H = {"Authorization": f"Bearer {T}"}
     P = A.port
     pa, pb, pc, pd, pe, pm, px = P, P + 1, P + 2, P + 3, P + 4, P + 5, P + 6
+    pf, pfx = P + 7, P + 8  # (a follower whose holder goes away as it opens, and the proxy in front of the holder's door it opens through)
     checks, info = {}, {}
 
     def mk():  # (a folder of its own, removed when the run exits)
@@ -16762,6 +16768,27 @@ def served():
     C_node = box[0] if box and isinstance(box[0], Node) else C_node
     sqlt(pb, "INSERT INTO t VALUES (2000, 'b')")
     checks["a write on a follower after that goes through the holder: 2,001 on every node"] = all(until(lambda p=p: count(p), 2001, 20) == 2001 for p in (pa, pb, pc))
+    # A follower whose holder goes away as it opens the lake (its door answers the follower's join, then nothing: the holder
+    # stopping, or starting again) waits for it, as its start does, and opens the lake once it answers again.
+    away = {"on": False, "back": False}
+
+    def refuse(method, path):  # (from the follower's first look for a move's mark, part of its lake's opening, until `back`)
+        away["on"] = away["on"] or (path == "/cluster/store/_moving" and not away["back"])
+        return away["on"] and not away["back"]
+    door = _forwarding_proxy(pfx, pa, [], refuse)
+    F = Node(f"pondra://127.0.0.1:{pfx}", pf, admin_token=T, env={"PONDRA_CACHE_DIR": mk()})
+    box_f = start_later(F)
+    went = until(lambda: away["on"], True, 60)
+    time.sleep(4)
+    checks["a follower whose holder goes away as it opens the lake waits for it (alive, saying so), and doesn't start on its own"] = \
+        went is True and F.p is not None and F.alive() and f"waiting for pondra://127.0.0.1:{pfx} to answer" in open(F.log).read() and not box_f
+    away["back"] = True
+    checks["...and opens the lake once its holder answers again, and reads every row (2,001)"] = \
+        until(lambda: bool(box_f), True, 60) and isinstance(box_f[0], Node) and until(lambda: count(pf), 2001, 30) == 2001
+    info["follower whose holder went away"] = open(F.log).read()[-600:]
+    F.kill()
+    door.shutdown()
+    door.server_close()  # (its port is free for the next mode's)
     # A lake in memory: its holder stops, and a new one (a new, empty lake) starts on the same address.
     M = Node(":memory:", pm, admin_token=T, serve_store=True).start()
     E = Node(f"pondra://127.0.0.1:{pm}", pe, admin_token=T, env={"PONDRA_CACHE_DIR": mk()}).start()
