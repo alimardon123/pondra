@@ -1991,8 +1991,10 @@ mod tests {
                     ("_deleted", Arc::new(BooleanArray::from(vec![false, false])) as ArrayRef),
                 ])
                 .unwrap();
-                let w = crate::writer::Writer::open(&app, Some(node.clone()), "ft", crate::rules::How::Load, crate::writer::Ask::Load { deletes: true }).await.unwrap();
-                w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap().ack.await.unwrap();
+                let w = crate::writer::Writer::open(&app, Some(node.clone()), "ft", crate::rules::How::Load, crate::writer::Ask::Load { deletes: true })
+                    .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
+                let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
+                q.ack.await.unwrap();
                 // (the first batch replaces nothing, so nothing asks; each after it replaces both keys)
                 assert_eq!(kept(), seq > 1, "batch {seq}: kept from the second batch on, across the batches after it");
             }
