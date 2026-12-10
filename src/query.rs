@@ -1476,7 +1476,7 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     fn walk(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>, read: &mut (usize, usize)) -> bool {
         let name = p.name();
         let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
-        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || own.is_some_and(|own| own.called(p)) || grows(p) {
+        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || unbounded(p, own) {
             return false;
         }
         let children = p.children();
@@ -1495,17 +1495,20 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     walk(plan, own, &mut (0, 0))
 }
 
-/// Does `p` call a function of `GROWS` in its expressions?
-fn grows(p: &Arc<dyn ExecutionPlan>) -> bool {
+/// Does `p` call a function whose work its scans' counts don't bound: one of `GROWS`, or one of the lake's own code
+/// (`own`'s: in its expressions, as one of its aggregates or as a window function)? Its expressions are walked once, for
+/// both.
+fn unbounded(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>) -> bool {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    let mut grows = false;
+    let scalar = |f: &datafusion::logical_expr::ScalarUDF| GROWS.contains(&f.name()) || own.is_some_and(|own| own.scalar.iter().any(|is| is(f)));
+    let mut found = false;
     let _ = p.apply_expressions(&mut |e| {
         e.apply(|e| {
-            grows |= e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| GROWS.contains(&f.fun().name()));
-            Ok(if grows { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            found |= e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| scalar(f.fun()));
+            Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })
     });
-    grows
+    found || own.is_some_and(|own| own.aggregates(p))
 }
 
 /// The functions that run code of their own, whatever the rows (an extension's: the extension host's parts), as the
@@ -1526,26 +1529,18 @@ impl OwnCode {
         self.aggregate.push(aggregate);
     }
 
-    /// Does `p` call one, in its expressions, as one of its aggregates or as a window function (an aggregate over a window)?
-    fn called(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
-        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    /// Does `p` call an aggregate one, as one of its aggregates or as a window function (an aggregate over a window)? (A
+    /// scalar one: `unbounded`'s walk of its expressions.)
+    fn aggregates(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
         use datafusion::physical_expr::window::{PlainAggregateWindowExpr, SlidingAggregateWindowExpr};
-        use datafusion::physical_expr::ScalarFunctionExpr;
         use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
-        let mut own = false;
-        let _ = p.apply_expressions(&mut |e| {
-            e.apply(|e| {
-                own |= e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| self.scalar.iter().any(|is| is(f.fun())));
-                Ok(if own { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })
-        });
         let aggregate = |f: &datafusion::physical_expr::aggregate::AggregateFunctionExpr| self.aggregate.iter().any(|is| is(f.fun()));
         let windows = p.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr()).or_else(|| p.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
         fn over(w: &Arc<dyn datafusion::physical_expr::window::WindowExpr>) -> Option<&datafusion::physical_expr::aggregate::AggregateFunctionExpr> {
             let w = w.as_any();
             w.downcast_ref::<PlainAggregateWindowExpr>().map(|a| a.get_aggregate_expr()).or_else(|| w.downcast_ref::<SlidingAggregateWindowExpr>().map(|a| a.get_aggregate_expr()))
         }
-        own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| aggregate(&**f)))
+        p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| aggregate(&**f)))
             || windows.is_some_and(|w| w.iter().filter_map(over).any(aggregate))
     }
 }
@@ -3061,7 +3056,7 @@ mod tests {
             let plan = ctx.sql(sql).await?.create_physical_plan().await?;
             let mut found = false;
             plan.apply(|p| {
-                found |= own.called(p);
+                found |= super::unbounded(p, Some(&own));
                 Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
             assert_eq!(found, called, "{sql}");
