@@ -2497,13 +2497,14 @@ mod tests {
 
     #[test]
     fn a_query_naming_the_catalog_reads_it_over_any_request() {
-        // (and information_schema's tables but routines: the SQL door's is the Postgres door's, step 8 D2b)
+        // (and information_schema's tables, routines and parameters too: the SQL door's is the Postgres door's, step 8 D2b and R)
         for sql in ["SELECT tablename FROM pg_catalog.pg_tables", "select relname from PG_CLASS c join pg_namespace n on n.oid = c.relnamespace", "SELECT * FROM pg_catalog . pg_type",
             "SELECT * FROM information_schema.tables", "select count(*) from INFORMATION_SCHEMA.Columns", "SELECT * FROM \"information_schema\".\"views\"",
-            "SELECT * FROM lake.information_schema.schemata", "SELECT * FROM t, (SELECT count(*) AS n FROM information_schema.table_constraints) c"] {
+            "SELECT * FROM lake.information_schema.schemata", "SELECT * FROM t, (SELECT count(*) AS n FROM information_schema.table_constraints) c",
+            "SELECT * FROM information_schema.routines", "SELECT * FROM information_schema.parameters"] {
             assert!(names_catalog(sql), "{sql}");
         }
-        for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'", "SELECT * FROM information_schema.routines",
+        for sql in ["SELECT * FROM orders", "SELECT * FROM pg_tables_backup", "SELECT pg_class FROM t", "SELECT 'pg_catalog'",
             "SELECT * FROM information_schema.df_settings", "SELECT 'information_schema.tables'", "SELECT * FROM \"INFORMATION_SCHEMA\".tables", "SELECT tables FROM information_schema_x.tables"] {
             assert!(!names_catalog(sql), "{sql}");
         }

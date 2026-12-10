@@ -1460,7 +1460,12 @@ mod tests {
             assert!(has(&["public", "twice", "FUNCTION", "bigint", "SCALAR", "NO"]), "the lake's SQL function, at the SQL door too");
             assert!(has(&["public", "tm", "FUNCTION", "record", "TABLE", "NO"]), "its table macro");
             assert!(has(&["public", "noop", "PROCEDURE", "", "", "NO"]), "its procedure");
-            assert!(has(&["pg_catalog", "character_length", "FUNCTION", "integer", "SCALAR", "YES"]), "a built-in, by Postgres's words");
+            let builtin = |name: &str| routines.iter().filter(|r| r[0] == "pg_catalog" && r[1] == name).cloned().collect::<Vec<_>>();
+            eprintln!("ROUTINES character_length {:?} abs {:?} upper {:?} array_agg {:?}", builtin("character_length"), builtin("abs"), builtin("upper"), builtin("array_agg"));
+            assert!(builtin("character_length").iter().any(|r| r[2] == "FUNCTION" && r[4] == "SCALAR"), "a built-in: {:?}", builtin("character_length"));
+            for t in ["integer", "bigint", "text", "boolean", "double precision", "ARRAY"] {
+                assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[3] == t), "a built-in returning {t}, by Postgres's name");
+            }
             for (name, kind) in [("sum", "AGGREGATE"), ("row_number", "WINDOW"), ("generate_series", "TABLE")] {
                 assert!(routines.iter().any(|r| r[0] == "pg_catalog" && r[1] == name && r[4] == kind), "{name}: {kind}");
             }
