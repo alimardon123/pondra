@@ -67,10 +67,12 @@ it, and sqlparser 0.62 parses it with the dialect Pondra uses (`TableFactor::Mat
      (DataFusion's `first_value` and `last_value` take no `FILTER` in a window); an aggregate is the
      same aggregate, its `FILTER` kept, as a window framed to the row or to the match's end.
      `SHOW EMPTY MATCHES`, `OMIT EMPTY MATCHES` and `WITH UNMATCHED ROWS` are filters on what the
-     matcher answered. `RUNNING` and `FINAL` before a measure, which sqlparser doesn't read, are
-     taken in the text first, as `friendly.rs` takes DuckDB's spellings. `PATTERN (…)` is read by Pondra's own
-   parser, from the standard's grammar, taken out of the text the same way: sqlparser 0.62 reads `a {- b -} c`'s `{` as a
-   count, and takes only names in an exclusion and in `PERMUTE`.
+     matcher answered. What sqlparser 0.62 doesn't read is written, from the statement's own tokens, as
+     forms it reads (the fallback dialect's hook `pattern.spelled`, 12-09; until then a text pass): `RUNNING` and
+     `FINAL` before a call as calls, `WITHIN` as the first `DEFINE`, and in `PATTERN (…)` an exclusion of more
+     than a name, or after another part (sqlparser reads `a {- b -} c`'s `{` as a count), as each name excluded and
+     grouped, and `PERMUTE` of more than names as the alternation of its orders. The matcher reads sqlparser's own
+     text of the pattern, in the standard's grammar, and compiles each written form as the form it stands for.
 
 2. **The matcher runs the standard's preference order in linear time where it can.** The pattern
    is compiled to an automaton (bounded repetitions copied out, `PERMUTE` to its alternatives in
