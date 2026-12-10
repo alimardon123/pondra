@@ -2175,6 +2175,121 @@ mod tests {
         .await
     }
 
+    /// G1d: what a run of a view kept by key reads, counted from the lake's records with no file read
+    /// (`rerun::sized`), in the log and in files; a change of most of the table is run whole (`rules_of_change::pick`,
+    /// `rerun::to_run`), unless a WHERE under the view's keys may leave it out of every key (`Change::cut`), and the views
+    /// stay their queries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_runs_change_is_counted_from_the_lakes_records() {
+        use crate::rerun::Work;
+        use crate::rules_of_change::{pick, Change, Pick};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            let views = [("med", "SELECT g, median(v) AS m FROM o GROUP BY g"), ("low", "SELECT g, median(v) AS m FROM o WHERE g = 'c' GROUP BY g")];
+            let tables = vec!["o".to_string()];
+            // (each view equals its query, after the leader's turns at it: a guest runs no loop)
+            let caught_up = |after: &'static str| {
+                let (app, rows) = (app.clone(), &rows);
+                async move {
+                    for (name, query) in views {
+                        let want = rows(format!("SELECT g, m FROM ({query}) ORDER BY g")).await;
+                        let mut got = String::new();
+                        for _ in 0..400 {
+                            app.run_tasks().await.unwrap();
+                            got = rows(format!("SELECT g, m FROM {name} ORDER BY g")).await;
+                            if got == want {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                        assert!(got == want, "{name} after {after}: {got} != {want}");
+                    }
+                    // (and no run of either still going: one `run_tasks` took that starts after the next write would take it in)
+                    for _ in 0..400 {
+                        if !views.iter().any(|(name, _)| crate::rerun::running(&app.lake, name)) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    assert!(!views.iter().any(|(name, _)| crate::rerun::running(&app.lake, name)), "a run still going after {after}");
+                }
+            };
+            // (a view's producer's mark: its last run's `done`)
+            async fn mark(lake: &crate::store::Lake, name: &str) -> u64 {
+                lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(name))).await.unwrap().unwrap()
+            }
+            // (what a run of `name` as of `now` works out from its last run's `done`, and why)
+            async fn ran(lake: &crate::store::Lake, name: &str, done: u64, now: u64) -> (Work, String) {
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                crate::rerun::to_run(lake, name, &v, v.rerun.as_ref().unwrap(), Some(done), now, false, false).await.unwrap().expect("a run")
+            }
+            run("CREATE TABLE o (g VARCHAR, v BIGINT)".into()).await;
+            run("INSERT INTO o VALUES ('a', 1), ('a', 2), ('b', 3), ('c', 4)".into()).await;
+            for (name, query) in views {
+                run(format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.rerun.as_ref().unwrap().full.is_none(), "{name}: kept by key");
+            }
+            caught_up("made").await;
+            let done = mark(&lake, "med").await;
+            // (three rows, all in the log)
+            run("INSERT INTO o VALUES ('a', 5), ('d', 6), ('d', 7)".into()).await;
+            let now = lake.visible();
+            let (moved, c) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
+            assert_eq!((moved, c), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "all in the log");
+            assert_eq!(crate::rerun::sized(&lake, "med", &tables, now, now).await.unwrap(), (false, Change::default()), "nothing moved: nothing counted");
+            let (w, why) = ran(&lake, "med", done, now).await;
+            assert!(matches!(w, Work::Keys(_)), "{why}");
+            assert_eq!(why, pick(&c).1);
+            // (the same three, in files now)
+            app.tier_all(0).await.unwrap();
+            assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "in files now");
+            caught_up("three rows").await;
+            let done = mark(&lake, "med").await;
+            // (thirty rows, most of the table: run whole)
+            let thirty = (0..30).map(|i| format!("('{}', {i})", ["a", "b", "e"][i % 3])).collect::<Vec<_>>().join(", ");
+            run(format!("INSERT INTO o VALUES {thirty}")).await;
+            let now = lake.visible();
+            let (moved, c) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
+            assert!(moved, "{c:?}");
+            assert_eq!((c.wrote, c.took, c.tables), (30, 0, 37), "{c:?}");
+            assert_eq!(pick(&c).0, Pick::Whole, "{}", pick(&c).1);
+            let (w, why) = ran(&lake, "med", done, now).await;
+            assert!(matches!(w, Work::Every), "{why}");
+            assert_eq!(why, pick(&c).1);
+            // (none of the thirty is 'c': they touch no key of `low`, whose WHERE may leave them out of every key)
+            let d = mark(&lake, "low").await;
+            let (_, l) = crate::rerun::sized(&lake, "low", &tables, d, now).await.unwrap();
+            let (w, why) = ran(&lake, "low", d, now).await;
+            assert!(matches!(w, Work::Keys(_)), "{why}");
+            assert_eq!(why, pick(&Change { cut: true, ..l }).1);
+            caught_up("thirty rows").await;
+            for name in ["med", "low"] {
+                run(format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M10a: a materialized view with a key and no SCD type (type 1, the default) keeps each key's newest row of its query:
     /// by `sequence_by` (a late row stays behind), else by the commit that changed it; a key whose newest row `delete_when`
     /// holds for is gone; over a join too. After every write each equals its query ranked so; while rows are only added the
@@ -2523,7 +2638,7 @@ mod tests {
                     _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
                 };
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
-                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false }
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None, replaces: false }
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
@@ -6615,7 +6730,7 @@ mod tests {
             give_checks(&app, "t").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1, 500, -3]))]).unwrap();
-            let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: false };
+            let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: false, for_table: None };
             let send = |batch: RecordBatch, src: crate::log::Src| {
                 let (app, node) = (app.clone(), node.clone());
                 async move {
@@ -6648,7 +6763,7 @@ mod tests {
             give_checks(&app, "u").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1, 500, -3]))]).unwrap();
-            let src = crate::log::Src { producer: "door-2".into(), seq: 1, prev: None, door: false };
+            let src = crate::log::Src { producer: "door-2".into(), seq: 1, prev: None, door: false, for_table: None };
             let w = crate::writer::Writer::open(&app, Some(node.clone()), "u", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false })
                 .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
             let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
@@ -6800,7 +6915,7 @@ mod tests {
             give_checks(&app, "t").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1]))]).unwrap();
-            let src = crate::log::Src { producer: "task-1".into(), seq: 1, prev: None, door: false };
+            let src = crate::log::Src { producer: "task-1".into(), seq: 1, prev: None, door: false, for_table: None };
             let e = match app.log().unwrap().append("t".into(), src, batch).await {
                 Ok(_) => panic!("a row no door shaped is refused"),
                 Err(e) => e,
@@ -6937,7 +7052,7 @@ mod tests {
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
             let orphan = || {
                 let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)]).unwrap();
-                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![], followed: None, replaces: false }
+                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(vec![]), also: vec![], followed: None, replaces: false }
             };
             let f = crate::log::pack(&app.lake, &[orphan()]).await.unwrap();
             let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
@@ -6990,7 +7105,7 @@ mod tests {
                 .unwrap()
             };
             let leader = |batch: RecordBatch, producer: &str, rules: Option<Vec<String>>| {
-                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false };
+                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None };
                 crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], rules)
             };
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)

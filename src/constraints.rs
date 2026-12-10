@@ -929,7 +929,7 @@ mod tests {
     fn a_checked_append_sent_in_slices_reaches_the_leader_whole() -> Result<()> {
         // (audit 10-31 H2: a big batch goes in row slices, `log::encode_ipc`, and the leader took the first only)
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef)])?;
-        let src = Src { producer: "p".into(), seq: 1, prev: None, door: false };
+        let src = Src { producer: "p".into(), seq: 1, prev: None, door: false, for_table: None };
         for k in [1, 3] {
             let body = framed("s.t", &src, &[], None, &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
             let (table, back, rows, also, _) = decode(body.into())?;
@@ -945,7 +945,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef)])?;
         let counts = RecordBatch::try_from_iter([("failed", Arc::new(Int64Array::from(vec![3])) as ArrayRef)])?;
         let rejects = RecordBatch::try_from_iter([("row", Arc::new(StringArray::from(vec!["{}", "{}"])) as ArrayRef)])?;
-        let src = Src { producer: "p".into(), seq: 2, prev: None, door: false };
+        let src = Src { producer: "p".into(), seq: 2, prev: None, door: false, for_table: None };
         let also = vec![("pondra$expectations".to_string(), counts.clone()), ("pondra$rejects".to_string(), rejects.clone())];
         let body = encode("s.t", &src, &batch, &also, None)?;
         let (table, back, rows, got, _) = decode(body.clone().into())?;
@@ -961,7 +961,7 @@ mod tests {
     #[test]
     fn a_checked_appends_rule_ids_reach_the_leader_with_it() -> Result<()> {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..3)) as ArrayRef)])?;
-        let src = Src { producer: "p".into(), seq: 3, prev: None, door: false };
+        let src = Src { producer: "p".into(), seq: 3, prev: None, door: false, for_table: None };
         let ids = ["e1".to_string(), "k1".to_string()];
         let body = encode("s.t", &src, &batch, &[], Some(&ids))?;
         let (table, back, rows, also, rules) = decode(body.into())?;
