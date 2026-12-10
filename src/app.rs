@@ -300,7 +300,9 @@ impl App {
         // (`MAX_ROWS`: the door's answer, at most this many rows, collected whole so its door can say it was cut before its
         // first byte. Only a door's answer (`answering`): never a query inside another one, nor one a write or a script reads)
         let cap = scope.max_rows().filter(|_| top && ANSWERING.try_with(|_| ()).is_ok());
-        let run = async {
+        // (on the heap where it is made: the request scope and the planning that wrap it, and every caller's future, move
+        // a pointer, not this future, which is big and which they copied four times a statement)
+        let run = Box::pin(async {
             // (a plain EXPLAIN ANALYZE spreads as its query would, and answers what each member's steps ran: step 11.2)
             let analyzed = crate::explain::analyzed(query, tree);
             let spread_sql = analyzed.as_deref().unwrap_or(query);
@@ -366,7 +368,7 @@ impl App {
                 crate::guard::ran_here(&self.lake, query, bytes, took);
             }
             Ok((out, false))
-        };
+        });
         let requests = crate::requests::Requests::within_current(); // (its bucket requests, its statement's too: EXPLAIN ANALYZE says them)
         let run = crate::requests::counting(requests.clone(), run);
         let (out, planned) = crate::learned::planning(&self.lake, query, run).await; // (planned with what runs learned, as its runs so far say)
