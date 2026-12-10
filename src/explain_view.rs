@@ -297,6 +297,10 @@ mod tests {
         // groups are worked out again, `TableMeta::null_sums`)
         let nullable = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
         assert!(get(&nullable, "changes")[0].ends_with("worked out again in its own commit"), "{nullable:?}");
+        // (but a sum of a column its table declares NOT NULL does: such a group with rows never sums to NULL)
+        crate::write::create_table(&lake, "paid", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]], "not_null": ["amount"]}"#).await?;
+        let not_null = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM paid GROUP BY region", false).await?;
+        assert!(get(&not_null, "kept")[0].starts_with("from each change") && get(&not_null, "changes").is_empty(), "{not_null:?}");
         let most = said("CREATE MATERIALIZED VIEW top AS SELECT region, max(amount) AS most FROM orders GROUP BY region", false).await?;
         assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].ends_with("worked out again in its own commit"), "{most:?}");
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;

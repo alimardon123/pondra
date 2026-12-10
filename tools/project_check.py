@@ -232,7 +232,7 @@ def project_check(bin, work, port, checks):
     write("objects/sales/views.sql", open(os.path.join(proj, "objects/sales/views.sql")).read().replace("amount >= $big", "amount > $big"))
     plan = pondra("plan", "prod")
     pondra("apply", "prod")
-    checks["a column added and a view changed: ADD COLUMN, the view replaced"] = "ADD COLUMN channel VARCHAR" in plan and "~ view" in plan and "replaced" in plan \
+    checks["a column added and a view changed: ADD COLUMN, the view replaced"] = "ADD COLUMN channel text" in plan and "~ view" in plan and "replaced" in plan \
         and rows("prod", "SELECT count(*) FROM sales.big") == [(10,)] and rows("prod", "SELECT count(channel) FROM sales.orders") == [(0,)]
     if not checks["a column added and a view changed: ADD COLUMN, the view replaced"]:
         checks["(added: the plan, big, a row)"] = [plan, rows("prod", "SELECT count(*) FROM sales.big"), refused("prod", "SELECT channel FROM sales.orders")]
