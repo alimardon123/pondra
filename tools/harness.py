@@ -23864,7 +23864,7 @@ def filecols():
             info["shots definition"] = q("SELECT replace(definition, chr(10), ' ') AS d FROM pondra.objects WHERE name = 'shots'")
             read = q("SELECT encode(file_read(photo['path']), 'hex') AS b FROM shots ORDER BY id")
             return [(r["id"], r["photo"]) for r in info["shots"]] == [(1, {"path": "files/cams/a.jpg", "content_type": "image/jpeg"}), (2, {"path": "files/cams/b.png", "content_type": "image/png"})] \
-                and "photo FILE" in info["shots definition"][0]["d"] and read == [{"b": b"\xff\xd8jpeg-a".hex()}, {"b": b"\x89PNG-b".hex()}]
+                and "photo file" in info["shots definition"][0]["d"] and read == [{"b": b"\xff\xd8jpeg-a".hex()}, {"b": b"\x89PNG-b".hex()}]
         check("files()'s paths read as FILEs (content type by extension), kept by CREATE TABLE … AS, a JSON answer's objects, file_read reads their bytes", listed)
 
         def csv_answer():
@@ -23955,7 +23955,7 @@ def filecols():
             info["renamed delta"], info["renamed iceberg"] = renamed(f"delta_scan('{lake}/data/pub')"), renamed(f"iceberg_scan('{open_check.iceberg_metadata(lake, 'pub')}')")
             info["retyped"] = http_err("/sql", b"ALTER TABLE pub ALTER COLUMN picture TYPE TEXT")
             return info["duckdb delta"] == want and info["duckdb iceberg"] == want and info["renamed delta"] == [w[:2] for w in want] == info["renamed iceberg"] \
-                and info["retyped"][1] == "42804" and "picture is FILE:" in info["retyped"][2]
+                and info["retyped"][1] == "42804" and "picture is file:" in info["retyped"][2]
         check("published as Delta and Iceberg, DuckDB reads each FILE as its struct, through a column added and one renamed; its type doesn't change", published)
 
         def structs():
