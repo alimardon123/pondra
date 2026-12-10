@@ -31,11 +31,18 @@ use datafusion::logical_expr::logical_plan::{Aggregate, Projection, Sort, Window
 use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::{Case, Expr, LogicalPlan, Operator, SortExpr, WindowFunctionDefinition};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use std::sync::Arc;
 
 /// The analyzer rule. Runs before `OneRow` and type coercion, so what it moves is typed and made one row as before.
 #[derive(Debug)]
 pub struct Lifted;
+
+impl Looks for Lifted {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        lifts(step).unwrap_or(true)
+    }
+}
 
 impl AnalyzerRule for Lifted {
     fn name(&self) -> &str { "pondra_lifted" }

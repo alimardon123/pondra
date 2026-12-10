@@ -9,7 +9,7 @@
 //! from a stale view is rejected (compare-and-swap) and simply retried.
 //!
 //! Distributed state: `shards` splits a task by the hash of `shard_by`; shard `s` runs on the
-//! `s % n`-th live node and only ever touches its own keys, so shards never conflict.
+//! live node that owns it by key range (`place::Shards`) and only ever touches its own keys, so shards never conflict.
 use crate::log::Src;
 use crate::query::{over, session_for, tail};
 use crate::answer::schema;
@@ -119,9 +119,10 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
     let hwm = lake.visible(); // not the watch: what this node's reads actually include
     let mut runs = vec![];
     for (key, task) in lake.cat.scan::<Task>("k/", "k0").await? {
+        let shards = crate::place::Shards::here(members, &format!("task:{}", &key[2..]), task.shards as usize);
         for (s, producer) in producers(&key[2..], &task).into_iter().enumerate() {
             let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
-            if hwm <= done || !members.runs_shard(s as u32) {
+            if hwm <= done || !shards.runs(s as u32) {
                 continue;
             }
             let began = crate::log::now_ms();

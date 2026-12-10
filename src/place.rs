@@ -2,7 +2,8 @@
 //! cut into `SLOTS` slots, a key's range, and each slot goes to the member that scores highest for it (rendezvous
 //! hashing over the job, the slot and the member's name). A member that joins takes about 1/n of the slots, each from
 //! the member that held it, and one that leaves hands on only its own: a change of members moves one share, where a
-//! modulo (`Members::runs_shard`) moves nearly every key.
+//! modulo of the member count moves nearly every key. A job's few shards (a task's, a feed's partitions) are dealt by the
+//! same scores with bounded loads (`Shards`), so they come out even however few they are.
 //!
 //! Every member deals the same from the same members: the scores are FNV and splitmix, the same in every build and on
 //! every machine, and a row's key hash is DataFusion's fixed-seed one (`create_hashes`), the same on every 64-bit
@@ -33,28 +34,11 @@ impl Ranges {
     /// Job `job`'s keys dealt over `members` (the live alike ones: `Members::alike(nodes())`), given in any order, named
     /// as they name each other. Err with no member.
     pub fn of(job: &str, members: &[String]) -> Result<Ranges> {
-        let mut members = members.to_vec();
-        members.sort_unstable();
-        members.dedup();
+        let members = sorted(members);
         if members.is_empty() {
             return exec_err!("no member to place {job}'s keys on");
         }
-        let job = mix(crate::text::fnv(job.as_bytes()));
-        let named: Vec<u64> = members.iter().map(|m| mix(crate::text::fnv(m.as_bytes()))).collect();
-        let slots = (0..SLOTS as u64)
-            .map(|slot| {
-                let at = mix(job ^ mix(slot));
-                // (the highest score; two that meet go to the first by name, as `members` is sorted on every member)
-                let (mut best, mut top) = (0, mix(at ^ named[0]));
-                for (i, n) in named.iter().enumerate().skip(1) {
-                    let score = mix(at ^ n);
-                    if score > top {
-                        (best, top) = (i as u32, score);
-                    }
-                }
-                best
-            })
-            .collect();
+        let slots = deal(job, &members, SLOTS, usize::MAX).into_boxed_slice();
         Ok(Ranges { members, slots })
     }
 
@@ -81,6 +65,69 @@ impl Ranges {
         }
         rows.into_iter().map(|r| Ok(take_record_batch(batch, &UInt32Array::from(r))?)).collect()
     }
+}
+
+/// A job's shards (a task's shards, a feed's topic partitions) and which of them one member runs: each shard by its number
+/// dealt over the live members with bounded loads (`deal`), so they come out even however few (a plain hash of 3
+/// partitions leaves one of 3 members idle 78% of the time), and a member that joins or leaves moves about one share of
+/// them, where the modulo this replaced moved nearly all. Worked out once per job and look, not per shard.
+pub struct Shards {
+    owners: Vec<u32>, // each shard's member, by index into the sorted members
+    me: Option<u32>,  // this member's index; None when it isn't among them (a follower that hasn't heard its leader)
+}
+
+impl Shards {
+    /// Job `job`'s `count` shards over `members` (any order), as `me` runs them.
+    pub fn of(job: &str, members: &[String], me: &str, count: usize) -> Shards {
+        let members = sorted(members);
+        let me = members.iter().position(|m| m == me).map(|i| i as u32);
+        let owners = match members.len() {
+            0 => vec![],
+            n => deal(job, &members, count, count.div_ceil(n)),
+        };
+        Shards { owners, me }
+    }
+
+    /// Job `job`'s `count` shards as this member runs them, dealt over the live members (`Members::nodes`: all of them,
+    /// not only `alike`, which is relative to the asking member's release, so every member deals them the same).
+    pub fn here(members: &dyn crate::members::Members, job: &str, count: usize) -> Shards { Shards::of(job, &members.nodes(), members.me(), count) }
+
+    /// Shard `s` runs here.
+    pub fn runs(&self, s: u32) -> bool { self.me.is_some() && self.owners.get(s as usize).copied() == self.me }
+}
+
+/// `count` keys (a job's slots, or its shards) dealt over `members` (sorted, once each), each key by its number: to the
+/// member that scores highest for it (rendezvous hashing over the job, the key and the member's name; two that meet go
+/// to the first by name), but only among those holding fewer than `cap` keys so far, the keys dealt in order. `cap`
+/// usize::MAX deals by score alone; `count.div_ceil(members.len())` comes out even (consistent hashing with bounded
+/// loads). Each key's member, by index.
+fn deal(job: &str, members: &[String], count: usize, cap: usize) -> Vec<u32> {
+    let job = mix(crate::text::fnv(job.as_bytes()));
+    let named: Vec<u64> = members.iter().map(|m| mix(crate::text::fnv(m.as_bytes()))).collect();
+    let mut held = vec![0usize; members.len()];
+    (0..count as u64)
+        .map(|key| {
+            let at = mix(job ^ mix(key));
+            let mut best: Option<(usize, u64)> = None;
+            for (i, n) in named.iter().enumerate() {
+                let score = mix(at ^ n);
+                if held[i] < cap && best.is_none_or(|(_, top)| score > top) {
+                    best = Some((i, score));
+                }
+            }
+            let (i, _) = best.expect("cap × members covers count");
+            held[i] += 1;
+            i as u32
+        })
+        .collect()
+}
+
+/// `members` sorted, once each: what a member's index means on every member.
+fn sorted(members: &[String]) -> Vec<String> {
+    let mut members = members.to_vec();
+    members.sort_unstable();
+    members.dedup();
+    members
 }
 
 /// Each row's key hash, its key the columns `keys`: the repartition's own hash, fixed, so every member agrees, and an
@@ -193,5 +240,42 @@ mod tests {
         let whole = r.owners(&rows(0, 10_000), &[0, 1]).unwrap();
         let parts: Vec<u32> = (0..10).flat_map(|i| r.owners(&rows(i * 1000, 1000), &[0, 1]).unwrap()).collect();
         assert_eq!(whole, parts);
+    }
+
+    /// Every shard of a job has one owner, the same in any order members are named, and however few shards there are,
+    /// no member runs more than its even share (a plain hash of 3 partitions over 3 members left one idle 78% of the time).
+    #[test]
+    fn few_shards_come_out_even() {
+        for n in 1..=5 {
+            let members = named(n);
+            let mut reversed = members.clone();
+            reversed.reverse();
+            for count in 0..=24usize {
+                let each: Vec<Shards> = members.iter().map(|m| Shards::of("feed:orders", &members, m, count)).collect();
+                for s in 0..count as u32 {
+                    assert_eq!(each.iter().filter(|sh| sh.runs(s)).count(), 1, "shard {s} of {count} over {n}");
+                    let owner = members.iter().position(|m| Shards::of("feed:orders", &members, m, count).runs(s));
+                    assert_eq!(owner, members.iter().position(|m| Shards::of("feed:orders", &reversed, m, count).runs(s)), "the same owner in any order");
+                }
+                for sh in &each {
+                    let mine = (0..count as u32).filter(|s| sh.runs(*s)).count();
+                    assert!(mine <= count.div_ceil(n), "{mine} of {count} shards on one of {n} members");
+                }
+                assert!(!each[0].runs(count as u32), "a shard past the count runs nowhere");
+            }
+        }
+        // (a member that isn't among them runs none)
+        assert!((0..12).all(|s| !Shards::of("feed:orders", &named(3), "10.0.0.9:7000", 12).runs(s)));
+        assert!(!Shards::of("feed:orders", &[], "10.0.0.1:7000", 12).runs(0));
+    }
+
+    /// A fourth member takes its share of a job's shards, and few others move: 12 shards over 3 members then 4, where a
+    /// modulo moves 9 of them.
+    #[test]
+    fn a_fourth_member_moves_about_one_share_of_shards() {
+        let owner = |members: &[String], s: u32| members.iter().find(|m| Shards::of("task:t", members, m, 12).runs(s)).cloned();
+        let moved = (0..12).filter(|s| owner(&named(3), *s) != owner(&named(4), *s)).count();
+        let modulo = (0..12usize).filter(|s| s % 3 != s % 4).count();
+        assert!((3..=6).contains(&moved) && moved < modulo, "{moved} of 12 shards moved, a modulo moves {modulo}");
     }
 }
