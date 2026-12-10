@@ -577,7 +577,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     let rules = Arc::new(meta.to_rules()?);
     with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], next: 1, version: 0 })))?;
     let rows = match &c.query {
-        Some(q) => insert(app, s, &name, None, &q.to_string(), files, scope).await?["rows"].clone(),
+        Some(q) => insert(app, s, &name, None, &crate::text::print(&**q), files, scope).await?["rows"].clone(),
         None => j!(0),
     };
     Ok(j!({"table": name, "temporary": true, "rows": rows}))
@@ -771,7 +771,7 @@ mod tests {
         SESSION.sync_scope(named(&at, s), || {
             assert_eq!(columns_of("tt"), Some(vec![("u".to_string(), Some("uuid".to_string())), ("v".to_string(), Some("varchar(3)".to_string())), ("n".to_string(), None)]));
             assert_eq!(columns_of("other"), None, "a name with no temporary table of the session's is left to the lake");
-            assert_eq!(made("tt"), Some(("table", "CREATE TEMPORARY TABLE tt (\n  u UUID,\n  v VARCHAR(3),\n  n BIGINT\n)".to_string())), "SHOW CREATE gives each column's own type");
+            assert_eq!(made("tt"), Some(("table", "CREATE TEMPORARY TABLE tt (\n  u uuid,\n  v varchar(3),\n  n bigint\n)".to_string())), "SHOW CREATE gives each column's own type");
         });
         at.all.lock().unwrap().remove(s);
     }

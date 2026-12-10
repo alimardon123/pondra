@@ -189,8 +189,15 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
     })
 }
 
+tokio::task_local! {
+    /// A listing made only for its objects' parts or tags (`tables`): no relation's definition is written, as none is read
+    /// (a table's `CREATE TABLE` text, for each of a lake's tables).
+    static BARE: bool;
+}
+
 fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
+        let bare = BARE.try_with(|b| *b).unwrap_or(false);
         let mut views = HashMap::new();
         let mut kept = HashMap::new(); // (one kept by another record: a topic's feed)
         let mut facts = HashMap::new(); // (a stored view's key facts, shown in its definition: ADR-065 §2, and its query as written)
@@ -213,6 +220,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             let catalog = if o.lake == here { local.clone() } else { format!("{}.{local}", o.lake) };
             let partial = (if o.lake == here { scope.columns(&catalog) } else { scope.columns_named(&catalog) }) != Some(None); // (another lake's: the grants naming it)
             let def = match o.kind {
+                _ if bare => None,
                 "table" => o.meta.as_ref().map(|m| table_sql(&named, m)),
                 "view" => o.sql.as_ref().map(|s| {
                     let (kept, authored) = facts.get(&(o.lake.clone(), local.clone())).map_or((&[][..], None), |(f, a)| (f.as_slice(), crate::authored::Authored::of(a, s)));
@@ -1122,7 +1130,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
     let mut changed = vec![];
     for ((c, t), (_, new)) in was.iter().zip(&columns) {
         if crate::answer::dtype(t).ok() != crate::answer::dtype(new).ok() || sql_types.get(c) != old.col(c).and_then(|h| h.held.as_ref()) {
-            let written = create.columns.iter().find(|d| d.name.value == *c || d.name.value.to_lowercase() == *c).map_or_else(|| sql_type(new), |d| d.data_type.to_string());
+            let written = create.columns.iter().find(|d| d.name.value == *c || d.name.value.to_lowercase() == *c).map_or_else(|| crate::answer::cast_named(new), |d| d.data_type.to_string()); // (read by a plain session: `ddl::alter`)
             alter(Ddl::AlterColumn { table: table.clone(), column: c.clone(), change: crate::ddl::Change::Type(written) }).await?;
             changed.push(format!("{c} {}", sql_type(new)));
         }
@@ -1407,9 +1415,10 @@ pub async fn tables(lake: &Lake, text: &str, scope: &Scope) -> Result<Vec<(&'sta
         return Ok(vec![]);
     }
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
-    let all = list(lake, scope).await?;
-    // (each object's row, what it means beside it, `about.rs`; its parts' and the tags when a query names them)
+    // (each object's row, what it means beside it, `about.rs`; its parts' and the tags when a query names them. A query that
+    // reads no object's row (no `objects` in it or a view it reads) gets no definition written: `BARE`)
     let s = text.to_lowercase();
+    let all = BARE.scope(!s.contains("objects"), list(lake, scope)).await?;
     crate::find::batches(lake, &all, (s.contains("pondra.parts"), s.contains("pondra.tags")), scope).await?.into_iter().map(|(name, b)| Ok((name, mem(b)?))).collect()
 }
 
@@ -1517,7 +1526,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!((ident("orders"), ident("Orders"), ident("order"), ident("2nd")), ("orders".into(), "\"Orders\"".into(), "\"order\"".into(), "\"2nd\"".into()));
-        assert_eq!((span(7200), span(86400 * 7), span(90), sql_type("Timestamp(Microsecond, None)"), sql_type("Float32[]")), ("2 hours".into(), "7 days".into(), "90 seconds".into(), "TIMESTAMP".into(), "REAL[]".into()));
+        assert_eq!((span(7200), span(86400 * 7), span(90), sql_type("Timestamp(Microsecond, None)"), sql_type("Float32[]")), ("2 hours".into(), "7 days".into(), "90 seconds".into(), "timestamp without time zone".into(), "real[]".into()));
     }
 
     #[test]
