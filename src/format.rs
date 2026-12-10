@@ -70,7 +70,9 @@ use std::time::Duration;
 /// writes the entry again, so its UPDATE, DELETE and upserts would reach those views with no rows taken back (`TAKEN_BACK`).
 /// 26: a table that keeps what its columns were filled from (`TableMeta::fed`), which a node from before drops when it writes
 /// the entry again, so a copied column would lose the tags it takes from its sources (`FED`).
-pub const FORMAT: u32 = 26;
+/// 27: a materialized view's positions keyed by its id (`View::id`, step 11 J5), which a node from before reads under the view's
+/// name, and so fills or emits it again, and drops when it writes the view's entry again (`JOB_IDS`).
+pub const FORMAT: u32 = 27;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -187,6 +189,13 @@ pub const TAKEN_BACK: u32 = 25;
 /// first such column is kept; below it none is kept, and no write is refused.
 /// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const FED: u32 = 26;
+
+/// The format whose materialized views have an id their positions are keyed by (`View::id`: `{kind}:{id}` marks, `w/{id}`), so a
+/// rename moves none. A node from before reads them under the view's name, finds none, and fills, emits or joins the view again.
+/// A lake moves to it only on first use: a view made once every node knows it (`reached_now`; one made while a node doesn't has no
+/// id, and its name stands in, as for every view made before), or a view made before renamed (`require`: its old name becomes
+/// its id). (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
+pub const JOB_IDS: u32 = 27;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -313,6 +322,17 @@ pub async fn reached(lake: &Lake, n: u32) -> Result<bool> {
         Look::May => set(lake, n).await.map(|_| true),
         Look::Older(_) => Ok(false),
         Look::NotYet => anyhow::bail!("the lake's format: this leader hasn't looked at its nodes' releases yet"),
+    }
+}
+
+/// `reached` without waiting for a leader that only just took over to look: false then too, as while a node of this cluster
+/// knows only an older format (the lake is below `n` either way), and an error when the catalog can't be read (a new view's
+/// id, `views::new_id`: one made without an id is keyed by its name, which only a lake below `n` may have).
+pub async fn reached_now(lake: &Lake, n: u32) -> Result<bool> {
+    match look(lake, n, Duration::ZERO).await? {
+        Look::At => Ok(true),
+        Look::May => set(lake, n).await.map(|_| true),
+        Look::Older(_) | Look::NotYet => Ok(false),
     }
 }
 
