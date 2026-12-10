@@ -104,41 +104,97 @@ pub fn untracked<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static)
 /// it. A loop holds its state weakly (a strong hold would keep it, and the loop, for ever). Each runs as nobody (no
 /// principal, not the node's: it reads no table), and its panic is its own.
 #[derive(Default)]
-pub struct Loops(std::sync::Mutex<Started>);
+pub struct Loops(std::sync::Arc<std::sync::Mutex<Started>>);
 
 impl Loops {
     /// Starts `f`, ended when this list goes, if it hasn't ended by itself.
     pub fn spawn<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) {
-        let t = tokio::spawn(f);
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).track(t.abort_handle());
+        drop(track(&self.0, |leaves| tokio::spawn(async move {
+            let _leaves = leaves;
+            f.await
+        })));
     }
 }
 
 impl Drop for Loops {
-    fn drop(&mut self) { self.0.get_mut().unwrap_or_else(|e| e.into_inner()).end() }
+    fn drop(&mut self) { lock(&self.0).end() }
 }
 
 /// What a list started and hasn't seen end (a node's [`Tasks`], a state's [`Loops`]).
 #[derive(Default)]
 struct Started {
-    tasks: Vec<tokio::task::AbortHandle>,
-    /// How many before the finished ones are let go: twice what was left last time, so a task costs
-    /// O(1) on average however many stay running (1,000 connections open).
-    prune_at: usize,
+    /// The tasks running, each in its slot until it leaves (`Leaves`): a finished task's handle would keep its cell, the
+    /// whole future's size (a Postgres connection's, ~7 KB), until it was let go.
+    tasks: Vec<Option<tokio::task::AbortHandle>>,
+    free: Vec<usize>, // (the slots left, taken first)
     /// Has it ended (`end`)? Then a task it is given from now on ends at once: what is stopped starts nothing more.
     ended: bool,
 }
 
+thread_local! {
+    /// Is this thread starting a task under its list's lock (`track`), and did that task's future go at once, as a runtime
+    /// that is shutting down drops it (`Leaves::drop`, which can't take the lock then)?
+    static STARTING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// A task's place in its list (`Started`), carried in its future: dropped as it ends (finished, aborted, or never polled),
+/// it takes the task out, so the list holds the tasks running and no more.
+struct Leaves {
+    list: std::sync::Weak<std::sync::Mutex<Started>>,
+    slot: usize,
+}
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        if STARTING.with(|s| s.get().0) {
+            return STARTING.with(|s| s.set((true, true))); // (dropped as it was started: `track` holds the lock, and lets it go)
+        }
+        if let Some(list) = self.list.upgrade() {
+            lock(&list).leave(self.slot);
+        }
+    }
+}
+
+fn lock(list: &std::sync::Mutex<Started>) -> std::sync::MutexGuard<'_, Started> { list.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// Starts what `start` spawns with its place in `list` (`Leaves`, which its future must hold), kept to end with the list,
+/// unless the list has ended (`end`): then nothing is spawned, so none of it runs, not a first poll on another worker before
+/// its abort (a keep-alive would send one mark after its node gave its term back: 11-29 audit L3). Its handle then says it was
+/// cancelled, as an aborted task's does. The lock is held while it spawns, so `end` comes before or after, never between.
+fn track<T: Send + 'static>(list: &std::sync::Arc<std::sync::Mutex<Started>>, start: impl FnOnce(Leaves) -> tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
+    let mut started = lock(list);
+    if started.ended {
+        let none = tokio::task::spawn(std::future::pending::<T>()); // (a handle, of a task that does nothing: aborted)
+        none.abort();
+        return none;
+    }
+    let slot = started.free.pop().unwrap_or_else(|| {
+        started.tasks.push(None);
+        started.tasks.len() - 1
+    });
+    struct Starting; // (this thread is starting it until this goes, by a panic too)
+    impl Drop for Starting {
+        fn drop(&mut self) { STARTING.with(|s| s.set((false, false))) }
+    }
+    STARTING.with(|s| s.set((true, false)));
+    let starting = Starting;
+    let t = start(Leaves { list: std::sync::Arc::downgrade(list), slot });
+    let gone = STARTING.with(|s| s.get().1);
+    drop(starting);
+    match gone {
+        true => started.free.push(slot),
+        false => started.tasks[slot] = Some(t.abort_handle()),
+    }
+    t
+}
+
 impl Started {
-    fn track(&mut self, t: tokio::task::AbortHandle) {
-        if self.ended {
-            return t.abort(); // (a task its node starts as it stops, a log writer a failing statement starts, say: `end`)
+    /// Task `slot` has ended: its handle goes (and its cell with it), its slot is taken next.
+    fn leave(&mut self, slot: usize) {
+        if let Some(h) = self.tasks.get_mut(slot).filter(|h| h.is_some()) {
+            *h = None;
+            self.free.push(slot);
         }
-        if self.tasks.len() >= self.prune_at {
-            self.tasks.retain(|h| !h.is_finished());
-            self.prune_at = 64.max(2 * self.tasks.len());
-        }
-        self.tasks.push(t);
     }
 
     /// Ends every one but the task asking, and every one it is given from now on. (On a page a task has no id, and the one
@@ -147,9 +203,10 @@ impl Started {
     /// holding its lake, and the lake its catalog's files, so a process that stopped node after node ran out of files.
     fn end(&mut self) {
         self.ended = true;
+        self.free.clear();
         #[cfg(not(target_arch = "wasm32"))]
         let me = tokio::task::try_id();
-        for t in std::mem::take(&mut self.tasks) {
+        for t in std::mem::take(&mut self.tasks).into_iter().flatten() {
             #[cfg(not(target_arch = "wasm32"))]
             if Some(t.id()) == me {
                 continue;
@@ -239,7 +296,8 @@ impl Tasks {
     /// `stop`) when `vital` is [`Vital::Stop`], and ends only the task otherwise.
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, life) = (as_node(f), self.life.clone());
-        self.track(|| tokio::spawn(async move {
+        track(&self.started, |leaves| tokio::spawn(async move {
+            let _leaves = leaves;
             match vital {
                 Vital::Stop => stops_the_node(life, f).await,
                 Vital::Own => f.await,
@@ -253,7 +311,11 @@ impl Tasks {
     /// Start work a request asked for, as `who` (its caller, or a door's connection): its panic is its own, never the
     /// node's.
     pub fn spawn_as<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
-        self.track(|| tokio::spawn(who.carry(f)))
+        let f = who.carry(f);
+        track(&self.started, |leaves| tokio::spawn(async move {
+            let _leaves = leaves;
+            f.await
+        }))
     }
 
     /// Start work that reads and writes as queries do (a view running its query again) on the queries' runtime, as `who`
@@ -261,32 +323,23 @@ impl Tasks {
     /// as a request's is.
     pub fn aside<T: Send + 'static>(&self, who: impl Carry, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
         let (f, one_runtime) = (who.carry(f), self.one_runtime);
-        self.track(move || match queries_here(false).filter(|_| !one_runtime) {
-            Some(q) => q.spawn(f),
-            None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
+        track(&self.started, move |leaves| {
+            let f = async move {
+                let _leaves = leaves;
+                f.await
+            };
+            match queries_here(false).filter(|_| !one_runtime) {
+                Some(q) => q.spawn(f),
+                None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
+            }
         })
-    }
-
-    /// Starts what `start` spawns, kept to end with the node, unless the list has ended (`abort_all`): then nothing is spawned,
-    /// so none of it runs, not a first poll on another worker before its abort (a keep-alive would send one mark after its
-    /// node gave its term back: 11-29 audit L3). Its handle then says it was cancelled, as an aborted task's does.
-    fn track<T: Send + 'static>(&self, start: impl FnOnce() -> tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
-        let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
-        if started.ended {
-            let none = tokio::task::spawn(std::future::pending::<T>()); // (a handle, of a task that does nothing: aborted)
-            none.abort();
-            return none;
-        }
-        let t = start();
-        started.track(t.abort_handle());
-        t
     }
 
     /// Ends every task this node started, but the one asking, and every one it starts from now on (`Node::stop`, before its
     /// catalog closes and its term is given back: a keep-alive left running would mark it alive again). Each start of a
     /// node is a new list (`NodeState`), so nothing that ends here is started again on it; what must outlive the end, a
     /// catalog's close, runs untracked (`node::run::Held::stop`).
-    pub fn abort_all(&self) { self.started.lock().unwrap_or_else(|e| e.into_inner()).end() }
+    pub fn abort_all(&self) { lock(&self.started).end() }
 }
 
 /// The node's own work, as a [`Carry`] ([`Tasks::aside`] of a view's run): [`as_node`].
@@ -334,5 +387,48 @@ mod tests {
         }
         assert_eq!(ran.load(SeqCst), 0, "none of them ran");
         assert!(tasks.started.lock().unwrap().tasks.is_empty(), "an ended list keeps none");
+    }
+
+    /// A task leaves its list as it ends, finished or aborted before its first poll, so the list holds the tasks running and
+    /// no more (a finished one's handle kept its cell, a Postgres connection's ~7 KB, until the list next doubled: 10,000
+    /// connections closed kept ~70 MB, or not, by where that fell, and `harness.py idle_cost` failed now and then). Its slots
+    /// are taken again; `abort_all` still ends the ones running, from every way they were started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_task_leaves_its_list_as_it_ends() {
+        let tasks = Tasks::new(crate::lifecycle::unhosted());
+        let held = |t: &Tasks| t.started.lock().unwrap().tasks.iter().flatten().count();
+        let slots = |t: &Tasks| t.started.lock().unwrap().tasks.len();
+        let done: Vec<_> = (0..10_000).map(|i| tasks.spawn_as(Node, async move { i })).collect();
+        for (i, t) in done.into_iter().enumerate() {
+            assert_eq!(t.await.unwrap(), i);
+        }
+        assert_eq!(held(&tasks), 0, "10,000 finished: none held, with no prune");
+        let before = slots(&tasks);
+        for _ in 0..1_000 {
+            tasks.spawn_node(Vital::Own, async {}).await.unwrap();
+        }
+        assert_eq!(slots(&tasks), before, "one after another: their slots are taken again");
+        let never: Vec<_> = (0..100).map(|_| tasks.spawn_as(Node, std::future::pending::<()>())).collect();
+        for t in &never {
+            t.abort();
+        }
+        for t in never {
+            assert!(t.await.unwrap_err().is_cancelled());
+        }
+        assert_eq!(held(&tasks), 0, "aborted: none held");
+        let live = [tasks.spawn_node(Vital::Own, std::future::pending::<()>()), tasks.spawn_as(Node, std::future::pending::<()>()), tasks.aside(Node, std::future::pending::<()>())];
+        assert_eq!(held(&tasks), 3, "the running ones are held");
+        let loops = Loops::default();
+        loops.spawn(async {});
+        let left = async {
+            while loops.0.lock().unwrap().tasks.iter().flatten().count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), left).await.expect("a state's loop leaves its list too");
+        tasks.abort_all();
+        for t in live {
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(5), t).await.expect("ended").unwrap_err().is_cancelled(), "abort_all ends the running ones");
+        }
     }
 }
