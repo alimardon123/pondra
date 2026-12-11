@@ -7951,6 +7951,37 @@ mod tests {
         .await
     }
 
+    /// 12-10 audit M5: a view deciding by now() (`WHERE ts > now() - INTERVAL '1 day'`) whose timed run finds no row crossed
+    /// its bound since its last run skips it (`rerun::ages_out`): a file whose bounds meet the span from the run's now() to
+    /// the present, or a row in the log, runs it.
+    #[tokio::test]
+    async fn a_now_view_skips_a_timed_run_no_row_aged_through() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE ev (id BIGINT, ts TIMESTAMP)".into()).await;
+            for (id, ts) in [(1, "2020-01-01 00:00:00"), (2, "2020-06-01 00:00:00")] {
+                run(format!("INSERT INTO ev VALUES ({id}, '{ts}')")).await;
+                app.tier_all(0).await.unwrap(); // (a file each: each file's bounds are its one row's)
+            }
+            run("CREATE MATERIALIZED VIEW recent AS SELECT count(*) AS n, median(id) AS m FROM ev WHERE ts > now() - INTERVAL '1 day'".into()).await;
+            let v = lake.cat.get::<crate::views::View>(&crate::views::view_key("recent")).await.unwrap().unwrap();
+            assert!(v.rerun.as_ref().and_then(|r| r.full.as_ref()).is_some_and(|f| f.timed), "run whole and timed: {:?}", v.rerun);
+            let ms = |d: &str| chrono::DateTime::parse_from_rfc3339(&format!("{d}T00:00:00Z")).unwrap().timestamp_millis() as u64;
+            let ages = |ran: &str, now: &str| crate::rerun::ages_out(&lake, &v, lake.visible(), ms(ran), ms(now));
+            assert!(!ages("2020-03-01", "2020-03-05").await.unwrap(), "02-29..03-04 meets neither file");
+            assert!(ages("2020-05-30", "2020-06-05").await.unwrap(), "06-01 lies in 05-29..06-04");
+            run("INSERT INTO ev VALUES (3, '2020-03-02 00:00:00')".into()).await;
+            assert!(ages("2020-03-01", "2020-03-05").await.unwrap(), "a row in the log, or in a file that meets the span");
+            marks.abort();
+        })
+        .await
+    }
+
     /// J8 piece 2 (P6): a run of a GROUP BY over joins kept by key weighs what its steps and its work-out read (F5,
     /// `rerun::by_steps`), from c's and o's records: four files each, one a band of 50 customers. An order for c8: jb's
     /// step reads band 1 of c, its work-out band 1 of c and of o and o's log (1 + 50 + 50 + 101 rows, against 701 whole),
