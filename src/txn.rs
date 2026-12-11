@@ -2050,8 +2050,8 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
 // ---------------------------------------------------------------- DDL and temporary tables: at once
 
 /// Runs `f` with its statements at once though a transaction is open: a CREATE TABLE … AS's two steps (they are DDL's, not
-/// kept writes: `write`'s CTAS). ADR-067 §8.
-pub async fn at_once<F: Future>(f: F) -> F::Output { AT_ONCE.scope(true, f).await }
+/// kept writes: `write`'s CTAS). ADR-067 §8. A plain fn, so `f` is held once (rust-futures rule 4).
+pub fn at_once<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> { AT_ONCE.scope(true, f) }
 
 /// Is the statement coming in one that runs at once (`at_once`)?
 fn once() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
