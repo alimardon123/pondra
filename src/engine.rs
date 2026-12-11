@@ -645,14 +645,27 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 /// A user's query planned (`read_only`), with a higher-order function's `x -> …` as a lambda
 /// (`friendly::lambdas`: the generic dialect's text keeps it as JSON's arrow, so it is planned from
 /// the tree). A session in another dialect reads its own lambdas, and its own strings: read as the
-/// generic dialect, Databricks' `"a"` became a column.
+/// generic dialect, Databricks' `"a"` became a column. Pondra's own queries go through here; a statement's own query
+/// goes through `sql_from`, which also notes the columns it names.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    sql_from(ctx, sql, None, &[]).await
+    planned_sql(ctx, sql, None, &[]).await
 }
 
-/// `sql` for the front's statement (phase 6, step 8): planned from `tree`, the front's parse of `sql`, where it made one
-/// (`planned_from`), its placeholders bound to `params` (`bound`).
+/// A statement's own query, planned as `sql` plans it: a read's (the front's, phase 6, step 8, or a share of a read spread
+/// over the nodes) or a write's source query (an INSERT's rows, a MERGE's source, a CREATE TABLE … AS's query, a staged
+/// INSERT's), from `tree`, the front's parse of `sql`, where it made one (`planned_from`), its placeholders bound to
+/// `params` (`bound`). The one place the columns it names are noted for the statement's history (`history::named_columns`,
+/// as SQL named them, before the planner's rules moved any: 12-11 audit L9), so a new write path that plans its query here
+/// notes them too.
 pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    let df = planned_sql(ctx, sql, tree, params).await?;
+    #[cfg(feature = "lake")]
+    crate::history::named_columns(df.logical_plan());
+    Ok(df)
+}
+
+/// `sql` and `sql_from`'s plan.
+async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     let (plan, state) = planned_with(ctx, sql, tree).await?;
     let plan = bound(plan, params)?;
     read_only().verify_plan(&plan)?;
