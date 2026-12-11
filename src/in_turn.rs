@@ -327,6 +327,13 @@ impl ExecutionPlan for InTurnExec {
 #[derive(Debug)]
 pub struct Turns;
 
+/// It turns a filter of two or more terms and nothing else (`InTurnExec::of`).
+impl crate::optimize::PhysicalLooks for Turns {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| !(p.as_ref() as &dyn Any).is::<InTurnExec>() && p.downcast_ref::<FilterExec>().is_some_and(|f| split_conjunction(f.predicate()).len() > 1))
+    }
+}
+
 impl PhysicalOptimizerRule for Turns {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|p| {

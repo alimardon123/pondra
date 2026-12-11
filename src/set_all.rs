@@ -102,6 +102,13 @@ fn numbered(j: Join) -> Result<LogicalPlan> {
 #[derive(Debug)]
 pub struct Counted;
 
+/// Only a semi or anti hash join is counted (`counting`).
+impl crate::optimize::PhysicalLooks for Counted {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<HashJoinExec>().is_some_and(|j| matches!(j.join_type(), JoinType::LeftAnti | JoinType::LeftSemi)))
+    }
+}
+
 impl PhysicalOptimizerRule for Counted {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         if crate::frugal::is_on(config) {
