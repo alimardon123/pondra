@@ -40,17 +40,15 @@ pub(crate) async fn table(lake: &Lake, ctx: &datafusion::prelude::SessionContext
         all.entry(name).or_insert_with(|| Used { kind: o.kind, ..Used::default() });
     }
     if let Some(history) = history {
-        use datafusion::prelude::{col, lit};
-        let not_ddl = col("class").not_eq(lit("ddl"));
-        let reads_some = datafusion::functions_nested::expr_fn::cardinality(col("reads")).gt(lit(0u64));
-        for (name, user, n, at) in Box::pin(counted(ctx, history.clone(), "reads", not_ddl.clone())).await? {
+        let (reads, writes) = Box::pin(counted(ctx, history)).await?;
+        for (name, user, n, at) in reads {
             if let Some(u) = all.get_mut(&name) {
                 u.reads += n;
                 u.last_read = u.last_read.max(at);
                 u.by.push((user, n));
             }
         }
-        for (name, _, n, at) in Box::pin(counted(ctx, history, "writes", not_ddl.or(reads_some))).await? {
+        for (name, _, n, at) in writes {
             if let Some(u) = all.get_mut(&name) {
                 u.writes += n;
                 u.last_write = u.last_write.max(at);
@@ -78,32 +76,46 @@ pub(crate) async fn table(lake: &Lake, ctx: &datafusion::prelude::SessionContext
     Ok(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?))
 }
 
-/// The history's statements that ended well, counted by each name in its `column` (`reads` or `writes`) and user: (name, user,
-/// statements, the last one's time), of those `which` keeps. A read is a query's or a write's, not DDL's: a CREATE VIEW names what
-/// it defines and plans what it reads, and neither is a use. A write is a DML statement's, or a DDL statement's that read
-/// something (CREATE TABLE … AS), not a CREATE TABLE's, which writes no row.
-async fn counted(ctx: &datafusion::prelude::SessionContext, history: Arc<dyn TableProvider>, column: &str, which: datafusion::prelude::Expr) -> Result<Vec<(String, String, i64, Option<i64>)>> {
+/// A name's statements by one user: (name, user, statements, the last one's time).
+type Count = (String, String, i64, Option<i64>);
+
+/// The history's statements that ended well, counted by each name they read and each they wrote, and user, in one pass over
+/// the history (its reads and its writes unnested side by side, and grouped by each in turn). A read is a query's or a write's,
+/// not DDL's: a CREATE VIEW names what it defines and plans what it reads, and neither is a use. A write is a DML statement's,
+/// or a DDL statement's that read something (CREATE TABLE … AS), not a CREATE TABLE's, which writes no row.
+async fn counted(ctx: &datafusion::prelude::SessionContext, history: Arc<dyn TableProvider>) -> Result<(Vec<Count>, Vec<Count>)> {
     use datafusion::functions_aggregate::expr_fn::{count, max};
-    use datafusion::prelude::{col, lit};
+    use datafusion::logical_expr::{when, GroupingSet};
+    use datafusion::prelude::{col, lit, Expr};
+    let not_ddl = col("class").not_eq(lit("ddl"));
+    let reads_some = datafusion::functions_nested::expr_fn::cardinality(col("reads")).gt(lit(0u64));
     let df = ctx
         .read_table(history)?
-        .filter(col("outcome").eq(lit("ok")).and(which))?
-        .select(vec![col("user"), col("at"), col(column)])?
-        .unnest_columns(&[column])?
-        .filter(col(column).is_not_null())?
-        .aggregate(vec![col(column), col("user")], vec![count(lit(1)).alias("n"), max(col("at")).alias("at")])?;
-    let mut out = vec![];
+        .filter(col("outcome").eq(lit("ok")))?
+        .select(vec![col("user"), col("at"), when(not_ddl.clone(), col("reads")).end()?.alias("r"), when(not_ddl.or(reads_some), col("writes")).end()?.alias("w")])?
+        .unnest_columns(&["r", "w"])?
+        .aggregate(
+            vec![Expr::GroupingSet(GroupingSet::GroupingSets(vec![vec![col("r"), col("user")], vec![col("w"), col("user")]]))],
+            vec![count(col("r")).alias("nr"), count(col("w")).alias("nw"), max(col("at")).alias("at")],
+        )?;
+    let (mut reads, mut writes) = (vec![], vec![]);
     for b in df.collect().await? {
         // (each column as the types below, whatever the plan made of it: a Utf8View after an unnest)
-        let cast = |i: usize, t: &DataType| datafusion::arrow::compute::cast(b.column(i), t);
-        let (names, users) = (cast(0, &DataType::Utf8)?, cast(1, &DataType::Utf8)?);
-        let (names, users) = (names.as_string::<i32>(), users.as_string::<i32>());
-        let (n, at) = (cast(2, &DataType::Int64)?, cast(3, &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())))?);
-        let (n, at) = (n.as_primitive::<Int64Type>(), at.as_primitive::<TimestampMicrosecondType>());
+        let column = |n: &str, t: &DataType| -> Result<ArrayRef> { Ok(datafusion::arrow::compute::cast(b.column_by_name(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?, t)?) };
+        let (r, w, users) = (column("r", &DataType::Utf8)?, column("w", &DataType::Utf8)?, column("user", &DataType::Utf8)?);
+        let (r, w, users) = (r.as_string::<i32>(), w.as_string::<i32>(), users.as_string::<i32>());
+        let (nr, nw, at) = (column("nr", &DataType::Int64)?, column("nw", &DataType::Int64)?, column("at", &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())))?);
+        let (nr, nw, at) = (nr.as_primitive::<Int64Type>(), nw.as_primitive::<Int64Type>(), at.as_primitive::<TimestampMicrosecondType>());
         for i in 0..b.num_rows() {
             let user = if users.is_null(i) { String::new() } else { users.value(i).to_string() };
-            out.push((names.value(i).to_string(), user, n.value(i), (!at.is_null(i)).then(|| at.value(i))));
+            let at = (!at.is_null(i)).then(|| at.value(i));
+            // (a row of the reads' grouping names its read, one of the writes' its write; neither is a list's padding)
+            if !r.is_null(i) {
+                reads.push((r.value(i).to_string(), user, nr.value(i), at));
+            } else if !w.is_null(i) {
+                writes.push((w.value(i).to_string(), user, nw.value(i), at));
+            }
         }
     }
-    Ok(out)
+    Ok((reads, writes))
 }

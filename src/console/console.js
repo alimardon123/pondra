@@ -419,10 +419,10 @@ function hashNow() {
 const KIND = { table: ['table', 'table'], view: ['view', 'view'], 'materialized view': ['matview', 'materialized view'], files: ['files', 'view of files'] };
 async function catalog() {
   const [tables, columns, objects, schemata] = await Promise.all([
-    rows(`SELECT table_catalog AS c, table_schema AS s, table_name AS t, table_type AS k FROM information_schema.tables WHERE table_schema <> 'information_schema' AND table_schema NOT IN (SELECT catalog_name FROM information_schema.schemata) ORDER BY 1, 2, 3`),
-    rows(`SELECT table_catalog AS c, table_schema AS s, table_name AS t, column_name AS n, data_type AS d FROM information_schema.columns WHERE table_schema <> 'information_schema' ORDER BY 1, 2, 3, ordinal_position`),
+    rows(`SELECT table_catalog AS c, table_schema AS s, table_name AS t, table_type AS k FROM information_schema.tables WHERE table_schema !~ '^(pg_|information_schema$)' ORDER BY 1, 2, 3`),
+    rows(`SELECT lake AS c, schema AS s, object AS t, name AS n, type AS d FROM pondra.parts WHERE position > 0 ORDER BY 1, 2, 3, position`),
     call('/objects').then(r => r.json(), () => ({ objects: [] })),
-    rows(`SELECT catalog_name AS c, schema_name AS s FROM information_schema.schemata WHERE schema_name <> 'information_schema' AND schema_name NOT IN (SELECT catalog_name FROM information_schema.schemata)`),
+    rows(`SELECT catalog_name AS c, schema_name AS s FROM information_schema.schemata WHERE schema_name !~ '^(pg_|information_schema$)'`),
   ]);
   S.filesAt = objects.files;
   const about = new Map(objects.objects.map(o => [`${o.catalog}\u0000${o.schema}\u0000${o.name}`, o]));

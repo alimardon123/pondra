@@ -51,6 +51,13 @@ pub trait Host: Send + Sync {
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send;
     /// An enum type's labels, in order; None: no such type.
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send;
+    /// The types a table's columns were declared as where their Arrow types don't say them (`types::one_name`: `uuid`,
+    /// `character varying(3)`, an enum's name), by column, from the catalog: what DESCRIBE and SHOW COLUMNS name them by.
+    /// Empty for a view, a file, a name with no table or one its asker may not read, and where no catalog runs (a page).
+    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send {
+        let _ = name;
+        async { HashMap::new() }
+    }
     /// A query the front's passes ask before they can write theirs (`friendly`: a `PIVOT`'s values, the columns
     /// `COLUMNS(…)` and `SUMMARIZE` read), planned as the host plans a user's query, after its front. Its rows are
     /// read only if the pass needs them.
@@ -101,6 +108,7 @@ pub trait Front: Send + Sync {
     fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
+    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
 }
@@ -124,6 +132,7 @@ impl<H: Host + 'static> Front for H {
         })
     }
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> { Box::pin(Host::enum_labels(self, name)) }
+    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::declared(self, name)) }
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>> { Box::pin(Host::ask(self, sql)) }
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>> { Box::pin(Host::collect(self, frame)) }
 }
@@ -148,13 +157,14 @@ impl<'x> Host for dyn Front + 'x {
         }
     }
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send { async move { Front::enum_labels(self, name).await } }
+    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::declared(self, name).await } }
     fn ask(&self, sql: &str) -> impl Future<Output = Result<DataFrame>> + Send { async move { Front::ask(self, sql).await } }
     fn collect(&self, frame: DataFrame) -> impl Future<Output = Result<Vec<RecordBatch>>> + Send { Front::collect(self, frame) }
 }
 
 /// What the front knows of a statement when its tree passes run, so a pass reads it here rather than look at the text
 /// again: the text the tree was read from (after the text passes), the request's own views, what it may call, the
-/// catalogs attached, the views with measures it may read, and two flags a pass may set.
+/// catalogs attached, the views with measures it may read, and three flags a pass may set.
 pub struct Facts<'f> {
     /// This lake's name (`Host::name`).
     pub name: String,
@@ -169,15 +179,24 @@ pub struct Facts<'f> {
     pub measured: bool,
     /// The tree was read only by the fallback dialect, or as FROM first: it is printed whatever the passes do.
     pub read_apart: bool,
-    /// Something in it is expanded: a macro, function or view it calls or names, a FROM first, a name of an attached
-    /// catalog, a `pondra.diff` (set by its pass), measures (set by theirs). The expander's pass runs when it is set.
+    /// Something in it is expanded: a macro, function or view it calls or names, a name of an attached catalog, a
+    /// `pondra.diff` (set by its pass), measures (set by theirs). The expander's pass runs when it is set, and every pass
+    /// after it, as another text is put in that the text's looks never saw.
     pub expands: AtomicBool,
+    /// The text holds a FROM first (`expander::FROM_FIRST`): the expander's pass reads it as a SELECT, putting nothing
+    /// in from another text, so the passes after it still run only where their looks find something.
+    pub from_first: bool,
+    /// A pass changed the tree with nothing put in that the text's looks don't see (`reshape`): it is printed.
+    pub reshaped: AtomicBool,
 }
 
 impl Facts<'_> {
     pub fn expands(&self) -> bool { self.expands.load(Ordering::Relaxed) }
     /// Something a pass wrote is to be expanded too (`expands`).
     pub fn expand(&self) { self.expands.store(true, Ordering::Relaxed) }
+    pub fn reshaped(&self) -> bool { self.reshaped.load(Ordering::Relaxed) }
+    /// A pass changed the tree, all of it still the text's (`reshaped`).
+    pub fn reshape(&self) { self.reshaped.store(true, Ordering::Relaxed) }
 }
 
 /// A tree pass: it changes the statements as it needs (true: it changed them), asking the host what it must.
@@ -289,6 +308,9 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     if let Some(q) = crate::friendly::describe(host, sql).await? {
         return Ok(Expanded::of_text(q)); // (DuckDB's DESCRIBE, its columns and SQL's type names, the same way)
     }
+    if let Some(q) = crate::friendly::show_columns(host, sql).await? {
+        return Ok(Expanded::of_text(q)); // (SHOW COLUMNS as DESCRIBE names the types)
+    }
     let by_name = crate::friendly::by_name(host, sql).await?; // (DuckDB's INSERT … BY NAME, the query's columns named)
     let sql: &str = by_name.as_deref().unwrap_or(sql);
     // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
@@ -298,7 +320,8 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let outside = Host::attached(host).await?;
     let formats = Host::formats(host).await?;
     let named = |n: &String| crate::text::mentions(sql, n);
-    let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::expander::FROM_FIRST.is_match(sql) || crate::ext_names::mentions(sql)
+    let from_first = crate::expander::FROM_FIRST.is_match(sql);
+    let expands = routines.own.iter().any(|(n, r)| r.kind != Kind::Procedure && named(n)) || views.keys().any(named) || crate::ext_names::mentions(sql)
         || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql) || formats.iter().any(|f| named(&format!("read_{}", f.name)));
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
@@ -309,25 +332,28 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     let measure_views = Host::measure_views(host, sql).await?;
     let measured = crate::measures::wanted(sql, &measure_views); // (a view with measures read, or a measure named)
     let mut wants = passes.wants(sql);
-    if !expands && !measured && !wants.any()? { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
+    if !expands && !from_first && !measured && !wants.any()? { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
         return as_written();
     }
     // (read as Pondra's SQL, the core's language, `parsed::pondra`: parsed once for the front's looks, a text generic refuses
-    // read with the fallback dialect's hooks, and DuckDB's `FROM t WHERE …` as `SELECT * FROM t WHERE …`)
+    // read with the fallback dialect's hooks, DuckDB's `FROM t WHERE …` among them)
     let mut stmts = match crate::parsed::pondra(sql) {
         Ok(stmts) => stmts,
-        // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives)
-        Err(e) if crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
-        Err(_) => return if expands { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
+        // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives; not for a
+        // view that ends in EMIT FINAL, which no dialect reads: `write` reads it without those words, every hook's form in it)
+        Err(e) if crate::once::emit_final(sql).is_none() && crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
+        Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
-    let read_apart = crate::parsed::generic(sql).is_err();
+    let read_apart = crate::parsed::refuses(sql);
+    // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
+    let expands = expands || (read_apart && crate::past_names::read_at(&stmts));
     // (a view's `sum(x) AS MEASURE revenue`, which the fallback dialect reads as an alias, ADR-065 §3: `measures::passes`)
     let measured = measured || (read_apart && crate::measures::marked(&stmts));
     // (Postgres's grouping where generic groups otherwise, `grouping.rs`: here, on the tree whichever dialect read, so a
     // page, FROM first and every door group alike, 11-10 audit H3; a node's door grouped text generic reads already)
     let grouped = crate::grouping::wanted(sql) && crate::grouping::regroup(&mut stmts);
-    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands) };
+    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands), from_first, reshaped: AtomicBool::new(false) };
     // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)
@@ -346,18 +372,15 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
         }
         changed |= (pass.run)(host as &dyn Front, &mut stmts, &facts).await?;
     }
-    if !changed {
+    if !changed && !facts.reshaped() {
         return as_written();
     }
     let text = crate::text::text_kept(stmts); // (kept as the printed text's parse: the engine plans from the tree, `parsed::keep`)
     let tree = crate::context::already(&text);
     // (the input's parse, changed as a tree: its nodes keep their places in the input, and a node a pass put in from
-    // another text (a view's, a macro's) its own text's, which `codes::checked` tells apart; DuckDB's FROM first, read as
-    // `SELECT * FROM …`, counts its places in another text)
-    let sent = match facts.read_apart && crate::parsed::from_first(sql) {
-        false => Places::of(sql, input).and(Places::Tree),
-        true => Places::Lost,
-    };
+    // another text (a view's, a macro's) its own text's, which `codes::checked` tells apart; a form a hook read from the
+    // statement's tokens, DuckDB's FROM first with a WHERE among them, keeps the places of the tokens it kept)
+    let sent = Places::of(sql, input).and(Places::Tree);
     Ok(Expanded { text, tree, sent })
 }
 
@@ -374,12 +397,12 @@ mod tests {
         let lake = crate::store::Lake::open(&format!("memory://sent-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         let scope = crate::auth::Principal::node().scope;
         let (host, views) = (crate::host::Asking::of(&lake, &scope), HashMap::new());
-        // (FROM first with its SELECT, which the parse reads as written, and Spark's query put in, by tree passes: the
-        // caller's nodes keep their places, others' are checked by name; FROM first with none, read as `SELECT * FROM …`)
+        // (FROM first with its SELECT, which the parse reads as written, with none (a hook's, from the statement's tokens),
+        // and Spark's query put in, by tree passes: the caller's nodes keep their places, others' are checked by name)
         let cases = [
             ("SELECT 1 AS a", Places::Sent),
             ("FROM (VALUES (1)) AS v(a) SELECT a", Places::Tree),
-            ("FROM (VALUES (1)) AS v(a) WHERE a > 0", Places::Lost),
+            ("FROM (VALUES (1)) AS v(a) WHERE a > 0", Places::Tree),
             ("SELECT * FROM spark_sql('SELECT 1 AS a') AS s", Places::Tree),
         ];
         for (sql, sent) in cases {

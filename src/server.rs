@@ -533,7 +533,7 @@ async fn create_task(State(app): State<App>, Path(name): Path<String>, who: Opti
 
 /// `POST /views/{name}` with the view's SQL, e.g. `SELECT user, sum(amount) AS total, count(*) AS n
 /// FROM events GROUP BY user`: `CREATE MATERIALIZED VIEW … WITH (…)` in SQL, its options in the query
-/// string (`?refresh=full&lag=1%20minute`). A query that ends EMIT FINAL writes each group once, when
+/// string (`?schedule=1%20minute`). A query that ends EMIT FINAL writes each group once, when
 /// it's over (`?lateness=10%20seconds`); the older window and session options are refused as SQL's are.
 async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(options): Query<std::collections::BTreeMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, sql: String) -> Result<Json<Value>, E> {
     Ok(Json(crate::writer::define_view(&app, name, options, sql, &signed_of(who)).await?))
@@ -545,7 +545,7 @@ async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(opt
 pub(crate) fn cluster_call(app: &App, headers: &HeaderMap) -> bool {
     match crate::auth::Credential::of_headers(headers) {
         crate::auth::Credential::None => !headers.contains_key("authorization"),
-        // (a `pn_` key counts only without an admin token, as in `users::who`)
+        // (a `pn_` key counts only without an admin token, as in `users::who_at`)
         c => c.token().is_some_and(|b| (b.starts_with("pn_") && !app.auth.admin_set()) || app.auth.token_role(b) > crate::auth::Role::None),
     }
 }

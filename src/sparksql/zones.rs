@@ -487,18 +487,24 @@ impl ScalarUDFImpl for SparkStored {
 #[derive(Debug)]
 pub(crate) struct Zoned;
 
+impl crate::optimize::Looks for Zoned {
+    /// Whether an expression names a zone (`zone_of`): the look, and the rule's skip. Each expression is asked, so a
+    /// nested one is too.
+    fn looks_in(&self, e: &Expr, _: &datafusion::common::config::ConfigOptions) -> bool {
+        zone_of(e).is_some()
+    }
+}
+
 impl datafusion::optimizer::AnalyzerRule for Zoned {
     fn name(&self) -> &str {
         ZONED
     }
-    fn analyze(&self, plan: LogicalPlan, _: &datafusion::common::config::ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &datafusion::common::config::ConfigOptions) -> Result<LogicalPlan> {
         use datafusion::common::tree_node::{TransformedResult, TreeNodeRecursion};
         let mut any = false;
         plan.apply_with_subqueries(|p| {
-            p.apply_expressions(|e| {
-                any = named_zone(e).is_some();
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })
+            any = crate::optimize::wants(self, p, config);
+            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
         if !any {
             return Ok(plan); // (no zone, as in every statement but a Spark session's in one: no rewrite)
@@ -708,7 +714,7 @@ fn stored_query(q: &mut ast::Query, z: &str) -> anyhow::Result<()> {
         ast::SetExpr::Select(s) if !s.projection.iter().any(crate::rules::rows::is_wildcard) => {
             for item in s.projection.iter_mut() {
                 match item {
-                    ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => *e = stored(e.clone(), z)?,
+                    ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } if !(z == "UTC" && plain_in_utc(e)) => *e = stored(e.clone(), z)?,
                     _ => {}
                 }
             }
@@ -731,10 +737,12 @@ fn stored_query(q: &mut ast::Query, z: &str) -> anyhow::Result<()> {
 /// inside its mark (`rules::rows::rows_for`), so the column's rows share the one mark DataFusion's VALUES takes a column, and
 /// its default is read as its other values are (12-06 audit M3), as Spark reads a column's default in the session that
 /// writes it. A column every row says DEFAULT for is the table's own, left as it is (an identity's rules read it so).
+/// In UTC, a column all of whose values are literals that name no zone is left as it is too: each is read as the write reads it
+/// unmarked (a bulk INSERT's values stay plain).
 fn stored_values(v: &mut ast::Values, z: &str) -> anyhow::Result<()> {
     let width = v.rows.iter().map(|r| r.len()).max().unwrap_or(0);
     for at in 0..width {
-        if v.rows.iter().all(|r| r.get(at).is_none_or(default)) {
+        if v.rows.iter().all(|r| r.get(at).is_none_or(|e| default(e) || z == "UTC" && plain_in_utc(e))) {
             continue;
         }
         for r in v.rows.iter_mut() {
@@ -746,6 +754,55 @@ fn stored_values(v: &mut ast::Values, z: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A literal UTC reads as Pondra's own cast and write read it, unmarked: a number, a boolean, NULL, a DATE, text with no digit
+/// (no timestamp either way), or a date and time as Pondra writes one (`plain_time`), which names no zone and is wall-clock time
+/// in UTC either way. Any other text is read as Spark reads it (an offset kept, `2024-03`).
+fn plain(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(t) | ast::Value::DoubleQuotedString(t) => plain_time(t) || !t.bytes().any(|b| b.is_ascii_digit()),
+            _ => true,
+        },
+        ast::Expr::UnaryOp { expr, .. } => matches!(expr.as_ref(), ast::Expr::Value(_)),
+        ast::Expr::TypedString(t) => type_name(&t.data_type) == "DATE",
+        _ => false,
+    }
+}
+
+/// `YYYY-MM-DD`, then maybe ` HH:MM`, `:SS` and up to six digits of a fraction (a `T` for the space too): no zone after it.
+fn plain_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let date = b.len() >= 10 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10);
+    let rest = &b[10.min(b.len())..];
+    date && match rest {
+        [] => true,
+        [b' ' | b'T', h1, h2, b':', m1, m2, more @ ..] if [h1, h2, m1, m2].iter().all(|d| d.is_ascii_digit()) => match more {
+            [] => true,
+            [b':', s1, s2, frac @ ..] if s1.is_ascii_digit() && s2.is_ascii_digit() => match frac {
+                [] => true,
+                [b'.', f @ ..] => (1..=6).contains(&f.len()) && f.iter().all(u8::is_ascii_digit),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `e` is text `plain_time` takes.
+fn plain_text(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Value(v) if matches!(&v.value, ast::Value::SingleQuotedString(t) if plain_time(t)))
+}
+
+/// Whether `e` is a literal UTC reads as Pondra's own cast does (`plain`), or one's typed TIMESTAMP (`TIMESTAMP '2024-01-01'`).
+fn plain_in_utc(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::TypedString(t) if instant_type(&t.data_type) => matches!(&t.value.value, ast::Value::SingleQuotedString(v) if plain_time(v)),
+        _ => plain(e),
+    }
+}
+
 /// The word DEFAULT: a column's default, where a write gives it (a quoted `"default"` is a column's name).
 fn default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default")) }
 
@@ -753,7 +810,7 @@ fn default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i.qu
 /// `SET c = DEFAULT` is the column's own default, left as it is.
 fn set_compared(a: &mut ast::Assignment, target: &[ast::Ident], z: &str) -> anyhow::Result<()> {
     let ast::AssignmentTarget::ColumnName(column) = &a.target else { return Ok(()) };
-    if !maybe_text(&a.value) || default(&a.value) {
+    if !maybe_text(&a.value) || default(&a.value) || z == "UTC" && plain_in_utc(&a.value) {
         return Ok(());
     }
     let mut parts: Vec<ast::Ident> = column.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
@@ -786,24 +843,29 @@ fn set_compared(a: &mut ast::Assignment, target: &[ast::Ident], z: &str) -> anyh
 /// - `unix_timestamp`, `from_unixtime`, `current_date`, `from_utc_timestamp`, `to_utc_timestamp`, `convert_timezone` and
 ///   `make_timestamp` without a zone (its `try_` and `_ltz` forms too): F's forms.
 /// None: the expression as it is (an argument maybe walled), for the turn. `pairs`: whether two columns compared are read
-/// against each other here (not in a LATERAL subquery or a MERGE, whose equalities later passes read as written).
-pub(super) fn before(e: &mut ast::Expr, z: &str, pairs: bool) -> anyhow::Result<Option<ast::Expr>> {
+/// against each other here (not in a LATERAL subquery or a MERGE, whose equalities later passes read as written). `walls`:
+/// whether what reads an instant's wall-clock time is walled; not in UTC where no zone is given, whose wall-clock time is the
+/// instant's own, so there only text and dates are read as instants, an offset they name kept, as in any zone (12-09 audit H2).
+pub(super) fn before(e: &mut ast::Expr, z: &str, pairs: bool, walls: bool) -> anyhow::Result<Option<ast::Expr>> {
     let q = quoted(z);
     Ok(match e {
-        ast::Expr::TypedString(t) if instant_type(&t.data_type) => Some(super::expr(&format!("spark_timestamp({}, {q})", t.value))?),
+        // (in UTC with no zone given, a literal that Pondra's cast reads as Spark does stays one: `plain_in_utc`)
+        ast::Expr::TypedString(_) if !walls && plain_in_utc(e) => None,
+        ast::Expr::Cast { expr: x, data_type, format: None, .. } if !walls && instant_type(data_type) && plain_text(x) => None,
+        ast::Expr::TypedString(t) if instant_type(&t.data_type) => Some(super::expr(&format!("spark_timestamp({}, {q})", crate::text::print(&ast::Expr::Value(t.value.clone()))))?),
         ast::Expr::Cast { kind, expr: x, data_type, format: None, .. } if instant_type(data_type) => Some(super::expr(&match kind {
-            ast::CastKind::TryCast | ast::CastKind::SafeCast => tried(&x.to_string(), &q),
-            _ => format!("spark_timestamp({x}, {q})"),
+            ast::CastKind::TryCast | ast::CastKind::SafeCast => tried(&crate::text::print(&**x), &q),
+            _ => format!("spark_timestamp({}, {q})", crate::text::print(&**x)),
         })?),
-        ast::Expr::Cast { expr: x, data_type, format: None, .. } if wall_type(data_type) => {
+        ast::Expr::Cast { expr: x, data_type, format: None, .. } if walls && wall_type(data_type) => {
             **x = called("spark_wall", x, z)?;
             None
         }
-        ast::Expr::Extract { expr: x, .. } => {
+        ast::Expr::Extract { expr: x, .. } if walls => {
             **x = called("spark_wall", x, z)?;
             None
         }
-        ast::Expr::Function(f) if f.name.0.len() == 1 && f.over.is_none() && f.filter.is_none() => function(f, z)?,
+        ast::Expr::Function(f) if f.name.0.len() == 1 && f.over.is_none() && f.filter.is_none() => function(f, z, walls)?,
         // (each side that may be text or a date, as Spark compares it with the other: `spark_compared`; a query's value and
         // the side it is compared with marked, `queried`)
         ast::Expr::BinaryOp { left, op, right } if compares(op) => {
@@ -864,7 +926,7 @@ fn compares(op: &ast::BinaryOperator) -> bool {
 fn compared(x: &ast::Expr, other: &ast::Expr, z: &str, pairs: bool) -> anyhow::Result<Option<ast::Expr>> {
     let column = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_));
     let literal = |e: &ast::Expr| matches!(e, ast::Expr::Value(_) | ast::Expr::TypedString(_) | ast::Expr::Interval(_));
-    if !maybe_text(x) || literal(other) || !pairs && column(x) && column(other) || has_query(x) || has_query(other) {
+    if !maybe_text(x) || literal(other) || !pairs && column(x) && column(other) || has_query(x) || has_query(other) || z == "UTC" && plain(x) {
         return Ok(None);
     }
     let mut call = super::expr(&format!("{COMPARED}(x, y, {})", quoted(z)))?;
@@ -977,14 +1039,14 @@ pub(super) fn after(e: &ast::Expr) -> Option<Option<ast::Expr>> {
 
 /// `f(x, zone)`, a function of the zone's (`spark_wall`, `spark_instant`).
 pub(super) fn called(f: &str, x: &ast::Expr, z: &str) -> anyhow::Result<ast::Expr> {
-    super::expr(&format!("{f}({x}, {})", quoted(z)))
+    super::expr(&format!("{f}({}, {})", crate::text::print(x), quoted(z)))
 }
 
 /// `spark_instant(x, zone[, near])`: wall-clock time `x` as its instant in the zone, keeping `near`'s offset in an overlap
 /// (`after`).
 pub(super) fn instant_of(x: &ast::Expr, z: &str, near: Option<&ast::Expr>) -> anyhow::Result<ast::Expr> {
     match near {
-        Some(near) => super::expr(&format!("spark_instant({x}, {}, {near})", quoted(z))),
+        Some(near) => super::expr(&format!("spark_instant({}, {}, {})", crate::text::print(x), quoted(z), crate::text::print(near))),
         None => called("spark_instant", x, z),
     }
 }
@@ -1026,7 +1088,7 @@ pub(super) fn text_read(e: &mut ast::Expr) -> anyhow::Result<()> {
     for &i in at.iter() {
         if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))) = list.args.get_mut(i) {
             if matches!(x, ast::Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_) | ast::Value::DoubleQuotedString(_))) {
-                *x = super::expr(&format!("CAST({x} AS {kind})"))?;
+                *x = super::expr(&format!("CAST({} AS {kind})", crate::text::print(&*x)))?;
             }
         }
     }
@@ -1034,9 +1096,15 @@ pub(super) fn text_read(e: &mut ast::Expr) -> anyhow::Result<()> {
 }
 
 /// A call of Spark's that reads the zone, as `before` says.
-fn function(f: &mut ast::Function, z: &str) -> anyhow::Result<Option<ast::Expr>> {
+fn function(f: &mut ast::Function, z: &str, walls: bool) -> anyhow::Result<Option<ast::Expr>> {
     let name = crate::text::object(&f.name);
     let q = quoted(z);
+    // (without walls, only the calls that read text or a date as an instant: `before`)
+    let reads = matches!(name.as_str(), "timestamp" | "to_timestamp" | "to_timestamp_ltz" | "to_timestamp_ntz" | "try_to_timestamp" | "unix_timestamp"
+        | "to_unix_timestamp" | "unix_seconds" | "unix_millis" | "unix_micros" | "from_utc_timestamp" | "to_utc_timestamp");
+    if !walls && !reads {
+        return Ok(None);
+    }
     let ast::FunctionArguments::List(list) = &mut f.args else {
         // (`current_date`, without its parentheses)
         return Ok(match name.as_str() {
@@ -1051,7 +1119,7 @@ fn function(f: &mut ast::Function, z: &str) -> anyhow::Result<Option<ast::Expr>>
         time_zone_option(&name, list, z)?;
         return Ok(None);
     }
-    let args = list.args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let args = list.args.iter().map(crate::text::print).collect::<Vec<_>>();
     let t = |x: &str| format!("spark_timestamp({x}, {q})");
     let sql = match (name.as_str(), &args[..]) {
         ("current_date" | "curdate", []) => format!("CAST(spark_wall(now(), {q}) AS DATE)"),
@@ -1140,6 +1208,17 @@ fn wall_type(t: &ast::DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text UTC reads as Pondra's own cast does: a date, then maybe a time to the minute, second or microsecond, no zone after it.
+    #[test]
+    fn plain_times_are_a_date_and_a_time_with_no_zone() {
+        for t in ["2024-01-02", "2024-01-02 03:04", "2024-01-02T03:04:05", "2024-01-02 03:04:05.123456"] {
+            assert!(plain_time(t), "{t}");
+        }
+        for t in ["2024-01-02 03:04:05+02", "2024-01-02 03:04:05Z", "2024-01-02 03:04:05 UTC", "2024-01", "2024", "2024-01-02 03:04:05.1234567", "2024-1-2", " 2024-01-02"] {
+            assert!(!plain_time(t), "{t}");
+        }
+    }
 
     fn utc(text: &str) -> i64 {
         NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc().timestamp_micros()
@@ -1237,5 +1316,23 @@ mod tests {
             let (walled, input) = (run(&ctx, &sql).await, run(&ctx, &plain).await);
             assert_eq!(walled.schema().field(0).data_type(), input.schema().field(0).data_type(), "{sql}");
         }
+    }
+
+    /// A quoted pattern in a Spark timestamp call is the pattern it was written as, after the rewrite prints it: the SQL
+    /// `'yyyy-MM-dd''''HH:mm'` is the pattern `yyyy-MM-dd''HH:mm`, whose `''` is one quote in the text (`java_format`),
+    /// so `2024-01-02'03:00` reads as 03:00 UTC. Printed as sqlparser prints it, the pattern would be `yyyy-MM-dd'HH:mm`,
+    /// its time quoted away. (The minute is there because chrono reads an hour alone as no time: the date's midnight.)
+    #[tokio::test]
+    async fn a_quoted_pattern_in_a_spark_timestamp_rewrite_answers_as_written() -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::TimestampMicrosecondType;
+        let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
+        let mut call = crate::expander::parse_expr("to_timestamp('2024-01-02''03:00', 'yyyy-MM-dd''''HH:mm')")?;
+        let ast::Expr::Function(f) = &mut call else { panic!("a call") };
+        let rewritten = function(f, "UTC", false)?.expect("the call is rewritten");
+        let sql = format!("SELECT {} AS t", crate::text::print(&rewritten));
+        let batch = ctx.sql(&sql).await?.collect().await?.remove(0);
+        assert_eq!(batch.column(0).as_primitive::<TimestampMicrosecondType>().value(0), utc("2024-01-02 03:00:00"), "{sql}");
+        Ok(())
     }
 }

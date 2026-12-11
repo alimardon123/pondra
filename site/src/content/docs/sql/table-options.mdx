@@ -149,7 +149,7 @@ once, when it is over ([windows](#windows-emit-final)). Checks go before `AS`:
 `CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) AS …` keeps each key's newest row ([newest row per key](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1)),
 and with `scd = 2` every version of each key ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)). When a view
 that runs its query again moves goes there too: `SCHEDULE '1 minute'`, `SCHEDULE 'cron …'` or `AFTER task`
-([when it moves](/pondra/guides/views/#when-it-moves)); `lag = '…'`, the older form, is refused naming it. An option
+([when it moves](/pondra/guides/views/#when-it-moves)); `lag = '…'`, the older form, is refused naming it. So is `refresh = '…'`: Pondra picks how a view is kept from its query, and `EXPLAIN CREATE MATERIALIZED VIEW` says how ([see how it would be kept](/pondra/guides/views/#see-how-it-would-be-kept)). An option
 the view doesn't know is an error that lists the ones it does.
 
 | Group | Option | Value | Default | Meaning |
@@ -157,7 +157,6 @@ the view doesn't know is an error that lists the ones it does.
 | windows | `lateness` | a time, such as `'10 seconds'` | `'0 seconds'` | `EMIT FINAL`: how far out of order a row may arrive and still count |
 | | `idle` | a time | none | `EMIT FINAL`: once no newer row has come for this long, the watermark moves on with the clock |
 | | `emit` | `'final'` | | the same as `EMIT FINAL` at the statement's end, for clients that build the statement |
-| cost | `refresh` | `'incremental'`, `'by key'` or `'full'` | chosen | how the view is kept current: from each write's rows, in its commit; by working out again the groups a commit touched, right after it ([kept by key](/pondra/guides/views/#medians-and-distinct-counts-kept-by-key)); or by running its query whole again ([run whole](/pondra/guides/views/#anything-else-run-whole)). Unset, the first of these that can keep it |
 | history | `scd` | `0`, `1` or `2` | `1` | with `(PRIMARY KEY (…))`: `1` keeps each key's newest row of the query ([newest row per key](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1)); `2` every version of each key, with `__start_at` and `__end_at` ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)): each row a version in the order of `sequence_by`, or without it a version from each commit that changed the key's row ([versions from commits](/pondra/guides/flows/#versions-from-commits)); `0` each key's first row, kept until the key leaves |
 | | `sequence_by` | column name | the commit that changed the row | which row of a key is newer: a time, or a number that grows. With `scd = 2`, each row is a version in its order |
 | | `track` | columns, such as `(city, plan)` | every column | `scd = 2` without `sequence_by`: only a change to these opens a new version; a change to another column updates the current one in place |

@@ -83,7 +83,7 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
         marks.insert(name.clone(), version);
     }
     if !rows.is_empty() {
-        let batch = kept_batch(crate::table_metrics::batch(&rows)?, None)?;
+        let batch = kept_batch(crate::table_metrics::record_batch(&rows)?, None)?;
         if lake.cat.meta(&table_key(TABLE)).await?.is_none() {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }

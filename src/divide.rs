@@ -17,17 +17,18 @@
 //! Each row is worked out in i64s or i128s, and in i256s where the scaled dividend doesn't fit, so every quotient is the
 //! exact one rounded: one past its precision is refused as a cast past it is (22003), a zero divisor as `/` refuses it
 //! (22012). `SAFE_DIVIDE` of two DECIMALs answers with the same type and digits, NULL for those two (`dialect_fns`).
-use datafusion::arrow::array::{new_null_array, ArrowNativeTypeOp, AsArray, Float64Array, PrimitiveArray};
+use datafusion::arrow::array::{new_null_array, ArrowNativeTypeOp, AsArray, PrimitiveArray};
 use datafusion::arrow::compute::{try_binary, try_unary};
-use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, DecimalType, Field, FieldRef, Float64Type};
+use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, DecimalType, Field, FieldRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{exec_err, plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use std::sync::{Arc, LazyLock};
 
 /// The name of the quotient's function (EXPLAIN shows it, and the cost rule counts it).
@@ -204,11 +205,13 @@ pub(crate) const SPARK_NAME: &str = "spark_divide";
 
 /// Spark SQL's `/` (above): two DECIMALs with Spark's places, as `pondra_divide` divides them; anything else as DOUBLEs. A
 /// zero divisor is refused (22012), as Spark's ANSI `/` refuses it, a DOUBLE's too.
+#[cfg(feature = "spark")]
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SparkDivide {
     signature: Signature,
 }
 
+#[cfg(feature = "spark")]
 impl ScalarUDFImpl for SparkDivide {
     fn name(&self) -> &str {
         SPARK_NAME
@@ -254,14 +257,17 @@ impl ScalarUDFImpl for SparkDivide {
         }
         let double = |v: &ColumnarValue| -> Result<datafusion::arrow::array::ArrayRef> { Ok(datafusion::arrow::compute::cast(&v.to_array(args.number_rows)?, &DataType::Float64)?) };
         let (a, b) = (double(a)?, double(b)?);
+        use datafusion::arrow::{array::Float64Array, datatypes::Float64Type};
         let q: Float64Array = try_binary(a.as_primitive::<Float64Type>(), b.as_primitive::<Float64Type>(), |x, y| if y == 0.0 { Err(ArrowError::DivideByZero) } else { Ok(x / y) })?;
         Ok(ColumnarValue::Array(Arc::new(q)))
     }
 }
 
+#[cfg(feature = "spark")]
 static SPARK_DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(SparkDivide { signature: Signature::user_defined(Volatility::Immutable) })));
 
 /// Spark SQL's `/`, for the spark extension to register.
+#[cfg(feature = "spark")]
 pub(crate) fn spark() -> Arc<ScalarUDF> {
     SPARK_DIVIDE.clone()
 }
@@ -325,19 +331,25 @@ fn division(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 #[derive(Debug)]
 pub struct Quotients;
 
+/// Whether an expression is a division or Spark's `spark_divide` call: the expression part of the look, and of the rule's skip.
+fn divides(e: &Expr) -> bool {
+    matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME)
+}
+
+impl Looks for Quotients {
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        divides(e)
+    }
+}
+
 impl AnalyzerRule for Quotients {
     fn name(&self) -> &str {
         "pondra_decimal_quotients"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
-            let mut has = false;
-            plan.apply_expressions(|e| {
-                has = e.exists(|e| Ok(matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME)))?;
-                Ok(if has { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !has {
+            if !crate::optimize::wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no division in it)
             }
             let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());

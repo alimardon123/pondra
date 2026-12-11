@@ -228,6 +228,14 @@ impl OnViolation {
 
 pub use crate::ext_spec::Spec; // (files a query reads as one table: base's words, `ext_spec.rs`)
 
+/// A history view's own column names, their one home: each version's first and last moments (`START`, `END`: the
+/// commits that opened and closed it, `END` NULL while it is current), and the column its stored rows say a delete by
+/// (`DELETE`, its `delete_when`; readers don't see it). `views::history_view` reads by them, `versions` writes type 2
+/// views by them, and the catalogs list a history view by them (`TableMeta::as_read`).
+pub const START: &str = "__start_at";
+pub const END: &str = "__end_at";
+pub const DELETE: &str = "__delete";
+
 /// History kept per key (SCD type 2, ADR-036 §8): `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = ts
 /// [, delete_when = 'op = ''D'''])`. The view keeps every version of each key as it arrives (an
 /// append view: writers on any node need no coordination); a read gives each version its

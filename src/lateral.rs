@@ -15,6 +15,7 @@ use datafusion::common::{not_impl_err, plan_err, Column, DFSchema, DataFusionErr
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{Expr, Filter, Join, JoinType, LogicalPlan, Projection, SubqueryAlias, Unnest};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::Looks;
 use datafusion::sql::sqlparser::ast::{self, FunctionArg, FunctionArgExpr, Statement, Visitor, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::ops::ControlFlow;
@@ -31,6 +32,23 @@ fn passed(left: usize) -> impl Iterator<Item = Expr> { (0..left).map(|i| Expr::C
 #[derive(Debug)]
 pub struct Lateral;
 
+/// Whether a step is a join this rule takes (`takes`; the refusal `takes` makes is the rule's own, and `Err` says so). The
+/// rule's skip and its look both ask it of each step.
+fn ours_at(step: &LogicalPlan) -> Result<bool> {
+    match step {
+        LogicalPlan::Join(j) => takes(j),
+        _ => Ok(false),
+    }
+}
+
+impl Looks for Lateral {
+    /// A join this rule takes, or one whose refusal it gives (`takes` fails), or an unnest: `stray_outer` refuses a function's
+    /// rows over an outer column whether or not a join is taken, and it looks at unnests.
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        ours_at(step).unwrap_or(true) || matches!(step, LogicalPlan::Unnest(_))
+    }
+}
+
 impl AnalyzerRule for Lateral {
     fn name(&self) -> &str { "pondra_lateral" }
 
@@ -38,10 +56,7 @@ impl AnalyzerRule for Lateral {
         // (most plans have no lateral of this rule's: they are handed back as they came, never rebuilt)
         let mut ours = false;
         plan.apply_with_subqueries(|p| {
-            ours = match p {
-                LogicalPlan::Join(j) => takes(j)?,
-                _ => false,
-            };
+            ours = ours_at(p)?;
             Ok(if ours { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
         if !ours {
@@ -49,10 +64,7 @@ impl AnalyzerRule for Lateral {
             return Ok(plan);
         }
         let plan = plan.transform_up_with_subqueries(|plan| {
-            let ours = match &plan {
-                LogicalPlan::Join(j) => takes(j)?,
-                _ => false,
-            };
+            let ours = ours_at(&plan)?;
             if !ours {
                 return Ok(Transformed::no(plan)); // (every other lateral is DataFusion's, as before)
             }

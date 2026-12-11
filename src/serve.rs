@@ -6,13 +6,14 @@
 use crate::store::*;
 use crate::ledger::{ByteLru, Charged};
 use anyhow::{Context, Result};
-use datafusion::arrow::array::{make_comparator, Array, BooleanArray, RecordBatch};
+use datafusion::arrow::array::{make_comparator, Array, ArrayRef, BooleanArray, DynComparator, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt32Array};
 use datafusion::arrow::compute::kernels::cmp::{eq, lt_eq};
-use datafusion::arrow::compute::{and, cast, SortOptions};
+use datafusion::arrow::compute::{cast, interleave_record_batch, nullif, take_record_batch, SortOptions};
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::datasource::listing::ListingTableUrl;
 use crate::file_formats::{BlockIndex, Stored};
 use datafusion::scalar::ScalarValue;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 /// Decoded blocks (least recently used out past `new`'s bytes), the rows lookups found in blocks too big to keep whole,
@@ -72,15 +73,22 @@ fn typed<'a>(meta: &'a TableMeta, parts: &[String]) -> Result<Vec<(&'a str, Scal
 
 /// `lookup` of a key already typed (`typed`).
 async fn lookup_typed(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<RecordBatch>> {
-    let row = match newest_in_log(lake, table, meta, keys).await? {
-        Some((row, _, _)) => Some(row),
-        None => newest_in_files(lake, meta, keys).await?,
-    };
-    // (a live row's `_deleted` is NULL, whose value bit is whatever the decoder left: check it's valid)
-    let deleted = |r: &RecordBatch| r.column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<BooleanArray>().map(|b| b.is_valid(0) && b.value(0)));
-    let Some(r) = row else { return Ok(None) };
+    Ok(found_one(lake, table, meta, keys).await?.map(|h| h.rows().slice(h.at(), 1)))
+}
+
+/// The newest row of a key already typed (`typed`), as a hit: the log tail's, else the files'. None if it is gone (deleted, or
+/// past the TTL: a deleted newest row doesn't let an older one show).
+async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<Hit>> {
+    let arrays = keys.iter().map(|(_, v)| v.to_array()).collect::<Result<Vec<ArrayRef>, _>>()?;
+    let mut out = [None];
+    tail_hits(lake, table, meta, &arrays, &mut out).await?;
+    if out[0].is_none() {
+        file_hits(lake, meta, &arrays, std::slice::from_ref(&keys[0].1), &mut out).await?;
+    }
+    let [hit] = out;
+    let Some(hit) = hit else { return Ok(None) };
     let now = crate::log::now_us() as i64;
-    Ok((deleted(&r) != Some(true) && !meta.past_ttl(&r, now)?).then_some(r))
+    Ok((!gone(meta, &hit, now)?).then_some(hit))
 }
 
 /// A SQL point query: exactly `SELECT <columns or *> FROM <upsert table> WHERE <key> = <value>
@@ -113,8 +121,8 @@ impl Point {
             + self.params.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
     }
 
-    /// Which types its columns are (`pg_types`: a uuid, json or jsonb): its table's own, by name.
-    pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> { self.names.iter().map(|n| self.meta.col(n).and_then(|c| c.held.as_deref()).and_then(crate::pg_types::Ty::of)).collect() }
+    /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.
+    pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> { self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect() }
 
     /// Its parameters' types (`$1`…, in order), as the key columns they stand for.
     pub fn parameters(&self, sql: &str) -> Vec<datafusion::arrow::datatypes::DataType> {
@@ -393,20 +401,64 @@ impl Tail {
 
 const KEYS: datafusion::common::hash_utils::RandomState = datafusion::common::hash_utils::RandomState::with_seed(0);
 
-/// Each row's hash of its key columns, as the key's types.
-fn hashes(batch: &RecordBatch, keys: &[(&str, ScalarValue)]) -> Result<Vec<u64>> {
-    let cols = keys.iter().map(|(c, v)| {
+/// Each row's hash of its key columns, as `types` (the keys' types: a log row's columns are cast to them, as the keys are).
+fn hashes(batch: &RecordBatch, names: &[&str], types: &[DataType]) -> Result<Vec<u64>> {
+    let cols = names.iter().zip(types).map(|(c, t)| -> Result<ArrayRef> {
         let col = batch.column_by_name(c).context("key column missing")?;
-        Ok(if col.data_type() == &v.data_type() { col.clone() } else { cast(col, &v.data_type())? })
+        Ok(if col.data_type() == t { col.clone() } else { cast(col, t)? })
     }).collect::<Result<Vec<_>>>()?;
-    let mut out = vec![0; batch.num_rows()];
-    datafusion::common::hash_utils::create_hashes(&cols, &KEYS, &mut out)?;
+    hash_columns(&cols)
+}
+
+/// Each row's hash over the key columns `cols` (`KEYS`): equal keys of one type hash alike.
+fn hash_columns(cols: &[ArrayRef]) -> Result<Vec<u64>> {
+    let mut out = vec![0; cols.first().map_or(0, |c| c.len())];
+    datafusion::common::hash_utils::create_hashes(cols, &KEYS, &mut out)?;
     Ok(out)
 }
 
-/// The log tail's newest row of the key, with the commit that wrote it and when (`Tail`).
-async fn newest_in_log(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<(RecordBatch, u64, u64)>> {
-    let types: Vec<_> = keys.iter().map(|(_, v)| v.data_type()).collect();
+/// Where a key's row is: a log segment's batch (a `Hit::Log`'s), a file's block (`Block`: its file in the order files are
+/// read, and the block), or a row read by its place (`Row`: its key's own batch). `found_many` groups hits by it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    Log(u64, usize),
+    Block(usize, usize),
+    Row(usize),
+}
+
+/// A key's newest row: the whole batch it is in (a clone, sharing its columns), its place in that batch, and what it is.
+enum Hit {
+    Log { rows: RecordBatch, i: usize, n: u64, b: usize, ms: u64 }, // (a segment's batch, the row, the segment, its batch, its commit's ms)
+    File { rows: RecordBatch, i: usize, from: Source },             // (a cached block, or `row_at`'s one-row batch with i = 0)
+}
+
+impl Hit {
+    fn rows(&self) -> &RecordBatch {
+        match self {
+            Hit::Log { rows, .. } | Hit::File { rows, .. } => rows,
+        }
+    }
+
+    fn at(&self) -> usize {
+        match self {
+            Hit::Log { i, .. } | Hit::File { i, .. } => *i,
+        }
+    }
+
+    fn source(&self) -> Source {
+        match self {
+            Hit::Log { n, b, .. } => Source::Log(*n, *b),
+            Hit::File { from, .. } => *from,
+        }
+    }
+}
+
+/// The newest row of each key in the log tail, into `out` (`None`: not found yet). Each key's hash probes the tail's index
+/// (`Tail`), and a hit is confirmed by comparing the row with the key. A hash that another key shares is a collision: that
+/// key is searched for in the segments since the files, newest first.
+async fn tail_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef], out: &mut [Option<Hit>]) -> Result<()> {
+    let names: Vec<&str> = meta.key.iter().map(String::as_str).collect();
+    let types: Vec<DataType> = keys.iter().map(|k| k.data_type().clone()).collect();
     let id = table.to_string();
     let tails = lake.state::<TailKeys>()?;
     let tail = {
@@ -414,7 +466,7 @@ async fn newest_in_log(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str
         match all.get(&id).filter(|t| matches!(&*t.lock().unwrap(), t if t.tiered == meta.tiered && t.types == types)) {
             Some(t) => t.clone(),
             None => {
-                let made = Tail { tiered: meta.tiered, types, upto: meta.tiered, rows: HashMap::new(), segs: HashMap::new() };
+                let made = Tail { tiered: meta.tiered, types: types.clone(), upto: meta.tiered, rows: HashMap::new(), segs: HashMap::new() };
                 let bytes = made.bytes();
                 let t = Arc::new(Mutex::new(made));
                 let left = all.put(id.clone(), t.clone(), bytes);
@@ -424,17 +476,20 @@ async fn newest_in_log(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str
             }
         }
     };
+    // The keys' hashes, and which keys may match (no NULL in any column), before the tail's lock.
+    let want = hash_columns(keys)?;
+    let no_nulls = |j: usize| keys.iter().all(|k| k.is_valid(j));
     // The segments committed since, hashed outside the lock (their rows may have to be read).
     let from = tail.lock().unwrap().upto;
     let mut fresh = vec![];
     for (n, seg) in lake.segments_after(from).await? {
         let hashed = match seg.parts.contains_key(table) {
-            true => lake.segment_rows(n, &seg, table).await?.iter().map(|b| hashes(b, keys)).collect::<Result<Vec<_>>>()?,
+            true => lake.segment_rows(n, &seg, table).await?.iter().map(|b| hashes(b, &names, &types)).collect::<Result<Vec<_>>>()?,
             false => vec![],
         };
         fresh.push((n, seg, hashed));
     }
-    let (hit, grown) = {
+    let (hits, grown) = {
         let mut t = tail.lock().unwrap();
         let before = t.bytes();
         for (n, seg, hashed) in fresh {
@@ -452,15 +507,16 @@ async fn newest_in_log(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str
             }
         }
         let grown = Some(t.bytes()).filter(|b| *b != before);
-        let hit = match t.rows.is_empty() {
-            true => None, // (no rows of the table since its files)
-            false => {
-                let mut want = [0];
-                datafusion::common::hash_utils::create_hashes(&keys.iter().map(|(_, v)| v.to_array()).collect::<Result<Vec<_>, _>>()?, &KEYS, &mut want)?;
-                t.rows.get(&want[0]).map(|&(n, b, i)| (n, t.segs[&n].clone(), b as usize, i as usize))
+        let mut hits = vec![];
+        // (no rows of the table since its files: no hits)
+        if !t.rows.is_empty() {
+            for j in (0..want.len()).filter(|&j| no_nulls(j)) {
+                if let Some(&(n, b, i)) = t.rows.get(&want[j]) {
+                    hits.push((j, n, t.segs[&n].clone(), b as usize, i as usize));
+                }
             }
-        };
-        (hit, grown)
+        }
+        (hits, grown)
     };
     // (its new size charged, after its own lock: the cache's is taken before a tail's. Unless the line took it back
     // meanwhile, or another lookup put a newer one: then it isn't kept)
@@ -473,21 +529,45 @@ async fn newest_in_log(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str
         drop(all);
         drop(left);
     }
-    let Some((n, seg, b, i)) = hit else { return Ok(None) };
-    let row = lake.segment_rows(n, &seg, table).await?[b].slice(i, 1);
-    if last_match(&row, keys, false)?.is_some() {
-        return Ok(Some((row, n, seg.ts_ms)));
+    // Each segment's rows are read once, and each hit compared with its key (`equal`): a row that isn't the key is a collision.
+    let mut by_seg: BTreeMap<u64, (Arc<Segment>, BTreeMap<usize, Vec<(usize, usize)>>)> = BTreeMap::new();
+    for (j, n, seg, b, i) in hits {
+        by_seg.entry(n).or_insert_with(|| (seg, BTreeMap::new())).1.entry(b).or_default().push((j, i));
     }
-    for (n, seg) in lake.segments_after(meta.tiered).await?.into_iter().rev() {
-        if seg.parts.contains_key(table) {
-            for batch in lake.segment_rows(n, &seg, table).await?.iter().rev() {
-                if let Some(i) = last_match(batch, keys, false)? {
-                    return Ok(Some((batch.slice(i, 1), n, seg.ts_ms)));
+    let mut collided = vec![];
+    for (n, (seg, by_batch)) in by_seg {
+        let rows = lake.segment_rows(n, &seg, table).await?;
+        for (b, found) in by_batch {
+            let batch = rows.get(b).context("a segment's batch is missing")?;
+            let against = Against::new(batch, &names, keys)?;
+            for (j, i) in found {
+                match against.equal(i, j) {
+                    true => out[j] = Some(Hit::Log { rows: batch.clone(), i, n, b, ms: seg.ts_ms }),
+                    false => collided.push(j),
                 }
             }
         }
     }
-    Ok(None)
+    // The collisions: the segments since the files, newest first, each key's last match in each batch.
+    if !collided.is_empty() {
+        for (n, seg) in lake.segments_after(meta.tiered).await?.into_iter().rev() {
+            if !seg.parts.contains_key(table) {
+                continue;
+            }
+            for (b, batch) in lake.segment_rows(n, &seg, table).await?.iter().enumerate().rev() {
+                let js: Vec<usize> = collided.iter().copied().filter(|&j| out[j].is_none()).collect();
+                if js.is_empty() {
+                    return Ok(());
+                }
+                for (&j, found) in js.iter().zip(last_matches(batch, false, &names, keys, &js)?) {
+                    if let Some(i) = found {
+                        out[j] = Some(Hit::Log { rows: batch.clone(), i, n, b, ms: seg.ts_ms });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `lookup`, with the row's `_version` (the commit that wrote it) and `_created_at` (µs): what a
@@ -495,45 +575,182 @@ async fn newest_in_log(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str
 /// such row, a deleted one, one past the TTL (gone, as a statement sees it), or one from before rows had their system columns
 /// in files.
 pub async fn lookup_versioned(lake: &Lake, table: &str, meta: &TableMeta, key: &[String]) -> Result<Option<(RecordBatch, u64, Option<i64>)>> {
-    use datafusion::arrow::array::AsArray;
-    use datafusion::arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
     anyhow::ensure!(key.len() == meta.key.len(), "the key of {table} has {} parts", meta.key.len());
-    let keys = typed(meta, key)?;
-    let created = |r: &RecordBatch| -> Result<Option<i64>> {
-        let Some(c) = r.column_by_name(crate::text::CREATED).filter(|c| c.is_valid(0)) else { return Ok(None) };
-        Ok(Some(cast(c, &DataType::Timestamp(TimeUnit::Microsecond, None))?.as_primitive::<TimestampMicrosecondType>().value(0)))
-    };
-    let deleted = |r: &RecordBatch| r.column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<BooleanArray>().map(|b| b.is_valid(0) && b.value(0))) == Some(true);
-    let now = crate::log::now_us() as i64;
-    if let Some((r, n, ts)) = newest_in_log(lake, table, meta, &keys).await? {
-        let at = created(&r)?.unwrap_or(ts as i64 * 1000); // (a new row's: its commit's time)
-        return Ok((!deleted(&r) && !meta.past_ttl(&r, now)?).then_some((r, n, Some(at))));
-    }
-    let Some(r) = newest_in_files(lake, meta, &keys).await? else { return Ok(None) };
-    let Some(v) = r.column_by_name(crate::text::VERSION).filter(|c| c.is_valid(0)).map(|c| cast(c, &DataType::Int64)).transpose()? else { return Ok(None) };
-    let v = v.as_primitive::<Int64Type>().value(0) as u64;
-    let at = created(&r)?;
-    Ok((!deleted(&r) && !meta.past_ttl(&r, now)?).then_some((r, v, at)))
+    let Some(hit) = found_one(lake, table, meta, &typed(meta, key)?).await? else { return Ok(None) };
+    let (version, created) = stamps(&hit)?;
+    Ok(version.map(|v| (hit.rows().slice(hit.at(), 1), v, created)))
 }
 
-/// The files, newest first (each holds one row per key).
-async fn newest_in_files(lake: &Lake, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<RecordBatch>> {
-    let mut files: Vec<&DataFile> = meta.files.iter().collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.ord));
-    let names: Vec<&str> = keys.iter().map(|(c, _)| *c).collect();
-    for f in files {
-        let index = index(lake, f).await?;
-        for g in index.holding(keys[0].0, &keys[0].1)? {
-            let (batch, sorted, whole) = block(lake, f, index.as_ref(), g, &names).await?;
-            if let Some(i) = last_match(&batch, keys, sorted)? {
-                return Ok(Some(match whole {
-                    true => batch.slice(i, 1),
-                    false => row_at(lake, f, index.as_ref(), g, i).await?, // (a big block's key alone is kept: its row is read by its place)
-                }));
+/// The arrays of a batch of keys as the key's types (`key_types`), each cast unless it is that type already. So a load's
+/// Utf8View keys and a point SELECT's Utf8 keys share one tail (`Tail::types`).
+fn as_keys(meta: &TableMeta, keys: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
+    anyhow::ensure!(keys.len() == meta.key.len(), "a key of {} parts", meta.key.len());
+    let n = keys.first().map_or(0, |k| k.len());
+    anyhow::ensure!(keys.iter().all(|k| k.len() == n), "the key's columns differ in length");
+    keys.iter().zip(key_types(meta)?).map(|(k, t)| -> Result<ArrayRef> { Ok(if k.data_type() == &t { k.clone() } else { cast(k, &t)? }) }).collect()
+}
+
+/// Each key column's type, as `typed` parses it.
+fn key_types(meta: &TableMeta) -> Result<Vec<DataType>> {
+    let types: HashMap<&str, &str> = meta.columns().collect();
+    meta.key.iter().map(|c| -> Result<DataType> { Ok(types[c.as_str()].parse()?) }).collect()
+}
+
+/// The newest row of each key (`keys`: the key's columns, one row per key), as `lookup_versioned` finds it, read as the table is
+/// now (the log's latest, the files' newest). One batch of `target`'s columns, holding the rows of the keys found, in key order
+/// (`_version` and `_created_at` are the stamps, where `target` has them), and for each key its row's place in it (None: no
+/// such row, a deleted one, or one past the TTL). Duplicate keys each get their own row. No key found: the empty batch.
+pub(crate) async fn found_many(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef], target: &datafusion::arrow::datatypes::SchemaRef) -> Result<(RecordBatch, Vec<Option<usize>>)> {
+    let (n, live) = live_hits(lake, table, meta, keys).await?;
+    let mut place = vec![None; n];
+    if live.is_empty() {
+        return Ok((RecordBatch::new_empty(target.clone()), place));
+    }
+    // Each source batch once, with the rows wanted from it (in the order a key asks for them); each key's row is its
+    // source's row, interleaved in key order below.
+    let mut srcs: Vec<(RecordBatch, Vec<u32>)> = vec![];
+    let mut slot: HashMap<Source, usize> = HashMap::new();
+    let mut at = Vec::with_capacity(live.len());
+    for (_, hit, _, _) in &live {
+        let s = *slot.entry(hit.source()).or_insert_with(|| {
+            srcs.push((hit.rows().clone(), vec![]));
+            srcs.len() - 1
+        });
+        at.push((s, srcs[s].1.len()));
+        srcs[s].1.push(hit.at() as u32);
+    }
+    // (each source's rows are cut out and conformed on their own: never a whole block or segment)
+    let mut parts = vec![];
+    for (src, wanted) in srcs {
+        let small = take_record_batch(&src, &UInt32Array::from(wanted))?;
+        parts.push(crate::query::conform(&small, target)?);
+    }
+    let refs: Vec<&RecordBatch> = parts.iter().collect();
+    let found = interleave_record_batch(&refs, &at)?;
+    let mut columns = found.columns().to_vec();
+    for (c, f) in target.fields().iter().enumerate() {
+        match f.data_type() {
+            DataType::Int64 if f.name() == crate::text::VERSION => columns[c] = Arc::new(live.iter().map(|l| Some(l.2 as i64)).collect::<Int64Array>()),
+            DataType::Timestamp(TimeUnit::Microsecond, _) if f.name() == crate::text::CREATED => {
+                columns[c] = Arc::new(live.iter().map(|l| l.3).collect::<TimestampMicrosecondArray>().with_data_type(f.data_type().clone()))
             }
+            _ => {}
         }
     }
-    Ok(None)
+    for (r, l) in live.iter().enumerate() {
+        place[l.0] = Some(r);
+    }
+    Ok((RecordBatch::try_new(target.clone(), columns)?, place))
+}
+
+/// Which of `keys` (the key's columns, one row per key) a live row holds now, as `found_many` finds them, without reading the
+/// rows: a key's or a FOREIGN KEY's check (`constraints::held`, `held_now`).
+pub(crate) async fn held_many(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]) -> Result<Vec<bool>> {
+    let (n, live) = live_hits(lake, table, meta, keys).await?;
+    let mut held = vec![false; n];
+    for (j, ..) in live {
+        held[j] = true;
+    }
+    Ok(held)
+}
+
+/// How many keys `keys` holds, and the live hits of them (as `lookup_versioned` finds each), in key order: each with its key,
+/// its version and its created time (`stamps`). The one pass `found_many` and `held_many` share.
+async fn live_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]) -> Result<(usize, Vec<(usize, Hit, u64, Option<i64>)>)> {
+    let keys = as_keys(meta, keys)?;
+    let n = keys.first().map_or(0, |k| k.len());
+    let mut hits: Vec<Option<Hit>> = (0..n).map(|_| None).collect();
+    tail_hits(lake, table, meta, &keys, &mut hits).await?;
+    let firsts = (0..n).map(|j| ScalarValue::try_from_array(&keys[0], j)).collect::<Result<Vec<_>, _>>()?;
+    file_hits(lake, meta, &keys, &firsts, &mut hits).await?;
+    let now = crate::log::now_us() as i64;
+    let mut live = vec![];
+    for (j, hit) in hits.into_iter().enumerate() {
+        let Some(hit) = hit else { continue };
+        let (version, created) = stamps(&hit)?;
+        let Some(version) = version else { continue };
+        if !gone(meta, &hit, now)? {
+            live.push((j, hit, version, created));
+        }
+    }
+    Ok((n, live))
+}
+
+/// Whether a hit's row is gone: deleted (its `_deleted` valid and true), or past the table's TTL.
+fn gone(meta: &TableMeta, hit: &Hit, now_us: i64) -> Result<bool> {
+    let (rows, i) = (hit.rows(), hit.at());
+    // (a live row's `_deleted` is NULL, whose value bit is whatever the decoder left: check it's valid)
+    let deleted = rows.column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<BooleanArray>().map(|b| b.is_valid(i) && b.value(i)));
+    Ok(deleted == Some(true) || (meta.ttl.is_some() && meta.past_ttl(&rows.slice(i, 1), now_us)?))
+}
+
+/// A hit's `_version` and `_created_at` (µs), as `lookup_versioned` gives them, and as a read derives them. A log row's version
+/// is its commit (unless its batch carries versions whole), and its time is its own `_created_at`, else its commit's. A file's
+/// are its own columns (None where NULL or absent).
+fn stamps(hit: &Hit) -> Result<(Option<u64>, Option<i64>)> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::{Int64Type, TimestampMicrosecondType};
+    let (rows, i) = (hit.rows(), hit.at());
+    // (sliced before it is cast: a block's whole column is never cast)
+    let own = |name: &str| rows.column_by_name(name).filter(|c| c.is_valid(i)).map(|c| c.slice(i, 1));
+    let created = own(crate::text::CREATED).map(|c| -> Result<i64> { Ok(cast(&c, &DataType::Timestamp(TimeUnit::Microsecond, None))?.as_primitive::<TimestampMicrosecondType>().value(0)) }).transpose()?;
+    let version = own(crate::text::VERSION).map(|c| -> Result<u64> { Ok(cast(&c, &DataType::Int64)?.as_primitive::<Int64Type>().value(0) as u64) }).transpose()?;
+    match hit {
+        // (a version the log's rows carry whole is theirs, as a read derives it, `row_stamps::derive`: a view's filling keeps
+        // its source rows'; every other row's is its commit)
+        Hit::Log { n, ms, .. } => {
+            let whole = rows.column_by_name(crate::text::VERSION).is_some_and(|c| c.null_count() == 0);
+            Ok((Some(version.filter(|_| whole).unwrap_or(*n)), Some(created.unwrap_or(*ms as i64 * 1000))))
+        }
+        Hit::File { .. } => Ok((version, created)),
+    }
+}
+
+/// The keys still not found in `out` (those with no NULL), looked for in the files, newest first. A file's blocks that may hold a
+/// key (`holding`, by the key's first column `firsts`) are read in their order, each once, and its keys matched in it
+/// (`last_matches`). A key found is not looked for again: not in the file's later blocks, nor in older files.
+async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[ScalarValue], out: &mut [Option<Hit>]) -> Result<()> {
+    let names: Vec<&str> = meta.key.iter().map(String::as_str).collect();
+    let mut files: Vec<&DataFile> = meta.files.iter().collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.ord));
+    let mut pending: Vec<usize> = (0..out.len()).filter(|&j| out[j].is_none() && keys.iter().all(|k| k.is_valid(j))).collect();
+    for (fi, f) in files.into_iter().enumerate() {
+        if pending.is_empty() {
+            break;
+        }
+        let index = index(lake, f).await?;
+        let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &j in &pending {
+            for g in index.holding(&meta.key[0], &firsts[j])? {
+                by_block.entry(g).or_default().push(j);
+            }
+        }
+        for (g, mut js) in by_block {
+            js.retain(|&j| out[j].is_none());
+            if js.is_empty() {
+                continue;
+            }
+            let (batch, sorted, whole) = block(lake, f, index.as_ref(), g, &names).await?;
+            for (&j, found) in js.iter().zip(last_matches(&batch, sorted, &names, keys, &js)?) {
+                let Some(i) = found else { continue };
+                out[j] = Some(match whole {
+                    true => Hit::File { rows: batch.clone(), i, from: Source::Block(fi, g) },
+                    false => Hit::File { rows: row_at(lake, f, index.as_ref(), g, i).await?, i: 0, from: Source::Row(j) }, // (a big block's key alone is kept: its row is read by its place)
+                });
+            }
+        }
+        pending.retain(|&j| out[j].is_none());
+    }
+    Ok(())
+}
+
+/// The newest row of one key in the files (`file_hits`), as a batch of its own (the tests' lookup of files alone).
+#[cfg(test)]
+async fn newest_in_files(lake: &Lake, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<RecordBatch>> {
+    let arrays = keys.iter().map(|(_, v)| v.to_array()).collect::<Result<Vec<ArrayRef>, _>>()?;
+    let mut out = [None];
+    file_hits(lake, meta, &arrays, std::slice::from_ref(&keys[0].1), &mut out).await?;
+    Ok(out[0].take().map(|h| h.rows().slice(h.at(), 1)))
 }
 
 /// A block a lookup keeps whole, decoded, at most (about): one bigger is kept as its key alone, and the row a lookup finds
@@ -542,31 +759,73 @@ async fn newest_in_files(lake: &Lake, meta: &TableMeta, keys: &[(&str, ScalarVal
 /// cache with them.
 const WHOLE: u64 = 8 << 20;
 
-/// Index of the last row whose key columns equal `keys`. In a batch `sorted` by key, a binary
-/// search on the first key column narrows it to the matching rows first.
-fn last_match(batch: &RecordBatch, keys: &[(&str, ScalarValue)], sorted: bool) -> Result<Option<usize>> {
-    let (from, to) = match sorted {
-        true => {
-            let col = batch.column_by_name(keys[0].0).context("key column missing")?;
-            let cmp = make_comparator(col.as_ref(), keys[0].1.to_array()?.as_ref(), SortOptions::default())?;
-            let n = batch.num_rows();
-            (first(n, |i| cmp(i, 0).is_lt()), first(n, |i| cmp(i, 0).is_le()))
-        }
-        false => (0, batch.num_rows()),
-    };
-    if from >= to {
-        return Ok(None);
+/// How many unsorted keys a batch is walked for, from its end each, before its rows are hashed instead.
+const UNSORTED_WALK: usize = 8;
+
+/// A key column as `col`'s type, to compare with `col`. The key is cast to the batch's type (the type `block` checked the order
+/// in), and cast back: a key the batch's type can't hold exactly (an overflow, a float rounded by Float64 → Float32) is NULL,
+/// so it matches nothing, as comparing in the key's own type did.
+fn in_type_of(col: &ArrayRef, key: &ArrayRef) -> Result<ArrayRef> {
+    if col.data_type() == key.data_type() {
+        return Ok(key.clone());
     }
-    let batch = batch.slice(from, to - from);
-    let mut hits: Option<BooleanArray> = None;
-    for (c, v) in keys {
-        let col = batch.column_by_name(c).context("key column missing")?;
-        let col = if col.data_type() == &v.data_type() { col.clone() } else { cast(col, &v.data_type())? };
-        let m = eq(&col, &v.to_scalar()?)?;
-        hits = Some(match hits { Some(h) => and(&h, &m)?, None => m });
+    let there = cast(key, col.data_type())?;
+    let back = cast(&there, key.data_type())?;
+    let same = eq(&back.as_ref(), &key.as_ref())?;
+    let changed = BooleanArray::from_iter(same.iter().map(|m| Some(!m.unwrap_or(false))));
+    Ok(nullif(there.as_ref(), &changed)?)
+}
+
+/// A batch's key columns, the keys as their types (`in_type_of`), and one comparator a column: `cmps[c](r, j)` compares row `r`
+/// with key `j`. Made once a batch, for every key asked of it.
+struct Against {
+    cols: Vec<ArrayRef>,
+    keys: Vec<ArrayRef>,
+    cmps: Vec<DynComparator>,
+}
+
+impl Against {
+    fn new(batch: &RecordBatch, names: &[&str], keys: &[ArrayRef]) -> Result<Against> {
+        let cols = names.iter().map(|c| batch.column_by_name(c).cloned().context("key column missing")).collect::<Result<Vec<ArrayRef>>>()?;
+        let keys = cols.iter().zip(keys).map(|(col, key)| in_type_of(col, key)).collect::<Result<Vec<_>>>()?;
+        let cmps = cols.iter().zip(&keys).map(|(col, key)| Ok(make_comparator(col.as_ref(), key.as_ref(), SortOptions::default())?)).collect::<Result<Vec<_>>>()?;
+        Ok(Against { cols, keys, cmps })
     }
-    let hits = hits.context("no key")?;
-    Ok((0..hits.len()).rev().find(|&i| hits.is_valid(i) && hits.value(i)).map(|i| i + from))
+
+    /// Whether row `r` is key `j`: every key column valid on both sides, and every column's comparison Equal. (A comparator
+    /// calls NULL equal to NULL, which `eq` never did: so validity is checked.)
+    fn equal(&self, r: usize, j: usize) -> bool {
+        self.keys.iter().all(|k| k.is_valid(j)) && self.cols.iter().all(|c| c.is_valid(r)) && self.cmps.iter().all(|cmp| cmp(r, j).is_eq())
+    }
+}
+
+/// For each key `j` in `js`, in that order: the last row of `batch` equal to it (`equal`), or None. `sorted` says the batch is
+/// sorted by its first column (`block`'s check), so a key's rows are one range, found by two binary searches. Unsorted, a few keys
+/// are walked from the end; more are hashed, a key's hash naming the batch's last row of that hash.
+fn last_matches(batch: &RecordBatch, sorted: bool, names: &[&str], keys: &[ArrayRef], js: &[usize]) -> Result<Vec<Option<usize>>> {
+    let a = Against::new(batch, names, keys)?;
+    let n = batch.num_rows();
+    let walk = |j: usize, lo: usize, hi: usize| (lo..hi).rev().find(|&r| a.equal(r, j));
+    if sorted {
+        return Ok(js.iter().map(|&j| {
+            if a.keys[0].is_null(j) {
+                return None; // (a NULL key, or one the batch's type can't hold, matches nothing)
+            }
+            walk(j, first(n, |r| a.cmps[0](r, j).is_lt()), first(n, |r| a.cmps[0](r, j).is_le()))
+        }).collect());
+    }
+    if js.len() <= UNSORTED_WALK {
+        return Ok(js.iter().map(|&j| walk(j, 0, n)).collect());
+    }
+    let (row_hashes, key_hashes) = (hash_columns(&a.cols)?, hash_columns(&a.keys)?);
+    // (a later row of a hash wins: the hash's last row, which is a key's last equal row when it is equal)
+    let last_row: HashMap<u64, usize> = row_hashes.into_iter().enumerate().map(|(r, h)| (h, r)).collect();
+    Ok(js.iter().map(|&j| match last_row.get(&key_hashes[j]) {
+        _ if a.keys.iter().any(|k| k.is_null(j)) => None, // (matches nothing: no walk)
+        None => None,
+        Some(&r) if a.equal(r, j) => Some(r),
+        Some(_) => walk(j, 0, n), // (a collision: another value with the same hash)
+    }).collect())
 }
 
 /// The first index in 0..n where `before` is false (it is true on a prefix): a binary search.
@@ -760,6 +1019,255 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(dir);
         }
+        Ok(())
+    }
+
+    /// Keys asked of the files at once (`found_many`) are found as one key at a time finds them (`lookup_versioned`): the newest of
+    /// several files, a deleted newest row that keeps an older file's from showing, an unsorted file searched by walking (few
+    /// keys) and by hashing (many), keys with no row, and a key asked twice.
+    #[tokio::test]
+    async fn many_keys_find_what_one_key_finds() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{AsArray, StringArray};
+        use datafusion::arrow::datatypes::{Field, Int64Type, Schema, SchemaRef};
+        use datafusion::parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+        let dir = std::env::temp_dir().join(format!("pondra-found-many-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("_version", DataType::Int64, true),
+            Field::new("_created_at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
+            Field::new("_deleted", DataType::Boolean, true),
+        ]));
+        // (a file of (id, body, version, deleted) rows, in row groups of 64: a key's block is one of several)
+        let write = |name: &str, ord: u64, rows: &[(i64, String, i64, bool)]| -> anyhow::Result<DataFile> {
+            let path = format!("data/t/{name}.parquet");
+            let full = dir.join(&path);
+            std::fs::create_dir_all(full.parent().unwrap())?;
+            let props = WriterProperties::builder().set_max_row_group_row_count(Some(64)).build();
+            let mut w = ArrowWriter::try_new(std::fs::File::create(&full)?, schema.clone(), Some(props))?;
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1.as_str()))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.2 * 1_000_000)).with_timezone("UTC")),
+                Arc::new(BooleanArray::from_iter(rows.iter().map(|r| Some(r.3)))),
+            ];
+            w.write(&RecordBatch::try_new(schema.clone(), columns)?)?;
+            w.close()?;
+            Ok(DataFile { path, bytes: std::fs::metadata(&full)?.len(), rows: rows.len() as u64, ord, ..Default::default() })
+        };
+        let old: Vec<(i64, String, i64, bool)> = (0..300).map(|i| (i, format!("old{i}"), 1, false)).collect();
+        let new: Vec<(i64, String, i64, bool)> = (100..150).map(|i| (i, format!("new{i}"), 2, i == 120)).collect();
+        // (ids 200..260 in another order: a file that isn't sorted by its key)
+        let shuffled: Vec<(i64, String, i64, bool)> = (0..60i64).map(|k| 200 + (k * 37) % 60).map(|i| (i, format!("third{i}"), 3, false)).collect();
+        let mut meta = TableMeta::with_columns(vec![
+            ("id".into(), "Int64".into()),
+            ("body".into(), "Utf8".into()),
+            ("_version".into(), "Int64".into()),
+            ("_created_at".into(), "Timestamp(Microsecond, Some(\"UTC\"))".into()),
+            ("_deleted".into(), "Boolean".into()),
+        ]);
+        meta.key = vec!["id".into()];
+        meta.files = vec![write("old", 1, &old)?, write("new", 2, &new)?, write("shuffled", 3, &shuffled)?];
+        let target: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("body", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, true),
+            Field::new("_version", DataType::Int64, true),
+            Field::new("_created_at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
+            Field::new("missing", DataType::Utf8, true),
+        ]));
+        let ask = |ids: &[i64]| Arc::new(Int64Array::from_iter_values(ids.iter().copied())) as ArrayRef;
+        let body_of = |r: &RecordBatch, p: usize| r.column_by_name("body").unwrap().as_string::<i32>().value(p).to_string();
+        let version_of = |r: &RecordBatch, p: usize| r.column_by_name("_version").unwrap().as_primitive::<Int64Type>().value(p);
+
+        // (5 is the old file's, 120's newest row is deleted and hides the old file's, 130 and 149 are the new file's, 999 is absent)
+        let (rows, places) = found_many(&lake, "t", &meta, &[ask(&[5, 120, 130, 999, 5, 149, 299])], &target).await?;
+        assert_eq!(places, vec![Some(0), None, Some(1), None, Some(2), Some(3), Some(4)]);
+        assert_eq!((0..5).map(|p| body_of(&rows, p)).collect::<Vec<_>>(), ["old5", "new130", "old5", "new149", "old299"]);
+        assert_eq!((0..5).map(|p| version_of(&rows, p)).collect::<Vec<i64>>(), [1, 2, 1, 2, 1]);
+        assert_eq!(rows.column_by_name("missing").unwrap().null_count(), 5, "a column the files lack is NULL");
+
+        // (five keys of the unsorted file: walked from its end)
+        let (rows, places) = found_many(&lake, "t", &meta, &[ask(&[200, 201, 202, 203, 204])], &target).await?;
+        assert!(places.iter().all(Option::is_some), "{places:?}");
+        assert!((0..5).all(|p| body_of(&rows, p).starts_with("third") && version_of(&rows, p) == 3));
+
+        // (the whole unsorted file and ten absent keys: hashed)
+        let mut probe: Vec<i64> = vec![5, 120, 130, 999, 5, 149, 299];
+        probe.extend(200..260);
+        probe.extend(1000..1010);
+        let (rows, places) = found_many(&lake, "t", &meta, &[ask(&probe)], &target).await?;
+        assert_eq!(places.iter().flatten().count(), 65, "5 of the first seven, and all of 200..260");
+        for (k, place) in probe.iter().zip(&places) {
+            let one = lookup_versioned(&lake, "t", &meta, &[k.to_string()]).await?;
+            assert_eq!(one.map(|(r, v, _)| (body_of(&r, 0), v as i64)), place.map(|p| (body_of(&rows, p), version_of(&rows, p))), "key {k}");
+        }
+
+        let (rows, places) = found_many(&lake, "t", &meta, &[ask(&[1000, 1001])], &target).await?;
+        assert_eq!(rows.num_rows(), 0);
+        assert_eq!(rows.schema(), target);
+        assert_eq!(places, vec![None, None]);
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Keys of other types than the files' columns are compared as the key's type says (`as_keys`, `in_type_of`): a composite key
+    /// whose file writes its id as Int32, and a text key whose file writes it as LargeUtf8 and is asked with Utf8View keys. Each
+    /// key's answer is what one key at a time finds.
+    #[tokio::test]
+    async fn keys_of_other_types_find_what_one_key_finds() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{AsArray, Int32Array, LargeStringArray, StringArray, StringViewArray};
+        use datafusion::arrow::datatypes::{Field, Int64Type, Schema, SchemaRef};
+        use datafusion::parquet::arrow::ArrowWriter;
+        let dir = std::env::temp_dir().join(format!("pondra-found-many-types-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let write = |name: &str, batch: RecordBatch, ord: u64| -> anyhow::Result<DataFile> {
+            let path = format!("data/{name}/0.parquet");
+            let full = dir.join(&path);
+            std::fs::create_dir_all(full.parent().unwrap())?;
+            let mut w = ArrowWriter::try_new(std::fs::File::create(&full)?, batch.schema(), None)?;
+            w.write(&batch)?;
+            w.close()?;
+            Ok(DataFile { path, bytes: std::fs::metadata(&full)?.len(), rows: batch.num_rows() as u64, ord, ..Default::default() })
+        };
+        let body_of = |r: &RecordBatch, p: usize| r.column_by_name("body").unwrap().as_string::<i32>().value(p).to_string();
+        let version_of = |r: &RecordBatch, p: usize| r.column_by_name("_version").unwrap().as_primitive::<Int64Type>().value(p);
+
+        // Composite (id, name): the file's id is Int32, sorted by (id, name), three names for each of 20 ids.
+        let rows: Vec<(i32, &str)> = (0..20).flat_map(|id| ["a", "b", "c"].map(|n| (id, n))).collect();
+        let c_batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef),
+            ("name", Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))) as ArrayRef),
+            ("body", Arc::new(StringArray::from_iter_values(rows.iter().map(|r| format!("{}-{}", r.0, r.1)))) as ArrayRef),
+            ("_version", Arc::new(Int64Array::from_iter_values(rows.iter().map(|_| 1i64))) as ArrayRef),
+        ])?;
+        let mut c_meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("name".into(), "Utf8".into()), ("body".into(), "Utf8".into()), ("_version".into(), "Int64".into())]);
+        c_meta.key = vec!["id".into(), "name".into()];
+        c_meta.files = vec![write("c", c_batch, 1)?];
+        let c_target: SchemaRef = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true), Field::new("_version", DataType::Int64, true)]));
+        // (5 with b; 5 with a name the file lacks; 7 with a; an id the file lacks; an id Int32 can't hold)
+        let c_keys: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values([5, 5, 7, 99, 3_000_000_000])),
+            Arc::new(StringViewArray::from_iter_values(["b", "zz", "a", "a", "a"])),
+        ];
+        let (rows_c, places) = found_many(&lake, "c", &c_meta, &c_keys, &c_target).await?;
+        assert_eq!(places, vec![Some(0), None, Some(1), None, None]);
+        assert_eq!((body_of(&rows_c, 0), body_of(&rows_c, 1)), ("5-b".to_string(), "7-a".to_string()));
+        for ((id, name), place) in [("5", "b"), ("5", "zz"), ("7", "a"), ("99", "a"), ("3000000000", "a")].iter().zip(&places) {
+            let one = lookup_versioned(&lake, "c", &c_meta, &[id.to_string(), name.to_string()]).await?;
+            assert_eq!(one.map(|(r, v, _)| (body_of(&r, 0), v as i64)), place.map(|p| (body_of(&rows_c, p), version_of(&rows_c, p))), "{id}, {name}");
+        }
+
+        // Text key: the file's name is LargeUtf8 (its footer keeps the type), asked with Utf8View keys.
+        let names: Vec<String> = (0..100).map(|i| format!("k{i:03}")).collect();
+        let n_batch = RecordBatch::try_from_iter([
+            ("name", Arc::new(LargeStringArray::from_iter_values(names.iter())) as ArrayRef),
+            ("body", Arc::new(StringArray::from_iter_values(names.iter().map(|n| format!("v{n}")))) as ArrayRef),
+            ("_version", Arc::new(Int64Array::from_iter_values(names.iter().map(|_| 1i64))) as ArrayRef),
+        ])?;
+        let mut n_meta = TableMeta::with_columns(vec![("name".into(), "Utf8".into()), ("body".into(), "Utf8".into()), ("_version".into(), "Int64".into())]);
+        n_meta.key = vec!["name".into()];
+        n_meta.files = vec![write("n", n_batch, 1)?];
+        let n_target: SchemaRef = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true), Field::new("_version", DataType::Int64, true)]));
+        let n_keys: Vec<ArrayRef> = vec![Arc::new(StringViewArray::from_iter_values(["k007", "zz", "k099", "k000", "k1000"]))];
+        let (rows_n, places) = found_many(&lake, "n", &n_meta, &n_keys, &n_target).await?;
+        assert_eq!(places, vec![Some(0), None, Some(1), Some(2), None]);
+        assert_eq!((body_of(&rows_n, 0), body_of(&rows_n, 1), body_of(&rows_n, 2)), ("vk007".to_string(), "vk099".to_string(), "vk000".to_string()));
+        for (name, place) in ["k007", "zz", "k099", "k000", "k1000"].iter().zip(&places) {
+            let one = lookup_versioned(&lake, "n", &n_meta, &[name.to_string()]).await?;
+            assert_eq!(one.map(|(r, v, _)| (body_of(&r, 0), v as i64)), place.map(|p| (body_of(&rows_n, p), version_of(&rows_n, p))), "{name}");
+        }
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Keys in a file's big block (past `WHOLE`, kept as its key alone) are read by their places (`row_at`), several at once, as
+    /// one key at a time reads them.
+    #[tokio::test]
+    async fn many_keys_of_a_big_block_read_their_rows_by_place() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{AsArray, StringArray};
+        use datafusion::arrow::datatypes::{Field, Int64Type, Schema, SchemaRef};
+        use datafusion::parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+        let dir = std::env::temp_dir().join(format!("pondra-found-many-big-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("body", DataType::Utf8, true), Field::new("_version", DataType::Int64, true)]));
+        let width = 5_000;
+        let body = |i: i64| format!("{i:0width$}");
+        // (one row group of 2,000 bodies of 5,000 characters: 10 MB, past WHOLE)
+        let path = "data/t/big.parquet".to_string();
+        let full = dir.join(&path);
+        std::fs::create_dir_all(full.parent().unwrap())?;
+        let props = WriterProperties::builder().set_max_row_group_row_count(Some(2_000)).set_data_page_row_count_limit(64).set_write_batch_size(64).build();
+        let mut w = ArrowWriter::try_new(std::fs::File::create(&full)?, schema.clone(), Some(props))?;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(0..2_000)),
+            Arc::new(StringArray::from_iter_values((0..2_000).map(body))),
+            Arc::new(Int64Array::from_iter_values((0..2_000).map(|_| 1))),
+        ];
+        w.write(&RecordBatch::try_new(schema.clone(), columns)?)?;
+        w.close()?;
+        let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("body".into(), "Utf8".into()), ("_version".into(), "Int64".into())]);
+        meta.key = vec!["id".into()];
+        meta.files = vec![DataFile { path, bytes: std::fs::metadata(&full)?.len(), rows: 2_000, ord: 1, ..Default::default() }];
+        let target: SchemaRef = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true), Field::new("_version", DataType::Int64, true)]));
+        let keys = [0i64, 37, 1000, 1999, 1000];
+        let (rows, places) = found_many(&lake, "t", &meta, &[Arc::new(Int64Array::from_iter_values(keys)) as ArrayRef], &target).await?;
+        assert_eq!(places, (0..5).map(Some).collect::<Vec<_>>());
+        for (p, k) in keys.iter().enumerate() {
+            assert_eq!(rows.column_by_name("body").unwrap().as_string::<i32>().value(p), body(*k), "key {k}");
+            let one = lookup_versioned(&lake, "t", &meta, &[k.to_string()]).await?.expect("found");
+            assert_eq!(one.0.column_by_name("body").unwrap().as_string::<i32>().value(0), body(*k));
+            assert_eq!(rows.column_by_name("_version").unwrap().as_primitive::<Int64Type>().value(p), one.1 as i64);
+        }
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The log tail's keys asked at once (`found_many`) are found as one key at a time finds them (`lookup_versioned`): a key
+    /// written in two commits (its newest row), a key deleted in the log, and keys never written.
+    #[tokio::test]
+    async fn a_tails_keys_find_what_one_key_finds() -> anyhow::Result<()> {
+        use crate::log::{Append, Outcome, Sequencer, Src};
+        use datafusion::arrow::array::{AsArray, StringArray};
+        use datafusion::arrow::datatypes::{Field, Int64Type, Schema, SchemaRef};
+        let lake = Lake::open(&format!("memory://tail-keys-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
+        crate::write::create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["body", "Utf8"]], "key": ["id"]}"#).await.expect("a table");
+        let seq = Sequencer::start(lake.clone(), None).await.expect("a sequencer");
+        // Three commits: 50 keys, then 10 of them again, then id 15 deleted (a row with `_deleted` true).
+        let commits: Vec<Vec<(i64, &str, bool)>> = vec![
+            (0..50).map(|i| (i, "first", false)).collect(),
+            (10..20).map(|i| (i, "second", false)).collect(),
+            vec![(15, "", true)],
+        ];
+        for (k, rows) in commits.iter().enumerate() {
+            let batch = RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef),
+                ("body", Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))) as ArrayRef),
+                ("_deleted", Arc::new(BooleanArray::from_iter(rows.iter().map(|r| Some(r.2)))) as ArrayRef),
+            ])?;
+            let src = Src { producer: format!("tail-keys-{k}"), seq: 1, prev: None, door: false, for_table: None };
+            let (ack, _) = tokio::sync::oneshot::channel();
+            let flush = crate::log::pack(&lake, &[Append { table: "t".into(), src, batch, ack, placed: None, rules: None, also: vec![], followed: None }]).await.expect("packed");
+            assert!(matches!(seq.submit(flush).await.expect("committed"), Outcome::Acks(_)), "commit {k}");
+        }
+        let meta = lake.cat.meta(&crate::store::table_key("t")).await?.expect("the table's meta");
+        let target: SchemaRef = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true), Field::new("_version", DataType::Int64, true)]));
+        let keys = [3i64, 12, 15, 77, 12];
+        let (rows, places) = found_many(&lake, "t", &meta, &[Arc::new(Int64Array::from_iter_values(keys)) as ArrayRef], &target).await?;
+        assert_eq!(places, vec![Some(0), Some(1), None, None, Some(2)]);
+        let body_of = |r: &RecordBatch, p: usize| r.column_by_name("body").unwrap().as_string::<i32>().value(p).to_string();
+        let version_of = |r: &RecordBatch, p: usize| r.column_by_name("_version").unwrap().as_primitive::<Int64Type>().value(p);
+        assert_eq!((body_of(&rows, 0), body_of(&rows, 1), body_of(&rows, 2)), ("first".to_string(), "second".to_string(), "second".to_string()));
+        assert!(version_of(&rows, 1) > version_of(&rows, 0), "the second commit's version is newer");
+        for (k, place) in keys.iter().zip(&places) {
+            let one = lookup_versioned(&lake, "t", &meta, &[k.to_string()]).await?;
+            assert_eq!(one.map(|(r, v, _)| (body_of(&r, 0), v as i64)), place.map(|p| (body_of(&rows, p), version_of(&rows, p))), "key {k}");
+        }
+        lake.cat.close().await?;
         Ok(())
     }
 

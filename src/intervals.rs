@@ -16,6 +16,7 @@ use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExp
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{cast, lit, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use crate::optimize::{wants, Looks};
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use std::sync::{Arc, LazyLock};
 
@@ -136,15 +137,41 @@ fn span(i: IntervalMonthDayNano) -> i128 {
 #[derive(Debug)]
 pub struct IntervalSpans;
 
+/// Whether `op` is a comparison `spanned` spans the sides of (when both are intervals).
+fn compares(op: &Operator) -> bool {
+    matches!(op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
+}
+
+/// Whether a step is one `IntervalSpans` may change (its look, and the rule's skip): a step that may hold an interval
+/// (`may_interval`), and a Sort (its keys may be intervals) or one with a comparison, BETWEEN or IN list among its
+/// expressions. `may_interval` alone says yes on any step with a function or an aggregate, so a plain GROUP BY would never
+/// be skipped without the second part. The rule changes a step only through `spanned` or a Sort's key, so a step with
+/// neither comes back as it was.
+fn spans(plan: &LogicalPlan) -> bool {
+    may_interval(plan)
+        && (matches!(plan, LogicalPlan::Sort(_))
+            || crate::optimize::any_expr(plan, &mut |e| match e {
+                Expr::BinaryExpr(b) => compares(&b.op),
+                Expr::Between(_) | Expr::InList(_) => true,
+                _ => false,
+            }))
+}
+
+impl Looks for IntervalSpans {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        spans(step)
+    }
+}
+
 impl AnalyzerRule for IntervalSpans {
     fn name(&self) -> &str {
         "pondra_interval_spans"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         use crate::optimize::{expr_up, exprs_mapped, plans_up};
         plans_up(plan, &mut |plan| {
-            if !may_interval(&plan) {
+            if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (most steps of most queries: no interval can meet anything there)
             }
             let mut schema = merge_schema(&plan.inputs());
@@ -178,7 +205,7 @@ fn span_of(e: Expr) -> Expr {
 /// `e` with the interval sides of a comparison, a BETWEEN or an IN list spanned (`IntervalSpans`).
 fn spanned(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(match e {
-        Expr::BinaryExpr(mut b) if matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) && interval(&b.left, schema) && interval(&b.right, schema) => {
+        Expr::BinaryExpr(mut b) if compares(&b.op) && interval(&b.left, schema) && interval(&b.right, schema) => {
             b.left = Box::new(span_of(*b.left));
             b.right = Box::new(span_of(*b.right));
             Transformed::yes(Expr::BinaryExpr(b))

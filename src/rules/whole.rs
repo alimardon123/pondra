@@ -14,6 +14,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+use crate::rules_of_change::ChangeRules;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -56,7 +57,7 @@ impl Whole {
         let ast::SetExpr::Select(s) = q.body.as_mut() else { bail!("a rule's finish is a SELECT: {sql}") };
         s.projection.push(ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(ast::Ident::with_quote('"', TAKEN)))); // (a pick taken back: worked out from the table)
         let columns = [(KEY, "Boolean"), (HOLDS, "Boolean"), (TAKEN, "Int64")].map(|(c, t)| (c.to_string(), t.to_string())).to_vec();
-        Ok(crate::table_record::Finish { sql: q.to_string(), columns, ..Default::default() })
+        Ok(crate::table_record::Finish { sql: crate::text::print(&*q), columns, ..Default::default() })
     }
 }
 
@@ -95,9 +96,8 @@ pub fn format(rules: &[Expect]) -> u32 {
     }
 }
 
-/// The aggregates a rule's running total keeps, as a refusal names them.
-const KEPT: &str = "count, sum, avg, min, max, bool_and and bool_or";
-const KEPT_NAMES: [&str; 7] = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or"];
+/// Whether aggregate `name` is kept as a rule's running total (`rules_of_change::Partial::totals`).
+fn kept(name: &str) -> bool { ChangeRules::get().aggregate(name).is_some_and(|a| a.kept.totals()) }
 
 /// The session's aggregate functions' names (`finish::split` takes them as a set).
 fn aggregates(base: &SessionContext) -> HashSet<String> { base.state_ref().read().aggregate_functions().keys().cloned().collect() }
@@ -107,7 +107,7 @@ fn lower(n: &ast::ObjectName) -> String { n.0.last().map(|p| p.to_string().trim_
 /// `check` as a whole-table rule, when it reads an aggregate (None: a row's rule). Refused, in Postgres's codes: a column
 /// read outside an aggregate (42803: the table is one group), an aggregate inside another (42803), a window function
 /// (42P20), a subquery (0A000, step 9 Q1c), and an aggregate that can't be kept as a running total (0A000: DISTINCT, a
-/// variance, …, which `finish::split` and `KEPT` name).
+/// variance, …, which `finish::split` and the change rules' `totals` name).
 pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
     let Ok(mut e) = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()) else { return Ok(None) }; // (its planning says why)
     let is_aggregate = |f: &ast::Function| f.over.is_none() && base.state_ref().read().aggregate_functions().contains_key(&lower(&f.name));
@@ -118,10 +118,10 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
             ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in a rule (a rule reading another table comes with step 9 Q1c)")),
             ast::Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in a rule")),
             ast::Expr::Function(f) if is_aggregate(f) && matches!(&f.args, ast::FunctionArguments::List(l) if l.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct)) => {
-                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: {KEPT} are kept", lower(&f.name))))
+                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: {} are kept", lower(&f.name), ChangeRules::get().totals())))
             }
-            ast::Expr::Function(f) if is_aggregate(f) && !KEPT_NAMES.contains(&lower(&f.name).as_str()) => {
-                Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: {KEPT} are", lower(&f.name))))
+            ast::Expr::Function(f) if is_aggregate(f) && !kept(&lower(&f.name)) => {
+                Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: {} are", lower(&f.name), ChangeRules::get().totals())))
             }
             ast::Expr::Function(f) if is_aggregate(f) => {
                 any = true;
@@ -190,7 +190,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
         Err(e) => return Err(crate::codes::coded("0A000", format!("EXPECT ({check}): {e:#}"))),
     };
     if let Some((call, _, _)) = split.columns.iter().find(|(_, _, kind)| !matches!(*kind, "count" | "sum" | "min" | "max")) {
-        return Err(crate::codes::coded("0A000", format!("{call} isn't kept as a rule's running total: {KEPT} are")));
+        return Err(crate::codes::coded("0A000", format!("{call} isn't kept as a rule's running total: {} are", ChangeRules::get().totals())));
     }
     let picks = split.columns.iter().any(|(_, _, kind)| matches!(*kind, "min" | "max"));
     Ok(Some(Whole { split, picks }))
@@ -253,13 +253,19 @@ impl Partials {
     pub fn of(&self, rows: &RecordBatch) -> Result<RecordBatch> {
         let mut columns: Vec<ArrayRef> = vec![Arc::new(BooleanArray::from(vec![true]))];
         for ((agg, filter, _), field) in self.aggs.iter().zip(&self.schema.fields()[1..]) {
-            let mut args = agg.expressions().iter().map(|e| e.evaluate(rows)?.into_array(rows.num_rows())).collect::<datafusion::error::Result<Vec<ArrayRef>>>()?;
-            if let Some(f) = filter {
-                let mask = f.evaluate(rows)?.into_array(rows.num_rows())?;
-                let mask = mask.as_boolean_opt().context("a FILTER that is not a condition")?;
-                let mask = if mask.null_count() > 0 { datafusion::arrow::compute::prep_null_mask_filter(mask) } else { mask.clone() };
-                args = args.iter().map(|a| datafusion::arrow::compute::filter(a, &mask)).collect::<Result<_, _>>()?;
-            }
+            // The FILTER cuts the rows first (a row it drops can't overflow a total): the arguments see only the rows kept.
+            let kept;
+            let batch = match filter {
+                Some(f) => {
+                    let mask = f.evaluate(rows)?.into_array(rows.num_rows())?;
+                    let mask = mask.as_boolean_opt().context("a FILTER that is not a condition")?;
+                    let mask = if mask.null_count() > 0 { datafusion::arrow::compute::prep_null_mask_filter(mask) } else { mask.clone() };
+                    kept = datafusion::arrow::compute::filter_record_batch(rows, &mask)?;
+                    &kept
+                }
+                None => rows,
+            };
+            let args = agg.expressions().iter().map(|e| e.evaluate(batch)?.into_array(batch.num_rows())).collect::<datafusion::error::Result<Vec<ArrayRef>>>()?;
             let mut acc = agg.create_accumulator()?;
             acc.update_batch(&args)?;
             let value = acc.evaluate()?.to_array_of_size(1)?;
@@ -454,5 +460,22 @@ mod tests {
         assert!(format!("{err:#}").to_lowercase().contains("overflow"), "{err:#}");
         let fine = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![Some(5), None]))]).unwrap();
         assert_eq!(p.of(&fine).unwrap().num_rows(), 1, "and a batch within BIGINT adds up as before");
+    }
+
+    /// 12-09 audit M7: a FILTER cuts the rows before a running total adds them, so a row it drops can't overflow the total
+    /// (`a = 2^62` under `sum(a * 2) FILTER (WHERE a < 10)` answers, as its query does); unfiltered, the overflow is refused.
+    #[test]
+    fn a_rules_filter_cuts_rows_before_its_totals_add_them() {
+        let schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Int64, true)]));
+        let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![Some(i64::MAX / 2 + 1), Some(3), None]))]).unwrap();
+        let p = Partials::plan(base(), &schema, &of("sum(amount * 2) FILTER (WHERE amount < 10) >= 0", base()).unwrap().unwrap()).unwrap();
+        let part = p.of(&b).expect("the row the FILTER drops is not added");
+        assert_eq!(part.num_rows(), 1);
+        let sum = p.merges().find(|(_, k)| *k == "sum").map(|(n, _)| n).expect("a sum column");
+        let got = datafusion::arrow::util::display::array_value_to_string(part.column_by_name(&sum).unwrap(), 0).unwrap();
+        assert_eq!(got, "6", "3 * 2: {part:?}");
+        let p = Partials::plan(base(), &schema, &of("sum(amount * 2) >= 0", base()).unwrap().unwrap()).unwrap();
+        let err = p.of(&b).err().expect("unfiltered, the same overflow refused");
+        assert!(format!("{err:#}").to_lowercase().contains("overflow"), "{err:#}");
     }
 }

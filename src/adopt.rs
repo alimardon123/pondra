@@ -22,8 +22,14 @@ use futures::{StreamExt, TryStreamExt};
 /// day or its truncated value but not its bucket, so those appends are copied too, split as the table's own writes are
 /// (audit 11-21 M1). (A keyed table's: not yet.) Not a table with checks: no footer says a row holds a condition (a NOT NULL
 /// its null counts do, `footer`), so its rows are copied through them (`write::write_files`): a row that breaks a CHECK is
-/// refused (23514), and what the others find commits with them. Not a table with FOREIGN KEYs checked on writes either (`links`).
-pub fn fits_as_written(meta: &TableMeta) -> bool { !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() && meta.links().next().is_none() }
+/// refused (23514), and what the others find commits with them. Not a table with FOREIGN KEYs checked on writes either (`links`),
+/// nor one with a `varchar(n)` column: no footer says a value's length, and the Postgres port sends `n` as the column's typmod
+/// (`pg::typmod`), so its rows are copied through `rules::checked` (22001, or cut to `n`). Nor one with an enum column, named
+/// or inline: no footer says a value is one of its labels, and the Postgres port sends a named one as its type (22P02).
+pub fn fits_as_written(meta: &TableMeta) -> bool {
+    !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() && meta.links().next().is_none()
+        && !meta.list().columns.iter().any(|c| c.labels.is_some() || c.held.as_deref().and_then(crate::rules::typed::length).is_some())
+}
 
 /// Is a field of the table's partition spec a bucket?
 fn bucketed(meta: &TableMeta) -> bool {
@@ -56,6 +62,30 @@ mod as_written_tests {
         assert!(fits_as_written(&meta));
         meta.checks = vec![("t_id_check".into(), "id > 0".into())];
         assert!(!fits_as_written(&meta));
+    }
+
+    /// A table with a `varchar(n)` column takes another engine's files through its rules too: no footer says a value's
+    /// length, and the Postgres port sends `n` as the column's typmod. A plain text column or a uuid doesn't stop it.
+    #[test]
+    fn a_varchar_tables_appends_are_copied_through_its_rules() {
+        let made = |held: &str| {
+            let columns = vec![("id".into(), "Int64".into()), ("s".into(), "Utf8".into())];
+            TableMeta::made(crate::store::Made { columns, sql_types: [("s".to_string(), held.to_string())].into(), ..Default::default() })
+        };
+        assert!(!fits_as_written(&made("varchar(3)")));
+        assert!(fits_as_written(&made("uuid")));
+    }
+
+    /// A table with an enum column, named or inline, takes another engine's files through its rules: no footer says a value
+    /// is one of its labels.
+    #[test]
+    fn an_enum_tables_appends_are_copied_through_its_rules() {
+        let made = |of: Option<&str>| {
+            let columns = vec![("id".into(), "Int64".into()), ("m".into(), "Utf8".into())];
+            let labels = crate::table_record::Enum { of: of.map(String::from), labels: vec!["sad".into(), "ok".into()] };
+            TableMeta::made(crate::store::Made { columns, enums: [("m".to_string(), labels)].into(), ..Default::default() })
+        };
+        assert!(!fits_as_written(&made(Some("mood"))) && !fits_as_written(&made(None)));
     }
 }
 
@@ -176,7 +206,7 @@ pub struct FileCommit {
     pub removed: Vec<String>,
     pub deleted: Vec<(String, crate::scan::Delete, u64)>,
     pub new: Option<TableMeta>,
-    /// The producer its commit is recorded under, once: `job:{job}` if None (a view's filling names its own, `fill:{view}`,
+    /// The producer its commit is recorded under, once: `job:{job}` if None (a view's filling names its own, `fill:{id}`,
     /// which says the view is filled: `views::Streamed`).
     pub producer: Option<String>,
     /// Another engine's own id for the version its commit makes, and its summary's keys (ADR-028, `stamps::name`).
@@ -221,6 +251,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
             if !c.added.is_empty() {
                 crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
             }
+            if !c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty() {
+                crate::views::not_taken_back(lake, &c.table, &meta).await?; // (a keyed table's rows its views take back are looked up on the leader)
+            }
             if (!c.removed.is_empty() || !c.deleted.is_empty()) && meta.expect.iter().any(crate::rules::whole::is_whole) {
                 // (the rows its files took out would be read back to take theirs back: not yet)
                 return Err(crate::codes::coded("0A000", format!("{} keeps whole-table rules' running totals, which another engine's delete or rewrite of its files would leave wrong: change its rows through Pondra (DELETE, UPDATE)", c.table)));
@@ -255,9 +288,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
                     }
                 }
             }
-            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false }; // (the job, once)
+            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone() });
+            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
             let (record, lost) = match crate::copy::load_of(&c.job) {
                 Some(load) => crate::copy::entries(lake, &load, &c.job, c.added.iter().map(|f| f.rows).sum()).await?,
@@ -292,8 +325,15 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
 /// Whether they went in now (else they were in already).
 pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows: RecordBatch, job: &str) -> Result<bool> {
     use crate::log::{Append, Outcome, Src};
-    if lake.cat.meta(&table_key(table)).await?.is_some_and(|m| !m.expect.is_empty() || m.links().next().is_some()) {
-        return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach another engine's change to a keyed table yet")));
+    if let Some(m) = lake.cat.meta(&table_key(table)).await? {
+        // (a looked-up table's rows packed by another engine's change would come back stale, `log::commit`, and be dropped)
+        if m.looked_up {
+            return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));
+        }
+        crate::views::not_taken_back(lake, table, &m).await?; // (nor views that take back the rows it replaces: B3)
+        if !m.expect.is_empty() || m.links().next().is_some() {
+            return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach another engine's change to a keyed table yet")));
+        }
     }
     let first = loop {
         if let Some(first) = lake.ids.take(rows.num_rows() as u64) {
@@ -302,11 +342,12 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
         lake.ids.refill(seq.block().await?);
     };
     let batch = crate::sys::stamp(&rows, first)?;
-    let append = Append { table: table.into(), src: Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] };
+    let append = Append { table: table.into(), src: Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
     loop {
         match seq.submit(crate::log::pack(lake, std::slice::from_ref(&append)).await?).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: derive again)
             Outcome::Acks(a) if a.iter().any(|a| a.refused) => anyhow::bail!("{table} has a UNIQUE constraint: another engine's change to it isn't checked"),
+            Outcome::Acks(a) if a.iter().any(|a| a.stale) => anyhow::bail!("GROUP BY views joined {table} while another engine's change to it was written: run it again"),
             Outcome::Acks(a) => return Ok(a.iter().all(|a| !a.duplicate)),
             Outcome::Retry(_) => return Ok(false),
             Outcome::Refused(why) => anyhow::bail!(why),
