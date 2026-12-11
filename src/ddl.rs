@@ -4481,7 +4481,7 @@ async fn make_staged(lake: &Lake, here: &str, staged: &str, d: Ddl, by: &crate::
     let made = async {
         let made = materialized(lake, staged, sql, options, text, by).await?;
         // (a new query that reads `here` through a view, a plain one over it or a view over that: refused, as a self-read is)
-        let through = readers_through(lake, here).await?;
+        let through = readers_through(lake, here, &["q/", "v/"]).await?;
         ensure!(!through.contains(&format!("v/{staged}")) && !through.contains(&format!("v/{}", crate::once::open(staged))), self_read(here));
         if let Some(meant) = meant {
             crate::about::carry(lake, staged, meant).await?;
@@ -4523,14 +4523,16 @@ async fn staged_fits(lake: &Lake, here: &str, d: &Ddl) -> Result<bool> {
     Ok(crate::format::reached_now(lake, crate::format::JOB_IDS).await? && crate::format::reached_now(lake, crate::format::NAMED).await?)
 }
 
-/// Every reader key reached from `name` through the views that read it, plain or materialized, at any depth (`reader_keys`, followed
-/// from each `q/` and `v/` key to that view's readers): what a new view over `name` would read through them. Each view is asked once,
-/// so a loop ends.
-pub(crate) async fn readers_through(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
+/// Every reader key reached from `name` through the views that read it, at any depth (`reader_keys`, followed from each key under
+/// one of `follow` to that view's readers): the one walk for who reads through a table or a view. `["q/", "v/"]`, plain and
+/// materialized: what a new view over `name` would read through them (`make_staged`). `["q/"]`, plain views alone: what reads a
+/// table's columns as they are, which a view of a materialized view doesn't (it reads its table's columns as nullable:
+/// `views::sums_nullable`). Each view is asked once, so a loop ends.
+pub(crate) async fn readers_through(lake: &Lake, name: &str, follow: &[&str]) -> Result<std::collections::BTreeSet<String>> {
     let (mut keys, mut asked, mut stack) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), vec![name.to_string()]);
     while let Some(n) = stack.pop() {
         for key in reader_keys(lake, &n).await? {
-            if let Some(view) = key.strip_prefix("q/").or_else(|| key.strip_prefix("v/")) {
+            if let Some(view) = follow.iter().find_map(|p| key.strip_prefix(p)) {
                 if asked.insert(view.to_string()) {
                     stack.push(view.to_string());
                 }

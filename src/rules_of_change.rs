@@ -5,7 +5,7 @@
 use crate::registry::{Registry, Section};
 use crate::store::TableMeta; // (G1a-1b)
 use crate::views::View; // (G1a-1b)
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::catalog::TableProvider;
 use datafusion::common::{Column, TableReference};
 use datafusion::logical_expr::{Aggregate, Distinct, Expr, JoinType, LogicalPlan};
@@ -205,15 +205,38 @@ static AGGREGATES: &[AggregateRule] = &[
     AggregateRule { names: &[crate::fvar::VAR_PARTS], kept: Partial::State, extension: "engine" },
 ];
 
-/// Each node of `plan`, top down, subqueries included (`apply_with_subqueries`, as `across` walks), with its rule; `of`
-/// is the view's source, which `Node::reads` marks.
+/// Each node of `plan`, top down, subqueries included (`visit_with_subqueries`, as `across` walks), with its rule; `of`
+/// is the view's source, which `Node::reads` marks. A node under an alias naming `of` reads it too: a table read through
+/// `query::named` (a column renamed, dropped, moved or read as another type) is its plan inlined under its name, over a scan
+/// of no name (`?table?`) that is still its source's, not another table's.
 fn walk(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
-    let mut nodes = vec![];
-    let _ = plan.apply_with_subqueries(|n| {
-        nodes.push(ruled(n, rules, of));
-        Ok(TreeNodeRecursion::Continue)
-    });
-    nodes
+    struct Walk<'a> {
+        rules: &'a ChangeRules,
+        of: &'a TableReference,
+        nodes: Vec<Node>,
+        /// The aliases naming `of` the walk is under.
+        under: usize,
+    }
+    impl Walk<'_> {
+        fn names(&self, n: &LogicalPlan) -> usize { (matches!(n, LogicalPlan::SubqueryAlias(_)) && crate::rerun::names(n, self.of)) as usize }
+    }
+    impl<'n> TreeNodeVisitor<'n> for Walk<'_> {
+        type Node = LogicalPlan;
+        fn f_down(&mut self, n: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
+            let mut node = ruled(n, self.rules, self.of);
+            node.reads |= self.under > 0;
+            self.nodes.push(node);
+            self.under += self.names(n);
+            Ok(TreeNodeRecursion::Continue)
+        }
+        fn f_up(&mut self, n: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
+            self.under -= self.names(n);
+            Ok(TreeNodeRecursion::Continue)
+        }
+    }
+    let mut w = Walk { rules, of, nodes: vec![], under: 0 };
+    let _ = plan.visit_with_subqueries(&mut w);
+    w.nodes
 }
 
 /// A node of a view's plan, with its rule (`walk`).
@@ -227,7 +250,7 @@ pub struct Node {
     pub why: Option<String>,
     /// How a reason names it: its entry's `words`, or its kind when it has none.
     pub words: String,
-    /// It reads the view's source: a scan of it, itself or under it.
+    /// It reads the view's source: a scan of it, itself or under it, or it is under an alias naming it (`walk`).
     pub reads: bool,
 }
 

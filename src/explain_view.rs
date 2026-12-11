@@ -333,6 +333,17 @@ mod tests {
         let node = crate::auth::Principal::node();
         let Some(Stmt::Ddl(d)) = crate::write::parse("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region") else { panic!("a statement") };
         crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
+        // (a table with a column renamed is read through `query::named`: its plan inlined under its name, over a scan of no name
+        // (`?table?`), said as the scan it is, of its source or of another table)
+        crate::write::create_table(&lake, "moved", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#).await?;
+        crate::write::create_table(&lake, "places", r#"{"columns": [["region", "Utf8"], ["team", "Utf8"]]}"#).await?;
+        for alter in ["ALTER TABLE moved RENAME COLUMN amount TO total", "ALTER TABLE places RENAME COLUMN team TO crew"] {
+            let Some(Stmt::Ddl(d)) = crate::write::parse(alter) else { panic!("{alter}") };
+            crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
+        }
+        let renamed = said("CREATE MATERIALIZED VIEW crews AS SELECT p.crew, max(m.total) AS most FROM moved m JOIN places p ON m.region = p.region GROUP BY p.crew", false).await?;
+        let scans: Vec<String> = get(&renamed, "node").into_iter().filter(|n| n.starts_with("scan")).collect();
+        assert_eq!(scans, [format!("scan of its source: {row}"), format!("scan of another table: {row}")], "{renamed:?}");
         let again = said("CREATE OR REPLACE MATERIALIZED VIEW by_region AS SELECT region, min(amount) AS least FROM orders GROUP BY region", false).await?;
         assert!(get(&again, "changes")[0].starts_with("an UPDATE or DELETE of orders") && get(&again, "note")[0].starts_with("by_region exists") && !format!("{again:?}").contains("explained_"), "{again:?}");
         let e = said("CREATE MATERIALIZED VIEW orders AS SELECT nope FROM orders", false).await.unwrap_err();
