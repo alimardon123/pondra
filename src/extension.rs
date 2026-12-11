@@ -1633,6 +1633,8 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         {
             r.section_mut::<crate::statements::Installs>().set(asked::ask, keep_object, asked::claims);
             r.section_mut::<crate::ext_names::FormatHost>().loads(|lake, ctx, format| Box::pin(call::formats_into(lake, ctx, format)));
+            // (a call's work is its part's, which no row count bounds: a plan that makes one is never light)
+            r.section_mut::<crate::query::OwnCode>().add(|f| f.inner().is::<call::Call>(), |f| f.inner().is::<call::fold::Folded>());
         }
     },
 };

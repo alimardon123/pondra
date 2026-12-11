@@ -801,6 +801,19 @@ fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> bool {
     .unwrap_or(true)
 }
 
+/// `plan` with its read of table `of` replaced by `f` of it, the nodes over it as they are: the lowest node that names the
+/// table (`names`), its scan or, where its columns were renamed, dropped, moved or relabeled, the alias of the view
+/// `query::named` reads it through, whose columns are SQL's (the scan under it holds the stored ones). What takes its
+/// place in SQL's columns (a change's rows, `in_place_of`) takes the alias's.
+fn cut_read(plan: &LogicalPlan, of: &TableReference, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>) -> Result<LogicalPlan> {
+    let lowest = || names(plan, of) && !plan.inputs().iter().any(|i| i.exists(|p| Ok(names(p, of))).unwrap_or(true));
+    match plan {
+        LogicalPlan::TableScan(_) => f(plan),
+        _ if lowest() => f(plan),
+        _ => Ok(plan.with_new_exprs(plan.expressions(), vec![cut_read(plan.inputs()[0], of, f)?])?),
+    }
+}
+
 /// The columns of a projection over `agg` that are its `GROUP BY` expressions, in their order, if
 /// every one is.
 fn selected(plan: &LogicalPlan, agg: &Aggregate) -> Option<Vec<String>> {
@@ -1242,6 +1255,12 @@ pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
     lake.state::<Kept>().ok()?.pace.failing(view, of)
 }
 
+/// View `name`'s look failed before its turn (its schedule): noted on its pace, logged when new, and the other views go on.
+fn failed(kept: &Kept, name: &str, e: anyhow::Error) {
+    let what = format!("materialized view {name}");
+    kept.pace.with_new(name, |runs| runs.failed.note(&what, Some(format!("{e:#}"))));
+}
+
 /// Why `view`'s newest run here went its way (`to_run`'s pick: by key and which keys, whole, a span…), as `pondra.flows`
 /// says it: kept by the node that paces its runs, as `failing` is, so none on another node, or before its first run since
 /// this one started. `pondra.runs` keeps every run's. `of`: the view's `identity`.
@@ -1271,8 +1290,20 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         let r = v.rerun.as_ref().expect("filtered");
         let job = crate::views::job_id(&name, &v).to_string();
         let tick = match (&r.moves.cron, &r.moves.after[..]) {
-            (Some(cron), _) => cron_tick(lake, &name, &job, cron).await?,
-            (None, [_, ..]) => after_tick(lake, &name, &job, &r.moves.after).await?,
+            (Some(cron), _) => match cron_tick(lake, &name, &job, cron).await {
+                Ok(t) => t,
+                Err(e) => {
+                    failed(&kept, &name, e);
+                    continue;
+                }
+            },
+            (None, [_, ..]) => match after_tick(lake, &name, &job, &r.moves.after).await {
+                Ok(t) => t,
+                Err(e) => {
+                    failed(&kept, &name, e);
+                    continue;
+                }
+            },
             (None, []) => None,
         };
         let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&job))).await?.is_none();
@@ -1781,14 +1812,15 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     if unfollow(&src).is_some() {
         return Ok(None);
     }
-    let (rows, gone) = change(lake, &v.source, done, now, None).await?;
+    let (rows, gone) = crate::jobs::change(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?;
     if let Some(g) = gone {
         if g.count().await? > 0 {
             return Ok(None); // (a row deleted or replaced: the next one up is in the table alone)
         }
     }
     let rows = rows.into_unoptimized_plan();
-    let over_rows = |p: &LogicalPlan| cut_scan(p, &|scan: &LogicalPlan| in_place_of(scan, &rows));
+    let of = table_ref(&v.source);
+    let over_rows = |p: &LogicalPlan| cut_read(p, &of, &|read: &LogicalPlan| in_place_of(read, &rows));
     let first = match Top::beneath(&plan) {
         // (a window's: the rows under it read, and each key's first counted from them, not sorted whole by the window)
         Some((under, shown)) => {
@@ -2193,7 +2225,7 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
         for (t, cols) in tables {
             let name = scanned(&t).and_then(|t| named(t, joins)).context("its windows join a table the view doesn't follow")?;
             let k = cols.iter().zip(&by).enumerate().map(|(i, (c, k))| Ok(cast(ident(&c.name), input.schema().qualified_field_from_column(k)?.1.data_type().clone()).alias(format!("__k{i}"))));
-            let k = changed(lake, name, done, now).await?.select(k.collect::<Result<Vec<_>>>()?)?;
+            let k = crate::jobs::changed(lake, &crate::jobs::Input::commits(name, done, now)).await?.select(k.collect::<Result<Vec<_>>>()?)?;
             keys = Some(match keys {
                 Some(all) => all.union(k)?,
                 None => k,
@@ -2204,8 +2236,8 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
     // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
     // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
     let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
-    let rows = changed(lake, &v.source, done, now).await?.into_unoptimized_plan();
-    let low = cut_scan(&k.low, &|scan: &LogicalPlan| in_place_of(scan, &rows))?;
+    let rows = crate::jobs::changed(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?.into_unoptimized_plan();
+    let low = cut_read(&k.low, &table_ref(&v.source), &|read: &LogicalPlan| in_place_of(read, &rows))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
     let Some(f) = spanned.then(|| Frame::of(plan)).flatten() else {
         let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
@@ -2450,41 +2482,29 @@ impl Span {
     }
 }
 
-/// `rows` in the place of the table's `scan`: the scan's columns by name and type (NULL where `rows` has
-/// none, as a system column), under the scan's name, so the nodes over it read them as they read the table.
+/// `rows` in the place of the table's `scan` (or of the alias over it, `cut_read`): its columns by name and type (NULL
+/// where `rows` has none, as a system column), under its name, so the nodes over it read them as they read the table.
 /// (A view registered under the table's name would be planned inline, as a union under the stack.)
 fn in_place_of(scan: &LogicalPlan, rows: &LogicalPlan) -> Result<LogicalPlan> {
-    let LogicalPlan::TableScan(t) = scan else { bail!("the view's table is read another way") };
+    let name = match scan {
+        LogicalPlan::TableScan(t) => t.table_name.clone(),
+        LogicalPlan::SubqueryAlias(a) => a.alias.clone(),
+        _ => bail!("the view's table is read another way"),
+    };
     let columns = scan.schema().fields().iter().map(|f| Ok(match rows.schema().has_column_with_unqualified_name(f.name()) {
         true => cast(ident(f.name()), f.data_type().clone()).alias(f.name()),
         false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
     }));
-    Ok(LogicalPlanBuilder::from(rows.clone()).project(columns.collect::<Result<Vec<_>>>()?)?.alias(t.table_name.clone())?.build()?)
+    Ok(LogicalPlanBuilder::from(rows.clone()).project(columns.collect::<Result<Vec<_>>>()?)?.alias(name)?.build()?)
 }
 
-/// `source`'s rows commits (after, upto] changed, its columns as SQL names them: what they wrote
-/// (`_version` says which commit wrote a row, `sys.rs`), the old versions they put in
-/// `{source}$deleted`, and the rows file commits took out.
-async fn changed(lake: &Lake, source: &str, after: u64, upto: u64) -> Result<DataFrame> {
-    let (wrote, gone) = change(lake, source, after, upto, None).await?;
-    Ok(match gone {
-        Some(g) => wrote.union(g)?,
-        None => wrote,
-    })
-}
-
-/// `changed` in two: the rows commits (after, upto] wrote, and those they took away (old versions, rows taken out of
-/// files), when the table may have any. `exact`: the table read exactly as of `upto` (`query::session_as_of`) in that
-/// scope (a step of a GROUP BY over joins, `moved_rows`); else its files as they are, with the log to `upto`, as the
-/// node's own (a run by key's change).
-async fn change(lake: &Lake, source: &str, after: u64, upto: u64, exact: Option<&crate::rights::Scope>) -> Result<(DataFrame, Option<DataFrame>)> {
+/// The rows commits (after, upto] wrote to `source`, and those they took away (old versions, rows taken out of files),
+/// when the table may have any, the table read exactly as of `upto` (`query::session_as_of`) in `scope`: a step of a
+/// GROUP BY over joins reads an append table's change so (`moved_rows`). (A run by key's change: `jobs::change`.)
+async fn change(lake: &Lake, source: &str, after: u64, upto: u64, scope: &crate::rights::Scope) -> Result<(DataFrame, Option<DataFrame>)> {
     let meta: TableMeta = lake.cat.get(&table_key(source)).await?.with_context(|| format!("no table {source}"))?;
-    let node = crate::auth::Principal::node().scope; // (the node's own work)
     let sql = format!("SELECT {VERSION} FROM {}", crate::write::sql_name(source));
-    let ctx = match exact {
-        Some(scope) => crate::query::session_as_of(lake, &sql, upto, scope).await?,
-        None => session_for(lake, &sql, "", Some(upto), &node).await?,
-    };
+    let ctx = crate::query::session_as_of(lake, &sql, upto, scope).await?;
     let within = |df: DataFrame| df.filter(ident(VERSION).gt(lit(after as i64)).and(ident(VERSION).lt_eq(lit(upto as i64))));
     let new = within(ctx.table(table_ref(source)).await?)?;
     let columns: Vec<(String, DataType)> = meta.logical_columns().iter().map(|(c, _)| Ok((c.clone(), new.schema().field_with_unqualified_name(c)?.data_type().clone()))).collect::<Result<_>>()?;
@@ -2511,7 +2531,7 @@ async fn change(lake: &Lake, source: &str, after: u64, upto: u64, exact: Option<
     };
     let deleted = crate::sys::deleted(source);
     if let (true, Some(dmeta)) = (meta.changed, lake.cat.get::<TableMeta>(&table_key(&deleted)).await?) {
-        let t = crate::query::table_view_once(lake, &ctx, &deleted, Arc::new(crate::sys::with_sys(&dmeta)), Some(upto), &node).await?;
+        let t = crate::query::table_view_once(lake, &ctx, &deleted, Arc::new(crate::sys::with_sys(&dmeta)), Some(upto), scope).await?;
         add(pick(within(ctx.read_table(crate::query::named(&ctx, t, &dmeta, false)?)?)?)?)?;
     }
     let out = crate::change::taken_out(lake, source, after, Some(upto)).await?;
@@ -2541,7 +2561,7 @@ pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64, sc
     let schema = crate::answer::schema(&meta.sql_columns())?;
     let shaped = |b: Vec<RecordBatch>| -> Result<Vec<RecordBatch>> { b.iter().filter(|b| b.num_rows() > 0).map(|b| crate::query::conform(b, &schema)).collect() };
     if meta.key.is_empty() {
-        let (wrote, gone) = change(lake, table, done, now, Some(scope)).await?;
+        let (wrote, gone) = change(lake, table, done, now, scope).await?;
         let gone = match gone {
             Some(g) => frame_rows(g).await?,
             None => vec![],

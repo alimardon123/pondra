@@ -1192,7 +1192,9 @@ fn pg_said<'a>(sql: &'a str, user: &str, schema: impl FnOnce() -> String) -> (st
     let sql = sql.trim().trim_end_matches(';');
     let (mut said, rewritten) = match crate::pg_catalog::wanted(sql) {
         true => {
-            let r = crate::pg_catalog::rewrite(sql, user, &schema());
+            // (a driver's own catalog query Pondra answers in its own words: asyncpg's type lookup)
+            let driver = crate::pg_catalog::driver_query(sql);
+            let r = crate::pg_catalog::rewrite(driver.as_deref().unwrap_or(sql), user, &schema());
             let changed = r != sql;
             (Cow::Owned(r), changed)
         }
@@ -1358,8 +1360,14 @@ fn statement_end(out: Result<PgWireResult<Response>, String>) -> anyhow::Result<
 /// Columns as Postgres sees them, and the Arrow types their values are sent as.
 fn fields(schema: &Schema, format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<FieldInfo>>, Vec<DataType>) {
     let types: Vec<(Type, DataType)> = schema.fields().iter().enumerate().map(|(i, f)| field_type(f, format(i))).collect();
-    let info = schema.fields().iter().zip(&types).enumerate().map(|(i, (f, (t, _)))| FieldInfo::new(crate::pg_names::shown(f).to_string(), None, None, t.clone(), format(i))).collect();
+    let info = schema.fields().iter().zip(&types).enumerate().map(|(i, (f, (t, _)))| info(f, t.clone(), format(i))).collect();
     (Arc::new(info), types.into_iter().map(|(_, a)| a).collect())
+}
+
+/// A column as RowDescription says it, whether a statement's Describe or its run sends it: its name as shown, its type, and
+/// its typmod (`typmod`).
+fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -> FieldInfo {
+    FieldInfo::new(crate::pg_names::shown(f).to_string(), None, None, t, format).with_type_modifier(typmod(f))
 }
 
 /// `row(columns, i)` for each row of `b`, its columns cast to `types` first: a column of a type sent as text whose storage
@@ -1367,7 +1375,14 @@ fn fields(schema: &Schema, format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<Fi
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
         Some(show) if *t == DataType::Utf8 => show(c),
-        _ => cast(c, t).map_err(anyhow::Error::from),
+        _ => match typmod(f) {
+            // (a `varchar(n)` row a write kept before writes cut trailing spaces to `n`: cut so here, as its typmod says)
+            m if m >= 4 => {
+                let c = cast(c, t)?;
+                Ok(crate::rules::typed::cut_all(&c, (m - 4) as usize)?.unwrap_or(c))
+            }
+            _ => cast(c, t).map_err(anyhow::Error::from),
+        },
     };
     match b.columns().iter().zip(fields.iter().zip(types)).map(sent).collect::<anyhow::Result<Vec<_>>>() {
         Ok(cols) => (0..b.num_rows()).map(|i| row(&cols, i)).collect(),
@@ -1375,8 +1390,9 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
     }
 }
 
-/// A column's Postgres type and the Arrow type its values are sent as: a uuid's, json's or jsonb's
-/// (`pg_types::typed` marks one), an INET's (its bytes, `PgInet`), a catalog's `"char"`, else its Arrow type's.
+/// A column's Postgres type and the Arrow type its values are sent as: a uuid's, json's, jsonb's, a `varchar(n)`'s or a
+/// named enum type's (`pg_types::typed` marks one; an enum by its type's oid, as `pg_type` lists it), an INET's (its
+/// bytes, `PgInet`), a catalog's `"char"`, else its Arrow type's. A `varchar(n)`'s length goes as its typmod (`typmod`).
 fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (Type, DataType) {
     if crate::pg_types::is_char(f) {
         return (Type::CHAR, DataType::Utf8); // (a catalog's kind: `pg_catalog::CHARS`)
@@ -1391,7 +1407,21 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
         Some(Ty::Uuid) => (Type::UUID, DataType::Utf8),
         Some(Ty::Json) => (Type::JSON, DataType::Utf8),
         Some(Ty::Jsonb) => (Type::JSONB, DataType::Utf8),
+        Some(Ty::Varchar(_)) => (Type::VARCHAR, DataType::Utf8),
+        // (its values go as text in both formats, as an enum's do: `&str`'s `to_sql` writes the label's bytes for a type of
+        // any name but ltree's three, so the type sent is named `enum`: only its oid goes on the wire)
+        Some(Ty::Enum(name)) => (Type::new("enum".into(), crate::pg_catalog::enum_oid(&name), postgres_types::Kind::Enum(vec![]), String::new()), DataType::Utf8),
         None => pg_type(f.data_type(), format),
+    }
+}
+
+/// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value of one is at
+/// most `n` characters: `rules::typed`, and `each_row` for a row kept before writes cut trailing spaces); -1 for the rest.
+fn typmod(f: &datafusion::arrow::datatypes::Field) -> i32 {
+    // (a varchar(n)'s mark is its held text, `varchar(n)`: read as it is, with no `Ty` made, since each batch asks)
+    match f.metadata().get(crate::column_types::MARK).and_then(|m| crate::rules::typed::length(m)) {
+        Some(n) => i32::try_from(n).map_or(-1, |n| n.saturating_add(4)),
+        None => -1,
     }
 }
 
@@ -2070,6 +2100,7 @@ fn bind(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<String> {
             Type::FLOAT8_ARRAY => list(portal.parameter::<Vec<Option<f64>>>(i, &t)?),
             Type::INT4_ARRAY => list(portal.parameter::<Vec<Option<i32>>>(i, &t)?),
             Type::INT8_ARRAY => list(portal.parameter::<Vec<Option<i64>>>(i, &t)?),
+            Type::OID_ARRAY => list(portal.parameter::<Vec<Option<u32>>>(i, &t)?), // (asyncpg's type lookup, `pg_catalog::driver_query`)
             _ => crate::pg_values::value(&t, portal.parameters[i].as_deref(), portal.parameter_format.is_binary(i)).map_err(plain)?,
         };
         values.push(v.unwrap_or_else(|| "NULL".into()));
@@ -2621,8 +2652,8 @@ fn cast_types(sql: &str, types: &mut [Type]) {
 }
 
 /// The Postgres type a cast names, of those a parameter is read as (`bind`, `pg_values`): a number's (`cast_type`), text,
-/// varchar, bool, date, time, timestamp with or without its zone, interval, uuid, json, jsonb, bytea, inet, and pgvector's
-/// `vector`. None for any other type.
+/// varchar, bool, date, time, timestamp with or without its zone, interval, uuid, json, jsonb, bytea, inet, pgvector's
+/// `vector`, and `oid[]`. None for any other type.
 fn named_type(t: &ast::DataType) -> Option<Type> {
     use ast::{DataType as D, TimezoneInfo as Z};
     if let Some(t) = cast_type(t) {
@@ -2641,6 +2672,7 @@ fn named_type(t: &ast::DataType) -> Option<Type> {
         D::JSON => Type::JSON,
         D::JSONB => Type::JSONB,
         D::Bytea => Type::BYTEA,
+        D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) if matches!(**e, D::IntUnsigned(_) | D::IntegerUnsigned(_)) => Type::OID_ARRAY, // (`oid[]`, as `pg_catalog::rewrite` casts it)
         D::Custom(name, _) => match name.to_string().to_lowercase().as_str() {
             "vector" => crate::pg_values::vector_type(),
             "inet" => Type::INET,
@@ -2700,7 +2732,7 @@ where
 
 /// A result's columns as Postgres describes them: each one's type, in the format the client asked for.
 fn described(schema: &Schema, format: &Format) -> Vec<FieldInfo> {
-    schema.fields().iter().enumerate().map(|(i, f)| FieldInfo::new(crate::pg_names::shown(f).to_string(), None, None, field_type(f, format.format_for(i)).0, format.format_for(i))).collect()
+    schema.fields().iter().enumerate().map(|(i, f)| info(f, field_type(f, format.format_for(i)).0, format.format_for(i))).collect()
 }
 
 /// `PONDRA_DEBUG_PG=1`: each statement as it runs, on stderr. Read once, as `trace`.
@@ -2718,6 +2750,24 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `varchar(n)` column goes as character varying with its typmod `n + 4`, and a named enum's as its type's oid, as
+    /// `pg_type` lists it, in a statement's Describe and in its run alike; a value kept longer only by trailing spaces (a
+    /// row written before writes cut them) is cut to `n` as it is sent, so the typmod holds. Any other column's typmod is -1.
+    #[test]
+    fn a_varchar_and_an_enum_go_as_their_types() {
+        let plain = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true), Field::new("m", DataType::Utf8, true), Field::new("t", DataType::Utf8, true)]));
+        let schema = crate::pg_types::typed(&plain, &vec![Some(Ty::Varchar(3)), Some(Ty::Enum("s.mood".into())), None].into());
+        let said = |f: &FieldInfo| (f.datatype().oid(), f.type_modifier());
+        let want = [(1043, 7), (crate::pg_catalog::enum_oid("s.mood"), -1), (25, -1)];
+        let (info, types) = fields(&schema, &|_| FieldFormat::Text);
+        assert_eq!(info.iter().map(said).collect::<Vec<_>>(), want, "a run's RowDescription");
+        assert_eq!(described(&schema, &Format::UnifiedBinary).iter().map(said).collect::<Vec<_>>(), want, "a Describe's");
+        let b = RecordBatch::try_new(schema.clone(), ["ab     ", "ok", "ab     "].iter().map(|v| Arc::new(datafusion::arrow::array::StringArray::from(vec![Some(*v), None])) as ArrayRef).collect()).unwrap();
+        let rows: Vec<Vec<Option<String>>> = each_row(&b, schema.fields(), &types, |cols, i| Ok(cols.iter().map(|c| c.is_valid(i).then(|| c.as_string::<i32>().value(i).to_string())).collect()))
+            .into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(rows, [vec![Some("ab ".to_string()), Some("ok".to_string()), Some("ab     ".to_string())], vec![None, None, None]]);
+    }
 
     /// A COPY option's boolean in Postgres's other words (`FREEZE on`, pgbench -i's; `HEADER 1`, `HEADER off`) reads as TRUE and FALSE do.
     #[test]
@@ -2976,6 +3026,15 @@ mod tests {
         assert!(insert.contains("'ann'") && rewritten, "{insert}");
         let (cast, rewritten) = said("SELECT 't'::regclass");
         assert!(cast.contains("pondra_regclass('t')") && rewritten, "{cast}");
+        // (asyncpg's type lookup, known by its words, is answered by the lake's own walk, its parameter a list of oids)
+        let (types, rewritten) = said("WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any($1::oid[])");
+        assert!(types.contains("tree AS") && types.contains("CAST($1 AS INT UNSIGNED[])") && !types.contains("typeinfo_tree") && rewritten, "{types}");
+        let mut sent = vec![Type::TEXT]; // (its parameter goes as oid[], whose codec asyncpg has without a lookup of its own)
+        cast_types(&types, &mut sent);
+        assert_eq!(sent, [Type::OID_ARRAY]);
+        let lookup = "WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any([23, 25]::oid[])";
+        let (bound, _) = said(lookup); // (as it runs: the list bound in its parameter's place is the answer's)
+        assert!(bound.contains("CAST([23, 25] AS INT UNSIGNED[])") && !bound.contains("$1"), "{bound}");
     }
 
     /// Where each of a query's statements stands in it (`stands`), so a spot in one is said in the query as Postgres's
