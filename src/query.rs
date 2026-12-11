@@ -705,6 +705,16 @@ impl datafusion::optimizer::OptimizerRule for KeepGuarded {
     fn apply_order(&self) -> Option<datafusion::optimizer::optimizer::ApplyOrder> { self.0.apply_order() }
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: datafusion::logical_expr::LogicalPlan, config: &dyn datafusion::optimizer::OptimizerConfig) -> datafusion::error::Result<datafusion::common::tree_node::Transformed<datafusion::logical_expr::LogicalPlan>> {
+        // (`eliminate_join` rewrites a join and nothing else, the rest of its walk only rebuilds each step as it was: a plan
+        // with no join, its subqueries' plans none either, is its own answer: the rule's walk was about 13k instructions a
+        // pass on such a plan, its look a fraction of that, step 8)
+        if self.0.name() == "eliminate_join" && !crate::optimize::any_step(&plan, &mut |p| matches!(p, datafusion::logical_expr::LogicalPlan::Join(_))) {
+            // (where the checks are on, the rule runs anyway and must change nothing: every plan a test makes proves the look)
+            if crate::env::front_checked() && self.0.rewrite(plan.clone(), config).is_ok_and(|t| t.transformed || t.data != plan) {
+                return datafusion::common::plan_err!("eliminate_join changed a plan with no join: {}", plan.display_indent());
+            }
+            return Ok(datafusion::common::tree_node::Transformed::no(plan));
+        }
         match empties(self.0.name(), &plan) && reads_guarded(&plan) {
             true => Ok(datafusion::common::tree_node::Transformed::no(plan)),
             false => self.0.rewrite(plan, config),
@@ -1458,20 +1468,34 @@ pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext
 pub const LIGHT_ROWS: usize = 100_000;
 pub const LIGHT_BYTES: usize = 8 << 20;
 
+/// The functions whose work their scans' counts don't bound: an answer that grows with an argument's value (`repeat('x',
+/// n)`, `range(n)`, a pad's width, Spark's `sequence`, a width in Spark's format text: `format_string('%100000000s', s)`;
+/// `duck_lists::fits` holds what one builds to 1 GB, still seconds of a poll), or work that grows with the product of
+/// two texts' lengths (`levenshtein`, Spark's too, `damerau_levenshtein` and the Jaro measures): a plan that calls one is
+/// never light. By the names its plan holds: a function's own, never an alias (`printf` is `format_string`), and
+/// Spark's own where DataFusion has the name (`spark_lpad`).
+const UNBOUNDED: &[&str] = &[
+    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string",
+    "levenshtein", "damerau_levenshtein", "jaro_similarity", "jaro_winkler_similarity",
+];
+
 /// Is `plan` light: is each poll of its run short, so that its partitions may run on the node's own runtime, where they
 /// start at once, rather than wake a thread of the queries' runtime (`spawns::off_node`, which keeps the node's own work
 /// from waiting behind a poll of seconds: a big join's build)? Its scans' rows and bytes are known (exact: not a file's
 /// bytes, which are its compressed ones) and `LIGHT_ROWS` and `LIGHT_BYTES` at most in all, and it has nothing whose work
-/// they don't bound: a join, a recursive query, rows a table function makes
-/// (`range`, `generate_series`) or an unnest, a function of the lake's own (Python's or a Flight server's, which run apart,
-/// `AsyncFuncExec`; an extension's, `OwnCode`). A function made in SQL is SQL in the query by now (`expander`).
+/// they don't bound: a join, a recursive query, rows a table function makes (`range`, `generate_series`) or an unnest, a
+/// window (each row's answer is its frame's, worked out again or copied for each row: `array_agg(v) OVER ()` gives each
+/// of n rows all n values, `first_value(t) OVER (ORDER BY k)` one long text each, a median over a running frame selects
+/// from its frame again for each row), a function of the lake's own (Python's or a Flight server's, which run apart,
+/// `AsyncFuncExec`; an extension's, `OwnCode`), or one of `UNBOUNDED`. A function made in SQL is SQL in the query by now
+/// (`expander`).
 pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     use datafusion::common::stats::Precision;
     let own = crate::registry::get().find::<OwnCode>();
     fn walk(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>, read: &mut (usize, usize)) -> bool {
         let name = p.name();
         let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
-        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || own.is_some_and(|own| own.called(p)) {
+        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec" | "WindowAggExec" | "BoundedWindowAggExec") || apart || unbounded(p, own) {
             return false;
         }
         let children = p.children();
@@ -1488,6 +1512,21 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
         children.into_iter().all(|c| walk(c, own, read))
     }
     walk(plan, own, &mut (0, 0))
+}
+
+/// Does `p` call a function whose work its scans' counts don't bound: one of `UNBOUNDED`, or one of the lake's own code
+/// (`own`'s: in its expressions, or as one of its aggregates)? Its expressions are walked once, for both.
+fn unbounded(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let scalar = |f: &datafusion::logical_expr::ScalarUDF| UNBOUNDED.contains(&f.name()) || own.is_some_and(|own| own.scalar.iter().any(|is| is(f)));
+    let mut found = false;
+    let _ = p.apply_expressions(&mut |e| {
+        e.apply(|e| {
+            found |= e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| scalar(f.fun()));
+            Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    });
+    found || own.is_some_and(|own| own.aggregates(p))
 }
 
 /// The functions that run code of their own, whatever the rows (an extension's: the extension host's parts), as the
@@ -1508,18 +1547,11 @@ impl OwnCode {
         self.aggregate.push(aggregate);
     }
 
-    /// Does `p` call one, in its expressions or as one of its aggregates?
-    fn called(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
-        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-        use datafusion::physical_expr::ScalarFunctionExpr;
-        let mut own = false;
-        let _ = p.apply_expressions(&mut |e| {
-            e.apply(|e| {
-                own |= e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| self.scalar.iter().any(|is| is(f.fun())));
-                Ok(if own { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })
-        });
-        own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| self.aggregate.iter().any(|is| is(f.fun()))))
+    /// Does `p` aggregate with an aggregate one? (A scalar one: `unbounded`'s walk of its expressions; over a window: a
+    /// window is never light, `light`.)
+    fn aggregates(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
+        let aggregates = p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().map_or(&[][..], |a| a.aggr_expr());
+        aggregates.iter().any(|f| self.aggregate.iter().any(|is| is(f.fun())))
     }
 }
 
@@ -2077,7 +2109,18 @@ fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: &'a std::c
 /// is registered in it (the tables it may read, the system tables, a listing's columns) is what `scope` may see. No
 /// planning in it reads the task's caller.
 pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
-    session_reading(lake, sql, None, except, upto, false, scope).await
+    // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`; a write's read
+    // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
+    let held = crate::txn::repeatable().filter(|s| upto.is_none_or(|u| u == *s));
+    session_reading(lake, sql, None, except, upto, held, false, scope).await
+}
+
+/// `session_for` as of commit `at`, exactly: each table as it was then. One whose files moved past `at` (a tier round, a
+/// purge, a file commit since) is read through its past (`past::in_snapshot`), as a REPEATABLE READ snapshot reads it,
+/// and one that can't be read so (made since, its past let go, keyed with none kept: `past::as_of`) refuses it (40001).
+/// J8 piece 2's steps read a GROUP BY's joined tables so, at a run's last commit and at its own (F1).
+pub async fn session_as_of(lake: &Lake, sql: &str, at: u64, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    session_reading(lake, sql, None, "", Some(at), Some(at), false, scope).await
 }
 
 /// `session_for` a door's query (phase 6, step 8), or a part of one spread over the nodes (`spmd::shared`): what it
@@ -2085,7 +2128,7 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
 /// part), or, with none there, its text's, made once and left there for its plan (`engine::handed_query`). Nothing
 /// finds its parse by its text.
 pub async fn session_parsed(lake: &Lake, sql: &str, parse: &std::sync::OnceLock<crate::context::Parsed>, scope: &crate::rights::Scope) -> Result<SessionContext> {
-    session_reading(lake, sql, Some(parse), "", None, false, scope).await
+    session_reading(lake, sql, Some(parse), "", None, crate::txn::repeatable(), false, scope).await // (REPEATABLE READ's snapshot, as `session_for`'s with no `upto`)
 }
 
 /// The tables the statements planned in a remembered run read (`session_reading`), and whether one read anything those
@@ -2124,14 +2167,14 @@ pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: i
 }
 
 /// `session_for`, every table and view read and their names matched against the text's words when `scan` (as every
-/// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`).
-async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
+/// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`);
+/// `held`: the commit it reads each table exactly as of (`table_read`): a REPEATABLE READ snapshot's (`session_for`), or
+/// `session_as_of`'s.
+#[allow(clippy::too_many_arguments)]
+async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
-    // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`; a write's read
-    // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
-    let held = crate::txn::repeatable().filter(|s| upto.is_none_or(|u| u == *s));
     let upto = upto.or_else(crate::txn::snapshot); // (in a transaction: as of its snapshot, its writes over it)
     use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
     // (a principal under `MAX_MEMORY`: its statements' memory through its own pool over the lake's, `users::capped_session`)
@@ -2604,12 +2647,21 @@ pub fn peak_pool(ctx: &SessionContext) -> Arc<PeakRecordingPool> {
     Arc::new(PeakRecordingPool::new(ctx.runtime_env().memory_pool.clone()))
 }
 
-/// The task a statement's plan runs on: `state`'s own (`SessionState::task_ctx`), but with `peak` for its memory pool.
-/// Only the runtime differs: the caches, the object stores and the spill disk are the lake's, and the session isn't
-/// made again.
-pub fn task_with_peak(state: &SessionState, peak: &Arc<PeakRecordingPool>) -> Result<Arc<TaskContext>> {
+/// The task a statement's plan runs on: `state`'s own (`SessionState::task_ctx`), but with `peak` for its memory pool,
+/// and without the session's tables of functions where `plan` doesn't read them. The caches, the object stores and the
+/// spill disk are the lake's, and the session isn't made again. A plan's calls were bound as it was planned, so it runs
+/// without the tables; only DataFusion's `information_schema.routines` and `parameters` read them as they run (a
+/// streaming table's, `StreamingTableExec`), so a plan with a streaming table keeps them. (Copying them, four maps of
+/// every function the session has, was 42k instructions a statement: step 8's optimize stage.) A spread plan's stages
+/// keep them (`spmd::stage_ctx`).
+pub fn task_with_peak(state: &SessionState, peak: &Arc<PeakRecordingPool>, plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<TaskContext>> {
+    use datafusion::physical_plan::streaming::StreamingTableExec;
     let rt = RuntimeEnvBuilder::from_runtime_env(state.runtime_env()).with_memory_pool(peak.clone()).build_arc()?;
-    Ok(Arc::new(TaskContext::from(state).with_runtime(rt)))
+    if crate::optimize::any_exec(plan, &mut |p| p.is::<StreamingTableExec>()) {
+        return Ok(Arc::new(TaskContext::from(state).with_runtime(rt)));
+    }
+    use std::collections::HashMap;
+    Ok(Arc::new(TaskContext::new(None, state.session_id().to_string(), state.config().clone(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), rt)))
 }
 
 /// A job's run's pool (`peaked`), over the lake's (`lake`), and the lake's session states over it by their partitions:
@@ -2815,6 +2867,9 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
 /// another: until none is left. A view its user may not see (`guarded`) is there for the views over it to be planned
 /// against, and taken out after, as a table is (`session`'s `unlisted`).
 pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, strict: bool, listing: bool) -> Result<()> {
+    if views.is_empty() {
+        return Ok(()); // (most statements name no view: the state's copy below and its drop were 0.23M instructions of each)
+    }
     let scope = &crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the session's: none, nothing)
     let (mut failed, mut planned_only) = (None, vec![]);
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
@@ -2936,7 +2991,7 @@ mod tests {
     /// A light plan's partitions run on the runtime its query runs on, where they start at once, and so do the tasks they
     /// spawn; a plan that may hold a thread long (a join, scans over `LIGHT_ROWS` rows or `LIGHT_BYTES`) has its partitions
     /// on the queries' runtime (`spawns::off_node`), as has every task outside a run. Heavy whatever its rows: a recursive query, rows a
-    /// table function makes, an unnest, a function that runs apart (Python's, a Flight server's).
+    /// table function makes, an unnest, a window, a function that runs apart (Python's, a Flight server's), one of `UNBOUNDED`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_light_plans_partitions_run_where_its_query_runs() -> anyhow::Result<()> {
         use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
@@ -3001,10 +3056,64 @@ mod tests {
             "SELECT value FROM range(10)",
             "SELECT unnest([v, v]) FROM t",
             "SELECT apart(v) FROM t",
+            "SELECT length(repeat('x', v)) FROM t",
+            "SELECT cardinality(range(v)) FROM t",
+            "SELECT levenshtein(CAST(v AS TEXT), 'x') FROM t",
+            "SELECT max(v) OVER (ORDER BY v) FROM t",
+            // (a whole partition's one value goes to each of its rows: over 100k rows, 10^10 values in one poll)
+            "SELECT cardinality(array_agg(v) OVER ()) FROM t",
         ] {
             assert!(!super::light(&plan(sql).await?), "{sql}");
         }
+        #[cfg(feature = "spark")] // (a width in Spark's format text grows the answer: `printf` is format_string's other name)
+        {
+            ctx.register_udf(datafusion_spark::function::string::format_string().as_ref().clone());
+            for sql in ["SELECT length(format_string('%5s', v)) FROM t", "SELECT length(printf('%5s', v)) FROM t"] {
+                assert!(!super::light(&plan(sql).await?), "{sql}");
+            }
+        }
         Ok(())
+    }
+
+    /// `OwnCode`: an aggregate of its own is found where the plan aggregates with it.
+    #[tokio::test]
+    async fn own_code_is_found_in_aggregates() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use std::sync::Arc;
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef])?;
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])?))?;
+        // (sum stands for an extension's aggregate)
+        let own = super::OwnCode { scalar: vec![], aggregate: vec![|f| f.name() == "sum"] };
+        for (sql, called) in [
+            ("SELECT sum(v) FROM t", true),
+            ("SELECT v % 2, sum(v) FROM t GROUP BY v % 2", true),
+            ("SELECT max(v) FROM t", false),
+        ] {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let mut found = false;
+            plan.apply(|p| {
+                found |= super::unbounded(p, Some(&own));
+                Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            })?;
+            assert_eq!(found, called, "{sql}");
+        }
+        Ok(())
+    }
+
+    /// `UNBOUNDED` holds the names plans hold: each is the own name of one of the engine's functions, never an alias,
+    /// which a plan never shows.
+    #[cfg(feature = "spark")] // (`format_string`, `spark_*`)
+    #[test]
+    fn the_unbounded_are_functions_own_names() {
+        let state = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default())).state();
+        for name in super::UNBOUNDED {
+            assert!(state.scalar_functions().get(*name).is_some_and(|f| f.name() == *name), "{name}");
+        }
     }
 
     /// `sql`'s answer as a door is handed it (`Pieces`, `arm`, `collect_or_send`): its statement, running, and the answer.
@@ -3218,7 +3327,7 @@ mod tests {
                 ("SELECT * FROM \"a$new-0123abcd\"", &["a$new-0123abcd"]),
             ];
             for (sql, names) in cases {
-                let (named, scanned) = (session_for(&lake, sql, "", None, node).await?, session_reading(&lake, sql, None, "", None, true, node).await?);
+                let (named, scanned) = (session_for(&lake, sql, "", None, node).await?, session_reading(&lake, sql, None, "", None, crate::txn::repeatable(), true, node).await?);
                 let (mine, theirs) = (registered(&named), registered(&scanned));
                 assert_eq!(mine, names.iter().map(|n| n.to_string()).collect(), "{sql}: what it registered");
                 assert!(mine.is_subset(&theirs), "{sql}: {mine:?} beyond the scan's {theirs:?}");
@@ -3720,6 +3829,24 @@ mod tests {
         assert_eq!(memo.by_key.bytes(), 0, "and empty manifests count for nothing");
     }
 
+    /// A statement's task has no tables of functions (its calls were bound as it was planned, `task_with_peak`), but one whose
+    /// plan lists them (DataFusion's `information_schema.routines`, a streaming table) keeps them, and lists them.
+    #[tokio::test]
+    async fn a_task_keeps_the_functions_only_where_its_plan_lists_them() -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_information_schema(true));
+        let (state, peak) = (ctx.state(), peak_pool(&ctx));
+        for (sql, lists) in [("SELECT abs(-1) + sum(x) AS n FROM (VALUES (1), (2)) AS t(x)", false), ("SELECT count(*) AS n FROM information_schema.routines", true)] {
+            let plan = state.create_physical_plan(&state.create_logical_plan(sql).await?).await?;
+            let task = task_with_peak(&state, &peak, &plan)?;
+            let kept = [task.scalar_functions().len(), task.aggregate_functions().len(), task.window_functions().len()];
+            assert_eq!(kept, if lists { [state.scalar_functions().len(), state.aggregate_functions().len(), state.window_functions().len()] } else { [0; 3] }, "{sql}");
+            let n = datafusion::physical_plan::collect(plan, task).await?[0].column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0);
+            assert!(if lists { n > 100 } else { n == 4 }, "{sql}: {n}");
+        }
+        Ok(())
+    }
+
     /// A statement's memory goes through `task_with_peak`'s pool, and its lake is busy on the line while it runs (11-06
     /// audit L9): with A's statement holding 80 of 100, B's spiller has B's half of the line, not the 20 A leaves; were A
     /// not marked busy, B's share would be the whole line.
@@ -3729,7 +3856,8 @@ mod tests {
         let (a, b): (Arc<dyn MemoryPool>, Arc<dyn MemoryPool>) = (ledger.pool(), ledger.pool());
         let ctx = SessionContext::new_with_config_rt(datafusion::prelude::SessionConfig::new(), RuntimeEnvBuilder::new().with_memory_pool(a).build_arc().unwrap());
         let peak = peak_pool(&ctx);
-        let task = task_with_peak(&ctx.state(), &peak).unwrap();
+        let empty: Arc<dyn datafusion::physical_plan::ExecutionPlan> = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(datafusion::arrow::datatypes::Schema::empty())));
+        let task = task_with_peak(&ctx.state(), &peak, &empty).unwrap();
         let sort = MemoryConsumer::new("a's sort").with_can_spill(true).register(task.memory_pool());
         sort.try_grow(80).unwrap();
         let b_sort = MemoryConsumer::new("b's sort").with_can_spill(true).register(&b);

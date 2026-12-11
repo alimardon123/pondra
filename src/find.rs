@@ -470,6 +470,10 @@ pub(crate) fn calls_of_either(sql: &str, function: &str) -> Vec<(Range<usize>, V
 /// Does the text's code hold the unquoted words `schema` `.` `name` (`pondra.expectations`, in any case)? A string, a
 /// comment or a quoted name that holds them is no.
 pub(crate) fn names(sql: &str, schema: &str, name: &str) -> bool {
+    // (not tokenized when the text can't hold the word: every statement's session asks three times, 16k instructions each)
+    if !schema.is_empty() && !sql.as_bytes().windows(schema.len()).any(|w| w.eq_ignore_ascii_case(schema.as_bytes())) {
+        return false;
+    }
     let Some(t) = crate::text::tokens(sql) else { return false };
     let solid = t.solid();
     (0..solid.len()).any(|i| is_word(&solid, i, schema) && matches!(solid.get(i + 1).map(|s| s.token), Some(datafusion::sql::sqlparser::tokenizer::Token::Period)) && is_word(&solid, i + 2, name))
@@ -917,5 +921,7 @@ mod tests {
         assert!(names("SELECT * FROM PONDRA . Expectations", "pondra", "expectations"));
         assert!(!names("SELECT 'pondra.expectations'", "pondra", "expectations"));
         assert!(!names("SELECT 1 -- pondra.expectations", "pondra", "expectations"));
+        assert!(!names("SELECT * FROM expectations", "pondra", "expectations"));
+        assert!(names("SELECT * FROM PoNdRa.expectations", "pondra", "expectations"));
     }
 }

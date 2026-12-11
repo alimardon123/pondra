@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pondra as dbt and BI tools use it (ADR-030): its Postgres port, with Postgres's catalog.
 
-  clients_check.py [dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params] [--port 8870] [--pg16 PORT]
+  clients_check.py [dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params,types] [--port 8870] [--pg16 PORT]
 
-  (params and sqlalchemy compare with a Postgres 16 running on PORT with --pg16, else start one under the work folder.)
+  (params, sqlalchemy and types compare with a Postgres 16 running on PORT with --pg16, else start one under the work folder.)
 
 - dbt: a project with seeds, a view, a table, incremental models (delete+insert, merge,
   append), a snapshot and data tests, run twice — the second time with changed seeds, so views
@@ -38,11 +38,14 @@
   its type (2950, 114, 3802), as Postgres 16 does. A float8, infinities and
   NaN included, is a float8 again, and `5 - $1` subtracts a negative one. A TIME and an INTERVAL print
   as Postgres prints them.
+- types: a varchar(3) and a named enum column, and an expression over each, as psql (`\\gdesc`),
+  psycopg 3 (text, binary, EnumInfo), asyncpg (its own introspection of the enum's oid), pgjdbc and
+  Npgsql 4.0 and 8 read them: the same as from Postgres 16, the enum's oid compared as pg_type's.
 
 Needs: dbt-postgres (`PONDRA_DBT`, else `dbt` on PATH), Postgres 16's binaries
 (`PONDRA_PG_BIN`, else /usr/lib/postgresql/16/bin), java and javac with pgjdbc's jar
 (`PGJDBC_JAR`, else fetched once), psqlODBC with pyodbc, the .NET SDK (`dotnet`, with NuGet),
-psycopg 3 (`params` is skipped by name without it).
+psycopg 3 (`params` is skipped by name without it), asyncpg.
 """
 import argparse, contextlib, datetime as dt, decimal, json, math, os, pwd, re, shutil, subprocess, sys, tempfile, time, uuid
 
@@ -587,6 +590,152 @@ def npgsql_check(pg, work):
     return checks, said
 
 
+# ---------------------------------------------------------------- types (varchar(n) and an enum, beside Postgres 16)
+
+TYPES_SETUP = ["CREATE TYPE feeling AS ENUM ('sad', 'ok')", "CREATE TABLE typed_w (id INT, v VARCHAR(3), m feeling)", "INSERT INTO typed_w VALUES (1, 'ab', 'ok')"]
+TYPES_QUERY = "SELECT v, m, upper(v) AS u, m::text AS t FROM typed_w"
+
+TYPES_JAVA = r"""
+import java.sql.*;
+
+// What a JDBC tool reads of a varchar(n) and an enum column: its type (pgjdbc looks an unknown oid up in pg_type), its
+// length, and its value as the driver's default object and as a string.
+class Typed {
+    public static void main(String[] a) throws Exception {
+        try (Connection c = DriverManager.getConnection(a[0], a[1], "x"); PreparedStatement s = c.prepareStatement(a[2]); ResultSet r = s.executeQuery()) {
+            ResultSetMetaData m = r.getMetaData();
+            r.next();
+            for (int i = 1; i <= m.getColumnCount(); i++) {
+                Object o = r.getObject(i);
+                System.out.println(m.getColumnName(i) + "=" + m.getColumnType(i) + "|" + m.getColumnTypeName(i) + "|" + m.getPrecision(i) + "|" + m.getColumnDisplaySize(i)
+                    + "|" + m.getColumnClassName(i) + "|" + o.getClass().getName() + "|" + o + "|" + r.getString(i));
+            }
+        }
+    }
+}
+"""
+
+TYPES_CSHARP = r"""
+using System;
+using Npgsql;
+
+// What a .NET tool reads of a varchar(n) and an enum column through Npgsql's defaults: its type name, its size, and its
+// value as GetValue gives it (or what GetValue throws) and as a string.
+class P {
+    static void Main(string[] a) {
+        using var c = new NpgsqlConnection(a[0]);
+        c.Open();
+        using var cmd = new NpgsqlCommand(a[1], c);
+        using var rd = cmd.ExecuteReader();
+        rd.Read();
+        var schema = rd.GetColumnSchema();
+        for (int i = 0; i < rd.FieldCount; i++) {
+            string value;
+            try { var v = rd.GetValue(i); value = v.GetType().Name + ":" + v; } catch (Exception e) { value = e.GetType().Name; }
+            Console.WriteLine(rd.GetName(i) + "=" + rd.GetDataTypeName(i) + "|" + schema[i].ColumnSize + "|" + value + "|" + rd.GetString(i));
+        }
+    }
+}
+"""
+
+
+def _types_psql(port, user, db):
+    """psql's \\gdesc of the query (each column's type as format_type names it, from the Describe's oid and typmod), and its rows."""
+    r = subprocess.run(["psql", "-h", "127.0.0.1", "-p", str(port), "-U", user, "-d", db, "-X", "-A", "-F", "|", "-t"], input=f"{TYPES_QUERY} \\gdesc\n{TYPES_QUERY};\n",
+                       capture_output=True, text=True, env={**os.environ, "PGPASSWORD": PASSWORD}, timeout=60)
+    return (r.stdout + r.stderr).strip().splitlines()
+
+
+def _types_psycopg(port, db, user):
+    """psycopg 3: the description (an enum's type code as pg_type's oid for it), the rows in text and in binary, and the enum
+    read as a Python Enum once EnumInfo (pg_type and pg_enum) is registered."""
+    from psycopg.types.enum import EnumInfo, register_enum
+    with _psycopg(port, db, user) as c:
+        oid = c.execute("SELECT oid FROM pg_type WHERE typname = 'feeling'").fetchone()[0]
+        cur = c.execute(TYPES_QUERY)
+        described = [(d.name, "feeling's oid" if d.type_code == oid else d.type_code, d.display_size) for d in cur.description]
+        text = cur.fetchall()
+        binary = c.cursor(binary=True).execute(TYPES_QUERY).fetchall()
+        info = EnumInfo.fetch(c, "feeling")
+        register_enum(info, c)
+        member = c.execute("SELECT m FROM typed_w").fetchone()[0]
+        return {"described": described, "text": text, "binary": binary, "enum info": (info.name, info.oid == oid, info.labels), "registered": (type(member).__name__, member.name)}
+
+
+def _types_asyncpg(port, db, user):
+    """asyncpg: a prepared statement's attributes (an unknown oid, the enum's, is looked up by asyncpg's own introspection
+    query; asyncpg has no fallback, so a lookup the server can't answer fails the read), and the rows."""
+    import asyncio, asyncpg
+
+    async def run():
+        c = await asyncpg.connect(host="127.0.0.1", port=port, user=user, database=db, password=PASSWORD)
+        try:
+            st = await c.prepare(TYPES_QUERY)
+            attributes = [(a.name, a.type.name, a.type.kind, a.type.schema) for a in st.get_attributes()]
+            return {"attributes": attributes, "rows": [tuple(r) for r in await st.fetch()], "value": await c.fetchval("SELECT m FROM typed_w")}
+        finally:
+            await c.close()
+    return asyncio.run(run())
+
+
+def _types_jdbc(port, db, user, work, jar):
+    r = subprocess.run(["java", "-cp", f"{work}:{jar}", "Typed", f"jdbc:postgresql://127.0.0.1:{port}/{db}", user, TYPES_QUERY], capture_output=True, text=True, timeout=120)
+    return r.stdout.strip().splitlines() or r.stderr[-800:]
+
+
+def _types_npgsql(port, db, user, work, version):
+    env = {**os.environ, "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1"}
+    proj = os.path.join(work, f"typed{version.split('.')[0]}")
+    if not os.path.exists(os.path.join(proj, "out", "typed.dll")):
+        os.makedirs(proj, exist_ok=True)
+        with open(os.path.join(proj, "typed.csproj"), "w") as f:
+            f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><Nullable>disable</Nullable>'
+                    f'<NoWarn>NU1903;NU1902</NoWarn></PropertyGroup><ItemGroup><PackageReference Include="Npgsql" Version="{version}" /></ItemGroup></Project>')
+        with open(os.path.join(proj, "Program.cs"), "w") as f:
+            f.write(TYPES_CSHARP)
+        built = subprocess.run(["dotnet", "build", "-c", "Release", "-o", "out"], cwd=proj, capture_output=True, text=True, env=env, timeout=600)
+        if built.returncode:
+            return ["build failed: " + built.stdout[-600:]]
+    r = subprocess.run(["dotnet", "out/typed.dll", f"Host=127.0.0.1;Port={port};Username={user};Password={PASSWORD};Database={db}", TYPES_QUERY], cwd=proj, capture_output=True, text=True, env=env, timeout=120)
+    return r.stdout.strip().splitlines() or r.stderr[-800:]
+
+
+def types_check(pg, work, pg16=None):
+    """A varchar(n) and a named enum column, as psql, psycopg 3, asyncpg, pgjdbc and Npgsql (4.0 and 8) read them, each
+    beside the same on Postgres 16 (--pg16, else one started here): the type each says (an enum's oid differs, so it is
+    compared as pg_type's oid for the type), the length, and the value by default and as a string. (The type is `feeling`:
+    SETUP's `mood` is psql's.)"""
+    ref = pg16 or pg + 1
+    jar = os.environ.get("PGJDBC_JAR") or os.path.join(os.path.expanduser("~"), ".cache", "pondra", "postgresql-42.7.4.jar")
+    with open(os.path.join(work, "Typed.java"), "w") as f:
+        f.write(TYPES_JAVA)
+    javac = subprocess.run(["javac", "-d", work, os.path.join(work, "Typed.java")], capture_output=True, text=True)
+    with contextlib.nullcontext() if pg16 else postgres16(work, ref):
+        for s in TYPES_SETUP:
+            sql(harness.A.port, s)
+        with _psycopg(ref, "postgres", "postgres") as c:
+            for s in ["DROP TABLE IF EXISTS typed_w", "DROP TYPE IF EXISTS feeling"] + TYPES_SETUP:
+                c.execute(s)
+        sides = {"pondra": (pg, "lake", "u"), "postgres 16": (ref, "postgres", "postgres")}
+        clients = {"psql": lambda p, d, u: _types_psql(p, u, d), "psycopg": _types_psycopg, "asyncpg": _types_asyncpg}
+        if javac.returncode == 0 and os.path.exists(jar):
+            clients["pgjdbc"] = lambda p, d, u: _types_jdbc(p, d, u, work, jar)
+        if shutil.which("dotnet"):
+            for v in ("4.0.12", "8.0.8"):
+                clients[f"Npgsql {v}"] = lambda p, d, u, v=v: _types_npgsql(p, d, u, work, v)
+        got = {}
+        for name, read in clients.items():
+            for side, (p, d, u) in sides.items():
+                try:
+                    got[(name, side)] = read(p, d, u)
+                except Exception as e:  # noqa: BLE001 (a client that can't read is an answer too)
+                    got[(name, side)] = f"{type(e).__name__}: {str(e)[:300]}"
+    # (pgjdbc and Npgsql print an enum's oid nowhere; psql's \gdesc names the type)
+    checks = {f"types: {name} reads varchar(3) and an enum column as on Postgres 16": got[(name, "pondra")] == got[(name, "postgres 16")] for name in clients}
+    checks["types: every client of psql, psycopg, asyncpg ran (pgjdbc and Npgsql where installed)"] = all(not isinstance(got[(n, "pondra")], str) for n in ("psql", "psycopg", "asyncpg"))
+    return checks, {f"{n} / {s}": v for (n, s), v in got.items()}
+
+
 # ---------------------------------------------------------------- params (psycopg 3)
 
 def param_cases():
@@ -748,7 +897,7 @@ def params_part(pg, work, pg16):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("parts", nargs="?", default="dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params")
+    ap.add_argument("parts", nargs="?", default="dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params,types")
     ap.add_argument("--port", type=int, default=8870)
     ap.add_argument("--pg16", type=int, default=None, help="a Postgres 16 already running on this port, for params (else one is started)")
     A = harness.A = ap.parse_args()
@@ -766,7 +915,7 @@ def main():
             try:
                 checks, info = {"dbt": lambda: dbt_check(pg, work), "psql": lambda: psql_check(pg), "sqlalchemy": lambda: sqlalchemy_check(pg, A.port, work, A.pg16), "psycopg": lambda: psycopg_check(pg),
                                 "jdbc": lambda: jdbc_check(pg, work), "odbc": lambda: odbc_check(pg), "adbc": lambda: adbc_check(pg), "npgsql": lambda: npgsql_check(pg, work),
-                                "params": lambda: params_part(pg, work, A.pg16)}[part]()
+                                "params": lambda: params_part(pg, work, A.pg16), "types": lambda: types_check(pg, work, A.pg16)}[part]()
             except Exception as e:  # noqa: BLE001 (a part that couldn't run fails)
                 checks, info = {f"{part}: ran": False}, {"error": f"{type(e).__name__}: {str(e)[:1500]}"}
             results.update(checks)

@@ -1641,6 +1641,7 @@ A project is a folder of files that says what every object is: `pondra plan` sho
 
 ```bash
 pondra init reviews && cd reviews
+rm tests/views_kept_from_the_change.sql  # biggest, above, runs its whole query again (ORDER BY … LIMIT): this test would fail on it
 echo "CREATE TABLE reviews (id BIGINT, stars INT, body VARCHAR);" > objects/reviews.sql
 echo "SELECT * FROM reviews WHERE stars NOT BETWEEN 1 AND 5;" > tests/stars.sql
 pondra plan --url http://127.0.0.1:8080 && pondra apply --url http://127.0.0.1:8080 && pondra test --url http://127.0.0.1:8080

@@ -150,6 +150,11 @@ pub trait Looks: AnalyzerRule + Send + Sync {
     fn looks_in(&self, _e: &Expr, _config: &ConfigOptions) -> bool {
         false
     }
+    /// The rule run over `plan`, and whether it changed it: `Looked` asks its looks again only after a change. A rule that
+    /// can't tell says it did.
+    fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        self.analyze(plan, config).map(Transformed::yes)
+    }
 }
 
 /// Whether `rule` may change `step`: its step part, or one of the step's expressions' parts. Each rule's skip asks this,
@@ -247,8 +252,14 @@ impl AnalyzerRule for Looked {
                 ran_since = false;
             }
             if bits & bit != 0 {
-                plan = rule.analyze(plan, config).map_err(|e| e.context(rule.name()))?;
-                ran_since = true;
+                // (a rule that changed nothing wrote nothing a later look finds: checked, where the skips are)
+                let before = self.check.then(|| plan.clone());
+                let told = rule.analyze_told(plan, config).map_err(|e| e.context(rule.name()))?;
+                if let Some(before) = before.filter(|b| !told.transformed && *b != told.data) {
+                    return plan_err!("analyzer rules: {} said it changed nothing in a plan it changed: {}", rule.name(), before.display_indent());
+                }
+                ran_since |= told.transformed;
+                plan = told.data;
             } else if self.check {
                 let said = match rule.analyze(plan.clone(), config) {
                     Ok(p) if p == plan => None,
@@ -571,7 +582,12 @@ pub(crate) type ExprStep<'a> = dyn FnMut(Expr) -> Result<Transformed<Expr>> + 'a
 /// that calls them: a rule that hands DataFusion's walk its own closure builds the whole generic walk again (three
 /// analyzer rules that did cost the page's module 311 KB, 12-06).
 pub(crate) fn plans_up(plan: LogicalPlan, f: &mut PlanStep) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(f).data()
+    plans_told(plan, f).data()
+}
+
+/// `plans_up`, saying whether `f` changed anything (`Looks::analyze_told`).
+pub(crate) fn plans_told(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
+    plan.transform_up_with_subqueries(f)
 }
 
 /// Each of `plan`'s own expressions (not its inputs') given to `f`.
@@ -597,6 +613,55 @@ pub(crate) fn any_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr) -> bool) -> 
         Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     any
+}
+
+/// Whether `f` holds for a step of `plan`, its subqueries' steps too: the one read-only step walk the looks share.
+pub(crate) fn any_step(plan: &LogicalPlan, f: &mut dyn FnMut(&LogicalPlan) -> bool) -> bool {
+    let mut any = false;
+    let _ = plan.apply_with_subqueries(|p| {
+        any = f(p);
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    any
+}
+
+/// A physical rule's look: where it can't change a plan, from a walk that reads it (`any_exec`), as `Looks` is an analyzer
+/// rule's. Most of these rules change one kind of node, and most plans have none: a rule's own `transform_up` that changes
+/// nothing still takes every node's children, several times the look's cost (step 8).
+pub trait PhysicalLooks: PhysicalOptimizerRule + Send + Sync {
+    /// Whether the rule may change `plan`: false only where the rule would give `plan` back as it is.
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> bool;
+}
+
+/// A physical rule that runs where its look finds something (`PhysicalLooks`). Where the checks are on (`front_checked`:
+/// a debug build, a node with `PONDRA_TEST_CHECKS`) the rule runs where its look found nothing too, and must give back the
+/// very plan it was given, so every plan a test makes proves the look.
+#[derive(Debug)]
+pub(crate) struct PhysicalLooked(pub Arc<dyn PhysicalLooks>);
+
+impl PhysicalOptimizerRule for PhysicalLooked {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        if self.0.looks(&plan, config) {
+            return self.0.optimize(plan, config);
+        }
+        if crate::env::front_checked() && !Arc::ptr_eq(&self.0.optimize(Arc::clone(&plan), config)?, &plan) {
+            return plan_err!("physical rules: {} changed a plan its look missed: {}", self.0.name(), datafusion::physical_plan::displayable(plan.as_ref()).indent(true));
+        }
+        Ok(plan)
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
+}
+
+/// Whether `f` holds for the physical plan `plan` or any plan under it: the one read-only walk the physical looks share.
+pub(crate) fn any_exec(plan: &Arc<dyn ExecutionPlan>, f: &mut dyn FnMut(&Arc<dyn ExecutionPlan>) -> bool) -> bool {
+    f(plan) || plan.children().into_iter().any(|c| any_exec(c, f))
 }
 
 /// A plan node once its expressions changed, with the schema they now give. DataFusion keeps a VALUES node's schema as
@@ -788,15 +853,10 @@ impl Looks for FloatsWin {
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
         may_float_at(e)
     }
-}
 
-impl AnalyzerRule for FloatsWin {
-    fn name(&self) -> &str {
-        "pondra_floats_win"
-    }
-
-    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        plans_up(plan, &mut |plan| {
+    // (its look finds any function or aggregate, whose type it can't tell, so it often runs and changes nothing)
+    fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        plans_told(plan, &mut |plan| {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (most steps of most queries: no float can meet anything there)
             }
@@ -819,6 +879,16 @@ impl AnalyzerRule for FloatsWin {
                 if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
             })
         })
+    }
+}
+
+impl AnalyzerRule for FloatsWin {
+    fn name(&self) -> &str {
+        "pondra_floats_win"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        self.analyze_told(plan, config).data()
     }
 }
 
@@ -1729,6 +1799,7 @@ fn waits(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
 
 /// DataFusion's physical rules, with Pondra's placed where they work best.
 pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
+    let looked = |r: Arc<dyn PhysicalLooks>| Arc::new(PhysicalLooked(r)) as Arc<dyn PhysicalOptimizerRule + Send + Sync>;
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(crate::checked::Checked)); // (first: the rules after it move the checked `+`, `-` and `*`)
     for r in rules.iter_mut() {
@@ -1739,8 +1810,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         }
     }
     let sides = rules.iter().position(|r| r.name() == "join_selection").unwrap_or(0);
-    rules.insert(sides, Arc::new(crate::set_all::Counted)); // (INTERSECT ALL and EXCEPT ALL by counting: before the joins' sides turn)
-    rules.insert(sides + 1, Arc::new(crate::keys_below::TypedNulls)); // (after: a counted set's keys are its columns)
+    rules.insert(sides, looked(Arc::new(crate::set_all::Counted))); // (INTERSECT ALL and EXCEPT ALL by counting: before the joins' sides turn)
+    rules.insert(sides + 1, looked(Arc::new(crate::keys_below::TypedNulls))); // (after: a counted set's keys are its columns)
     let sides = sides + 2;
     rules.insert(sides, Arc::new(FilterShares { apart: true })); // (the joins' sides are picked by their inputs' sizes)
     let at = sides + 2;
@@ -1751,7 +1822,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(at + 2, Arc::new(SharedBuilds)); // (after both: a HAVING's few groups and an as-of join are theirs)
     rules.insert(at + 3, Arc::new(RecursiveBuilds)); // (before the exchanges: EnforceDistribution adds the coalesce a CollectLeft build needs)
     let end = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
-    rules.insert(end, Arc::new(crate::in_turn::Turns)); // (last: the filters are where they will run)
+    rules.insert(end, looked(Arc::new(crate::in_turn::Turns))); // (last: the filters are where they will run)
     rules.insert(end, Arc::new(crate::or_ranges::RangesOnce)); // (just before: a range's comparisons are plain conditions)
     // (the hot columns are the node's)
     #[cfg(feature = "lake")]
@@ -1765,14 +1836,14 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)
     let sanity = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
-    rules.insert(sanity, Arc::new(crate::morsels::Morsels)); // (after the exchanges and the scans' ranges are in place)
+    rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
     rules.push(Arc::new(crate::held::HeldValues)); // (after the exchanges: its pair goes around the aggregate, above them)
     rules.push(Arc::new(crate::held::Windows)); // (last: nothing after it moves a window)
-    rules.push(Arc::new(crate::few_groups::FewGroups::default())); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)
+    rules.push(looked(Arc::new(crate::few_groups::FewGroups::default()))); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
-    rules.insert(post + 1, Arc::new(crate::keys_below::KeysUnused)); // (a `KeysExec` no filter came down to goes again)
+    rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
     rules.insert(post, Arc::new(crate::keys_below::KeysBelow::default())); // (just before: the joins' dynamic filters come down to it)
-    rules.insert(post, Arc::new(crate::reuse::Reuse)); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
+    rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
     rules.insert(post, Arc::new(SetsGrouped)); // (before `Reuse`: it compares the uses with their sets grouped)
     rules
 }
@@ -3396,6 +3467,26 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::prelude::{col, lit};
+
+    /// The shared looks find a step anywhere: `any_step` a join in a subquery's plan (`eliminate_join`'s look,
+    /// `query::KeepGuarded`), `any_exec` a node under others. `FloatsWin` says whether it changed a plan (`Looked` asks its
+    /// looks again only after a change): a function's answer it can't type, no; a DOUBLE meeting a DECIMAL, yes.
+    #[tokio::test]
+    async fn the_looks_find_a_step_anywhere_and_a_rule_says_what_it_changed() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql("CREATE TABLE a (x INT, d DOUBLE) AS VALUES (1, 2.5)").await?.collect().await?;
+        let plan = |sql: &'static str| { let ctx = ctx.clone(); async move { Ok::<_, datafusion::error::DataFusionError>(ctx.sql(sql).await?.into_unoptimized_plan()) } };
+        let join = |p: &LogicalPlan| matches!(p, LogicalPlan::Join(_));
+        assert!(any_step(&plan("SELECT x FROM a WHERE x IN (SELECT a1.x FROM a a1 JOIN a a2 ON a1.x = a2.x)").await?, &mut |p| join(p)), "a join in a subquery");
+        assert!(!any_step(&plan("SELECT x FROM a WHERE x IN (SELECT x FROM a WHERE x > 0)").await?, &mut |p| join(p)), "none");
+        let physical = ctx.sql("SELECT x, count(*) AS n FROM a WHERE x > 0 GROUP BY x ORDER BY x").await?.create_physical_plan().await?;
+        assert!(any_exec(&physical, &mut |p| p.downcast_ref::<datafusion::physical_plan::filter::FilterExec>().is_some()), "{}", datafusion::physical_plan::displayable(physical.as_ref()).indent(true));
+        assert!(!any_exec(&physical, &mut |p| p.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>().is_some()));
+        let config = ConfigOptions::default();
+        assert!(!FloatsWin.analyze_told(plan("SELECT abs(x) AS y FROM a").await?, &config)?.transformed);
+        assert!(FloatsWin.analyze_told(plan("SELECT d > CAST(9.99 AS DECIMAL(5, 2)) AS y FROM a").await?, &config)?.transformed);
+        Ok(())
+    }
 
     /// A side to build is hashed from 4 million rows, and from a million unless its probe side is known to have 8
     /// times its rows.

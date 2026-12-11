@@ -1111,7 +1111,7 @@ pub async fn query_types(lake: &Lake, sql: &str, names: &[String], scope: &crate
     if shape.types.len() != names.len() {
         return BTreeMap::new();
     }
-    names.iter().zip(&shape.types).filter_map(|(n, t)| (*t).map(|t| (n.clone(), t.name().to_string()))).collect()
+    names.iter().zip(&shape.types).filter_map(|(n, t)| t.as_ref().filter(|t| t.kept()).map(|t| (n.clone(), t.mark().into_owned()))).collect()
 }
 
 /// `CREATE TABLE t (a BIGINT, b VARCHAR, PRIMARY KEY (a)) [WITH (publish = 'delta,iceberg',

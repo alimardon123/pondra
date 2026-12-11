@@ -13,6 +13,7 @@ use datafusion::sql::sqlparser::ast::{self, Expr, ObjectName, Query, Select, Sel
 use crate::codes::coded;
 use crate::front::{Host, Relation};
 use crate::text::{at, ident, names_kept, object};
+use crate::type_names::ENUM_MARK as ENUM; // (what a field's mark says before an enum type's name: `Ty::mark`)
 
 // The JSON makers: the functions that make JSON from values (`pg_json_make.rs`). A statement that calls one has its
 // arguments changed where SQL comes in (`rewritten`): a JSON argument is marked as its type prints it, a whole row is
@@ -61,29 +62,66 @@ struct Whole {
 /// its function or gives `?column?`). No identifier holds a NUL, so a lookup never finds such a name; the text follows it.
 const UNNAMED: char = '\0';
 
-/// A Postgres type the lake holds as text, which the port names: the `sql_types` a table keeps, "uuid", "json" and
-/// "jsonb". A column of one is sent as that type, so drivers hand its values over as theirs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// A Postgres type the lake holds as text, which the port names: the `sql_types` a table keeps ("uuid", "json", "jsonb",
+/// "varchar(n)"), and a named enum type a column is of. A column of one is sent as that type, so drivers hand its values
+/// over as theirs.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Ty {
     Uuid,
     Json,
     Jsonb,
+    /// A `varchar(n)` column of the lake's own table: every write keeps its values to `n` characters (`rules::typed`), so
+    /// the port sends its length (`pg::field_type`). An expression of it keeps it only where Postgres's keeps the length
+    /// (`same`: no literal taken).
+    Varchar(u32),
+    /// A column of a named enum type (`CREATE TYPE … AS ENUM`), by the type's name as the lake keeps it (`schema.name`, or
+    /// `name` in public): sent as the type's oid (`pg_catalog::enum_oid`), as `pg_type` lists it.
+    Enum(std::sync::Arc<str>),
 }
 
+
 impl Ty {
-    /// The type a `sql_types` entry names, if the port names it (a `varchar(n)` isn't one).
+    /// The type a `sql_types` entry names, if the port names it.
     #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a stored type's name: only a node keeps them)
     pub fn of(sql_type: &str) -> Option<Ty> {
+        if let Some(n) = crate::rules::typed::length(sql_type) {
+            return u32::try_from(n).ok().map(Ty::Varchar);
+        }
         let t = crate::column_types::named(sql_type)?; // (the column type's entry: `pg_column_types`)
-        [Ty::Uuid, Ty::Json, Ty::Jsonb].into_iter().find(|ty| ty.name() == t.name)
+        [Ty::Uuid, Ty::Json, Ty::Jsonb].into_iter().find(|ty| ty.mark() == t.name)
     }
 
-    /// Its name, as `sql_types` and the field mark keep it.
-    pub fn name(self) -> &'static str {
+    /// The type a field's mark says (`mark`, `pg_types::marked`), if the port names it.
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (an answer's marks: only the Postgres port reads them back)
+    pub fn marked(mark: &str) -> Option<Ty> {
+        match mark.strip_prefix(ENUM) {
+            Some(name) => Some(Ty::Enum(name.into())),
+            None => Ty::of(mark),
+        }
+    }
+
+    /// Its name as `sql_types` and the field mark keep it: an enum's as `ENUM` and its type's name.
+    pub fn mark(&self) -> std::borrow::Cow<'static, str> {
         match self {
-            Ty::Uuid => "uuid",
-            Ty::Json => "json",
-            Ty::Jsonb => "jsonb",
+            Ty::Uuid => "uuid".into(),
+            Ty::Json => "json".into(),
+            Ty::Jsonb => "jsonb".into(),
+            Ty::Varchar(n) => format!("varchar({n})").into(),
+            Ty::Enum(name) => format!("{ENUM}{name}").into(),
+        }
+    }
+
+    /// Whether a table made from a query keeps it as its column's type (`write::query_types`): a uuid, json or jsonb. A
+    /// varchar(n) or an enum the query takes is not kept: that column is text, as before.
+    #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a table's types: only a node keeps them)
+    pub fn kept(&self) -> bool { matches!(self, Ty::Uuid | Ty::Json | Ty::Jsonb) }
+
+    /// Its name as Postgres's `pg_typeof` says it (a regtype's text: no length).
+    pub fn name(&self) -> String {
+        match self {
+            Ty::Varchar(_) => "character varying".into(),
+            Ty::Enum(name) => name.to_string(),
+            t => t.mark().into_owned(),
         }
     }
 }
@@ -158,7 +196,7 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
         let _ = crate::walk::visit_expressions_mut(stmt, |e| {
             let place = at(e);
             let to = match asked.iter().find(|(p, _)| *p == place) {
-                Some((_, ty)) => Some(ty.name().to_string()),
+                Some((_, ty)) => Some(ty.name()),
                 None if compared.contains(&place) => string(e).and_then(crate::pg_casts::uuid_spelled),
                 None => jsonb.iter().find(|(p, _)| *p == place).map(|(_, text)| text.clone()),
             };
@@ -212,7 +250,7 @@ fn change_makers(e: &mut Expr, place: usize, wraps: &[(usize, Ty)], rows: &[(usi
         changed = true;
     }
     if let Some((_, ty)) = wraps.iter().find(|(p, _)| *p == place) {
-        *e = wrap_json(std::mem::replace(e, Expr::value(Value::Null)), Some(*ty));
+        *e = wrap_json(std::mem::replace(e, Expr::value(Value::Null)), Some(ty.clone()));
         changed = true;
     }
     changed
@@ -223,7 +261,7 @@ fn change_makers(e: &mut Expr, place: usize, wraps: &[(usize, Ty)], rows: &[(usi
 /// A row an equi-join matched on one of its columns has that column non-null, so only a matched row whose every column is
 /// NULL (`ON true`, or a condition on none of its columns) reads NULL where Postgres writes an object of NULLs.
 fn row_expr(w: &Whole) -> Expr {
-    let args = w.cols.iter().flat_map(|(col, ty)| [lit(col), wrap_json(column_of(&w.name, col), *ty)]);
+    let args = w.cols.iter().flat_map(|(col, ty)| [lit(col), wrap_json(column_of(&w.name, col), ty.clone())]);
     let row = call("pondra_row", args.collect());
     let all_null = w.cols.iter().map(|(col, _)| Expr::IsNull(Box::new(column_of(&w.name, col)))).reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) });
     match all_null {
@@ -715,7 +753,7 @@ impl<'a> Trace<'a> {
         match self.expr(e, rels) {
             Some(t @ (Ty::Json | Ty::Jsonb)) => Side::Document(t),
             Some(Ty::Uuid) => Side::Other("uuid"),
-            None => Side::Unknown,
+            Some(Ty::Varchar(_) | Ty::Enum(_)) | None => Side::Unknown, // (text's operator, as for a text column)
         }
     }
 
@@ -733,7 +771,7 @@ impl<'a> Trace<'a> {
     /// (a join's USING names it on both sides). Relations whose columns are unknown don't count: the
     /// query would be ambiguous if one had it too.
     fn column(&self, q: Option<&str>, c: &str, rels: &[Rel]) -> Option<Ty> {
-        same(rels.iter().filter(|r| q.is_none_or(|q| r.names.iter().any(|n| n == q))).filter_map(|r| r.cols.as_ref()?.iter().find(|(n, _)| n == c).map(|(_, t)| *t)))
+        same(rels.iter().filter(|r| q.is_none_or(|q| r.names.iter().any(|n| n == q))).filter_map(|r| r.cols.as_ref()?.iter().find(|(n, _)| n == c).map(|(_, t)| t.clone())))
     }
 
     /// The comparison `e` is, if it is one, read as Postgres reads it: a uuid or a jsonb compared with a parameter or a string
@@ -968,7 +1006,7 @@ fn is_marked(a: &Expr) -> bool {
 }
 
 /// One side of a `||`, as Postgres types it for the operator (`Trace::operand`).
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum Side {
     /// A json or jsonb document, by the trace.
     Document(Ty),
@@ -1091,13 +1129,23 @@ fn of_type(t: &ast::DataType) -> Option<Ty> {
 
 /// The one type the items that aren't string literals have. A plain string literal takes its neighbours' type, as Postgres
 /// reads an unknown literal beside a value: `coalesce(json_agg(t), '[]')` is json.
-fn same_taking_literals(items: impl Iterator<Item = (bool, Option<Ty>)>) -> Option<Ty> { same(items.filter(|(literal, _)| !literal).map(|(_, t)| t)) }
+fn same_taking_literals(items: impl Iterator<Item = (bool, Option<Ty>)>) -> Option<Ty> {
+    let (mut took, mut typed) = (false, vec![]);
+    for (literal, t) in items {
+        match literal {
+            true => took = true,
+            false => typed.push(t),
+        }
+    }
+    // (a literal's value isn't a `varchar(n)`'s nor checked against an enum's labels: Postgres's answer has no length there)
+    same(typed.into_iter()).filter(|t| !(took && matches!(t, Ty::Varchar(_) | Ty::Enum(_))))
+}
 
 /// The one type all of `types` have: none when they differ, or when there are none.
 fn same(types: impl Iterator<Item = Option<Ty>>) -> Option<Ty> {
     let types: Vec<Option<Ty>> = types.collect();
     match types.split_first() {
-        Some((first, rest)) if rest.iter().all(|t| t == first) => *first,
+        Some((first, rest)) if rest.iter().all(|t| t == first) => first.clone(),
         _ => None,
     }
 }
@@ -1162,7 +1210,9 @@ mod tests {
     fn known() -> Known {
         let t = vec![("id".to_string(), Some(Ty::Uuid)), ("name".to_string(), None), ("parent".to_string(), Some(Ty::Uuid)), ("doc".to_string(), Some(Ty::Json))];
         let o = vec![("id".to_string(), None), ("ref".to_string(), Some(Ty::Uuid)), ("b".to_string(), Some(Ty::Jsonb))];
-        Known::from([("t".to_string(), Some(t)), ("s.o".to_string(), Some(o)), ("f".to_string(), None)])
+        let m = Ty::Enum("mood".into());
+        let w = vec![("v".to_string(), Some(Ty::Varchar(3))), ("m".to_string(), Some(m.clone())), ("v5".to_string(), Some(Ty::Varchar(5))), ("n".to_string(), Some(m))];
+        Known::from([("t".to_string(), Some(t)), ("s.o".to_string(), Some(o)), ("f".to_string(), None), ("w".to_string(), Some(w))])
     }
 
     fn cols(sql: &str) -> Vec<Option<Ty>> {
@@ -1246,8 +1296,29 @@ mod tests {
     fn types_by_name() {
         assert_eq!(Ty::of("uuid"), Some(Ty::Uuid));
         assert_eq!(Ty::of("jsonb"), Some(Ty::Jsonb));
-        assert_eq!(Ty::of("varchar(3)"), None);
+        assert_eq!(Ty::of("varchar(3)"), Some(Ty::Varchar(3)));
+        assert_eq!(Ty::of("text"), None);
         assert_eq!(Ty::Jsonb.name(), "jsonb");
+        // (a field's mark names an enum by its type's name; a length is no part of the regtype's name)
+        assert_eq!(Ty::marked("enum:s.mood"), Some(Ty::Enum("s.mood".into())));
+        assert_eq!(Ty::marked(&Ty::Varchar(3).mark()), Some(Ty::Varchar(3)));
+        assert_eq!(Ty::Varchar(3).name(), "character varying");
+        assert_eq!(Ty::Enum("mood".into()).name(), "mood");
+    }
+
+    #[test]
+    fn traced_lengths_and_enums() {
+        let (v, m) = (Some(Ty::Varchar(3)), Some(Ty::Enum("mood".into())));
+        assert_eq!(cols("SELECT v, m, w.v FROM w"), [v.clone(), m.clone(), v.clone()]);
+        // (a function's answer is text; a choice keeps the type only where Postgres keeps the length: the same column's
+        // type on every side, and no literal taken, which Postgres would hold as unbounded varchar or as the enum)
+        assert_eq!(cols("SELECT upper(v), v || 'a', v::text, CAST(v AS VARCHAR(2)), nullif(v, 'a'), coalesce(v, v), coalesce(v, 'x'), coalesce(v, v5) FROM w"), [None, None, None, None, v.clone(), v.clone(), None, None]);
+        assert_eq!(cols("SELECT coalesce(m, n), coalesce(m, 'happy'), CASE WHEN true THEN m ELSE n END, CASE WHEN true THEN v ELSE 'a' END FROM w"), [m.clone(), None, m.clone(), None]);
+        assert_eq!(cols("SELECT v, m FROM w UNION ALL SELECT v, m FROM w"), [v.clone(), m]);
+        assert_eq!(cols("SELECT v FROM w UNION ALL SELECT v5 FROM w"), [None]);
+        assert_eq!(cols("WITH c AS (SELECT v AS x FROM w) SELECT x FROM c"), [v]);
+        // (a `||` of one is text's operator, as for a text column; and its comparisons read no parameter as a uuid)
+        assert_eq!(params("SELECT v FROM w WHERE v = $1 AND m = $2"), Vec::<usize>::new());
     }
 
     #[test]

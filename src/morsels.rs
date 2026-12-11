@@ -28,6 +28,13 @@ const LEAST: u64 = 16 << 20;
 #[derive(Debug)]
 pub struct Morsels;
 
+/// It changes a scan of files and nothing else (a hot scan is none).
+impl crate::optimize::PhysicalLooks for Morsels {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<DataSourceExec>().is_some_and(|s| s.data_source().downcast_ref::<FileScanConfig>().is_some()))
+    }
+}
+
 impl PhysicalOptimizerRule for Morsels {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         // (a spread query's slices are planned alike on every node, its scans' shares by the spread analysis)

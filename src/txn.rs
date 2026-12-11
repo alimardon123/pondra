@@ -846,43 +846,36 @@ pub(crate) fn looked_up_in(lake: &Lake, ctx: datafusion::prelude::SessionContext
     ctx
 }
 
-/// The rows `rows`' keys (each once; `meta` under SQL's names) find in `table` as of commit `at`, read as `held_rows` reads them:
-/// what a keyed load's rows replace, which the views that follow the table take back (`TableMeta::taken_back`, keyed views B3:
-/// a door's batch, `constraints::append`, and a transaction's COPY, `write_changes`).
-/// A few keys (`constraints::LOOKUPS`) of a table a point change takes (`point_table`, `constraints::pointable`) are read one by
-/// one, as `current` reads a point change's row (the log tail's index, then the files by their key ranges), at once; more, or
-/// another table, in one query: a one-column key's as a filter on it (`held_rows_in`), else a join. All as `current` shapes a
-/// row (`row_schema`), so `change::appends` meets one shape.
+/// The rows `rows`' keys (each once; `meta` under SQL's names) find in `table` as of commit `at`, what a keyed load's rows replace,
+/// which the views that follow the table take back (`TableMeta::taken_back`, keyed views B3: a door's batch, `constraints::append`,
+/// and a transaction's COPY, `write_changes`). A point table's keys (`point_table`, `constraints::pointable`: up to `POINT_KEYS`)
+/// are read at once by `serve::found_many`, as of now; more, or another table, are one query (`by_query`). Both shaped as
+/// `current` shapes a row (`row_schema`), so `change::appends` meets one shape.
 pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
-    use futures::{StreamExt, TryStreamExt};
     let (rows, _) = last_of_each(rows, key_texts(rows, &meta.key)?)?;
     let keys = rows.project(&meta.key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
-    let target = row_schema(meta)?;
-    if !(point_table(table, meta) && keys.num_rows() <= crate::constraints::LOOKUPS && crate::constraints::pointable(meta, keys.num_rows())) {
-        let found = match meta.key.len() == 1 && keys.num_rows() <= IN_KEYS {
-            true => held_rows_in(lake, table, meta, &keys, at).await?,
-            false => held_rows(lake, table, meta, &keys, at).await?,
-        };
-        return found.iter().map(|b| crate::query::conform(b, &target)).collect();
+    if !(point_table(table, meta) && crate::constraints::pointable(meta, keys.num_rows())) {
+        return by_query(lake, table, meta, &keys, at).await;
     }
-    let keys = &keys;
-    let found: Vec<Option<RecordBatch>> = futures::stream::iter(0..keys.num_rows())
-        .map(|i| async move {
-            let key = keys.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i)).collect::<std::result::Result<Vec<_>, _>>()?;
-            // (as of now, which is `at` under the lake's lock: a snapshot here would read a transaction's own rows first)
-            Ok::<_, anyhow::Error>(match current(lake, table, meta, &key, None).await? {
-                Current::Row(r) => Some(r),
-                Current::Gone | Current::Changed => None,
-            })
-        })
-        .buffered(crate::constraints::LOOKUPS)
-        .try_collect()
-        .await?;
-    let found: Vec<RecordBatch> = found.into_iter().flatten().collect();
-    Ok(match found.is_empty() {
-        true => vec![],
-        false => vec![datafusion::arrow::compute::concat_batches(&target, &found)?],
+    let target = row_schema(meta)?;
+    let stored = stored_as(lake, table);
+    let (rows, _) = crate::serve::found_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns(), &target).await?;
+    Ok(match rows.num_rows() > 0 {
+        true => vec![rows],
+        false => vec![],
     })
+}
+
+/// The rows `keys` (the key's columns alone, in `meta.key` order, each key once) find in `table` as of commit `at`, by one query:
+/// the same answer as `replaced_by`'s point branch (`serve::found_many`), as of `at`. A one-column key's as a filter on the
+/// table (`held_rows_in`), else a join (`held_rows`); each row shaped as `row_schema` gives it.
+pub(crate) async fn by_query(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    let found = match meta.key.len() == 1 && keys.num_rows() <= IN_KEYS {
+        true => held_rows_in(lake, table, meta, keys, at).await?,
+        false => held_rows(lake, table, meta, keys, at).await?,
+    };
+    let target = row_schema(meta)?;
+    found.iter().map(|b| crate::query::conform(b, &target)).collect()
 }
 
 /// What a batch's keys found before its leader's lock (`found_before`): `replaced_by` as of commit `at`, with its table's entry
@@ -901,6 +894,9 @@ pub(crate) struct Found {
 /// one after another on their lookups. None for a table no view takes rows back from (`TableMeta::taken_back`), and when the
 /// lookup fails: the lock's own lookup answers then.
 pub(crate) async fn found_before(lake: &Lake, table: &str, rows: &RecordBatch) -> Option<Found> {
+    if rows.num_rows() == 0 {
+        return None; // (before the table's entry is read)
+    }
     found_in(lake, table, &*lake.cat.meta(&table_key(table)).await.ok()??, rows).await
 }
 
