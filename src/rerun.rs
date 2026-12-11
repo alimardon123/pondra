@@ -676,6 +676,9 @@ struct Cuts {
     links: Vec<[(usize, String); 2]>,
     /// Per leaf: how many joins pad it with NULLs (`nulled`).
     padded: Vec<u32>,
+    /// Per leaf, its rows by the records (`held`: files and the rest), where a run's work-out filled them (`work_plan`): an
+    /// uncut join is built from its side with fewer (`cut_leaves`). Empty from `cuts`: joins as written.
+    rows: Vec<u64>,
 }
 
 /// Table `leaf` read at its rows whose `column` is a touched value of key `key` (`IS NOT DISTINCT FROM`).
@@ -731,7 +734,7 @@ fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
         }
     }
     ensure!(!cuts.is_empty(), "none of its tables can be cut to the groups a change touches: each key is worked out of two tables, or of one a join pads with NULLs");
-    Ok(Cuts { join: join.clone(), leaves: tables, cuts, links, padded })
+    Ok(Cuts { join: join.clone(), leaves: tables, cuts, links, padded, rows: vec![] })
 }
 
 /// View `v`'s `Cuts` (a GROUP BY over joins kept by key), worked out on its shape as of `now` (`shape`, from the text
@@ -1268,14 +1271,15 @@ type Asked = tokio::sync::oneshot::Sender<std::result::Result<(), String>>;
 
 const STILL: Duration = Duration::from_secs(1);
 
-/// What a lake's views that run their query again keep (its state, `lake_state.rs`): each one's pace here (`turn`), and its
-/// tables with the newest commit that changed each and when it was made, as far as the log has been looked at (`look`):
-/// brought up to date from the commits since the last look (the first look starts at the log's end, and it is let go
-/// while no view runs again).
+/// What a lake's views that run their query again keep (its state, `lake_state.rs`): each one's pace here (`turn`), each
+/// GROUP BY over joins' runs' times here (`timing`), and its tables with the newest commit that changed each and when it
+/// was made, as far as the log has been looked at (`look`): brought up to date from the commits since the last look (the
+/// first look starts at the log's end, and it is let go while no view runs again).
 #[derive(Default)]
 pub struct Kept {
     pace: crate::jobs::Turns<Pace>, // (by view)
     changed: Mutex<Option<(u64, HashMap<String, (u64, u64)>)>>,
+    timings: Mutex<HashMap<String, (String, Timings)>>, // (by view: its run's id, and how long its runs took here: `timing`)
 }
 
 impl crate::lake_state::LakeState for Kept {
@@ -1285,6 +1289,59 @@ impl crate::lake_state::LakeState for Kept {
     fn make() -> Self {
         Kept::default()
     }
+}
+
+/// How long a GROUP BY over joins kept by key's runs took here (J8 piece 2, F5 item 4b, Q10): its last from its steps'
+/// keys, its last whole one, and the whole runs since that one from its keys (`timing`, `slower`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Timings {
+    keys: Option<Duration>,
+    whole: Option<Duration>,
+    since: u32,
+}
+
+/// Whole runs after which a view `slower` sent whole takes its keys again (Q10).
+const AGAIN: u32 = 8;
+
+/// The least slack `slower` allows a run from its keys over its last whole run (a tenth of the whole run, at least this):
+/// a small view's runs, milliseconds apart either way, never turn on the clock.
+const SLOWER: Duration = Duration::from_millis(50);
+
+/// Notes what a run of view `view` (`r`: a GROUP BY over joins kept by key, by its run's id) took here, `work` its kind
+/// (`Timings`): from its keys, or whole, counted once a run from its keys was noted; at `AGAIN` of those that run is let
+/// go, so the next pick that reads the change takes its keys again. A view made again (another id) starts afresh.
+pub(crate) fn timing(lake: &Lake, view: &str, r: &Rerun, work: &Work, took: Duration) {
+    if r.full.is_some() || r.joins.is_empty() {
+        return;
+    }
+    let Ok(kept) = lake.state::<Kept>() else { return };
+    let mut all = kept.timings.lock().unwrap_or_else(|e| e.into_inner());
+    let (id, t) = all.entry(view.to_string()).or_default();
+    if *id != r.id {
+        (*id, *t) = (r.id.clone(), Timings::default());
+    }
+    match work {
+        Work::Keys(_) => (t.keys, t.since) = (Some(took), 0),
+        Work::Every => {
+            t.whole = Some(took);
+            t.since += t.keys.is_some() as u32;
+            if t.since >= AGAIN {
+                (t.keys, t.since) = (None, 0);
+            }
+        }
+        Work::Span(..) | Work::Top(..) => {}
+    }
+}
+
+/// Why a GROUP BY over joins kept by key runs whole though its pick would read its change (`to_run`, F5 item 4b, Q10):
+/// its last run here from its steps' keys took a tenth more than its last whole one (at least `SLOWER` more), fewer than `AGAIN` whole runs ago.
+/// None otherwise, or with no such runs here.
+fn slower(lake: &Lake, view: &str, r: &Rerun) -> Option<String> {
+    let kept = lake.state::<Kept>().ok()?;
+    let all = kept.timings.lock().unwrap_or_else(|e| e.into_inner());
+    let (id, t) = all.get(view)?;
+    let (keys, whole) = (t.keys?, t.whole?);
+    (*id == r.id && keys >= whole + (whole / 10).max(SLOWER)).then(|| format!("its last run from its steps' keys took {} ms here, its last whole run {} ms: run whole (from its keys again after {AGAIN} whole runs)", keys.as_millis(), whole.as_millis()))
 }
 
 /// A view's turn to run, given back when the run ends (or panics). `due`: a timed view's time to
@@ -1410,6 +1467,7 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         // (a dropped view's pace goes too, before the early return below)
         let names: std::collections::HashSet<&str> = views.iter().map(|(name, _)| name.as_str()).collect();
         kept.pace.retain(|view| names.contains(view));
+        kept.timings.lock().unwrap_or_else(|e| e.into_inner()).retain(|view, _| names.contains(view.as_str()));
     }
     if views.is_empty() {
         *kept.changed.lock().unwrap() = None;
@@ -1864,7 +1922,12 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                                 // (a GROUP BY over joins: its change taken a table a step, J8 piece 2; the scope is bound
                                 // first, so no lock on the session's state is held across the await)
                                 let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config());
-                                Box::pin(by_steps(lake, v, r, d, now, filed_out, change, &scope)).await?
+                                // (its last run here from its keys a tenth slower than its last whole one: whole, until
+                                // `AGAIN` whole runs since, F5 item 4b)
+                                match slower(lake, view, r) {
+                                    Some(why) => (Work::Every, why),
+                                    None => Box::pin(by_steps(lake, v, r, d, now, filed_out, change, &scope)).await?,
+                                }
                             } else {
                                 match or_whole(touched_in(lake, v, &ctx, &plan, d, now, true).await)? {
                                     // (a table it reads moved past `d` as the run read it, and keeps no past to read it as it was:
@@ -1939,7 +2002,7 @@ async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out:
     if pick == Pick::Whole {
         return Ok((Work::Every, why));
     }
-    Ok(match or_whole(stepped(lake, v, d, now, &steps, moved, scope).await)? {
+    Ok(match or_whole(stepped(lake, v, d, now, &steps, moved, &c, &names, scope).await)? {
         None => every("a table it reads could not be read as of its last run (it moved meanwhile)"),
         Some(None) => every("a step of its change can't be taken through its joins (a table read on both sides of one)"),
         Some(Some(keys)) => (Work::Keys(keys), why),
@@ -2144,11 +2207,13 @@ pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Op
     tr(&why);
     if let Work::Keys(keys) = &work {
         if let Split::Done(changed) = split(app, view, v, at, now, keys, &why).await? {
+            timing(lake, view, r, &work, t0.elapsed());
             return Ok(changed);
         }
     }
     let (scanned, none) = as_scan(&work).await?;
     let (_, seen, _, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
+    timing(lake, view, r, &work, t0.elapsed()); // (its read and work-out, for J8 piece 2's guard: `slower`)
     Ok(Some(Changed::of(seen, changed, Some(why))?))
 }
 
@@ -2350,6 +2415,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         // Under the lock they stand when no commit has changed the view's table since (only its own
         // runs write it), else they are worked out again there.
         let (new, seen, before, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
+        timing(lake, view, r, &work, t0.elapsed()); // (its read and work-out, for J8 piece 2's guard: `slower`)
         // Under the lake's lock, as a change is (invariant 56): this view still the one this run is
         // for (dropped and made again meanwhile, it's another), and its rows as they are.
         let guard = waiting(waited, lock.lock()).await;
@@ -2454,9 +2520,10 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
 /// a step: the run works every key out. A table that can't be read so refuses (40001, `or_whole`). Read in `scope`, the
 /// run's: `steps_of`, `moved_of`, then `stepped` (`by_steps` calls the three, between its picks; the tests call this).
 pub(crate) async fn touched_joined(lake: &Lake, v: &View, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+    let (c, names) = joined_cuts(lake, v, now, scope).await?;
     let steps = steps_of(lake, v, done, now).await?;
     let moved = moved_of(lake, &steps, done, now, scope).await?;
-    stepped(lake, v, done, now, &steps, moved, scope).await
+    stepped(lake, v, done, now, &steps, moved, &c, &names, scope).await
 }
 
 /// The tables whose change (done, now] a GROUP BY over joins kept by key takes a step each (`Steps`, F3): those it follows
@@ -2477,8 +2544,10 @@ async fn moved_of(lake: &Lake, steps: &Steps, done: u64, now: u64, scope: &crate
     Ok(moved)
 }
 
-/// `touched_joined`'s keys from its change as `moved_of` read it (`moved`, in `steps`' order).
-async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, moved: Vec<Vec<RecordBatch>>, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+/// `touched_joined`'s keys from its change as `moved_of` read it (`moved`, in `steps`' order). Each table beside a change is
+/// read at the rows that may meet it (`bounded`, `meets` over `c`'s links; `names`: `c`'s tables, as they are followed).
+#[allow(clippy::too_many_arguments)]
+async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, moved: Vec<Vec<RecordBatch>>, c: &Cuts, names: &[String], scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
     let sql = crate::sys::planned(&v.sql)?;
     let tables = follows(v);
     let then = crate::query::session_as_of(lake, &sql, done, scope).await?;
@@ -2499,13 +2568,20 @@ async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, move
         if rows.is_empty() {
             continue; // (no row in or out: it reads alike as it was and as it is)
         }
+        // (each table beside the change read at the rows that may meet it (`meets`, `bounded`): its scans skip the other
+        // files. Never the change's own table as it was or as it is: `join_delta` reads those whole for padded rows)
+        let at = names.iter().position(|n| n == t);
+        let beside: Vec<Vec<Near>> = read.iter().map(|(o, ..)| match (at, names.iter().position(|n| n == *o)) {
+            (Some(a), Some(b)) if a != b => meets(c, a, b, &rows),
+            _ => vec![],
+        }).collect();
         let changed: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![rows])?);
-        for (o, _, o_was, o_is) in &read {
+        for ((o, _, o_was, o_is), near) in read.iter().zip(&beside) {
             let _ = ctx.deregister_table(table_ref(o));
             ctx.register_table(table_ref(o), match steps.read(i, o) {
                 Read::Change => changed.clone(),
-                Read::Now => o_is.clone(),
-                Read::Done => o_was.clone(),
+                Read::Now => bounded(o_is, near)?,
+                Read::Done => bounded(o_was, near)?,
             })?;
         }
         let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
@@ -2883,7 +2959,9 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
     let ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
     kept_as_written(&ctx);
     let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
-    let (c, _) = joined_cuts(lake, v, now, &scope).await?;
+    let (mut c, names) = joined_cuts(lake, v, now, &scope).await?;
+    // (each table's rows by the records: a join neither side of which is cut is built from the side with fewer)
+    c.rows = held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?.iter().map(|h| h.filed + h.rest).collect();
     let plan = restrict(&plan, t, Some(&c))?;
     Ok((ctx, plan))
 }
@@ -2902,7 +2980,7 @@ fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Resul
     let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
     if let Some(c) = cuts {
         ensure!(touched.span.is_none(), "a GROUP BY over joins reads no window's span");
-        return at_join(plan, &|join: &LogicalPlan| semi(&cut_leaves(join, &c.join, &c.cuts, touched)?.0, &k.by, touched));
+        return at_join(plan, &|join: &LogicalPlan| semi(&cut_leaves(join, &c.join, c, touched)?.0, &k.by, touched));
     }
     ensure!(join_under(&k.low).is_none(), "a GROUP BY over joins is cut only where its shape's cuts say");
     let Some(s) = &touched.span else { return cut_scan(plan, &|scan: &LogicalPlan| semi(scan, &k.by, touched)) };
@@ -2924,11 +3002,12 @@ fn at_join(plan: &LogicalPlan, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>) 
 /// `real`, a run's plan from its first join under a GROUP BY down, with each table `cuts` names read at the touched
 /// keys' rows (`semi_at`). It is walked beside `shape`, the same from the view's shape (`rerun::shape`), where `cuts`
 /// were worked out: a table is the node of `real` that stands where `shape` scans it (a lake table's query, inlined
-/// there, is never walked into). A join whose right input alone is cut is built from it (DataFusion hashes the left
-/// input: `kept_as_written`), its columns put back in J's order. And whether a table under `real` was cut.
-fn cut_leaves(real: &LogicalPlan, shape: &LogicalPlan, cuts: &[Cut], touched: &Touched) -> Result<(LogicalPlan, bool)> {
+/// there, is never walked into). A join is built from its right input where that alone is cut, or where neither is and
+/// fewer rows are under it (`Cuts::rows`; DataFusion hashes the left input: `kept_as_written`), its columns put back in
+/// J's order. And whether a table under `real` was cut.
+fn cut_leaves(real: &LogicalPlan, shape: &LogicalPlan, c: &Cuts, touched: &Touched) -> Result<(LogicalPlan, bool)> {
     if let LogicalPlan::TableScan(s) = shape {
-        let at: Vec<(usize, Expr)> = cuts.iter().filter(|c| c.leaf == s.table_name).map(|c| (c.key, c.column.clone())).collect();
+        let at: Vec<(usize, Expr)> = c.cuts.iter().filter(|x| x.leaf == s.table_name).map(|x| (x.key, x.column.clone())).collect();
         return Ok(match at.is_empty() {
             true => (real.clone(), false),
             false => (semi_at(real, &at, touched)?, true),
@@ -2937,24 +3016,39 @@ fn cut_leaves(real: &LogicalPlan, shape: &LogicalPlan, cuts: &[Cut], touched: &T
     ensure!(std::mem::discriminant(real) == std::mem::discriminant(shape) && real.inputs().len() == shape.inputs().len(), "the run's plan isn't its shape's under the join");
     let (mut inputs, mut cut) = (vec![], vec![]);
     for (r, s) in real.inputs().into_iter().zip(shape.inputs()) {
-        let (p, c) = cut_leaves(r, s, cuts, touched)?;
+        let (p, k) = cut_leaves(r, s, c, touched)?;
         inputs.push(p);
-        cut.push(c);
+        cut.push(k);
     }
     let any = cut.contains(&true);
     let LogicalPlan::Join(j) = real else { return Ok((real.with_new_exprs(real.expressions(), inputs)?, any)) };
     let [left, right]: [LogicalPlan; 2] = inputs.try_into().map_err(|_| anyhow::anyhow!("a join of two inputs"))?;
     let (left, right) = (Arc::new(left), Arc::new(right));
-    let joined = match (cut[0], cut[1]) {
-        // (its right input cut, its left not: built from the right, J's columns put back in their order)
-        (false, true) => {
+    // (built from its right input where that alone is cut, or, neither cut, where fewer rows are under it (`rows_under`))
+    let s = shape.inputs();
+    let from_right = match (cut[0], cut[1]) {
+        (false, true) => true,
+        (false, false) => matches!((rows_under(c, s[1]), rows_under(c, s[0])), (Some(r), Some(l)) if r < l),
+        _ => false,
+    };
+    let joined = match from_right {
+        // (J's columns put back in their order)
+        true => {
             let cols = j.schema.columns().into_iter().map(Expr::Column).collect();
             let turned = crate::rules_of_change::built(j, right, left, true, j.join_type.swap())?;
             LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new(cols, Arc::new(turned))?)
         }
-        _ => crate::rules_of_change::built(j, left, right, false, j.join_type)?,
+        false => crate::rules_of_change::built(j, left, right, false, j.join_type)?,
     };
     Ok((joined, any))
+}
+
+/// The rows of the tables under `p`, a part of a GROUP BY over joins' shape, by `c.rows`: None where one isn't counted.
+fn rows_under(c: &Cuts, p: &LogicalPlan) -> Option<u64> {
+    match p {
+        LogicalPlan::TableScan(s) => c.rows.get(c.leaves.iter().position(|l| *l == s.table_name)?).copied(),
+        _ => p.inputs().into_iter().try_fold(0_u64, |n, i| Some(n.saturating_add(rows_under(c, i)?))),
+    }
 }
 
 /// `restrict` for windows over tables joined on their keys: each table under the join cut to the
@@ -3254,6 +3348,21 @@ fn shaped(p: LogicalPlan, schema: &Schema) -> Result<LogicalPlan> {
 async fn as_read(ctx: &SessionContext, t: &str, schema: &Schema) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     let rows = ctx.table(table_ref(t)).await?.into_unoptimized_plan();
     Ok(Arc::new(datafusion::datasource::ViewTable::new(shaped(rows, schema)?, None)))
+}
+
+/// `p`, a table as a step reads it (`as_read`: a view of its plan), at its rows within `near`, each column between its
+/// bounds (J8 piece 2, `meets`): a view of the same plan under a filter, by which the scan under it skips the files whose
+/// bounds lie outside (`manifest::pruned`). A near on a column `p` hasn't, or whose values won't cast to its type, says
+/// nothing; `p` itself where nothing is said.
+fn bounded(p: &Arc<dyn datafusion::catalog::TableProvider>, near: &[Near]) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+    let schema = p.schema();
+    let kept = near.iter().filter_map(|n| {
+        let ty = schema.field_with_name(&n.column).ok()?.data_type().clone();
+        Some(ident(&n.column).between(lit(n.lo.cast_to(&ty).ok()?), lit(n.hi.cast_to(&ty).ok()?)))
+    }).reduce(Expr::and);
+    let Some(f) = kept else { return Ok(p.clone()) };
+    let rows = p.get_logical_plan().context("a table as a step reads it is a view of its plan (`as_read`)")?.into_owned();
+    Ok(Arc::new(datafusion::datasource::ViewTable::new(LogicalPlanBuilder::from(rows).filter(f)?.build()?, None)))
 }
 
 /// A write to tables a GROUP BY view reads besides its source alone (the tables it joins: M18b): the groups it touches
@@ -3881,6 +3990,64 @@ mod tests {
         // (m.c_id is an INT, c.c_id a BIGINT: no link)
         let c = cuts(&joined_plan("SELECT c.seg, count(*) AS n FROM c JOIN m ON c.c_id = m.c_id GROUP BY c.seg", &[]).await?)?;
         assert!(c.links.is_empty(), "{:?}", said(&c));
+        Ok(())
+    }
+
+    /// J8 piece 2 (P6): a table beside a step's change is read at the rows that may meet it (`bounded`): its rows within
+    /// each `Near`, an INT span cast to its BIGINT column; itself where nothing is said, or only of a column it hasn't.
+    #[tokio::test]
+    async fn a_table_beside_a_change_is_read_within_its_span() -> Result<()> {
+        let rows = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(vec![1, 5, 9, 12])) as ArrayRef)])?;
+        let mem = datafusion::datasource::MemTable::try_new(rows.schema(), vec![vec![rows]])?;
+        let scan = LogicalPlanBuilder::scan("t", datafusion::datasource::provider_as_source(Arc::new(mem)), None)?.build()?;
+        let p: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::ViewTable::new(scan, None));
+        let near = |column: &str| [Near { column: column.into(), lo: ScalarValue::Int32(Some(5)), hi: ScalarValue::Int32(Some(10)) }];
+        assert!(Arc::ptr_eq(&bounded(&p, &[])?, &p), "nothing said: itself");
+        assert!(Arc::ptr_eq(&bounded(&p, &near("nothing"))?, &p), "a column it hasn't: itself");
+        let ctx = SessionContext::new();
+        ctx.register_table("b", bounded(&p, &near("k"))?)?;
+        assert_eq!(ran(&ctx, ctx.sql("SELECT k FROM b").await?.into_unoptimized_plan()).await?, ["5", "9"]);
+        Ok(())
+    }
+
+    /// J8 piece 2 (P6, the design's P3 item 4): a join under a GROUP BY over joins neither side of which is cut is built
+    /// from the side with fewer rows under it (`Cuts::rows`; DataFusion hashes the left input, `kept_as_written`); with no
+    /// counts, as written.
+    #[tokio::test]
+    async fn a_join_neither_side_cut_is_built_from_the_side_with_fewer_rows() -> Result<()> {
+        const SQL: &str = "SELECT c.seg, count(*) AS n FROM o JOIN p ON o.amt = p.k JOIN c ON o.c_id = c.c_id GROUP BY c.seg";
+        fn tables(p: &LogicalPlan) -> Vec<String> {
+            let mut t = vec![];
+            p.apply(|n| {
+                if let LogicalPlan::TableScan(s) = n {
+                    t.push(s.table_name.to_string());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            t
+        }
+        let plan = joined_plan(SQL, &[]).await?;
+        let touched = scan(vec![RecordBatch::try_from_iter([("__k0", Arc::new(StringArray::from(vec!["a"])) as ArrayRef)])?])?;
+        // (the tables the join of o and p is built from: its left input's)
+        let built_from = |rows: Vec<u64>| -> Result<Vec<String>> {
+            let mut c = cuts(&plan)?;
+            assert_eq!(c.leaves.iter().map(|t| t.to_string()).collect::<Vec<_>>(), ["o", "p", "c"]);
+            c.rows = rows;
+            let mut from = vec![];
+            restrict(&plan, &touched, Some(&c))?.apply(|n| {
+                if let LogicalPlan::Join(j) = n {
+                    if tables(n).len() == 2 && tables(n).iter().all(|t| t == "o" || t == "p") {
+                        from = tables(&j.left);
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok(from)
+        };
+        assert_eq!(built_from(vec![])?, ["o"], "no counts: as written");
+        assert_eq!(built_from(vec![100, 10, 50])?, ["p"], "p has fewer rows");
+        assert_eq!(built_from(vec![10, 100, 50])?, ["o"]);
         Ok(())
     }
 

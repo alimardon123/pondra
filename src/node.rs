@@ -7883,7 +7883,9 @@ mod tests {
     /// step reads band 1 of c, its work-out band 1 of c and of o and o's log (1 + 50 + 50 + 101 rows, against 701 whole),
     /// so it runs from its keys; jbl, whose o a LEFT JOIN pads, counts its step five times and o whole four more times
     /// (`join_delta` reads o as it was and as it is), 2,456 rows, so it runs whole. Orders for c8 and c190: jb's change
-    /// meets every band, and it runs whole. Each holds its query's rows after each.
+    /// meets every band, and it runs whole. Each holds its query's rows after each. jb's step reads one of c's files, as
+    /// counted; after a run from its keys a tenth slower than its last whole one (at least 50 ms), it runs whole for eight
+    /// runs.
     #[tokio::test]
     async fn a_join_views_pick_reads_the_files_its_change_meets() {
         const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jbl", "c_id, n", "c_id")];
@@ -7893,6 +7895,10 @@ mod tests {
             let run = |sql: String| {
                 let (app, node) = (&app, &node);
                 async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let view = |name: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap() }
             };
             run("CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)".into()).await;
             run("CREATE TABLE c (c_id BIGINT, seg VARCHAR)".into()).await;
@@ -7920,6 +7926,33 @@ mod tests {
             run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
             let (kind, why) = way_of(&lake, "jb").await;
             assert!(kind == "keys" && why.contains("at least 202 rows read"), "jb: {kind} ({why})");
+            // (its step reads c at band 1 alone, as counted: one of c's four files (`rerun::bounded`))
+            let scanned = || lake.node.metrics.files_scanned.load(std::sync::atomic::Ordering::Relaxed);
+            let before = scanned();
+            crate::rerun::touched_joined(&lake, &view("jb").await, done_of(&lake, "jb").await, lake.visible(), &node.scope).await.unwrap().expect("a step the join rule takes");
+            assert_eq!(scanned() - before, 1, "jb's step read one file of c");
+            // (F5 item 4b, Q10: its last run here from its keys a tenth slower than its last whole one, at least 50 ms, sends it whole, for
+            // eight whole runs)
+            let r = view("jb").await.rerun.expect("kept by key");
+            let (ms, every, keys) = (std::time::Duration::from_millis, crate::rerun::Work::Every, crate::rerun::Work::Keys(vec![]));
+            crate::rerun::timing(&lake, "jb", &r, &every, ms(100));
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(140));
+            assert_eq!(way_of(&lake, "jb").await.0, "keys", "40 ms slower: under the 50 ms floor");
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(160));
+            let (kind, why) = way_of(&lake, "jb").await;
+            assert!(kind == "every" && why.contains("took 160 ms here, its last whole run 100 ms"), "jb: {kind} ({why})");
+            for _ in 0..7 {
+                crate::rerun::timing(&lake, "jb", &r, &every, ms(100));
+            }
+            assert_eq!(way_of(&lake, "jb").await.0, "every", "seven whole runs since");
+            crate::rerun::timing(&lake, "jb", &r, &every, ms(100));
+            assert_eq!(way_of(&lake, "jb").await.0, "keys", "eight: from its keys again");
+            // (past the floor the slack is a tenth of the whole run)
+            crate::rerun::timing(&lake, "jb", &r, &every, ms(2000));
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(2150));
+            assert_eq!(way_of(&lake, "jb").await.0, "keys", "150 ms over 2 s: under a tenth");
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(2250));
+            assert_eq!(way_of(&lake, "jb").await.0, "every", "250 ms over 2 s: past a tenth");
             let (kind, why) = way_of(&lake, "jbl").await;
             assert!(kind == "every" && why.contains("from the change, at least 2456"), "jbl, its o padded: {kind} ({why})");
             for (name, cols, by) in VIEWS {
