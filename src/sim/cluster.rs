@@ -64,6 +64,8 @@ pub struct Cluster {
     guests: Mutex<std::collections::BTreeMap<usize, Arc<Faults>>>,
     /// The key of the program that starts the members, once `owned`: the test's requests come from it.
     owner: Mutex<Option<String>>,
+    /// The node settings each start gives its member (`set_setting`), as its settings read them (`Values::put`).
+    settings: Mutex<Vec<(&'static str, String)>>,
 }
 
 impl Cluster {
@@ -88,7 +90,7 @@ impl Cluster {
                 })
             })
             .collect();
-        Cluster { seed, name, bucket, net, members, start: Default::default(), guests: Default::default(), owner: Default::default() }
+        Cluster { seed, name, bucket, net, members, start: Default::default(), guests: Default::default(), owner: Default::default(), settings: Default::default() }
     }
 
     /// Member `m`'s lake (0-based): `sim://<cluster>-<member>/lake`, the cluster's one bucket through its faults.
@@ -129,6 +131,7 @@ impl Cluster {
         };
         let mut options = crate::node::Options::member(&self.dir(m), &member.name, given);
         options.start = lock(&self.start).clone();
+        lock(&self.settings).iter().for_each(|(var, value)| options.settings.put(*var, value));
         options.host = Some(host.clone());
         *lock(&member.host) = Some(host);
         self.net.join(&member.name, member.running.clone(), member.faults.clone());
@@ -156,6 +159,9 @@ impl Cluster {
 
     /// Each start from now on is given these (`pondra serve`'s flags: `--flush-ms`, `--tier-secs`, …).
     pub fn set_start(&self, set: impl FnOnce(&mut crate::node::Start)) { set(&mut lock(&self.start)); }
+
+    /// Each start from now on has this node setting, as a process's environment would give it (`settings::Values::put`).
+    pub fn set_setting(&self, var: &'static str, value: &str) { lock(&self.settings).push((var, value.to_string())); }
 
     /// Is member `m` up: started, and not killed since (by the test or a point it stopped at)?
     pub fn up(&self, m: usize) -> bool { lock(&self.members[m].supervisor).as_ref().is_some_and(|s| !s.is_finished()) }

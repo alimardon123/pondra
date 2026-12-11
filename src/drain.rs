@@ -33,11 +33,12 @@ use std::time::Duration;
 /// by the node after this (`Node::drain` in `node/run.rs`, which has its home lake), not here.
 pub async fn drain(node: &NodeState) {
     let d = &node.drain;
+    d.stop_begins();
     d.begin();
     tokio::time::sleep(crate::env::secs("PONDRA_DRAIN_GRACE_SECS")).await;
     let (start, most) = (tokio::time::Instant::now(), crate::env::secs("PONDRA_DRAIN_SECS"));
     *d.started.lock().unwrap_or_else(|e| e.into_inner()) = Some(start); // (the door's wait is what is left of `most`: `door_bound`)
-    let left = settle(node, 0, most, |_| {}).await;
+    let left = d.settle(0, most, |_| {}).await;
     if left > 0 {
         eprintln!("stopping with {left} {} still running after {:?} (PONDRA_DRAIN_SECS)", requests(left), most);
     }
@@ -54,7 +55,8 @@ const REJOIN_AT_MOST: Duration = Duration::from_secs(15);
 /// pieces), for at most `PONDRA_REJOIN_DRAIN_SECS` (0: none, as a restart was before). A leader's death cost every member
 /// the queries it was running, reads too, though nothing they needed was gone (11.11, Google Cloud, 11-30). `own` are the
 /// requests the restart was asked from (`panics::own`), which can't answer before it. A restart doesn't wait for a load
-/// balancer to notice (rule 1's grace): the node comes back at once.
+/// balancer to notice (rule 1's grace): the node comes back at once. A node that only follows a newer leader waits
+/// `PONDRA_FOLLOW_DRAIN_SECS` first (`cluster::Cluster::before_following`).
 pub async fn rejoin(node: &NodeState, own: usize) {
     let bound = crate::env::secs("PONDRA_REJOIN_DRAIN_SECS").min(REJOIN_AT_MOST);
     if bound.is_zero() {
@@ -62,27 +64,9 @@ pub async fn rejoin(node: &NodeState, own: usize) {
     }
     node.drain.begin();
     let say = |left: usize| eprintln!("restarting to rejoin the cluster once {left} {} answer (at most {} s)", requests(left), bound.as_secs_f64());
-    let left = settle(node, own, bound, say).await;
+    let left = node.drain.settle(own, bound, say).await;
     if left > 0 {
         eprintln!("restarting with {left} {} still running after {} s (PONDRA_REJOIN_DRAIN_SECS)", requests(left), bound.as_secs_f64());
-    }
-}
-
-/// Waits until no more than `own` requests are in flight on `node`, or `bound` has passed, and gives how many others are
-/// left. Once a second has passed with some still running, `waiting` is told how many, once.
-async fn settle(node: &NodeState, own: usize, bound: Duration, waiting: impl Fn(usize)) -> usize {
-    let start = tokio::time::Instant::now();
-    let mut said = false;
-    loop {
-        let left = node.drain.in_flight().saturating_sub(own);
-        if left == 0 || start.elapsed() >= bound {
-            return left;
-        }
-        if !said && start.elapsed() >= Duration::from_secs(1) {
-            said = true;
-            waiting(left);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -146,7 +130,7 @@ mod tests {
         let node = NodeState::unhosted();
         let ten = Duration::from_secs(10);
         let t = tokio::time::Instant::now();
-        assert_eq!(settle(&node, 0, ten, |_| panic!("nothing to wait for")).await, 0);
+        assert_eq!(node.drain.settle(0, ten, |_| panic!("nothing to wait for")).await, 0);
         assert_eq!(t.elapsed(), Duration::ZERO, "nothing in flight: at once");
         let (own, other) = (node.drain.busy(), node.drain.busy());
         tokio::spawn(async move {
@@ -155,12 +139,12 @@ mod tests {
         });
         let said = std::sync::Mutex::new(vec![]);
         let t = tokio::time::Instant::now();
-        assert_eq!(settle(&node, 1, ten, |n| said.lock().unwrap().push(n)).await, 0, "the other answered; its own is not waited for");
+        assert_eq!(node.drain.settle(1, ten, |n| said.lock().unwrap().push(n)).await, 0, "the other answered; its own is not waited for");
         assert!(t.elapsed() >= Duration::from_secs(3) && t.elapsed() < Duration::from_millis(3100), "until the other answered: {:?}", t.elapsed());
         assert_eq!(*said.lock().unwrap(), vec![1], "said once, a second on, with one left");
         let stuck = node.drain.busy();
         let t = tokio::time::Instant::now();
-        assert_eq!(settle(&node, 1, ten, |_| {}).await, 1, "one never answers");
+        assert_eq!(node.drain.settle(1, ten, |_| {}).await, 1, "one never answers");
         assert!(t.elapsed() >= ten && t.elapsed() < Duration::from_millis(10_100), "given up at the bound: {:?}", t.elapsed());
         rejoin(&node, 2).await;
         assert!(node.drain.draining() && !node.drain.busy().counted(), "a rejoin turns new requests away");
