@@ -8839,6 +8839,18 @@ def adopted():
     held = _raises_text(lambda: cat.load_table("default.checked").append(pa.table({"id": pa.array([4], pa.int64()), "v": pa.array([9], pa.int64())})))
     checks["a row that breaks a CHECK refused by name (the files copied through the table's checks, never taken as written); rows that hold it land"] = \
         "check constraint" in broke and held == "" and q("SELECT id FROM checked ORDER BY id") == [{"id": 1}, {"id": 4}]
+    # (a varchar(n) or an enum column: no footer says a value's length or that it is one of the labels, so those files are
+    # copied through the table's rules too, `adopt::fits_as_written`; the Postgres port sends n and the enum's type)
+    q("CREATE TYPE adopted_mood AS ENUM ('sad', 'ok')")
+    q("CREATE TABLE typed_in (id BIGINT, s VARCHAR(3), m adopted_mood) WITH (publish = 'iceberg')")
+    q("INSERT INTO typed_in VALUES (1, 'ab', 'ok')")
+    until(lambda: _try(lambda: cat.load_table("default.typed_in")) is not None, True, 30)
+    typed_in = lambda i, s, m: _raises_text(lambda: cat.load_table("default.typed_in").append(pa.table({"id": pa.array([i], pa.int64()), "s": pa.array([s], pa.string()), "m": pa.array([m], pa.string())})))
+    typed_appends = [typed_in(2, "abcd", "ok"), typed_in(3, "a", "angry"), typed_in(4, "xyz  ", "sad")]
+    typed_rows = q("SELECT id, s, m FROM typed_in ORDER BY id")
+    checks["a value longer than a varchar(n) and one not among an enum's labels refused by name (the files copied through the table's rules); trailing spaces cut to n"] = \
+        "character varying(3)" in typed_appends[0] and "invalid input value for enum" in typed_appends[1] and typed_appends[2] == "" and \
+        typed_rows == [{"id": 1, "s": "ab", "m": "ok"}, {"id": 4, "s": "xyz", "m": "sad"}]
     cat.rename_table("default.small", "default.smaller")
     renamed = q("SELECT count(*) AS n FROM smaller")
     cat.drop_table("default.smaller")
@@ -8858,7 +8870,7 @@ def adopted():
     ok = all(checks.values())
     print(json.dumps({"adopted": checks, "ok": ok, "cpu_s": {"adopted": adopt_cpu, "copied": copy_cpu, "rows": n}}, indent=1))
     if not ok:
-        print(json.dumps({"got": got, "files": files[:3], "delta": delta, "ids": ids[:3], "days": days, "refused": refused[:300], "kv": kv, "nulls": nulls[:300], "renamed": renamed}, default=str))
+        print(json.dumps({"got": got, "files": files[:3], "delta": delta, "ids": ids[:3], "days": days, "refused": refused[:300], "kv": kv, "nulls": nulls[:300], "renamed": renamed, "typed_in": [typed_appends, typed_rows]}, default=str))
         sys.exit(1)
     return f"adopted: other engines' appends recorded as written ({adopt_cpu:.2f} s of the node's CPU against a copy's {copy_cpu:.2f} s for {n:,} rows), layout published, tables made through the catalog: all {len(checks)} checks pass"
 
