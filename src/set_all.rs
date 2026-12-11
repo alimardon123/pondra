@@ -102,7 +102,9 @@ fn numbered(j: Join) -> Result<LogicalPlan> {
 #[derive(Debug)]
 pub struct Counted;
 
-/// Only a semi or anti hash join is counted (`counting`).
+/// Only a semi or anti hash join is counted (`counting`). A missed one would be a wrong answer (INTERSECT or EXCEPT ALL taken
+/// as distinct), not a slower plan. The look holds because the rule runs before join_selection (`physical_rules`), where a
+/// semi or anti join is still Left: moved after it, the look must take the Right kinds too.
 impl crate::optimize::PhysicalLooks for Counted {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
         crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<HashJoinExec>().is_some_and(|j| matches!(j.join_type(), JoinType::LeftAnti | JoinType::LeftSemi)))
