@@ -445,7 +445,6 @@ impl Hit {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // (P2 calls it, via `found_many`)
     fn source(&self) -> Source {
         match self {
             Hit::Log { n, b, .. } => Source::Log(*n, *b),
@@ -584,7 +583,6 @@ pub async fn lookup_versioned(lake: &Lake, table: &str, meta: &TableMeta, key: &
 
 /// The arrays of a batch of keys as the key's types (`key_types`), each cast unless it is that type already. So a load's
 /// Utf8View keys and a point SELECT's Utf8 keys share one tail (`Tail::types`).
-#[cfg_attr(not(test), allow(dead_code))] // (P2 calls it, via `found_many`)
 fn as_keys(meta: &TableMeta, keys: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
     anyhow::ensure!(keys.len() == meta.key.len(), "a key of {} parts", meta.key.len());
     let n = keys.first().map_or(0, |k| k.len());
@@ -593,7 +591,6 @@ fn as_keys(meta: &TableMeta, keys: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
 }
 
 /// Each key column's type, as `typed` parses it.
-#[cfg_attr(not(test), allow(dead_code))] // (P2 calls it, via `found_many`)
 fn key_types(meta: &TableMeta) -> Result<Vec<DataType>> {
     let types: HashMap<&str, &str> = meta.columns().collect();
     meta.key.iter().map(|c| -> Result<DataType> { Ok(types[c.as_str()].parse()?) }).collect()
@@ -603,7 +600,6 @@ fn key_types(meta: &TableMeta) -> Result<Vec<DataType>> {
 /// now (the log's latest, the files' newest). One batch of `target`'s columns, holding the rows of the keys found, in key order
 /// (`_version` and `_created_at` are the stamps, where `target` has them), and for each key its row's place in it (None: no
 /// such row, a deleted one, or one past the TTL). Duplicate keys each get their own row. No key found: the empty batch.
-#[cfg_attr(not(test), allow(dead_code))] // (P2 calls it)
 pub(crate) async fn found_many(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef], target: &datafusion::arrow::datatypes::SchemaRef) -> Result<(RecordBatch, Vec<Option<usize>>)> {
     let (n, live) = live_hits(lake, table, meta, keys).await?;
     let mut place = vec![None; n];
@@ -649,7 +645,6 @@ pub(crate) async fn found_many(lake: &Lake, table: &str, meta: &TableMeta, keys:
 
 /// Which of `keys` (the key's columns, one row per key) a live row holds now, as `found_many` finds them, without reading the
 /// rows: a key's or a FOREIGN KEY's check (`constraints::held`, `held_now`).
-#[cfg_attr(not(test), allow(dead_code))] // (P2 calls it)
 pub(crate) async fn held_many(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]) -> Result<Vec<bool>> {
     let (n, live) = live_hits(lake, table, meta, keys).await?;
     let mut held = vec![false; n];
