@@ -189,7 +189,7 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
             if counted.get(&key).is_some_and(|&k| version <= k) {
                 continue; // (counted at this version already)
             }
-            if deadline.saturating_duration_since(crate::clock::Instant::now()) < KEY_CAP {
+            if deadline.duration_since(crate::clock::Instant::now()) < KEY_CAP { // (saturating: zero once past it, here and in the page's clock)
                 return Ok(out); // (the rest wait for the next sweep)
             }
             let rows = match tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, c, lake.visible()))).await {
