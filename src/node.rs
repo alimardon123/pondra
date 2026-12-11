@@ -6886,6 +6886,49 @@ mod tests {
         .await
     }
 
+    /// M17c: CREATE MATERIALIZED VIEW answers with one notice saying how the view is kept and why, in EXPLAIN's words
+    /// (`explain_view::notice`): from each change, by key, run whole, at a schedule's ticks, EMIT FINAL's groups,
+    /// sessions and a view over a topic. Asked again as it is, it says the same; CREATE OR REPLACE kept in place says it too.
+    #[tokio::test]
+    async fn create_says_how_a_view_is_kept() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            async fn heard(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> Vec<String> {
+                let (ran, heard) = crate::routines::with_notices(run_sql(app, node, sql)).await;
+                ran.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                heard.into_iter().map(|n| n.text).collect()
+            }
+            for sql in ["CREATE TABLE t (k VARCHAR, v BIGINT, ts TIMESTAMP)", "INSERT INTO t VALUES ('a', 1, TIMESTAMP '2026-12-10 10:00:00'), ('b', 2, TIMESTAMP '2026-12-10 10:00:30')"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            const STEPS: &str = "; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept";
+            let sums = heard(&app, &node, "CREATE MATERIALIZED VIEW sums AS SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k").await;
+            assert_eq!(sums, [format!("how sums is kept: from each change: a write's rows are worked into it in the write's own commit{STEPS}")]);
+            assert_eq!(heard(&app, &node, "CREATE MATERIALIZED VIEW sums AS SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k").await, sums, "asked again as it is: the same");
+            let mid = heard(&app, &node, "CREATE MATERIALIZED VIEW mid AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            assert_eq!(mid, [format!("how mid is kept: by key: median() needs every row of a group: the groups a change touches are worked out again{STEPS}")]);
+            let top2 = heard(&app, &node, "CREATE MATERIALIZED VIEW top2 AS SELECT k, v FROM t ORDER BY v DESC LIMIT 2").await;
+            assert!(top2.len() == 1 && top2[0].starts_with("how top2 is kept: run whole: ORDER BY or LIMIT over ") && top2[0].ends_with(STEPS), "{top2:?}");
+            let hourly = heard(&app, &node, "CREATE MATERIALIZED VIEW hourly SCHEDULE '1 hour' AS SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k").await;
+            assert!(hourly.len() == 1 && hourly[0].starts_with("how hourly is kept: by key: SCHEDULE '1 hour': the groups the commits since its last tick touched are worked out again"), "{hourly:?}");
+            let per_min = heard(&app, &node, "CREATE MATERIALIZED VIEW per_min WITH (lateness = '2 seconds') AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, k, count(*) AS n FROM t GROUP BY 1, 2 EMIT FINAL").await;
+            assert!(per_min.len() == 1 && per_min[0].starts_with("how per_min is kept: each w group once it is over (EMIT FINAL): "), "{per_min:?}");
+            let visits = heard(&app, &node, "CREATE MATERIALIZED VIEW visits WITH (lateness = '2 seconds') AS SELECT k, count(*) AS n FROM t GROUP BY k, SESSION(ts, INTERVAL '30 minutes') EMIT FINAL").await;
+            assert_eq!(visits, ["how visits is kept: each session once it is over: rows of a key with no gap of 30 minutes in ts, rows up to 2 seconds late"], "no steps: no pointer");
+            // (a view over a topic keeps no entry: EXPLAIN's words for one, no steps; its topic named as `on_topic` names it)
+            let topic = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["kafka://127.0.0.1:9/clicks".into()], format: "kafka".into(), options: Default::default() });
+            let Some(crate::write::Stmt::Ddl(d)) = crate::write::parse(&format!("CREATE MATERIALIZED VIEW f AS SELECT key, value FROM \"{topic}\"")) else { panic!("a statement") };
+            let fed = crate::ddl::apply(&app.lake, d.into_iter().next().unwrap(), &node).await.unwrap();
+            assert_eq!(fed["notice"], "how f is kept: a topic's records, each once, as they arrive", "{fed}");
+            // (CREATE OR REPLACE with only its columns' order changed: its rows kept, and it says how, as CREATE did)
+            let answer = crate::write::on_node(&app, crate::write::parse("CREATE OR REPLACE MATERIALIZED VIEW sums AS SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k").unwrap(), None, &node).await.unwrap();
+            assert!(answer["rows"].as_str().is_some_and(|r| r.starts_with("kept")) && answer["notice"] == sums[0].as_str(), "{answer}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// J8 piece 2 (P0; P7 takes the `#[ignore]` away): a GROUP BY over joins that moves at ticks, kept by key, misses no
     /// step. Step i reads the tables before i as they are now, table i as its change, and those after i as they were at
     /// the last tick, exactly (`query::session_as_of`). Range 1 pins each: rows that meet only now ('g': c201 and its
