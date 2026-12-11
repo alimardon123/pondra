@@ -141,12 +141,23 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
     let now = crate::clock::now();
     let all = lake.cat.scan::<Task>("k/", "k0").await?;
     kept.turns.retain(|p| all.iter().any(|(key, task)| producers(&key[2..], task).iter().any(|q| q == p))); // (a dropped task's go)
-    let mut runs = vec![];
+    let (mut runs, mut unread) = (vec![], None);
     for (key, task) in &all {
         let shards = crate::place::Shards::here(members, &format!("task:{}", &key[2..]), task.shards as usize);
         for (s, producer) in producers(&key[2..], task).into_iter().enumerate() {
-            let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
-            if hwm <= done || !shards.runs(s as u32) {
+            if !shards.runs(s as u32) {
+                continue; // (another node's shard: its progress is that node's to read)
+            }
+            // (a shard whose progress can't be read waits for the next wake; the others' runs still go, and its error is the
+            // job's once they end: run_all's backoff and its line in the log)
+            let done: u64 = match lake.cat.get(&producer_key(&producer)).await {
+                Ok(done) => done.unwrap_or(0),
+                Err(e) => {
+                    unread.get_or_insert(e.context(format!("streaming task {producer}'s progress")));
+                    continue;
+                }
+            };
+            if hwm <= done {
                 continue;
             }
             let Some(turn) = kept.turns.take(&producer, &producer, std::mem::take, |x| x.own.is_none_or(|t| t <= now)) else { continue }; // (running, or backing off)
@@ -197,7 +208,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
         }
     }
     futures::future::join_all(runs).await; // (each shard's error is its own: noted by `ended`)
-    Ok(())
+    unread.map_or(Ok(()), Err)
 }
 
 /// One shard's output for new source rows.
