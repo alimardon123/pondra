@@ -127,6 +127,8 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::casts::CastReaders>().0.push(crate::casts::CastReader { takes: crate::pg_bytea::to_bytes, read: crate::pg_bytea::read }); // (a text cast to a bytea read as Postgres's, or DuckDB's where Postgres refuses it)
         #[cfg(feature = "lake")]
         r.section_mut::<crate::statement::Stamps>().add(crate::pg_types::stamp); // (an answer's uuid and json columns named so at every door: `statement::stamp`)
+        #[cfg(feature = "lake")]
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::pg_catalog::Listed>(); // (the sessions' functions as listed, for information_schema's routines and parameters)
     },
 };
 

@@ -966,7 +966,7 @@ fn show_defined(sql: &str) -> Option<String> {
 /// `SHOW SCHEMAS`, `SHOW DATABASES`, `SHOW SECRETS`, `SHOW EXTENSIONS`, `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`
 /// (`[LIKE 'pattern']`; shares and recipients: `show_shares`): this lake's own, from `pondra.routines`, `pondra.tasks`, `pondra.tables`,
 /// `information_schema.schemata`, `secrets()`, `pondra.users` and `pondra.grants`, as Snowflake has them. (`SHOW FUNCTIONS` is every function a query may call,
-/// as DataFusion lists them: its own, and the Python ones.) `SHOW TABLES` answers as DuckDB does: the current schema's
+/// the lake's own and the session's others, with DataFusion's columns, from `information_schema`'s one listing: step 8 R.) `SHOW TABLES` answers as DuckDB does: the current schema's
 /// tables and views by name, and the session's temporary ones; `SHOW ALL TABLES` every schema's, with their columns and
 /// types by their one names (`pondra.tables`, `pondra.parts`: step 8 D2b).
 pub(crate) fn show(sql: &str) -> Option<String> {
@@ -993,13 +993,13 @@ pub(crate) fn show(sql: &str) -> Option<String> {
     if let Some(q) = crate::set::show(sql) {
         return Some(q); // (`SHOW search_path`, `SHOW application_name`: the session's)
     }
-    static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(user\s+functions|procedures|tasks|materialized\s+views|views|schemas|databases|secrets|extensions|users|roles|grants)(?:\s+like\s+('(?:[^']|'')*'))?\s*;?\s*$").expect("a regex"));
+    static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(user\s+functions|functions|procedures|tasks|materialized\s+views|views|schemas|databases|secrets|extensions|users|roles|grants)(?:\s+like\s+('(?:[^']|'')*'))?\s*;?\s*$").expect("a regex"));
     if let Some(q) = show_shares(sql) {
         return Some(q);
     }
     let Some(m) = SHOW.captures(sql) else { return show_defined(sql) };
     let what = m[1].split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
-    let named = match what.as_str() { "schemas" => "schema_name", "databases" => "catalog_name", "grants" => "grantee", _ => "name" };
+    let named = match what.as_str() { "schemas" => "schema_name", "databases" => "catalog_name", "grants" => "grantee", "functions" => "function_name", _ => "name" };
     let like = m.get(2).map(|l| format!(" AND {named} LIKE {}", l.as_str())).unwrap_or_default();
     Some(match what.as_str() {
         "schemas" => format!("SELECT catalog_name AS lake, schema_name AS name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema', 'pg_catalog') AND schema_name NOT LIKE 'pg_temp%'{like} ORDER BY 1, 2"),
@@ -1009,6 +1009,17 @@ pub(crate) fn show(sql: &str) -> Option<String> {
         "users" => format!("SELECT * FROM pondra.users WHERE kind <> 'role'{like} ORDER BY name"),
         "roles" => format!("SELECT * FROM pondra.users WHERE kind = 'role'{like} ORDER BY name"),
         "grants" => format!("SELECT * FROM pondra.grants WHERE true{like} ORDER BY 1, 2"),
+        // (every function a statement may call, the lake's own too, with DataFusion's columns: its signatures from
+        // `information_schema`, one listing for both doors (step 8 R; DataFusion's own text joins `specific_name` to `routine_name`,
+        // which Postgres's `name_oid` names aren't))
+        "functions" => format!("SELECT DISTINCT function_name, return_type, parameters, parameter_types, function_type, description, syntax_example FROM (\
+            SELECT r.routine_name AS function_name, p.return_type, p.parameters, p.parameter_types, r.function_type, r.description, r.syntax_example FROM (\
+            SELECT o.specific_name, o.data_type AS return_type, array_agg(i.parameter_name ORDER BY i.ordinal_position) AS parameters, \
+            array_agg(i.data_type ORDER BY i.ordinal_position) AS parameter_types FROM information_schema.parameters o LEFT JOIN information_schema.parameters i \
+            ON i.parameter_mode = 'IN' AND i.specific_name = o.specific_name AND i.rid = o.rid WHERE o.parameter_mode = 'OUT' GROUP BY o.specific_name, o.data_type, o.rid) p \
+            JOIN information_schema.routines r ON r.specific_name = p.specific_name AND r.function_type <> 'TABLE' UNION ALL \
+            SELECT routine_name, data_type, NULL, NULL, function_type, description, syntax_example FROM information_schema.routines WHERE function_type = 'TABLE') sc \
+            WHERE true{like} ORDER BY 1, 2"),
         "user functions" => format!("SELECT name, kind, language, arguments, returns, volatility FROM pondra.routines WHERE kind <> 'procedure'{like} ORDER BY name"),
         "procedures" => format!("SELECT name, language, arguments FROM pondra.routines WHERE kind = 'procedure'{like} ORDER BY name"),
         "tasks" => format!("SELECT * FROM pondra.tasks WHERE true{like} ORDER BY name"),

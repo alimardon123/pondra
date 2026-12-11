@@ -273,9 +273,11 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
 /// this): reading it twice, or below the view's own GROUP BY if it has one (`views::top_aggregate`), the first node that reads it and
 /// whose rule isn't row by row or the join's ("a window function over o looks across its rows").
 pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Option<String> {
+    // (each read of `of` once: its scan, or the alias of its plan inlined with no scan of it under it, as a table read
+    // through `query::named` is: a column renamed, dropped, moved or read as another type)
     let mut scans = 0;
     let _ = plan.apply_with_subqueries(|n| {
-        scans += matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(of)) as usize;
+        scans += (crate::rerun::names(n, of) && !n.inputs().iter().any(|i| reads(i, of))) as usize;
         Ok(TreeNodeRecursion::Continue)
     });
     if scans > 1 {
@@ -284,11 +286,12 @@ pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> O
     walk(rules, crate::views::top_aggregate(plan).map_or(plan, |a| a.inputs()[0]), of).into_iter().find(|n| n.reads && !matches!(n.rule, Rule::OnChange | Rule::Join)).map(|n| format!("{} over {of} looks across its rows", n.words))
 }
 
-/// Does `n` read table `of`: a scan of it, `n` or under it, subqueries included (`across`' test)?
+/// Does `n` read table `of`: a scan of it or the alias of its plan inlined (`rerun::names`), `n` or under it,
+/// subqueries included (`across`' test)?
 fn reads(n: &LogicalPlan, of: &TableReference) -> bool {
     let mut found = false;
     let _ = n.apply_with_subqueries(|p| {
-        found = matches!(p, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(of));
+        found = crate::rerun::names(p, of);
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
@@ -565,10 +568,9 @@ pub fn again(source: &str, by: &str) -> String {
 /// NULL (M18d): each of its rows still holds exactly one source row.
 pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
     use datafusion::common::tree_node::TreeNode;
-    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
     let mut top = plan;
     while matches!(top, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)) {
-        if top.expressions().iter().any(subquery) {
+        if top.expressions().iter().any(holds_subquery) {
             return false;
         }
         top = top.inputs()[0];
@@ -577,23 +579,34 @@ pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
         LogicalPlan::Aggregate(a) => a.input.as_ref(),
         _ => top, // (a row view's: what an aggregate below would be is refused there)
     };
-    let below = input.exists(|p| {
-        let node = match p {
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
-            // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
-            LogicalPlan::Join(j) if crate::asof::marked(j) => false,
-            LogicalPlan::Join(j) => match j.join_type {
-                JoinType::Inner => true,
-                // (an outer join: its NULL-padded rows come and go with the other side's matches, `delta`; a row view's
-                // every row holds one source row, so never with its source on the side that comes out NULL)
-                JoinType::Left | JoinType::Right | JoinType::Full => rows_of.is_none_or(|s| !nulls(j, s)),
-                _ => false,
-            },
+    let below = input.exists(|p| Ok(!plain_join_node(p, rows_of)));
+    !top.expressions().iter().any(holds_subquery) && matches!(below, Ok(false))
+}
+
+/// A node a plain join's plan may hold (`plain_joins`; P3's `rerun::stacked` below its first join): a projection, filter,
+/// alias or scan, an inner join, or an outer join (a row view's, `rows_of`, never with its source on the side that comes
+/// out NULL), none of whose expressions holds a subquery.
+pub(crate) fn plain_join_node(p: &LogicalPlan, rows_of: Option<&str>) -> bool {
+    let node = match p {
+        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
+        // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
+        LogicalPlan::Join(j) if crate::asof::marked(j) => false,
+        LogicalPlan::Join(j) => match j.join_type {
+            JoinType::Inner => true,
+            // (an outer join: its NULL-padded rows come and go with the other side's matches, `delta`; a row view's
+            // every row holds one source row, so never with its source on the side that comes out NULL)
+            JoinType::Left | JoinType::Right | JoinType::Full => rows_of.is_none_or(|s| !nulls(j, s)),
             _ => false,
-        };
-        Ok(!node || p.expressions().iter().any(subquery))
-    });
-    !top.expressions().iter().any(subquery) && matches!(below, Ok(false))
+        },
+        _ => false,
+    };
+    node && !p.expressions().iter().any(holds_subquery)
+}
+
+/// Does `e` hold a subquery (scalar, EXISTS or IN)? Yes when it can't be walked.
+fn holds_subquery(e: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
 }
 
 /// The words of the first outer join of `plan` that gives rows without one of `table`'s (`table` on its side that comes
@@ -1016,6 +1029,7 @@ mod tests {
             ("o", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["c", "Utf8"], ["amount", "Int64"], ["ts", "Timestamp(Microsecond, None)"]]}"#),
             ("m", r#"{"columns": [["g", "Utf8"], ["who", "Utf8"]]}"#),
             ("orders", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["buyer", "Utf8"], ["amount", "Int64"], ["status", "Utf8"]]}"#),
+            ("ro", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#),
             ("customer_changes", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["city", "Utf8"], ["op", "Utf8"], ["at", "Int64"]]}"#),
             ("k", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["v", "Int64"]], "key": ["id"]}"#),
             ("person", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["email_address", "Utf8"], ["credit_card", "Utf8"], ["city", "Utf8"], ["state", "Utf8"], ["extra", "Utf8"], ["date_time", "Timestamp(Microsecond, None)"]]}"#),
@@ -1025,7 +1039,7 @@ mod tests {
         for (name, spec) in tables {
             crate::write::create_table(&lake, name, spec).await?;
         }
-        for setup in ["CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes", "CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL"] {
+        for setup in ["ALTER TABLE ro RENAME COLUMN amount TO total", "CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes", "CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL"] {
             let Some(Stmt::Ddl(ds)) = crate::write::parse(setup) else { panic!("{setup}") };
             crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
         }
@@ -1081,6 +1095,9 @@ mod tests {
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),
             ("running_total", "SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM o", "full", w("a window function over o looks across its rows")),
             ("ordered", "SELECT id, amount FROM o ORDER BY id", "full", w("ORDER BY or LIMIT over o looks across its rows")),
+            // (a table with a renamed column is read through `query::named`'s view: its source seen all the same)
+            ("ranked_renamed", "SELECT id, total FROM ro ORDER BY total DESC LIMIT 2", "full", k("ORDER BY or LIMIT over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
+            ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", w("a window function over ro looks across its rows")),
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
             ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "incremental", None),

@@ -188,10 +188,16 @@ A column comes to the client as the Postgres type closest to its type in the lak
 | `TIMESTAMPTZ` | `timestamptz`: an instant, sent in UTC |
 | `BYTEA`, `BINARY`, `VARBINARY`, `BLOB` | `bytea` |
 | a list (`VARCHAR[]`, `INT[]`, `FLOAT[]`) | a Postgres array, in text and binary format: a `VARCHAR[]` column is `text[]` |
-| `VARCHAR`, `JSON`, `VARIANT` | `text`. Pondra has one string type, with no length |
+| `VARCHAR`, `TEXT`, `VARIANT` | `text` |
+| `VARCHAR(n)` | `varchar`, with its length (typmod `n + 4`), so a driver reads `n` |
+| `UUID`, `JSON`, `JSONB` | `uuid`, `json`, `jsonb` |
+| a column of an enum type (`CREATE TYPE … AS ENUM`) | that type, by the oid `pg_type` lists for it; its values are its labels' text |
 | a struct, and any other type with no Postgres equal | `varchar`, as text |
 
-A struct reaches the client as its text. Cast in the query if a driver needs another type.
+A table's `VARCHAR(n)` column, and an enum type's, keep their type through a view, a CTE, a `UNION` of the
+same type and `coalesce` of them, as Postgres's do. An expression over one (`upper(v)`, `m::text`, a
+`coalesce` with a string) is `text`, and so is a column written as `ENUM('a', 'b')`, which has no type of
+its own. A struct reaches the client as its text. Cast in the query if a driver needs another type.
 
 ## COPY
 
@@ -312,6 +318,8 @@ Drivers and tools look at Postgres's catalog when they connect and when you brow
 `pg_proc`, `pg_database`, `pg_roles` and the other tables they read) and `information_schema`, with the
 lake's tables, views, schemas, functions and keys. It also has the enum types (`pg_enum`), the sequences
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
+`pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
+`\dfS` and a tool's function list show every function a query can call.
 That is what psql's backslash commands, SQLAlchemy, JDBC, ODBC and dbt read:
 
 ```bash

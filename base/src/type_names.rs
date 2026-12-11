@@ -222,10 +222,17 @@ pub const MARK: &str = "pg_type";
 /// `declared` says it, when the field is marked with one (`MARK`); else its Arrow type's (`name`).
 pub fn of_field(f: &datafusion::arrow::datatypes::Field) -> String {
     match f.metadata().get(MARK) {
-        Some(t) => declared(t),
+        Some(t) => match t.strip_prefix(ENUM_MARK) {
+            Some(enum_type) => enum_type.to_string(), // (a named enum type's column: the type's name, as `pg_type` has it)
+            None => declared(t),
+        },
         None => name(f.data_type()),
     }
 }
+
+/// What `MARK` says before a named enum type's name (the Postgres port's trace marks a column of one so: `pg_trace::Ty`).
+/// No column type's name, nor `varchar(n)`, starts so.
+pub const ENUM_MARK: &str = "enum:";
 
 /// A held type's one name (`Col::held`, as SHOW CREATE writes it: `varchar(3)`, `uuid`): `format_type`'s words, so
 /// `varchar(n)` is `character varying(n)`; the column types' own names (`uuid`, `json`, `jsonb`, `inet`, `file`) as they are.
