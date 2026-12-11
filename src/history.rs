@@ -892,9 +892,9 @@ mod tests {
         let peak = crate::query::peak_pool(&ctx);
         let df = ctx.sql("SELECT a % 7 AS k, sum(a) AS s FROM t GROUP BY 1 ORDER BY 1").await.unwrap();
         let (state, logical) = df.into_parts();
-        let task = crate::query::task_with_peak(&state, &peak).unwrap();
         let logical = state.optimize(&logical).unwrap();
         let plan = state.query_planner().create_physical_plan(&logical, &state).await.unwrap();
+        let task = crate::query::task_with_peak(&state, &peak, &plan).unwrap();
         datafusion::physical_plan::collect(plan.clone(), task).await.unwrap();
         let (cpu, bytes) = cost(&plan);
         assert!(cpu.is_some_and(|c| c >= 0), "cpu_ms: {cpu:?}");
@@ -908,7 +908,8 @@ mod tests {
     fn a_tasks_pool_is_its_statements_and_the_rest_of_its_runtime_is_shared() {
         let ctx = SessionContext::new();
         let peak = crate::query::peak_pool(&ctx);
-        let task = crate::query::task_with_peak(&ctx.state(), &peak).unwrap();
+        let empty: Arc<dyn datafusion::physical_plan::ExecutionPlan> = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(Schema::empty())));
+        let task = crate::query::task_with_peak(&ctx.state(), &peak, &empty).unwrap();
         let (lake, mine) = (ctx.runtime_env(), task.runtime_env());
         assert!(Arc::ptr_eq(&lake.disk_manager, &mine.disk_manager));
         assert!(Arc::ptr_eq(&lake.object_store_registry, &mine.object_store_registry));
