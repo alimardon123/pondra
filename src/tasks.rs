@@ -81,11 +81,12 @@ async fn floor(lake: &Lake, mut floor: u64) -> Result<u64> {
 #[derive(Default)]
 pub struct Kept {
     pub(crate) shard_runs: std::sync::atomic::AtomicU64,
+    turns: crate::jobs::Turns<Option<crate::clock::Instant>>, // (by shard's producer: its turn here and when its backoff ends; 12-09 audit M2)
 }
 
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "tasks";
-    const ABOUT: &'static str = "how many shards of its streaming tasks this node has run, for /stats";
+    const ABOUT: &'static str = "how many shards of its streaming tasks this node has run, for /stats, and each shard's turn and backoff";
     fn make() -> Self {
         Kept::default()
     }
@@ -113,34 +114,72 @@ pub(crate) async fn caught_up(lake: &Lake, name: &str, task: &Task, at: u64) -> 
     }
 }
 
-/// Run this node's shards of every task over whatever arrived since each shard's last run.
+/// A shard's run ended with `out`: its failure noted (logged when new, `job_failed`), its next turn after its backoff.
+fn ended(app: &crate::app::App, mut turn: crate::jobs::Turn<Option<crate::clock::Instant>>, out: &Result<()>) {
+    let what = format!("streaming task {}", turn.job());
+    if out.is_err() {
+        app.lake.node.metrics.job_failed("tasks");
+    }
+    turn.end(|x| {
+        x.failed.note(&what, out.as_ref().err().map(|e| format!("{e:#}")));
+        x.own = (x.failed.failures > 0).then(|| crate::clock::now() + x.failed.backoff());
+    });
+}
+
+#[cfg(test)]
+impl Kept {
+    /// A shard's producer's turn here: its failures in a row, and whether its backoff is set.
+    pub(crate) fn turn_of(&self, producer: &str) -> Option<(u32, bool)> { self.turns.with(producer, |x| (x.failed.failures, x.own.is_some())) }
+}
+
+/// Run this node's shards of every task over whatever arrived since each shard's last run. Each shard takes its own turn, with
+/// its own backoff: one that fails waits alone (12-09 audit M2).
 pub async fn run_all(app: &crate::app::App) -> Result<()> {
     let (lake, members, log) = (&*app.lake, &*app.members, app.log()?);
     let hwm = lake.visible(); // not the watch: what this node's reads actually include
+    let kept = lake.state::<Kept>()?;
+    let now = crate::clock::now();
+    let all = lake.cat.scan::<Task>("k/", "k0").await?;
+    kept.turns.retain(|p| all.iter().any(|(key, task)| producers(&key[2..], task).iter().any(|q| q == p))); // (a dropped task's go)
     let mut runs = vec![];
-    for (key, task) in lake.cat.scan::<Task>("k/", "k0").await? {
+    for (key, task) in &all {
         let shards = crate::place::Shards::here(members, &format!("task:{}", &key[2..]), task.shards as usize);
-        for (s, producer) in producers(&key[2..], &task).into_iter().enumerate() {
+        for (s, producer) in producers(&key[2..], task).into_iter().enumerate() {
             let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
             if hwm <= done || !shards.runs(s as u32) {
                 continue;
             }
+            let Some(turn) = kept.turns.take(&producer, &producer, std::mem::take, |x| x.own.is_none_or(|t| t <= now)) else { continue }; // (running, or backing off)
             let began = crate::log::now_ms();
-            let rows = crate::jobs::added(lake, &crate::jobs::Input::commits(&task.source, done, hwm)).await?;
-            if rows.iter().all(|b| b.num_rows() == 0) {
-                continue; // nothing new for this task: no run, no commit
+            let how = crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
+            let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch, usize)>> = async {
+                let rows = crate::jobs::added(lake, &crate::jobs::Input::commits(&task.source, done, hwm)).await?;
+                if rows.iter().all(|b| b.num_rows() == 0) {
+                    return Ok(None); // nothing new for this task: no run, no commit
+                }
+                // (read once, before its query runs: its columns for the rows, its rules for their checks, and its id, which its
+                // commit names, so a RENAME of the target and a CREATE under its name while the query runs don't take the rows:
+                // 12-10 audit M2)
+                let meta = lake.table_meta(&task.target).await?;
+                let (rows, peak) = crate::query::peaked(&lake.rt.memory_pool, run(lake, task, s as u32, rows)).await; // (its row's peak_memory, J9)
+                let batch = target_rows(&meta, task, &rows?)?;
+                Ok(Some((meta, batch, peak)))
             }
-            let (rows, peak) = crate::query::peaked(&lake.rt.memory_pool, run(lake, &task, s as u32, rows)).await; // (its row's peak_memory, J9)
-            let rows = rows?;
-            let meta = lake.table_meta(&task.target).await?; // (read once: its columns for the rows, its rules for their checks)
-            let batch = target_rows(&meta, &task, &rows)?;
-            if let Ok(kept) = lake.state::<Kept>() {
-                kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            .await;
+            let (meta, batch, peak) = match read {
+                Ok(Some(read)) => read,
+                Ok(None) => continue, // (its turn ends as it drops, with nothing noted)
+                Err(e) => {
+                    let out: Result<crate::runs::Did> = Err(e);
+                    crate::runs::ran(app, how, &key[2..], &producer, began, 0, &out, None); // (its row in the run log says why)
+                    ended(app, turn, &out.map(|_| ()));
+                    continue;
+                }
+            };
+            kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone() }; // output + progress, if progress is still `done`, into the target it read
             let target = task.target.clone();
             let (rows_out, name) = (batch.num_rows() as u64, key[2..].to_string());
-            let how = crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
             runs.push(async move {
                 // (its row in the run log as it ends: the rows it appended, or why it failed; a look with nothing new has none)
                 let job = src.producer.clone();
@@ -151,13 +190,13 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 })
                 .await;
                 crate::runs::ran(app, how, &name, &job, began, peak.max(shaped_peak), &out, None);
-                out.map(|_| ()) // (output, its checks' findings and progress in one commit; a run whose rows a check refuses fails alone, as before)
+                let out = out.map(|_| ()); // (output, its checks' findings and progress in one commit; a run whose rows a check refuses fails alone, as before)
+                ended(app, turn, &out);
+                out
             });
         }
     }
-    for ack in futures::future::join_all(runs).await {
-        ack?; // a conflict just means another run got there first: the next one catches up
-    }
+    futures::future::join_all(runs).await; // (each shard's error is its own: noted by `ended`)
     Ok(())
 }
 
