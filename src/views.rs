@@ -1042,7 +1042,8 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
     let seen = crate::rules_of_change::Source {
         name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
-        joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.is_ok(),
+        joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
+        ticks: moves.words(lag_secs).is_some(),
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
     let way = crate::rules_of_change::way(&plan, &seen);

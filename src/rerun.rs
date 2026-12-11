@@ -262,23 +262,20 @@ pub fn producer(job: &str) -> String { format!("rerun:{job}") }
 const TOUCHED: &str = "__touched";
 
 /// What a view needs to be kept by key: a stack of windows and `GROUP BY`s over one table of this lake
-/// read alone (the module doc's rule: each node keeps a key's rows apart, and nothing in it answers
+/// read alone, or `GROUP BY`s over a join of its tables (J8 piece 2, `over_joins`: what `rerun::joins` and
+/// `rules_of_change::fits_by_key` take further) (the module doc's rule: each node keeps a key's rows apart, and nothing in it answers
 /// otherwise as time passes). Its key columns by the view's names, or why not (a clause that reads
 /// after "can't be kept by key: ").
 pub fn keys(plan: &LogicalPlan) -> Result<Vec<String>> {
     if joined_windows(plan).is_some() {
         return window_keys(plan);
     }
-    // (a GROUP BY over joins: kept by key from J8 piece 2's P7 on; until then it runs whole, for the reason it had)
-    if over_joins(plan) {
-        bail!("it reads more than one table");
-    }
     stack_keys(plan)
 }
 
 /// `keys` of a stack of windows and GROUP BYs (`keyed`): over one table, or, under GROUP BYs, over the rows of their
-/// first join (J8 piece 2, which `keys` takes from P7 on; a test keeps one by key so before then).
-pub(crate) fn stack_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
+/// first join (J8 piece 2).
+fn stack_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
     let top = peeled(plan);
     let k = keyed(plan)?;
     let names = k.by.iter().map(|key| {
@@ -293,7 +290,7 @@ pub(crate) fn stack_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
 }
 
 /// Is `plan` a GROUP BY over joins (J8 piece 2): a stack whose GROUP BYs stand over a join, where `stacked` stops?
-fn over_joins(plan: &LogicalPlan) -> bool {
+pub(crate) fn over_joins(plan: &LogicalPlan) -> bool {
     matches!(stacked(peeled(plan), &mut vec![]), Ok(LogicalPlan::Join(_)))
 }
 
@@ -1110,6 +1107,10 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
                 return Err(coded("0A000", format!("{source} cuts sessions as they close: make {name} from {source}'s own source")));
             }
             let joins = joins(lake, plan, sql, source, scope).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}"))?;
+            if over_joins(plan) {
+                // (a node from before runs its ticks as windows over a join, and refuses each: J8 piece 2)
+                crate::format::require(lake, crate::format::JOINED_KEYS, "a GROUP BY over joins kept by key at its ticks (SCHEDULE, AFTER)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+            }
             (keys, joins, None, why)
         }
         Rule::Whole => {
@@ -3964,25 +3965,25 @@ mod tests {
             assert!(super::names(&j.right, &TableReference::bare("k")), "{view}");
             assert_eq!(k.by, [Expr::Column(Column::new(Some("k"), "tier"))], "{view}");
             assert!(k.low.schema().has_column(&Column::new(Some("o"), "amt")), "the lowest GROUP BY reads the join's rows: {view}");
-            assert_eq!(keys(&plan).err().expect("not by key yet").to_string(), "it reads more than one table", "{view}");
+            assert_eq!(keys(&plan)?, ["tier"], "{view}: k's query is one table under the join");
         }
         assert_eq!(cut_said(&cuts(&joined_plan(SQL, &[]).await?)?), ["k:0:k.tier"], "on the shape, k is a table");
         Ok(())
     }
 
-    /// J8 piece 2, until P7: a GROUP BY over joins isn't kept by key yet. `keys`, which `create` and
-    /// `rules_of_change::fits_by_key` read, refuses it word for word as before, though its cuts are worked out; a GROUP BY
-    /// of one table is kept by key as before.
+    /// J8 piece 2 (P7): a GROUP BY over joins is kept by key: `keys`, which `create` and
+    /// `rules_of_change::fits_by_key` read, gives its keys by the view's names, as for a GROUP BY of one table (`fits_by_key` then asks that it move at
+    /// ticks, Q6).
     #[tokio::test]
-    async fn a_group_by_over_joins_is_not_kept_by_key_yet() -> Result<()> {
-        for sql in [
-            "SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg",
-            "SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg",
-            "SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier",
-            "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5",
+    async fn a_group_by_over_joins_is_kept_by_key() -> Result<()> {
+        for (sql, want) in [
+            ("SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg", vec!["seg"]),
+            ("SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg", vec!["c_id", "seg"]),
+            ("SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier", vec!["tier"]),
+            ("SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5", vec!["c_id"]),
         ] {
             let plan = joined_plan(sql, &[]).await?;
-            assert_eq!(keys(&plan).err().expect("refused").to_string(), "it reads more than one table", "{sql}");
+            assert_eq!(keys(&plan)?, want, "{sql}");
             assert!(cuts(&plan).is_ok(), "{sql}");
         }
         assert_eq!(keys(&joined_plan("SELECT c_id, sum(amt) AS s FROM o GROUP BY c_id", &[]).await?)?, ["c_id"]);
