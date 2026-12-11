@@ -157,7 +157,7 @@ jobs:
             files=ALL
           fi
           has() { [ "$files" = ALL ] || grep -qE "$1" <<< "$files"; }
-          bin='^(src/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
+          bin='^(src/|base/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, the base floor's crate, their build scripts and linker; startup.yml's due paths. A change to base/ alone ran nothing before #1608)
           pkg='^(python/|js/|install\.(sh|ps1)$|tools/(package|smoke|package_check)\.py$|tools/(package_check\.mjs|try_packages\.sh|npm_publish\.sh|try_install\.ps1)$)' # (the packages, and what tries them)
           self='^\.github/workflows/build\.yml$'
           release=false
