@@ -80,7 +80,52 @@ struct Col {
     arrays: Arc<Vec<ArrayRef>>,
     ranges: Option<Ranges>,
     bytes: usize,
+    sizes: Arc<Sizes>,
     read: Instant,
+}
+
+/// A held column's memory by batch, worked out once as it is held, so a statement's statistics (`statistics_of`) count
+/// it without building each array's data again: its buffers, each once (`whole` keeps the one its batches share once: the
+/// page of their strings), which of them each batch holds, and each batch's nulls.
+struct Sizes {
+    bytes: Vec<usize>,    // each buffer's, by where its allocation starts
+    holds: Vec<Vec<u32>>, // each batch's buffers, as indexes into `bytes`
+    nulls: Vec<usize>,    // each batch's nulls
+}
+
+impl Sizes {
+    fn of(arrays: &[ArrayRef]) -> Sizes {
+        let (mut at, mut bytes) = (HashMap::new(), vec![]);
+        let holds = arrays
+            .iter()
+            .map(|a| {
+                let mut holds = vec![];
+                buffers(&a.to_data(), &mut |b| {
+                    let i = *at.entry(b.data_ptr().as_ptr() as usize).or_insert_with(|| {
+                        bytes.push(b.capacity());
+                        bytes.len() as u32 - 1
+                    });
+                    holds.push(i);
+                });
+                holds.sort_unstable();
+                holds.dedup();
+                holds
+            })
+            .collect();
+        let nulls = arrays.iter().map(|a| a.logical_nulls().map_or(0, |n| n.null_count())).collect();
+        Sizes { bytes, holds, nulls }
+    }
+
+    fn total(&self) -> usize { self.bytes.iter().sum() }
+}
+
+/// Each of `d`'s buffers, its children's too.
+fn buffers(d: &ArrayData, f: &mut dyn FnMut(&datafusion::arrow::buffer::Buffer)) {
+    d.buffers().iter().for_each(&mut *f);
+    if let Some(n) = d.nulls() {
+        f(n.buffer());
+    }
+    d.child_data().iter().for_each(|c| buffers(c, f));
 }
 
 /// A column's least and greatest value in each batch of a file (null: none known), and each
@@ -93,6 +138,7 @@ type Ranges = Arc<[ArrayRef; 4]>;
 #[derive(Clone)]
 struct Held {
     columns: Vec<Arc<Vec<ArrayRef>>>,
+    sizes: Vec<Arc<Sizes>>, // (each column's)
     rows: Arc<Vec<usize>>,
     ranges: Arc<HashMap<String, Ranges>>,
 }
@@ -103,7 +149,7 @@ impl Held {
     fn rows_only(rows: u64) -> Held {
         let rows = rows as usize;
         let batches: Vec<usize> = (0..rows).step_by(BATCH).map(|at| BATCH.min(rows - at)).collect();
-        Held { columns: vec![], rows: Arc::new(batches), ranges: Default::default() }
+        Held { columns: vec![], sizes: vec![], rows: Arc::new(batches), ranges: Default::default() }
     }
 
     /// The i-th batch of the columns `projection` names (indexes into `columns`), under `projected`, the source's
@@ -240,7 +286,7 @@ impl Hot {
         let mut s = self.state.lock().unwrap();
         let rows = s.rows.get(file)?.clone();
         let now = Instant::now();
-        let (mut columns, mut ranges) = (vec![], HashMap::new());
+        let (mut columns, mut sizes, mut ranges) = (vec![], vec![], HashMap::new());
         for f in schema.fields() {
             let c = s.cols.get_mut(&(file.to_string(), f.name().clone()))?;
             if c.arrays.iter().any(|a| a.data_type() != f.data_type() || (!f.is_nullable() && a.null_count() > 0)) {
@@ -248,11 +294,12 @@ impl Hot {
             }
             c.read = now;
             columns.push(c.arrays.clone());
+            sizes.push(c.sizes.clone());
             if let Some(r) = &c.ranges {
                 ranges.insert(f.name().clone(), r.clone());
             }
         }
-        Some(Held { columns, rows, ranges: Arc::new(ranges) })
+        Some(Held { columns, sizes, rows, ranges: Arc::new(ranges) })
     }
 
     /// Decode `file`'s columns among `fields` that aren't here yet, in the background, if they
@@ -317,17 +364,18 @@ impl Hot {
             if s.rows.get(&key).is_some_and(|r| **r != rows) {
                 return; // (batches cut differently: can't be combined)
             }
-            let sizes: Vec<usize> = arrays.iter().map(|a| size(a)).collect();
-            let bytes: usize = sizes.iter().sum();
+            let sizes: Vec<Sizes> = arrays.iter().map(|a| Sizes::of(a)).collect();
+            let bytes: usize = sizes.iter().map(Sizes::total).sum();
             if !s.room(bytes, room) {
                 s.needs(key.clone(), bytes); // (the next scan waits for this much room before it decodes the file again)
                 return;
             }
             s.need.remove(&key);
             s.rows.insert(key.clone(), Arc::new(rows));
-            for (((f, arrays), ranges), bytes) in fields.iter().zip(arrays).zip(ranges).zip(sizes) {
+            for (((f, arrays), ranges), sizes) in fields.iter().zip(arrays).zip(ranges).zip(sizes) {
+                let bytes = sizes.total();
                 s.used += bytes;
-                s.cols.insert((key.clone(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, read: Instant::now() });
+                s.cols.insert((key.clone(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, sizes: Arc::new(sizes), read: Instant::now() });
             }
             drop(s);
             if let Some(line) = &line {
@@ -403,24 +451,25 @@ impl Hot {
         if cut.iter().any(|c| lens(c) != rows) {
             return;
         }
-        let held: Vec<(Vec<ArrayRef>, Option<Ranges>, usize)> = cut
+        let held: Vec<(Vec<ArrayRef>, Option<Ranges>, Sizes)> = cut
             .into_iter()
             .map(|c| {
                 let ranges = ranges(&c);
                 let arrays = whole(c);
-                let bytes = size(&arrays);
-                (arrays, ranges, bytes)
+                let sizes = Sizes::of(&arrays);
+                (arrays, ranges, sizes)
             })
             .collect();
-        let total: usize = held.iter().map(|h| h.2).sum();
+        let total: usize = held.iter().map(|h| h.2.total()).sum();
         let mut s = self.state.lock().unwrap();
         if s.rows.contains_key(path) || !s.room(total, room) {
             return;
         }
         s.rows.insert(path.to_string(), Arc::new(rows));
-        for (f, (arrays, ranges, bytes)) in fields.iter().zip(held) {
+        for (f, (arrays, ranges, sizes)) in fields.iter().zip(held) {
+            let bytes = sizes.total();
             s.used += bytes;
-            s.cols.insert((path.to_string(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, read: Instant::now() });
+            s.cols.insert((path.to_string(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, sizes: Arc::new(sizes), read: Instant::now() });
         }
         drop(s);
         crate::oom::wake(); // (the columns are in: the watch may need to give some back)
@@ -501,16 +550,7 @@ impl State {
 fn held_elsewhere(arrays: &Arc<Vec<ArrayRef>>) -> bool { Arc::strong_count(arrays) > 1 || arrays.iter().any(|a| Arc::strong_count(a) > 1) }
 
 /// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
-fn size(arrays: &[ArrayRef]) -> usize {
-    let mut seen = HashSet::new();
-    arrays.iter().map(|a| unseen_bytes(&a.to_data(), &mut seen)).sum()
-}
-
-/// The bytes of `d`'s buffers that `seen` hasn't counted yet (by where each allocation starts), counted now.
-fn unseen_bytes(d: &ArrayData, seen: &mut HashSet<usize>) -> usize {
-    let own: usize = d.buffers().iter().chain(d.nulls().map(|n| n.buffer())).filter(|b| seen.insert(b.data_ptr().as_ptr() as usize)).map(|b| b.capacity()).sum();
-    own + d.child_data().iter().map(|c| unseen_bytes(c, seen)).sum::<usize>()
-}
+fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays).total() }
 
 /// A file's name here: its path, and for a file read without its deleted rows, which deletes it
 /// has (more rows deleted since: another entry, decoded again).
@@ -651,13 +691,6 @@ fn whole(arrays: Vec<ArrayRef>) -> Vec<ArrayRef> {
     use datafusion::arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer};
     const ALIGN: usize = 64;
     let datas: Vec<ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
-    fn each(d: &ArrayData, f: &mut dyn FnMut(&Buffer)) {
-        d.buffers().iter().for_each(&mut *f);
-        if let Some(n) = d.nulls() {
-            f(n.buffer());
-        }
-        d.child_data().iter().for_each(|c| each(c, f));
-    }
     let key = |b: &Buffer| (b.as_ptr() as usize, b.len());
     // A buffer that repeats one 16-byte piece is fixed by its length and that piece, so two such buffers
     // with the same ones hold the same bytes (Arrow buffers are immutable), and one copy serves both.
@@ -668,7 +701,7 @@ fn whole(arrays: Vec<ArrayRef>) -> Vec<ArrayRef> {
     let (mut at, mut distinct, mut total) = (HashMap::new(), vec![], 0);
     let mut repeated: HashMap<(usize, [u8; 16]), usize> = HashMap::new();
     datas.iter().for_each(|d| {
-        each(d, &mut |b| {
+        buffers(d, &mut |b| {
             at.entry(key(b)).or_insert_with(|| {
                 let piece = repeats(b.as_slice());
                 if let Some(&offset) = piece.and_then(|p| repeated.get(&(b.len(), p))) {
@@ -1154,19 +1187,29 @@ impl std::fmt::Debug for HotSource {
 /// The statistics slots of a source: one per partition, and one for all of them.
 fn stats_for(partitions: usize) -> Arc<[std::sync::OnceLock<Arc<Statistics>>]> { (0..=partitions).map(|_| std::sync::OnceLock::new()).collect() }
 
-/// The rows, bytes and each projected column's nulls of the batches `list` names, worked out from the held arrays (no
-/// batch is built). The bytes are what the arrays hold, each buffer once (`whole`): the batches of a file share their
-/// strings' page, which each batch counted as its own made the page count once for each batch (and a table of 100,000
-/// short strings not light, `query::light`).
+/// The rows, bytes and each projected column's nulls of the batches `list` names, worked out from what each column
+/// counted as it was held (`Sizes`: no batch or array data is built). The bytes are what the arrays hold, each buffer
+/// once (`whole`): the batches of a file share their strings' page, which each batch counted as its own made the page
+/// count once for each batch (and a table of 100,000 short strings not light, `query::light`).
 fn statistics_of(files: &[Held], list: impl Iterator<Item = (u32, u32)>, projection: &[usize]) -> Statistics {
-    let (mut rows, mut bytes, mut nulls, mut seen) = (0, 0, vec![0; projection.len()], HashSet::new());
+    let (mut rows, mut bytes, mut nulls) = (0, 0, vec![0; projection.len()]);
+    let mut listed: Vec<Vec<usize>> = vec![vec![]; files.len()]; // (each file's batches in the list)
     for (file, batch) in list {
-        let (held, batch) = (&files[file as usize], batch as usize);
-        rows += held.rows[batch];
+        rows += files[file as usize].rows[batch as usize];
+        listed[file as usize].push(batch as usize);
+    }
+    for (held, batches) in files.iter().zip(&listed).filter(|(_, b)| !b.is_empty()) {
         for (n, &c) in nulls.iter_mut().zip(projection) {
-            let array = &held.columns[c][batch];
-            bytes += unseen_bytes(&array.to_data(), &mut seen);
-            *n += array.logical_nulls().map_or(0, |nulls| nulls.null_count());
+            let sizes = &held.sizes[c];
+            let mut counted = vec![false; sizes.bytes.len()];
+            for &b in batches {
+                *n += sizes.nulls[b];
+                for &i in &sizes.holds[b] {
+                    if !std::mem::replace(&mut counted[i as usize], true) {
+                        bytes += sizes.bytes[i as usize];
+                    }
+                }
+            }
         }
     }
     Statistics {
@@ -1883,13 +1926,47 @@ mod tests {
         assert!(out.iter().all(|a| a.len() == 8192 && a.as_string_view().iter().all(|s| s == Some(""))));
     }
 
+    /// What a statement's statistics count from the sizes a column kept as it was held is what walking the listed
+    /// batches' buffers counts, each once: for every partition and for all, nulls too.
+    #[test]
+    fn statistics_count_from_the_held_sizes_what_the_listed_batches_hold() {
+        let strings: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..3000).map(|i| format!("a string of row {i:04}"))));
+        let ints: ArrayRef = Arc::new(Int64Array::from_iter((0..3000).map(|i| (i % 7 != 0).then_some(i))));
+        let file = |from: usize, n: usize| {
+            let cut = |a: &ArrayRef| whole((0..n).map(|b| a.slice(from + b * 500, 500)).collect());
+            let columns = vec![cut(&ints), cut(&strings)];
+            Held { sizes: columns.iter().map(|c| Arc::new(Sizes::of(c))).collect(), columns: columns.into_iter().map(Arc::new).collect(), rows: Arc::new(vec![500; n]), ranges: Default::default() }
+        };
+        let files = vec![file(0, 3), file(1500, 3)];
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8View, false)]));
+        let source = HotSource::new(schema, files.clone(), 4, Default::default(), Default::default());
+        let all: Vec<(u32, u32)> = source.parts.iter().flatten().copied().collect();
+        for (partition, list) in source.parts.iter().enumerate().map(|(i, l)| (Some(i), l.clone())).chain([(None, all)]) {
+            let (mut seen, mut bytes, mut nulls) = (HashSet::new(), 0, 0);
+            for &(f, b) in &list {
+                for c in &files[f as usize].columns {
+                    buffers(&c[b as usize].to_data(), &mut |buffer| {
+                        if seen.insert(buffer.data_ptr().as_ptr() as usize) {
+                            bytes += buffer.capacity();
+                        }
+                    });
+                }
+                nulls += files[f as usize].columns[0][b as usize].null_count();
+            }
+            let s = source.partition_statistics(partition).unwrap();
+            assert_eq!(s.total_byte_size, Precision::Exact(bytes), "{partition:?}");
+            assert_eq!(s.column_statistics[0].null_count, Precision::Exact(nulls), "{partition:?}");
+            assert_eq!(s.num_rows, Precision::Exact(list.len() * 500), "{partition:?}");
+        }
+    }
+
     #[test]
     fn a_sources_bytes_count_the_strings_its_batches_share_once() {
         // Four batches of 1,000 strings of 20 bytes, their views pointing into the same pages (as the Parquet reader's do).
         let all: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..4000).map(|i| format!("a string of row {i:04}"))));
         let arrays = whole((0..4).map(|b| all.slice(b * 1000, 1000)).collect());
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, false)]));
-        let held = Held { columns: vec![Arc::new(arrays.clone())], rows: Arc::new(vec![1000; 4]), ranges: Default::default() };
+        let held = Held { columns: vec![Arc::new(arrays.clone())], sizes: vec![Arc::new(Sizes::of(&arrays))], rows: Arc::new(vec![1000; 4]), ranges: Default::default() };
         let source = HotSource::new(schema, vec![held], 2, Default::default(), Default::default());
         // Each batch's views and the pages once: what the arrays hold, not the pages once for each batch.
         assert_eq!(source.partition_statistics(None).unwrap().total_byte_size, Precision::Exact(size(&arrays)));
@@ -1925,7 +2002,7 @@ mod tests {
                     array
                 })
                 .collect();
-            Held { columns: vec![Arc::new(arrays)], rows: Arc::new(sizes.to_vec()), ranges: Default::default() }
+            Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(sizes.to_vec()), ranges: Default::default() }
         };
         let files = vec![file(0, &[4, 4, 2]), file(10, &[3, 5])];
         // Batch i goes to partition i % 2 in turn: file 0's batches 0 and 2 and file 1's batch 1, then file 0's 1 and file 1's 0.
@@ -1957,7 +2034,7 @@ mod tests {
         let file = |from: i64| {
             let arrays: Vec<ArrayRef> = (0..2i64).map(|b| Arc::new(Int64Array::from_iter_values(from + 4 * b..from + 4 * b + 4)) as ArrayRef).collect();
             let ranges_of = HashMap::from([("i".to_string(), ranges(&arrays).expect("a range for i"))]);
-            Held { columns: vec![Arc::new(arrays)], rows: Arc::new(vec![4, 4]), ranges: Arc::new(ranges_of) }
+            Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![4, 4]), ranges: Arc::new(ranges_of) }
         };
         let files = vec![file(0), file(8)];
         // Batches 0 and 2 go to partition 0 (0..4 and 8..12), batches 1 and 3 to partition 1 (4..8 and 12..16).
@@ -2008,7 +2085,7 @@ mod tests {
         let held = |key: &dyn Fn(i64) -> i64| {
             let arrays: Vec<ArrayRef> = (0..64i64).map(|b| Arc::new(Int64Array::from_iter_values((b * 1000..b * 1000 + 1000).map(key))) as ArrayRef).collect();
             let ranges_of = HashMap::from([("k".to_string(), ranges(&arrays).expect("a range for k"))]);
-            vec![Held { columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
+            vec![Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
         };
         let small = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(5000..5010))])?;
         for (name, files, skipped) in [("in order", held(&|k| k), true), ("spread", held(&|k| k * 7919 % 64_000), false)] {
