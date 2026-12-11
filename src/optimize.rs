@@ -599,6 +599,11 @@ pub(crate) fn any_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr) -> bool) -> 
     any
 }
 
+/// Whether `f` holds for the physical plan `plan` or any plan under it: the one read-only walk the physical looks share.
+pub(crate) fn any_exec(plan: &Arc<dyn ExecutionPlan>, f: &mut dyn FnMut(&Arc<dyn ExecutionPlan>) -> bool) -> bool {
+    f(plan) || plan.children().into_iter().any(|c| any_exec(c, f))
+}
+
 /// A plan node once its expressions changed, with the schema they now give. DataFusion keeps a VALUES node's schema as
 /// it was (`recompute_schema` says it isn't clear why), so a VALUES is typed again as DataFusion types one
 /// (`LogicalPlanBuilder::values`: the widest type of each column, the rows cast to it), under the names it had.
