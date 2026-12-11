@@ -5790,6 +5790,68 @@ mod tests {
         .await
     }
 
+    /// 12-09 audit M2: a streaming task whose run fails waits alone: the other task on the node still runs, and the failing
+    /// one's backoff is its own (`tasks::Kept::turns`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_streaming_task_waits_alone() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            let task = |sql: &str, target: &str| serde_json::from_value::<crate::tasks::Task>(serde_json::json!({"source": "src", "target": target, "sql": sql})).unwrap();
+            run_sql(&app, &node, "CREATE TABLE src (id BIGINT, n BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ta (id BIGINT, x BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE tb (id BIGINT, n BIGINT)").await.unwrap();
+            crate::tasks::create(&lake, "a", &task("SELECT id, 10 / (n - n) AS x FROM src", "ta"), &node.scope).await.unwrap();
+            crate::tasks::create(&lake, "b", &task("SELECT id, n FROM src", "tb"), &node.scope).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO src VALUES (1, 1), (2, 2), (3, 3)").await.unwrap();
+            tasks_until(&app, &node, "SELECT count(*) FROM tb", "3").await;
+            let k = app.lake.state::<crate::tasks::Kept>().unwrap();
+            assert!(matches!(k.turn_of("task:a"), Some((n, true)) if n >= 1), "a's turn backs off: {:?}", k.turn_of("task:a"));
+            assert_eq!(k.turn_of("task:b"), Some((0, false)), "b's turn is its own");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// 12-09 audit M1: a job kind's panic is its failure (`jobs::run_of`), as an error's is: noted with its message.
+    #[tokio::test]
+    async fn a_kinds_panic_is_its_failure() {
+        static P: crate::jobs::Kind = crate::jobs::Kind { name: "p", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", run: |_| Box::pin(async { panic!("boom") }), extension: "a", backups: false, vital: false };
+        let (app, marks) = lake_app().await;
+        let e = crate::jobs::run_of(&P, app.clone()).await.expect_err("a panic");
+        assert!(format!("{e:#}").contains("internal error: boom"), "{e:#}");
+        marks.abort();
+    }
+
+    /// 12-09 audit L3: a dropped task's tick turn goes at the next look (`runs::ticks`); a running one's stays until its run
+    /// ends, and goes at the look after.
+    #[tokio::test]
+    async fn a_dropped_tasks_tick_turn_goes() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TASK x SCHEDULE '1 hour' AS SELECT 1").await.unwrap();
+            run_sql(&app, &node, "CREATE TASK y SCHEDULE '1 hour' AS SELECT 1").await.unwrap();
+            let k = app.lake.state::<crate::runs::Kept>().unwrap();
+            drop(k.ticking().take("task:x", "x", |_| (), |_| true));
+            drop(k.ticking().take("task:y", "y", |_| (), |_| true));
+            run_sql(&app, &node, "DROP TASK x").await.unwrap();
+            crate::runs::ticks(app.clone()).await.unwrap();
+            assert!(k.ticking().with("task:x", |_| ()).is_none(), "x's turn goes");
+            assert!(k.ticking().with("task:y", |_| ()).is_some(), "y's stays");
+            let held = k.ticking().take("task:y", "y", |_| (), |_| true).expect("y's turn, held");
+            run_sql(&app, &node, "DROP TASK y").await.unwrap();
+            crate::runs::ticks(app.clone()).await.unwrap();
+            assert!(k.ticking().with("task:y", |_| ()).is_some(), "a running one stays");
+            drop(held);
+            crate::runs::ticks(app.clone()).await.unwrap();
+            assert!(k.ticking().with("task:y", |_| ()).is_none(), "its turn goes at the next look");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A view's watermark is kept by its table's identity, not its name (`views::kept_as`): a table made under a dropped table's
     /// name starts afresh, and a renamed table keeps its state (its newest time, read again from its files).
     #[tokio::test]

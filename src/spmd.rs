@@ -1098,6 +1098,17 @@ impl Drop for Ends<'_> {
     }
 }
 
+/// Whether a shuffle's members open their parts early (`open_early_everywhere`), planned while its coordinator plans its own,
+/// not once their first step comes. Not for a write's, nor where the pieces go through the store or its steps run one after
+/// another; nor where the query has run both ways and stays on one node (`guard::settled`): its spread wouldn't pay
+/// (`Job::pays`), and the members' plans would be wasted. A spread that is `forced` (no guard: `/sql?spread=1`) runs whatever
+/// the guard learned, so it opens early too: without the word each member planned once its first step came, the
+/// coordinator's plan and theirs one after the other (TPC-DS q64, SF1, 3 local nodes, 12-10: 354 ms forced against 292 ms
+/// opened early).
+fn opens_early(lake: &Lake, sql: &str, forced: bool, write: bool) -> bool {
+    !write && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && (forced || crate::guard::settled(lake, sql) != Some(false))
+}
+
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
@@ -1154,10 +1165,9 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
         let sliced: Vec<&str> = slices[mine].parts.iter().map(|p| p.table.as_str()).collect();
         let whole = whole(lake, tables, &sliced, scope).await?;
         slices.iter_mut().for_each(|s| s.whole = whole.clone());
-        // The members plan their parts while this node plans its own, not once their first step comes (`open_early`): a
-        // plan is on the way of every spread query, 20 to 120 ms of CPU for TPC-DS's at SF10 (local, 12-06). Not where its
-        // query has run both ways and stays here (`guard::settled`), nor for a write's, nor one stepped.
-        let early = write.is_none() && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && crate::guard::settled(lake, sql) != Some(false);
+        // The members plan their parts while this node plans its own (`opens_early`): a plan is on the way of every spread query,
+        // 20 to 120 ms of CPU for TPC-DS's at SF10 (local, 12-06).
+        let early = opens_early(lake, sql, guard.is_none(), write.is_some());
         let others = || nodes.iter().enumerate().filter(|&(i, _)| i != mine).map(|(_, n)| n);
         crate::history::span("the slices", &nodes[mine], began);
         if early {
@@ -4147,6 +4157,26 @@ mod tests {
         forget(&lake, &gone.id);
         assert!(open_early(&lake, &slice(&gone), &scope).await.is_err(), "a shuffle given up on says so");
         assert!(held(&lake, |h| h.jobs.get(&gone.key()).is_none())?, "and isn't opened");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A forced spread's members open their parts early even where the guard keeps its query on one node (`opens_early`); a
+    /// guarded one's don't there, and a write's never do.
+    #[tokio::test]
+    async fn a_forced_spread_opens_early_where_the_guard_keeps_its_query_on_one_node() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-early-forced-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        let sql = "SELECT count(*) FROM t";
+        assert!(opens_early(&lake, sql, false, false), "nothing learned yet: it opens early");
+        crate::guard::ran_here(&lake, sql, 0, std::time::Duration::from_millis(100));
+        crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(300));
+        crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(250));
+        assert_eq!(crate::guard::settled(&lake, sql), Some(false), "slower spread, twice: it stays on one node");
+        assert!(!opens_early(&lake, sql, false, false), "guarded: its spread wouldn't pay");
+        assert!(opens_early(&lake, sql, true, false), "forced: it spreads anyway, so it opens early");
+        assert!(!opens_early(&lake, sql, true, true), "a write's: never");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
