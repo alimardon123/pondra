@@ -3030,6 +3030,7 @@ mod tests {
             "SELECT cardinality(range(v)) FROM t",
             "SELECT levenshtein(CAST(v AS TEXT), 'x') FROM t",
             "SELECT max(v) OVER (ORDER BY v) FROM t",
+            // (a whole partition's one value goes to each of its rows: over 100k rows, 10^10 values in one poll)
             "SELECT cardinality(array_agg(v) OVER ()) FROM t",
         ] {
             assert!(!super::light(&plan(sql).await?), "{sql}");
