@@ -2119,7 +2119,6 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
 /// purge, a file commit since) is read through its past (`past::in_snapshot`), as a REPEATABLE READ snapshot reads it,
 /// and one that can't be read so (made since, its past let go, keyed with none kept: `past::as_of`) refuses it (40001).
 /// J8 piece 2's steps read a GROUP BY's joined tables so, at a run's last commit and at its own (F1).
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's join steps, P5)
 pub async fn session_as_of(lake: &Lake, sql: &str, at: u64, scope: &crate::rights::Scope) -> Result<SessionContext> {
     session_reading(lake, sql, None, "", Some(at), Some(at), false, scope).await
 }
