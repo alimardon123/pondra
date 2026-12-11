@@ -689,8 +689,9 @@ fn gone(meta: &TableMeta, hit: &Hit, now_us: i64) -> Result<bool> {
     Ok(deleted == Some(true) || (meta.ttl.is_some() && meta.past_ttl(&rows.slice(i, 1), now_us)?))
 }
 
-/// A hit's `_version` and `_created_at` (µs), as `lookup_versioned` gives them. A log row's version is its commit, and its time
-/// is its own `_created_at`, else its commit's. A file's are its own columns (None where NULL or absent).
+/// A hit's `_version` and `_created_at` (µs), as `lookup_versioned` gives them, and as a read derives them. A log row's version
+/// is its commit (unless its batch carries versions whole), and its time is its own `_created_at`, else its commit's. A file's
+/// are its own columns (None where NULL or absent).
 fn stamps(hit: &Hit) -> Result<(Option<u64>, Option<i64>)> {
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::{Int64Type, TimestampMicrosecondType};
@@ -698,12 +699,15 @@ fn stamps(hit: &Hit) -> Result<(Option<u64>, Option<i64>)> {
     // (sliced before it is cast: a block's whole column is never cast)
     let own = |name: &str| rows.column_by_name(name).filter(|c| c.is_valid(i)).map(|c| c.slice(i, 1));
     let created = own(crate::text::CREATED).map(|c| -> Result<i64> { Ok(cast(&c, &DataType::Timestamp(TimeUnit::Microsecond, None))?.as_primitive::<TimestampMicrosecondType>().value(0)) }).transpose()?;
+    let version = own(crate::text::VERSION).map(|c| -> Result<u64> { Ok(cast(&c, &DataType::Int64)?.as_primitive::<Int64Type>().value(0) as u64) }).transpose()?;
     match hit {
-        Hit::Log { n, ms, .. } => Ok((Some(*n), Some(created.unwrap_or(*ms as i64 * 1000)))),
-        Hit::File { .. } => {
-            let version = own(crate::text::VERSION).map(|c| -> Result<u64> { Ok(cast(&c, &DataType::Int64)?.as_primitive::<Int64Type>().value(0) as u64) }).transpose()?;
-            Ok((version, created))
+        // (a version the log's rows carry whole is theirs, as a read derives it, `row_stamps::derive`: a view's filling keeps
+        // its source rows'; every other row's is its commit)
+        Hit::Log { n, ms, .. } => {
+            let whole = rows.column_by_name(crate::text::VERSION).is_some_and(|c| c.null_count() == 0);
+            Ok((Some(version.filter(|_| whole).unwrap_or(*n)), Some(created.unwrap_or(*ms as i64 * 1000))))
         }
+        Hit::File { .. } => Ok((version, created)),
     }
 }
 
