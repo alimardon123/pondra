@@ -45,6 +45,8 @@ pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind {
     counted: "monitors",
     run: |a| Box::pin(sweep(a)),
     extension: "engine",
+    backups: false,
+    vital: false,
 };
 
 /// What the sweep kept last, as its rows say: the version of each table, and the version each key fact was counted at.
@@ -130,7 +132,7 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
         if lake.cat.meta(&table_key(TABLE)).await?.is_none() {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
-        let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false };
+        let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false, for_table: None }; // (its own table: no other takes its name)
         Box::pin(app.log()?.append(TABLE.into(), src, batch)).await?;
     }
     *kept.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some((marks, counted));
