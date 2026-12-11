@@ -235,7 +235,7 @@ jobs:
           # `full-ci` when the core under it or the module changes, so a core change that breaks it is said on its
           # pull request, `red`, without a pull request's `ci` waiting for a wasm build)
           web=false
-          if [ "$FULL" = true ] && has "^(src/|web/|tools/web_|Cargo\.(toml|lock)\$)|$self"; then web=true; fi
+          if [ "$FULL" = true ] && has "^(src/|base/|web/|tools/web_|Cargo\.(toml|lock)\$)|$self"; then web=true; fi
           # (and a pull request's, or a train's, when the module itself, the core's list of modules or its
           # dependencies change: `page-core` checks the core without the server feature, but not for wasm32)
           if [ "$event" = pull_request ] && has '^(web/|tools/web_|src/lib\.rs$|Cargo\.toml$)'; then web=true; fi
@@ -257,7 +257,7 @@ jobs:
           if [ "$release" = true ]; then upgrade=true; fi
           if [ "$event" = pull_request ]; then
             if has "$bin|^python/|^tools/(upgrade_check|history_check|environments_check|backup_check|git_check|project_check|fake_github|sim_r2)\.py\$|^tools/(ci_artifact\.sh|requirements\.txt)\$|^\.github/workflows/(upgrade|build)\.yml\$"; then upgrade=true; fi
-            if has '^(src/|Cargo\.(toml|lock)$|python/pondra/client\.py$|js/index\.js$|tools/(resilience_check|faulty_s3|sim_r2|harness)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(resilience|build)\.yml$)'; then resilience=true; fi
+            if has '^(src/|base/|Cargo\.(toml|lock)$|python/pondra/client\.py$|js/index\.js$|tools/(resilience_check|faulty_s3|sim_r2|harness)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(resilience|build)\.yml$)'; then resilience=true; fi
             if has '^(src/(shares|sharing|sharing_client|public|vend|read_delta|delta|ext|scan|audit|server)\.rs$|tools/(sharing_check|sim_r2)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sharing|build)\.yml$)'; then sharing=true; fi
             if has '^(src/(sso|sso_flow|signin|users|auth|pg|flight|kafka|tls|server|dbserver|project)\.rs$|src/console/(core|settings|sso)\.js$|python/pondra/client\.py$|js/index\.js$|tools/fake_idp\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sso|build)\.yml$)'; then sso=true; fi
           fi
