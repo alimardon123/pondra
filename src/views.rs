@@ -3693,11 +3693,12 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         ("kind", s(&|i, _| Some(kinds[i].to_string()))),
         ("refresh", s(&|_, (_, v)| Some(v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string()))),
         ("reason", s(&|_, (_, v)| v.rerun.as_ref().map(|b| b.reason.clone()))),
-        ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none)
+        ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none, and for a reader who can't see its code: the plan's shape is its code's, 12-11 audit L7)
             let mut how = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
             for (_, v) in &views {
-                v.how.iter().for_each(|n| how.values().append_value(n));
-                how.append(!v.how.is_empty());
+                let shown = code_for_caller(scope, || &v.how).filter(|h| !h.is_empty());
+                shown.into_iter().flatten().for_each(|n| how.values().append_value(n));
+                how.append(shown.is_some());
             }
             std::sync::Arc::new(how.finish()) as datafusion::arrow::array::ArrayRef
         }),
