@@ -798,12 +798,22 @@ pub struct Change {
     /// A row written may touch no key: a WHERE (or an unnest) under the view's keys, through which `rerun::touched` reads
     /// them, may leave it out, so the touched keys' rows needn't hold it (`rerun::cuts_keys`).
     pub cut: bool,
+    /// Rows a GROUP BY over joins' steps read of the tables beside each one's change (J8 piece 2, `rerun::joined_reads`):
+    /// those their files' bounds can't rule out, a keyed table's all. 0 for a view of one table.
+    pub others: u64,
+    /// Rows a GROUP BY over joins' work-out reads of its tables at the touched keys (`rerun::joined_reads`), counted alike.
+    pub at_keys: u64,
 }
 
 impl Change {
     /// What a run from the change reads at least: the change (`rerun::touched`), then the touched keys' rows, among them
-    /// each row written that is still there (at least `wrote - took`), unless a row written may touch no key (`cut`).
-    pub fn from_change(&self) -> u64 { self.wrote + self.took + if self.cut { 0 } else { self.wrote.saturating_sub(self.took) } }
+    /// each row written that is still there (at least `wrote - took`), unless a row written may touch no key (`cut`). A
+    /// GROUP BY over joins reads besides what its steps read beside the change (`others`) and its work-out (`at_keys`).
+    /// The sum saturates: a count past `u64` reads as the most there is, never as a small one.
+    pub fn from_change(&self) -> u64 {
+        let again = if self.cut { 0 } else { self.wrote.saturating_sub(self.took) };
+        [self.took, self.others, self.at_keys, again].into_iter().fold(self.wrote, u64::saturating_add)
+    }
 
     /// What a whole run reads at most: every row of the tables, and of the view (`rerun::old_rows`, every key).
     pub fn whole(&self) -> u64 { self.tables + self.view }
@@ -1202,7 +1212,7 @@ mod tests {
     /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes the second.
     #[test]
     fn pick_runs_whole_when_the_change_is_most_of_the_table() {
-        let c = |wrote, took, tables, view| Change { wrote, took, tables, view, cut: false };
+        let c = |wrote, took, tables, view| Change { wrote, took, tables, view, ..Default::default() };
         let (p, why) = pick(&c(900, 0, 1_000, 10));
         assert_eq!((p, why.as_str()), (Pick::Whole, "900 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 1010 rows read; from the change, at least 1800)"));
         let (p, why) = pick(&c(100, 0, 1_000, 10));
@@ -1213,5 +1223,19 @@ mod tests {
         assert_eq!(pick(&c(200, 200, 1_000, 100)).0, Pick::Change, "a fifth of its rows replaced");
         assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Change, "a tie stays with the change");
         assert_eq!(pick(&c(0, 1_000, 0, 10)).0, Pick::Whole, "another engine took every file out: the view's rows go, read whole");
+    }
+
+    /// J8 piece 2 (P6): a GROUP BY over joins from its change reads, besides the change, what its steps read beside it
+    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass a whole run; a tie stays with the
+    /// change.
+    #[test]
+    fn pick_weighs_what_a_joins_steps_and_work_out_read() {
+        let c = Change { wrote: 3, took: 2, tables: 1_000, view: 100, cut: true, ..Default::default() };
+        assert_eq!(c.from_change(), 5);
+        assert_eq!(pick(&Change { others: 50, at_keys: 1_045, ..c }).0, Pick::Change, "1,100 against 1,100");
+        assert_eq!(pick(&Change { others: 50, at_keys: 1_046, ..c }).0, Pick::Whole);
+        let (p, why) = pick(&Change { others: 10, at_keys: 30, ..c });
+        assert!(p == Pick::Change && why.contains("at least 45 rows read; whole, at most 1100"), "{why}");
+        assert_eq!(Change { others: u64::MAX, at_keys: 1, ..c }.from_change(), u64::MAX, "saturates, never wraps");
     }
 }
