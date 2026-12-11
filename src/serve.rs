@@ -605,23 +605,7 @@ fn key_types(meta: &TableMeta) -> Result<Vec<DataType>> {
 /// such row, a deleted one, or one past the TTL). Duplicate keys each get their own row. No key found: the empty batch.
 #[cfg_attr(not(test), allow(dead_code))] // (P2 calls it)
 pub(crate) async fn found_many(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef], target: &datafusion::arrow::datatypes::SchemaRef) -> Result<(RecordBatch, Vec<Option<usize>>)> {
-    let keys = as_keys(meta, keys)?;
-    let n = keys.first().map_or(0, |k| k.len());
-    let mut hits: Vec<Option<Hit>> = (0..n).map(|_| None).collect();
-    tail_hits(lake, table, meta, &keys, &mut hits).await?;
-    let firsts = (0..n).map(|j| ScalarValue::try_from_array(&keys[0], j)).collect::<Result<Vec<_>, _>>()?;
-    file_hits(lake, meta, &keys, &firsts, &mut hits).await?;
-    let now = crate::log::now_us() as i64;
-    // The live hits, in key order, each with its key, its version and its created time.
-    let mut live: Vec<(usize, Hit, u64, Option<i64>)> = vec![];
-    for (j, hit) in hits.into_iter().enumerate() {
-        let Some(hit) = hit else { continue };
-        let (version, created) = stamps(&hit)?;
-        let Some(version) = version else { continue };
-        if !gone(meta, &hit, now)? {
-            live.push((j, hit, version, created));
-        }
-    }
+    let (n, live) = live_hits(lake, table, meta, keys).await?;
     let mut place = vec![None; n];
     if live.is_empty() {
         return Ok((RecordBatch::new_empty(target.clone()), place));
@@ -661,6 +645,40 @@ pub(crate) async fn found_many(lake: &Lake, table: &str, meta: &TableMeta, keys:
         place[l.0] = Some(r);
     }
     Ok((RecordBatch::try_new(target.clone(), columns)?, place))
+}
+
+/// Which of `keys` (the key's columns, one row per key) a live row holds now, as `found_many` finds them, without reading the
+/// rows: a key's or a FOREIGN KEY's check (`constraints::held`, `held_now`).
+#[cfg_attr(not(test), allow(dead_code))] // (P2 calls it)
+pub(crate) async fn held_many(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]) -> Result<Vec<bool>> {
+    let (n, live) = live_hits(lake, table, meta, keys).await?;
+    let mut held = vec![false; n];
+    for (j, ..) in live {
+        held[j] = true;
+    }
+    Ok(held)
+}
+
+/// How many keys `keys` holds, and the live hits of them (as `lookup_versioned` finds each), in key order: each with its key,
+/// its version and its created time (`stamps`). The one pass `found_many` and `held_many` share.
+async fn live_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]) -> Result<(usize, Vec<(usize, Hit, u64, Option<i64>)>)> {
+    let keys = as_keys(meta, keys)?;
+    let n = keys.first().map_or(0, |k| k.len());
+    let mut hits: Vec<Option<Hit>> = (0..n).map(|_| None).collect();
+    tail_hits(lake, table, meta, &keys, &mut hits).await?;
+    let firsts = (0..n).map(|j| ScalarValue::try_from_array(&keys[0], j)).collect::<Result<Vec<_>, _>>()?;
+    file_hits(lake, meta, &keys, &firsts, &mut hits).await?;
+    let now = crate::log::now_us() as i64;
+    let mut live = vec![];
+    for (j, hit) in hits.into_iter().enumerate() {
+        let Some(hit) = hit else { continue };
+        let (version, created) = stamps(&hit)?;
+        let Some(version) = version else { continue };
+        if !gone(meta, &hit, now)? {
+            live.push((j, hit, version, created));
+        }
+    }
+    Ok((n, live))
 }
 
 /// Whether a hit's row is gone: deleted (its `_deleted` valid and true), or past the table's TTL.
