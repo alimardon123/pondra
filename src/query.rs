@@ -2100,7 +2100,19 @@ fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: &'a std::c
 /// is registered in it (the tables it may read, the system tables, a listing's columns) is what `scope` may see. No
 /// planning in it reads the task's caller.
 pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
-    session_reading(lake, sql, None, except, upto, false, scope).await
+    // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`; a write's read
+    // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
+    let held = crate::txn::repeatable().filter(|s| upto.is_none_or(|u| u == *s));
+    session_reading(lake, sql, None, except, upto, held, false, scope).await
+}
+
+/// `session_for` as of commit `at`, exactly: each table as it was then. One whose files moved past `at` (a tier round, a
+/// purge, a file commit since) is read through its past (`past::in_snapshot`), as a REPEATABLE READ snapshot reads it,
+/// and one that can't be read so (made since, its past let go, keyed with none kept: `past::as_of`) refuses it (40001).
+/// J8 piece 2's steps read a GROUP BY's joined tables so, at a run's last commit and at its own (F1).
+#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's join steps, P5)
+pub async fn session_as_of(lake: &Lake, sql: &str, at: u64, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    session_reading(lake, sql, None, "", Some(at), Some(at), false, scope).await
 }
 
 /// `session_for` a door's query (phase 6, step 8), or a part of one spread over the nodes (`spmd::shared`): what it
@@ -2108,7 +2120,7 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
 /// part), or, with none there, its text's, made once and left there for its plan (`engine::handed_query`). Nothing
 /// finds its parse by its text.
 pub async fn session_parsed(lake: &Lake, sql: &str, parse: &std::sync::OnceLock<crate::context::Parsed>, scope: &crate::rights::Scope) -> Result<SessionContext> {
-    session_reading(lake, sql, Some(parse), "", None, false, scope).await
+    session_reading(lake, sql, Some(parse), "", None, crate::txn::repeatable(), false, scope).await // (REPEATABLE READ's snapshot, as `session_for`'s with no `upto`)
 }
 
 /// The tables the statements planned in a remembered run read (`session_reading`), and whether one read anything those
@@ -2147,14 +2159,14 @@ pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: i
 }
 
 /// `session_for`, every table and view read and their names matched against the text's words when `scan` (as every
-/// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`).
-async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
+/// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`);
+/// `held`: the commit it reads each table exactly as of (`table_read`): a REPEATABLE READ snapshot's (`session_for`), or
+/// `session_as_of`'s.
+#[allow(clippy::too_many_arguments)]
+async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)
-    // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`; a write's read
-    // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
-    let held = crate::txn::repeatable().filter(|s| upto.is_none_or(|u| u == *s));
     let upto = upto.or_else(crate::txn::snapshot); // (in a transaction: as of its snapshot, its writes over it)
     use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
     // (a principal under `MAX_MEMORY`: its statements' memory through its own pool over the lake's, `users::capped_session`)
@@ -3295,7 +3307,7 @@ mod tests {
                 ("SELECT * FROM \"a$new-0123abcd\"", &["a$new-0123abcd"]),
             ];
             for (sql, names) in cases {
-                let (named, scanned) = (session_for(&lake, sql, "", None, node).await?, session_reading(&lake, sql, None, "", None, true, node).await?);
+                let (named, scanned) = (session_for(&lake, sql, "", None, node).await?, session_reading(&lake, sql, None, "", None, crate::txn::repeatable(), true, node).await?);
                 let (mine, theirs) = (registered(&named), registered(&scanned));
                 assert_eq!(mine, names.iter().map(|n| n.to_string()).collect(), "{sql}: what it registered");
                 assert!(mine.is_subset(&theirs), "{sql}: {mine:?} beyond the scan's {theirs:?}");
