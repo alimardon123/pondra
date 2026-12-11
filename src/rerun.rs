@@ -224,21 +224,10 @@ impl Moves {
         match (&self.cron, &self.after[..], lag_secs) {
             (Some(c), _, _) => Some(format!("SCHEDULE {}", crate::text::literal(c))),
             (None, [_, ..], _) => Some(format!("AFTER {}", self.after.iter().map(|a| crate::objects::ident(a)).collect::<Vec<_>>().join(", "))),
-            (None, [], Some(s)) => Some(format!("SCHEDULE '{}'", every_words(s))),
+            (None, [], Some(s)) => Some(format!("SCHEDULE '{}'", crate::objects::span(s))), // (a lag as a schedule says it)
             (None, [], None) => None,
         }
     }
-}
-
-/// A lag as a schedule says it: `1 minute`, `90 seconds`, `2 hours`.
-fn every_words(secs: u64) -> String {
-    let (n, unit) = match secs {
-        s if s % 86_400 == 0 => (s / 86_400, "day"),
-        s if s % 3600 == 0 => (s / 3600, "hour"),
-        s if s % 60 == 0 => (s / 60, "minute"),
-        s => (s, "second"),
-    };
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// What a full run reads.
