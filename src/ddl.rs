@@ -434,6 +434,7 @@ pub enum Ddl {
     RunLog, // the run log's table (`pondra.runs`), made when a node first has a line for it, or given the columns a newer build adds
     AuditLog, // the audit log's (`pondra.audit`), the same way (`audit.rs`)
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
+    MonitorsLog, // the monitors' sweep's (`pondra$monitors`, `monitors.rs`)
     Fed { table: String, columns: std::collections::BTreeMap<String, crate::column_lineage::Sources> }, // what a write's columns come from (`column_lineage.rs`)
     Users(crate::users::Change), // CREATE USER and ROLE, GRANT, REVOKE, CREATE TOKEN (ADR-035: `users.rs`)
     Shares(crate::shares::Change), // CREATE SHARE and RECIPIENT, GRANT SELECT ON SHARE (ADR-046: `shares.rs`)
@@ -911,6 +912,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::RunLog => crate::runs::create_log(lake).await,
         Ddl::AuditLog => crate::audit::create_log(lake).await,
         Ddl::HistoryLog => crate::history::create_log(lake).await,
+        Ddl::MonitorsLog => crate::monitors::create_log(lake).await,
         Ddl::Fed { table, columns } => crate::column_lineage::keep(lake, &table, columns).await,
         Ddl::Users(c) => crate::users::apply(lake, c).await,
         Ddl::Shares(c) => crate::shares::apply(lake, c).await,

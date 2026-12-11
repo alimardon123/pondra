@@ -253,7 +253,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")] // (how each kind of plan node takes a change, the aggregates that add up: `rules_of_change.rs`)
         crate::rules_of_change::register(r);
         #[cfg(feature = "lake")] // (the core's background jobs, `app::KINDS`; an extension adds its own)
-        crate::app::KINDS.iter().for_each(|k| r.section_mut::<crate::jobs::Kinds>().add(k));
+        crate::app::KINDS.iter().chain([&crate::monitors::KIND]).for_each(|k| r.section_mut::<crate::jobs::Kinds>().add(k));
         // (other databases' types and functions, refused by name where they are read: `friendly::spell`, `dialect_fns::call`)
         for n in crate::friendly::OTHER_TYPES.iter().chain(crate::dialect_fns::OURS) {
             r.section_mut::<crate::refusals::Refusals>().add_name(n);
@@ -288,6 +288,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::ext::Tokens>();
             states.add::<crate::spmd::Shuffles>();
             states.add::<crate::history::History>();
+            states.add::<crate::monitors::Kept>();
             states.add::<crate::history::Writers>();
             states.add::<crate::query::FactsKept>();
             states.add::<crate::views::Kept>();

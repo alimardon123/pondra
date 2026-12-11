@@ -2536,7 +2536,12 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             }
         }
         if crate::table_metrics::mentioned(&text) {
-            system.register_table("table_metrics".into(), Box::pin(crate::table_metrics::table(lake, scope)).await?)?; // (each table's versions as its files tell them)
+            let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await? {
+                Some(meta) => Some(named(&ctx, table_view(lake, &ctx, crate::monitors::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?),
+                None => None,
+            };
+            // (each table's versions as its files tell them, and the older ones the monitors' sweep kept)
+            system.register_table("table_metrics".into(), Box::pin(crate::table_metrics::table(lake, kept, scope)).await?)?;
         }
         if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
