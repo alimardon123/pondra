@@ -627,6 +627,10 @@ so is a tag given twice in one statement or a value that isn't a quoted string.
 SELECT kind, object, column_name, tag, value FROM pondra.tags ORDER BY object, column_name, tag;
 ```
 
+A column's tags follow its values. A view's column, or a table's column filled from a tagged one, takes its tags.
+`pondra.tags` shows such a tag as `inherited`, with the column it is set on
+([how](/pondra/sql/system-tables/#parts-and-finding-things)), so a copy of an email stays `pii`.
+
 ## Ask it
 
 A verified question is a question in words and the query that answers it, kept on a view or a schema.

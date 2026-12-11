@@ -22,7 +22,7 @@ use crate::text::object;
 
 /// The type an answer's column is marked with: `typed` marked it, or a catalog function that answers
 /// json did (`pg_catalog.rs`).
-pub fn marked_type(f: &Field) -> Option<Ty> { crate::column_types::of(f).and_then(|t| Ty::of(t.name)) }
+pub fn marked_type(f: &Field) -> Option<Ty> { f.metadata().get(crate::column_types::MARK).and_then(|m| Ty::marked(m)) }
 
 /// Postgres's one-byte `"char"`, which its catalogs' kinds are (`pg_type.typtype`): a catalog column marked with it
 /// (`char_field`) is sent as one (`pg::field_type`). asyncpg reads a type's kind as that byte, and takes a codec for a
@@ -66,6 +66,25 @@ pub fn typed(schema: &SchemaRef, shape: &Shape) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, marked.metadata().clone()))
 }
 
+/// `schema` with the column types the statement `stmt` gives marked on it (`marked`), for an answer's header to name
+/// (`type_names::of_field`): the Postgres door's own trace (`columns`) over a tree another door's front parsed already
+/// (`statement::stamp`). Only an answer with a text column is traced, since a mark lands only on text, and never a
+/// query of Postgres's catalog (`text`), which `columns` doesn't trace either.
+pub async fn stamped(lake: &Lake, stmt: &Statement, text: &str, scope: &crate::rights::Scope, schema: &SchemaRef) -> SchemaRef {
+    let texts = |f: &Arc<Field>| matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
+    if !schema.fields().iter().any(texts) || crate::pg_catalog::wanted(text) {
+        return schema.clone();
+    }
+    let known = known(&crate::host::Asking::of(lake, scope), stmt).await; // (names and types, traced for the asker)
+    let types: Vec<Option<Ty>> = Trace::new(&known).statement(stmt).map(|c| c.into_iter().map(|(_, t)| t).collect()).unwrap_or_default();
+    marked(schema, &types)
+}
+
+/// `stamped` as the registry keeps it (`statement::Stamps`, the postgres extension's: `pg_functions::POSTGRES`).
+pub fn stamp<'a>(lake: &'a Lake, stmt: &'a Statement, text: &'a str, scope: &'a crate::rights::Scope, schema: &'a SchemaRef) -> futures::future::BoxFuture<'a, SchemaRef> {
+    Box::pin(stamped(lake, stmt, text, scope, schema))
+}
+
 /// `schema` with each column `marks` gives a type marked with it. Only when there is a mark for each column
 /// and each one marked holds text: anything else is a trace gone wrong, and marks nothing.
 fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {
@@ -75,10 +94,15 @@ fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {
         return schema.clone();
     }
     let fields: Vec<Arc<Field>> = fields.iter().zip(marks).map(|(f, m)| match m {
-        Some(t) => match crate::column_types::named(t.name()) {
-            Some(entry) => Arc::new(crate::column_types::mark(f.as_ref().clone(), entry)),
-            None => f.clone(),
-        },
+        Some(t) => Arc::new(match crate::column_types::named(&t.mark()) {
+            Some(entry) => crate::column_types::mark(f.as_ref().clone(), entry),
+            None => {
+                // (a `varchar(n)` or an enum: its mark alone, `Ty::marked`, which no column type's entry reads)
+                let mut meta = f.metadata().clone();
+                meta.insert(crate::column_types::MARK.into(), t.mark().into_owned());
+                f.as_ref().clone().with_metadata(meta)
+            }
+        }),
         None => f.clone(),
     }).collect();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))

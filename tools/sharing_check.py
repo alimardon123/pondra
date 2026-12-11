@@ -198,7 +198,8 @@ def sharing_check(bin, work, port, s3):
 
     # A table shared without its history, publishing no Delta (step 14, 12-05): served from its record when the recipient
     # asks, with no `_delta_log` written (nor for sales.orders, shared WITH HISTORY: its stamps tell its versions); its
-    # deleted rows as deletion vectors (Delta's form); one version until it changes.
+    # deleted rows as deletion vectors (Delta's form); one version until it changes. A twentieth of its rows go: a compaction
+    # step (`App::compact_step`: each second, and in each tiering round) rewrites a file a tenth or more deleted without them.
     q("CREATE TABLE plain (id BIGINT, v VARCHAR)")
     q("INSERT INTO plain SELECT x, 'v' || x FROM generate_series(1, 500) AS s(x)")
     tier()
@@ -206,7 +207,7 @@ def sharing_check(bin, work, port, s3):
     first = delta_sharing.load_as_pandas(f"{path}#acme.public.plain")
     version_of = lambda: int(door(port, "GET", "/shares/acme/schemas/public/tables/plain/version", token)[1].get("delta-table-version", -1))
     pv = [version_of(), version_of()]
-    q("DELETE FROM plain WHERE id % 5 = 0")
+    q("DELETE FROM plain WHERE id % 20 = 0")
     tier()
     later = delta_sharing.load_as_pandas(f"{path}#acme.public.plain")
     pv2 = version_of()
@@ -215,7 +216,7 @@ def sharing_check(bin, work, port, s3):
     logged = [] if s3 else [os.path.basename(r) for r, ds, _ in os.walk(os.path.join(lake, "data")) if "_delta_log" in ds]
     checks["a table shared without its history: served from its record as asked, no Delta log written; deleted rows as deletion vectors; one version until it changes"] = \
         frame(first[["id", "v"]]) == [(x, f"v{x}") for x in range(1, 501)] and frame(later[["id", "v"]]) == rows("SELECT id, v FROM plain") \
-        and len(later) == 400 and pv[0] == pv[1] > 0 and pv2 not in (pv[0], -1) and st_pp == 400 and "deleted rows" in pp_said \
+        and len(later) == 475 and pv[0] == pv[1] > 0 and pv2 not in (pv[0], -1) and st_pp == 400 and "deleted rows" in pp_said \
         and st_old == 400 and "history" in old_said and not any("plain" in d or "orders" in d for d in logged)
     q("ALTER SHARE acme REMOVE TABLE plain")
     q("DROP TABLE plain")

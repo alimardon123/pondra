@@ -14,7 +14,7 @@
 use crate::codes::coded;
 use crate::ddl::Ddl;
 use crate::store::*;
-use crate::views::{Once, Options, Refresh, Sessions, View};
+use crate::views::{Once, Options, Sessions, View};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
@@ -62,8 +62,8 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
     if !o.expect.is_empty() {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
-    if !(matches!(o.refresh, None | Some(Refresh::Incremental)) && o.lag_secs.is_none() && o.moves.is_empty()) {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not by key, run whole or on a schedule")));
+    if o.lag_secs.is_some() || !o.moves.is_empty() {
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not on a schedule or after tasks")));
     }
     Ok(())
 }
@@ -414,20 +414,21 @@ fn marks(p: &Planned, us: &[i64]) -> Result<Vec<ScalarValue>> {
 /// Leader: the groups of `view` (`{into}$open`) the watermark is now past, appended to `into`
 /// with the watermark as the producer's seq (`prev`: the last one), so each is kept once. A
 /// round whose watermark moved within the same bucket commits nothing.
-pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &Once) -> Result<()> {
-    if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{view}"))).await?.is_none() {
-        return Ok(()); // (a view made over rows has its groups only once its fill commits: kept before, they'd be empty, and never again)
+pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &Once) -> Result<crate::runs::Did> {
+    use crate::runs::Did;
+    if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", crate::views::job_id(view, v)))).await?.is_none() {
+        return Ok(Did::Nothing); // (a view made over rows has its groups only once its fill commits: kept before, they'd be empty, and never again)
     }
-    let Some(wm) = crate::views::watermark(lake, &v.source, &o.time, o.lateness_secs, o.idle_secs).await? else { return Ok(()) };
-    let producer = format!("emit:{view}");
+    let Some(wm) = crate::views::watermark(lake, &v.source, &o.time, o.lateness_secs, o.idle_secs).await? else { return Ok(Did::Nothing) };
+    let producer = format!("emit:{}", crate::views::job_id(view, v));
     let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
     if wm <= done as i64 {
-        return Ok(());
+        return Ok(Did::Nothing);
     }
     let p = planned(lake, &v.source, o).await?;
     let [lo, hi] = <[ScalarValue; 2]>::try_from(marks(&p, &[done as i64, wm])?).map_err(|_| anyhow::anyhow!("two marks"))?;
     if hi.is_null() || (done > 0 && lo == hi) {
-        return Ok(());
+        return Ok(Did::Nothing);
     }
     let node = crate::auth::Principal::node().scope; // (the node's own work)
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
@@ -436,7 +437,9 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     ctx.register_table("__open", crate::query::named(&ctx, open, &meta, false)?)?;
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
-        return crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await;
+        let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
+        let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await?;
+        return Ok(Did::of(&ack, n));
     }
     use datafusion::prelude::{ident, lit};
     let g = ident(&o.column);
@@ -445,7 +448,9 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
         rows = rows.filter(g.clone().gt_eq(lit(lo)))?;
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
-    crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false }, rows).await
+    let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
+    let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await?;
+    Ok(Did::of(&ack, n))
 }
 
 /// A sliding window's query (`Once::hop`) over its panes (`__open`): each window that starts on a pane is the panes it
@@ -460,7 +465,7 @@ fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&Scalar
     };
     let back = (h.size_secs - h.slide_secs) as i64 * 1_000_000; // (from a window's start to its last pane)
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-    let (w, e) = (q(&o.column), q(&h.end));
+    let w = q(&o.column);
     let offsets = (0..h.size_secs / h.slide_secs).map(|i| format!("(INTERVAL '{} seconds')", i * h.slide_secs)).collect::<Vec<_>>().join(", ");
     let cols = meta.columns().filter(|(c, _)| *c != "_deleted").map(|(c, _)| match (meta.key.iter().any(|k| k == c), meta.merge.get(c).map(String::as_str)) {
         (true, _) if *c == o.column || *c == h.end => format!("{0} - __o AS {0}", q(c)),
@@ -483,7 +488,7 @@ fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&Scalar
 /// view. Only a row older than that watermark can be one, so most flushes cost a min().
 pub async fn late(lake: &Lake, view: &str, v: &View, o: &Once, rows: &[RecordBatch]) -> Result<Option<RecordBatch>> {
     use datafusion::arrow::array::BooleanArray;
-    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{view}"))).await?.unwrap_or(0);
+    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{}", crate::views::job_id(view, v)))).await?.unwrap_or(0);
     if done == 0 {
         return Ok(None);
     }

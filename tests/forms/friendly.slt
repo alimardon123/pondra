@@ -161,7 +161,7 @@ query TTTTTT
 -- note
 DESCRIBE lt
 ----
-total INTEGER YES NULL NULL NULL
+total integer YES NULL NULL NULL
 
 # DuckDB's `* LIKE`, `* ILIKE`, `* SIMILAR TO` and their NOT: the select's columns by name. Snowflake's `* ILIKE` was read
 # and ignored before (every column)
@@ -193,6 +193,28 @@ SELECT * SIMILAR TO 'id|name' FROM sp
 
 statement error COLUMNS
 SELECT * LIKE 'zz%' FROM sp
+
+# NOT ILIKE, read by the parse's hook; a SIMILAR TO that is no regular expression refused (2201B)
+query T
+SELECT * NOT ILIKE 'ID%' FROM sp
+----
+a
+
+statement error 2201B
+SELECT * SIMILAR TO '(' FROM sp
+
+# DuckDB's POSITIONAL JOIN, which generic reads as `sp AS positional JOIN …` (every row with every row): refused by name
+statement error POSITIONAL JOIN is DuckDB's
+SELECT * FROM sp POSITIONAL JOIN sp
+
+# SQL Server's @@version is version(); another @@x is refused with Pondra's way to a setting
+query B
+SELECT @@version = version()
+----
+true
+
+statement error 0A000
+SELECT @@spid
 
 # DuckDB's COLUMNS(c -> …): the columns whose names the lambda's body holds for; TRY(CAST(…)) is TRY_CAST
 query II
@@ -915,6 +937,10 @@ SELECT count(*) FROM (SELECT * FROM sp LIMIT 0%)
 statement error 22003 from 0% to 100%
 SELECT * FROM sp LIMIT 150%
 
+# a share of the rows is a query's: a DELETE's LIMIT (MySQL's) takes a number of rows
+statement error 0A000 a share of the rows is a query's
+DELETE FROM sp WHERE id = 1 LIMIT 150%
+
 # a % with an operand after it is a remainder, as DuckDB and Postgres read it: 10 % -3 and 10 % (3) are 1
 query II
 SELECT (SELECT count(*) FROM (SELECT x FROM (VALUES (1), (2), (3), (4), (5)) AS v(x) LIMIT 10 % -3)), (SELECT count(*) FROM (SELECT x FROM (VALUES (1), (2), (3), (4), (5)) AS v(x) LIMIT 10 % (3)))
@@ -1062,3 +1088,15 @@ query B
 SELECT 'x' SIMILAR TO CAST(NULL AS TEXT)
 ----
 NULL
+
+# A column named `value` (range()'s and generate_series()'s) right after CASE or NOT inside a call's parentheses: the
+# column, not a named argument's VALUE (generic reads `CASE VALUE …` there as JSON's `key VALUE value`)
+query II
+SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END), max(abs(CASE value + 1 WHEN 3 THEN 7 ELSE 0 END)) FROM range(2, 3)
+----
+0 7
+
+query I
+SELECT count(*) FILTER (WHERE coalesce(NOT VALUE IS NULL, false)) FROM range(0, 5)
+----
+5

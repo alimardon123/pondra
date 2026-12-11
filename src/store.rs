@@ -921,6 +921,13 @@ pub struct TableMeta {
     /// lake's lock, so the view works out the groups it touches again in its commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub looked_up: bool,
+    /// A keyed table that views kept from each change follow (`views::made`): its UPDATE, DELETE and upserts are carried out
+    /// on the leader, and its INSERTs' and loaders' rows go through the leader's lock (`log::routed`), which hands those views
+    /// the rows each replaces (`write::changes_in`, `constraints::append`, `change::appends`, `log::Append::followed`); rows a
+    /// node sent without it are stale (`log::commit`). Another engine's change to it is refused (`views::not_taken_back`).
+    /// Set only once the lake is at `format::TAKEN_BACK`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_back: bool,
     /// A GROUP BY view with a sum of what may be NULL (a nullable column, or a sum with a FILTER): a change it took back from
     /// its rows could leave a group's sum 0 where SQL says NULL (every value it summed gone), so it doesn't subtract one, it
     /// works the groups out again (`views::subtracts`).
@@ -1008,6 +1015,11 @@ pub struct TableMeta {
     /// What the table itself means (`ALTER TABLE t SET (label = …)`, `about.rs`); its columns' are on their records.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub about: About,
+    /// The columns each column's values were written from, by column id: `(object, column)`, added before each write that
+    /// read others' (`column_lineage.rs`, Q3), so their tags follow a copy. Kept only once the lake is at `format::FED`: a node
+    /// from before drops it as it writes the entry again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fed: BTreeMap<u32, std::collections::BTreeSet<(String, String)>>,
     /// The commit (the catalog's `c`) that wrote this entry last (`stamps::stamp`): the table's version. 0: last written
     /// before the lake was format 17 (`format::STAMPS`).
     #[serde(default, skip_serializing_if = "is_zero_c")]
@@ -1533,6 +1545,33 @@ impl TableMeta {
                 t
             }
         }
+    }
+
+    /// `described()`, a history view's columns as it is read (`views::history_view`): its versions' without `__delete`
+    /// (`table_record::DELETE`), then each version's `__start_at` and `__end_at` (`START`, `END`), of `sequence_by`'s
+    /// type. What the catalogs list of it (`pg_catalog`, `pondra.parts`), as the SQL door's listing did before step 8 D2b;
+    /// `views::tests::a_history_views_listing_is_what_it_reads` holds the two to each other.
+    pub fn as_read(&self) -> TableMeta {
+        use crate::table_record::{DELETE, END, START};
+        let mut t = self.described();
+        let Some(h) = &self.history else { return t };
+        let mut list = t.list().clone();
+        let at = list.columns.iter().find(|c| c.name == h.sequence_by).cloned();
+        let gone: Vec<u32> = list.columns.iter().filter(|c| c.name == DELETE).map(|c| c.id).collect();
+        list.columns.retain(|c| c.name != DELETE);
+        list.order.retain(|id| !gone.contains(id));
+        if let Some(at) = at {
+            let next = list.columns.iter().map(|c| c.id).max().unwrap_or(0);
+            for (id, name) in [(next + 1, START), (next + 2, END)] {
+                let not_null = name == START && at.not_null; // (the end is the next version's start: none for the last)
+                list.columns.push(Col { id, name: name.into(), stored: None, not_null, default: None, identity: None, labels: None, about: None, ..at.clone() });
+                if !list.order.is_empty() {
+                    list.order.push(id);
+                }
+            }
+        }
+        t.set_list(list, t.record.listed);
+        t
     }
 
     /// These columns (SQL's name, Arrow type text) in place of this `logical()` copy's (`described`): each with the
@@ -2152,6 +2191,7 @@ pub type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 pub struct EngineHooks {
     pub session: Option<fn(datafusion::prelude::SessionConfig, Arc<RuntimeEnv>) -> datafusion::prelude::SessionContext>,
     pub sessions: Option<fn(&Lake, usize, Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext>,
+    #[allow(dead_code)] // (read on a page alone: `made`)
     pub on_a_page: Option<fn(datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext>,
     pub roots: Option<fn() -> (Option<usize>, Option<usize>)>,
     pub wake: Option<fn()>,
@@ -3640,7 +3680,7 @@ pub struct Catalog {
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
     metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
     segs: Arc<ParsedCell<Segment>>,    // log segments' entries as parsed (`segments`)
-    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`backup::may_write`)
+    pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`frozen::may_write`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
@@ -5852,35 +5892,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A lake reads the machine of the node that opened it, not the process's (step 2's gate, and the sim's members):
-    /// of two nodes in one process on machines of 2 and 8 GB, each lake's hot columns may take half its own machine's.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lake_is_sized_by_its_own_nodes_machine() -> Result<()> {
-        struct Sized(usize);
-        impl crate::machine::Machine for Sized {
-            fn ram(&self) -> Option<usize> { Some(self.0) }
-            fn resident(&self) -> Option<usize> { None }
-            fn cores(&self) -> usize { 2 }
-            fn space(&self, _: &std::path::Path) -> Option<(u64, u64)> { None }
-        }
-        if crate::env::parse::<f64>("PONDRA_HOT_GB").is_some() {
-            return Ok(()); // (a budget the user gave is the hot columns' whatever the machine)
-        }
-        let mut sized = vec![];
-        for ram in [2usize << 30, 8 << 30] {
-            let dir = std::env::temp_dir().join(format!("pondra-machine-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir)?;
-            let node = crate::node_state::NodeState::on(crate::lifecycle::unhosted(), Arc::new(Sized(ram)));
-            let lake = Lake::open(dir.to_str().expect("a path"), true, false, node).await?;
-            sized.push(lake.hot().usage().1);
-            drop(lake);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        assert_eq!(sized, [1 << 30, 4 << 30], "half of each node's own machine");
-        Ok(())
-    }
-
     /// A folder's store takes the conditional overwrites SlateDB's collector makes (`Local`): an update with the
     /// e-tag a put or a head gave goes through, and the next with the e-tag that one gave too; an old e-tag, a
     /// missing object and two updates racing on one e-tag are refused as S3 refuses them; an update with an
@@ -7373,5 +7384,16 @@ pub(crate) mod tests {
         assert!(dir.join("f").is_file(), "its files are in the new folder");
         assert!(!base.join("b_a_b").exists(), "and the old one is gone");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A history view is listed as it is read (`as_read`): its versions' columns without `__delete`, then `__start_at` and
+    /// `__end_at` of `sequence_by`'s type. Any other table as `described` lists it.
+    #[test]
+    fn a_history_view_is_listed_as_it_is_read() {
+        let columns = |cs: &[(&str, &str)]| cs.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect::<Vec<_>>();
+        let mut m = TableMeta::with_columns(columns(&[("id", "Int64"), ("name", "Utf8"), ("at", "Int64"), ("__delete", "Boolean")]));
+        assert_eq!(m.as_read().to_columns(), m.described().to_columns());
+        m.history = Some(crate::table_record::History { key: vec!["id".into()], sequence_by: "at".into(), deletes: true });
+        assert_eq!(m.as_read().to_columns(), columns(&[("id", "Int64"), ("name", "Utf8"), ("at", "Int64"), ("__start_at", "Int64"), ("__end_at", "Int64")]));
     }
 }

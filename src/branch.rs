@@ -1026,7 +1026,7 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
         // Every table this branch took from its base that the base still has; views (and a
         // window's `_final`) come with the tables they read, hidden tables with theirs.
         let here = lake.cat.scan::<serde_json::Value>("t/", "t0").await?;
-        let made = |n: &str| view(n).is_some() || n.strip_suffix("_final").is_some_and(|v| view(v).is_some());
+        let made = |n: &str| view(n).is_some() || n.strip_suffix("_final").is_some_and(|v| view(v).and_then(|w| crate::views::kept_table(v, w)).as_deref() == Some(n));
         set = here.into_iter().map(|(k, _)| k[2..].to_string()).filter(|n| !n.contains('$') && !made(n) && snap.contains_key(&table_key(n)) && took(&me.schemas, n)).collect();
     }
     for t in &tables {
@@ -1113,10 +1113,12 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let mut fills = vec![];
     for v in views {
         puts.push((crate::views::view_key(v), snap[&crate::views::view_key(v)].to_vec()));
-        let fill = crate::store::producer_key(&format!("fill:{v}"));
-        if let Some(p) = snap.get(&fill) {
-            puts.push((fill, p.to_vec()));
-            fills.push(format!("fill:{v}"));
+        let view: crate::views::View = serde_json::from_slice(&snap[&crate::views::view_key(v)])?;
+        let fill = format!("fill:{}", crate::views::job_id(v, &view));
+        let key = crate::store::producer_key(&fill);
+        if let Some(p) = snap.get(&key) {
+            puts.push((key, p.to_vec()));
+            fills.push(fill);
         }
     }
     lake.cat.commit(puts, &gone).await?;

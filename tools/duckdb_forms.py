@@ -5,7 +5,14 @@ says what Pondra does now and the date by which it is fixed or looked at again, 
 (pgx/B3). The run fails when a gap is past its date, when a gap now answers as DuckDB does (move it to FORMS), and when a
 gap said "refused" answers anything at all (a wrong answer is never a known gap).
 
-A form is a query, or a list: statements run first on both, then the query. The tables are SETUP's."""
+A form is a query, or a list: statements run first on both, then the query. The tables are SETUP's.
+
+A type's name is compared by its meaning: every door names a column's type by one name, Postgres's (`integer`, `text`,
+`double precision`), so DESCRIBE's column_type is checked with DuckDB's word read as that name (`one_name`). `typeof`,
+DuckDB's function, keeps DuckDB's words on purpose and is compared as it is (Postgres has none: a ported
+`typeof(x) = 'VARCHAR'` must answer as DuckDB's does)."""
+
+import re
 
 # (u, w: two small tables of other columns; t: a list and a struct column beside plain ones)
 SETUP = [
@@ -375,6 +382,9 @@ FORMS = {
     "interval comparisons by span": "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS a, INTERVAL '1 day' < INTERVAL '25 hours' AS b, INTERVAL '1 month' = INTERVAL '30 days' AS c, INTERVAL '1 month' > INTERVAL '29 days' AS d, INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days' AS e, INTERVAL '1 day' IN (INTERVAL '24 hours') AS f, INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours' AS g, INTERVAL '1 day' <> INTERVAL '24 hours' AS h",
     "a float beside a DECIMAL in a list, a map or VALUES is the float": "SELECT CAST([CAST(0.1 AS DOUBLE), 1.5] AS VARCHAR) AS a, typeof([1.5, CAST(0.1 AS REAL)]) AS b, CAST(MAP {'a': CAST(0.1 AS DOUBLE), 'b': 1.5} AS VARCHAR) AS c, CAST(list_concat([CAST(0.1 AS DOUBLE)], [1.5]) AS VARCHAR) AS d, (SELECT CAST(min(x) AS VARCHAR) FROM (VALUES (CAST(0.1 AS DOUBLE)), (1.5)) v(x)) AS e",
     "a REAL stays a REAL beside a DECIMAL in coalesce, CASE and UNION": "SELECT typeof(coalesce(CAST(0.1 AS REAL), 1.5)) AS a, CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR) AS b, (SELECT typeof(x) FROM (SELECT CAST(0.1 AS REAL) AS x UNION ALL SELECT 1.5) LIMIT 1) AS c",
+    # (a window frame's EXCLUDE, read by `friendly::excluded_frame` and `window_exclude`)
+    "window EXCLUDE CURRENT ROW": "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM t ORDER BY id",
+    "window EXCLUDE GROUP, TIES, NO OTHERS": "SELECT id, sum(x) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS a, count(*) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) AS b, first_value(id) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS c, sum(id) OVER (ORDER BY id ROWS 2 PRECEDING EXCLUDE NO OTHERS) AS d FROM t ORDER BY id",
 }
 
 # name: (form, expires, what Pondra does now: "refused" (an error, never an answer), "differs" (another answer) or
@@ -395,7 +405,6 @@ GAPS = {
     "a NULL separator splits text into characters": ("SELECT string_to_array('abc', NULL) AS a, regexp_split_to_array('abc', NULL) AS b", "2027-06-01", "differs", "Postgres's answers: string_to_array with a NULL separator puts each character in its own element ({a,b,c}), and regexp_split_to_array of a NULL pattern is NULL; DuckDB keeps the text whole (['abc']) for both"),
     "concat of lists is Postgres's text": ("SELECT concat([1, 2], NULL, [3]) AS c", "2027-06-01", "differs", "concat is Postgres's: each argument's text, a list's as '{1,2}'; list_concat or || joins lists"),
     "TRY around a part that isn't one": ("SELECT TRY(date_diff('x', DATE '2026-01-01', DATE '2026-01-02')) AS a", "2027-03-01", "refused", "a date part the front refuses (22023) as it reads the call, before TRY is read: TRY catches what fails as rows are worked out"),
-    "window EXCLUDE CURRENT ROW": ("SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM t", "2027-01-15", "refused", "a window frame's EXCLUDE"),
     "UNION type": ("SELECT union_value(n := 1) AS u", "2027-01-15", "refused", "UNION types, union_value"),
     "WITH RECURSIVE USING KEY": ("WITH RECURSIVE r(n, v) USING KEY (n) AS (SELECT 1, 1 UNION SELECT n + 1, v * 2 FROM r WHERE n < 4) SELECT * FROM r", "2027-03-01", "refused", "after 1.0 (duckdb2/10)"),
     "/ of two integers": ("SELECT 7 / 2 AS a, 7.0 / 2 AS b", "2027-06-01", "differs", "an integer divided by an integer is an integer, as in Postgres (3); DuckDB's / answers 3.5, its // the integer"),
@@ -407,6 +416,7 @@ GAPS = {
     "-> and ->> json": ("SELECT '{\"a\": {\"b\": 1}}'::JSON -> '$.a' AS a, '{\"a\": 2}'::JSON ->> 'a' AS b", "2027-06-01", "differs", "JSON written with a space after ':' and ',' as Postgres's jsonb writes it; DuckDB's without"),
     "INTERVAL 3 DAYS plural": ("SELECT DATE '2026-12-01' + INTERVAL 3 DAYS AS a", "2027-06-01", "differs", "a DATE plus days stays a DATE here (friendly's pairs); DuckDB and Postgres make a TIMESTAMP"),
     "VALUES alone": ("VALUES (1, 'a'), (2, 'b')", "2027-06-01", "named", "VALUES' columns are column1, column2 as Postgres names them; DuckDB's col0, col1"),
+    "string_agg over a frame whose start moves": ("SELECT id, string_agg(g, '') OVER (ORDER BY id ROWS 2 PRECEDING) AS d FROM t ORDER BY id", "2027-01-15", "refused", "DataFusion's string_agg can't take a row back out of a frame whose start moves (it has no retract_batch), so it is refused; a frame from UNBOUNDED PRECEDING answers as DuckDB's"),
     "DESCRIBE a NOT NULL column": (["CREATE TABLE dsn (a INTEGER NOT NULL)", "DESCRIBE SELECT a FROM dsn"], "2027-01-15", "differs", "a query's column read from a NOT NULL column says null YES: the table's NOT NULL is a rule its writes keep, not its answer's schema"),
     "PRAGMA table_info": ("PRAGMA table_info('u')", "2027-06-01", "refused", "refused by name, saying DESCRIBE u"),
     "quantile_cont of a DECIMAL": ("SELECT quantile_cont(x, 0.5) AS q FROM t", "2027-06-01", "differs", "a DECIMAL's continuous quantile is a DOUBLE, as Postgres's percentile_cont gives (8.25); DuckDB's keeps the column's scale (8.2)"),
@@ -422,3 +432,42 @@ GAPS = {
     "intervals group by their fields": ("SELECT count(DISTINCT i) AS a FROM (VALUES (INTERVAL '1 day'), (INTERVAL '24 hours')) v(i)", "2027-03-01", "differs", "GROUP BY, DISTINCT, min, max, a join's keys and a window's ORDER BY take '1 day' and '24 hours' as two intervals; comparisons and ORDER BY compare spans (a month 30 days, a day 24 hours), as Postgres and DuckDB do everywhere"),
     "a REAL compared with a DECIMAL compares DOUBLEs": ("SELECT CAST(0.1 AS REAL) = 0.1 AS a", "2027-06-01", "differs", "a REAL meeting a DECIMAL in a comparison or arithmetic is read as a DOUBLE, as Postgres reads it (false); DuckDB compares FLOATs (true)"),
 }
+
+
+# DuckDB's type words by Pondra's one name for the type (`base/src/type_names.rs`, `name`).
+DUCK_WORDS = {"BOOLEAN": "boolean", "TINYINT": "tinyint", "SMALLINT": "smallint", "INTEGER": "integer", "BIGINT": "bigint",
+              "UTINYINT": "utinyint", "USMALLINT": "usmallint", "UINTEGER": "uinteger", "UBIGINT": "ubigint", "FLOAT": "real",
+              "DOUBLE": "double precision", "VARCHAR": "text", "BLOB": "bytea", "DATE": "date", "TIME": "time without time zone",
+              "TIMESTAMP": "timestamp without time zone", "TIMESTAMP_S": "timestamp(0) without time zone",
+              "TIMESTAMP_MS": "timestamp(3) without time zone", "TIMESTAMP_NS": "timestamp(9) without time zone",
+              "TIMESTAMP WITH TIME ZONE": "timestamp with time zone", "INTERVAL": "interval", "UUID": "uuid", '"NULL"': "unknown"}
+
+
+def _parts(t):
+    """A STRUCT's or a MAP's parts, split at its top-level commas."""
+    parts, depth, at = [], 0, 0
+    for i, c in enumerate(t):
+        depth += c in "([" and 1 or c in ")]" and -1 or 0
+        if c == "," and depth == 0:
+            parts.append(t[at:i].strip())
+            at = i + 1
+    return parts + [t[at:].strip()]
+
+
+def one_name(duck):
+    """DuckDB's name of a type as Pondra's one name for it (`DUCK_WORDS`; a list's, a struct's, a map's and a decimal's
+    from their parts', `FLOAT[n]` as pgvector's `vector(n)`). A word not listed is as it was, so it differs."""
+    t = duck.strip()
+    m = re.fullmatch(r"(.+)\[(\d*)\]", t)
+    if m:
+        return f"vector({m[2]})" if m[1] == "FLOAT" and m[2] else f"{one_name(m[1])}[{m[2]}]"
+    m = re.fullmatch(r"DECIMAL\((\d+),\s*(\d+)\)", t)
+    if m:
+        return f"numeric({m[1]},{m[2]})"
+    if t.startswith("MAP(") and t.endswith(")"):
+        return "map(" + ", ".join(one_name(p) for p in _parts(t[4:-1])) + ")"
+    if t.startswith("STRUCT(") and t.endswith(")"):
+        field = lambda p: (lambda m: f"{m[1]} {one_name(m[2])}")(re.fullmatch(r'("(?:[^"]|"")*"|\S+)\s+(.+)', p))
+        return "struct(" + ", ".join(field(p) for p in _parts(t[7:-1])) + ")"
+    return DUCK_WORDS.get(t, t)
+

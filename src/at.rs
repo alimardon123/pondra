@@ -1122,13 +1122,14 @@ fn calendar(d: &Definition, group_text: &[String], sides: &[Side], q: &ast::Quer
     }
     let Some(step) = grain(d, t) else { return Ok(None) };
     let keys = (0..group_text.len()).map(|i| format!("__k{i}")).collect::<Vec<_>>().join(", ");
-    let periods = periods(&format!("min(__k{ti})"), &format!("max(__k{ti})"), step, &format!("__k{ti}"), &format!("FROM ({q}) AS __pondra_r"));
+    let q_sql = crate::text::print(q);
+    let periods = periods(&format!("min(__k{ti})"), &format!("max(__k{ti})"), step, &format!("__k{ti}"), &format!("FROM ({q_sql}) AS __pondra_r"));
     let others: Vec<String> = (0..group_text.len()).filter(|&i| i != ti).map(|i| format!("__k{i}")).collect();
     let crossed = match others.is_empty() {
         true => format!("SELECT {keys} FROM ({periods}) AS __pondra_c"),
-        false => format!("SELECT {keys} FROM ({periods}) AS __pondra_c CROSS JOIN (SELECT DISTINCT {} FROM ({q}) AS __pondra_r) AS __pondra_o", others.join(", ")),
+        false => format!("SELECT {keys} FROM ({periods}) AS __pondra_c CROSS JOIN (SELECT DISTINCT {} FROM ({q_sql}) AS __pondra_r) AS __pondra_o", others.join(", ")),
     };
-    Ok(Some(crate::expander::parse_query(&format!("{crossed} UNION SELECT {keys} FROM ({q}) AS __pondra_r"))?))
+    Ok(Some(crate::expander::parse_query(&format!("{crossed} UNION SELECT {keys} FROM ({q_sql}) AS __pondra_r"))?))
 }
 
 /// `q` over the calendar's groups: each group, with `q`'s parts where it has a row (NULL where none).
@@ -1288,7 +1289,7 @@ mod tests {
         let mut stmts = crate::parsed::read(sql)?;
         let view = |name: &ast::ObjectName| -> Option<Arc<Definition>> { (text::object(name) == "sales").then(sales) };
         measures::rewrite_with(&mut stmts, &view, &|_: &str| false)?;
-        Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+        Ok(stmts.iter().map(crate::text::print).collect::<Vec<_>>().join("; ")) // (as the front prints a statement it runs)
     }
 
     async fn lake() -> SessionContext {
@@ -1561,5 +1562,19 @@ mod tests {
         assert!(shaped("SELECT region AT (ALL) AS d, sum(x) AS MEASURE r FROM t").is_err(), "AT in a dimension");
         assert!(shaped("SELECT region, sum(x) AS MEASURE r, r AT (SET region = CURRENT region) AS MEASURE t FROM t").is_ok());
         assert!(shaped("SELECT region, sum(x) AS MEASURE r, r + CURRENT region AS MEASURE t FROM t").is_err(), "CURRENT outside AT in a measure");
+    }
+
+    /// A quoted literal in a measure's query and in its AT is the value it was written as, through the rewrite: `'a''''b'`
+    /// answers `a''b`, and `length('a''''b') = 4` holds (were it `a'b`, the AT would take no row and answer NULL), as the
+    /// query written by hand does.
+    #[tokio::test]
+    async fn a_quoted_literal_in_a_measure_query_answers_as_written() {
+        let ctx = lake().await;
+        let query = "SELECT 'a''''b' AS s, region, MEASURE(revenue) AT (WHERE length('a''''b') = 4) AS t FROM sales GROUP BY region";
+        let by_hand = "SELECT 'a''''b' AS s, region, (SELECT sum(amount) FROM o) AS t FROM o GROUP BY region";
+        let sql = rewritten(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        let got = rows(&ctx, &sql).await;
+        assert!(!got.is_empty() && got.iter().all(|r| r.starts_with("|a''b|")), "{query}\n  became {sql}\n  gave {got:?}");
+        assert_eq!(got, rows(&ctx, by_hand).await, "{query}\n  became {sql}");
     }
 }

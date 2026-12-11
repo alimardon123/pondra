@@ -309,7 +309,7 @@ mod tests {
     use super::*;
 
     fn object(kind: &'static str, lake: &str, schema: Option<&str>, name: &str) -> Object {
-        Object { kind, lake: lake.into(), schema: schema.map(Into::into), name: name.into(), comment: None, definition: None, about: None }
+        Object { kind, lake: lake.into(), schema: schema.map(Into::into), name: name.into(), comment: None, definition: None, about: None, entry: None }
     }
 
     fn words(name: &str) -> Vec<String> { crate::text::parts(name) }

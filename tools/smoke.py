@@ -5,12 +5,22 @@ machine's memory and its own (on Windows and macOS there is no /proc to read the
 extension's .wasm built once on Linux runs here; the shell attaches the lakes beside its own, for that session, and `FROM t` reads every column;
 a node a Pondra process starts takes the settings it is handed on its input (`settings::Line`).
 
-  python3 tools/smoke.py path/to/pondra[.exe]
+  python3 tools/smoke.py path/to/pondra[.exe] [--lean [--full path/to/the/full/pondra]]
+
+`--lean`: the lean build (Cargo.toml: `--no-default-features --features server`), which leaves out the extension host
+and Spark SQL: it refuses INSTALL, and Spark SQL's functions and language, by name, where the full build runs them, and
+each refusal says where the part is (the standard program, which opens the same lake as it is). With `--full`, a lake
+goes both ways: the full build writes it (an extension installed, a view of Spark SQL, a table), the lean one reads and
+writes it, refusing only the extension's functions, and the full one reads it all again.
 
 Only the standard library: the build machines have Python but nothing installed for it."""
 import json, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
-BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/pondra")
+LEAN = "--lean" in sys.argv[1:]
+FULL = os.path.abspath(sys.argv[sys.argv.index("--full") + 1]) if "--full" in sys.argv else None
+ARGS = [a for i, a in enumerate(sys.argv[1:], 1) if a != "--lean" and a != "--full" and sys.argv[i - 1] != "--full"]
+BIN = os.path.abspath(ARGS[0] if ARGS else "target/release/pondra")
+STANDARD = "the standard pondra program has it, and opens the same lake and settings as they are"  # (codes::IN_THE_STANDARD_BUILD)
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # (this machine's own node: never a proxy)
 
 
@@ -34,8 +44,75 @@ def main():
     ext = subprocess.run([BIN, os.path.join(work, "ext")], input=f"INSTALL hello FROM '{hello}';\nSELECT greet('Ada') AS g, add(2, 3) AS s, checked_div(7, 2) AS d;\n"
                          "SELECT sum(square) AS sq FROM count_to(3);\n", capture_output=True, text=True, timeout=300,
                          env={**os.environ, "PONDRA_ALLOW_UNSIGNED_EXTENSIONS": "true", "PONDRA_CACHE_DIR": os.path.join(work, "cache")})
-    checks["an extension's .wasm built on Linux installs and answers here: its functions and a table function"] = \
-        "hello, Ada" in ext.stdout and "| 5 " in ext.stdout and "| 3 " in ext.stdout and "| 14 " in ext.stdout
+    if LEAN:
+        checks["the lean build refuses INSTALL by name: it leaves out the extension host, which the standard program has"] = \
+            "leaves out the extension host" in ext.stderr and STANDARD in ext.stderr and "hello, Ada" not in ext.stdout
+    else:
+        checks["an extension's .wasm built on Linux installs and answers here: its functions and a table function"] = \
+            "hello, Ada" in ext.stdout and "| 5 " in ext.stdout and "| 3 " in ext.stdout and "| 14 " in ext.stdout
+    # Spark SQL is a part a build may leave out (Cargo.toml's `spark`): its functions and its language answer in the full
+    # build and are refused by name in the lean one, while `mode`, which Pondra's SQL has too, is the core's in both.
+    one = lambda q, env=None: subprocess.run([BIN, "sql", "--format", "json", q], cwd=work, capture_output=True, text=True, timeout=120, env=env)
+    mode = one("SELECT mode(x) AS m, list_mode([3, 3, 4]) AS l FROM (VALUES (1), (1), (2)) AS t(x)")
+    checks["mode and list_mode, the most frequent value, are the core's: every build has them"] = mode.returncode == 0 and json.loads(mode.stdout) == [{"m": 1, "l": 3}]
+    spark = [one("SELECT * FROM spark_sql('SELECT 1 AS a')"), one("SELECT spark_expr('1 + 1') AS e"), one("SET language = spark; SELECT 1 AS a")]
+    if LEAN:
+        checks["the lean build refuses Spark SQL's functions and language by name, saying the standard program has it"] = \
+            all(r.returncode != 0 and "this lean build leaves out" in r.stderr and "Spark SQL" in r.stderr and STANDARD in r.stderr for r in spark)
+    else:
+        checks["Spark SQL's functions and its language answer"] = [json.loads(r.stdout) if r.returncode == 0 else None for r in spark] == [[{"a": 1}], [{"e": 2}], [{"a": 1}]]
+    # A function of the spark set (`pmod`, a plain name) is refused by name in the lean build, and answers in the full one.
+    pmod = one("SELECT pmod(-7, 3) AS p")
+    if LEAN:
+        checks["pmod, a function of the spark set, is refused by name in the lean build, saying the standard program has it"] = \
+            pmod.returncode != 0 and "pmod is Spark SQL's" in pmod.stderr and STANDARD in pmod.stderr
+    else:
+        checks["pmod, a function of the spark set, answers in the full build"] = pmod.returncode == 0 and json.loads(pmod.stdout) == [{"p": 2}]
+    # A node a Spark language is set for (PONDRA_LANGUAGE=spark, the environment's) answers in Spark's terms: 7 / 2 is 3.5 there.
+    # (A node's, over its door: `pondra sql` and the shell are the operator's, and read Pondra's SQL in every build.)
+    spark_env, spark_port = {**os.environ, "PONDRA_LANGUAGE": "spark"}, 8097
+    spark_args = [BIN, "serve", "--dir", os.path.join(work, "sparked"), "--addr", f"127.0.0.1:{spark_port}"]
+    if LEAN:
+        try:
+            r = subprocess.run(spark_args, capture_output=True, text=True, timeout=60, env=spark_env)
+            refused = r.returncode != 0 and "PONDRA_LANGUAGE spark: this lean build leaves out Spark SQL" in r.stderr and STANDARD in r.stderr
+        except subprocess.TimeoutExpired:
+            refused = False
+        checks["PONDRA_LANGUAGE=spark: the lean build's node refuses to start so, by name, saying the standard program has it"] = refused
+    else:
+        sparked = subprocess.Popen(spark_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=spark_env)
+        try:
+            for _ in range(600):
+                try:
+                    call(spark_port, "/stats")
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            try:
+                answered = json.loads(call(spark_port, "/sql", b"SELECT 7 / 2 AS d"))
+            except (OSError, ValueError) as e:
+                answered = str(e)
+        finally:
+            sparked.terminate()
+            sparked.wait(timeout=60)
+        checks["PONDRA_LANGUAGE=spark: the node answers 7 / 2 as Spark does, 3.5"] = answered == [{"d": 3.5}]
+    both = []
+    if LEAN and FULL:
+        # One lake, both builds: the full one writes it, the lean one reads and writes it, the full one reads it again.
+        lake, env = os.path.join(work, "both"), {**os.environ, "PONDRA_ALLOW_UNSIGNED_EXTENSIONS": "true", "PONDRA_CACHE_DIR": os.path.join(work, "cache")}
+        on = lambda b, sql: subprocess.run([b, lake], input=sql, capture_output=True, text=True, timeout=300, env=env)
+        both = [on(FULL, f"INSTALL hello FROM '{hello}';\nCREATE TABLE both_ways (x BIGINT);\nINSERT INTO both_ways VALUES (1), (2);\n"
+                            "CREATE VIEW sparked AS SELECT * FROM spark_sql('SELECT 7 AS a');\nSELECT greet('Ada') AS g;\n"
+                            "CREATE VIEW sparked_fns AS SELECT * FROM spark_sql('SELECT lcase(''X'') AS l, pmod(-7, 3) AS p');\n"),
+                on(BIN, "SELECT sum(x) AS s FROM both_ways;\nINSERT INTO both_ways VALUES (40);\nSELECT a FROM sparked;\nSELECT greet('Ada') AS g;\nSELECT l, p FROM sparked_fns;\n"),
+                on(FULL, "SELECT sum(x) AS s FROM both_ways;\nSELECT greet('Ada') AS g;\nSELECT a FROM sparked;\nSELECT l, p FROM sparked_fns;\n")]
+        made, lean, again = both
+        checks["one lake both ways: the full build writes it (an extension installed, a view of Spark SQL, a table)"] = made.returncode == 0 and "hello, Ada" in made.stdout
+        checks["…the lean build reads and writes it, the view of Spark SQL too, and refuses the extension's functions by name"] = \
+            "| 3 " in lean.stdout and "| 7 " in lean.stdout and "leaves out the extension host" in lean.stderr and STANDARD in lean.stderr
+        checks["…a view of Spark SQL's pmod and lcase: the lean build refuses its query by name, the full build reads it"] = \
+            " is Spark SQL's, which this lean build leaves out" in lean.stderr and STANDARD in lean.stderr and "| x " in again.stdout and "| 2 " in again.stdout
+        checks["…and the full build reads it all again, the lean build's row with it"] = again.returncode == 0 and "| 43 " in again.stdout and "| 7 " in again.stdout and "hello, Ada" in again.stdout
     port = 8099
     log = open(os.path.join(work, "node.log"), "w")
     node = subprocess.Popen([BIN, "serve", "--dir", os.path.join(work, "lake"), "--addr", f"127.0.0.1:{port}"], stdout=subprocess.DEVNULL, stderr=log)
@@ -134,9 +211,9 @@ def main():
         typo.returncode != 0 and "did you mean `pondra serve`" in typo.stderr and os.listdir(here) == [] \
         and full.returncode != 0 and "holds other things than a lake" in full.stderr and os.listdir(cluttered) == ["notes.txt"]
     ok = all(checks.values())
-    print(json.dumps({"smoke": checks, "platform": sys.platform, "ok": ok}, indent=1))
+    print(json.dumps({"smoke": checks, "platform": sys.platform, "lean": LEAN, "ok": ok}, indent=1))
     if not ok:
-        print(shell.stdout, shell.stderr, ext.stdout, ext.stderr, beside.stdout, beside.stderr, elsewhere.stdout, typo.stderr, full.stderr, bad.stderr, open(log.name).read()[-2000:], file=sys.stderr)
+        print(shell.stdout, shell.stderr, ext.stdout, ext.stderr, mode.stderr, *(r.stderr for r in spark), *(r.stdout + r.stderr for r in both), beside.stdout, beside.stderr, elsewhere.stdout, typo.stderr, full.stderr, bad.stderr, open(log.name).read()[-2000:], file=sys.stderr)
         sys.exit(1)
 
 

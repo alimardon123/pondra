@@ -1,0 +1,207 @@
+name: impact
+
+# What each check runs, so a pull request's run can run only the checks its changes reach (tools/impact.py, build.yml's
+# plan). Nightly on main: the program built with coverage in our own crates (tools/cover_rustc.sh) runs every check
+# unit, each counting into a profile of its own (tools/cover.py: each harness section, each of the suite's other checks,
+# each step of upgrade.yml, each part of resilience.yml), and `impact.py collect` makes the map of which unit ran which
+# function: the artifact `impact-map`, main's newest of which build.yml's plan reads (at most four days old; without one,
+# a pull request's run runs every check). A check that fails here still counts what it ran, and is marked to run always.
+# A pull request that changes this, tools/cover.py, tools/cover_rustc.sh or tools/impact.py runs it too, to try it: its
+# map is never read (main's alone).
+on:
+  schedule:
+    - cron: "17 1 * * *" # (01:17 UTC: before the lanes' mornings, after their evenings)
+  push:
+    branches: [main]
+    paths: [".github/workflows/impact.yml", "tools/cover.py", "tools/cover_rustc.sh", "tools/impact.py"]
+  pull_request:
+    branches: [main]
+    paths: [".github/workflows/impact.yml", "tools/cover.py", "tools/cover_rustc.sh", "tools/impact.py"]
+  workflow_dispatch:
+
+concurrency:
+  group: impact-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  picker:
+    name: the picker's own tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 tools/impact_test.py
+
+  build:
+    name: the program, with coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: impact # (the dependencies, as the release profile builds them: only our crates are counted)
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build, our crates counted
+        env:
+          RUSTC_WRAPPER: ${{ github.workspace }}/tools/cover_rustc.sh
+        run: cargo build --release --bin pondra
+      - run: mkdir -p dist && tar czf dist/pondra-linux-x64.tar.gz -C target/release pondra && ls -l target/release/pondra
+      - uses: actions/upload-artifact@v6
+        with:
+          name: impact-program
+          path: dist/pondra-linux-x64.tar.gz
+          retention-days: 3
+
+  harness:
+    name: harness (${{ matrix.shard }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"] # (counted, the program is slower: more parts than CI's five)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PONDRA_BIN: ${{ github.workspace }}/bin/pondra
+      PONDRA_COVER_DIR: /tmp/cover
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v7
+        with:
+          name: impact-program
+          path: dist
+      - run: mkdir -p bin && tar xzf dist/pondra-linux-x64.tar.gz -C bin && rustup component add llvm-tools
+      - run: pip install --no-compile -r tools/requirements.txt
+      - uses: actions/cache@v5
+        id: kafka
+        with:
+          path: ~/kafka_2.13-4.3.1
+          key: kafka_2.13-4.3.1
+      - name: harness.py all, this part, each section counted
+        continue-on-error: true # (a section that fails is marked so in the map, and always runs)
+        run: |
+          npm install --no-audit --no-fund --prefix tools/azurite
+          export AZURITE="$PWD/tools/azurite/node_modules/.bin/azurite-blob"
+          if [ "${{ steps.kafka.outputs.cache-hit }}" != "true" ]; then
+            (curl -sSfL https://dlcdn.apache.org/kafka/4.3.1/kafka_2.13-4.3.1.tgz || curl -sSfL https://archive.apache.org/dist/kafka/4.3.1/kafka_2.13-4.3.1.tgz) | tar xz -C ~
+          fi
+          python3 tools/harness.py all --shard ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: cover-harness-${{ strategy.job-index }}
+          path: /tmp/cover/*.*
+          if-no-files-found: ignore
+          retention-days: 3
+
+  part:
+    name: the suite's other part
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PONDRA_BIN: ${{ github.workspace }}/bin/pondra
+      PONDRA_COVER_DIR: /tmp/cover
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v7
+        with:
+          name: impact-program
+          path: dist
+      - run: mkdir -p bin && tar xzf dist/pondra-linux-x64.tar.gz -C bin && rustup component add llvm-tools
+      - run: pip install --no-compile -r tools/requirements.txt
+      # (each as build.yml's suite runs it, a unit of its own: tools/impact.py's PART)
+      - run: python3 tools/cover.py run node_check -- python3 tools/node_check.py --bin "$PONDRA_BIN"
+        continue-on-error: true
+      - run: python3 tools/cover.py run frames -- python3 tools/frames_check.py
+        continue-on-error: true
+      - run: python3 tools/cover.py run brand -- python3 tools/brand_check.py --node
+        continue-on-error: true
+      - run: |
+          npm install --no-save --prefix tools axe-core@4.13.0
+          python3 tools/cover.py run console -- python3 tools/console_check.py
+        continue-on-error: true
+      - run: python3 tools/cover.py run docs -- python3 tools/docs_check.py
+        continue-on-error: true
+      - run: python3 tools/cover.py run failover -- python3 tools/cluster.py failover --secs 30
+        continue-on-error: true
+      - run: python3 tools/cover.py run isolate -- python3 tools/cluster.py isolate
+        continue-on-error: true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: cover-part
+          path: /tmp/cover/*.*
+          if-no-files-found: ignore
+          retention-days: 3
+
+  upgrade:
+    needs: build
+    permissions: { actions: read, contents: read }
+    uses: ./.github/workflows/upgrade.yml
+    with:
+      artifact: impact-program
+      cover: true
+
+  resilience:
+    needs: build
+    permissions: { actions: read, contents: read }
+    uses: ./.github/workflows/resilience.yml
+    with:
+      artifact: impact-program
+      cover: true
+
+  collect:
+    name: the map
+    needs: [build, harness, part, upgrade, resilience]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: impact-program
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: cover-*
+          merge-multiple: true
+          path: cover
+      - run: mkdir -p bin && tar xzf dist/pondra-linux-x64.tar.gz -C bin && rustup component add llvm-tools && ls cover | wc -l
+      - name: Which unit ran which function
+        run: python3 tools/impact.py collect --dir cover --bin bin/pondra --root "$GITHUB_WORKSPACE" --commit "$GITHUB_SHA" -o impact-map.json.gz 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Tried on this commit's own changes (a pull request's) and on its last
+        run: |
+          git fetch -q --depth 3 origin "$GITHUB_SHA"
+          python3 tools/impact.py select --map impact-map.json.gz --main HEAD~1 --head HEAD | python3 tools/impact.py plan | jq -r .summary | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: impact-map
+          path: impact-map.json.gz
+          retention-days: 7

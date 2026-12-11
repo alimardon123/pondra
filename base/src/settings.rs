@@ -452,6 +452,7 @@ pub const CORE: &[Setting] = &[
     test("PONDRA_SIM_SEED", Int, No),
     test("PONDRA_SIM_SEEDS", Int, Is("2")),
     test("PONDRA_SIM_TRIPS", Switch, No),
+    test("PONDRA_SPLIT_KEYS", Int, No),
     test("PONDRA_TEST_AUTOCOMMIT_PAUSE_MS", Ms, No),
     test("PONDRA_TEST_FILL_PAUSE_MS", Ms, No),
     test("PONDRA_TEST_FILL_SPREAD", Switch, No),
@@ -459,6 +460,7 @@ pub const CORE: &[Setting] = &[
     test("PONDRA_TEST_NO_GATE", Switch, No),
     test("PONDRA_TEST_CHECKS", Switch, No),
     test("PONDRA_TEST_PANICS", Bool, No),
+    test("PONDRA_TEST_REFUSE_PARTS", Switch, No),
 ];
 
 /// The registry's settings section: every setting this build's extensions add, each name once.

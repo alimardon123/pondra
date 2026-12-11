@@ -120,7 +120,7 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
     let keys = Box::pin(count_keys(lake, &kept, &holders, &mut counted)).await?;
     let mut batches = vec![];
     if !rows.is_empty() {
-        batches.push(kept_batch(crate::table_metrics::batch(&rows)?, None)?);
+        batches.push(kept_batch(crate::table_metrics::record_batch(&rows)?, None)?);
     }
     if !keys.is_empty() {
         batches.push(key_batch(&keys)?);
@@ -167,7 +167,7 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
         _ => {
             let mut views = vec![];
             for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await?.into_iter().filter(|(_, v)| v.facts.iter().any(countable)) {
-                let read = Box::pin(crate::spmd::read(lake, &v.sql)).await?.unwrap_or_default();
+                let read = Box::pin(crate::spmd::read(lake, &v.sql, None)).await?.unwrap_or_default();
                 views.push((k[2..].to_string(), v.facts, Some(read)));
             }
             views
@@ -213,7 +213,7 @@ async fn version_of(lake: &Lake, object: &str, read: Option<&[String]>) -> Resul
     let tables = match read {
         Some(read) => read.to_vec(),
         None => match lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(object)).await? {
-            Some(view) => Box::pin(crate::spmd::read(lake, &view.sql)).await?.unwrap_or_default(), // (planning reads every stored view's record)
+            Some(view) => Box::pin(crate::spmd::read(lake, &view.sql, None)).await?.unwrap_or_default(), // (planning reads every stored view's record)
             None => return Ok(0),
         },
     };
