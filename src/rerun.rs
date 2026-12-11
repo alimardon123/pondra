@@ -1546,8 +1546,9 @@ async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> 
     session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await
 }
 
-/// `plan`'s rows; under `PONDRA_TRACE_RERUN`, with each of its operators' bytes on stderr as it ends (DataFusion's own
-/// metrics, as `EXPLAIN ANALYZE` has them): the peaks a run's `peak_memory` is made of (J9), and what each spilled and read.
+/// `plan`'s rows; under `PONDRA_TRACE_RERUN`, with each of its operators' rows and bytes on stderr as it ends (DataFusion's
+/// own metrics, as `EXPLAIN ANALYZE` has them): the peaks a run's `peak_memory` is made of (J9), what each spilled and read,
+/// and the rows its scans read in all (`scans_read`), which tools/bench/ivm_batches.py adds up over a run (J8's P8).
 async fn collected(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
     let frame = ctx.execute_logical_plan(plan).await?;
     if !crate::env::is_set("PONDRA_TRACE_RERUN") {
@@ -1556,9 +1557,23 @@ async fn collected(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<Record
     let task = Arc::new(frame.task_ctx());
     let physical = frame.create_physical_plan().await?;
     let rows = datafusion::physical_plan::collect(physical.clone(), task).await?;
-    let bytes = Some(vec![datafusion::common::format::MetricCategory::Bytes]);
-    eprintln!("rerun: a statement's operators, their bytes\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).set_metric_categories(bytes).indent(true));
+    use datafusion::common::format::MetricCategory;
+    let shown = Some(vec![MetricCategory::Rows, MetricCategory::Bytes]);
+    eprintln!("rerun: a statement's operators, their rows and bytes\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).set_metric_categories(shown).indent(true));
+    eprintln!("rerun: its scans read {} rows", scans_read(&physical));
     Ok(rows)
+}
+
+/// The rows `plan`'s leaves gave as it ran (their `output_rows`): what its scans read, past the files and batches they
+/// skipped. A leaf that counts none (DataFusion's memory scan: a change held as batches, `VALUES`) reads what it holds.
+fn scans_read(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> usize {
+    match &plan.children()[..] {
+        [] => plan.metrics().and_then(|m| m.output_rows()).unwrap_or_else(|| {
+            use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+            StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied()).unwrap_or(0)
+        }),
+        children => children.iter().map(|c| scans_read(c)).sum(),
+    }
 }
 
 /// The first-rows `Top` of a view's query (`Top::of`), when it fits the run: whole (`whole`) it keeps no key's rows apart, by
@@ -2794,6 +2809,27 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::datatypes::{Int64Type, TimeUnit, TimestampMicrosecondType};
+
+    /// `scans_read` adds up what each scan of a plan read: a file's scan its `output_rows`, past the row groups its filter
+    /// rules out; a memory scan, which counts none, the rows it holds. What J8's P8 measure adds up from the trace.
+    #[tokio::test]
+    async fn scans_read_adds_up_its_scans_rows() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef)])?;
+        let path = std::env::temp_dir().join(format!("pondra-scans-read-{}.parquet", uuid::Uuid::new_v4()));
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_size(16).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), Some(props))?;
+        w.write(&batch)?;
+        w.close()?;
+        let ctx = SessionContext::new();
+        ctx.register_parquet("t", path.to_str().context("a path")?, Default::default()).await?;
+        ctx.register_batch("m", batch)?;
+        let plan = ctx.sql("SELECT v FROM t WHERE v < 10 UNION ALL SELECT v FROM m WHERE v < 10").await?.create_physical_plan().await?;
+        let rows: usize = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?.iter().map(|b| b.num_rows()).sum();
+        std::fs::remove_file(&path)?;
+        assert_eq!(rows, 20);
+        assert_eq!(scans_read(&plan), 16 + 64, "the file's one row group of 0..16, and every row the memory scan holds");
+        Ok(())
+    }
 
     #[test]
     fn refresh_names_its_view_and_nothing_more() {
