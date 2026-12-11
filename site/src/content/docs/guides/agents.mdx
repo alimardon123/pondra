@@ -94,6 +94,36 @@ words with it.
 COMMENT ON DATABASE lake IS 'A shop: customers, orders and their lines. Revenue is paid orders only (the revenue view).';
 ```
 
+## Prepare the lake for agents
+
+An agent that has never seen your data guesses what a column means, writes business rules again in its own
+words and sums what it should count. Five steps take most of the guessing away. Each is a statement you run once.
+
+1. **Say what the database is about**, with `COMMENT ON DATABASE`, as above: its domain, its words and where
+   its rules live. An agent reads it first.
+2. **Explain the confusing columns.** `COMMENT ON COLUMN` says what a code, a flag or a unit means, and a
+   column's `label` and `synonyms` give the words people use for it, which `find` searches.
+3. **Put each business rule in a view**: what counts as revenue, which customer is active. The agent reads
+   the view rather than writing the rule again.
+4. **Name the business numbers as measures** (`AS MEASURE` in a view). The agent asks for `revenue` by any
+   grouping and gets the one sum, rather than writing its own ([measures](/pondra/guides/measures/)).
+5. **Declare the keys and mark what to trust.** A primary key and a `REFERENCES … NOT ENFORCED` say how tables
+   join. A `certified` tag marks what to use and a `deprecated` one what to leave alone.
+
+```sql
+CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, segment VARCHAR);
+CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT REFERENCES customers (id) NOT ENFORCED,
+  amount DOUBLE, status VARCHAR);
+COMMENT ON COLUMN orders.status IS 'paid, refunded or open; only paid orders count as revenue';
+COMMENT ON COLUMN customers.segment IS 'smb: under 50 seats; ent: 50 seats or more';
+ALTER TABLE orders ALTER COLUMN amount SET (label = 'Order value', synonyms = ['sales', 'order total']);
+CREATE VIEW paid_sales AS
+  SELECT c.segment, sum(o.amount) AS MEASURE revenue, count(DISTINCT o.customer) AS MEASURE buyers
+  FROM orders o JOIN customers c ON o.customer = c.id
+  WHERE o.status = 'paid';
+ALTER VIEW paid_sales SET TAG certified;
+```
+
 ## Query
 
 `query` runs one SQL query and answers the first 1000 rows and the total. A statement that writes is refused
