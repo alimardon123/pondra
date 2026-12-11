@@ -125,10 +125,10 @@ since the last one touched in any table it reads, and of each other table it rea
 whose join columns fall within the changed rows'. It runs the whole query instead when that reads
 fewer rows (a change that touches most groups), when a table no longer keeps its rows as of the
 last tick, after another engine's commit took rows out of one, and for eight ticks after a run by
-key took a tenth longer than a whole run (at least 50 ms longer). Either way `pondra.flows` says `by key`, and
-its `why` how the newest tick ran. One of its `GROUP BY` columns must come from a table no outer
-join pads with NULLs; a full join, a subquery, a table read twice or a view (`CREATE VIEW`) among
-its tables runs whole. Without a schedule, a median across a join runs whole after each commit
+key took a tenth longer than a whole run (at least 50 ms longer). Either way `pondra.flows` says
+`by key`, and its `why` how the newest tick ran. One of its `GROUP BY` columns must come from a
+table no outer join pads with NULLs; a full join, a subquery, a table read twice or a view
+(`CREATE VIEW`) among its tables runs whole. Without a schedule, a median across a join runs whole after each commit
 ([below](#anything-else-run-whole)).
 
 A view kept by key replaces its rows as it works their groups out again, and so does a view that
