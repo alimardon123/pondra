@@ -3345,14 +3345,17 @@ fn expression(e: &mut Expr) -> Result<()> {
                     if !n.ends_with("_nulls_last") {
                         only.push(format!("({by}) IS NOT NULL"));
                     }
-                    if x != by && !n.ends_with("_null") && !n.ends_with("_nulls_last") {
+                    // (a NULL arg: first_value's own IGNORE NULLS leaves it out as it reads, the same rows the FILTER term
+                    // `(arg) IS NOT NULL` left out, and one term fewer for every rule to walk: step 8)
+                    let skips = x != by && !n.ends_with("_null") && !n.ends_with("_nulls_last");
+                    if skips && many {
                         only.push(format!("({x}) IS NOT NULL"));
                     }
                     let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
                     let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
                     *e = grouped(expr(&match many {
                         true => format!("array_slice(array_agg({x} ORDER BY {order}){only}, 1, {})", a[a.len() - 1]),
-                        false => format!("first_value({x} ORDER BY {order}){only}"),
+                        false => format!("first_value({x} ORDER BY {order}){only}{}", if skips { " IGNORE NULLS" } else { "" }),
                     })?);
                 }
                 ("split", 2) => f.name = ObjectName::from(vec![Ident::new("string_split")]), // (DuckDB's: `dialect_fns`' string_split)
@@ -5217,6 +5220,33 @@ mod tests {
         assert!(wanted("SELECT TOP 3 id FROM t") && wanted("SELECT CAST(x AS INT64)") && wanted("SELECT GROUP_CONCAT(s) FROM t") && !wanted("SELECT topping FROM t"));
     }
 
+    /// DuckDB's arg_max and arg_min as Pondra writes them, first_value's IGNORE NULLS for a NULL arg, answer as the FILTER
+    /// form they replace (`(arg) IS NOT NULL` among its terms) on every case: all NULL, a NULL arg at the greatest val, a
+    /// NULL val, ties (the first row read, in both: one partition), with a FILTER of the query's own, whole numbers (a
+    /// grouped accumulator of DataFusion's) and text (a row one), grouped and not.
+    #[tokio::test]
+    async fn arg_max_skips_a_null_arg_as_its_filter_did() -> anyhow::Result<()> {
+        use datafusion::arrow::util::pretty::pretty_format_batches;
+        let ctx = datafusion::prelude::SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(1));
+        let rows = "(1, 1, 10, 'a'), (1, 2, NULL, NULL), (2, NULL, NULL, NULL), (2, NULL, 5, 'e'), (3, 3, 7, 'g'), (3, 3, 8, 'h'), (3, 1, 9, 'i'), \
+            (4, NULL, 1, 'j'), (4, 2, NULL, NULL), (4, 2, 3, 'l'), (5, NULL, NULL, NULL), (5, NULL, NULL, NULL), (6, 5, 1, 'p'), (6, 5, NULL, NULL), (6, 4, 2, 'q')";
+        for (call, filter) in [("arg_max(y, x)", ""), ("arg_min(y, x)", ""), ("max_by(s, x)", ""), ("min_by(s, x)", ""), ("argmax(y, x) FILTER (WHERE g <> 3)", "(g <> 3) AND ")] {
+            let mut e = expr(call)?;
+            expression(&mut e)?;
+            assert!(e.to_string().contains("IGNORE NULLS"), "{e}");
+            let (arg, by) = call.split_once('(').unwrap().1.split_once(')').unwrap().0.split_once(", ").unwrap();
+            let way = if call.contains("min") { "ASC" } else { "DESC" };
+            let old = format!("first_value({arg} ORDER BY {by} {way} NULLS LAST) FILTER (WHERE {filter}({by}) IS NOT NULL AND ({arg}) IS NOT NULL)");
+            for grouped in [true, false] {
+                let (key, by_g) = if grouped { ("g, ", " GROUP BY g ORDER BY g") } else { ("", "") };
+                let sql = |a: &str| format!("SELECT {key}{a} AS a FROM (VALUES {rows}) AS t(g, x, y, s){by_g}");
+                let answer = |a: String| { let ctx = ctx.clone(); async move { anyhow::Ok(pretty_format_batches(&ctx.sql(&sql(&a)).await?.collect().await?)?.to_string()) } };
+                assert_eq!(answer(e.to_string()).await?, answer(old.clone()).await?, "{call}, grouped {grouped}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn duckdbs_function_names_are_pondras() {
         // (scales1201/D1: each against DuckDB in `harness.py duckdb_forms`)
@@ -5227,7 +5257,7 @@ mod tests {
         assert_eq!(call("max(x, 2)").unwrap(), "array_slice(array_agg(x ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL), 1, 2)");
         assert_eq!(call("arg_min(y, x, 3) FILTER (WHERE k > 1)").unwrap(), "array_slice(array_agg(y ORDER BY x ASC NULLS LAST) FILTER (WHERE (k > 1) AND (x) IS NOT NULL AND (y) IS NOT NULL), 1, 3)");
         // (DuckDB's arg_max leaves a NULL arg out too; arg_max_null keeps it, arg_max_nulls_last a NULL val too, last)
-        assert_eq!(call("argmax(y, x)").unwrap(), "first_value(y ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL AND (y) IS NOT NULL)");
+        assert_eq!(call("argmax(y, x)").unwrap(), "first_value(y ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL) IGNORE NULLS");
         assert_eq!(call("arg_min_null(y, x)").unwrap(), "first_value(y ORDER BY x ASC NULLS LAST) FILTER (WHERE (x) IS NOT NULL)");
         assert_eq!(call("arg_max_nulls_last(y, x, 2)").unwrap(), "array_slice(array_agg(y ORDER BY x DESC NULLS LAST), 1, 2)");
         assert_eq!(call("count_star() FILTER (WHERE k > 1)").unwrap(), "count(*) FILTER (WHERE k > 1)");
