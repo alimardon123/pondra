@@ -5814,6 +5814,36 @@ mod tests {
         .await
     }
 
+    /// 12-10 audit leftover (after M2): a task whose progress can't be read stops no other task's run. Its error is the
+    /// job's once the others' runs end (`tasks::run_all`), naming it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_task_progress_stops_no_other_run() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            let task = |target: &str| serde_json::from_value::<crate::tasks::Task>(serde_json::json!({"source": "src", "target": target, "sql": "SELECT id FROM src"})).unwrap();
+            run_sql(&app, &node, "CREATE TABLE src (id BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ta (id BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE tb (id BIGINT)").await.unwrap();
+            crate::tasks::create(&lake, "a", &task("ta"), &node.scope).await.unwrap();
+            crate::tasks::create(&lake, "b", &task("tb"), &node.scope).await.unwrap();
+            lake.cat.commit(vec![(crate::store::producer_key("task:a"), b"not a mark".to_vec())], &[]).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO src VALUES (1), (2), (3)").await.unwrap();
+            for _ in 0..200 {
+                let e = crate::tasks::run_all(&app).await.expect_err("a's progress is unreadable");
+                assert!(format!("{e:#}").contains("streaming task task:a's progress"), "{e:#}");
+                if run_sql(&app, &node, "SELECT count(*) FROM tb").await.unwrap() == "3" {
+                    break;
+                }
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM tb").await.unwrap(), "3", "b runs though a's turn fails");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ta").await.unwrap(), "0");
+            marks.abort();
+        })
+        .await
+    }
+
     /// 12-09 audit M1: a job kind's panic is its failure (`jobs::run_of`), as an error's is: noted with its message.
     #[tokio::test]
     async fn a_kinds_panic_is_its_failure() {
