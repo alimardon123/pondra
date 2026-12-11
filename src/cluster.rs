@@ -40,11 +40,15 @@ pub type Said = Arc<dyn Fn() -> Vec<(&'static str, String)> + Send + Sync>;
 const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reached the bucket this long steps aside
 const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
-/// A client's statement that has run this long makes its node busy (a spread part running there makes it busy at once: `Drain::parts`).
-/// A busy node about to claim the next term first waits `YIELD` for an idle member to claim it (`yields`).
+/// A client's statement that has run this long makes its node busy: about to claim the next term, it first waits `YIELD` for
+/// another member to claim it (`yields`).
 const BUSY: Duration = Duration::from_secs(1);
-/// How long a busy node waits for an idle member to claim the next term instead of it (`yields`).
+/// How long a busy node waits for another member to claim the next term instead of it (`yields`).
 const YIELD: Duration = Duration::from_secs(3);
+/// How long a node running spread parts but no client's statement waits (`Drain::parts`, `yields`): less than `YIELD`, so
+/// where no member is idle, it claims and a node running a statement follows it (the statement's answer is kept; the parts'
+/// coordinators run them again).
+const PART_YIELD: Duration = Duration::from_secs(1);
 /// How long a follower's spread parts must have been quiet before it restarts to follow a newer leader (`before_following`).
 /// A spread's steps on one member can be this far apart (in production, the coordinator's /healthz probes of a member it has lost,
 /// up to 5 s, before its stand-in reruns). A follower with no part running restarts at once.
@@ -496,15 +500,17 @@ impl Cluster {
         }
     }
 
-    /// About to claim the next term while one of this node's clients' statements has run `BUSY` or more (`Drain::oldest_asked`), or
-    /// a spread part runs here (`Drain::parts`, with no threshold): waits `YIELD` for an idle member to claim it instead, so this
-    /// node follows it (`before_following`) and the statement or part isn't cut by the claimer's restart. The term another member claimed meanwhile, or None: claim. (Failover is `YIELD` later only when
-    /// every member is busy.)
+    /// About to claim the next term while one of this node's clients' statements has run `BUSY` or more (`Drain::oldest_asked`):
+    /// waits `YIELD` for another member to claim it instead, so this node follows it (`before_following`) and the statement isn't
+    /// cut by the claimer's restart; while only spread parts run here (`Drain::parts`), `PART_YIELD`. The term another member
+    /// claimed meanwhile, or None: claim. (Failover is `YIELD` later only when every member runs a statement.)
     async fn yields(&self, store: &Store) -> Option<Term> {
-        if self.node.drain.oldest_asked() < Some(BUSY) && self.node.drain.parts() == 0 {
-            return None;
-        }
-        tokio::time::sleep(YIELD).await;
+        let wait = match (self.node.drain.oldest_asked() >= Some(BUSY), self.node.drain.parts() > 0) {
+            (true, _) => YIELD,
+            (false, true) => PART_YIELD,
+            (false, false) => return None,
+        };
+        tokio::time::sleep(wait).await;
         match latest(store).await {
             Ok(Some(t)) if self.led_elsewhere(&t) => Some(t),
             _ => None,
