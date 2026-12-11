@@ -9000,6 +9000,32 @@ mod tests {
     }
 
     /// The columns `t`'s entry says it is fed from (`TableMeta::fed`), each as `(object, column)`.
+    /// A write from a session's temporary table, over a lake table of its name, notes no lineage from the lake's table: its
+    /// query is planned with the writer's session (12-11 audit L8 asked whether it was).
+    #[test]
+    fn a_write_from_a_temporary_table_notes_none_of_the_lakes() {
+        std::thread::Builder::new()
+            .stack_size(32 << 20) // (as `a_refused_or_rolled_back_write_notes_no_lineage`: the write path's debug frames)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                crate::auth::as_node(async {
+                    let (app, marks) = lake_app().await;
+                    crate::format::alone(&app.lake).await.unwrap();
+                    for sql in ["CREATE TABLE s (c VARCHAR)", "CREATE TABLE u (c VARCHAR)", "CREATE TABLE t (c VARCHAR)", "CREATE TEMP TABLE s (c VARCHAR)", "INSERT INTO s VALUES ('x')", "INSERT INTO t SELECT c FROM s"] {
+                        Box::pin(in_session(&app, "s1", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                    assert!(fed_of_t(&app).await.is_empty(), "t's c came from the session's own s: none of the lake's");
+                    Box::pin(in_session(&app, "s1", "INSERT INTO t SELECT c FROM u")).await.unwrap();
+                    assert_eq!(fed_of_t(&app).await, [("u".to_string(), "c".to_string())], "from the lake's u: noted");
+                    marks.abort();
+                    crate::memory_lake::forget_memory(&app.lake.url);
+                })
+                .await
+            }))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     async fn fed_of_t(app: &crate::app::App) -> Vec<(String, String)> {
         let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
         meta.fed.values().flatten().cloned().collect()
