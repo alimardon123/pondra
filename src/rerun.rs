@@ -1313,19 +1313,23 @@ pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[St
 /// records (`rules_of_change::Change`, G1d), and whether one of them moved (`moved_since`'s answer, from the same
 /// segments: when none did, that is all it reads). Else the entries of the tables and the view's, and their log rows past
 /// their files' marks (`tier::waiting`), which reads of them read anyway (`query::tail_segments`). No data file, no row.
-pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64, upto: u64) -> Result<(bool, Change)> {
-    let (mut moved_any, mut c) = (false, Change::default());
+/// And whether another engine's file commit in that range took files out of one of `tables` or deleted rows of their files
+/// by position (`filed_out`): those rows go to no `$deleted`, so a read as of `after` (`query::session_as_of`) lacks them, and
+/// a run of a GROUP BY over joins works every key out (`to_run`, J8 piece 2 F1 item 6).
+pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64, upto: u64) -> Result<(bool, Change, bool)> {
+    let (mut moved_any, mut c, mut filed_out) = (false, Change::default(), false);
     for (_, s) in lake.cat.segments(&seg_key(after + 1), &seg_key(upto + 1)).await? {
         for t in tables {
             moved_any |= moved(&s, t);
             c.wrote += s.rows_of(t);
             // (old versions out, and the rows of files taken out or deleted from: what `change` reads of them)
             let out = s.files.get(t).map_or(0, |f| f.removed.iter().chain(f.deleted.iter().map(|(d, _)| d)).map(|d| d.rows).sum::<u64>());
+            filed_out |= s.files.get(t).is_some_and(|f| !f.removed.is_empty() || !f.deleted.is_empty());
             c.took += out + s.rows_of(&crate::sys::deleted(t));
         }
     }
     if !moved_any {
-        return Ok((false, c)); // (nothing it reads changed: no run, and no entry read)
+        return Ok((false, c, filed_out)); // (nothing it reads changed: no run, and no entry read)
     }
     // (what a whole run reads: each table, then the view's table, each with its old versions when changed (`{t}$deleted`,
     // which its reads pass over): the rows in its files, sealed ones too, as `tier::Brief` counts them, and the commit its
@@ -1355,7 +1359,7 @@ pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64
             c.tables += rows;
         }
     }
-    Ok((true, c))
+    Ok((true, c, filed_out))
 }
 
 /// One run: the groups commits (done, now] touched (or every row, run whole), worked out again as
@@ -1404,11 +1408,13 @@ pub(crate) enum Work {
     Top(Top, Vec<RecordBatch>),
 }
 
-/// Do `tables` still hold whole what commits after `d` changed (none of it compacted away since: `past::kept_since`)?
-pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64) -> Result<bool> {
+/// Do `tables` still hold whole what commits after `d` changed (none of it compacted away since: `past::kept_since`)? For a
+/// GROUP BY over joins (`joined`), whose steps read each table as of `d` (`query::session_as_of`), each must also be
+/// readable as of `d` (`past::as_of`: not made since, and, keyed, keeping its past), else its run works every key out.
+pub(crate) async fn whole(lake: &Lake, tables: &[String], d: u64, joined: bool) -> Result<bool> {
     for t in tables {
         let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-        if crate::past::kept_since(&meta).is_some_and(|(kept, _)| kept > d) {
+        if crate::past::kept_since(&meta).is_some_and(|(kept, _)| kept > d) || (joined && !crate::past::as_of(&meta, d)) {
             return Ok(false);
         }
     }
@@ -1454,7 +1460,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
             if !due && !moved_since(lake, d, now, &f.reads).await? {
                 return Ok(None); // (nothing it reads changed: no run, no commit)
             }
-            let top = match !f.timed && f.reads == [v.source.clone()] && whole(lake, &f.reads, d).await? {
+            let top = match !f.timed && f.reads == [v.source.clone()] && whole(lake, &f.reads, d, false).await? {
                 true => added(lake, v, r, d, now).await?,
                 false => None,
             };
@@ -1465,13 +1471,21 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
         }
         (Some(d), None) => {
             let tables = follows(v);
-            if !whole(lake, &tables, d).await? {
+            // (a GROUP BY over joins kept by key, whose steps read its tables as of `d` (`query::session_as_of`): none yet,
+            // J8 piece 2's P5 says which)
+            let joined = false;
+            if !whole(lake, &tables, d, joined).await? {
                 return Ok(Some((Work::Every, "what changed since its last run is no longer whole in its tables (compacted since): every key worked out again".into())));
             }
             // (what changed, and what each way reads, from the records: `moved_since`'s segments first)
-            let (moved, change) = sized(lake, view, &tables, d, now).await?;
+            let (moved, change, filed_out) = sized(lake, view, &tables, d, now).await?;
             if !moved {
                 return Ok(None); // (nothing it reads changed: no run, no commit)
+            }
+            if joined && filed_out {
+                // (another engine took files out of a table it joins, or rows out of their files: those rows are in no
+                // `$deleted`, so a step's read as of `d` lacks them, F1 item 6)
+                return Ok(Some((Work::Every, "another engine's commit took rows out of a table it joins since its last run: every key worked out again".into())));
             }
             match added(lake, v, r, d, now).await? {
                 Some(w) => (w, first.to_string()),
@@ -1484,12 +1498,15 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                     };
                     match crate::rules_of_change::pick(&change) {
                         (Pick::Whole, why) => (Work::Every, why),
-                        (Pick::Change, why) => match touched_in(lake, v, d, now, true).await? {
-                            (keys, Some(s)) => {
+                        (Pick::Change, why) => match or_whole(touched_in(lake, v, d, now, true).await)? {
+                            // (a table it reads moved past `d` as the run read it, and keeps no past to read it as it was:
+                            // whole, never an empty change, F1 item 5)
+                            None => (Work::Every, "a table it reads could not be read as of its last run (it moved meanwhile): every key worked out again".into()),
+                            Some((keys, Some(s))) => {
                                 let why = format!("{why}; {}", s.said());
                                 (Work::Span(keys, s), why)
                             }
-                            (keys, None) => (Work::Keys(keys), why),
+                            Some((keys, None)) => (Work::Keys(keys), why),
                         },
                     }
                 }
@@ -1498,6 +1515,17 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
         (None, _) => (Work::Every, "its first run: every row worked out".into()),
         (Some(_), Some(_)) => (Work::Every, "a timed run, nothing new here: run whole".into()),
     }))
+}
+
+/// `read`'s answer, or None where a table it read could not be read as of a run's last one (40001, `past::in_snapshot`: a
+/// purge, a tier round or a file commit moved it meanwhile, and it keeps no past to read it as it was): that run works every
+/// key out (`to_run`), never taking the change it couldn't read for an empty one (J8 piece 2, F1 item 5). Any other error
+/// is the run's.
+fn or_whole<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Err(e) if crate::codes::of(&e) == "40001" => Ok(None),
+        read => read.map(Some),
+    }
 }
 
 /// A session for view `v`'s query as of commit `now`, as the node's own work: a view's run is no request's.
@@ -2465,6 +2493,47 @@ pub(crate) struct Written {
     pub new: Vec<RecordBatch>,
 }
 
+/// How a step of a change taken one table a step reads a table (F3, J8 piece 2): as it is after the change (`Now`), as
+/// its change (`Change`), or as it was before (`Done`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Read {
+    Now,
+    Change,
+    Done,
+}
+
+/// The order a change of the tables a view joins is taken in, one table a step (F3, J8 piece 2): step i reads the
+/// tables before it in `order` as they are now, its own as its change, and the ones after it as they were, so the steps
+/// add up to the whole change. A table not in `order` didn't change: it reads as it is now. `after_writes` takes its
+/// writes in their order; a step run on another node carries it (`Run::Delta`), so each reads alike.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Steps {
+    pub(crate) order: Vec<String>,
+}
+
+impl Steps {
+    pub(crate) fn read(&self, step: usize, table: &str) -> Read {
+        match self.order.iter().position(|t| t == table).map(|i| i.cmp(&step)) {
+            Some(std::cmp::Ordering::Equal) => Read::Change,
+            Some(std::cmp::Ordering::Less) | None => Read::Now,
+            Some(std::cmp::Ordering::Greater) => Read::Done,
+        }
+    }
+}
+
+/// The keys `by` one step of a change touches (F3): `plan`, the view's query with its tables read as `Steps::read` says
+/// and `table` read as `changed` (its change), made by the join rule to give the rows the change adds or takes away
+/// (`rules_of_change::delta`; `was` and `is`, `table` as it was and as it is, for an outer join's NULL-padded rows), and
+/// `by` over them, each once. None when the rule can't (`table` read on both sides of a join): the caller works every
+/// group out. `changed` is the very provider `plan` scans, a `MemTable`: `delta` finds its scan by that pointer, and a
+/// `ViewTable` is inlined, so no scan would hold it.
+pub(crate) async fn step_keys(state: datafusion::execution::SessionState, plan: LogicalPlan, by: &[Expr], table: &str, changed: &Arc<dyn datafusion::catalog::TableProvider>, was: &Arc<dyn datafusion::catalog::TableProvider>, is: &Arc<dyn datafusion::catalog::TableProvider>) -> Result<Option<Vec<RecordBatch>>> {
+    let Some(plan) = crate::rules_of_change::delta(plan, table, changed, was, is)? else {
+        return Ok(None);
+    };
+    Ok(Some(DataFrame::new(state, plan).select(by.to_vec())?.distinct()?.collect().await?))
+}
+
 /// A write to tables a GROUP BY view reads besides its source alone (the tables it joins: M18b): the groups it touches
 /// and those groups' rows after it, as of commit `at`. The groups: the view's `keys` over the rows its query gives or
 /// loses as each written table, in turn, goes from its rows as of `at` to its rows after (the tables before it read as
@@ -2576,12 +2645,15 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     let mut touched: Vec<RecordBatch> = vec![];
     if plain {
         // (each written table in turn: the ones before it as they are now, the ones after it as they were: one table's
-        // write each step, which the join rule takes exactly, `rules_of_change::delta`)
+        // write each step, which the join rule takes exactly, `Steps`, `step_keys`. The written tables are distinct, so a
+        // table's place in `order` is its place in `after`)
+        let steps = Steps { order: after.iter().map(|(w, ..)| w.table.clone()).collect() };
+        let by: Vec<Expr> = keys.iter().map(|k| ident(k)).collect();
         let as_of = |i: usize, rows: Arc<dyn datafusion::catalog::TableProvider>| -> Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)> {
-            after.iter().enumerate().map(|(j, (o, _, kept, was, ..))| (o.table.clone(), match j.cmp(&i) {
-                std::cmp::Ordering::Equal => rows.clone(),
-                std::cmp::Ordering::Less => view(kept),
-                std::cmp::Ordering::Greater => view(was),
+            after.iter().map(|(o, _, kept, was, ..)| (o.table.clone(), match steps.read(i, &o.table) {
+                Read::Change => rows.clone(),
+                Read::Now => view(kept),
+                Read::Done => view(was),
             })).collect()
         };
         for (i, (w, schema, kept, was, old, new)) in after.iter().enumerate() {
@@ -2591,12 +2663,12 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             }
             let written: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(schema.clone(), vec![rows])?);
             let (state, plan) = with(as_of(i, written.clone())).await?.into_parts();
-            let Some(plan) = crate::rules_of_change::delta(plan, &w.table, &written, &view(was), &view(kept))? else {
+            let Some(found) = step_keys(state, plan, &by, &w.table, &written, &view(was), &view(kept)).await? else {
                 plain = false; // (its rows meet themselves: every group, below)
                 touched.clear();
                 break;
             };
-            touched.extend(DataFrame::new(state, plan).select(keys.iter().map(|k| ident(k)).collect::<Vec<_>>())?.distinct()?.collect().await?);
+            touched.extend(found);
         }
     }
     #[cfg(test)]
@@ -2782,6 +2854,21 @@ mod tests {
         assert_eq!(text(&put), ["4,d,NULL,NULL", "2,x,NULL,NULL", "5,r,NULL,NULL", "5,r,NULL,NULL", "NULL,m,NULL,NULL"]);
     }
 
+    /// Step i of a change reads the tables before it as they are now, its own as its change, the ones after it as they
+    /// were; a table that didn't change, as it is now (F3, J8 piece 2). `Steps` goes over the wire as written.
+    #[test]
+    fn steps_read_before_now_after_done_and_unmoved_now() {
+        let steps = Steps { order: vec!["o".into(), "c".into(), "k".into()] };
+        let reads = |step: usize| ["o", "c", "k", "m"].map(|t| steps.read(step, t));
+        assert_eq!(reads(0), [Read::Change, Read::Done, Read::Done, Read::Now]);
+        assert_eq!(reads(1), [Read::Now, Read::Change, Read::Done, Read::Now]);
+        assert_eq!(reads(2), [Read::Now, Read::Now, Read::Change, Read::Now]);
+        assert_eq!(reads(3), [Read::Now, Read::Now, Read::Now, Read::Now], "past the last step, every table as it is now");
+        let json = serde_json::to_string(&steps).unwrap();
+        assert_eq!(json, r#"{"order":["o","c","k"]}"#);
+        assert_eq!(serde_json::from_str::<Steps>(&json).unwrap(), steps);
+    }
+
     /// `sql`'s plan as a view's query is planned (a MATCH_RECOGNIZE rewritten first), over `ticker` (symbol,
     /// day, price), `other` (symbol), `events` (ts) and `trips` (rider, ts, ts_utc, sec, d, fare, f, n: the time columns
     /// as `TIMESTAMP`, a time zone's, one in seconds, a `DATE`, and the integer, float and unsigned orders), all empty, with
@@ -2842,6 +2929,17 @@ mod tests {
         assert!(ran_before(&r(Some(10)), Some(5)), "its last run came before the rename");
         assert!(!ran_before(&r(Some(10)), Some(10)), "a run from the rename's end has seen every change");
         assert!(!ran_before(&r(Some(10)), Some(12)), "a run after the rename has seen it");
+    }
+
+    /// J8 piece 2, F1 item 5: a 40001 as a run reads its change (a table it reads moved past its last run as it read it,
+    /// `past::in_snapshot`) makes that run whole (`or_whole` gives None): it is never taken for an empty change. Any other
+    /// error is the run's.
+    #[test]
+    fn a_40001_reading_the_change_runs_whole() {
+        assert_eq!(or_whole(Ok::<u8, anyhow::Error>(3)).unwrap(), Some(3));
+        assert_eq!(or_whole::<u8>(Err(coded("40001", "could not serialize access to t"))).unwrap(), None);
+        assert_eq!(or_whole::<u8>(Err(coded("40001", "could not serialize access to t").context("a step"))).unwrap(), None, "under a context too");
+        assert!(or_whole::<u8>(Err(anyhow::anyhow!("boom"))).is_err(), "any other error fails the run");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

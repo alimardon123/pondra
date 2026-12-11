@@ -86,16 +86,24 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
 /// (a tier round or a file commit since) or let go of rows it had at `n` (a purge since): as `name AT (VERSION => n)`
 /// reads it, in its stored names (`query::table_read`). Its files read now with the log to `n` would show those commits'
 /// rows (12-02: a key another session updated read as updated once a tier round moved it). A table that can't be read as
-/// it was at `n` (made since, its past kept from after `n`, or keyed with none kept: a ttl, a merge, published) refuses
+/// it was at `n` (`as_of`: made since, its past kept from after `n`, or keyed with none kept: a ttl, a merge, published) refuses
 /// the statement (40001), as a row it read that changed since would: run the transaction again.
 pub(crate) async fn in_snapshot(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, n: u64, sys: bool, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
-    let at = At::Version(n as i64);
-    let since = |v: Option<(u64, u64)>| v.is_some_and(|(v, ms)| before(&at, v, ms));
-    if since(meta.made) || since(kept_since(meta)) || (!meta.key.is_empty() && !crate::tier::keeps_past(meta)) {
+    if !as_of(meta, n) {
         return Err(crate::codes::coded("40001", format!("could not serialize access to {name}: rows of it moved into its files since this transaction's snapshot, and it keeps no past to read them as they were then. Run the transaction again")));
     }
     // (the log to the newest commit, and every change's old versions taken out: those alive at `n` come back from `$deleted`)
-    Ok(rows_then(lake, ctx, name, meta, &None, &at, None, sys, scope).await?.into_view())
+    Ok(rows_then(lake, ctx, name, meta, &None, &At::Version(n as i64), None, sys, scope).await?.into_view())
+}
+
+/// Can `meta`'s table be read as it was at commit `n`: not made after it, its past kept from `n` or before (`kept_since`),
+/// and, keyed, keeping its past (`tier::keeps_past`: none with a ttl, a merge, or published)? Where it can't, a REPEATABLE
+/// READ snapshot's read refuses it (`in_snapshot`, 40001) and a run of a GROUP BY over joins works every key out
+/// (`rerun::whole`).
+pub(crate) fn as_of(meta: &TableMeta, n: u64) -> bool {
+    let at = At::Version(n as i64);
+    let since = |v: Option<(u64, u64)>| v.is_some_and(|(v, ms)| before(&at, v, ms));
+    !(since(meta.made) || since(kept_since(meta)) || (!meta.key.is_empty() && !crate::tier::keeps_past(meta)))
 }
 
 /// `meta`'s rows at `at`, in its stored names: a keyed table's (`keyed`), or an append table's made by then and the old
@@ -446,4 +454,28 @@ pub async fn restore(lake: &Lake, sql: &str) -> Result<Option<String>> {
          {matched}WHEN NOT MATCHED THEN INSERT ({}) VALUES ({}) WHEN NOT MATCHED BY SOURCE THEN DELETE",
         cols.join(", "), &c[2], &c[3], cols.join(", "), all("__was.").join(", ")
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// J8 piece 2, F1: a table is read as of commit `n` (`as_of`: a REPEATABLE READ snapshot's read, a join's steps') unless
+    /// it was made after `n`, its past is kept only from after `n`, or it is keyed and keeps none (a ttl, a merge, none kept
+    /// yet).
+    #[test]
+    fn as_of_refuses_a_keyed_table_without_its_past() {
+        let mut append = TableMeta::default();
+        append.made = Some((3, 0));
+        append.past_from = Some((0, 0));
+        assert!(as_of(&append, 5) && as_of(&append, 3), "an append table made at 3, its past whole");
+        assert!(!as_of(&append, 2), "made after 2");
+        let let_go = { let mut entry = append.clone(); entry.past_from = Some((8, 0)); entry };
+        assert!(!as_of(&let_go, 5) && as_of(&let_go, 8), "its past kept from 8 on");
+        let keyed = { let mut entry = append.clone(); entry.key = vec!["id".into()]; entry };
+        assert!(as_of(&keyed, 5), "keyed, keeping its past");
+        assert!(!as_of(&{ let mut entry = keyed.clone(); entry.past_from = None; entry }, 5), "keyed, no past kept yet");
+        assert!(!as_of(&{ let mut entry = keyed.clone(); entry.ttl = Some(("ts".into(), 60)); entry }, 5), "keyed with a ttl");
+        assert!(!as_of(&{ let mut entry = keyed.clone(); entry.merge.insert("v".into(), "sum".into()); entry }, 5), "a merge table");
+    }
 }
