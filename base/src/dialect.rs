@@ -9,7 +9,9 @@
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
+use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
+use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use std::cell::RefCell;
 
 /// The fallback dialect: this build's hooks, and the ones that read something in the text parsed with it.
@@ -35,6 +37,230 @@ pub fn parse(sql: &str) -> (Result<Vec<Statement>, ParserError>, Vec<&'static st
         }
     }
     (parsed, used)
+}
+
+/// A statement's tokens, from a parser's place to its end (a `;` outside brackets, or the text's end), as a statement hook
+/// looks for its form in them: counted by those that are no whitespace or comment. A form no hook place reaches (after a
+/// table, inside a clause) is read so: the hook finds it here, and `spliced` reads the statement with it written as the
+/// form the engine takes (`MATCH_CONDITION (pondra_duckdb_asof)` for DuckDB's ASOF JOIN … ON), from the statement's own
+/// tokens, so every other token keeps its place in the text.
+pub struct Rest<'p, 'd> {
+    p: &'p Parser<'d>,
+    solid: Vec<usize>, // (each one's place among the parser's tokens)
+    end: usize,        // (the place of the `;` or the end that ends the statement)
+}
+
+impl<'p, 'd> Rest<'p, 'd> {
+    pub fn of(p: &'p Parser<'d>) -> Self {
+        let (mut solid, mut at, mut depth) = (Vec::new(), p.index(), 0usize);
+        loop {
+            match &p.token_at(at).token {
+                Token::EOF => break,
+                Token::SemiColon if depth == 0 => break,
+                Token::Whitespace(_) => {}
+                t => {
+                    match t {
+                        Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                        Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    solid.push(at);
+                }
+            }
+            at += 1;
+        }
+        Rest { p, solid, end: at }
+    }
+
+    /// How many tokens the statement has.
+    pub fn len(&self) -> usize { self.solid.len() }
+
+    /// Whether GenericDialect reads the statement from its own tokens as they stand, the text's other statements aside:
+    /// a hook leaves such a statement as generic reads it, though another statement of the text sent it here.
+    pub fn generic_reads(&self) -> bool {
+        let mut toks: Vec<TokenWithSpan> = (self.p.index()..self.end).map(|at| self.p.token_at(at).clone()).collect();
+        toks.push(TokenWithSpan::wrap(Token::EOF));
+        let generic = GenericDialect {};
+        let mut read = Parser::new(&generic).with_tokens_with_locations(toks);
+        read.parse_statement().is_ok() && read.peek_token_ref().token == Token::EOF
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool { self.solid.is_empty() }
+
+    /// Its token at `i`: EOF past its end.
+    pub fn token(&self, i: usize) -> &Token {
+        match self.solid.get(i) {
+            Some(&at) => &self.p.token_at(at).token,
+            None => &Token::EOF,
+        }
+    }
+
+    /// Whether the token at `i` is the keyword `kw`, unquoted.
+    pub fn is(&self, i: usize, kw: Keyword) -> bool { matches!(self.token(i), Token::Word(w) if w.quote_style.is_none() && w.keyword == kw) }
+
+    /// Whether the token at `i` is the word `word` (in any case), unquoted: for a word sqlparser has no keyword for.
+    pub fn named(&self, i: usize, word: &str) -> bool { matches!(self.token(i), Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)) }
+
+    /// Where the bracket that opens at `open` (`(`, `[` or `{`) closes, counting every kind as one depth: None when it
+    /// doesn't close before the statement ends.
+    pub fn close_of(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        (open..self.len()).find(|&k| {
+            match self.token(k) {
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })
+    }
+
+    /// Where the bracket that closes at `close` opened: None when no bracket before it opens it.
+    pub fn open_of(&self, close: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        (0..=close.min(self.len().saturating_sub(1))).rev().find(|&k| {
+            match self.token(k) {
+                Token::RParen | Token::RBracket | Token::RBrace => depth += 1,
+                Token::LParen | Token::LBracket | Token::LBrace => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })
+    }
+
+    /// The places from `from` on at its own bracket depth, up to the bracket that closes one it stands in (or the
+    /// statement's end): a bracket's own place, then past where it closes.
+    pub fn level(&self, from: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut k = from;
+        std::iter::from_fn(move || {
+            let at = k;
+            k = self.past(at)?;
+            Some(at)
+        })
+    }
+
+    /// Where `level(from)` stops: the bracket that closes one `from` stands in, or the statement's end.
+    pub fn level_end(&self, from: usize) -> usize {
+        let mut k = from;
+        while let Some(next) = self.past(k) {
+            k = next;
+        }
+        k.min(self.len())
+    }
+
+    /// The place after `at` at its depth (past a bracket that opens there, to after it closes); None at a bracket that
+    /// closes, or the end.
+    fn past(&self, at: usize) -> Option<usize> {
+        match self.token(at) {
+            Token::EOF | Token::RParen | Token::RBracket | Token::RBrace => None,
+            Token::LParen | Token::LBracket | Token::LBrace => Some(self.close_of(at).map_or(self.len(), |c| c + 1)),
+            _ => Some(at + 1),
+        }
+    }
+
+    /// The tokens `from..to` as the text has them, with what stands between them.
+    pub fn text(&self, from: usize, to: usize) -> String {
+        match (self.solid.get(from), to.checked_sub(1).and_then(|last| self.solid.get(last))) {
+            (Some(&a), Some(&b)) if from < to => (a..=b).map(|at| self.p.token_at(at).token.to_string()).collect(),
+            _ => String::new(),
+        }
+    }
+
+    /// An edit: the tokens `from..to` (none, for words put in before `from`) for `with`.
+    pub fn splice(&self, from: usize, to: usize, with: Vec<Piece>) -> Splice {
+        let place = |i: usize| self.solid.get(i).copied().unwrap_or(self.end);
+        let with = with.into_iter().map(|w| match w {
+            Piece::Text(t) => Part::Text(t),
+            Piece::Same(a, b) => Part::Same(place(a)..place(b)),
+        });
+        Splice { from: place(from), to: place(to), with: with.collect(), end: self.end }
+    }
+}
+
+/// What an edit puts in: words (tokenized as GenericDialect tokenizes, each at the place of what it replaces), or the
+/// statement's own tokens `a..b`, as they stand.
+pub enum Piece {
+    Text(String),
+    Same(usize, usize),
+}
+
+/// An edit of a statement's tokens (`Rest::splice`): by their places among the parser's.
+pub struct Splice {
+    from: usize,
+    to: usize,
+    with: Vec<Part>,
+    end: usize, // (where the statement ends: `Rest::end`)
+}
+
+enum Part {
+    Text(String),
+    Same(std::ops::Range<usize>),
+}
+
+/// The statement at `p`'s place read with `d` from its tokens with `edits` made, so its other hooks read in it too; None
+/// when there are none, and `p` is left where it was. The tokens kept keep their places in the text, and those put in
+/// take the place of what they replace, so an error or a span still points into the text. `p` is then past the
+/// statement. (Edits inside one made already are left out.)
+pub fn spliced(d: &dyn Dialect, p: &mut Parser, mut edits: Vec<Splice>) -> Option<Result<Statement, ParserError>> {
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|e| e.from);
+    let (mut toks, mut at) = (Vec::new(), p.index());
+    for e in &edits {
+        if e.from < at {
+            continue;
+        }
+        toks.extend((at..e.from).map(|i| p.token_at(i).clone()));
+        let span = p.token_at(e.from).span;
+        for part in &e.with {
+            match part {
+                Part::Text(t) => match Tokenizer::new(&GenericDialect {}, t).tokenize_with_location() {
+                    // (no whitespace: the parse skips it, and one after the statement's last token would stand where it ends)
+                    Ok(made) => toks.extend(made.into_iter().filter(|m| !matches!(m.token, Token::Whitespace(_))).map(|m| TokenWithSpan::new(m.token, span))),
+                    Err(e) => return Some(Err(ParserError::TokenizerError(e.to_string()))),
+                },
+                Part::Same(r) => toks.extend(r.clone().map(|i| p.token_at(i).clone())),
+            }
+        }
+        at = e.to;
+    }
+    // (then the rest of the statement as it is, to its `;` or the text's end: the whitespace before it goes, as the parse
+    // stops before whitespace after a statement's last token)
+    while toks.last().is_some_and(|t| matches!(t.token, Token::Whitespace(_))) {
+        toks.pop();
+    }
+    let after = toks.len();
+    let end = edits[0].end.max(at);
+    toks.extend((at..end).map(|i| p.token_at(i).clone()));
+    let cut = p.token_at(end).token != Token::EOF; // (at a `;`: the text goes on)
+    let mut q = Parser::new(d).with_tokens_with_locations(if cut { toks.clone() } else { std::mem::take(&mut toks) });
+    let read = match q.parse_statement() {
+        Ok(read) => read,
+        // (a statement whose parse reads past a `;` of its own, a block's BEGIN … END: read again with the rest of the text,
+        // only then, so a script of many statements isn't copied whole for each)
+        Err(_) if cut => {
+            let mut i = end;
+            while p.token_at(i).token != Token::EOF {
+                toks.push(p.token_at(i).clone());
+                i += 1;
+            }
+            q = Parser::new(d).with_tokens_with_locations(toks);
+            match q.parse_statement() {
+                Ok(read) => read,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Err(e) => return Some(Err(e)),
+    };
+    let Some(past) = q.index().checked_sub(after) else {
+        return Some(Err(ParserError::ParserError("a statement ends inside a form a hook wrote for it".into())));
+    };
+    while p.index() < at + past {
+        p.next_token_no_skip();
+    }
+    Some(Ok(read))
 }
 
 /// GenericDialect's own answer to each method it answers otherwise than the trait's default (sqlparser 0.62's

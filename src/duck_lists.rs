@@ -65,6 +65,7 @@ pub fn with_aliases(inner: Arc<ScalarUDF>, name: &str, aliases: Vec<String>) -> 
 pub fn bigint(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Big, name, vec![]) }
 
 /// `inner`, under its own names, refused past `MOST` before it builds its answer (Spark's `space` and `array_repeat`, `fits`).
+#[cfg(feature = "spark")]
 pub(crate) fn sized(inner: ScalarUDF) -> ScalarUDF { wrapped(inner, Kind::Sized) }
 
 /// `inner`, under its own names, counting a list's items where it is given one.
@@ -203,7 +204,7 @@ impl Lists {
         let mut offsets = vec![0i32];
         for i in 0..n {
             if a.is_valid(i) && b.is_valid(i) {
-                out.extend(0, res.value_offsets()[i] as usize, res.value_offsets()[i + 1] as usize);
+                out.try_extend(0, res.value_offsets()[i] as usize, res.value_offsets()[i + 1] as usize)?;
             }
             offsets.push(out.len() as i32);
         }
@@ -223,9 +224,13 @@ impl Lists {
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
     }
-    /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT).
-    fn narrowed(&self, args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
+    /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT). `inner` is asked for its
+    /// own type (its UInt64), not this one's: a debug build checks that an answer is of the type its call was told.
+    fn narrowed(&self, mut args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
         let n = args.number_rows;
+        let scalars: Vec<Option<&ScalarValue>> = args.args.iter().map(|a| match a { ColumnarValue::Scalar(s) => Some(s), ColumnarValue::Array(_) => None }).collect();
+        let own = self.inner.return_field_from_args(ReturnFieldArgs { arg_fields: &args.arg_fields, scalar_arguments: &scalars })?;
+        args.return_field = own;
         Ok(cast(&self.inner.invoke_with_args(args)?.into_array(n)?, &to)?)
     }
     /// Whether the list holds the item, NULL where the list or the item is NULL (an untyped NULL one is NULL throughout).
@@ -278,7 +283,7 @@ impl Lists {
             let (s, e) = (l.value_offsets()[i] as usize, l.value_offsets()[i + 1] as usize);
             let m = if l.is_valid(i) { times(i) } else { None };
             for _ in 0..m.filter(|_| e > s).unwrap_or(0) {
-                out.extend(0, s, e);
+                out.try_extend(0, s, e)?;
             }
             offsets.push(out.len() as i32);
             valid.push(m.is_some());
@@ -299,16 +304,27 @@ fn too_large(name: &str) -> datafusion::error::DataFusionError {
 
 /// Refused (54000) where what `name` would build for these arguments comes to more than `MOST` bytes, all its rows
 /// together, worked out before anything is built: each answer is built whole in one call, which the memory watch can't
-/// stop (12-07 and 12-08 audits H2). A pad's text counts 4 bytes a character, as Postgres counts it; a row with a NULL
-/// argument builds nothing. A function this doesn't know passes.
+/// stop (12-07 and 12-08 audits H2). A pad's text counts the bytes its characters take (the widest of its text's and its
+/// fill's, an ASCII one 1 byte), and one value of more than 1 GB at 4 bytes a character is refused whatever else the batch
+/// holds, as Postgres refuses it (12-09 audit M4: counting 4 bytes for every row refused what Postgres answers, by the batch's
+/// size). A row with a NULL argument builds nothing. A function this doesn't know passes.
 pub(crate) fn fits(name: &str, args: &[ColumnarValue], n: usize) -> Result<()> {
     let n = if args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) { 1 } else { n }; // (built once for them all)
     let a = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
     let int = |i: usize| -> Result<Vec<i64>> { Ok(cast(&a[i], &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| v.unwrap_or(0).max(0)).collect()) };
+    let live = |r: &usize| a.iter().all(|x| !x.data_type().is_null() && x.is_valid(*r));
     let sizes: Vec<u64> = match name {
         "lpad" | "rpad" | "spark_lpad" | "spark_rpad" => {
-            let width = if matches!(a[0].data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView) { 1 } else { 4 };
-            int(1)?.into_iter().map(|k| (k as u64).saturating_mul(width)).collect()
+            let k = int(1)?;
+            if matches!(a[0].data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView) {
+                k.into_iter().map(|k| k as u64).collect()
+            } else {
+                if (0..n).filter(live).any(|r| (k[r] as u64).saturating_mul(4) > MOST) {
+                    return Err(too_large(name));
+                }
+                let (text, fill) = (widths(&a[0])?, a.get(2).map(widths).transpose()?);
+                k.into_iter().enumerate().map(|(r, k)| (k as u64).saturating_mul(text[r].max(fill.as_ref().map_or(1, |f| f[r])))).collect()
+            }
         }
         "space" => int(0)?.into_iter().map(|k| k as u64).collect(),
         "repeat" if !listed(a[0].data_type()) => {
@@ -323,12 +339,18 @@ pub(crate) fn fits(name: &str, args: &[ColumnarValue], n: usize) -> Result<()> {
         "range" | "generate_series" => steps(&a)?.into_iter().map(|k| k.saturating_mul(8)).collect(),
         _ => return Ok(()),
     };
-    let live = |r: &usize| a.iter().all(|x| !x.data_type().is_null() && x.is_valid(*r));
     let mut total = 0u64;
     for r in (0..n).filter(live) {
         total = total.checked_add(sizes[r]).filter(|&t| t <= MOST).ok_or_else(|| too_large(name))?;
     }
     Ok(())
+}
+
+/// The bytes the widest character of each row's text takes in UTF-8 (1 for ASCII and for NULL), read off its bytes' leads.
+fn widths(x: &ArrayRef) -> Result<Vec<u64>> {
+    let text = cast(x, &DataType::Utf8)?;
+    let widest = |b: &[u8]| b.iter().map(|&c| match c { 0xF0.. => 4, 0xE0.. => 3, 0xC0.. => 2, _ => 1 }).max().unwrap_or(1);
+    Ok(text.as_string::<i32>().iter().map(|v| v.map_or(1, |v| widest(v.as_bytes()))).collect())
 }
 
 /// How many items each row's `range` or `generate_series` would give, at most: its span over its step, counting a step by
@@ -743,6 +765,25 @@ mod tests {
         // (under it, the answers as before; a range pointing away from its stop is empty, whatever its span)
         let sql = "SELECT lpad('x', 5, '*'), repeat('ab', 3), cardinality(array_repeat(1, 3)), cardinality(range(5)), cardinality(generate_series(1, 5)), cardinality(range(DATE '2024-01-01', DATE '2024-03-01', INTERVAL '1 month')), cardinality(range(0, -2000000000)), cardinality(list_resize(make_array(1), 3))";
         assert_eq!(row(sql).await.unwrap(), ok(&["****x", "ababab", "3", "5", "5", "2", "0", "3"]));
+    }
+
+    #[test]
+    fn a_pad_counts_the_bytes_its_characters_take() {
+        // (12-09 audit M4: 8,192 rows of 33,000 ASCII characters are 270 MB, which Postgres answers; counted at 4 bytes a
+        // character they came to 1.08 GB and were refused, by the batch's size. Worked out only: nothing is built here)
+        use super::fits;
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::ColumnarValue;
+        let texts = ColumnarValue::Array(Arc::new(StringArray::from(vec!["x"; 8192])));
+        let to = |k: i64| ColumnarValue::Scalar(ScalarValue::Int64(Some(k)));
+        let text = |f: &str| ColumnarValue::Scalar(ScalarValue::Utf8(Some(f.into())));
+        assert!(fits("rpad", &[texts.clone(), to(33_000)], 8192).is_ok());
+        assert!(fits("spark_rpad", &[texts.clone(), to(33_000), text("é")], 8192).is_ok(), "(540 MB: 2 bytes a character)");
+        assert!(fits("rpad", &[texts.clone(), to(100_000), text("é")], 8192).is_err(), "(1.6 GB)");
+        assert!(fits("lpad", &[texts, to(150_000)], 8192).is_err(), "(1.2 GB)");
+        // (one value past 1 GB at 4 bytes a character, refused alone, as Postgres refuses it)
+        assert!(fits("lpad", &[text("x"), to(300_000_000)], 1).is_err());
+        assert!(fits("lpad", &[text("x"), to(200_000_000)], 1).is_ok());
     }
 
     #[tokio::test]

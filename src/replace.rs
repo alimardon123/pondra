@@ -10,8 +10,9 @@
 //!   are published after the commit; a format the new table can't publish is taken out of `t`'s copies, so no engine
 //!   reads the old rows as `t`;
 //! - a staged table a node left behind is let go once older than `PONDRA_STAGED_SECS` (`drop_stale_staged`).
+//! CREATE OR REPLACE MATERIALIZED VIEW is staged too, in its own steps (`view_staged`, `Ddl::Staged`).
 
-use crate::ddl::{drop_table, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, StoredView};
+use crate::ddl::{drop_table, drop_view, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, Ddl, Removal, StoredView, Step};
 use crate::store::{table_key, Lake, TableMeta};
 use crate::write::{create_spec, made_by_job, undo_made, Stmt};
 use anyhow::{ensure, Result};
@@ -28,7 +29,7 @@ where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
     let fill = |staged: String| -> futures::future::BoxFuture<'static, Option<Result<Value>>> {
-        let insert = c.query.as_ref().map(|q| run(Stmt::Insert(staged, q.to_string())));
+        let insert = c.query.as_ref().map(|q| run(Stmt::Insert(staged, crate::text::print(&**q))));
         Box::pin(async move { Some(insert?.await) })
     };
     replacing_with(run, lake, New::Create(c), name, job, files, armed, scope, fill).await
@@ -255,7 +256,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
         }
         let batch = datafusion::arrow::compute::concat_batches(&schema, &std::mem::take(&mut set))?;
         (bytes, seq, rows) = (0, seq + 1, rows + batch.num_rows() as u64);
-        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: false };
+        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: false, for_table: None };
         writer.put(crate::rules::Rows::Named(batch, crate::rules::left_out(writer.rules(), &given)), src).await?.ack.await?;
         if end {
             return Ok(rows);
@@ -277,6 +278,44 @@ pub(crate) fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error
         "XX000" => anyhow::anyhow!(text),
         code => crate::codes::coded(code, text),
     }
+}
+
+/// CREATE OR REPLACE MATERIALIZED VIEW (`d`, a `Ddl::Replacing` whose `then` is a `CreateMaterialized`), in steps (`Ddl::Staged`): the new
+/// view is made under a staged name while `here` stands (`Make`), filled outside the lake's lock (`ddl::staged_filled`), and swapped in
+/// in one commit (`Swap`). Each step is sent through `send` (`write::sent_one`). A failed step lets the staged view go (`Drop`). A
+/// `Make` that answers no `staged` took today's path (`staged_fits` said no) and its answer is returned as it is. Otherwise the answer
+/// is returned with every mention of the staged name said as `here`, the name the statement gave: its `view` and any notice.
+pub(crate) async fn view_staged<F, Fut>(app: &crate::app::App, d: Ddl, job: &str, send: F) -> Result<Value>
+where
+    F: Fn(Ddl) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let Ddl::Replacing { name, .. } = &d else { anyhow::bail!("a staged replace makes a CREATE OR REPLACE MATERIALIZED VIEW") };
+    let (name, job) = (name.clone(), job.to_string());
+    let step = |what: Step| Ddl::Staged { name: name.clone(), job: job.clone(), step: what };
+    let mut made = match send(step(Step::Make(Box::new(d)))).await {
+        Ok(made) => made,
+        Err(e) => {
+            let _ = send(step(Step::Drop)).await; // (harmless when nothing was made; the leader said its error of the view replaced)
+            return Err(e);
+        }
+    };
+    // (the staged name is the leader's, as it answered it: this node's mapping of the name may differ from the leader's)
+    let Some(staged) = made["staged"].as_str().map(str::to_string) else { return Ok(made) }; // (today's path ran: no staged view)
+    let here = crate::sys::next_for(&staged).unwrap_or(&name).to_string();
+    if let Err(e) = app.keeping(crate::ddl::staged_filled(&app.lake, &staged)).await {
+        let _ = send(step(Step::Drop)).await;
+        return Err(named(e, &staged, &here));
+    }
+    if let Err(e) = send(step(Step::Swap)).await {
+        let _ = send(step(Step::Drop)).await; // (`here` is as it was: the swap made nothing)
+        return Err(named(e, &staged, &here));
+    }
+    if let Some(o) = made.as_object_mut() {
+        o.remove("staged");
+    }
+    // (every mention of the staged name said as `here`: the answer's `view`, and a notice. The names are plain text in the JSON)
+    Ok(serde_json::from_str(&made.to_string().replace(&staged, &here))?)
 }
 
 /// What CREATE OR REPLACE TABLE refuses to replace (the leader, and a node before it runs the statement's query): a view, a
@@ -397,7 +436,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     // After the commit each step is logged, not returned: the replace has happened.
     dropped.delete(lake).await;
     if let Some(m) = &old {
-        lake.hot().forget(&m.files.iter().map(|f| (f.path.clone(), f.bytes)).chain(m.garbage.iter().cloned()).collect::<Vec<_>>()); // (the old's columns held as its types: the new files share the folder)
+        crate::hot::of(lake).forget(&m.files.iter().map(|f| (f.path.clone(), f.bytes)).chain(m.garbage.iter().cloned()).collect::<Vec<_>>()); // (the old's columns held as its types: the new files share the folder)
     }
     // The formats the new table publishes: their copies go out now. One left as it was (the round failed, or the new table can't be
     // published yet: a keyed table with several generations) still shows the old table's rows as `name`, and is taken out.
@@ -446,7 +485,11 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
         .map(|(key, _)| key[2..].to_string())
         .collect();
     for name in &stale {
-        drop_table(lake, name, true, true, None, &[]).await?;
+        if crate::sys::staged_view(name) {
+            drop_view(lake, name, true, Removal::Replaced).await?; // (a staged view: its entries and tables, as a replace's drop takes them)
+        } else {
+            drop_table(lake, name, true, true, None, &[]).await?;
+        }
     }
     tables.retain(|(key, _)| !stale.iter().any(|name| name.as_str() == &key[2..]));
     Ok(())

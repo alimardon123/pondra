@@ -30,11 +30,6 @@ pub trait Members: Send + Sync + 'static {
     fn alike(&self, live: Vec<String>) -> Vec<String> { live }
     /// It leads its term.
     fn is_leader(&self) -> bool { !self.reader() && self.leader().addr == self.me() }
-    /// Shard `s` of a task (a feed's partition) runs here: nodes()[s % len] is me.
-    fn runs_shard(&self, s: u32) -> bool {
-        let nodes = self.nodes();
-        nodes.iter().position(|n| *n == self.me()).is_some_and(|p| s as usize % nodes.len() == p)
-    }
     /// A leader cut off from its store while another member could lead: requests are refused 57P03.
     fn cut_off(&self) -> bool { false }
     /// Leader: the newest format every live follower knows (None: no followers).

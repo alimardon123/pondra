@@ -859,7 +859,7 @@ class Frame:
         """A view of this frame others read by name: `.sql` files, SQL clients, BI (`db.view(name,
         frame)` is the same). `temporary`: this connection's only; `materialized`: kept up to date
         as rows arrive (`options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: lateness,
-        refresh, lag, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`)."""
+        idle, …; `primary_key="id"` or a list, its key: `(PRIMARY KEY (id))`)."""
         if options and not materialized:
             raise ValueError(f"{', '.join(options)}: options of a materialized view (materialized=True)")
         if temporary:

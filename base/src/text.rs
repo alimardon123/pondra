@@ -5,6 +5,7 @@ use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
@@ -172,12 +173,29 @@ pub fn text(stmts: &[Statement]) -> String { stmts.iter().map(sql).collect::<Vec
 /// the engine (`engine::planned`) take the tree rather than parse the text again (step 8's one parse). A statement written
 /// with a fix for the reader (a doubled minus, a macro's `()`) parses back to another tree: then the text is parsed again.
 pub fn text_kept(stmts: Vec<Statement>) -> String {
-    let parts = stmts.iter().map(printed).collect::<Vec<_>>();
-    let text = parts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(";\n");
-    if parts.iter().all(|(_, itself)| *itself) {
+    let (text, itself) = text_itself(&stmts);
+    if itself {
         crate::parsed::keep(&text, stmts);
     }
     text
+}
+
+/// `stmts` as SQL text, and whether each prints as itself, for a tree handed down with its print rather than kept as its
+/// parse (`sys::planned_front`): one that does is held to it as `text_kept` holds a tree it keeps (`parsed::held`, under
+/// the one-parse check), so the tree it plans is the one the nodes it is sent to read in the text.
+pub fn text_held(stmts: &[Statement]) -> (String, bool) {
+    let (text, itself) = text_itself(stmts);
+    if itself {
+        crate::parsed::held(&text, stmts);
+    }
+    (text, itself)
+}
+
+/// `stmts` as SQL text (`text`), and whether each prints as itself (`printed`): only then does the text parse back to
+/// `stmts`, so that a tree kept or handed on with it is the one the text's reader makes (`text_kept`, `text_held`).
+fn text_itself(stmts: &[Statement]) -> (String, bool) {
+    let parts = stmts.iter().map(printed).collect::<Vec<_>>();
+    (parts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(";\n"), parts.iter().all(|(_, itself)| *itself))
 }
 
 /// A statement as SQL text again. sqlparser writes `- -3` (or `- $x`, `$x` bound to -3) as `--3`,
@@ -185,7 +203,63 @@ pub fn text_kept(stmts: Vec<Statement>) -> String {
 /// parentheses (`parsed::signed`, which every text's parse has had already: this is for a tree built since).
 pub fn sql(s: &Statement) -> String { printed(s).0 }
 
-/// A statement as SQL text (`sql`), and whether that is its own `Display`: false when the text has a fix for the reader.
+/// A node as SQL text, the way the front reads it back: sqlparser's print, except that each string literal whose value holds
+/// `''` or `\'` is written with every quote in it doubled and nothing else escaped. sqlparser keeps those two as they are,
+/// which the front's parse reads as another value or not at all. A node with no such literal prints as its `to_string()`.
+pub fn print<N: ast::VisitMut + Clone + Display>(node: &N) -> String {
+    let text = node.to_string();
+    // (such a literal's quotes are in the print, so a print without `''` or `\'` has none to write again)
+    if !kept_as_is(&text) {
+        return text;
+    }
+    let mut marked = node.clone();
+    let mut literals = Literals(vec![]);
+    let _ = crate::walk::visit_mut(&mut marked, &mut literals);
+    if literals.0.is_empty() {
+        return text;
+    }
+    // (each literal printed as a marker that is itself, then the marker's quotes made the literal as the front reads it)
+    let mut out = marked.to_string();
+    for (i, value) in literals.0.iter().enumerate() {
+        out = out.replace(&format!("'{MARK}{i}{MARK}'"), &format!("'{}'", value.replace('\'', "''")));
+    }
+    out
+}
+
+/// The control characters around a marker's number, which `print` puts in a literal's place: SQL text never has one, so a
+/// marker is never a string a user wrote.
+const MARK: char = '\u{1}';
+
+/// Whether a string's `''` or `\'` sqlparser would keep as they are (`print` writes such a literal its own way).
+fn kept_as_is(s: &str) -> bool { s.contains("''") || s.contains("\\'") }
+
+/// The literals `print` writes its own way: each one's value is put in its place as a marker (the literal's kind kept, so
+/// `N'…'` stays national), and the values kept in order, the marker's number their index.
+struct Literals(Vec<String>);
+
+impl ast::VisitorMut for Literals {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        let Expr::Value(v) = e else { return ControlFlow::Continue(()) };
+        let marker = format!("{MARK}{}{MARK}", self.0.len());
+        match std::mem::replace(&mut v.value, Value::Null) {
+            Value::SingleQuotedString(s) if kept_as_is(&s) => {
+                v.value = Value::SingleQuotedString(marker);
+                self.0.push(s);
+            }
+            Value::NationalStringLiteral(s) if kept_as_is(&s) => {
+                v.value = Value::NationalStringLiteral(marker);
+                self.0.push(s);
+            }
+            other => v.value = other,
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// A statement as SQL text (`sql`), and whether that text reads back to the same statement: false only when the text has a fix
+/// for the reader (a doubled minus, a macro's `()`). A string literal `print` writes its own way reads back as it was, so it is true.
 fn printed(s: &Statement) -> (String, bool) {
     // (sqlparser writes a macro with no parameters as `CREATE MACRO m AS …`, which it doesn't read back: its `()` kept)
     if let Statement::CreateMacro { args: None, .. } = s {
@@ -202,11 +276,11 @@ fn printed(s: &Statement) -> (String, bool) {
         ControlFlow::<()>::Continue(())
     });
     if !doubled {
-        return (s.to_string(), true);
+        return (print(s), true);
     }
     let mut s = s.clone();
     crate::parsed::signed(&mut s);
-    (s.to_string(), false)
+    (print(&s), false)
 }
 
 pub const PUBLIC: &str = "public";
@@ -1041,5 +1115,41 @@ mod tests {
             },
             _ => panic!("{text}"),
         }
+    }
+
+    #[test]
+    fn print_writes_held_literals_as_they_read_back() {
+        let written = r"SELECT 'a''''b' AS x, 'it\''s' AS y, N'p''''q' AS z, 'it''s' AS v, 'plain' AS w";
+        let stmt = one(written).unwrap();
+        let text = print(&stmt);
+        assert_eq!(text, written);
+        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        assert_eq!(back, vec![stmt.clone()]);
+        assert_eq!(sql(&stmt), written);
+    }
+
+    #[test]
+    fn print_of_a_tree_without_held_literals_is_its_to_string() {
+        let stmt = one("SELECT 'plain', a, 'it''s' FROM t WHERE b = 'x'").unwrap();
+        assert_eq!(print(&stmt), stmt.to_string());
+        assert_eq!(sql(&stmt), stmt.to_string());
+    }
+
+    #[test]
+    fn print_of_an_expr_and_a_query_writes_held_literals() {
+        let e = Parser::new(&GenericDialect {}).try_with_sql("'a''''b' || 'x'").unwrap().parse_expr().unwrap();
+        assert_eq!(print(&e), "'a''''b' || 'x'");
+        let Some(Statement::Query(q)) = one(r"SELECT 'it\''s' AS y") else { panic!("a query") };
+        assert_eq!(print(&*q), r"SELECT 'it\''s' AS y");
+    }
+
+    #[test]
+    fn a_stored_objects_print_read_back_and_printed_again_does_not_drift() {
+        let written = r"CREATE VIEW v AS SELECT 'a''''b' AS x, 'it\''s' AS y";
+        let first = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, written).unwrap());
+        let once = sql(&first[0]);
+        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &once).unwrap());
+        assert_eq!(sql(&back[0]), once);
+        assert_eq!(back, first);
     }
 }

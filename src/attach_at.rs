@@ -145,7 +145,7 @@ mod tests {
     fn attach_at_is_read_as_its_own_statement() -> Result<()> {
         use crate::{ddl::Ddl, write::Stmt};
         let sql = "ATTACH shop AS Nov1 AT (TIMESTAMP => '2026-11-01');";
-        assert!(matches!(crate::past_names::syntax(sql), std::borrow::Cow::Borrowed(_)), "no `pondra_at` made of it");
+        assert!(!crate::dialect::parse(sql).1.contains(&"past_names.at"), "no `pondra_at` made of it");
         match crate::ext::read_attach(sql)? {
             Stmt::Ddl(d) => assert!(matches!(&d[..], [Ddl::AttachAt { name, of, at, expr }] if (name.as_str(), of.as_str(), at.as_str(), expr.as_str()) == ("nov1", "shop", "timestamp", "'2026-11-01'"))),
             _ => panic!("ATTACH … AT"),

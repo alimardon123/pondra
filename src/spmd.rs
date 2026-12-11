@@ -20,7 +20,7 @@
 //! be split is decided operator by operator (`spread`): only what stays correct run this way runs
 //! this way, and anything else runs on one node.
 use crate::manifest::Manifest;
-use crate::query::{session_for, table_ref, Pruned};
+use crate::query::{session_parsed, table_ref, Pruned};
 use crate::node_state::NodeState;
 use crate::spill::{Fill, Spill};
 use crate::store::*;
@@ -126,6 +126,10 @@ pub struct Slice {
     /// (`shown`), as its fourth line.
     #[serde(default)]
     pub analyze: bool,
+    /// The statement's parse, for the parts its coordinator plans itself (`shared`). Never sent: a member parses the
+    /// text it is sent. None for a slice of another text (an INSERT's, a COPY's, an EXPLAIN ANALYZE's query).
+    #[serde(skip)]
+    pub tree: Option<crate::context::Parsed>,
 }
 
 impl Slice {
@@ -177,6 +181,11 @@ pub struct Shuffle {
     /// exchanges (`insert`, B1c). None: a query's.
     #[serde(default)]
     pub write: Option<Write>,
+    /// The job whose key ranges route its hash exchanges (step 11, J8): a row goes to the member that owns its key
+    /// (`place::Ranges` of the job over `nodes`), the same member every run while the members stay, and one share of the
+    /// keys moves when one joins or leaves. None: by the hash's modulo, a query's.
+    #[serde(default)]
+    pub placed: Option<String>,
 }
 
 /// A shuffled `INSERT`'s last step, as one member's part writes it (`Shuffle::write`): the table, and the row ids its rows
@@ -227,8 +236,8 @@ fn shuffle_of(key: &str) -> &str { key.split_once('~').map_or(key, |(id, _)| id)
 
 /// `query` by a shuffle: its rows, or None where no split of its plan is correct, or pays.
 #[allow(clippy::too_many_arguments)]
-async fn shuffled(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
-    match shuffle(lake, nodes, me, sql, analyze, tables, main, guard, None, None, scope).await? {
+async fn shuffled(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+    match shuffle(lake, nodes, me, sql, tree, analyze, tables, main, guard, None, None, scope).await? {
         Some(Out::Rows(rows)) => Ok(Some(rows)),
         Some(Out::Written(..)) => bail!("a query's shuffle wrote files"),
         None => Ok(refused("no split of its plan is correct, or pays")),
@@ -244,13 +253,15 @@ pub enum How {
     Sliced,      // every append table sliced (a small table on the kept side of an outer join)
 }
 
-/// Run `sql` across `nodes` (this node is `me`), or None if it should just run here. `analyze`: its EXPLAIN ANALYZE,
-/// answered as DataFusion's is, with what each member's part of each step ran (`explained`, step 11.2).
-pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, analyze: bool, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+/// Run `sql` across `nodes` (this node is `me`), or None if it should just run here. `tree`: its parse, for the parts
+/// planned here (`Slice::tree`). `analyze`: its EXPLAIN ANALYZE, answered as DataFusion's is, with what each member's
+/// part of each step ran (`explained`, step 11.2).
+#[allow(clippy::too_many_arguments)]
+pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, analyze: bool, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
     if over.live < 2 {
         return Ok(None);
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, force, scope).await? else { return Ok(None) };
+    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, tree, force, scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
         return Ok(refused("every other member runs another release"));
@@ -267,14 +278,14 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, a
     // a TPC-DS shuffle's start on one local node, before its own plan; on GCP's 2 cores, its first step began 82 to 182 ms
     // after its statement, 12-06)
     if crate::guard::shuffles(lake, sql) {
-        return shuffled(lake, nodes, me, sql, analyze, &tables, &main, guard, scope).await;
+        return shuffled(lake, nodes, me, sql, tree, analyze, &tables, &main, guard, scope).await;
     }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let parts = deal(lake, &meta, &main, nodes.len()).await?;
     let id = uuid::Uuid::new_v4().to_string(); // (the folder every node spills this query's results into)
     let learned = crate::learned::of(&tables); // (the facts this plan uses, sent to every node: `learned.rs`)
     let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, lake.visible());
-    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze };
+    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze, tree: tree.cloned() };
     let slices: Vec<Slice> = parts.into_iter().map(|p| slice(vec![p])).collect();
     let (ctx, plan) = timed("a gather's plan", me, plan(lake, &slices[mine], scope)).await?;
     // Gather when everything below the plan's first gather splits over the nodes as it is (each
@@ -285,7 +296,7 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, force: bool, a
     });
     let Some(cut) = cut else {
         crate::guard::took_shuffle(lake, sql);
-        return shuffled(lake, nodes, me, sql, analyze, &tables, &main, guard, scope).await;
+        return shuffled(lake, nodes, me, sql, tree, analyze, &tables, &main, guard, scope).await;
     };
     if let Some((link, read)) = guard {
         let moved = crate::guard::bytes_out(&cut.children()[0]).unwrap_or(3 * read) * (nodes.len() as u64 - 1) / nodes.len() as u64;
@@ -340,8 +351,8 @@ struct Main {
 /// them) nor a history view's (each version's `__end_at` is the next version's, in any file).
 fn sliceable(m: &TableMeta) -> bool { m.key.is_empty() && m.history.is_none() }
 
-async fn sliced(lake: &Lake, nodes: usize, sql: &str, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
-    let Some(tables) = read(lake, sql).await? else { return Ok(refused("not a single query")) };
+async fn sliced(lake: &Lake, nodes: usize, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
+    let Some(tables) = read(lake, sql, tree).await? else { return Ok(refused("not a single query")) };
     if tables.iter().any(|t| crate::ext::local(lake, t)) {
         return Ok(refused("it reads files on this machine"));
     }
@@ -371,7 +382,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     if over.live < 2 {
         return Ok(refused("one node"));
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, forced(), scope).await? else { return Ok(None) };
+    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, None, forced(), scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
         return Ok(refused("every other member runs another release"));
@@ -380,7 +391,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     let id = uuid::Uuid::new_v4().to_string();
     let learned = crate::learned::of(&tables); // (the facts this plan uses, sent to every node: `learned.rs`)
     let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, as_of.unwrap_or_else(|| lake.visible()));
-    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze: false };
+    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze: false, tree: None };
     let mut shares: Vec<(&str, Slice)> = nodes.iter().map(String::as_str).zip(deal(lake, &meta, &main, nodes.len()).await?.into_iter().map(|p| slice(vec![p]))).collect();
     let (_, plan) = plan(lake, &shares[mine].1, scope).await?;
     let mut exchanges = vec![];
@@ -511,7 +522,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
         return Ok(None);
     }
     let forced = forced();
-    let Some(Main { tables, main, .. }) = sliced(lake, over.live, sql, forced, scope).await? else { return Ok(None) };
+    let Some(Main { tables, main, .. }) = sliced(lake, over.live, sql, None, forced, scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
         return Ok(refused("every other member runs another release"));
@@ -523,7 +534,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
             None => return Ok(refused("a node's link can't be measured")),
         },
     };
-    match shuffle(lake, nodes, me, sql, false, &tables, &main, guard, Some((table, stamp)), as_of, scope).await? {
+    match shuffle(lake, nodes, me, sql, None, false, &tables, &main, guard, Some((table, stamp)), as_of, scope).await? {
         Some(Out::Written(w)) => Ok(Some(w)),
         Some(Out::Rows(_)) => bail!("an INSERT's shuffle answered rows"),
         None => Ok(None),
@@ -622,8 +633,8 @@ pub async fn reads(lake: &Lake, tables: &[String], scope: &crate::rights::Scope)
 }
 
 /// What `sql` reads, in bytes (0 if it isn't one query).
-pub async fn reads_sql(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<u64> {
-    match read(lake, sql).await? {
+pub async fn reads_sql(lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>, scope: &crate::rights::Scope) -> Result<u64> {
+    match read(lake, sql, tree).await? {
         Some(tables) => reads(lake, &tables, scope).await,
         None => Ok(0),
     }
@@ -872,7 +883,9 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
     // nodes when it does, so a database attached here that signs in on its own is read as where it was asked: `users::across`)
     let own = crate::auth::Principal::node().scope;
     let node = if scope.operator() { scope } else { &own };
-    let ctx = session_for(lake, &s.sql, "", None, node).await?;
+    // (the query is read once: from the parse handed down, or the text's own parse, made once here)
+    let parse = s.tree.clone().map(std::sync::OnceLock::from).unwrap_or_default();
+    let ctx = session_parsed(lake, &s.sql, &parse, node).await?;
     // The whole tables, log tails and changed rows (`{t}$deleted`) as the coordinator saw them:
     // this node must have seen the log that far.
     let mut hwm = lake.hwm.subscribe();
@@ -945,7 +958,8 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
         ctx.register_table(table_ref(&p.table), table)?;
     }
     crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, true, false).await?; // (over the shares)
-    let df = crate::engine::sql(&ctx, &s.sql).await?;
+    let df = crate::engine::sql_from(&ctx, &s.sql, parse.get(), &[]).await?;
+    crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a spread read's and a spread write's too, 12-10 audit M7)
     Ok((ctx, df))
 }
 
@@ -972,11 +986,11 @@ fn hashed(p: &Arc<dyn ExecutionPlan>) -> bool { p.name() == "RepartitionExec" &&
 /// with too few nodes left for that, the query runs here instead. With `write`, its members write its rows into that
 /// table's folder (`shuffled_insert`).
 #[allow(clippy::too_many_arguments)]
-async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut live: Vec<String> = nodes.to_vec();
     for _ in 0..3 {
         let mine = live.iter().position(|n| n == me).context("not a member")?;
-        let out = spread_once(lake, &live, mine, sql, analyze, tables, main, guard, write, as_of, scope).await;
+        let out = spread_once(lake, &live, mine, sql, tree, analyze, tables, main, guard, write, as_of, scope).await;
         let Err(e) = out else { return out };
         // (this node failing its own step, or too few nodes left: the query runs here instead)
         let Some(dead) = e.downcast_ref::<Dead>().map(|d| d.node).filter(|&d| live.len() > 2 && d != mine) else {
@@ -999,7 +1013,7 @@ async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, analyze: bo
 /// comes, as it would have.
 fn open_early_everywhere(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice]) {
     for (n, s) in nodes.iter().zip(slices).enumerate().filter(|&(i, _)| i != mine).map(|(_, p)| p) {
-        let (node, host, s) = (lake.node.clone(), n.clone(), s.clone());
+        let (node, host, s) = (lake.node.clone(), n.clone(), Slice { tree: None, ..s.clone() }); // (its tree is never sent: no task holds it)
         let _ = lake.node.tasks.aside(crate::auth::caller(), async move { tokio::time::timeout(OPENS_WITHIN, ask::<_, ()>(&node, &host, "shuffle/open", &s)).await });
     }
 }
@@ -1084,10 +1098,21 @@ impl Drop for Ends<'_> {
     }
 }
 
+/// Whether a shuffle's members open their parts early (`open_early_everywhere`), planned while its coordinator plans its own,
+/// not once their first step comes. Not for a write's, nor where the pieces go through the store or its steps run one after
+/// another; nor where the query has run both ways and stays on one node (`guard::settled`): its spread wouldn't pay
+/// (`Job::pays`), and the members' plans would be wasted. A spread that is `forced` (no guard: `/sql?spread=1`) runs whatever
+/// the guard learned, so it opens early too: without the word each member planned once its first step came, the
+/// coordinator's plan and theirs one after the other (TPC-DS q64, SF1, 3 local nodes, 12-10: 354 ms forced against 292 ms
+/// opened early).
+fn opens_early(lake: &Lake, sql: &str, forced: bool, write: bool) -> bool {
+    !write && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && (forced || crate::guard::settled(lake, sql) != Some(false))
+}
+
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
-async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<(crate::log::Reserved, &crate::log::To)>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut began = crate::clock::Instant::now(); // (the slices' and the plan's times, in the statement's trace)
     let ext = crate::ext::of(lake, tables, scope).await?;
     let learned = crate::learned::of(tables);
@@ -1126,8 +1151,8 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         let cut = |t: &String, meta: &TableMeta| how == How::Sliced || t == main || size(meta).1 >= broadcast_bytes() || scheme.as_ref().is_some_and(|s| s.columns.contains_key(t));
         let big: Vec<(String, TableMeta)> = appends.into_iter().filter(|(t, m)| cut(t, m)).collect();
         let id = uuid::Uuid::new_v4().to_string();
-        let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false, write: writes[me].clone() });
-        let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze }).collect();
+        let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false, write: writes[me].clone(), placed: None });
+        let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze, tree: tree.cloned() }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
                 Some(s) => crate::ranges::parts(lake, meta, t, s, nodes.len(), (meta.tiered, upto)).await?, // (every node reads the log tail through its range)
@@ -1140,10 +1165,9 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, anal
         let sliced: Vec<&str> = slices[mine].parts.iter().map(|p| p.table.as_str()).collect();
         let whole = whole(lake, tables, &sliced, scope).await?;
         slices.iter_mut().for_each(|s| s.whole = whole.clone());
-        // The members plan their parts while this node plans its own, not once their first step comes (`open_early`): a
-        // plan is on the way of every spread query, 20 to 120 ms of CPU for TPC-DS's at SF10 (local, 12-06). Not where its
-        // query has run both ways and stays here (`guard::settled`), nor for a write's, nor one stepped.
-        let early = write.is_none() && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && crate::guard::settled(lake, sql) != Some(false);
+        // The members plan their parts while this node plans its own (`opens_early`): a plan is on the way of every spread query,
+        // 20 to 120 ms of CPU for TPC-DS's at SF10 (local, 12-06).
+        let early = opens_early(lake, sql, guard.is_none(), write.is_some());
         let others = || nodes.iter().enumerate().filter(|&(i, _)| i != mine).map(|(_, n)| n);
         crate::history::span("the slices", &nodes[mine], began);
         if early {
@@ -2806,7 +2830,7 @@ fn whole_keys<'a>(ctx: &'a SessionContext, p: Arc<dyn ExecutionPlan>, done: &'a 
         let new = replace_children_if_necessary(p.clone(), kids)?;
         let new = match new.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>() {
             Some(j) => match whole_keys_offered(ctx, j).await? {
-                Some(probe) => new.clone().with_new_children(vec![j.left().clone(), probe])?,
+                Some(probe) => new.clone().replace_children(vec![j.left().clone(), probe], datafusion::physical_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::ChildrenPropertiesMode::Recompute))?,
                 None => new,
             },
             None => new,
@@ -3081,7 +3105,8 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
                 let types = exprs.iter().map(|e| e.data_type(&top.schema())).collect::<datafusion::error::Result<Vec<_>>>();
                 types.map(|t| (t, job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size))
             }).transpose()?;
-            let (made, summary) = scatter(&top, stage_ctx(&job.ctx), &job.id, &tag, exprs, sh.nodes.len(), parts, x.own.then_some(sh.me), summed, &job.node).await?;
+            let placed = sh.placed.as_deref().map(|of| Placed::of(of, &sh.nodes)).transpose()?;
+            let (made, summary) = scatter(&top, stage_ctx(&job.ctx), &job.id, &tag, exprs, sh.nodes.len(), parts, x.own.then_some(sh.me), summed, &job.node, placed.as_ref()).await?;
             keys = summary.map(|mut k| k.sent()).transpose()?.flatten();
             made
         }
@@ -3222,8 +3247,8 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
 /// put the row in (`hash % parts`), so a receiving node needs no second pass and the operators
 /// above it find each key where they expect it. The partitions run at once, each filling buckets
 /// of its own; they are joined at the end in partition order, so a bucket's rows are always in
-/// the same order.
-async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>, job: &str, tag: &str, exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, nodes: usize, parts: usize, only: Option<usize>, summed: Option<(Vec<datafusion::arrow::datatypes::DataType>, usize)>, here: &NodeState) -> Result<(Vec<Vec<Spill>>, Option<crate::join_filters::Keys>)> {
+/// the same order. A placed shuffle's (`Shuffle::placed`) node is its key's owner instead, its partition the same.
+async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::TaskContext>, job: &str, tag: &str, exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>, nodes: usize, parts: usize, only: Option<usize>, summed: Option<(Vec<datafusion::arrow::datatypes::DataType>, usize)>, here: &NodeState, placed: Option<&Placed>) -> Result<(Vec<Vec<Spill>>, Option<crate::join_filters::Keys>)> {
     use datafusion::physical_plan::repartition::BatchPartitioner;
     let (dir, n, metrics) = (crate::spill::dir(job, here)?, nodes * parts, &here.metrics);
     let runs = (0..plan.output_partitioning().partition_count()).map(|p| {
@@ -3231,18 +3256,26 @@ async fn scatter(plan: &Arc<dyn ExecutionPlan>, ctx: Arc<datafusion::execution::
         async move {
             let mut into = crate::spill::Buckets::new((0..n).map(|i| Spill::new(dir.clone(), format!("{tag}-{i}-p{p}"), metrics)).collect(), format!("shuffle buckets {tag}-p{p}"), ctx.memory_pool());
             let (mut keys, by) = (summed.map(|(types, cap)| crate::join_filters::Keys::new(&types, cap).map(|k| k.with_members(nodes))).transpose()?, exprs.clone());
-            let (mut split, mut rows) = (BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)?, plan.execute(p, ctx)?);
+            let (mut split, mut rows) = (placed.is_none().then(|| BatchPartitioner::try_new(Partitioning::Hash(exprs, n), Default::default(), p, 1)).transpose()?, plan.execute(p, ctx)?);
             while let Some(b) = futures::StreamExt::next(&mut rows).await {
                 let (mut wrote, b) = (Ok(()), b?);
-                if let Some(keys) = keys.as_mut() {
-                    keys.add(&by.iter().map(|e| e.evaluate(&b)?.into_array(b.num_rows())).collect::<datafusion::error::Result<Vec<_>>>()?)?;
+                let columns = (keys.is_some() || placed.is_some()).then(|| by.iter().map(|e| e.evaluate(&b)?.into_array(b.num_rows())).collect::<datafusion::error::Result<Vec<_>>>()).transpose()?;
+                if let (Some(keys), Some(columns)) = (keys.as_mut(), &columns) {
+                    keys.add(columns)?;
                 }
-                split.partition(b, |i, b| {
+                let mut put = |i: usize, b: RecordBatch| {
                     if only.is_none_or(|me| i / parts == me) && wrote.is_ok() {
                         wrote = into.push(i, b); // (after a refusal nothing more is written, and the refusal is kept as it was: its SQLSTATE too)
                     }
-                    Ok(())
-                })?;
+                };
+                match (split.as_mut(), placed, columns) {
+                    (Some(split), ..) => split.partition(b, |i, b| {
+                        put(i, b);
+                        Ok(())
+                    })?,
+                    (None, Some(placed), Some(columns)) => placed.buckets(&b, &columns, parts)?.into_iter().for_each(|(i, b)| put(i, b)),
+                    _ => unreachable!("a placed shuffle's keys are worked out"),
+                }
                 wrote?;
             }
             Ok::<_, anyhow::Error>((into.into_inner(), keys))
@@ -3282,6 +3315,33 @@ fn skew(buckets: &[Vec<Spill>], metrics: &crate::metrics::Metrics) {
     let (Some(&worst), true) = (sizes.iter().max(), total > 0) else { return };
     let ratio = worst as f64 * sizes.len() as f64 / total as f64;
     metrics.skew.fetch_max((ratio * 100.0) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A placed shuffle's routing (`Shuffle::placed`): its job's key ranges over the shuffle's members, and where each of the
+/// ranges' members stands among them.
+struct Placed {
+    ranges: crate::place::Ranges,
+    at: Vec<usize>,
+    nodes: usize,
+}
+
+impl Placed {
+    fn of(job: &str, nodes: &[String]) -> Result<Placed> {
+        let ranges = crate::place::Ranges::of(job, nodes)?;
+        let at = ranges.members().iter().map(|m| nodes.iter().position(|n| n == m).expect("one of the nodes")).collect();
+        Ok(Placed { ranges, at, nodes: nodes.len() })
+    }
+
+    /// `b`'s rows by bucket, `keys` its key columns: bucket `node × parts + partition`, as `scatter` numbers them, the node
+    /// the key's owner and the partition the key's hash modulo `parts`, where DataFusion's own repartition puts it.
+    fn buckets(&self, b: &RecordBatch, keys: &[datafusion::arrow::array::ArrayRef], parts: usize) -> Result<Vec<(usize, RecordBatch)>> {
+        let mut rows: Vec<Vec<u32>> = vec![vec![]; self.nodes * parts];
+        for (row, h) in crate::place::hashes(keys)?.into_iter().enumerate() {
+            rows[self.at[self.ranges.owner_of(h) as usize] * parts + (h % parts as u64) as usize].push(row as u32);
+        }
+        let take = |r: Vec<u32>| datafusion::arrow::compute::take_record_batch(b, &datafusion::arrow::array::UInt32Array::from(r));
+        rows.into_iter().enumerate().filter(|(_, r)| !r.is_empty()).map(|(i, r)| Ok((i, take(r)?))).collect()
+    }
 }
 
 /// The shuffles right below `p` (not below another one).
@@ -3374,9 +3434,14 @@ impl ExecutionPlan for ExchangeExec {
 // ---------------------------------------------------------------- SQL
 
 /// The tables of this lake a single query reads, by their names in it, through the stored views
-/// it reads too (whose tables every node's share must stand for as well).
-async fn read(lake: &Lake, sql: &str) -> Result<Option<Vec<String>>> {
-    let Some(named) = tables(sql) else { return Ok(None) };
+/// it reads too (whose tables every node's share must stand for as well). The parse handed down
+/// (`tree`), when there is one, gives the query's own tables; its text is parsed only without it.
+async fn read(lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>) -> Result<Option<Vec<String>>> {
+    let named = match tree.and_then(|p| (**p).as_ref().ok()) {
+        Some(stmts) => tables_of(stmts),
+        None => tables(sql),
+    };
+    let Some(named) = named else { return Ok(None) };
     let mut out = vec![];
     for (_, v) in crate::query::stored_views(lake, sql, false, &crate::auth::Principal::node().scope).await? { // (the node's own, as `shared`: names, never rows)
         out.extend(tables(&v).unwrap_or_default());
@@ -3389,10 +3454,16 @@ async fn read(lake: &Lake, sql: &str) -> Result<Option<Vec<String>>> {
 /// each, CTE names left out. None for anything that isn't one query. Whether the query can be
 /// split is not decided here but from its plan (`spread`), operator by operator.
 pub fn tables(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
-    let [Statement::Query(_)] = &stmts[..] else { return None };
-    let tables = named(&stmts);
+    tables_of(&stmts)
+}
+
+/// `tables` of a parse: None unless it is one query.
+fn tables_of(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Option<Vec<String>> {
+    use datafusion::sql::sqlparser::ast::Statement;
+    let [Statement::Query(_)] = stmts else { return None };
+    let tables = named(stmts);
     (!tables.is_empty()).then_some(tables)
 }
 
@@ -3587,6 +3658,54 @@ impl ShareExec {
 mod tests {
     use super::*;
     use datafusion::prelude::SessionConfig;
+
+    /// A placed shuffle (`Shuffle::placed`, step 11 J8) sends each row to the member that owns its key in the job's key
+    /// ranges, whatever order its coordinator lists the members in, and into the partition there that DataFusion's own
+    /// repartition puts it in: what an unplaced one does by the hash's modulo, the operators above it find as they would.
+    #[tokio::test]
+    async fn a_placed_shuffle_sends_each_key_to_its_owner() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::repartition::BatchPartitioner;
+        let node = NodeState::unhosted();
+        let nodes: Vec<String> = ["c:1", "a:1", "b:1"].map(String::from).to_vec();
+        let rows = RecordBatch::try_from_iter([
+            ("k", Arc::new(Int64Array::from_iter((0..6000).map(|i| (i % 101 != 0).then_some(i)))) as ArrayRef),
+            ("s", Arc::new(StringArray::from_iter_values((0..6000).map(|i| format!("row {i}")))) as ArrayRef),
+        ])?;
+        let plan = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![rows.slice(0, 2500)], vec![rows.slice(2500, 3500)]], rows.schema(), None)?;
+        let keys: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> = vec![Arc::new(Column::new("k", 0))];
+        let job = format!("placed-{}", uuid::Uuid::new_v4().simple());
+        let (by_node, _) = scatter(&(plan as Arc<dyn ExecutionPlan>), SessionContext::new().task_ctx(), &job, "x0", keys.clone(), 3, 2, None, None, &node, Some(&Placed::of("v_orders", &nodes)?)).await?;
+        let ranges = crate::place::Ranges::of("v_orders", &nodes)?;
+        let read = |bucket: Spill| async move {
+            let mut frames = crate::spill::Frames::new(Box::pin(futures::StreamExt::map(bucket.framed(), |r| r.map(bytes::Bytes::from).map_err(anyhow::Error::from))));
+            let mut got = vec![];
+            while let Some(piece) = frames.next().await? {
+                got.extend(crate::log::decode(&piece)?);
+            }
+            Ok::<_, anyhow::Error>(got)
+        };
+        let mut seen = vec![0; 3];
+        for (at, buckets) in by_node.into_iter().enumerate() {
+            assert_eq!(buckets.len(), 2);
+            for (part, bucket) in buckets.into_iter().enumerate() {
+                for b in read(bucket).await? {
+                    let owners = ranges.owners(&b, &[0])?;
+                    assert!(owners.iter().all(|o| ranges.members()[*o as usize] == nodes[at]), "a row sent to {} that {:?} owns", nodes[at], owners);
+                    let mut there = BatchPartitioner::try_new(Partitioning::Hash(keys.clone(), 2), Default::default(), 0, 1)?;
+                    there.partition(b.clone(), |p, _| {
+                        assert_eq!(p, part, "a row in another partition than DataFusion's own repartition puts it in");
+                        Ok(())
+                    })?;
+                    seen[at] += b.num_rows();
+                }
+            }
+        }
+        assert_eq!(seen.iter().sum::<usize>(), 6000, "every row once: {seen:?}");
+        assert!(seen.iter().all(|n| (1500..2500).contains(n)), "each member about a third: {seen:?}");
+        Ok(())
+    }
 
     /// A spread write whose share failed, or whose shares wrote different columns, commits nothing: the files its other
     /// shares wrote are deleted, not left for the sweep a day later (12-02 audit L1). One that ends well keeps them all.
@@ -3830,7 +3949,7 @@ mod tests {
         let mut all = vec![];
         for p in parts {
             let p: Part = serde_json::from_str(&serde_json::to_string(&p)?)?; // (as a member gets it)
-            let s = Slice { sql: sql.clone(), parts: vec![p], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: 0, partitions: 2, ext: ext.clone(), learned: crate::learned::of(&tables), analyze: false };
+            let s = Slice { sql: sql.clone(), parts: vec![p], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: 0, partitions: 2, ext: ext.clone(), learned: crate::learned::of(&tables), analyze: false, tree: None };
             let (ctx, plan) = plan(&lake, &s, &scope).await?;
             let ids: Vec<i64> = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().expect("ids").values().to_vec()).collect();
             assert!(!ids.is_empty() && ids.len() < 10_000, "a part reads some of the file, not all: {}", ids.len());
@@ -3859,7 +3978,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let path = dir.join("f.parquet");
-        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_size(1000).build();
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
         let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), Some(props))?;
         w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
         w.close()?;
@@ -3907,8 +4026,8 @@ mod tests {
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
         let id = uuid::Uuid::new_v4().to_string();
-        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None };
-        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false };
+        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None, placed: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, tree: None };
         let job = Job::open(&lake, &slice(&sh), &scope).await?.context("a job")?;
         let n = job.exchanges.len();
         assert!(n >= 1, "a grouping shuffles once at least");
@@ -3917,6 +4036,89 @@ mod tests {
         assert!(apart(&e), "it says the members planned the query apart: {e:#}");
         let took = tokio::time::timeout(Duration::from_secs(5), pieces::kept_when(&job, n + 2, 0)).await.expect("a take of the step's pieces ends at once");
         assert!(took.is_err_and(|e| apart(&e)), "with the step's error");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A coordinator's own part of a spread query is planned from the statement's parse handed down with its slice
+    /// (`Slice::tree`): no lookup of the text, no parse of it, and a tree of another text is refused under the
+    /// checks. Sent to a member, the slice carries no tree, and it plans from its text.
+    #[tokio::test]
+    async fn a_coordinators_part_is_planned_from_the_parse_handed_down() -> Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let dir = std::env::temp_dir().join(format!("pondra-handed-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let path = "data/t/a.parquet";
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, schema.clone(), None)?;
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..1000))])?)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
+        let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
+        let scope = crate::rights::Scope::everything();
+        let sql = "SELECT count(*) AS n FROM t";
+        let slice = |tree: Option<crate::context::Parsed>| Slice { sql: sql.into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, tree };
+        // (the count a slice's plan gives, planned here)
+        async fn count(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<i64> {
+            let (ctx, plan) = plan(lake, s, scope).await?;
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+            Ok(batches[0].column(0).as_any().downcast_ref::<Int64Array>().expect("a count").value(0))
+        }
+        // 1. The text's own parse handed down: planned from it, the text never parsed or looked up here.
+        let own = Arc::new(crate::parsed::generic(sql));
+        let n = crate::context::scope(async {
+            let n = count(&lake, &slice(Some(own.clone())), &scope).await?;
+            assert!(crate::parsed::already(sql).is_none(), "the text was parsed or looked up by its text, not handed down");
+            Ok::<_, anyhow::Error>(n)
+        })
+        .await?;
+        assert_eq!(n, 1000);
+        // 2. No tree: the text is parsed once, here, and its parse is left where it is looked up.
+        let n = crate::context::scope(async {
+            let n = count(&lake, &slice(None), &scope).await?;
+            assert!(crate::parsed::already(sql).is_some(), "the text was not parsed once, here");
+            Ok::<_, anyhow::Error>(n)
+        })
+        .await?;
+        assert_eq!(n, 1000);
+        // 3. Another query's tree: under the checks, refused; otherwise the plan comes from the tree.
+        let other = slice(Some(Arc::new(crate::parsed::generic("SELECT count(*) + 1 AS n FROM t"))));
+        match crate::parsed::checked() {
+            false => assert_eq!(crate::context::scope(count(&lake, &other, &scope)).await?, 1001, "the plan comes from the tree, not the text"),
+            true => {
+                let e = crate::context::scope(count(&lake, &other, &scope)).await.expect_err("a tree held to another text is refused");
+                assert!(format!("{e:#}").contains("one parse"), "{e:#}");
+            }
+        }
+        // 4. As a member gets it: no tree, planned from its text.
+        let sent: Slice = serde_json::from_str(&serde_json::to_string(&slice(Some(own.clone())))?)?;
+        assert!(sent.tree.is_none(), "a tree is never sent");
+        assert_eq!(crate::context::scope(count(&lake, &sent, &scope)).await?, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A query's tables are read from the parse handed down with it, its text not parsed; a parse that failed, or none,
+    /// falls back to the text.
+    #[tokio::test]
+    async fn a_querys_tables_are_read_from_the_parse_handed_down() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-read-{}", uuid::Uuid::new_v4().simple()));
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        let sql = "SELECT * FROM a";
+        crate::context::scope(async {
+            assert_eq!(read(&lake, sql, None).await?, Some(vec!["a".to_string()]));
+            let other = Arc::new(crate::parsed::generic("SELECT * FROM b JOIN c ON true"));
+            assert_eq!(read(&lake, sql, Some(&other)).await?, Some(vec!["b".to_string(), "c".to_string()]), "the tables came from the tree");
+            let failed = Arc::new(crate::parsed::generic("SELECT * FROM"));
+            assert!(failed.is_err(), "a text that doesn't parse");
+            assert_eq!(read(&lake, sql, Some(&failed)).await?, Some(vec!["a".to_string()]), "a parse that failed: the text");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+        let insert = crate::parsed::generic("INSERT INTO t SELECT * FROM u").expect("a parse");
+        assert_eq!(tables_of(&insert), None, "not one query");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -3939,8 +4141,8 @@ mod tests {
         crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
-        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: vec![], stands_in: false, write: None };
-        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false };
+        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: vec![], stands_in: false, write: None, placed: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, tree: None };
         let sh = shuffle(uuid::Uuid::new_v4().to_string());
         open_early(&lake, &slice(&sh), &scope).await?;
         let early = held(&lake, |h| h.jobs.get(&sh.key()).cloned())?.context("its job opened early")?;
@@ -3955,6 +4157,26 @@ mod tests {
         forget(&lake, &gone.id);
         assert!(open_early(&lake, &slice(&gone), &scope).await.is_err(), "a shuffle given up on says so");
         assert!(held(&lake, |h| h.jobs.get(&gone.key()).is_none())?, "and isn't opened");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A forced spread's members open their parts early even where the guard keeps its query on one node (`opens_early`); a
+    /// guarded one's don't there, and a write's never do.
+    #[tokio::test]
+    async fn a_forced_spread_opens_early_where_the_guard_keeps_its_query_on_one_node() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-early-forced-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        let sql = "SELECT count(*) FROM t";
+        assert!(opens_early(&lake, sql, false, false), "nothing learned yet: it opens early");
+        crate::guard::ran_here(&lake, sql, 0, std::time::Duration::from_millis(100));
+        crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(300));
+        crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(250));
+        assert_eq!(crate::guard::settled(&lake, sql), Some(false), "slower spread, twice: it stays on one node");
+        assert!(!opens_early(&lake, sql, false, false), "guarded: its spread wouldn't pay");
+        assert!(opens_early(&lake, sql, true, false), "forced: it spreads anyway, so it opens early");
+        assert!(!opens_early(&lake, sql, true, true), "a write's: never");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

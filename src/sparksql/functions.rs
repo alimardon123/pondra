@@ -89,7 +89,8 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkFromCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkSchemaOfCsv::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::csv::SparkCastText::new())); // (a cast to text: a nested value as Spark writes it, `csv::SparkCastText`)
-    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new())); // (`json`: Spark's JSON, as its functions of the text)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new(false))); // (`json`: Spark's JSON, as its functions of the text)
+    ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkFromJson::new(true))); // (and under the LAST_WIN map key policy)
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkToJson::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkSchemaOfJson::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::json::SparkJsonText::new())); // (a JSON value's text as Spark's writer gives it: `json_tuple`, `get_json_object`)
@@ -107,7 +108,6 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkFormatNumber::new()));
-    ctx.register_udaf(super::round::SparkMode::udaf());
     super::aes::SparkAes::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
     ctx.register_udf(ScalarUDF::new_from_impl(super::generate::SparkGenerate::new())); // (spark_generate: explode's and inline's rows, `generate.rs`)
     super::raise::SparkRaise::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
@@ -170,7 +170,7 @@ fn spark_of(ctx: &SessionContext) -> Spark {
     names.extend(["array_insert", "sequence", "months_between", "to_csv", "from_csv", "schema_of_csv"].into_iter().chain(super::dates::MAKE_TIMESTAMPS.map(|(n, ..)| n)).map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `arrays::SparkArrayInsert`, `SparkSequence`, `dates::SparkMonthsBetween`, `SparkMakeTimestamp`, `csv::SparkToCsv`, `SparkFromCsv`, `SparkSchemaOfCsv`)
     names.extend(["hash", "regexp_extract_all"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `hash::SparkHash`, `hash::RegexpExtractAll`)
     names.insert("window_time".into(), "spark_window_time".into()); // (and this: `timewindows::SparkWindowTime`; window and session_window are the turn's, `sparksql::time_windows`)
-    names.extend(["bround", "mode", "format_number"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `round::SparkMode`, `round::SparkFormatNumber`)
+    names.extend(["bround", "mode", "format_number"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `round::SparkBround`, `quantiles::Mode`, the core's, `round::SparkFormatNumber`)
     names.extend(["aes_encrypt", "aes_decrypt", "try_aes_decrypt"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `aes::SparkAes`)
     names.extend(["raise_error", "assert_true"].map(|n| (n.to_string(), format!("spark_{n}")))); // (and these: `raise::SparkRaise`)
     names.extend([("upper", "spark_upper"), ("ucase", "spark_upper"), ("lower", "spark_lower"), ("lcase", "spark_lower"), ("initcap", "spark_initcap")].map(|(n, s)| (n.to_string(), s.to_string()))); // (and these: `letter_case::originals`)
@@ -1179,7 +1179,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
     }
     fn accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::common::Result<Box<dyn datafusion::logical_expr::Accumulator>> {
         if args.expr_fields.first().is_some_and(|f| super::intervals::is_interval(f.data_type())) {
-            return Ok(Box::new(super::intervals::Gathered::new(super::intervals::Of::Mean)));
+            return Ok(Box::new(super::intervals::IntervalMean::default()));
         }
         match (args.expr_fields.first().and_then(|f| decimal128(f.data_type())), args.return_field.data_type()) {
             (Some((p, s)), DataType::Decimal128(rp, rs)) => Ok(Box::new(DecimalMean::new(p, s, (*rp, *rs)))),
@@ -1189,7 +1189,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for TryAvg {
     fn state_fields(&self, args: datafusion::logical_expr::function::StateFieldsArgs) -> datafusion::common::Result<Vec<FieldRef>> {
         use datafusion::arrow::datatypes::Field;
         if args.input_fields.first().is_some_and(|f| super::intervals::is_interval(f.data_type())) {
-            return Ok(super::intervals::gathered_fields(args.name, super::intervals::Of::Mean));
+            return Ok(super::intervals::mean_fields(args.name));
         }
         match args.input_fields.first().and_then(|f| decimal128(f.data_type())) {
             Some((_, s)) => Ok(vec![
@@ -1550,6 +1550,11 @@ mod tests {
             assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'), CASE WHEN 1 = 0 THEN map(2, 'b') END)", policy)?).await?, "NULL");
             assert_eq!(text_of(&ctx, &spark("SELECT map_concat(map(1, 'a'))", policy)?).await?, "{1: a}");
         }
+        // (from_json into a MAP: under EXCEPTION a key given twice makes the text a malformed record, NULL, as Spark's
+        // PERMISSIVE reader gives one; under LAST_WIN the key keeps its first place and its last value)
+        let json = r#"SELECT from_json('{"a":1,"b":2,"a":3}', 'MAP<STRING,INT>')"#;
+        assert_eq!(text_of(&ctx, &spark(json, "EXCEPTION")?).await?, "NULL");
+        assert_eq!(text_of(&ctx, &spark(json, "LAST_WIN")?).await?, "{a: 3, b: 2}");
         let refused = spark("SELECT 1", "FIRST_WIN").unwrap_err();
         assert_eq!(crate::codes::of(&refused), "22023", "{refused}");
         Ok(())
@@ -1899,5 +1904,25 @@ mod tests {
         ] {
             assert_eq!(text_of(&ctx, sql).await.unwrap(), want, "{sql}");
         }
+    }
+
+    /// The names a session has as functions (scalar, aggregate, window and table), lower-cased and sorted.
+    fn function_names(ctx: &datafusion::prelude::SessionContext) -> std::collections::BTreeSet<String> {
+        let state = ctx.state();
+        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys())
+            .chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
+    }
+
+    /// The names `add` registers beyond a plain session's are the spark set's, and `kept::SPARK_NAMES` is them: the lean build
+    /// refuses each by name (`kept::spark_function`), so the list must stay the spark set's own. A mismatch prints the new names
+    /// as a Rust array literal, to paste into kept.rs.
+    #[test]
+    fn spark_names_are_listed() {
+        use datafusion::prelude::SessionContext;
+        let plain = function_names(&SessionContext::new());
+        let added: Vec<String> = function_names(&super::add(SessionContext::new())).difference(&plain).cloned().collect();
+        let listed = crate::kept::SPARK_NAMES.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let literal = added.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        assert_eq!(added, listed, "kept::SPARK_NAMES is out of date; the spark set adds: &[{literal}]");
     }
 }

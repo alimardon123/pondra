@@ -256,10 +256,12 @@ impl Node {
         let serve_store = lives && here.settings.flag("PONDRA_SERVE_STORE"); // (read once, here: the checks, the cluster and the store's door all take this start's answer)
         crate::served::checked(&dir, start.reader, start.auth.admin_set(), serve_store)?; // (who may serve or open a store: `served.rs`)
         crate::origins::check()?; // (a page's origins that aren't origins stop the node here, before it joins or serves: `origins.rs`)
+        crate::set::node_language_refused()?; // (a lean build's node set to Spark SQL stops here, by name: 12-10 audit H4)
         let owner = start.auth.owner_key().map(str::to_string); // (what `ask` signs with)
         let store = store::counted(store::open_store(&dir, Some(&here.reaches))?.1, &here.metrics); // (its terms, marks and members' requests the node's: `Counted`)
         let tr = |what: &str| here.trace(what); // (timed from this start: `NodeState::trace`)
         let addr = advertise.unwrap_or_else(|| listen.clone()); // (how others reach it: its cluster name)
+        crate::tls::advertised(&addr); // (where a renewal of the certificate it shows must name too)
         if let Some(at) = dir.strip_prefix("pondra://") {
             // (a lake whose node is away, or not up yet: wait for it, as a follower waits for its leader; a guest waits 10 s at most)
             let at = at.trim_end_matches('/');
@@ -337,6 +339,9 @@ impl Node {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 here.life.restart("the lake has no catalog yet: its leader is still making it", &[])
             }
+            // (a lake read through its holder's door whose holder went away after it answered, as this node opened it: stopped,
+            // or starting again. The node waits for it again, as its start does, instead of ending: `wait_up`)
+            Err(e) if store::served(&dir) && crate::served_store::unreached(&e) => here.life.restart(&format!("its holder went away as the lake opened: {e:#}"), &[]),
             lake => lake?,
         };
         let _ = held.lake.set(lake.clone()); // (a stop from here on makes the lake durable first: `Held::stop`)

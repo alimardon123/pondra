@@ -338,6 +338,7 @@ struct Kept {
     altered: Vec<Altered>,   // the tables it altered, in the order of their first ALTER: its own until COMMIT
     renamed: Vec<Renamed>,   // the tables it renamed (RENAME TO), in order: under their new names to it until COMMIT
     indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT, written at once by `made_at_once`
+    fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>, // the writes whose column lineage is noted at COMMIT (`fed_at_commit`): ROLLBACK forgets them
 }
 
 impl Txn {
@@ -422,8 +423,8 @@ impl Alter {
         use crate::ddl::Change;
         let change = match self {
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
-            Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|_| Some(Default::default())),
-            Alter::Nullable { column } => return crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|_| Some(Default::default())),
+            Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|puts| Some((puts, vec![]))),
+            Alter::Nullable { column } => return crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|puts| Some((puts, vec![]))),
             Alter::Place { column, place } => return crate::ddl::column_placed(lake, name, m, column, place).await,
             Alter::Rename { to, .. } => Change::Rename(to.clone()),
             Alter::Drop { if_exists, .. } => Change::Drop { if_exists: *if_exists },
@@ -650,6 +651,25 @@ pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable)
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::SESSION.try_with(|s| s.as_ref().is_some_and(|n| held(&n.at, &n.name))).unwrap_or(false) }
 
+/// A write's column lineage, kept by the session's open transaction until its COMMIT notes it (`commit`), so a ROLLBACK
+/// (or one to a savepoint before it) notes nothing. Given back when no transaction keeps the write's rows (none open, or
+/// a statement run at once), for the caller to note now.
+pub fn fed_at_commit(w: crate::column_lineage::Write, scope: &crate::rights::Scope) -> Option<crate::column_lineage::Write> {
+    if once() {
+        return Some(w);
+    }
+    let mut w = Some(w);
+    with_txn(|t| t.kept.fed.push((w.take().expect("taken once"), scope.clone())));
+    w
+}
+
+/// What a committed transaction's writes' columns came from (`fed_at_commit`), noted now.
+async fn noted(app: &crate::app::App, fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>) {
+    for (w, scope) in fed {
+        Box::pin(crate::column_lineage::note(app, w, &scope)).await;
+    }
+}
+
 /// Does the session have a transaction in `at`'s book (open, or ended)? Keeps its temporary tables.
 pub fn held(at: &crate::temp::Sessions, session: &str) -> bool { at.book.lock().unwrap().txns.contains_key(session) }
 
@@ -809,9 +829,212 @@ async fn held_rows(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatc
     let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(|c| format!("t.{}", q(c))).collect::<Vec<_>>().join(", ");
     let on = meta.key.iter().map(|k| format!("t.{0} = n.{0}", q(k))).collect::<Vec<_>>().join(" AND ");
     let sql = format!("SELECT {cols} FROM {} AS t JOIN {KEYS} AS n ON {on}", crate::write::sql_name(table));
-    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
+    let ctx = looked_up_in(lake, crate::constraints::every_row(lake, &sql, at).await?);
     ctx.register_batch(KEYS, keys.clone())?;
     Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
+}
+
+/// The session a keyed load's keys are looked up in (`held_rows`, `held_rows_in`): `every_row`'s, run as one partition while the
+/// node has other requests in flight (`Drain::in_flight`: the doors' requests, and appends under a table's lock, `leader_with`).
+/// The keys find few rows: split over the cores (a repartition, each aggregate twice, a task per partition), lookups of loads
+/// at once contended for them (4 loaders of a keyed view's table: 83.1k rows/s, so 95.2k), while a lookup alone still ends
+/// sooner split (one partition always: a lone loader 3% fewer rows/s).
+pub(crate) fn looked_up_in(lake: &Lake, ctx: datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext {
+    if lake.node.drain.in_flight() > 1 {
+        ctx.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
+    }
+    ctx
+}
+
+/// The rows `rows`' keys (each once; `meta` under SQL's names) find in `table` as of commit `at`, what a keyed load's rows replace,
+/// which the views that follow the table take back (`TableMeta::taken_back`, keyed views B3: a door's batch, `constraints::append`,
+/// and a transaction's COPY, `write_changes`). A point table's keys (`point_table`, `constraints::pointable`: up to `POINT_KEYS`)
+/// are read at once by `serve::found_many`, as of now; more, or another table, are one query (`by_query`). Both shaped as
+/// `current` shapes a row (`row_schema`), so `change::appends` meets one shape.
+pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    let (rows, _) = last_of_each(rows, key_texts(rows, &meta.key)?)?;
+    let keys = rows.project(&meta.key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
+    if !(point_table(table, meta) && crate::constraints::pointable(meta, keys.num_rows())) {
+        return by_query(lake, table, meta, &keys, at).await;
+    }
+    let target = row_schema(meta)?;
+    let stored = stored_as(lake, table);
+    let (rows, _) = crate::serve::found_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns(), &target).await?;
+    Ok(match rows.num_rows() > 0 {
+        true => vec![rows],
+        false => vec![],
+    })
+}
+
+/// The rows `keys` (the key's columns alone, in `meta.key` order, each key once) find in `table` as of commit `at`, by one query:
+/// the same answer as `replaced_by`'s point branch (`serve::found_many`), as of `at`. A one-column key's as a filter on the
+/// table (`held_rows_in`), else a join (`held_rows`); each row shaped as `row_schema` gives it.
+pub(crate) async fn by_query(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    let found = match meta.key.len() == 1 && keys.num_rows() <= IN_KEYS {
+        true => held_rows_in(lake, table, meta, keys, at).await?,
+        false => held_rows(lake, table, meta, keys, at).await?,
+    };
+    let target = row_schema(meta)?;
+    found.iter().map(|b| crate::query::conform(b, &target)).collect()
+}
+
+/// What a batch's keys found before its leader's lock (`found_before`): `replaced_by` as of commit `at`, with its table's entry
+/// then: the commit that wrote it (`TableMeta::at`), its `marks` and key. `replaced_since` brings it up to the lock's commit from
+/// the log alone.
+pub(crate) struct Found {
+    at: u64,
+    entry: u64,
+    marks: Option<String>,
+    key: Vec<String>,
+    rows: Vec<RecordBatch>,
+}
+
+/// The rows `rows`' keys find in `table` now, looked up before the leader's lock (`constraints::queue`, `leader`), while the
+/// batches ahead of it commit: the lock then reads only the log since (`replaced_since`), so a keyed table's loaders don't wait
+/// one after another on their lookups. None for a table no view takes rows back from (`TableMeta::taken_back`), and when the
+/// lookup fails: the lock's own lookup answers then.
+pub(crate) async fn found_before(lake: &Lake, table: &str, rows: &RecordBatch) -> Option<Found> {
+    if rows.num_rows() == 0 {
+        return None; // (before the table's entry is read)
+    }
+    found_in(lake, table, &*lake.cat.meta(&table_key(table)).await.ok()??, rows).await
+}
+
+/// `found_before`, by the table's entry its caller already read (`meta`: the log's, for a routed write, `constraints::queue`).
+/// An entry written since is no matter: the lock then looks the keys up again (`replaced_since`).
+pub(crate) async fn found_in(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch) -> Option<Found> {
+    if rows.num_rows() == 0 || !meta.taken_back || meta.key.is_empty() {
+        return None;
+    }
+    let meta = meta.logical_ref();
+    let at = lake.visible();
+    let found = replaced_by(lake, table, &meta, rows, at).await.ok()?;
+    Some(Found { at, entry: meta.at, marks: meta.marks.clone(), key: meta.key.clone(), rows: found })
+}
+
+/// `replaced_by` now (under the leader's lock), from what the keys found before it (`found`): those rows, with what the log
+/// committed since for the keys (each segment's rows as a read derives them, `row_stamps::derive`) taken over them as the table
+/// keeps a key's row (`change::kept_and_replaced`: the last, or by `order_by` the greatest, a delete marker none). Rows reach a
+/// table through the log alone without writing its entry: every other change writes it (a file commit, rows deleted by
+/// position, TRUNCATE, an ALTER, tiering, a restore or a table made again under the name). So the whole lookup again when
+/// nothing was found before or the entry was written since, and for a table whose rows a TTL ends (by the clock, with no
+/// commit) or whose columns were renamed (the log keeps stored names).
+pub(crate) async fn replaced_since(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, found: Option<Found>) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::compute::{concat_batches, filter_record_batch};
+    let now = lake.visible();
+    let Some(f) = found.filter(|f| f.entry == meta.at && f.marks == meta.marks && f.key == meta.key && meta.ttl.is_none() && !meta.mapped()) else {
+        return replaced_by(lake, table, meta, rows, now).await;
+    };
+    if f.at >= now {
+        return Ok(f.rows);
+    }
+    let target = row_schema(meta)?;
+    let marked: datafusion::arrow::datatypes::SchemaRef = Arc::new(Schema::new([target.fields().to_vec(), vec![Arc::new(datafusion::arrow::datatypes::Field::new("_deleted", DataType::Boolean, true))]].concat()));
+    let keys: HashSet<String> = key_texts(rows, &meta.key)?.into_iter().collect();
+    let stored = stored_as(lake, table);
+    let mut since = vec![];
+    for (n, seg) in lake.segments_after(f.at).await?.into_iter().filter(|(n, _)| *n <= now) {
+        let mut pos = 0;
+        for b in lake.segment_rows(n, &seg, stored.as_deref().unwrap_or(table)).await?.iter() {
+            let ours = BooleanArray::from(key_texts(b, &meta.key)?.iter().map(|k| Some(keys.contains(k))).collect::<Vec<_>>());
+            let b_ours = filter_record_batch(&crate::row_stamps::derive(b, n, pos, seg.ts_ms)?, &ours)?;
+            pos += b.num_rows() as u64;
+            if b_ours.num_rows() > 0 {
+                since.push(crate::query::conform(&b_ours, &marked)?);
+            }
+        }
+    }
+    if since.is_empty() {
+        return Ok(f.rows);
+    }
+    let since = concat_batches(&marked, &since)?;
+    let before = concat_batches(&target, &f.rows.iter().map(|b| crate::query::conform(b, &target)).collect::<Result<Vec<_>>>()?)?;
+    // (a key's row found before stands unless the log since has rows of the key: then the one the table keeps of them all)
+    let touched: HashSet<String> = key_texts(&since, &meta.key)?.into_iter().collect();
+    let hit = key_texts(&before, &meta.key)?.iter().map(|k| touched.contains(k)).collect::<Vec<_>>();
+    let pick = |want: bool| BooleanArray::from(hit.iter().map(|h| Some(*h == want)).collect::<Vec<_>>());
+    let (stands, over) = (filter_record_batch(&before, &pick(false))?, filter_record_batch(&before, &pick(true))?);
+    let (kept, back) = crate::change::kept_and_replaced(meta, &since, Some(&over))?;
+    let gone: HashSet<String> = back.as_ref().map(|b| key_texts(b, &meta.key)).transpose()?.unwrap_or_default().into_iter().collect();
+    let still = BooleanArray::from(key_texts(&over, &meta.key)?.iter().map(|k| Some(!gone.contains(k))).collect::<Vec<_>>());
+    Ok(vec![stands, filter_record_batch(&over, &still)?, crate::query::conform(&kept, &target)?].into_iter().filter(|b| b.num_rows() > 0).collect())
+}
+
+/// The most keys `replaced_by` reads as one `IN` filter: a list that long is still one hash set in the plan.
+const IN_KEYS: usize = 10_000;
+
+/// `held_rows` of a one-column key, as one filter on it (`KeysIn`), which the keyed table's fold takes to every scan
+/// (`query::newest_of`), so only the keys' rows are folded: a join folds the whole table first (1,000 keys of 100,000 rows:
+/// about 10 ms, where the join takes 30).
+async fn held_rows_in(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+    let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(q).collect::<Vec<_>>().join(", ");
+    let sql = format!("SELECT {cols} FROM {}", crate::write::sql_name(table));
+    let ctx = looked_up_in(lake, crate::constraints::every_row(lake, &sql, at).await?);
+    let read = crate::engine::sql(&ctx, &sql).await?;
+    let key = &meta.key[0];
+    // (the keys as the plan reads the column: `IN` cast its values so too)
+    let set = datafusion::arrow::compute::cast(keys.column(0), read.schema().field_with_unqualified_name(key)?.data_type())?;
+    Ok(read.filter(KeysIn::among(datafusion::prelude::ident(key), set)?)?.collect().await?)
+}
+
+/// The rows whose one-column key is one of a set of keys (`held_rows_in`): one value in a plan however many keys there are,
+/// where `key IN (…)` is an expression per key, which every rule walked, copied and hashed at each scan it reached (the fold of
+/// a keyed table is 2k - 1 scans: a keyed view's load of 1,000-row batches spent 70% of its CPU planning its lookups, 12-10).
+/// Checked as `IN` checks (DataFusion's hash set of the keys, `InListExpr`): NULL where `IN` gives NULL.
+#[derive(Debug)]
+struct KeysIn {
+    set: Arc<datafusion::physical_expr::expressions::InListExpr>, // (over `of`'s one column)
+    of: datafusion::arrow::datatypes::SchemaRef,
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl PartialEq for KeysIn {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.set, &other.set) }
+}
+
+impl Eq for KeysIn {}
+
+impl std::hash::Hash for KeysIn {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { std::ptr::hash(Arc::as_ptr(&self.set), h) }
+}
+
+impl KeysIn {
+    /// `key` among `set` (the key's values, of its type), with their range beside it, by which a scan prunes its files
+    /// (it prunes by an `IN` of 20 values at most).
+    fn among(key: datafusion::prelude::Expr, set: ArrayRef) -> Result<datafusion::prelude::Expr> {
+        use datafusion::logical_expr::{Accumulator, ScalarUDF, Signature, Volatility};
+        use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
+        let typ = set.data_type().clone();
+        let of = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new("k", typ.clone(), true)]));
+        let column = Arc::new(datafusion::physical_expr::expressions::Column::new("k", 0));
+        let set_of = datafusion::physical_expr::expressions::InListExpr::try_new_from_array(column, set.clone(), false, &of)?;
+        let among = ScalarUDF::new_from_impl(KeysIn { set: Arc::new(set_of), of, signature: Signature::any(1, Volatility::Immutable) }).call(vec![key.clone()]);
+        let bound = |a: &mut dyn Accumulator| a.update_batch(&[set.clone()]).and_then(|()| a.evaluate()).ok().filter(|v| !v.is_null());
+        let range = || Some((bound(&mut MinAccumulator::try_new(&typ).ok()?)?, bound(&mut MaxAccumulator::try_new(&typ).ok()?)?));
+        // (none for a type with no min, nor for floats: NaN sorts past every one)
+        Ok(match (!typ.is_floating()).then(range).flatten() {
+            Some((lo, hi)) => key.clone().gt_eq(datafusion::prelude::lit(lo)).and(key.lt_eq(datafusion::prelude::lit(hi))).and(among),
+            None => among,
+        })
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for KeysIn {
+    fn name(&self) -> &str { "pondra_keys_in" }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature { &self.signature }
+
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> { Ok(DataType::Boolean) }
+
+    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::physical_expr::PhysicalExpr;
+        let typ = self.of.field(0).data_type();
+        let a = args.args[0].to_array(args.number_rows)?;
+        // (another type: a NULL, as a join asks whether the filter keeps one, `is_restrict_null_predicate`)
+        let a = if a.data_type() == typ { a } else { datafusion::arrow::compute::cast(&a, typ)? };
+        self.set.evaluate(&RecordBatch::try_new(self.of.clone(), vec![a])?)
+    }
 }
 
 /// `rows` keeping each key's last row (`texts`: their keys' texts, `key_texts`), in the rows' order, with those rows' texts: what a
@@ -2048,6 +2271,8 @@ fn ddl_names(d: &crate::ddl::Ddl) -> Vec<String> {
         Ddl::Swap { name, with } => vec![name.clone(), with.clone()],
         Ddl::ReplaceTable { name, .. } => vec![name.clone()],
         Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => ddl_names(then),
+        Ddl::Staged { step: crate::ddl::Step::Make(then), .. } => ddl_names(then),
+        Ddl::Staged { name, .. } => vec![name.clone()],
         _ => vec![],
     }
 }
@@ -2438,20 +2663,23 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
         ensure!(lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?.is_none(), "{name} is a view's: change the table it follows");
     } else {
         refuse_change(lake, &name, &meta, stmt).await?;
-        crate::views::can_follow(lake, &name, false).await?;
+        crate::views::can_follow(lake, &name).await?;
         if let Some(v) = crate::views::filling(lake, &name).await? {
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows")));
         }
     }
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
+    // (where views kept from each change follow the table (`TableMeta::taken_back`), its change went to the leader (`write::changes_in`);
+    // one this node worked out before it saw them is routed there as it is queued (`log::routed`), or refused as stale, so the views
+    // are handed the rows it replaces either way)
     let ((old, new, _, _), found) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
     if stored.key_checked() && sets_key(&meta, stmt) {
         moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
     }
     if upsert {
         if old.iter().any(|b| b.num_rows() > 0) {
-            crate::views::can_follow(lake, &name, false).await?;
+            crate::views::can_follow(lake, &name).await?;
             if let Some(v) = crate::views::filling(lake, &name).await? {
                 return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {name}'s rows: change them once it is (in a moment)")));
             }
@@ -2470,7 +2698,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
         return Ok(if upsert { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) });
     };
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
+    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {
@@ -2513,7 +2741,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, t
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false };
+    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {
@@ -3164,6 +3392,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     }
     if t.kept.made.is_empty() && t.kept.dropped.is_empty() && t.kept.altered.is_empty() && t.kept.renamed.is_empty() && t.kept.indexes.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty() && c.found.is_empty()) {
         release_txn(&t); // (it only read)
+        noted(app, std::mem::take(&mut t.kept.fed)).await; // (a write of no rows: noted as one outside a transaction is)
         return Ok(("COMMIT", None, j!({})));
     }
     let local = app.seq.is_some(); // (this node leads: its rows go to `commit_here` as they are)
@@ -3204,6 +3433,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
         release_txn(&t);
     }
     let sent = sent?;
+    noted(app, std::mem::take(&mut t.kept.fed)).await;
     // (the tables its staged CREATE TABLEs made are named now: those it dropped since go as `t` does, `Staged`)
     for s in t.staged.iter_mut().filter(|s| t.kept.renamed.iter().any(|r| r.made && r.from == s.name)) {
         s.drop = None;
@@ -3531,11 +3761,15 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
             for b in lone.iter().filter(|b| b.num_rows() > 0) {
                 old.extend(held_rows(lake, name, &meta, b, lake.visible()).await?);
             }
+            // (views kept from each change follow it: the rows its COPY writes over, which they take back, B3)
+            for b in free.iter().filter(|b| meta.taken_back && b.num_rows() > 0) {
+                old.extend(replaced_by(lake, name, &meta, b, lake.visible()).await?);
+            }
         }
         let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)
         if old.iter().any(|b| b.num_rows() > 0) || joined {
             match old.iter().any(|b| b.num_rows() > 0) {
-                true => crate::views::can_follow(lake, name, append).await?,
+                true => crate::views::can_follow(lake, name).await?,
                 false => crate::views::can_follow_joined(lake, name).await?,
             }
             if let Some(v) = crate::views::filling(lake, name).await? {
@@ -4138,6 +4372,31 @@ mod tests {
 
     /// Two nodes in one process keep their transactions apart: a session of one name in a transaction at one node is in
     /// none at the other, and ending it at one leaves the other's.
+    /// A lookup's keys are one set in its plan (`KeysIn`), which keeps what `IN` keeps (a NULL among the keys or in the column
+    /// matches nothing), with their range beside it, by which a scan prunes its files: none for floats (NaN).
+    #[tokio::test]
+    async fn a_lookups_keys_are_one_set_that_keeps_what_in_keeps() -> Result<()> {
+        use datafusion::arrow::array::{Float64Array, StringArray};
+        use datafusion::prelude::{col, lit, SessionContext};
+        use datafusion::scalar::ScalarValue;
+        let ctx = SessionContext::new();
+        let shown = |b: Vec<RecordBatch>| datafusion::arrow::util::pretty::pretty_format_batches(&b).map(|t| t.to_string());
+        let ids = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![Some(1), Some(5), None, Some(9), Some(12), Some(4)])) as ArrayRef)])?;
+        let among = KeysIn::among(col("id"), Arc::new(Int64Array::from(vec![Some(9), None, Some(1), Some(4)])))?;
+        assert_eq!(among.to_string(), "id >= Int64(1) AND id <= Int64(9) AND pondra_keys_in(id)");
+        let listed = col("id").in_list(vec![lit(9i64), lit(ScalarValue::Int64(None)), lit(1i64), lit(4i64)], false);
+        let (kept, want) = (ctx.read_batch(ids.clone())?.filter(among)?.collect().await?, ctx.read_batch(ids)?.filter(listed)?.collect().await?);
+        assert_eq!(shown(kept)?, shown(want)?);
+        let names = RecordBatch::try_from_iter([("n", Arc::new(StringArray::from(vec!["b", "a", "c", "bb"])) as ArrayRef)])?;
+        let among = KeysIn::among(col("n"), Arc::new(StringArray::from(vec!["bb", "a"])))?;
+        assert_eq!(among.to_string(), "n >= Utf8(\"a\") AND n <= Utf8(\"bb\") AND pondra_keys_in(n)");
+        let listed = col("n").in_list(vec![lit("bb"), lit("a")], false);
+        assert_eq!(shown(ctx.read_batch(names.clone())?.filter(among)?.collect().await?)?, shown(ctx.read_batch(names)?.filter(listed)?.collect().await?)?);
+        let floats = KeysIn::among(col("x"), Arc::new(Float64Array::from(vec![1.0, f64::NAN])))?;
+        assert_eq!(floats.to_string(), "pondra_keys_in(x)");
+        Ok(())
+    }
+
     #[test]
     fn two_nodes_keep_their_transactions_apart() {
         let (a, b) = (std::sync::Arc::new(crate::temp::Sessions::default()), std::sync::Arc::new(crate::temp::Sessions::default()));

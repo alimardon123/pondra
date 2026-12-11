@@ -17,7 +17,8 @@ checked against DuckDB's over the same events, and Flink's streams against DuckD
 Feldera keeps a window's answer current as rows come instead of emitting it once closed, so its
 answers are DuckDB's over every row, the closing ones too. Each engine's own processes are metered:
 `cpu_s` (CPU-seconds) and `peak_rss_mb` (Pondra's node, Flink's JVM and driver, Feldera's pipeline by
-its own stats), the loading client never. Events are made before any clock into a temporary folder
+its own stats), the loading client never; with `--alone`, `alone_peak_pool_mb` is each Pondra query's views' most
+held at once by their runs' operators, from `pondra.runs` (`peak_memory`). Events are made before any clock into a temporary folder
 and read from there (100M events are about 15 GB).
 
 Three of Flink's queries are left out, each for a reason other than SQL: q6 (Flink doesn't run
@@ -555,11 +556,12 @@ def drop_all(lead, auth, names):
             print(f"nexmark: {stmt}: {e}", file=sys.stderr)
 
 
-def pondra(n, names, port=8290, nodes=None):
+def pondra(n, names, port=8290, nodes=None, peaks=False):
     """One Pondra node on a temporary lake, or, with `nodes` (`--pondra-nodes`: a running cluster's HTTP addresses), that cluster:
     DDL and the reads to its leader, the appends dealt round-robin over all its nodes, each node its own producer per stream
     (`nexmark-{s}-{run}-{i}`, `run` a random tag) and seq counter, so exactly-once seqs never collide (a follower takes an append and sends its flush to
-    the leader, which sequences it per producer: src/server.rs `append`, src/log.rs)."""
+    the leader, which sequences it per producer: src/server.rs `append`, src/log.rs). `peaks`: each view's runs' peak too
+    (`run_peaks`), after the clock."""
     import harness
     arrow = {"content-type": "application/vnd.apache.arrow.stream"}
     asked, remote, run = list(names), nodes is not None, os.urandom(4).hex()  # (run: a cluster's producers are this run's own, see below)
@@ -608,6 +610,8 @@ def pondra(n, names, port=8290, nodes=None):
             send(s, encode(t.select([c for c, _, _ in columns(s, Dialect(False))]), "arrow"))
         done, got = settle(names, lambda x: q(f"SELECT {QUERIES[x]['fp']} FROM {QUERIES[x]['read']}")[0], want, t0, sent)
         out = result("pondra", n, t0, sent, done, got, want, refused)
+        if peaks:
+            out["peak_pool_mb"] = run_peaks(q)
         if remote:
             out["nodes"] = len(nodes)
         else:
@@ -619,6 +623,15 @@ def pondra(n, names, port=8290, nodes=None):
         else:
             node.kill()
             shutil.rmtree(lake, ignore_errors=True)
+
+
+def run_peaks(q):
+    """The most each view's runs held at once in the node's query memory, in MB: `pondra.runs`' `peak_memory` (J9), what its
+    operators reserved, beside the process's RSS. A job's ok runs of a minute are one row, written a second after the minute
+    ends, so this waits for the minute the last run ended in to pass."""
+    time.sleep(60 - time.time() % 60 + 3)
+    rows = q("SELECT routine, max(peak_memory) AS peak FROM pondra.runs WHERE peak_memory IS NOT NULL GROUP BY routine ORDER BY routine")
+    return {r["routine"]: round(r["peak"] / 2**20, 1) for r in rows}
 
 
 FELDERA_API = "http://127.0.0.1:8080"
@@ -756,7 +769,7 @@ if __name__ == "__main__":
     if a.check:
         print(json.dumps(check_streams(a.events)), flush=True)
         sys.exit(0)
-    run = {"pondra": lambda ns: pondra(a.events, ns, nodes=nodes),
+    run = {"pondra": lambda ns: pondra(a.events, ns, nodes=nodes, peaks=a.alone and len(ns) == 1),
            "feldera": lambda ns: feldera(a.events, ns, a.feldera_api, a.feldera_workers, a.feldera_storage),
            "feldera-own": lambda ns: feldera_own(a.events, ns, a.feldera_own, a.feldera_api, a.feldera_workers, a.feldera_storage),
            "flink": lambda ns: flink(a.events, ns, state=a.flink_state, remote=a.flink_remote, parallelism=a.flink_parallelism, alone=a.alone)}
@@ -775,5 +788,7 @@ if __name__ == "__main__":
             out["alone_s"] = {k: r["done_s"][k] for k, r in each.items() if k in r["done_s"]}
             out["alone_cpu_s"] = {k: r.get("cpu_s") for k, r in each.items()}
             out["alone_peak_mb"] = {k: r.get("peak_rss_mb") for k, r in each.items()}
+            if e == "pondra":  # (and what its views' runs held at once, their operators' reservations: `run_peaks`)
+                out["alone_peak_pool_mb"] = {k: r.get("peak_pool_mb") for k, r in each.items()}
             out["wrong"].update({f"{k} alone": r.get("error") or r["wrong"].get(k) or r["refused"].get(k) for k, r in each.items() if k not in r["done_s"]})
         print(json.dumps(out), flush=True)

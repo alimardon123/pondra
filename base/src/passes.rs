@@ -69,7 +69,9 @@ pub enum Hook {
 pub struct Pass {
     pub name: &'static str,
     pub order: u16,
-    /// Lower-case words, each a trigger where it stands whole: no ASCII letter, digit or `_` just before or after it.
+    /// Lower-case words, each a trigger where it stands whole: no ASCII letter, digit or `_` just before or after it. One
+    /// written `^from` triggers only where a query may begin: first in the text or after `;`, `(` or the word AS, with
+    /// whitespace between (and anywhere in a text with a comment, which may stand between).
     pub words: Vec<&'static str>,
     /// Marks, each a trigger anywhere (case aside): pieces in a row, with any whitespace (or none) between two pieces,
     /// as `&[")", "."]` is `)` then `.` (`) .x`). One piece is a plain run: `&["::"]`.
@@ -103,7 +105,7 @@ impl Passes {
     /// Adds a pass. Two passes of one phase can't share an order, nor two passes a name: an extension's pass never lands
     /// in a place no one chose.
     pub fn add(&mut self, pass: Pass) {
-        assert!(pass.words.iter().all(|w| !w.is_empty() && *w == w.to_ascii_lowercase()), "pass {}: a trigger word is lower-case", pass.name);
+        assert!(pass.words.iter().all(|w| !w.trim_start_matches('^').is_empty() && *w == w.to_ascii_lowercase()), "pass {}: a trigger word is lower-case", pass.name);
         assert!(pass.marks.iter().all(|m| !m.is_empty() && m.iter().all(|p| !p.is_empty())), "pass {}: a mark has pieces", pass.name);
         assert!(!pass.words.is_empty() || !pass.marks.is_empty(), "pass {}: it has a trigger", pass.name);
         assert!(self.all.iter().all(|p| p.name != pass.name), "two passes are named {}", pass.name);
@@ -235,7 +237,7 @@ impl Wants<'_> {
                     anyhow::ensure!(!f(self.sql), "{}", missed(p, self.sql));
                     false
                 }
-                (Run::Parse(_), true) => crate::parsed::generic(self.sql).is_err(),
+                (Run::Parse(_), true) => crate::parsed::refuses(self.sql),
                 _ => false,
             };
             if yes {
@@ -262,7 +264,7 @@ impl Wants<'_> {
                 return Ok(true);
             }
         }
-        if checked() && !wanted && crate::parsed::generic(self.sql).is_err() {
+        if checked() && !wanted && crate::parsed::refuses(self.sql) {
             self.passes.hooks_fired(self.sql, &crate::dialect::parse(self.sql).1)?; // (a hook that would read the text: its trigger fired)
         }
         Ok(wanted)
@@ -315,6 +317,8 @@ struct Matcher {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Word,
+    /// A word that begins a query (`^from`).
+    Start,
     Mark,
 }
 
@@ -333,7 +337,10 @@ impl Matcher {
         };
         for (i, p) in all.iter().enumerate() {
             for w in &p.words {
-                add(Kind::Word, w, &[], 1 << i);
+                match w.strip_prefix('^') {
+                    Some(w) => add(Kind::Start, w, &[], 1 << i),
+                    None => add(Kind::Word, w, &[], 1 << i),
+                }
             }
             for m in &p.marks {
                 add(Kind::Mark, m[0], &m[1..], 1 << i);
@@ -358,8 +365,10 @@ impl Matcher {
             if fired & bits == bits {
                 continue;
             }
+            let whole = !(m.start() > 0 && word(m.start() - 1)) && !word(m.end());
             let hit = match kind {
-                Kind::Word => !(m.start() > 0 && word(m.start() - 1)) && !word(m.end()),
+                Kind::Word => whole,
+                Kind::Start => whole && begins(sql, m.start()),
                 Kind::Mark => follows(sql, m.end(), rest),
             };
             if hit {
@@ -370,18 +379,47 @@ impl Matcher {
     }
 }
 
-/// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace before each (case aside): whitespace as
-/// the looks' `\s` reads it, U+00A0 too, so a trigger stays a superset of its look (11-08 audit L12).
-fn follows(sql: &str, mut at: usize, rest: &[&str]) -> bool {
-    for piece in rest {
-        let tail = sql.get(at..).unwrap_or("");
-        at += tail.len() - tail.trim_start().len();
-        if !sql.get(at..at + piece.len()).is_some_and(|s| s.eq_ignore_ascii_case(piece)) {
-            return false;
-        }
-        at += piece.len();
+/// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS,
+/// with whitespace between; anywhere in a text with a comment (`--`, `/*`), which may stand between, so a trigger stays a
+/// superset of where its hook reads.
+fn begins(sql: &str, at: usize) -> bool {
+    let before = sql.get(..at).unwrap_or("").trim_end();
+    let b = before.as_bytes();
+    let as_word = b.len() >= 2 && b[b.len() - 2..].eq_ignore_ascii_case(b"as") && !(b.len() > 2 && (b[b.len() - 3].is_ascii_alphanumeric() || b[b.len() - 3] == b'_'));
+    before.is_empty() || before.ends_with([';', '(']) || as_word || sql.contains("--") || sql.contains("/*")
+}
+
+/// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace or comment before each (case aside):
+/// whitespace as the looks' `\s` reads it, U+00A0 too, so a trigger stays a superset of its look (11-08 audit L12); a
+/// comment as a statement hook reads past it (`dialect::Rest`), so `VERSION AS /* … */ OF 3` fires `as of`.
+fn follows(sql: &str, at: usize, rest: &[&str]) -> bool {
+    let Some((piece, more)) = rest.split_first() else { return true };
+    let tail = sql.get(at..).unwrap_or("");
+    let at = at + tail.len() - tail.trim_start().len();
+    let tail = &sql[at..];
+    if let Some(line) = tail.strip_prefix("--") {
+        return line.find('\n').is_some_and(|n| follows(sql, at + 3 + n, rest));
     }
-    true
+    if tail.starts_with("/*") {
+        return closed(tail).into_iter().flatten().any(|end| follows(sql, at + end, rest));
+    }
+    sql.get(at..at + piece.len()).is_some_and(|s| s.eq_ignore_ascii_case(piece)) && follows(sql, at + piece.len(), more)
+}
+
+/// Where a `/* … */` comment at the start of `c` ends, read flat (its first `*/`) and nested (Postgres's): a dialect
+/// reads it one way or the other.
+fn closed(c: &str) -> [Option<usize>; 2] {
+    let flat = c[2..].find("*/").map(|e| e + 4);
+    let (b, mut depth, mut i) = (c.as_bytes(), 0, 0);
+    while i + 1 < b.len() {
+        match &b[i..i + 2] {
+            b"/*" => (depth, i) = (depth + 1, i + 2),
+            b"*/" if depth == 1 => return [flat, Some(i + 2)],
+            b"*/" => (depth, i) = (depth - 1, i + 2),
+            _ => i += 1,
+        }
+    }
+    [flat, None]
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -407,7 +445,7 @@ pub mod tests {
 
     /// A word triggers where it stands whole, ASCII case aside, and `_` and digits are a word's: `my_pivot` and `pivot2`
     /// aren't `pivot`; anything not ASCII stands between words, so the trigger stays a superset of a look's `\b`. A mark
-    /// triggers anywhere, its pieces with any whitespace between them, Unicode's too.
+    /// triggers anywhere, its pieces with any whitespace or comment between them, Unicode's too.
     #[test]
     fn a_trigger_is_a_whole_word_or_a_mark() {
         let mut s = Passes::default();
@@ -423,10 +461,30 @@ pub mod tests {
         assert_eq!(fired("SELECT (x)\n\t. a"), [1]);
         assert_eq!(fired("SELECT (x)\u{A0}.a, (y)\u{2003}. b"), [1], "whitespace as `\\s` reads it: U+00A0 too (11-08 audit L12)");
         assert_eq!(fired("SELECT (x) , .5"), Vec::<usize>::new());
+        assert_eq!(fired("SELECT (x) /* a */ -- b\n .a"), [1], "a comment between a mark's pieces, as a hook reads past it");
+        assert_eq!(fired("SELECT (y)/* /* c */ */.b"), [1], "a nested one, read nested");
+        assert_eq!(fired("SELECT (y)/* /* c */.b"), [1], "or flat");
+        assert_eq!(fired("SELECT (x) /* a .b"), Vec::<usize>::new(), "an open comment");
+        assert_eq!(fired("SELECT (x) -- .a"), Vec::<usize>::new(), "a line comment to the end");
         assert_eq!(fired("SELECT x::INT"), [1]);
         assert_eq!(fired("SELECT \u{17F}ample"), [0, 1, 2], "Unicode's case folding: every pass");
         assert_eq!(fired("SELECT TOP 1 x"), [2]);
         assert_eq!(s.fired("SELECT 1"), Fired(0));
+    }
+
+    /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(` or AS; anywhere once the
+    /// text has a comment, which may stand between.
+    #[test]
+    fn a_start_word_triggers_where_a_query_begins() {
+        let mut s = Passes::default();
+        s.add(pass("a.first", Phase::Wants, 1, &["^from"], &[]));
+        let fired = |sql: &str| s.fired(sql).has(0);
+        for sql in ["FROM t WHERE x > 1", "  from t", "SELECT 1; FROM t", "SELECT * FROM (FROM t GROUP BY g) s", "CREATE VIEW v AS\n FROM t", "WITH c AS (FROM t) FROM c", "SELECT 1 -- x\nFROM t"] {
+            assert!(fired(sql), "{sql}");
+        }
+        for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage"] {
+            assert!(!fired(sql), "{sql}");
+        }
     }
 
     /// Two passes of one phase can't share an order, so no extension's pass lands where no one put it.

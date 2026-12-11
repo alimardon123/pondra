@@ -148,8 +148,8 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
         let stored = column_of(table, &m, column)?;
         return set_not_null(lake, table, column, &stored, m).await;
     }
-    changed(lake, table, &mut m, column, change).await?;
-    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
+    let with = changed(lake, table, &mut m, column, change).await?;
+    lake.cat.commit(std::iter::once((key, crate::store::json(&m))).chain(with).collect(), &[]).await?;
     Ok(json!({"table": table, "column": column}))
 }
 
@@ -162,7 +162,8 @@ fn column_of(table: &str, m: &TableMeta, column: &str) -> Result<String> {
 
 /// `alter`'s SET DEFAULT, DROP DEFAULT or DROP NOT NULL, made to table `table`'s entry `m` and written by the caller: `alter`
 /// at once, or a transaction's commit (step 10, T3: `txn::kept_ddl` keeps it, the leader makes it again in `write_changes`).
-pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, change: Change) -> Result<()> {
+/// Returns what goes in that commit with it: a DROP NOT NULL's views that sum what may now be NULL (`views::sums_nullable`).
+pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, change: Change) -> Result<Vec<(String, Vec<u8>)>> {
     let stored = column_of(table, m, column)?;
     match change {
         Change::Default(None) => {
@@ -177,10 +178,11 @@ pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, 
         Change::NotNull(false) => {
             ensure!(!m.key.contains(&stored), "{column} is {table}'s key: a key is never NULL");
             m.set_not_null(&stored, false);
+            return crate::views::sums_nullable(lake, table).await;
         }
         _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs), and SET NOT NULL to `alter`"),
     }
-    Ok(())
+    Ok(vec![])
 }
 
 /// SET NOT NULL, as `constraints.rs` adds an enforced UNIQUE: the column is NOT NULL from now on,

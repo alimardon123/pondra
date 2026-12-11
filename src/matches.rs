@@ -47,10 +47,10 @@ fn held_of(name: &str) -> String { format!("{name}$held") }
 
 fn resume_of(name: &str) -> String { format!("{name}$resume") }
 
-/// The producers a matches view's rows and progress are written under (what goes when it is dropped or detached): its
-/// matches, its held rows, its resume rows and its late rows. (The state tables are keyed: their deletes are rows of theirs.)
-pub fn producers(name: &str) -> Vec<String> {
-    ["", "$held", "$resume", "$late"].iter().map(|p| format!("match:{name}{p}")).collect()
+/// The producers a matches view's rows and progress are written under by its id (`views::job_id`; what goes when it is dropped or
+/// detached): its matches, its held rows, its resume rows and its late rows. (The state tables are keyed: their deletes are rows of theirs.)
+pub fn producers(job: &str) -> Vec<String> {
+    ["", "$held", "$resume", "$late"].iter().map(|p| format!("match:{job}{p}")).collect()
 }
 
 /// The state tables a matches view keeps besides its own: its held rows and its resume rows.
@@ -113,6 +113,8 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
     };
     let resume_meta = { let mut entry = TableMeta::with_columns(resume_cols); entry.key = resume_key; entry.tiered = lake.visible(); entry.ids = true; entry };
     let view_meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
+    let made_id = uuid::Uuid::new_v4().to_string();
+    let id = crate::views::new_id(lake, &made_id).await?;
     let view = View {
         source: source.clone(),
         sql: sql.into(),
@@ -126,7 +128,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         written: Some(written),
         rerun: None,
         matches: Some(Matches {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: made_id,
             time: open.time.clone(),
             lateness_secs: o.lateness_secs,
             idle_secs: o.idle_secs,
@@ -140,6 +142,8 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         authored: None,
         looks_up: vec![],
         defined: None,
+        id,
+        how: vec![],
     };
     let mut puts = vec![
         (table_key(name), json(&view_meta)),
@@ -304,11 +308,23 @@ fn most_rows() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_RUN_ROWS").max(1)
 fn most_held() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_HELD_ROWS").max(1) }
 
 /// One run of a matches view (leader only, `views::emit_all`): steps of about `most_rows()` new rows each, back to back
-/// for `STEPS_FOR` while a step has more to do.
-pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<()> {
+/// for `STEPS_FOR` while a step has more to do. `Ran` when its steps committed (whether they did is the producers' marks':
+/// a step that finds nothing new commits nothing and leaves them as they were), else `Nothing`.
+pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<crate::runs::Did> {
+    let marks = || async move {
+        let mut marks = vec![];
+        for p in producers(crate::views::job_id(view, v)) {
+            marks.push(lake.cat.get::<u64>(&producer_key(&p)).await?);
+        }
+        anyhow::Ok(marks)
+    };
+    let before = marks().await?;
     let started = crate::clock::Instant::now(); // (a page's clock too: std's Instant has none there)
     while step(lake, _log, seq, lock, view, v, m).await? && started.elapsed() < STEPS_FOR {}
-    Ok(())
+    Ok(match marks().await? != before {
+        true => crate::runs::Did::Ran,
+        false => crate::runs::Did::Nothing,
+    })
 }
 
 /// One step of a run: the watermark's new span, cut to about `most_rows()` rows (`next_cut`), read at the snapshot; the keys it
@@ -316,7 +332,7 @@ pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock
 /// producer in one flush, under the lake's lock. A step that finds nothing new commits nothing. Returns whether a next step
 /// should follow at once: the time this one decided up to is short of the watermark.
 async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<bool> {
-    let producer = format!("match:{view}");
+    let producer = format!("match:{}", crate::views::job_id(view, v));
     let late_producer = format!("{producer}$late");
     let w0: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
     let Some(w) = crate::views::watermark(lake, &v.source, &m.time, m.lateness_secs, m.idle_secs).await? else { return Ok(false) };
@@ -488,7 +504,7 @@ async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &
             0 => RecordBatch::new_empty(crate::views::expected_table(lake).schema()?),
             n => crate::once::late_batch(view, &m.id, n)?,
         };
-        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] });
+        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false, for_table: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None });
     }
 
     // The commit, under the lake's lock: this view still the one this run is for.
@@ -710,11 +726,11 @@ fn nonempty(b: RecordBatch) -> Vec<RecordBatch> {
 /// part (its producer's seq must move with the flush, as `rerun` sends them).
 fn flush_parts(parts: Vec<Append>, table: &str, meta: &TableMeta, producer: &str, seq: u64, prev: u64) -> Result<Vec<Append>> {
     let mut parts = match parts.is_empty() {
-        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![] }],
+        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
         false => parts,
     };
     for a in &mut parts {
-        a.src = Src { producer: producer.to_string(), seq, prev: Some(prev), door: false };
+        a.src = Src { producer: producer.to_string(), seq, prev: Some(prev), door: false, for_table: None };
     }
     Ok(parts)
 }
@@ -908,7 +924,6 @@ fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::views::Refresh;
 
     /// A MATCH_RECOGNIZE view's texts as `matches::create` makes them: its written query ends with EMIT FINAL, which is put back
     /// after the edit, and its inner and outer queries are moved too.
@@ -920,7 +935,7 @@ mod tests {
         let sql = "SELECT * FROM src_t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES A.ts AS t ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)";
         let v = crate::views::View {
             source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None,
-            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None,
+            written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
             matches: Some(Matches { id: "m1".into(), time: "ts".into(), lateness_secs: 0, idle_secs: None, look: 0, part: vec!["k".into()], within: false, inner: "SELECT * FROM (SELECT * FROM src_t) AS __mr_open".into(), outer: Some("SELECT * FROM __matches".into()) }),
         };
         let r = v.tables_renamed(&edit, &name_of).expect("a MATCH_RECOGNIZE view's texts are moved");
@@ -954,10 +969,11 @@ mod tests {
                 e.to_string()
             }
         };
-        let e = refused(Options { refresh: Some(Refresh::ByKey), ..options() }, TICKER).await;
-        assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
+        let after = crate::rerun::Moves { cron: None, after: vec!["load".into()] };
+        let e = refused(Options { moves: after, ..options() }, TICKER).await;
+        assert!(e.contains("not on a schedule or after tasks"), "{e}");
         let e = refused(Options { lag_secs: Some(60), ..options() }, TICKER).await;
-        assert!(e.contains("not by key, run whole or on a schedule"), "{e}");
+        assert!(e.contains("not on a schedule or after tasks"), "{e}");
         let expect = crate::views::Expect { name: "p".into(), check: "price > 0".into(), on: crate::views::OnViolation::Keep, id: String::new() };
         let e = refused(Options { expect: vec![expect], ..options() }, TICKER).await;
         assert!(e.contains("put checks on a view of the rows before it"), "{e}");
@@ -1086,7 +1102,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("pondra-matches-{}", uuid::Uuid::new_v4()));
             let lake = lake_with_ticks(&dir).await?;
             create(&lake, "dips", TICKER, options(), &crate::auth::Principal::node().scope).await?;
-            let not = crate::views::cannot_follow(&lake, "ticks", false).await?;
+            let not = crate::views::cannot_follow(&lake, "ticks").await?;
             assert!(not.iter().any(|w| w.contains("emits windows, sessions or matches once")), "{not:?}");
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);

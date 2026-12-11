@@ -71,9 +71,9 @@ export function dataProfile(r) {
   const times = r.columns.map(c => /^Timestamp/.test(c.type || '')), paged = r.total > r.rows.length;
   const boxes = r.columns.map((c, k) => {
     const s = summarize(r.rows.map(row => times[k] && row[k] != null ? String(row[k]).replace(/^(\d{4}-\d\d-\d\d)T/, '$1 ') : row[k]), c.type), [nums, graph] = statView(s);
-    return h('div', { class: 'dp-row', 'data-col': c.name }, h('div', { class: 'dp-c' }, typeMark(c.type), h('span', { class: 'nm', title: c.name }, c.name), h('span', { class: 'ty' }, sqlType(c.type))), h('div', { class: 'ps' }, nums, graph || h('div')));
+    return h('div', { class: 'dp-row', 'data-col': c.name }, h('div', { class: 'dp-c' }, typeMark(c), h('span', { class: 'nm', title: c.name }, c.name), h('span', { class: 'ty' }, sqlType(c))), h('div', { class: 'ps' }, nums, graph || h('div')));
   });
-  const all = r.sql ? h('button', { class: 'btn small', title: 'Every row of the answer, counted on the node (its statement runs again)', onclick: () => { note.textContent = `Of all ${count(r.total)} rows`; profile(`(\n${r.sql.replace(/[\s;]+$/, '')}\n) AS q`, r.columns.map(c => ({ n: c.name, d: c.type })), boxes, all, r.params); } }, icon('play'), 'Profile every row') : null;
+  const all = r.sql ? h('button', { class: 'btn small', title: 'Every row of the answer, counted on the node (its statement runs again)', onclick: () => { note.textContent = `Of all ${count(r.total)} rows`; profile(`(\n${r.sql.replace(/[\s;]+$/, '')}\n) AS q`, r.columns.map(c => ({ n: c.name, d: sqlType(c) })), boxes, all, r.params); } }, icon('play'), 'Profile every row') : null;
   const note = h('span', { class: 'muted' }, `Of the ${count(r.rows.length)} row${r.rows.length === 1 ? '' : 's'} ${paged ? 'on this page' : 'here'}`);
   return h('div', { class: 'dprof' }, h('div', { class: 'cbar' }, note, h('span', { class: 'grow' }), paged ? all : null), ...boxes);
 }
@@ -144,7 +144,7 @@ export function resultDetail(p) {
   const out = [head('chart', cell?.count ? `Answer [${cell.count}]` : 'Answer', `${count(r.rows.length)} row${r.rows.length === 1 ? '' : 's'}${r.total > r.rows.length ? ` of ${count(r.total)} (the ones here)` : ''} · ${r.columns.length} column${r.columns.length === 1 ? '' : 's'}`), h('div', { class: 'dsect' }, 'Columns')];
   r.columns.forEach((c, k) => {
     const s = summarize(r.rows.map(row => times[k] && row[k] != null ? String(row[k]).replace(/^(\d{4}-\d\d-\d\d)T/, '$1 ') : row[k]), c.type);
-    const box = h('div', { class: 'pc' + (k === i ? ' on' : ''), 'data-col': c.name }, h('div', { class: 'line1' }, typeMark(c.type), h('span', { class: 'nm' }, c.name), h('span', { class: 'ty' }, sqlType(c.type))), h('div', { class: 'ps' }, ...statView(s)));
+    const box = h('div', { class: 'pc' + (k === i ? ' on' : ''), 'data-col': c.name }, h('div', { class: 'line1' }, typeMark(c), h('span', { class: 'nm' }, c.name), h('span', { class: 'ty' }, sqlType(c))), h('div', { class: 'ps' }, ...statView(s)));
     out.push(box);
     if (k === i) requestAnimationFrame(() => box.scrollIntoView({ block: 'nearest' }));
   });

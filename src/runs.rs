@@ -1,10 +1,16 @@
 //! What procedures did, and what runs on a schedule (ADR-027).
 //!
-//! - **The run log** (`pondra.runs`): a row per procedure call — its routine, caller, node, job,
-//!   arguments, start and end, status, notices and error — in a keyed table of the lake's own
+//! - **The run log** (`pondra.runs`): a row per run (a procedure call, a task's tick, a view's filling) — its routine,
+//!   caller, node, job, arguments, start and end, status, notices and error, and since step 11 its kind (`call`, `task`,
+//!   `view.fill`), what started it, its try and the run of its graph it is part of (P6's room: step, place, why,
+//!   peak_memory) — in a keyed table of the lake's own
 //!   (`pondra$runs`, hidden), so every node's calls are there, and outlive the nodes. A call's row
 //!   is written as it starts (`running`) and again as it ends, by a writer on each node that sends
 //!   them in batches: a call never waits for its log. Rows go after `PONDRA_RUNS_DAYS` (30).
+//! - **A job kind's run** (a view kept by key, a stream join, an emission, a streaming task's shard) is a row too, written as
+//!   it ends, when it committed something or failed (`ran`): its `kind` is the kind (`view.rerun`, `stream_task`, …), its job
+//!   its producer. Its ok runs that a commit started fold into one row per job per minute (`Fold`); a run that found nothing
+//!   to do writes none.
 //! - **Tasks**: `CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL report(current_date -
 //!   1)`, or `SCHEDULE '5 minutes'`. The leader runs each tick once: it commits the tick it is
 //!   about to run (`jt/`), then runs it with the job `task:{name}:{tick}`, then marks it done. A
@@ -43,20 +49,31 @@ fn now_ms() -> u64 { crate::log::now_ms() }
 
 pub fn new_id() -> String { uuid::Uuid::new_v4().simple().to_string() }
 
-/// The run log's columns (a keyed table: a run's newest row is its row).
-fn columns() -> Vec<(String, String)> {
+/// The run log's columns (a keyed table: a run's newest row is its row). Stored columns only grow, at the end (past
+/// `_deleted`): a run log made before keeps its rows and gets the new ones once (`create_log`).
+pub(crate) fn columns() -> Vec<(String, String)> {
     use datafusion::arrow::datatypes::{DataType, TimeUnit};
     let ts = crate::answer::type_name(&DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())));
     let text = |n: &str| (n.to_string(), "Utf8".to_string());
-    vec![text("id"), text("routine"), text("caller"), text("node"), text("job"), text("args"), ("started".into(), ts.clone()), ("ended".into(), ts), text("status"), text("notices"), text("error"), ("_deleted".into(), "Boolean".into())]
+    let int = |n: &str| (n.to_string(), "Int64".to_string());
+    vec![text("id"), text("routine"), text("caller"), text("node"), text("job"), text("args"), ("started".into(), ts.clone()), ("ended".into(), ts), text("status"), text("notices"), text("error"), ("_deleted".into(), "Boolean".into()),
+         text("kind"), text("step"), int("attempt"), text("parent"), text("started_by"), text("place"), text("why"), int("peak_memory")]
 }
 
-/// Leader: the run log's table, made the first time a node has a line for it (`Ddl::RunLog`).
+/// Leader: the run log's table, made the first time a node has a line for it, or given the columns this build adds to one
+/// made before (`Ddl::RunLog`).
 pub async fn create_log(lake: &Lake) -> Result<serde_json::Value> {
-    if lake.cat.get::<TableMeta>(&table_key(TABLE)).await?.is_none() {
-        let days: u64 = crate::env::value("PONDRA_RUNS_DAYS");
-        let meta = { let mut entry = TableMeta::with_columns(columns()); entry.key = vec!["id".into()]; entry.ttl = Some(("started".into(), days * 86400)); entry.tiered = lake.visible(); entry.ids = true; entry };
-        lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+    match lake.cat.get::<TableMeta>(&table_key(TABLE)).await? {
+        None => {
+            let days: u64 = crate::env::value("PONDRA_RUNS_DAYS");
+            let meta = { let mut entry = TableMeta::with_columns(columns()); entry.key = vec!["id".into()]; entry.ttl = Some(("started".into(), days * 86400)); entry.tiered = lake.visible(); entry.ids = true; entry };
+            lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+        }
+        Some(mut meta) => {
+            if crate::history::grown(&mut meta, &columns()) {
+                lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+            }
+        }
     }
     Ok(serde_json::json!({"table": "pondra.runs"}))
 }
@@ -80,6 +97,113 @@ struct Line {
     status: &'static str,
     notices: Option<String>,
     error: Option<String>,
+    kind: Option<String>,
+    started_by: Option<String>,
+    attempt: Option<u32>,
+    parent: Option<String>,
+    why: Option<String>,
+    peak_memory: Option<i64>,
+}
+
+/// What a run is, beside its routine and caller (the run log's columns since step 11 J4): its `kind` (`call`: a procedure,
+/// a DO block or a file's run; `task`: a task's tick; `view.fill`: a view's filling), what started it (`by`: `asked`,
+/// `tick {ms}`, `after {run ids}`, `commit {n}`), its try (`attempt`, from 1: a task's retries) and the run of its graph
+/// it is part of (`parent`: the first task's run), why a view run went its way (`why`, G1d: its pick) and a job kind's
+/// run's peak memory (`peak_memory`, J9: `ran`). P6's room: `step` and `place` are written empty until pipelines and
+/// places (C1) fill them.
+#[derive(Clone)]
+pub(crate) struct Started {
+    pub(crate) kind: &'static str,
+    pub(crate) by: Option<String>,
+    pub(crate) attempt: Option<u32>,
+    pub(crate) parent: Option<String>,
+}
+
+impl Started {
+    /// A run of `kind`, nothing more said of it.
+    pub(crate) fn of(kind: &'static str) -> Started {
+        Started { kind, by: None, attempt: None, parent: None }
+    }
+}
+
+/// What a job kind's run did (`ran`, `recorded`): `Nothing`, which found nothing to do and committed nothing (no row); `Ran`,
+/// which committed (its rows not counted); `Wrote(n)`, which committed n rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Did {
+    Nothing,
+    Ran,
+    Wrote(u64),
+}
+
+impl Did {
+    /// What an append's ack says it did: `rows` rows, unless the lake refused them or another run committed first (Nothing).
+    pub(crate) fn of(ack: &crate::log::Ack, rows: u64) -> Did {
+        if ack.conflict || ack.duplicate || ack.gone || ack.refused { Did::Nothing } else { Did::Wrote(rows) }
+    }
+
+    fn rows(self) -> Option<u64> {
+        match self {
+            Did::Wrote(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// The row of a job kind's run (a view's, a streaming task's shard's) that began at `began` (`now_ms`) and ended as `out`
+/// says: `ok` with what it did, or `failed` with its error; none for one that found nothing to do, so a kind looked at every
+/// 500 ms writes no row for a look with nothing in it. A failure is written as it ends; an ok run that a commit started folds
+/// into its job's row for the minute (`Fold`). `routine`: the object it ran for; `job`: its producer; `peak`: the most its
+/// statements held at once, in bytes (`query::peaked`), a fold's the most of its runs'.
+pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64, peak: usize, out: &Result<Did>, why: Option<&str>) {
+    let foldable = how.by.as_deref().is_some_and(|by| by.starts_with("commit "));
+    let mut line = Line::new(app, routine, how.kind.to_string(), Some(job), "{}".into(), None, how);
+    (line.started, line.ended, line.peak_memory) = (began, Some(now_ms()), Some(peak as i64));
+    line.why = why.map(String::from);
+    match out {
+        Ok(Did::Nothing) => {}
+        Ok(did) => {
+            line.status = "ok";
+            match foldable {
+                true => send(app, (line, None, Some(*did))),
+                false => {
+                    line.notices = said(1, did.rows()).map(cut);
+                    log(app, line, None);
+                }
+            }
+        }
+        Err(e) => {
+            line.status = "failed";
+            line.error = Some(cut(format!("{e:#}")));
+            log(app, line, None);
+        }
+    }
+}
+
+/// A job kind's run (`ran`) as `run` ends, its row written as it ends with its statements' peak (`query::peaked`); how it
+/// went stays its caller's.
+pub(crate) async fn recorded(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<Did>>) -> Result<()> {
+    recorded_why(app, how, routine, job, async { run.await.map(|d| (d, None)) }).await
+}
+
+/// `recorded`, for a kind whose run says why it went its way (view.rerun: `rerun::to_run`'s pick), written as its row's `why`.
+pub(crate) async fn recorded_why(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<(Did, Option<String>)>>) -> Result<()> {
+    let began = now_ms();
+    let (got, peak) = crate::query::peaked(&app.lake.rt.memory_pool, run).await;
+    let (out, why) = match got {
+        Ok((did, why)) => (Ok(did), why),
+        Err(e) => (Err(e), None),
+    };
+    ran(app, how, routine, job, began, peak, &out, why.as_deref());
+    out.map(|_| ())
+}
+
+impl Line {
+    /// A run's line as it starts (`running`), on this node: `id` given, or a new one.
+    fn new(app: &App, routine: &str, caller: String, job: Option<&str>, args: String, id: Option<String>, how: Started) -> Line {
+        Line { id: id.unwrap_or_else(new_id), routine: routine.into(), caller, node: app.members.me().to_string(), job: job.map(String::from),
+               args: cut(args), started: now_ms(), ended: None, status: "running", notices: None, error: None,
+               kind: Some(how.kind.to_string()), started_by: how.by, attempt: how.attempt, parent: how.parent, why: None, peak_memory: None }
+    }
 }
 
 /// A call being logged: its line, written as it starts and again as it ends; one dropped before it
@@ -104,9 +228,20 @@ impl Run {
     /// A call whose arguments are said as they are: a DO block's `{"language": …, "code": …}`.
     pub fn begin(app: &App, routine: &str, role: Role, job: Option<&str>, args: String, id: Option<String>) -> Run {
         let caller = CALLER.try_with(|c| c.clone()).unwrap_or_else(|_| format!("{role:?}").to_lowercase());
-        let line = Line { id: id.unwrap_or_else(new_id), routine: routine.into(), caller, node: app.members.me().to_string(), job: job.map(String::from), args: cut(args), started: now_ms(), ended: None, status: "running", notices: None, error: None };
+        Run::open(app, Line::new(app, routine, caller, job, args, id, Started { by: Some("asked".into()), ..Started::of("call") }))
+    }
+
+    /// A run's line, logged as it starts: a use of its node until it ends (`idle.rs`).
+    fn open(app: &App, line: Line) -> Run {
         log(app, line.clone(), None);
         Run(Some((app.clone(), line)), app.lake.node.idle.begin())
+    }
+
+    /// Its try, from 1 (a task's retries): its row says the last.
+    fn tried(&mut self, attempt: u32) {
+        if let Some((_, line)) = &mut self.0 {
+            line.attempt = Some(attempt)
+        }
     }
 
     /// The call's line, ended; the answer says when it is in the log (a task waits for it before
@@ -115,10 +250,11 @@ impl Run {
         self.ended(app, if out.is_ok() { "ok" } else { "failed" }, out.as_ref().err().map(|e| format!("{e:#}")), notices)
     }
 
-    /// A run of the node's own work, not a call: a view's filling (`views::fill_all`). `kind` is its caller (`fill`),
-    /// `of` its routine (the view), `job` its producer, `args` what it runs over.
-    pub fn job(app: &App, kind: &str, of: &str, job: &str, args: serde_json::Value) -> Run {
-        CALLER.sync_scope(kind.to_string(), || Run::begin(app, of, Role::Admin, Some(job), args.to_string(), None))
+    /// A run of the node's own work, not a call: a view's filling (`views::fill_all`). `caller` says which work
+    /// (`fill`), `of` is its routine (the view), `job` its producer, `args` what it runs over, `how` its kind and what
+    /// started it.
+    pub(crate) fn job(app: &App, caller: &str, of: &str, job: &str, args: serde_json::Value, how: Started) -> Run {
+        Run::open(app, Line::new(app, of, caller.to_string(), Some(job), args.to_string(), None, how))
     }
 
     /// A run's line, ended as `out` says: `ok` with its notices (what it did), or `failed` with its error.
@@ -130,7 +266,7 @@ impl Run {
     }
 
     /// The call's line, ended as `status` says (a task's run may be `skipped`).
-    fn ended(mut self, app: &App, status: &'static str, error: Option<String>, notices: Vec<String>) -> tokio::sync::oneshot::Receiver<()> {
+    pub(crate) fn ended(mut self, app: &App, status: &'static str, error: Option<String>, notices: Vec<String>) -> tokio::sync::oneshot::Receiver<()> {
         let (_, mut line) = self.0.take().expect("a run ends once");
         (line.ended, line.status) = (Some(now_ms()), status);
         line.error = error.map(cut);
@@ -162,7 +298,9 @@ fn args_text(args: &RecordBatch) -> String {
     crate::answer::json_each(args).map(|rows| String::from_utf8_lossy(&rows.join(&b',')).into_owned()).unwrap_or_default()
 }
 
-type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>);
+/// A line for the writer, its `done` told when it is in the log, and (a job kind's ok run that a commit started) the run's
+/// `Did`, which folds it into its job's row for the minute (`Fold`).
+type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>, Option<Did>);
 
 /// What a lake keeps for its runs (invariant 301): its run log's writer, made on the first line, and its tasks as of the
 /// catalog's version they were read at (`tasks`).
@@ -170,7 +308,12 @@ type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>);
 pub struct Kept {
     writer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Sent>>,
     tasks: Mutex<Option<(u64, Arc<Vec<(String, Task)>>)>>,
-    ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; never `retain`ed, as `of` is the name)
+    ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; a dropped task's goes at a look after its tick, `ticks`)
+}
+
+#[cfg(test)]
+impl Kept {
+    pub(crate) fn ticking(&self) -> &crate::jobs::Turns<()> { &self.ticking }
 }
 
 impl crate::lake_state::LakeState for Kept {
@@ -182,6 +325,10 @@ impl crate::lake_state::LakeState for Kept {
 }
 
 fn log(app: &App, line: Line, done: Option<tokio::sync::oneshot::Sender<()>>) {
+    send(app, (line, done, None));
+}
+
+fn send(app: &App, sent: Sent) {
     if app.log.is_none() || !app.members.keeps_records() {
         return; // (a read-only node writes nothing; a joined page's node keeps the records)
     }
@@ -191,7 +338,90 @@ fn log(app: &App, line: Line, done: Option<tokio::sync::oneshot::Sender<()>>) {
         crate::history::keep(&app.lake, write(app.clone(), rx));
         tx
     });
-    let _ = tx.send((line, done));
+    let _ = tx.send(sent);
+}
+
+/// What the rows of job runs say (`ran`, `Fold`): one run's rows, or a fold's runs and rows (none for a run that wrote nothing).
+fn said(runs: u64, rows: Option<u64>) -> Option<String> {
+    match (runs, rows) {
+        (1, Some(n)) => Some(format!("{n} rows written")),
+        (1, None) => None,
+        (r, Some(n)) => Some(format!("{r} runs, {n} rows written")),
+        (r, None) => Some(format!("{r} runs")),
+    }
+}
+
+/// A job's ok runs that a commit started, of one UTC minute (of their `ended`): one row for them, written when the minute is
+/// over (`fold_due`), so a job's commits at commit rate are a row a minute. `line` is the first run's (its id, start and kind),
+/// `ended` the last run's; `last_by` the last run's `started_by`.
+struct Fold {
+    line: Line,
+    runs: u64,
+    rows: Option<u64>,
+    last_by: Option<String>,
+}
+
+impl Fold {
+    fn new(line: Line, did: Did) -> Fold {
+        Fold { runs: 1, rows: did.rows(), last_by: line.started_by.clone(), line }
+    }
+
+    fn add(&mut self, line: Line, did: Did) {
+        self.runs += 1;
+        self.rows = match (self.rows, did.rows()) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
+        (self.line.ended, self.line.peak_memory) = (self.line.ended.max(line.ended), self.line.peak_memory.max(line.peak_memory));
+        self.last_by = line.started_by;
+        if line.why.is_some() { self.line.why = line.why; } // (a folded minute keeps its last run's why)
+    }
+
+    /// The fold's row: `ok`, its notices, and (for more than one run) the commits it was over, `commits {first}..{last}`.
+    fn close(self) -> Line {
+        let Fold { mut line, runs, rows, last_by } = self;
+        if runs > 1 {
+            let number = |by: &str| by.trim_start_matches("commit ").to_string();
+            let first = line.started_by.as_deref().map(number).unwrap_or_default();
+            let last = last_by.as_deref().map(number).unwrap_or_else(|| first.clone());
+            line.started_by = Some(format!("commits {first}..{last}"));
+        }
+        line.notices = said(runs, rows).map(cut);
+        line
+    }
+}
+
+/// When a fold may close: the end of the minute its runs ended in, and a second more (a run just in is still counted).
+fn fold_due(fold: &Fold) -> u64 { (fold.line.ended.unwrap_or(0) / 60_000 + 1) * 60_000 + 1000 }
+
+/// The folds `now` has passed, closed (each once, removed from `folds`): their rows, to be written.
+fn close(folds: &mut HashMap<String, Fold>, now: u64) -> Vec<Line> {
+    let past: Vec<String> = folds.iter().filter(|(_, f)| fold_due(f) <= now).map(|(job, _)| job.clone()).collect();
+    past.iter().filter_map(|job| folds.remove(job)).map(Fold::close).collect()
+}
+
+/// Takes a line the writer was sent: an ok run a commit started joins its job's open fold (one of another minute closes first,
+/// into `lines`); any other line is a row of its own, as the writer has always taken them.
+fn take(folds: &mut HashMap<String, Fold>, lines: &mut Vec<Line>, dones: &mut Vec<Option<tokio::sync::oneshot::Sender<()>>>, (line, done, did): Sent) {
+    let Some(did) = did else {
+        lines.retain(|x: &Line| x.id != line.id);
+        lines.push(line);
+        dones.push(done);
+        return;
+    };
+    let minute = |l: &Line| l.ended.unwrap_or(0) / 60_000;
+    let key = line.job.clone().unwrap_or_default();
+    if folds.get(&key).is_some_and(|f| minute(&f.line) != minute(&line)) {
+        if let Some(f) = folds.remove(&key) {
+            lines.push(f.close());
+        }
+    }
+    match folds.get_mut(&key) {
+        Some(f) => f.add(line, did),
+        None => {
+            folds.insert(key, Fold::new(line, did));
+        }
+    }
 }
 
 /// This node's lines are in the log (`wait` looks again).
@@ -233,41 +463,84 @@ pub async fn wait(app: &App, id: &str, scope: &crate::rights::Scope) -> Result<(
 async fn write(app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Sent>) {
     let producer = format!("runs-{}", new_id());
     let (mut seq, mut made) = (0, false);
-    while let Some((first, done)) = crate::history::next(&app.lake, &mut rx).await {
-        if !crate::history::ending(&app.lake) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let (mut lines, mut dones) = (vec![first], vec![done]);
-        while let Ok((l, done)) = rx.try_recv() {
-            lines.retain(|x: &Line| x.id != l.id);
-            lines.push(l);
-            dones.push(done);
-        }
-        seq += 1;
-        for attempt in 0.. {
-            match append(&app, &producer, seq, &lines, &mut made).await {
-                Ok(()) => {
-                    dones.into_iter().flatten().for_each(|d| { let _ = d.send(()); });
-                    WRITTEN.notify_waiters();
-                    break;
+    let mut folds: HashMap<String, Fold> = HashMap::new(); // (each job's ok runs of the minute they ended in: `take`)
+    loop {
+        // (the next line, or the time an open fold may close: no timer when none is open)
+        let woke = match folds.values().map(fold_due).min() {
+            None => crate::history::next(&app.lake, &mut rx).await.map(Some),
+            Some(at) => tokio::select! {
+                got = crate::history::next(&app.lake, &mut rx) => got.map(Some),
+                _ = tokio::time::sleep(Duration::from_millis(at.saturating_sub(now_ms()))) => Some(None),
+            },
+        };
+        let Some(woke) = woke else {
+            // (the node is stopping, and every line sent before is taken: the open folds are written, then the writer ends)
+            if !app.lake.cat.closed() {
+                let lines = close(&mut folds, u64::MAX);
+                if !lines.is_empty() {
+                    flush(&app, &producer, &mut seq, &mut made, &lines, vec![]).await;
                 }
-                Err(e) if attempt >= 30 => {
-                    eprintln!("the run log lost {} rows: {e:#}", lines.len());
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
             }
+            return;
+        };
+        let (mut lines, mut dones) = (vec![], vec![]);
+        if let Some(first) = woke {
+            if !crate::history::ending(&app.lake) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            take(&mut folds, &mut lines, &mut dones, first);
+            while let Ok(sent) = rx.try_recv() {
+                take(&mut folds, &mut lines, &mut dones, sent);
+            }
+        }
+        if app.lake.cat.closed() {
+            folds.clear(); // (a node its own stop closed writes nothing more: its open folds' runs go with it, as a killed node's do)
+        } else {
+            lines.extend(close(&mut folds, now_ms())); // (closed folds ride this pass's batch; a pass with only folded lines writes nothing)
+        }
+        if !lines.is_empty() {
+            flush(&app, &producer, &mut seq, &mut made, &lines, dones).await;
         }
     }
 }
 
-async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut bool) -> Result<()> {
-    if !*made && app.lake.cat.get::<TableMeta>(&table_key(TABLE)).await?.is_none() {
+/// Appends `lines` as the writer's next batch, retried as it was (its seq), and tells the `dones` once they are in.
+async fn flush(app: &App, producer: &str, seq: &mut u64, made: &mut bool, lines: &[Line], dones: Vec<Option<tokio::sync::oneshot::Sender<()>>>) {
+    *seq += 1;
+    for attempt in 0.. {
+        match append(app, producer, *seq, lines, made).await {
+            Ok(()) => {
+                dones.into_iter().flatten().for_each(|d| { let _ = d.send(()); });
+                WRITTEN.notify_waiters();
+                break;
+            }
+            Err(e) if attempt >= 30 => {
+                eprintln!("the run log lost {} rows: {e:#}", lines.len());
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+}
+
+/// The run log's table as this build writes it, by the leader (`Ddl::RunLog`): made, when `make` (a line to write), or given
+/// the columns this build adds. One already so, or none with nothing to write, is left as it is.
+async fn current(app: &App, make: bool) -> Result<()> {
+    let meta = app.lake.cat.get::<TableMeta>(&table_key(TABLE)).await?;
+    if meta.map_or(make, |m| m.columns().len() < columns().len()) {
         crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::RunLog]), None, false, &crate::auth::Principal::node()).await?; // (the run log's table: the node's own)
+    }
+    Ok(())
+}
+
+async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut bool) -> Result<()> {
+    if !*made {
+        current(app, true).await?;
     }
     *made = true;
     let schema = crate::answer::schema(&columns())?;
     let text = |f: &dyn Fn(&Line) -> Option<String>| Arc::new(lines.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    let int = |f: &dyn Fn(&Line) -> Option<i64>| Arc::new(lines.iter().map(f).collect::<Int64Array>()) as ArrayRef;
     let time = |f: &dyn Fn(&Line) -> Option<u64>| Arc::new(lines.iter().map(|l| f(l).map(|ms| ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef;
     let columns = vec![
         text(&|l| Some(l.id.clone())),
@@ -282,9 +555,17 @@ async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut 
         text(&|l| l.notices.clone()),
         text(&|l| l.error.clone()),
         Arc::new(datafusion::arrow::array::BooleanArray::from(vec![None; lines.len()])) as ArrayRef,
+        text(&|l| l.kind.clone()),
+        text(&|_| None), // step (P6), place (C1): room
+        int(&|l| l.attempt.map(i64::from)),
+        text(&|l| l.parent.clone()),
+        text(&|l| l.started_by.clone()),
+        text(&|_| None),
+        text(&|l| l.why.clone()),
+        int(&|l| l.peak_memory),
     ];
     let batch = RecordBatch::try_new(schema, columns)?;
-    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false }, batch).await?;
+    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false, for_table: None }, batch).await?;
     Ok(())
 }
 
@@ -344,20 +625,30 @@ pub fn mark_stopped(app: App) {
 /// Mark the runs still `running` of `whose` (this node's own: those from before it started), or of
 /// every node not in the cluster, as stopped; the nodes gone with runs begun under a minute ago,
 /// left for later.
-async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Result<HashSet<String>> {
+pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Result<HashSet<String>> {
     use datafusion::arrow::array::{Array, AsArray};
-    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    use datafusion::arrow::datatypes::{DataType, Int64Type, TimestampMicrosecondType};
     let mut newer = HashSet::new();
     if app.log.is_none() || !app.members.keeps_records() {
         return Ok(newer); // (a read-only node writes nothing; a joined page's node keeps the records)
     }
     let live = app.members.nodes();
     let only = whose.map(|n| format!(" AND node = '{}'", n.replace('\'', "''"))).unwrap_or_default();
-    let batches = app.query(&format!("SELECT id, routine, caller, node, job, args, started FROM pondra.runs WHERE status = 'running'{only}"), None, &crate::auth::Principal::node().scope).await?;
+    // (a run log made before this build has no kind: its rows say null, and it grows at its first line, `append`'s `current`)
+    let grown = app.lake.cat.get::<TableMeta>(&table_key(TABLE)).await?.is_some_and(|m| m.to_columns().iter().any(|(c, _)| c == "kind"));
+    let new = match grown {
+        true => "kind, started_by, attempt, parent",
+        false => "NULL AS kind, NULL AS started_by, CAST(NULL AS BIGINT) AS attempt, NULL AS parent",
+    };
+    let batches = app.query(&format!("SELECT id, routine, caller, node, job, args, started, {new} FROM pondra.runs WHERE status = 'running'{only}"), None, &crate::auth::Principal::node().scope).await?;
     for b in &batches {
-        let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &datafusion::arrow::datatypes::DataType::Utf8);
+        let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8);
         let (id, routine, caller, node, job, args) = (text(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
+        let (kind, started_by, parent) = (text(7)?, text(8)?, text(10)?);
         let (id, routine, caller, node, job, args) = (id.as_string::<i32>(), routine.as_string::<i32>(), caller.as_string::<i32>(), node.as_string::<i32>(), job.as_string::<i32>(), args.as_string::<i32>());
+        let (kind, started_by, parent) = (kind.as_string::<i32>(), started_by.as_string::<i32>(), parent.as_string::<i32>());
+        let attempt = datafusion::arrow::compute::cast(b.column(9), &DataType::Int64)?;
+        let attempt = attempt.as_primitive::<Int64Type>();
         let started = b.column(6).as_primitive::<TimestampMicrosecondType>();
         for r in 0..b.num_rows() {
             let (at, by) = ((started.value(r) / 1000) as u64, node.value(r));
@@ -375,7 +666,9 @@ async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Result<HashSet<S
             if gone {
                 let why = format!("its node, {by}, stopped while it ran");
                 log(app, Line { id: id.value(r).into(), routine: routine.value(r).into(), caller: caller.value(r).into(), node: by.into(), job: job.is_valid(r).then(|| job.value(r).into()),
-                    args: args.value(r).into(), started: at, ended: Some(now_ms()), status: "stopped", notices: None, error: Some(why) }, None);
+                    args: args.value(r).into(), started: at, ended: Some(now_ms()), status: "stopped", notices: None, error: Some(why),
+                    kind: kind.is_valid(r).then(|| kind.value(r).into()), started_by: started_by.is_valid(r).then(|| started_by.value(r).into()),
+                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()), why: None, peak_memory: None }, None);
             }
         }
     }
@@ -845,11 +1138,28 @@ pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
 /// running here (`ticks`). Woken every 500 ms, by an `EXECUTE TASK` and by a tick's end (`jobs::ask`, `Ran`).
 pub(crate) const TICKS: &str = "task ticks";
 
+/// A task's tick's run, as the run log has it (a tick run again after a failover is the same run: its row, ended).
+fn run_id(name: &str, at: u64) -> String {
+    format!("task-{name}-{at}")
+}
+
+/// The run of its graph a task's tick is part of (`Started::parent`): its first task's, `task-{first}-{at}`. None for a
+/// task that follows none: its run is the first.
+fn parent(all: &[(String, Task)], name: &str, task: &Task, at: u64) -> Option<String> {
+    if task.after.is_empty() {
+        return None;
+    }
+    let all: HashMap<String, Task> = all.iter().cloned().collect();
+    let first = roots(&all, name, task, &mut vec![]).ok()?.into_iter().next()?;
+    Some(run_id(&first, at))
+}
+
 /// Leader: one look at the tasks: each one whose tick is due, and none running here, is run aside as its own job, for as
 /// long as this node leads (a new leader is a new process). The runner holds back a backup's look.
 pub(crate) async fn ticks(app: App) -> Result<()> {
     let all = tasks(&app.lake).await?;
     let kept = app.lake.state::<Kept>()?;
+    kept.ticking.retain_idle(|job| job.strip_prefix("task:").is_some_and(|n| all.iter().any(|(name, _)| name == n))); // (a dropped task's: 12-09 audit L3)
     for (name, task) in all.iter() {
         let job = format!("task:{name}");
         if kept.ticking.with(&job, |r| r.running) == Some(true) {
@@ -867,11 +1177,12 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
         let as_owner = tick.as_owner(&app.lake, name, task);
         let (app, name, task) = (app.clone(), name.clone(), task.clone());
         let ran = Ran(turn, app.lake.clone()); // (let go even if the tick panics: else it never ran again here)
+        let parent = parent(&all, &name, &task, tick.at);
         let n = app.lake.node.clone();
         n.tasks.spawn_node(crate::spawns::Vital::Own, async move {
             // (as the task's owner, an asked run only when the owner asked: `Tick::as_owner`; the node's own work, which
             // no request asked for: `auth::as_node`)
-            crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick)).await;
+            crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick, parent)).await;
             drop(ran);
         });
     }
@@ -892,12 +1203,20 @@ impl Drop for Ran {
 /// Run a task's tick: `WHEN`, then what it runs, with its graph's values and the results of the
 /// tasks before it, tried again as `retries` says (the same job: what a try wrote lands once), each
 /// try within `timeout`; then its line in the run log, then the tick marked done, with how it went.
-async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
+async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option<String>) {
     let job = format!("task:{name}:{}", tick.at);
     let who = Who { by: None, ..Who::signed(crate::auth::Principal::node(), Role::Admin, false) }; // (the schedule's: the node's own, signed in by no one)
-    let none = RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::empty()));
-    let id = format!("task-{name}-{}", tick.at); // (a tick run again after a failover is the same run: its row, ended)
-    let run = CALLER.sync_scope("schedule".into(), || Run::start(app, name, Role::Admin, Some(&job), &none, Some(id)));
+    // (what started it: the tick it followed, when its graph's ended well at this tick, else an ask, else its own tick. An
+    // EXECUTE TASK on a follower is asked, and names no parent run: its graph's run never happened)
+    let followed = !task.after.is_empty() && ended_well(&app.lake, &task.after).await.ok().flatten() == Some(tick.at);
+    let by = match (followed, tick.asked) {
+        (true, _) => format!("after {}", task.after.iter().map(|a| run_id(a, tick.at)).collect::<Vec<_>>().join(", ")),
+        (false, true) => "asked".to_string(),
+        (false, false) => format!("tick {}", tick.at),
+    };
+    let how = Started { by: Some(by), attempt: Some(1), parent: parent.filter(|_| followed), ..Started::of("task") };
+    // (a tick run again after a failover is the same run: its row, ended)
+    let mut run = Run::open(app, Line::new(app, name, "schedule".into(), Some(job.as_str()), "{}".into(), Some(run_id(name, tick.at)), how));
     let (caller, mut heard) = (format!("task:{name}"), vec![]);
     let skip = match &task.when {
         None => Ok(false),
@@ -929,6 +1248,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick) {
                 match out {
                     Err(e) if tries < task.with.retries => {
                         tries += 1;
+                        run.tried(tries as u32 + 1);
                         let wait = task.with.retry_delay.unwrap_or(10);
                         heard.push(format!("try {tries} failed ({e:#}); again in {wait} s"));
                         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -1246,7 +1566,12 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     // (every table and view, of what kind: `information_schema.tables` knows only BASE TABLE and VIEW;
     // rows and bytes in its files, so rows still in the log count once written out)
-    let all = crate::ddl::listed_for(lake, scope).await?; // (a user's: what it may read)
+    // (made for a statement that may read it, as `pondra.dropped`'s folders are: listing every table's record is the most a
+    // read of another system table, `pondra.parts` say, would pay for one it doesn't read)
+    let all = match sql.to_lowercase().contains("tables") {
+        true => crate::ddl::listed_for(lake, scope).await?, // (a user's: what it may read)
+        false => vec![],
+    };
     let l = |f: &dyn Fn(&crate::ddl::Listed) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let n = |f: &dyn Fn(&TableMeta) -> u64| Arc::new(all.iter().map(|o| o.meta.as_ref().map(|m| f(m) as i64)).collect::<Int64Array>()) as ArrayRef;
     let sealed = |m: &TableMeta| m.sealed.clone().unwrap_or_default();
@@ -1306,6 +1631,34 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
     Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::apply::table(lake).await?)?)])
 }
 
+/// `pondra.runs` as `scope` reads it (12-10 audit M4): a whole scope, every row. Else a view's runs (`view.…`) only where it
+/// sees the view, and a streaming task's (`stream_task`) only where it sees the table the task writes, as `pondra.tables`
+/// lists only what it may read; a call's and a scheduled task's rows as before. A run log from before step 11 has no `kind`
+/// and holds no view's or streaming task's rows: read as it is.
+pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: Arc<dyn datafusion::catalog::TableProvider>, scope: &crate::rights::Scope) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+    use datafusion::prelude::{col, lit};
+    use crate::rights::Object;
+    if scope.whole() || table.schema().field_with_name("kind").is_err() {
+        return Ok(table);
+    }
+    let mut seen: Vec<datafusion::prelude::Expr> = vec![];
+    for (k, _) in lake.cat.scan::<serde_json::Value>("v/", "v0").await? {
+        if scope.sees(Object::Table(&k[2..])) {
+            seen.push(lit(k[2..].to_string()));
+        }
+    }
+    for (k, task) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+        if scope.sees(Object::Table(&task.target)) {
+            seen.push(lit(k[2..].to_string()));
+        }
+    }
+    let mut shown = col("kind").is_null().or(col("kind").in_list(vec![lit("call"), lit("task")], false));
+    if !seen.is_empty() {
+        shown = shown.or(col("routine").in_list(seen, false));
+    }
+    Ok(ctx.read_table(table)?.filter(shown)?.into_view())
+}
+
 /// `pondra.runs` before any run: no rows, its columns.
 pub fn no_runs() -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     let schema = crate::query::read_schema(&columns().into_iter().filter(|(c, _)| c != "_deleted").collect::<Vec<_>>())?;
@@ -1315,6 +1668,48 @@ pub fn no_runs() -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folded_minute_keeps_its_last_runs_why() {
+        let run = |at: u64, why: Option<&str>| Line {
+            id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
+            started: at, ended: Some(at + 5), status: "ok", notices: None, error: None, kind: Some("view.rerun".into()),
+            started_by: Some("commit 1".into()), attempt: None, parent: None, why: why.map(String::from), peak_memory: None,
+        };
+        let mut fold = Fold::new(run(120_000, Some("first")), Did::Ran);
+        fold.add(run(120_100, Some("last")), Did::Ran);
+        assert_eq!(fold.close().why.as_deref(), Some("last"), "the fold's row says its last run's why");
+        let mut fold = Fold::new(run(120_000, Some("first")), Did::Ran);
+        fold.add(run(120_100, None), Did::Ran);
+        assert_eq!(fold.close().why.as_deref(), Some("first"), "a run with no why keeps the one before");
+    }
+
+    #[test]
+    fn the_fold_of_a_minute_closes_once_past_it() {
+        let run = |at: u64, by: &str| Line {
+            id: new_id(), routine: "v".into(), caller: "view.rerun".into(), node: "n".into(), job: Some("rerun:v".into()), args: "{}".into(),
+            started: at, ended: Some(at + 5), status: "ok", notices: None, error: None, kind: Some("view.rerun".into()),
+            started_by: Some(by.into()), attempt: None, parent: None, why: None, peak_memory: Some(at as i64 % 1000 + 1),
+        };
+        let (mut folds, mut lines, mut dones) = (HashMap::new(), vec![], vec![]);
+        let base = 120_000; // (the minute from 120 s to 180 s)
+        for (at, by, did) in [(base, "commit 1", Did::Wrote(2)), (base + 100, "commit 2", Did::Ran), (base + 200, "commit 3", Did::Wrote(3))] {
+            take(&mut folds, &mut lines, &mut dones, (run(at, by), None, Some(did)));
+        }
+        assert!(lines.is_empty() && folds.len() == 1, "ok runs of a commit wait in their fold");
+        assert!(close(&mut folds, 180_999).is_empty(), "the minute is not over until a second after it");
+        let closed = close(&mut folds, 181_000);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].notices.as_deref(), Some("3 runs, 5 rows written"));
+        assert_eq!(closed[0].started_by.as_deref(), Some("commits 1..3"));
+        assert_eq!(closed[0].peak_memory, Some(201), "a fold's peak is the most of its runs'");
+        assert!(close(&mut folds, u64::MAX).is_empty(), "closed once");
+        let mut out = vec![];
+        take(&mut folds, &mut out, &mut dones, (run(base, "commit 1"), None, Some(Did::Ran)));
+        take(&mut folds, &mut out, &mut dones, (run(base + 60_000, "commit 9"), None, Some(Did::Wrote(1))));
+        assert_eq!(out.len(), 1, "a run of another minute closes the open fold first");
+        assert_eq!(out[0].notices.as_deref(), None, "a fold of one run that wrote nothing says nothing");
+    }
 
     #[test]
     fn pipeline_heads_are_refused_by_name() {
