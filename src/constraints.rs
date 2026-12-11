@@ -415,7 +415,8 @@ pub(crate) async fn may_reference(lake: &Lake, table: &str, c: &Constraint, scop
 
 /// Each FOREIGN KEY a statement adds, CREATE TABLE's and ALTER TABLE … ADD CONSTRAINT's, asked of its maker (`may_reference`);
 /// CREATE OR ALTER TABLE's, every link it names, kept or new; CREATE TABLE … CLONE's, every link its source has (the clone
-/// takes them whole: 12-09 audit M10). A CREATE whose constraints don't read is left to its own refusal, later.
+/// takes them whole: 12-09 audit M10), with IF NOT EXISTS too. A CREATE whose constraints don't read is left to its own
+/// refusal, later.
 pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
     match stmt {
         crate::write::Stmt::Create(c) => {
@@ -427,7 +428,11 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
             }
         }
         crate::write::Stmt::Ddl(ds) => {
-            for d in ds {
+            for mut d in ds {
+                // (what IF NOT EXISTS and OR REPLACE wrap is asked as it is: `CREATE TABLE IF NOT EXISTS c CLONE t`, 12-10 audit M3)
+                while let crate::ddl::Ddl::Unless { then, .. } | crate::ddl::Ddl::Replacing { then, .. } = d {
+                    d = &**then;
+                }
                 match d {
                     crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => may_reference(lake, table, k, scope).await?,
                     // (CREATE TABLE … CLONE: the source's constraints come with the copy, so each link it has is asked of the clone)
@@ -1121,10 +1126,17 @@ mod tests {
         let mut orders = TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
         orders.constraints = vec![link("customers", keep)];
         lake.cat.commit(vec![put("customers", customers), put("orders", orders)], &[]).await?;
-        let clone = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Clone { name: "orders2".into(), from: "orders".into() }]);
-        let err = may_reference_in(&lake, &clone, &none).await.expect_err("a clone's maker that doesn't read the parent");
-        assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
-        may_reference_in(&lake, &clone, &crate::rights::Scope::everything()).await?;
+        // (and wrapped: IF NOT EXISTS as it parses, 12-10 audit M3, and any wrapper, OR REPLACE's included, however deep)
+        let bare = crate::ddl::Ddl::Clone { name: "orders2".into(), from: "orders".into() };
+        let quiet = crate::write::parse("CREATE TABLE IF NOT EXISTS orders2 CLONE orders").expect("a statement");
+        assert!(matches!(&quiet, crate::write::Stmt::Ddl(ds) if matches!(ds.as_slice(), [crate::ddl::Ddl::Unless { .. }])), "IF NOT EXISTS wraps it");
+        let replacing = crate::ddl::Ddl::Replacing { name: "orders2".into(), then: Box::new(bare.clone()) };
+        let nested = crate::ddl::Ddl::Unless { name: "orders2".into(), kind: "relation".into(), then: Box::new(replacing.clone()) };
+        for clone in [crate::write::Stmt::Ddl(vec![bare]), quiet, crate::write::Stmt::Ddl(vec![replacing]), crate::write::Stmt::Ddl(vec![nested])] {
+            let err = may_reference_in(&lake, &clone, &none).await.expect_err("a clone's maker that doesn't read the parent");
+            assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
+            may_reference_in(&lake, &clone, &crate::rights::Scope::everything()).await?;
+        }
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

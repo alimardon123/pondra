@@ -706,17 +706,9 @@ fn join_delta(j: datafusion::logical_expr::Join, table: &str, written: &Arc<dyn 
     let Some(changed) = delta(s.as_ref().clone(), table, written, was, is)? else { return Ok(None) };
     let changed = Arc::new(changed);
     let nulled = nulls(&j, table);
-    // (J's `on` and filter with `build` as the join's left input and `probe` as its right: DataFusion hashes the left
-    // (`rerun::kept_as_written`), so the small side is built. `of_s`: `build` is `table`'s side; otherwise J's pairs
-    // swap, since the built side is then on J's right)
-    let join = |build: Arc<LogicalPlan>, probe: Arc<LogicalPlan>, of_s: bool, join_type: JoinType| -> datafusion::common::Result<LogicalPlan> {
-        let mut k = j.clone();
-        if of_s != left {
-            k.on = k.on.iter().map(|(l, r)| (r.clone(), l.clone())).collect();
-        }
-        (k.left, k.right, k.join_type) = (build, probe, join_type);
-        LogicalPlan::Join(k).recompute_schema()
-    };
+    // (J built from `build` and probed with `probe` (`built`). `of_s`: `build` is `table`'s side, which stands where
+    // J's right input was when `s` is J's right; otherwise `build` is `o`, J's right when `s` is its left)
+    let join = |build: Arc<LogicalPlan>, probe: Arc<LogicalPlan>, of_s: bool, join_type: JoinType| built(&j, build, probe, of_s != left, join_type);
     let kept = match (j.join_type, nulled) {
         (t, false) => t,
         (JoinType::Full, true) => if left { JoinType::Left } else { JoinType::Right },
@@ -774,6 +766,18 @@ fn join_delta(j: datafusion::logical_expr::Join, table: &str, written: &Arc<dyn 
     let all = Union::try_new(vec![placed(rows)?, placed(padded)?])?;
     let named = j.schema.iter().enumerate().map(|(i, (q, f))| Expr::Column(Column::new_unqualified(format!("__c{i}"))).alias_qualified(q.cloned(), f.name())).collect();
     Ok(Some(LogicalPlan::Projection(Projection::try_new(named, Arc::new(LogicalPlan::Union(all)))?)))
+}
+
+/// Join `j` (its `on` and filter) of `build` and `probe`: `build` its left input, which DataFusion hashes
+/// (`rerun::kept_as_written`), so the small side is built. `from_right`: `build` stands where J's right input was, so
+/// J's pairs swap. Its columns are the new inputs', in their order.
+pub(crate) fn built(j: &datafusion::logical_expr::Join, build: Arc<LogicalPlan>, probe: Arc<LogicalPlan>, from_right: bool, join_type: JoinType) -> datafusion::common::Result<LogicalPlan> {
+    let mut k = j.clone();
+    if from_right {
+        k.on = k.on.iter().map(|(l, r)| (r.clone(), l.clone())).collect();
+    }
+    (k.left, k.right, k.join_type) = (build, probe, join_type);
+    LogicalPlan::Join(k).recompute_schema()
 }
 
 // ---------------------------------------------------------------- each run's pick (G1d)
@@ -995,7 +999,7 @@ mod tests {
         let planned = crate::sys::planned(&sql)?;
         let ctx = crate::query::session_for(lake, &planned, "", None, scope).await?;
         let plan = crate::engine::sql(&ctx, &planned).await?.logical_plan().clone();
-        let joins = crate::rerun::joins(lake, &plan, &sql, &name).await.is_ok();
+        let joins = crate::rerun::joins(lake, &plan, &sql, &name, scope).await.is_ok();
         let kept = async {
             let (kept, planned) = match crate::views::finished(lake, &ctx, &sql, &plan, scope).await? {
                 Some(_) if partial => anyhow::bail!("{name} is a GROUP BY view, whose table keeps partial rows"), // (made's words, to their first colon)

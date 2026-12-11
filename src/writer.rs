@@ -634,7 +634,8 @@ impl Writer {
         if let Some((other, table)) = &self.there {
             // (another database's: through its leader's log, answered once in, so its ack is ready)
             let placed = crate::log::placed_for(&self.table); // (a COPY's without a column list: by the order of the columns there)
-            let ack = crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec()).await.map_err(Refused::Log)?;
+            // (its future on the heap: 66 KB, which every door's write would hold for this rare one)
+            let ack = Box::pin(crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec())).await.map_err(Refused::Log)?;
             return Ok(Queued { ack: Box::pin(std::future::ready(Ok(ack))), src, rows: shaped });
         }
         let log = self.app.log().map_err(Refused::Log)?;

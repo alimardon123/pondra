@@ -11875,15 +11875,16 @@ def vieworder():
     # CREATE OR REPLACE of the same query with its columns in another order keeps the rows; anything else makes it again
     ids = lambda t: sorted(r["_row_id"] for r in q(f"SELECT _row_id FROM {t}"))
     m1_ids = ids("m1")
+    in_place = lambda a: isinstance(a, dict) and str(a.get("rows", "")).startswith("kept")  # (its rows kept: CREATE's notice says how every view is kept, M17c)
     kept1 = q("CREATE OR REPLACE MATERIALIZED VIEW m1 AS SELECT x, y, g FROM s WHERE x > 0")
     kept3 = q("CREATE OR REPLACE MATERIALIZED VIEW m3 AS SELECT avg(x) AS ax, g, max(y) AS my FROM s GROUP BY g HAVING count(*) > 0")
     again4 = q("CREATE OR REPLACE MATERIALIZED VIEW m4 AS SELECT median(x::DOUBLE) AS med, g FROM s GROUP BY g")
     again2 = q("CREATE OR REPLACE MATERIALIZED VIEW m2 SCHEDULE '1 hour' AS SELECT g, sum(x) AS sx, count(*) AS n FROM s GROUP BY g")
     want_names.update({"m1": ["x", "y", "g"], "m3": ["ax", "g", "my"], "m4": ["med", "g"], "m2": ["g", "sx", "n"]})
     checks["CREATE OR REPLACE of the same query in another order keeps its rows (the same row ids), a plain one and an avg one"] = \
-        "kept" in str(kept1) and "kept" in str(kept3) and names("m1") == ["x", "y", "g"] and ids("m1") == m1_ids and names("m3") == ["ax", "g", "my"] \
+        in_place(kept1) and in_place(kept3) and names("m1") == ["x", "y", "g"] and ids("m1") == m1_ids and names("m3") == ["ax", "g", "my"] \
         and rows("m1", ["y", "g", "x"]) == want["m1"] and rows("m3", ["g", "my", "ax"]) == want["m3"]
-    checks["a new name or new options make it again, with the same answers"] = "kept" not in str(again4) and "kept" not in str(again2) \
+    checks["a new name or new options make it again, with the same answers"] = not in_place(again4) and not in_place(again2) \
         and until(lambda: rows("m4", ["med", "g"]), want["m4"], 20) == want["m4"] and until(lambda: rows("m2", ["n", "g", "sx"]), want["m2"], 20) == want["m2"] \
         and names("m4") == ["med", "g"] and names("m2") == ["g", "sx", "n"]
     # Refused by name
@@ -12470,7 +12471,7 @@ def viewtext():
     checks["the second node gives the moved text"] = until(lambda: shown("MATERIALIZED VIEW", "mm", A.port + 1), mm_after, 10) == mm_after
     mm_ids = ids("mm")
     replaced = q("CREATE OR REPLACE MATERIALIZED VIEW mm AS\nSELECT g, -- first now\n  sum(x) AS sx,\n  count(*) AS n\nFROM s\nGROUP BY g")
-    checks["CREATE OR REPLACE in another order keeps its rows and shows its own text"] = "kept" in str(replaced) and ids("mm") == mm_ids \
+    checks["CREATE OR REPLACE in another order keeps its rows and shows its own text"] = isinstance(replaced, dict) and str(replaced.get("rows", "")).startswith("kept") and ids("mm") == mm_ids \
         and shown("MATERIALIZED VIEW", "mm") == "CREATE MATERIALIZED VIEW mm AS\nSELECT g, -- first now\n  sum(x) AS sx,\n  count(*) AS n\nFROM s\nGROUP BY g;"
     # The Postgres port keeps it too
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pgp:

@@ -40,6 +40,11 @@ pub type Said = Arc<dyn Fn() -> Vec<(&'static str, String)> + Send + Sync>;
 const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reached the bucket this long steps aside
 const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
+/// A client's statement that has run this long makes its node busy: a busy node about to claim the next term first waits
+/// `YIELD` for an idle member to claim it (`yields`).
+const BUSY: Duration = Duration::from_secs(1);
+/// How long a busy node waits for an idle member to claim the next term instead of it (`yields`).
+const YIELD: Duration = Duration::from_secs(3);
 
 pub struct Cluster {
     pub addr: String, // a node is known by its address
@@ -303,9 +308,16 @@ impl Cluster {
                     // seconds (claiming needs it): if the bucket was down for everyone, the leader
                     // reaches it again in those seconds, and keeps leading.
                     match latest(&store).await {
-                        Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]),
+                        Ok(Some(t)) if t.n > self.leader.n => {
+                            self.before_following(Some(&t), &said).await;
+                            self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
+                        }
                         Ok(_) if reached.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) => {
-                            if claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.is_ok() {
+                            if let Some(t) = self.yields(&store).await {
+                                self.before_following(Some(&t), &said).await;
+                                self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
+                            }
+                            if self.claim_next(&store, &lake, &said).await.is_ok() {
                                 self.node.life.restart("the leader can't reach the bucket: the next term was claimed", &[]);
                             }
                         }
@@ -336,8 +348,14 @@ impl Cluster {
                     }
                     // A leader that stepped down is gone for good: the next term at once.
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
-                        if !matches!(latest(&store).await, Ok(Some(t)) if t.n > self.leader.n) {
-                            claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.ok();
+                        match latest(&store).await {
+                            Ok(Some(t)) if t.n > self.leader.n => self.before_following(Some(&t), &said).await,
+                            _ => match self.yields(&store).await {
+                                Some(t) => self.before_following(Some(&t), &said).await,
+                                None => {
+                                    self.claim_next(&store, &lake, &said).await.ok();
+                                }
+                            },
                         }
                         self.node.life.restart("the leader stepped down", &[]);
                     }
@@ -345,11 +363,19 @@ impl Cluster {
                     // hears it). One that never reached it — say, outside the cluster's network —
                     // only once the leader is gone (`alive`): it never deposes a live one.
                     Err(_) if self.may_lead && if self.heard.load(std::sync::atomic::Ordering::Relaxed) { !self.leader_ok() } else { !alive(&store, &self.leader, Some(self.node.at(&lake))).await || deaf(&store, &self.leader, Some(self.node.at(&lake))).await } => match latest(&store).await {
-                        Ok(Some(t)) if t.n > self.leader.n => self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]), // follow it
+                        Ok(Some(t)) if t.n > self.leader.n => { // follow it
+                            self.before_following(Some(&t), &said).await;
+                            self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
+                        }
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
                         Ok(_) if slow && still_there(&store, &self.leader, &mut ear, &mut there_since).await => {} // a leader there, slow to reach
                         Ok(_) => {
-                            claim(&store, self.leader.n + 1, &self.addr, self.node.at(&lake)).await.ok(); // we win the term, or someone else does
+                            match self.yields(&store).await {
+                                Some(t) => self.before_following(Some(&t), &said).await,
+                                None => {
+                                    self.claim_next(&store, &lake, &said).await.ok(); // we win the term, or someone else does
+                                }
+                            }
                             self.node.life.restart("the leader stopped answering (and no peer hears it): the next term was claimed", &[]);
                         }
                         Err(_) => {} // can't reach the bucket either: wait
@@ -375,10 +401,14 @@ impl Cluster {
                     let now = said();
                     if !now.is_empty() || told {
                         told = !now.is_empty();
-                        let told = now.into_iter().fold(Call::post(format!("/cluster/said?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v));
-                        let _ = crate::calls::call(&self.node, &self.leader.addr, told.timeout(Duration::from_secs(2))).await; // (missed: said again next second)
+                        self.tell(&self.leader.addr, &said).await;
                     }
-                    if down.load(std::sync::atomic::Ordering::Relaxed) && matches!(latest(&store).await, Ok(Some(t)) if t.n != self.leader.n) {
+                    let newer = match down.load(std::sync::atomic::Ordering::Relaxed) {
+                        true => latest(&store).await.ok().flatten().filter(|t| t.n != self.leader.n),
+                        false => None,
+                    };
+                    if let Some(t) = newer {
+                        self.before_following(Some(&t), &said).await;
                         self.node.life.restart("another leads", &[]);
                     }
                 }
@@ -386,7 +416,14 @@ impl Cluster {
                 // catalog's WAL as well, or what it committed in its last seconds (not yet in the
                 // files our view reads) would stay invisible until a new leader appears.
                 gone = if streamed && !self.leader_alive().await { gone + 1 } else { 0 };
-                if gone >= 2 || matches!(latest(&store).await, Ok(Some(t)) if t.n != self.leader.n) {
+                let newer = match gone >= 2 {
+                    true => None, // (gone: it restarts at once)
+                    false => latest(&store).await.ok().flatten().filter(|t| t.n != self.leader.n),
+                };
+                if gone >= 2 || newer.is_some() {
+                    if let Some(t) = newer {
+                        self.before_following(Some(&t), &said).await;
+                    }
                     self.node.life.restart("the leader is gone or another leads", &[]);
                 }
             }
@@ -408,6 +445,79 @@ impl Cluster {
             }
         }
         false
+    }
+
+    /// Tell `to` (a leader) the oldest start of this node's running statements (`said`), as a beat does: its expiry keeps the
+    /// files they read (`readings.rs`). A miss is told again next second.
+    async fn tell(&self, to: &str, said: &Said) {
+        let told = said().into_iter().fold(Call::post(format!("/cluster/said?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v));
+        let _ = crate::calls::call(&self.node, to, told.timeout(Duration::from_secs(2))).await; // (missed: said again next second)
+    }
+
+    /// Term `t` is newer than ours and another node leads it, at an address other than our leader's: this node follows it
+    /// (`before_following`). (A new leader at our leader's address gets this node's commit stream and flushes, which still go
+    /// there: then it restarts at once, as before.)
+    fn led_elsewhere(&self, t: &Term) -> bool { t.n > self.leader.n && !t.addr.is_empty() && t.addr != self.addr && t.addr != self.leader.addr }
+
+    /// Before restarting to follow `t`: new requests are turned away and the running ones answer, for at most
+    /// `follow_bound`, while this node tells `t`'s leader each second what they read (`tell`). So a leader change cuts no
+    /// long statement here. Its job runner starts no new turn (`following`), and its view is emptied: `nodes()` is then empty,
+    /// so no shard and no new spread runs here, and the new leader's placement (`place::Shards::here`) never lists it, since it
+    /// never beats the new leader. A run already going finishes or fails; its commit is fenced by its progress mark.
+    async fn before_following(&self, t: Option<&Term>, said: &Said) {
+        let Some(t) = t.filter(|t| self.led_elsewhere(t)) else { return };
+        let bound = follow_bound(&self.node);
+        if bound.is_zero() {
+            return;
+        }
+        self.node.drain.follows();
+        self.node.drain.begin();
+        *self.view.lock().unwrap() = vec![];
+        *self.view_releases.lock().unwrap() = None;
+        let tell = async {
+            loop {
+                self.tell(&t.addr, said).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let left = tokio::select! {
+            left = self.node.drain.settle(0, bound, |left| eprintln!("term {} is led by {}: this node restarts to follow it once its {left} running request(s) answer (at most {} s)", t.n, t.addr, bound.as_secs_f64())) => left,
+            _ = tell => 0,
+        };
+        if left > 0 {
+            eprintln!("restarting with {left} request(s) still running after {} s (PONDRA_FOLLOW_DRAIN_SECS)", bound.as_secs_f64());
+        }
+        if self.node.drain.stopping() {
+            std::future::pending::<()>().await // (a stop began meanwhile: it ends the node, and a restart would run the binary again)
+        }
+    }
+
+    /// About to claim the next term while one of this node's clients' statements has run `BUSY` or more (`Drain::oldest_asked`):
+    /// waits `YIELD` for an idle member to claim it instead, so this node follows it (`before_following`) and the statement isn't
+    /// cut by the claimer's restart. The term another member claimed meanwhile, or None: claim. (Failover is `YIELD` later only when
+    /// every member is busy.)
+    async fn yields(&self, store: &Store) -> Option<Term> {
+        if self.node.drain.oldest_asked() < Some(BUSY) {
+            return None;
+        }
+        tokio::time::sleep(YIELD).await;
+        match latest(store).await {
+            Ok(Some(t)) if self.led_elsewhere(&t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Claims the term after our leader's (`claim`): Ok(true) if it is ours. Ok(false): another node claimed it first, so this node
+    /// follows that term (`before_following`) before its caller restarts. Err: the claim failed, and may have gone through.
+    async fn claim_next(&self, store: &Store, lake: &str, said: &Said) -> Result<bool> {
+        match claim(store, self.leader.n + 1, &self.addr, self.node.at(lake)).await? {
+            Some(_) => Ok(true),
+            None => {
+                let t = latest(store).await.ok().flatten();
+                self.before_following(t.as_ref(), said).await;
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -465,6 +575,13 @@ impl Members for Cluster {
 /// The node's own cluster, when `app` is a node's: a door that needs what only a node has (beats, releases, the
 /// leader's status) asks here, and answers 404 when there is none.
 pub fn of(app: &crate::app::App) -> Option<&Cluster> { app.members.as_any().downcast_ref::<Cluster>() }
+
+/// How long a node that follows a newer term led elsewhere lets its requests answer before it restarts (`PONDRA_FOLLOW_DRAIN_SECS`,
+/// 300; 0: as a claimer's restart): no claim waits on it, so no lease bounds it, as `drain::rejoin`'s cap does a claimer's. Its
+/// own settings first, as `tier.rs` reads its own, else the table's.
+fn follow_bound(node: &crate::node_state::NodeState) -> Duration {
+    node.settings.parse::<f64>("PONDRA_FOLLOW_DRAIN_SECS").and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_else(|| crate::env::secs("PONDRA_FOLLOW_DRAIN_SECS"))
+}
 
 /// Does term `t`'s leader answer from here, as its leader?
 async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
