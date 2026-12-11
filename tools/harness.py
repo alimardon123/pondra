@@ -2725,12 +2725,14 @@ def serverless_idle(port):
     code = ended(node, 30)
     checks["a used, then nobody for 2 s: it ends by itself (exit 0), saying why"] = code == 0 and "it stops (--idle-exit)" in open(node.log).read()
     quiet_s = round(time.time() - t, 2)
-    # b. the next start leads at once (the term was given back), and finds every row tiered (nothing was left in the log)
+    # b. the next start leads at once (the term was given back), and finds every row tiered (nothing was left in the log): t's
+    # rows all in its files. (Not the lake's untiered rows: a node that starts to lead sweeps the monitors at once, and its
+    # rows of pondra$monitors are in the log for a moment, as any write's are.)
     t = time.time()
     plain = Node(lake, port + 1).start()
-    stats = call(plain.port, "GET", "/stats")
+    filed = sql(plain.port, "SELECT rows_in_files AS n FROM pondra.tables WHERE name = 't'")
     checks["b the next node leads at once and finds the rows tiered"] = (time.time() - t < 10 and "pondra leader" in open(plain.log).read()
-                                                                        and stats.get("untiered_rows") == 0
+                                                                        and filed == [{"n": 5000}]
                                                                         and sql(plain.port, "SELECT count(*) AS n FROM t") == [{"n": 5000}])
     # c. a task on a schedule keeps the leader up (it runs only while a node does), said once; suspended, the node ends
     sql(plain.port, "CREATE TASK hourly SCHEDULE '1 hour' AS SELECT 1")
