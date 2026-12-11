@@ -269,11 +269,17 @@ pub fn keys(plan: &LogicalPlan) -> Result<Vec<String>> {
     if joined_windows(plan).is_some() {
         return window_keys(plan);
     }
-    let top = peeled(plan);
     // (a GROUP BY over joins: kept by key from J8 piece 2's P7 on; until then it runs whole, for the reason it had)
-    if matches!(stacked(top, &mut vec![]), Ok(LogicalPlan::Join(_))) {
+    if over_joins(plan) {
         bail!("it reads more than one table");
     }
+    stack_keys(plan)
+}
+
+/// `keys` of a stack of windows and GROUP BYs (`keyed`): over one table, or, under GROUP BYs, over the rows of their
+/// first join (J8 piece 2, which `keys` takes from P7 on; a test keeps one by key so before then).
+pub(crate) fn stack_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
+    let top = peeled(plan);
     let k = keyed(plan)?;
     let names = k.by.iter().map(|key| {
         (0..top.schema().fields().len()).find(|&j| to_base(top, &column_at(top.schema(), j)).as_ref() == Some(key)).map(|j| top.schema().field(j).name().clone())
@@ -284,6 +290,11 @@ pub fn keys(plan: &LogicalPlan) -> Result<Vec<String>> {
         bail!("{f}() answers otherwise as time passes");
     }
     Ok(names)
+}
+
+/// Is `plan` a GROUP BY over joins (J8 piece 2): a stack whose GROUP BYs stand over a join, where `stacked` stops?
+fn over_joins(plan: &LogicalPlan) -> bool {
+    matches!(stacked(peeled(plan), &mut vec![]), Ok(LogicalPlan::Join(_)))
 }
 
 /// What a view of windows over tables joined on their keys needs to be kept by key (`joined`): each
@@ -655,7 +666,6 @@ fn join_under(p: &LogicalPlan) -> Option<&LogicalPlan> {
 /// Where a GROUP BY over joins is cut to the groups a run works out again (J8 piece 2, F4 item 3), worked out on the
 /// view's shape (`shape`: each table an empty scan): `join`, the first join under its key nodes; `leaves`, the tables
 /// under the GROUP BY (each read once), in order; and `cuts`.
-#[cfg_attr(not(test), allow(dead_code))] // (read outside the tests from P3b's `restrict` on)
 struct Cuts {
     join: LogicalPlan,
     leaves: Vec<TableReference>,
@@ -663,7 +673,6 @@ struct Cuts {
 }
 
 /// Table `leaf` read at its rows whose `column` is a touched value of key `key` (`IS NOT DISTINCT FROM`).
-#[cfg_attr(not(test), allow(dead_code))] // (as `Cuts`)
 struct Cut {
     leaf: TableReference,
     key: usize,
@@ -675,7 +684,6 @@ struct Cut {
 /// its rows; and, when the key is a column, every table with a column equal to it through inner equalities
 /// (`under_joins`): each row out holds that column equal to the key, so the table's other rows meet only other groups'
 /// rows. Such a table may be on a padded side: the inner equality over it drops what cutting it pads.
-#[cfg_attr(not(test), allow(dead_code))] // (its first callers outside the tests: P3b's `restrict`, P5's `joins`)
 fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
     let k = keyed(shape)?;
     let join = join_under(&k.low).context("it reads one table")?;
@@ -955,7 +963,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             if upstream.is_some_and(|u| u.sessions.is_some() && u.rerun.is_none()) {
                 return Err(coded("0A000", format!("{source} cuts sessions as they close: make {name} from {source}'s own source")));
             }
-            let joins = joins(lake, plan, sql, source).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}"))?;
+            let joins = joins(lake, plan, sql, source, scope).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}"))?;
             (keys, joins, None, why)
         }
         Rule::Whole => {
@@ -978,14 +986,32 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
 
-/// The tables of this lake a view kept by key joins under its windows (on their keys), its source
-/// among them, each one whose changes it can follow by key; or why not. None when it joins none.
-pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str) -> Result<Vec<String>> {
-    let Some(tables) = joined_windows(plan) else { return Ok(vec![]) };
+/// The tables of this lake a view kept by key joins, its source among them, each one whose changes it can follow by key;
+/// or why not. Under its windows, on their keys; or under its GROUP BYs (J8 piece 2, `over_joins`): every table its
+/// shape reads (`shape`, planned in `scope`; `cuts`: each read once, one at least cut to a key's rows), a keyed one
+/// too, unless it keeps no past to be read as it was at a run's last commit (a ttl, an order: F1 item 7). A stored
+/// view among them is refused: it is planned as its session opens, so a step's change of its tables never reaches it.
+/// None when it joins none, or reads one table (a keyed table's newest rows are a join of its own).
+pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str, scope: &crate::rights::Scope) -> Result<Vec<String>> {
+    let windows = joined_windows(plan);
+    if windows.is_none() && !over_joins(plan) {
+        return Ok(vec![]);
+    }
     let (here, elsewhere) = reads(lake, sql, source).await?;
+    let (tables, why): (Vec<Option<TableReference>>, &'static str) = match &windows {
+        Some(tables) => (tables.iter().map(|(t, _)| scanned(t).cloned()).collect(), "its windows join a view or another lake's table"),
+        None => {
+            ensure!(!elsewhere && !read_through(lake, sql).await?.is_some_and(|w| w.views), "it joins a stored view, another lake's table, a file or a system table");
+            let shape = shape(lake, &crate::sys::planned(sql)?, source, None, scope).await?.context("it joins a table this lake doesn't have")?;
+            if join_under(&keyed(&shape)?.low).is_none() {
+                return Ok(vec![]); // (one keyed table: its newest rows are a join of the run's plan alone)
+            }
+            (cuts(&shape)?.leaves.into_iter().map(Some).collect(), "it joins a table this lake doesn't have")
+        }
+    };
     let mut joins: Vec<String> = vec![];
-    for (t, _) in &tables {
-        let name = scanned(t).and_then(|t| named(t, &here)).filter(|_| !elsewhere).context("its windows join a view or another lake's table")?;
+    for t in &tables {
+        let name = t.as_ref().and_then(|t| named(t, &here)).filter(|_| !elsewhere).context(why)?;
         if joins.contains(name) {
             continue;
         }
@@ -995,7 +1021,8 @@ pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str) -> 
         }
         let meta: TableMeta = lake.cat.get(&table_key(name)).await?.with_context(|| format!("no table {name}"))?;
         let view = lake.cat.get::<View>(&crate::views::view_key(name)).await?;
-        ensure!(meta.key.is_empty(), "{name} is keyed: a new row replaces its key's row, which says nothing of the key that row joined");
+        ensure!(meta.key.is_empty() || windows.is_none(), "{name} is keyed: a new row replaces its key's row, which says nothing of the key that row joined");
+        ensure!(meta.key.is_empty() || (meta.ttl.is_none() && meta.order.is_none()), "{name} is keyed with a ttl or an order: it keeps no past to be read as it was at a run's last commit");
         ensure!(meta.merge.is_empty() && meta.finish.is_none() && meta.history.is_none(), "{name} keeps partial rows, or is a history view");
         ensure!(view.is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()), "{name} cuts sessions as they close");
         joins.push(name.clone());
@@ -1024,13 +1051,16 @@ pub(crate) struct ReadThrough {
     pub objects: Vec<(Option<Arc<Lake>>, String)>,
     /// A name that resolves to nothing, or a view whose names can't be read.
     pub unread: bool,
+    /// A stored view of this lake among them, walked into (a GROUP BY over joins kept by key can't read through one:
+    /// `joins`).
+    pub views: bool,
 }
 
 /// `ReadThrough` of `sql`; None when its names can't be read. The one walk from a view to its tables: a view's reruns
 /// (`reads`) and `pondra.describe`'s `reads` rows take it (12-02 audit L10).
 pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> {
     let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
-    let (mut objects, mut unread, mut seen) = (vec![], false, std::collections::BTreeSet::new());
+    let (mut objects, mut unread, mut views, mut seen) = (vec![], false, false, std::collections::BTreeSet::new());
     while let Some(n) = names.pop() {
         let Ok((other, inner)) = crate::ddl::resolve(lake, &n).await else {
             unread = true;
@@ -1042,6 +1072,7 @@ pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadTh
         }
         if other.is_none() {
             if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&inner)).await? {
+                views = true;
                 match crate::spmd::tables(&v.sql) {
                     Some(t) => names.extend(t), // (a stored view: the tables it reads)
                     None => unread = true,
@@ -1051,7 +1082,7 @@ pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadTh
         }
         objects.push((other, inner));
     }
-    Ok(Some(ReadThrough { objects, unread }))
+    Ok(Some(ReadThrough { objects, unread, views }))
 }
 
 // ---------------------------------------------------------------- the runs (the leader's)
@@ -2494,17 +2525,26 @@ pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<
     collected(&ctx, plan).await
 }
 
-/// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e).
+/// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e). A GROUP BY
+/// over joins cut to its touched keys (J8 piece 2) is read exactly as of `now` (`query::session_as_of`, as its steps
+/// read it: no group of a state that never was, Q7) and cut where its shape's `cuts` say, its shape planned from the
+/// same text.
 pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(SessionContext, LogicalPlan)> {
+    let sql = crate::sys::planned(&v.sql)?;
     let ctx = run_session(lake, v, now).await?;
-    let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
-    let plan = match touched {
-        Some(t) => {
-            kept_as_written(&ctx);
-            restrict(&plan, t, None)?
-        }
-        None => plan,
-    };
+    let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    let Some(t) = touched else { return Ok((ctx, plan)) };
+    if !over_joins(&plan) {
+        kept_as_written(&ctx);
+        let plan = restrict(&plan, t, None)?;
+        return Ok((ctx, plan));
+    }
+    let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the run's: the node's own work)
+    let ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
+    kept_as_written(&ctx);
+    let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    let shape = shape(lake, &sql, &v.source, Some(now), &scope).await?.context("a GROUP BY over joins reads only this lake's tables")?;
+    let plan = restrict(&plan, t, Some(&cuts(&shape)?))?;
     Ok((ctx, plan))
 }
 

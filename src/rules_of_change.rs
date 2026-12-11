@@ -996,7 +996,7 @@ mod tests {
         let planned = crate::sys::planned(&sql)?;
         let ctx = crate::query::session_for(lake, &planned, "", None, scope).await?;
         let plan = crate::engine::sql(&ctx, &planned).await?.logical_plan().clone();
-        let joins = crate::rerun::joins(lake, &plan, &sql, &name).await.is_ok();
+        let joins = crate::rerun::joins(lake, &plan, &sql, &name, scope).await.is_ok();
         let kept = async {
             let (kept, planned) = match crate::views::finished(lake, &ctx, &sql, &plan, scope).await? {
                 Some(_) if partial => anyhow::bail!("{name} is a GROUP BY view, whose table keeps partial rows"), // (made's words, to their first colon)
