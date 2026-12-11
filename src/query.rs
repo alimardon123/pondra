@@ -1459,8 +1459,9 @@ pub const LIGHT_ROWS: usize = 100_000;
 pub const LIGHT_BYTES: usize = 8 << 20;
 
 /// The functions whose answer grows with an argument's value, not with the rows or bytes they read (`repeat('x', n)`,
-/// `range(n)`): a plan that calls one is never light, as its scans' counts don't bound how long a poll builds its value.
-const GROWS: &[&str] = &["repeat", "space", "lpad", "rpad", "array_repeat", "array_resize", "range", "generate_series", "sequence"];
+/// `range(n)`, a width in Spark's format text, `format_string('%100000000s', s)`): a plan that calls one is never light,
+/// as its scans' counts don't bound how long a poll builds its value.
+const GROWS: &[&str] = &["repeat", "space", "lpad", "rpad", "array_repeat", "array_resize", "range", "generate_series", "sequence", "format_string", "printf"];
 
 /// Is `plan` light: is each poll of its run short, so that its partitions may run on the node's own runtime, where they
 /// start at once, rather than wake a thread of the queries' runtime (`spawns::off_node`, which keeps the node's own work
@@ -3030,6 +3031,13 @@ mod tests {
             "SELECT cardinality(range(v)) FROM t",
         ] {
             assert!(!super::light(&plan(sql).await?), "{sql}");
+        }
+        #[cfg(feature = "spark")] // (a width in Spark's format text grows the answer: `printf` is format_string's other name)
+        {
+            ctx.register_udf(datafusion_spark::function::string::format_string().as_ref().clone());
+            for sql in ["SELECT length(format_string('%5s', v)) FROM t", "SELECT length(printf('%5s', v)) FROM t"] {
+                assert!(!super::light(&plan(sql).await?), "{sql}");
+            }
         }
         Ok(())
     }
