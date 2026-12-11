@@ -1458,20 +1458,26 @@ pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext
 pub const LIGHT_ROWS: usize = 100_000;
 pub const LIGHT_BYTES: usize = 8 << 20;
 
+/// The functions whose answer grows with an argument's value, not with the rows or bytes they read (`repeat('x', n)`,
+/// `range(n)`, a width in Spark's format text, `format_string('%100000000s', s)`): a plan that calls one is never light,
+/// as its scans' counts don't bound how long a poll builds its value.
+const GROWS: &[&str] = &["repeat", "space", "lpad", "rpad", "array_repeat", "array_resize", "range", "generate_series", "sequence", "format_string", "printf"];
+
 /// Is `plan` light: is each poll of its run short, so that its partitions may run on the node's own runtime, where they
 /// start at once, rather than wake a thread of the queries' runtime (`spawns::off_node`, which keeps the node's own work
 /// from waiting behind a poll of seconds: a big join's build)? Its scans' rows and bytes are known (exact: not a file's
 /// bytes, which are its compressed ones) and `LIGHT_ROWS` and `LIGHT_BYTES` at most in all, and it has nothing whose work
 /// they don't bound: a join, a recursive query, rows a table function makes
 /// (`range`, `generate_series`) or an unnest, a function of the lake's own (Python's or a Flight server's, which run apart,
-/// `AsyncFuncExec`; an extension's, `OwnCode`). A function made in SQL is SQL in the query by now (`expander`).
+/// `AsyncFuncExec`; an extension's, `OwnCode`), or one whose answer grows with an argument (`GROWS`). A function made in
+/// SQL is SQL in the query by now (`expander`).
 pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     use datafusion::common::stats::Precision;
     let own = crate::registry::get().find::<OwnCode>();
     fn walk(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>, read: &mut (usize, usize)) -> bool {
         let name = p.name();
         let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
-        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || own.is_some_and(|own| own.called(p)) {
+        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || unbounded(p, own) {
             return false;
         }
         let children = p.children();
@@ -1488,6 +1494,22 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
         children.into_iter().all(|c| walk(c, own, read))
     }
     walk(plan, own, &mut (0, 0))
+}
+
+/// Does `p` call a function whose work its scans' counts don't bound: one of `GROWS`, or one of the lake's own code
+/// (`own`'s: in its expressions, as one of its aggregates or as a window function)? Its expressions are walked once, for
+/// both.
+fn unbounded(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let scalar = |f: &datafusion::logical_expr::ScalarUDF| GROWS.contains(&f.name()) || own.is_some_and(|own| own.scalar.iter().any(|is| is(f)));
+    let mut found = false;
+    let _ = p.apply_expressions(&mut |e| {
+        e.apply(|e| {
+            found |= e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| scalar(f.fun()));
+            Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    });
+    found || own.is_some_and(|own| own.aggregates(p))
 }
 
 /// The functions that run code of their own, whatever the rows (an extension's: the extension host's parts), as the
@@ -1508,18 +1530,19 @@ impl OwnCode {
         self.aggregate.push(aggregate);
     }
 
-    /// Does `p` call one, in its expressions or as one of its aggregates?
-    fn called(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
-        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-        use datafusion::physical_expr::ScalarFunctionExpr;
-        let mut own = false;
-        let _ = p.apply_expressions(&mut |e| {
-            e.apply(|e| {
-                own |= e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| self.scalar.iter().any(|is| is(f.fun())));
-                Ok(if own { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })
-        });
-        own || p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| self.aggregate.iter().any(|is| is(f.fun()))))
+    /// Does `p` call an aggregate one, as one of its aggregates or as a window function (an aggregate over a window)? (A
+    /// scalar one: `unbounded`'s walk of its expressions.)
+    fn aggregates(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
+        use datafusion::physical_expr::window::{PlainAggregateWindowExpr, SlidingAggregateWindowExpr};
+        use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+        let aggregate = |f: &datafusion::physical_expr::aggregate::AggregateFunctionExpr| self.aggregate.iter().any(|is| is(f.fun()));
+        let windows = p.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr()).or_else(|| p.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
+        fn over(w: &Arc<dyn datafusion::physical_expr::window::WindowExpr>) -> Option<&datafusion::physical_expr::aggregate::AggregateFunctionExpr> {
+            let w = w.as_any();
+            w.downcast_ref::<PlainAggregateWindowExpr>().map(|a| a.get_aggregate_expr()).or_else(|| w.downcast_ref::<SlidingAggregateWindowExpr>().map(|a| a.get_aggregate_expr()))
+        }
+        p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| aggregate(&**f)))
+            || windows.is_some_and(|w| w.iter().filter_map(over).any(aggregate))
     }
 }
 
@@ -3013,8 +3036,50 @@ mod tests {
             "SELECT value FROM range(10)",
             "SELECT unnest([v, v]) FROM t",
             "SELECT apart(v) FROM t",
+            "SELECT length(repeat('x', v)) FROM t",
+            "SELECT cardinality(range(v)) FROM t",
         ] {
             assert!(!super::light(&plan(sql).await?), "{sql}");
+        }
+        #[cfg(feature = "spark")] // (a width in Spark's format text grows the answer: `printf` is format_string's other name)
+        {
+            ctx.register_udf(datafusion_spark::function::string::format_string().as_ref().clone());
+            for sql in ["SELECT length(format_string('%5s', v)) FROM t", "SELECT length(printf('%5s', v)) FROM t"] {
+                assert!(!super::light(&plan(sql).await?), "{sql}");
+            }
+        }
+        Ok(())
+    }
+
+    /// `OwnCode`: a function of its own is found where the plan aggregates with it and where it runs over a window.
+    #[tokio::test]
+    async fn own_code_is_found_in_aggregates_and_windows() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use std::sync::Arc;
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..64)) as ArrayRef])?;
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])?))?;
+        // (sum stands for an extension's aggregate)
+        let own = super::OwnCode { scalar: vec![], aggregate: vec![|f| f.name() == "sum"] };
+        for (sql, called) in [
+            ("SELECT sum(v) FROM t", true),
+            ("SELECT sum(v) OVER () FROM t", true),
+            ("SELECT sum(v) OVER (ORDER BY v) FROM t", true),
+            ("SELECT sum(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", true),
+            ("SELECT max(v) OVER (ORDER BY v) FROM t", false),
+            ("SELECT max(v) FROM t", false),
+        ] {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let mut found = false;
+            plan.apply(|p| {
+                found |= super::unbounded(p, Some(&own));
+                Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+            })?;
+            assert_eq!(found, called, "{sql}");
         }
         Ok(())
     }
