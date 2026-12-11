@@ -139,62 +139,49 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
 
 /// Is one of these keys (`keys`: the key columns in the table's key order, named as SQL names them, one
 /// row per key) held by a live row of `table`, as this node has it now? A deleted key is free. A table
-/// without `order` and up to 1,000 keys of types the point lookup reads (integers, text) are looked up one
-/// by one (`serve::lookup_versioned`, on the stored `meta`: the log tail, then the files by their key
+/// without `order` and up to `POINT_KEYS` keys of types the point lookup reads (integers, text) are one
+/// batched lookup (`serve::held_many`, on the stored `meta`: the log tail, then the files by their key
 /// ranges); more keys, or an `order` table (its lookups go through SQL: invariant 79), are one query, the
 /// keys as a table of their own, so the files' key ranges prune. Returns the first key held, as Postgres's
 /// DETAIL writes it.
 pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch) -> Result<Option<String>> {
     if pointable(meta, keys.num_rows()) {
-        // (the lookups LOOKUPS at a time, in order: the first held is named, as one after another named it; 12-08 audit L6)
-        use futures::{StreamExt, TryStreamExt};
-        let mut each = futures::stream::iter(0..keys.num_rows()).map(|i| async move { Ok::<_, anyhow::Error>(point_held(lake, table, meta, keys, i).await?.then_some(i)) }).buffered(LOOKUPS);
-        while let Some(held) = each.try_next().await? {
-            if let Some(i) = held {
-                return Ok(Some(shown(keys.columns(), i)));
-            }
-        }
-        return Ok(None);
+        // (the first key held, in order, is the one named, as the keys' one-by-one lookups named it; 12-08 audit L6)
+        let stored = crate::txn::stored_as(lake, table);
+        let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
+        return Ok(held.iter().position(|h| *h).map(|i| shown(keys.columns(), i)));
     }
     let found = holders(lake, table, keys, lake.visible(), " LIMIT 1").await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
 }
 
-/// Point lookups a key or link check runs at once (`held`, `held_now`), each a read of the log tail and of the files whose
-/// ranges hold its key: a write's keys, up to 1,000, no longer wait one after another (12-08 audit L6).
-pub(crate) const LOOKUPS: usize = 16;
+/// The most keys one batched lookup takes (`serve::found_many`, `held_many`): more are one query, where the keys as a table of
+/// their own let the files' key ranges prune.
+const POINT_KEYS: usize = 1_000;
 
-/// Can `rows` keys of `meta`'s table be looked up one by one (`serve::lookup_versioned`), each a point read of the log tail
+/// Can `rows` keys of `meta`'s table be looked up at once (`serve::found_many`, `held_many`), each a point read of the log tail
 /// and the files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text, and at
-/// most 1,000 keys (more are one query).
+/// most `POINT_KEYS` keys (more are one query).
 pub(crate) fn pointable(meta: &TableMeta, rows: usize) -> bool {
-    meta.ids && meta.order.is_none() && rows <= 1000 && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)))
-}
-
-/// Does a live row of `table` hold row `i` of `keys` (its key's columns, in the key's order), looked up as `pointable` says.
-/// A table a transaction's CREATE TABLE made under a hidden name is read there: its rows in the log are (step 10, T9).
-async fn point_held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, i: usize) -> Result<bool> {
-    let stored = crate::txn::stored_as(lake, table);
-    let values = keys.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i)).collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(crate::serve::lookup_versioned(lake, stored.as_deref().unwrap_or(table), meta, &values).await?.is_some())
+    meta.ids && meta.order.is_none() && rows <= POINT_KEYS && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)))
 }
 
 /// Which rows of `values` (a FOREIGN KEY's, one per key, its columns named as `on`, the parent's SQL names, none NULL) a live
-/// row of `table` (its entry `meta`) holds now. Where `on` is the table's PRIMARY KEY in its order and `pointable`, each is
-/// a point lookup, as a key's check is (`held`): a one-row write asks no query. Else one query (`held_of`).
+/// row of `table` (its entry `meta`) holds now. Where `on` is the table's PRIMARY KEY in its order, `pointable`, and each column
+/// an integer or text (a FOREIGN KEY may join a DOUBLE or a DECIMAL child column to an integer parent key: a cast would truncate
+/// 5.7 to 5 and call it held, where `=` refuses it; those take `held_of`), one batched lookup, as a key's check is (`held`): a
+/// one-row write asks no query. Else one query (`held_of`).
 pub async fn held_now(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch, on: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
-    if !(pointable(meta, values.num_rows()) && sql_key(meta) == on) {
+    use datafusion::arrow::datatypes::DataType::{Int16, Int32, Int64, Int8, LargeUtf8, UInt16, UInt32, UInt64, UInt8, Utf8, Utf8View};
+    let plain = |c: &str| values.column_by_name(c).is_some_and(|a| matches!(a.data_type(), Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Utf8 | LargeUtf8 | Utf8View));
+    if !(pointable(meta, values.num_rows()) && sql_key(meta) == on && on.iter().all(|c| plain(c.as_str()))) {
         return held_of(lake, table, values, on, lake.visible()).await;
     }
     let keys = RecordBatch::try_from_iter(on.iter().map(|c| Ok((c.as_str(), values.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?)?;
-    use futures::{StreamExt, TryStreamExt};
-    let keys = &keys;
-    let out: Vec<bool> = futures::stream::iter(0..keys.num_rows())
-        .map(|i| async move { Ok::<_, anyhow::Error>(keys.columns().iter().all(|c| c.is_valid(i)) && point_held(lake, table, meta, keys, i).await?) })
-        .buffered(LOOKUPS)
-        .try_collect()
-        .await?;
-    Ok(datafusion::arrow::array::BooleanArray::from(out))
+    let stored = crate::txn::stored_as(lake, table);
+    // (a key with a NULL in it is held by none: `held_many` finds no such key)
+    let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
+    Ok(datafusion::arrow::array::BooleanArray::from(held))
 }
 
 /// Which rows of `rows` a live row of `table` holds the `on` columns of (as SQL names them), as of `upto`: an upsert's whose
