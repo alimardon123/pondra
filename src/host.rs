@@ -291,7 +291,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
         if m.finish.is_some() {
             // (a view that finishes its answers shows the columns it answers, SQL's names as `SELECT *` shows them, not its partial ones)
             let l = m.described();
-            return Some(Relation::Columns(l.list().columns.iter().filter(|c| !l.marker(&c.name)).map(|c| (c.name.clone(), c.held.as_deref().and_then(Ty::of))).collect()));
+            return Some(Relation::Columns(l.list().columns.iter().filter(|c| !l.marker(&c.name)).map(|c| (c.name.clone(), held(c))).collect()));
         }
         return Some(Relation::Columns(typed_columns(&m)));
     }
@@ -302,5 +302,12 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
 /// A table's columns as SQL sees them, in order, without an upsert table's delete markers, each with the type the port names it
 /// by: from its column list, each column's facts by its stored name.
 fn typed_columns(m: &Arc<TableMeta>) -> Vec<(String, Option<Ty>)> {
-    m.cols().sql().filter(|c| !m.marker(&c.stored)).map(|c| (c.name.clone(), m.col(&c.stored).and_then(|c| c.held.as_deref()).and_then(Ty::of))).collect()
+    m.cols().sql().filter(|c| !m.marker(&c.stored)).map(|c| (c.name.clone(), m.col(&c.stored).and_then(held))).collect()
+}
+
+/// The type the port names a table's column by: the type it is held as (`Col::held`: uuid, json, jsonb, varchar(n)), or
+/// the named enum type it is of (an `ENUM('a', 'b')` written in the column has no type of its own: text). The trace's
+/// columns and a key lookup's (`serve::Point::types`) both read it.
+pub(crate) fn held(c: &crate::store::Col) -> Option<Ty> {
+    c.held.as_deref().and_then(Ty::of).or_else(|| c.labels.as_ref()?.of.as_deref().map(|name| Ty::Enum(name.into())))
 }

@@ -456,6 +456,10 @@ fn oid(kind: &str, name: &str) -> u32 {
     16384 + h % 2_000_000_000
 }
 
+/// An enum type's oid, by its name as the lake keeps it (`schema.name`, or `name` in public): `pg_type`'s, `pg_attribute`'s
+/// and the port's for a column of it (`pg::field_type`). Its name's alone, so every node and every restart says the same.
+pub(crate) fn enum_oid(name: &str) -> u32 { oid("ty", name) }
+
 const TEMP: &str = "pg_temp_1"; // (a session's temporary tables' schema)
 
 /// An enum column's type, as Postgres's catalog has it (`types.rs`): 4 bytes, passed by value.
@@ -583,7 +587,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         // (an enum column is the type it was declared with, when the lake still has that type; a uuid column is
         // uuid; a VARCHAR(n) column character varying(n), its typmod n + 4 as Postgres keeps it)
         let enums = l.list().columns.iter().filter_map(|c| {
-            let t = oid("ty", c.labels.as_ref()?.of.as_deref()?);
+            let t = enum_oid(c.labels.as_ref()?.of.as_deref()?);
             types.iter().any(|x| x.oid == t).then(|| (c.name.clone(), (t, -1)))
         });
         let typed = enums.chain(held_types(&l)).collect();
@@ -825,7 +829,7 @@ async fn enum_types(lake: &Lake) -> Result<Vec<EnumType>> {
     Ok(all.into_iter().map(|(k, t)| {
         let name = &k[3..]; // (the type's name as the lake has it: `schema.name`, or `name` in public)
         let (schema, short) = crate::text::split(name);
-        EnumType { oid: oid("ty", name), array: oid("ta", name), schema: schema.into(), name: short.into(), labels: t.labels }
+        EnumType { oid: enum_oid(name), array: oid("ta", name), schema: schema.into(), name: short.into(), labels: t.labels }
     }).collect())
 }
 
@@ -1794,6 +1798,12 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
                 TYPES.iter().find(|t| t.1 == x || t.2 == x).map(|t| t.0).or_else(|| arrays().find(|a| a.1 == x || a.2 == x).map(|a| a.0)).or(match x.as_str() {
                     "int" | "integer" => Some(23), "bigint" => Some(20), "smallint" => Some(21), "float" | "double" => Some(701), "string" | "varchar" => Some(1043), "boolean" => Some(16),
                     "timestamp" => Some(1114), "decimal" => Some(1700), "character varying" => Some(1043), _ => None,
+                }).or_else(|| {
+                    // (an enum type of the lake, by its name or `schema.name`, and its array type by `_name`: psycopg's
+                    // EnumInfo looks a type up so, `to_regtype('mood')`)
+                    let (array, x) = x.strip_prefix('_').map_or((false, x.as_str()), |x| (true, x));
+                    let t = lk.types.iter().find(|t| t.name == x || (t.schema.len() + 1 + t.name.len() == x.len() && x.starts_with(&t.schema) && x[t.schema.len()..].starts_with('.') && x.ends_with(&t.name)))?;
+                    Some(if array { t.array } else { t.oid })
                 })
             };
             let out = (0..n).map(|i| match v[i].as_deref() {
@@ -2102,6 +2112,37 @@ const INFO_TABLES: &[&str] = &["schemata", "tables", "columns", "views", "table_
     "constraint_column_usage", "sequences", "table_privileges", "column_privileges", "routine_privileges"];
 
 // ---------------------------------------------------------------- Postgres's SQL, said DataFusion's way
+
+/// asyncpg's lookup of the types a statement's columns or parameters are that it has no codec for (an enum's oid, a vector's):
+/// `introspection.INTRO_LOOKUP_TYPES`, a recursive walk to each type's base, element, range and attribute types. It answers
+/// its own query only here (`driver_query`): the lake's catalog has no domain, range or composite type, so the walk is a
+/// type and, for an array, its element, one deeper, with the same columns, and the same parameter, a list of oids. Without
+/// it asyncpg can't read such a column at all (it has no fallback).
+const ASYNCPG_TYPES: &str = "WITH ti AS (
+    SELECT t.oid AS oid, ns.nspname AS ns, t.typname AS name, t.typtype AS kind, CAST(NULL AS oid) AS basetype, t.typelem AS elemtype,
+        elem_t.typdelim AS elemdelim, CAST(NULL AS oid) AS range_subtype, CAST(NULL AS oid[]) AS attrtypoids, CAST(NULL AS text[]) AS attrnames
+    FROM pg_catalog.pg_type AS t
+    INNER JOIN pg_catalog.pg_namespace AS ns ON ns.oid = t.typnamespace
+    LEFT JOIN pg_catalog.pg_type AS elem_t ON t.typlen = -1 AND t.typelem != 0 AND t.typelem = elem_t.oid
+), tree AS (
+    SELECT ti.*, 0 AS depth FROM ti WHERE ti.oid = any($1::oid[])
+    UNION ALL
+    SELECT e.*, 1 AS depth FROM ti AS e INNER JOIN ti AS r ON e.oid = r.elemtype WHERE r.oid = any($1::oid[])
+)
+SELECT DISTINCT *, basetype::regtype::text AS basetype_name, elemtype::regtype::text AS elemtype_name, range_subtype::regtype::text AS range_subtype_name
+FROM tree ORDER BY depth DESC";
+
+/// The query Pondra answers in place of a driver's own catalog query that DataFusion can't plan as written (`ASYNCPG_TYPES`),
+/// known by its words: the same columns, read the lake's way, over the same list of oids: `$1` where the statement is
+/// described, the value bound in its place where it runs (`pg::bind` writes it into the driver's text first).
+pub(crate) fn driver_query(sql: &str) -> Option<String> {
+    if !(sql.contains("typeinfo_tree") && sql.contains("attrtypoids")) {
+        return None;
+    }
+    let at = sql.find("any(")? + "any(".len();
+    let list = &sql[at..at + sql[at..].find("::oid[])")?];
+    Some(ASYNCPG_TYPES.replace("$1", list.trim()))
+}
 
 /// `sql` with what only Postgres says said so DataFusion takes it: catalog tables by their
 /// schema, `OPERATOR(pg_catalog.~)` as `~`, `::regclass` and its kin as functions, `COLLATE`
@@ -2628,6 +2669,7 @@ impl VisitorMut for Rewriter<'_> {
                     "float4" => expr(&format!("CAST({inner} AS REAL)")),
                     "float8" => expr(&format!("CAST({inner} AS DOUBLE)")),
                     "text[]" | "name[]" | "_text" => expr(&format!("CAST({inner} AS VARCHAR[])")),
+                    "oid[]" | "_oid" | "regtype[]" => expr(&format!("CAST({inner} AS INT UNSIGNED[])")), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
                     _ => None,
                 }
             }
