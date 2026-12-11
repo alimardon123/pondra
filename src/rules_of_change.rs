@@ -273,9 +273,11 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
 /// this): reading it twice, or below the view's own GROUP BY if it has one (`views::top_aggregate`), the first node that reads it and
 /// whose rule isn't row by row or the join's ("a window function over o looks across its rows").
 pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Option<String> {
+    // (each read of `of` once: its scan, or the alias of its plan inlined with no scan of it under it, as a table read
+    // through `query::named` is: a column renamed, dropped, moved or read as another type)
     let mut scans = 0;
     let _ = plan.apply_with_subqueries(|n| {
-        scans += matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(of)) as usize;
+        scans += (crate::rerun::names(n, of) && !n.inputs().iter().any(|i| reads(i, of))) as usize;
         Ok(TreeNodeRecursion::Continue)
     });
     if scans > 1 {
@@ -284,11 +286,12 @@ pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> O
     walk(rules, crate::views::top_aggregate(plan).map_or(plan, |a| a.inputs()[0]), of).into_iter().find(|n| n.reads && !matches!(n.rule, Rule::OnChange | Rule::Join)).map(|n| format!("{} over {of} looks across its rows", n.words))
 }
 
-/// Does `n` read table `of`: a scan of it, `n` or under it, subqueries included (`across`' test)?
+/// Does `n` read table `of`: a scan of it or the alias of its plan inlined (`rerun::names`), `n` or under it,
+/// subqueries included (`across`' test)?
 fn reads(n: &LogicalPlan, of: &TableReference) -> bool {
     let mut found = false;
     let _ = n.apply_with_subqueries(|p| {
-        found = matches!(p, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(of));
+        found = crate::rerun::names(p, of);
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
@@ -1026,6 +1029,7 @@ mod tests {
             ("o", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["c", "Utf8"], ["amount", "Int64"], ["ts", "Timestamp(Microsecond, None)"]]}"#),
             ("m", r#"{"columns": [["g", "Utf8"], ["who", "Utf8"]]}"#),
             ("orders", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["buyer", "Utf8"], ["amount", "Int64"], ["status", "Utf8"]]}"#),
+            ("ro", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#),
             ("customer_changes", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["city", "Utf8"], ["op", "Utf8"], ["at", "Int64"]]}"#),
             ("k", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["v", "Int64"]], "key": ["id"]}"#),
             ("person", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["email_address", "Utf8"], ["credit_card", "Utf8"], ["city", "Utf8"], ["state", "Utf8"], ["extra", "Utf8"], ["date_time", "Timestamp(Microsecond, None)"]]}"#),
@@ -1035,7 +1039,7 @@ mod tests {
         for (name, spec) in tables {
             crate::write::create_table(&lake, name, spec).await?;
         }
-        for setup in ["CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes", "CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL"] {
+        for setup in ["ALTER TABLE ro RENAME COLUMN amount TO total", "CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes", "CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL"] {
             let Some(Stmt::Ddl(ds)) = crate::write::parse(setup) else { panic!("{setup}") };
             crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
         }
@@ -1091,6 +1095,9 @@ mod tests {
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),
             ("running_total", "SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM o", "full", w("a window function over o looks across its rows")),
             ("ordered", "SELECT id, amount FROM o ORDER BY id", "full", w("ORDER BY or LIMIT over o looks across its rows")),
+            // (a table with a renamed column is read through `query::named`'s view: its source seen all the same)
+            ("ranked_renamed", "SELECT id, total FROM ro ORDER BY total DESC LIMIT 2", "full", k("ORDER BY or LIMIT over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
+            ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", w("a window function over ro looks across its rows")),
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
             ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "incremental", None),
