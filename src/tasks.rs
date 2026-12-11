@@ -145,6 +145,9 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
     for (key, task) in &all {
         let shards = crate::place::Shards::here(members, &format!("task:{}", &key[2..]), task.shards as usize);
         for (s, producer) in producers(&key[2..], task).into_iter().enumerate() {
+            if !shards.runs(s as u32) {
+                continue; // (another node's shard: its progress is that node's to read)
+            }
             // (a shard whose progress can't be read waits for the next wake; the others' runs still go, and its error is the
             // job's once they end: run_all's backoff and its line in the log)
             let done: u64 = match lake.cat.get(&producer_key(&producer)).await {
@@ -154,7 +157,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                     continue;
                 }
             };
-            if hwm <= done || !shards.runs(s as u32) {
+            if hwm <= done {
                 continue;
             }
             let Some(turn) = kept.turns.take(&producer, &producer, std::mem::take, |x| x.own.is_none_or(|t| t <= now)) else { continue }; // (running, or backing off)
