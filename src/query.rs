@@ -705,6 +705,16 @@ impl datafusion::optimizer::OptimizerRule for KeepGuarded {
     fn apply_order(&self) -> Option<datafusion::optimizer::optimizer::ApplyOrder> { self.0.apply_order() }
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: datafusion::logical_expr::LogicalPlan, config: &dyn datafusion::optimizer::OptimizerConfig) -> datafusion::error::Result<datafusion::common::tree_node::Transformed<datafusion::logical_expr::LogicalPlan>> {
+        // (`eliminate_join` rewrites a join and nothing else, the rest of its walk only rebuilds each step as it was: a plan
+        // with no join, its subqueries' plans none either, is its own answer: the rule's walk was about 13k instructions a
+        // pass on such a plan, its look a fraction of that, step 8)
+        if self.0.name() == "eliminate_join" && !crate::optimize::any_step(&plan, &mut |p| matches!(p, datafusion::logical_expr::LogicalPlan::Join(_))) {
+            // (where the checks are on, the rule runs anyway and must change nothing: every plan a test makes proves the look)
+            if crate::env::front_checked() && self.0.rewrite(plan.clone(), config).is_ok_and(|t| t.transformed || t.data != plan) {
+                return datafusion::common::plan_err!("eliminate_join changed a plan with no join: {}", plan.display_indent());
+            }
+            return Ok(datafusion::common::tree_node::Transformed::no(plan));
+        }
         match empties(self.0.name(), &plan) && reads_guarded(&plan) {
             true => Ok(datafusion::common::tree_node::Transformed::no(plan)),
             false => self.0.rewrite(plan, config),
