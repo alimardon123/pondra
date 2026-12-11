@@ -8475,6 +8475,29 @@ mod tests {
         .await
     }
 
+    /// A table's or a view's columns made from a `*` over two tables that share a name are refused (42701), as Postgres refuses
+    /// them; the tree alone doesn't show it (12-11 audit L10). Named apart, or through USING, they are made.
+    #[tokio::test]
+    async fn a_star_over_two_tables_sharing_a_name_makes_no_table() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE a (id BIGINT, x BIGINT)", "CREATE TABLE b (id BIGINT, y BIGINT)", "INSERT INTO a VALUES (1, 2)", "INSERT INTO b VALUES (1, 3)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for made in ["CREATE TABLE ab AS", "CREATE VIEW ab AS", "CREATE MATERIALIZED VIEW ab AS"] {
+                let e = run_sql(&app, &node, &format!("{made} SELECT * FROM a JOIN b ON a.id = b.id")).await.expect_err(made);
+                assert_eq!((crate::codes::of(&e), format!("{e:#}").contains("column \"id\" specified more than once")), ("42701", true), "{made}: {e:#}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'ab'").await.unwrap(), "0", "nothing made");
+            run_sql(&app, &node, "CREATE TABLE ab AS SELECT * FROM a JOIN b USING (id)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, x, y FROM ab").await.unwrap(), "1 2 3");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// Text that names an offset is the instant it names in a Spark session in UTC, where none is given, as in Paris (12-09 audit
     /// H2): written by INSERT VALUES, INSERT SELECT, a cast, a TIMESTAMP literal and UPDATE's SET, and found by a comparison.
     /// Text with no offset is wall-clock time in the zone. 2024-01-02 03:04:05+02 is 01:04:05 UTC; 03:04:05 in Paris 02:04:05 UTC.

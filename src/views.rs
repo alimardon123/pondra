@@ -1018,6 +1018,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // (a table's columns are the types the query runs with, not the planner's: it types `1e15` as a negative scale)
     let typed = |p: &LogicalPlan| -> Result<Vec<(String, String)>> { Ok(crate::query::run_schema(&ctx, p)?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect()) };
     let shown = typed(&plan)?; // (the view's columns, as it is read)
+    crate::friendly::planned_twice(shown.iter().map(|(n, _)| n.as_str()))?; // (one of each name, 42701)
     let written = sql;
     // Its query run again (ADR-056, ADR-059) when the rows alone can't keep it, or when it moves at ticks: by
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).

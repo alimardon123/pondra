@@ -1994,6 +1994,17 @@ fn twice_items(s: &Select) -> Vec<String> {
     out
 }
 
+/// Refused (42701) where a planned query's outputs, which a table's or a view's columns are made of, give a name twice, as
+/// Postgres refuses them. The tree shows most (`names_twice`), but a `*` over two tables that share a column only once they
+/// are read: `CREATE TABLE x AS SELECT * FROM a JOIN b ON a.id = b.id` (12-11 audit L10).
+pub(crate) fn planned_twice<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    match names.into_iter().find(|n| !seen.insert(*n)) {
+        Some(name) => bail!(crate::codes::coded("42701", format!("column \"{name}\" specified more than once"))),
+        None => Ok(()),
+    }
+}
+
 /// The output names a query gives twice, seeing through `*` and `s.*` over a subquery or a CTE that gives a name twice.
 /// `ctes` are the CTEs in scope, with the names each gives twice; the query's own are added to them.
 fn twice_seen(q: &Query, ctes: &[(String, Vec<String>)]) -> Vec<String> {

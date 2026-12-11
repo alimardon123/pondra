@@ -1148,6 +1148,7 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
             let fields = crate::query::run_schema(&ctx, df.logical_plan())?.fields().iter().cloned().collect::<Vec<_>>();
             match c.columns.is_empty() {
                 true => {
+                    crate::friendly::planned_twice(fields.iter().map(|f| f.name().as_str()))?; // (its columns: one of each name)
                     let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
                     sql_types.extend(query_types(from, &sql, &names, scope).await);
                     // (a column of a type whose storage isn't text keeps its type: an INET column's query gives it marked)

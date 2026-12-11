@@ -1486,6 +1486,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
     let expanded = crate::routines::expand(lake, &sql, scope).await?; // (kept as written: macros are read when it is used)
     let planned = crate::sys::planned(&expanded)?;
     let df = crate::engine::sql(&crate::query::session_for(lake, &planned, "", None, scope).await?, &planned).await.context(if external { "reading its files" } else { "the view's query" })?; // (it plans)
+    crate::friendly::planned_twice(df.schema().fields().iter().map(|f| f.name().as_str()))?; // (its columns: one of each name)
     let facts = crate::facts::settled(lake, &name, &sql, df.schema(), facts, replace).await?; // (its key facts: `facts.rs`)
     let (authored, unkept) = match text {
         Some(text) if crate::authored::proved(lake, &text, &sql, false, scope).await => (Some(crate::authored::Authored { text, of: sql.clone() }), false),
