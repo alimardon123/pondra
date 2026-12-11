@@ -3062,14 +3062,14 @@ mod tests {
             run("INSERT INTO o VALUES ('a', 5), ('d', 6), ('d', 7)".into()).await;
             let now = lake.visible();
             let (moved, c, _) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
-            assert_eq!((moved, c), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "all in the log");
+            assert_eq!((moved, c), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, ..Default::default() }), "all in the log");
             assert_eq!(crate::rerun::sized(&lake, "med", &tables, now, now).await.unwrap(), (false, Change::default(), false), "nothing moved: nothing counted");
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&c).1);
             // (the same three, in files now)
             app.tier_all(0).await.unwrap();
-            assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }, false), "in files now");
+            assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, ..Default::default() }, false), "in files now");
             caught_up("three rows").await;
             let done = mark(&lake, "med").await;
             // (thirty rows, most of the table: run whole)
@@ -7767,11 +7767,34 @@ mod tests {
         assert_eq!(got, want, "{name}, after {after}");
     }
 
+    /// Do view `name`'s steps from `done` to `now` (`rerun::touched_joined`) touch every group whose rows changed: its
+    /// rows as of `done` (`before`, as `moved_text` gives them in `cols`, the first `n` its keys) against those as of `now`?
+    /// And worked out at those keys (`rerun::worked_out`), do its touched groups come out as a whole run gives them?
+    /// Both asserted; and whether a group changed.
+    #[allow(clippy::too_many_arguments)]
+    async fn steps_hold(lake: &crate::store::Lake, name: &str, v: &crate::views::View, cols: &[&str], n: usize, before: &[String], done: u64, now: u64) -> bool {
+        let scope = crate::auth::Principal::node().scope;
+        let after = moved_text(&crate::rerun::worked_out(lake, v, now, None).await.unwrap(), cols);
+        let key = |r: &String| r.split(',').take(n).collect::<Vec<_>>().join(",");
+        let changed: std::collections::BTreeSet<String> = before.iter().filter(|r| !after.contains(r)).chain(after.iter().filter(|r| !before.contains(r))).map(key).collect();
+        let touched = crate::rerun::touched_joined(lake, v, done, now, &scope).await.unwrap().expect("a step the join rule takes");
+        let at: Vec<String> = (0..n).map(|i| format!("__k{i}")).collect();
+        let keys: std::collections::BTreeSet<String> = moved_text(&touched, &at.iter().map(String::as_str).collect::<Vec<_>>()).into_iter().collect();
+        assert!(changed.is_subset(&keys), "{name}: the tick changed {changed:?}, its steps touched {keys:?}");
+        if !touched.is_empty() {
+            let got = moved_text(&crate::rerun::worked_out(lake, v, now, Some(&crate::rerun::scan(touched).unwrap())).await.unwrap(), cols);
+            let want: Vec<String> = after.iter().filter(|&r| keys.contains(&key(r))).cloned().collect();
+            assert_eq!(got, want, "{name}: its touched groups worked out as a whole run gives them");
+        }
+        !changed.is_empty()
+    }
+
     /// J8 piece 2 (P5): GROUP BYs over an inner join, a keyed table's join and LEFT JOINs (either side preserved), kept by
     /// key (`by_key_over_joins`), hold their queries' rows after each of ten ticks of random commits to every table: rows
     /// in and out, a row's join key moved (to NULL, or to no row's), a group's key moved, a keyed row replaced or deleted,
-    /// and a tier round every third tick (keys read from files and from the log alike). Each runs from its steps' keys
-    /// (`rerun::touched_joined`) at least once.
+    /// and a tier round every third tick (keys read from files and from the log alike).
+    /// Wherever a tick's pick read its change (from its keys, or whole by what it reads), its steps touch every group the
+    /// tick changed, and their work-out is a whole run's (`steps_hold`), at least once each.
     #[tokio::test]
     async fn join_views_kept_by_key_hold_their_queries_over_random_commits() {
         fn next(x: &mut u64) -> u64 {
@@ -7795,6 +7818,10 @@ mod tests {
                 let (app, node) = (&app, &node);
                 async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
             };
+            let view = |name: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap() }
+            };
             for sql in [
                 "CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)",
                 "CREATE TABLE c (c_id BIGINT, seg VARCHAR)",
@@ -7811,13 +7838,19 @@ mod tests {
                 refreshed_as_its_query(&app, name, cols, by, "made").await;
             }
             let (mut x, mut o_id) = (0x2545_f491_4f6c_dd1d_u64, 40_u64);
-            let mut by_key = std::collections::BTreeMap::<&str, usize>::new();
+            let mut stepped = std::collections::BTreeMap::<&str, usize>::new();
             let seg = |r: u64| ["'a'", "'b'", "'c'", "NULL"][(r % 4) as usize];
             let id = |r: u64| match r % 10 {
                 0 => "NULL".to_string(),
                 i => i.to_string(), // (9: no c or k row has it, until one is moved there)
             };
             for tick in 0..10 {
+                // (each view's rows as of its last run, before the tick's commits: its steps are held to them)
+                let mut before = vec![];
+                for (name, cols, ..) in VIEWS {
+                    let cols: Vec<&str> = cols.split(", ").collect();
+                    before.push(moved_text(&crate::rerun::worked_out(&lake, &view(name).await, lake.visible(), None).await.unwrap(), &cols));
+                }
                 for _ in 0..3 {
                     let r = next(&mut x);
                     let (a, b) = (r >> 8, r >> 24);
@@ -7840,15 +7873,21 @@ mod tests {
                 if tick % 3 == 2 {
                     app.tier_all(0).await.unwrap();
                 }
-                for (name, cols, _, by) in VIEWS {
+                for ((name, cols, _, by), before) in VIEWS.into_iter().zip(before) {
                     let (kind, why) = way_of(&lake, name).await;
                     assert!(["keys", "every", "none"].contains(&kind), "{name}, tick {tick}: {kind} ({why})");
-                    *by_key.entry(name).or_default() += (kind == "keys") as usize;
+                    // (from its keys, or whole by what it reads: either way its pick read the change, and its steps read it
+                    // exactly)
+                    if kind == "keys" || why.contains("most of what it reads") {
+                        let (n, at) = (by.split(", ").count(), cols.split(", ").collect::<Vec<_>>());
+                        let done = done_of(&lake, name).await;
+                        *stepped.entry(name).or_default() += steps_hold(&lake, name, &view(name).await, &at, n, &before, done, lake.visible()).await as usize;
+                    }
                     refreshed_as_its_query(&app, name, cols, by, &format!("tick {tick}")).await;
                 }
             }
             for (name, ..) in VIEWS {
-                assert!(by_key.get(name).is_some_and(|n| *n > 0), "{name} ran from its steps' keys at least once: {by_key:?}");
+                assert!(stepped.get(name).is_some_and(|n| *n > 0), "{name}'s steps were held to a tick that changed it: {stepped:?}");
             }
             marks.abort();
         })
@@ -7930,17 +7969,147 @@ mod tests {
             }
             let now = lake.visible();
             for ((name, _, cols, n), before) in VIEWS.into_iter().zip(before) {
-                let v = view(name).await;
-                let after = moved_text(&crate::rerun::worked_out(&lake, &v, now, None).await.unwrap(), cols);
-                let key = |r: &String| r.split(',').take(n).collect::<Vec<_>>().join(",");
-                let changed: std::collections::BTreeSet<String> = before.iter().filter(|r| !after.contains(r)).chain(after.iter().filter(|r| !before.contains(r))).map(key).collect();
-                let touched = crate::rerun::touched_joined(&lake, &v, done, now, &node.scope).await.unwrap().expect("a step the join rule takes");
-                let at: Vec<String> = (0..n).map(|i| format!("__k{i}")).collect();
-                let keys: std::collections::BTreeSet<String> = moved_text(&touched, &at.iter().map(String::as_str).collect::<Vec<_>>()).into_iter().collect();
-                assert!(!changed.is_empty() && changed.is_subset(&keys), "{name}: the tick changed {changed:?}, its steps touched {keys:?}");
-                let got = moved_text(&crate::rerun::worked_out(&lake, &v, now, Some(&crate::rerun::scan(touched).unwrap())).await.unwrap(), cols);
-                let want: Vec<String> = after.iter().filter(|&r| keys.contains(&key(r))).cloned().collect();
-                assert_eq!(got, want, "{name}: its touched groups worked out as a whole run gives them");
+                assert!(steps_hold(&lake, name, &view(name).await, cols, n, &before, done, now).await, "{name}: the tick changed a group");
+            }
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2 (P6): what a read of a table kept to a span of a column reads (`rerun::overlapping`), from its records:
+    /// the rows of the files whose bounds meet the span, and its log's rows, which no bound rules out; all of it with no
+    /// span, or one on a column it hasn't; a keyed table's all, its past too. A span of another integer type is cast.
+    #[tokio::test]
+    async fn a_span_reads_the_files_whose_ranges_meet_it() {
+        use crate::rerun::Near;
+        use datafusion::common::ScalarValue;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE o (o_id BIGINT, c_id BIGINT)".into()).await;
+            // (four files of 100 rows: customers 1-50, 51-100, 101-150, 151-200; then three rows in the log)
+            for lo in [1, 51, 101, 151] {
+                run(format!("INSERT INTO o SELECT value AS o_id, {lo} + value % 50 AS c_id FROM range(0, 100)")).await;
+                app.tier_all(0).await.unwrap();
+            }
+            run("INSERT INTO o VALUES (1001, 7), (1002, 7), (1003, 400)".into()).await;
+            let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("o")).await.unwrap().unwrap();
+            assert_eq!(m.files.len(), 4, "a file a band");
+            let held = crate::rerun::held(&lake, &["o"], lake.visible()).await.unwrap()[0];
+            assert_eq!((held.filed, held.rest, held.past, held.keyed), (400, 3, 0, false));
+            let near = |column: &str, lo: ScalarValue, hi: ScalarValue| vec![Near { column: column.into(), lo, hi }];
+            let int = |n: i64| ScalarValue::Int64(Some(n));
+            for (said, n, want) in [
+                ("no span: all of it", vec![], 403),
+                ("one file, and the log", near("c_id", int(7), int(7)), 103),
+                ("two files meet it", near("c_id", int(40), int(60)), 203),
+                ("none: the log alone", near("c_id", int(300), int(500)), 3),
+                ("a column it hasn't: all of it", near("nothing", int(7), int(7)), 403),
+                ("an INT span, cast", near("c_id", ScalarValue::Int32(Some(7)), ScalarValue::Int32(Some(7))), 103),
+            ] {
+                assert_eq!(crate::rerun::overlapping(&lake, "o", &held, &n).await.unwrap(), want, "{said}");
+            }
+            run("CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)".into()).await;
+            run("INSERT INTO k SELECT value AS c_id, 'gold' AS tier FROM range(1, 51)".into()).await;
+            app.tier_all(0).await.unwrap();
+            let k = crate::rerun::held(&lake, &["k"], lake.visible()).await.unwrap()[0];
+            assert!(k.keyed && k.filed + k.rest == 50, "{k:?}");
+            assert_eq!(crate::rerun::overlapping(&lake, "k", &k, &near("c_id", int(7), int(7))).await.unwrap(), 50 + k.past, "keyed: all of it");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2 (P6): a run of a GROUP BY over joins kept by key weighs what its steps and its work-out read (F5,
+    /// `rerun::by_steps`), from c's and o's records: four files each, one a band of 50 customers. An order for c8: jb's
+    /// step reads band 1 of c, its work-out band 1 of c and of o and o's log (1 + 50 + 50 + 101 rows, against 701 whole),
+    /// so it runs from its keys; jbl, whose o a LEFT JOIN pads, counts its step five times and o whole four more times
+    /// (`join_delta` reads o as it was and as it is), 2,456 rows, so it runs whole. Orders for c8 and c190: jb's change
+    /// meets every band, and it runs whole. Each holds its query's rows after each. jb's step reads one of c's files, as
+    /// counted; after a run from its keys a tenth slower than its last whole one (at least 50 ms), it runs whole for eight
+    /// runs.
+    #[tokio::test]
+    async fn a_join_views_pick_reads_the_files_its_change_meets() {
+        const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jbl", "c_id, n", "c_id")];
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let view = |name: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap() }
+            };
+            run("CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)".into()).await;
+            run("CREATE TABLE c (c_id BIGINT, seg VARCHAR)".into()).await;
+            // (four bands of 50 customers, a file of each table a band: the band's even customers four orders each)
+            for (b, lo) in [1_u64, 51, 101, 151].into_iter().enumerate() {
+                run(format!("INSERT INTO c SELECT value AS c_id, CASE value % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS seg FROM range({lo}, {})", lo + 50)).await;
+                run(format!("INSERT INTO o SELECT {} + value AS o_id, {} + value % 25 * 2 AS c_id, value % 7 AS amt FROM range(0, 100)", 1000 * b, lo + 1)).await;
+                app.tier_all(0).await.unwrap();
+            }
+            for t in ["c", "o"] {
+                let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap();
+                assert_eq!(m.files.len(), 4, "{t}: a file a band");
+            }
+            for (name, query) in [
+                ("jb", "SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg"),
+                ("jbl", "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON c.c_id = o.c_id GROUP BY c.c_id"),
+            ] {
+                run(format!("CREATE MATERIALIZED VIEW {name} SCHEDULE '1 day' AS {query}")).await;
+                by_key_over_joins(&lake, name).await;
+            }
+            for (name, cols, by) in VIEWS {
+                refreshed_as_its_query(&app, name, cols, by, "made").await;
+            }
+            // (1: an order for c8, in band 1)
+            run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
+            let (kind, why) = way_of(&lake, "jb").await;
+            assert!(kind == "keys" && why.contains("at least 202 rows read"), "jb: {kind} ({why})");
+            // (its step reads c at band 1 alone, as counted: one of c's four files (`rerun::bounded`))
+            let scanned = || lake.node.metrics.files_scanned.load(std::sync::atomic::Ordering::Relaxed);
+            let before = scanned();
+            crate::rerun::touched_joined(&lake, &view("jb").await, done_of(&lake, "jb").await, lake.visible(), &node.scope).await.unwrap().expect("a step the join rule takes");
+            assert_eq!(scanned() - before, 1, "jb's step read one file of c");
+            // (F5 item 4b, Q10: its last run here from its keys a tenth slower than its last whole one, at least 50 ms, sends it whole, for
+            // eight whole runs)
+            let r = view("jb").await.rerun.expect("kept by key");
+            let (ms, every, keys) = (std::time::Duration::from_millis, crate::rerun::Work::Every, crate::rerun::Work::Keys(vec![]));
+            crate::rerun::timing(&lake, "jb", &r, &every, ms(100));
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(140));
+            assert_eq!(way_of(&lake, "jb").await.0, "keys", "40 ms slower: under the 50 ms floor");
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(160));
+            let (kind, why) = way_of(&lake, "jb").await;
+            assert!(kind == "every" && why.contains("took 160 ms here, its last whole run 100 ms"), "jb: {kind} ({why})");
+            for _ in 0..7 {
+                crate::rerun::timing(&lake, "jb", &r, &every, ms(100));
+            }
+            assert_eq!(way_of(&lake, "jb").await.0, "every", "seven whole runs since");
+            crate::rerun::timing(&lake, "jb", &r, &every, ms(100));
+            assert_eq!(way_of(&lake, "jb").await.0, "keys", "eight: from its keys again");
+            // (past the floor the slack is a tenth of the whole run)
+            crate::rerun::timing(&lake, "jb", &r, &every, ms(2000));
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(2150));
+            assert_eq!(way_of(&lake, "jb").await.0, "keys", "150 ms over 2 s: under a tenth");
+            crate::rerun::timing(&lake, "jb", &r, &keys, ms(2250));
+            assert_eq!(way_of(&lake, "jb").await.0, "every", "250 ms over 2 s: past a tenth");
+            let (kind, why) = way_of(&lake, "jbl").await;
+            assert!(kind == "every" && why.contains("from the change, at least 2456"), "jbl, its o padded: {kind} ({why})");
+            for (name, cols, by) in VIEWS {
+                refreshed_as_its_query(&app, name, cols, by, "an order for c8").await;
+            }
+            // (2: orders for c8 and c190: the change meets every band of c and of o, 805 rows against about 704 whole)
+            run("INSERT INTO o VALUES (9002, 8, 1), (9003, 190, 2)".into()).await;
+            let (kind, why) = way_of(&lake, "jb").await;
+            assert!(kind == "every" && why.contains("run whole"), "jb: {kind} ({why})");
+            for (name, cols, by) in VIEWS {
+                refreshed_as_its_query(&app, name, cols, by, "orders for c8 and c190").await;
             }
             marks.abort();
         })
@@ -8050,7 +8219,10 @@ mod tests {
             }
             run("INSERT INTO o VALUES (15, 4, 7)").await;
             let (kind, why) = way_of(&lake, "jv").await;
-            assert_eq!(kind, "keys", "jv after the rename: {why}");
+            // (from its steps' keys, or whole where its pick counts more read so (P6): either way its steps read c2 now)
+            assert!(kind == "keys" || why.contains("most of what it reads"), "jv after the rename: {kind} ({why})");
+            let touched = crate::rerun::touched_joined(&lake, &view("jv").await, done_of(&lake, "jv").await, lake.visible(), &node.scope).await.unwrap().expect("a step the join rule takes");
+            assert_eq!(moved_text(&touched, &["__k0", "__k1"]), ["b,7"], "jv's step read c2's row for c4");
             for (name, cols, by) in VIEWS {
                 refreshed_as_its_query(&app, name, cols, by, "a row in after the rename").await;
             }
