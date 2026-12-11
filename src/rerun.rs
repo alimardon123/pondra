@@ -665,11 +665,18 @@ fn join_under(p: &LogicalPlan) -> Option<&LogicalPlan> {
 
 /// Where a GROUP BY over joins is cut to the groups a run works out again (J8 piece 2, F4 item 3), worked out on the
 /// view's shape (`shape`: each table an empty scan): `join`, the first join under its key nodes; `leaves`, the tables
-/// under the GROUP BY (each read once), in order; and `cuts`.
+/// under the GROUP BY (each read once), in order; `cuts`; `links` and `padded`.
+#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
 struct Cuts {
     join: LogicalPlan,
     leaves: Vec<TableReference>,
     cuts: Vec<Cut>,
+    /// Two tables' columns an equality of the join holds equal, each `(its leaf's place in leaves, its SQL name)`: an
+    /// inner equality's, or an outer join's ON between a column of each side (a row of one side meets only the other's
+    /// rows with its value), each pair of one kind, as `pairs` are kept (`meets`).
+    links: Vec<[(usize, String); 2]>,
+    /// Per leaf: how many joins pad it with NULLs (`nulled`).
+    padded: Vec<u32>,
 }
 
 /// Table `leaf` read at its rows whose `column` is a touched value of key `key` (`IS NOT DISTINCT FROM`).
@@ -687,8 +694,8 @@ struct Cut {
 fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
     let k = keyed(shape)?;
     let join = join_under(&k.low).context("it reads one table")?;
-    let (mut leaves, mut pairs) = (vec![], vec![]);
-    under_joins(&k.low, &mut leaves, &mut pairs)?;
+    let (mut leaves, mut pairs, mut outer) = (vec![], vec![], vec![]);
+    under_joins(&k.low, &mut leaves, &mut pairs, &mut outer)?;
     let mut tables: Vec<TableReference> = vec![];
     for l in &leaves {
         let LogicalPlan::TableScan(s) = l else { bail!("a join of tables") };
@@ -698,6 +705,14 @@ fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
     // (an equality of two types makes no class: a key's values are of its own type, as `joined` reads them)
     let typed = |c: &Column| leaves.iter().find_map(|l| l.schema().qualified_field_from_column(c).ok()).map(|(_, f)| key_kind(f.data_type()));
     pairs.retain(|(l, r)| typed(l).is_some() && typed(l) == typed(r));
+    // (links: two tables' columns held equal, inner or outer, of one kind as `pairs` are, `meets`)
+    outer.retain(|(l, r)| typed(l).is_some() && typed(l) == typed(r));
+    let leaf = |c: &Column| leaves.iter().position(|l| l.schema().has_column(c));
+    let links = pairs.iter().chain(&outer).filter_map(|(l, r)| {
+        let (a, b) = (leaf(l)?, leaf(r)?);
+        (a != b).then(|| [(a, l.name.clone()), (b, r.name.clone())])
+    }).collect();
+    let padded = leaves.iter().map(|l| nulled(&k.low, l)).collect();
     let mut cuts = vec![];
     for (i, by) in k.by.iter().enumerate() {
         let Some(base) = on_leaf(join, by) else { continue };
@@ -705,7 +720,7 @@ fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
         let of: Vec<usize> = (0..leaves.len()).filter(|&t| refs.iter().any(|c| leaves[t].schema().has_column(c))).collect();
         // (a key of no table, or worked out of two, cuts none; nor one of a table a join pads with NULLs)
         let &[t] = of.as_slice() else { continue };
-        if nulled(&k.low, leaves[t]) {
+        if nulled(&k.low, leaves[t]) > 0 {
             continue;
         }
         cuts.push(Cut { leaf: tables[t].clone(), key: i, column: base.clone() });
@@ -717,15 +732,104 @@ fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
         }
     }
     ensure!(!cuts.is_empty(), "none of its tables can be cut to the groups a change touches: each key is worked out of two tables, or of one a join pads with NULLs");
-    Ok(Cuts { join: join.clone(), leaves: tables, cuts })
+    Ok(Cuts { join: join.clone(), leaves: tables, cuts, links, padded })
+}
+
+/// What of table `j` of `c` may meet `rows`, a change to table `i` (J8 piece 2): each column of `j` an equality of the join
+/// holds equal to one of `i` (`Cuts::links`), kept to that column's span in `rows` (`spanned`). A row of `j` outside
+/// meets no changed row: no row the change gives or takes away holds it (an outer join's padded rows only gain from its
+/// absence: `rules_of_change::join_delta`).
+#[allow(dead_code)] // (no caller until J8 piece 2's pick, P6b: the tests don't call it either)
+fn meets(c: &Cuts, i: usize, j: usize, rows: &[RecordBatch]) -> Vec<Near> {
+    c.links.iter().filter_map(|[a, b]| match (a.0, b.0) {
+        (x, y) if x == i && y == j => Some((&a.1, &b.1)),
+        (x, y) if x == j && y == i => Some((&b.1, &a.1)),
+        _ => None,
+    }).filter_map(|(on_i, on_j)| {
+        let (lo, hi) = spanned(rows, on_i)?;
+        Some(Near { column: on_j.clone(), lo, hi })
+    }).collect()
+}
+
+/// Of what `held` says table `t` holds, the rows a read of it kept to `near` reads, from the records: those of the files
+/// whose bounds meet it (`manifest::lists_kept`, then `manifest::may_match`, as a scan keeps them; a sealed manifest kept
+/// counts whole), and the rest (`Held::rest`), which no bound rules out. A keyed table's every row, its past too: its
+/// files merge by key. A near on a column `t` hasn't, or whose values won't cast to its type, says nothing.
+#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
+pub(crate) async fn overlapping(lake: &Lake, t: &str, held: &Held, near: &[Near]) -> Result<u64> {
+    let all = held.filed + held.rest;
+    if held.keyed {
+        return Ok(all + held.past);
+    }
+    if near.is_empty() {
+        return Ok(all);
+    }
+    let meta = lake.cat.meta(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
+    let facts = crate::query::facts(lake, &meta, false).await?;
+    let filters: Vec<Expr> = near.iter().filter_map(|n| {
+        let stored = meta.stored(&n.column)?;
+        let ty = facts.schema.field_with_name(stored).ok()?.data_type().clone();
+        Some(ident(stored).between(lit(n.lo.cast_to(&ty).ok()?), lit(n.hi.cast_to(&ty).ok()?)))
+    }).collect();
+    if filters.is_empty() {
+        return Ok(all);
+    }
+    let lists = crate::manifest::lists_kept(&facts.manifests, &filters, &facts.schema);
+    let listed_out: u64 = facts.manifests.iter().zip(lists).filter(|(_, k)| !k).map(|(m, _)| m.rows).sum();
+    let files: Vec<_> = meta.files.iter().collect();
+    let kept = crate::manifest::may_match(&meta, &files, &filters, &facts.schema);
+    let filed_out: u64 = meta.files.iter().zip(kept).filter(|(_, k)| !k).map(|(f, _)| f.rows).sum();
+    Ok(all.saturating_sub(listed_out + filed_out))
+}
+
+/// What a run of a GROUP BY over joins from its change reads besides the change (J8 piece 2, F5), from the records:
+/// - `others`: for each table whose change has a row, its step: each other table at the rows that may meet it (`meets`);
+///   where `d` joins pad the table (`Cuts::padded`), `5^d` times that and `5^d - 1` times the table whole
+///   (`rules_of_change::join_delta` reads, at each such join, what is under it up to three times, and the table's side as
+///   it was and as it is);
+/// - `at_keys`: each table as the work-out reads it (`work_plan`, `semi_at`): at a span of each column a key cuts it by,
+///   where every changed table holds a column of that key's class with a span (each step's keys of it are that column's
+///   values, so the touched keys' range lies within the widest); every other table whole.
+/// `names`, `held` and `moved` (each table's change, empty where it didn't move) are in `c.leaves`' order. Sums saturate.
+#[allow(dead_code)] // (no caller until J8 piece 2's pick, P6b: the tests don't call it either)
+async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], moved: &[Vec<RecordBatch>]) -> Result<(u64, u64)> {
+    let changed: Vec<usize> = (0..moved.len()).filter(|&i| moved[i].iter().any(|b| b.num_rows() > 0)).collect();
+    let mut others = 0_u64;
+    for &i in &changed {
+        let m = 5_u64.saturating_pow(c.padded[i]);
+        if m > 1 {
+            others = others.saturating_add((m - 1).saturating_mul(overlapping(lake, &names[i], &held[i], &[]).await?));
+        }
+        for j in (0..names.len()).filter(|&j| j != i) {
+            others = others.saturating_add(m.saturating_mul(overlapping(lake, &names[j], &held[j], &meets(c, i, j, &moved[i])).await?));
+        }
+    }
+    let mut at_keys = 0_u64;
+    for (l, name) in names.iter().enumerate() {
+        let mut near = vec![];
+        for cut in c.cuts.iter().filter(|x| x.leaf == c.leaves[l]) {
+            let Expr::Column(on) = &cut.column else { continue }; // (`semi_at` keeps only a column to a range)
+            let class: Vec<(usize, &str)> = c.cuts.iter().filter(|x| x.key == cut.key).filter_map(|x| match &x.column {
+                Expr::Column(col) => Some((c.leaves.iter().position(|t| *t == x.leaf)?, col.name.as_str())),
+                _ => None,
+            }).collect();
+            let spans = changed.iter().map(|&i| widest(class.iter().filter(|(t, _)| *t == i).map(|(_, col)| spanned(&moved[i], col))));
+            if let Some((lo, hi)) = widest(spans) {
+                near.push(Near { column: on.name.clone(), lo, hi });
+            }
+        }
+        at_keys = at_keys.saturating_add(overlapping(lake, name, &held[l], &near).await?);
+    }
+    Ok((others, at_keys))
 }
 
 /// The tables under `p` (a GROUP BY's input over joins, in `shape`'s plan: each a scan), in order, to `leaves`; and to
 /// `pairs`, the columns its inner equalities hold equal, each as its table's (`on_leaf`): `a = b` of two columns in an
 /// inner join's `on` (unless it matches NULL to NULL) or filter, or in a filter. Never an outer join's ON (a row that
-/// fails it comes out padded) nor `IS NOT DISTINCT FROM` (NULL equals NULL). Each node is a plain join's
+/// fails it comes out padded) nor `IS NOT DISTINCT FROM` (NULL equals NULL); an outer join's ON goes to `outer`, the
+/// columns it holds equal, a column of each side, where its sides meet (`Cuts::links`). Each node is a plain join's
 /// (`rules_of_change::plain_join_node`).
-fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs: &mut Vec<(Column, Column)>) -> Result<()> {
+fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs: &mut Vec<(Column, Column)>, outer: &mut Vec<(Column, Column)>) -> Result<()> {
     ensure!(crate::rules_of_change::plain_join_node(p, None), "under its join it works rows out (a GROUP BY, a window, a DISTINCT, a UNION, a subquery): only a plain join's tables are cut to a key's rows");
     match p {
         LogicalPlan::TableScan(_) => leaves.push(p),
@@ -742,10 +846,30 @@ fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs:
                 equal_pairs(f, p, pairs);
             }
         }
+        LogicalPlan::Join(j) if matches!(j.join_type, JoinType::Left | JoinType::Right | JoinType::Full) => {
+            // (an outer join's ON makes no class (a row that fails it comes out padded), but its sides meet only on it:
+            // an equality of a column of each side; one of two columns of one side holds for no padded row)
+            if j.null_equality == datafusion::common::NullEquality::NullEqualsNothing {
+                for (l, r) in &j.on {
+                    if let (Some(Expr::Column(l)), Some(Expr::Column(r))) = (on_leaf(&j.left, l), on_leaf(&j.right, r)) {
+                        outer.push((l, r));
+                    }
+                }
+            }
+            let n = j.left.schema().fields().len();
+            let left = |e: &Expr| Some(p.schema().index_of_column(e.try_as_col()?).ok()? < n);
+            for c in j.filter.iter().flat_map(datafusion::logical_expr::utils::split_conjunction) {
+                if let Expr::BinaryExpr(b) = c {
+                    if b.op == Operator::Eq && left(b.left.as_ref()).zip(left(b.right.as_ref())).is_some_and(|(x, y)| x != y) {
+                        equal_pairs(c, p, outer);
+                    }
+                }
+            }
+        }
         _ => {}
     }
     for input in p.inputs() {
-        under_joins(input, leaves, pairs)?;
+        under_joins(input, leaves, pairs, outer)?;
     }
     Ok(())
 }
@@ -782,23 +906,21 @@ fn on_leaf(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
     }
 }
 
-/// Is `leaf`, a node of `p`, on a side of a join under `p` that comes out padded with NULLs (a LEFT JOIN's right, a RIGHT
-/// JOIN's left, either side of a FULL JOIN: `rules_of_change::null_side`'s rule)? By the node, not its name: an alias may
-/// name another table.
-fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> bool {
+/// How many joins under `p` pad `leaf`, a node of `p`, with NULLs: each where `leaf` is on a side that comes out padded (a
+/// LEFT JOIN's right, a RIGHT JOIN's left, either side of a FULL JOIN: `rules_of_change::null_side`'s rule). By the node,
+/// not its name: an alias may name another table.
+fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
     let holds = |side: &LogicalPlan| side.exists(|n| Ok(std::ptr::eq(n, leaf))).unwrap_or(true);
-    p.exists(|n| {
-        Ok(match n {
-            LogicalPlan::Join(j) => match j.join_type {
-                JoinType::Left => holds(j.right.as_ref()),
-                JoinType::Right => holds(j.left.as_ref()),
-                JoinType::Full => holds(j.left.as_ref()) || holds(j.right.as_ref()),
-                _ => false,
-            },
+    let here = match p {
+        LogicalPlan::Join(j) => match j.join_type {
+            JoinType::Left => holds(j.right.as_ref()),
+            JoinType::Right => holds(j.left.as_ref()),
+            JoinType::Full => holds(j.left.as_ref()) || holds(j.right.as_ref()),
             _ => false,
-        })
-    })
-    .unwrap_or(true)
+        },
+        _ => false,
+    };
+    u32::from(here) + p.inputs().into_iter().map(|i| nulled(i, leaf)).sum::<u32>()
 }
 
 /// `plan` with its read of table `of` replaced by `f` of it, the nodes over it as they are: the lowest node that names the
@@ -1522,6 +1644,51 @@ pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[St
     Ok(lake.cat.segments(&seg_key(after + 1), &seg_key(upto + 1)).await?.iter().any(|(_, s)| tables.iter().any(|t| moved(s, t))))
 }
 
+/// What table `t` holds as of a commit, in rows, from the lake's records (`held`): in its files, sealed ones too, as
+/// `tier::Brief` counts them (`filed`); the rest a read of it reads, which no file's bounds rule out (`rest`: its log rows
+/// past its files' mark, and, changed, its old versions, `{t}$deleted`, in their files and log); and, keyed, its past
+/// (`past`: `TableMeta::versions`, which a read as of an earlier commit reads).
+#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) filed: u64,
+    pub(crate) rest: u64,
+    pub(crate) past: u64,
+    pub(crate) keyed: bool,
+}
+
+/// `Held` of each of `tables`, in their order, as of commit `upto`: no data file read.
+pub(crate) async fn held(lake: &Lake, tables: &[&str], upto: u64) -> Result<Vec<Held>> {
+    let mut out = vec![Held::default(); tables.len()];
+    // (each table, then its old versions when changed: the rows in its files, and the commit its files hold the log to)
+    let mut each: Vec<(String, usize, bool, u64, u64)> = vec![]; // (name, of which table, its own, its files' mark, rows in its files)
+    for (i, t) in tables.iter().enumerate() {
+        let meta = lake.cat.meta(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
+        (out[i].past, out[i].keyed) = (meta.versions.iter().map(|f| f.rows).sum::<u64>(), !meta.key.is_empty());
+        let deleted = match meta.changed {
+            true => lake.cat.meta(&table_key(&crate::sys::deleted(t))).await?,
+            false => None,
+        };
+        for (name, own, m) in [(t.to_string(), true, Some(meta)), (crate::sys::deleted(t), false, deleted)] {
+            if let Some(m) = m {
+                let filed = m.files.iter().map(|f| f.rows).sum::<u64>() + m.sealed.as_ref().map_or(0, |s| s.rows);
+                each.push((name, i, own, m.tiered.max(m.begins()), filed));
+            }
+        }
+    }
+    // (and their rows in the log past those marks)
+    let from = each.iter().map(|e| e.3).min().unwrap_or(upto);
+    let logged = crate::tier::waiting(lake, from, Some(upto), |t: &str| Some(each.iter().find(|e| e.0 == t).map_or(u64::MAX, |e| e.3))).await?;
+    for (name, i, own, _, filed) in &each {
+        let log = logged.get(name).copied().unwrap_or(0);
+        match own {
+            true => (out[*i].filed, out[*i].rest) = (out[*i].filed + filed, out[*i].rest + log),
+            false => out[*i].rest += filed + log,
+        }
+    }
+    Ok(out)
+}
+
 /// What commits (after, upto] did to `tables` (those a view kept by key follows) and what its run reads, from the lake's
 /// records (`rules_of_change::Change`, G1d), and whether one of them moved (`moved_since`'s answer, from the same
 /// segments: when none did, that is all it reads). Else the entries of the tables and the view's, and their log rows past
@@ -1544,34 +1711,12 @@ pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64
     if !moved_any {
         return Ok((false, c, filed_out)); // (nothing it reads changed: no run, and no entry read)
     }
-    // (what a whole run reads: each table, then the view's table, each with its old versions when changed (`{t}$deleted`,
-    // which its reads pass over): the rows in its files, sealed ones too, as `tier::Brief` counts them, and the commit its
-    // files hold the log to)
-    let mut held: Vec<(String, u64, u64, bool)> = vec![]; // (name, its files' mark, rows in its files, the view's)
-    for (t, own) in tables.iter().map(|t| (t.as_str(), false)).chain([(view, true)]) {
-        let meta = lake.cat.meta(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-        let deleted = match meta.changed {
-            true => lake.cat.meta(&table_key(&crate::sys::deleted(t))).await?,
-            false => None,
-        };
-        for (name, m) in [(t.to_string(), Some(meta)), (crate::sys::deleted(t), deleted)] {
-            if let Some(m) = m {
-                let filed = m.files.iter().map(|f| f.rows).sum::<u64>() + m.sealed.as_ref().map_or(0, |s| s.rows);
-                held.push((name, m.tiered.max(m.begins()), filed, own));
-            }
-        }
-    }
-    // (and their rows in the log past those marks)
-    let from = held.iter().map(|h| h.1).min().unwrap_or(upto);
-    let logged = crate::tier::waiting(lake, from, Some(upto), |t: &str| Some(held.iter().find(|h| h.0 == t).map_or(u64::MAX, |h| h.1))).await?;
-    for (name, _, filed, own) in &held {
-        let rows = filed + logged.get(name).copied().unwrap_or(0);
-        if *own {
-            c.view += rows;
-        } else {
-            c.tables += rows;
-        }
-    }
+    // (what a whole run reads: each table, then the view's table, each with its old versions when changed, `held`)
+    let names: Vec<&str> = tables.iter().map(String::as_str).chain([view]).collect();
+    let held = held(lake, &names, upto).await?;
+    let all = |h: &Held| h.filed + h.rest;
+    c.tables = held[..tables.len()].iter().map(all).sum();
+    c.view = all(&held[tables.len()]);
     Ok((true, c, filed_out))
 }
 
@@ -2608,10 +2753,46 @@ pub(crate) struct Touched {
 /// slices that each count the whole of what it held).
 pub(crate) fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
     let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
-    let exact = |c: &ArrayRef| c.null_count() == 0 && crate::manifest::orderable(c.data_type()) && !c.data_type().is_floating();
-    let ranges = rows.columns().iter().map(|c| exact(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
+    let ranges = rows.columns().iter().map(|c| prunes(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
     let t = datafusion::datasource::MemTable::try_new(rows.schema(), vec![vec![rows]])?;
     Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, ranges, span: None })
+}
+
+/// Do a column's values make a range a scan prunes files by (`Touched::ranges`, `spanned`): no NULL, and an order a file's
+/// bounds keep exactly (not a float).
+fn prunes(c: &ArrayRef) -> bool { c.null_count() == 0 && crate::manifest::orderable(c.data_type()) && !c.data_type().is_floating() }
+
+/// A read kept to `column`'s values (its SQL name) between `lo` and `hi` (J8 piece 2): its scans skip the files whose
+/// bounds lie outside (`overlapping` counts what it reads).
+#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Near {
+    pub(crate) column: String,
+    pub(crate) lo: ScalarValue,
+    pub(crate) hi: ScalarValue,
+}
+
+/// The least and greatest of `column`'s values in `rows`, as `Touched::ranges` takes a key's (`prunes`): None where
+/// `rows` lack the column or a row, or it holds a NULL or a float.
+#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
+fn spanned(rows: &[RecordBatch], column: &str) -> Option<(ScalarValue, ScalarValue)> {
+    let cols: Vec<ArrayRef> = rows.iter().map(|b| b.column_by_name(column).cloned()).collect::<Option<_>>()?;
+    cols.iter().all(prunes).then(|| crate::sketch::min_max(&cols)).flatten().filter(|(lo, hi)| !lo.is_null() && !hi.is_null())
+}
+
+/// The least span holding each of `spans`: None where there is none, one is None, or two are of different types.
+#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
+fn widest(spans: impl IntoIterator<Item = Option<(ScalarValue, ScalarValue)>>) -> Option<(ScalarValue, ScalarValue)> {
+    spans.into_iter().try_fold(None, |w: Option<(ScalarValue, ScalarValue)>, s| {
+        let (lo, hi) = s?;
+        Some(Some(match w {
+            None => (lo, hi),
+            Some((a, b)) => (
+                if lo.partial_cmp(&a)?.is_lt() { lo } else { a },
+                if hi.partial_cmp(&b)?.is_gt() { hi } else { b },
+            ),
+        }))
+    })?
 }
 
 fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{i}"))) }
@@ -3599,6 +3780,46 @@ mod tests {
             assert!(cuts(&plan).is_ok(), "{sql}");
         }
         assert_eq!(keys(&joined_plan("SELECT c_id, sum(amt) AS s FROM o GROUP BY c_id", &[]).await?)?, ["c_id"]);
+        Ok(())
+    }
+
+    /// J8 piece 2 (P6): a change's span of a column (`spanned`) is a range a scan prunes files by, as `Touched::ranges`
+    /// takes one: none with a NULL, a float or no row; the widest of several (`widest`) none where one has none, or two
+    /// are of different types.
+    #[test]
+    fn a_span_is_a_range_a_scan_prunes_by() {
+        use datafusion::arrow::array::Float64Array;
+        let batch = |c: ArrayRef| RecordBatch::try_from_iter([("c", c)]).unwrap();
+        let int = |lo: i64, hi: i64| Some((ScalarValue::Int64(Some(lo)), ScalarValue::Int64(Some(hi))));
+        let ints = [batch(Arc::new(Int64Array::from(vec![5, 3]))), batch(Arc::new(Int64Array::from(vec![9])))];
+        assert_eq!(spanned(&ints, "c"), int(3, 9));
+        assert_eq!(spanned(&ints, "d"), None, "no such column");
+        assert_eq!(spanned(&[], "c"), None, "no row");
+        assert_eq!(spanned(&[batch(Arc::new(Int64Array::from(vec![Some(1), None])))], "c"), None, "a NULL");
+        assert_eq!(spanned(&[batch(Arc::new(Float64Array::from(vec![1.0])))], "c"), None, "a float");
+        let words = spanned(&[batch(Arc::new(StringArray::from(vec!["b", "a"])))], "c");
+        assert_eq!(words, Some((ScalarValue::Utf8(Some("a".into())), ScalarValue::Utf8(Some("b".into())))));
+        assert_eq!(widest([int(3, 9), int(1, 4)]), int(1, 9));
+        assert_eq!(widest([int(3, 9), None]), None, "one without a range");
+        assert_eq!(widest([int(3, 9), words]), None, "two types");
+        assert_eq!(widest(std::iter::empty()), None);
+    }
+
+    /// J8 piece 2 (P6): a join's equal columns link its tables (`Cuts::links`), an outer join's ON too, only pairs of one
+    /// type; how many joins pad each table with NULLs (`Cuts::padded`).
+    #[tokio::test]
+    async fn a_joins_equal_columns_link_its_tables() -> Result<()> {
+        let said = |c: &Cuts| c.links.iter().map(|[a, b]| format!("{}.{}={}.{}", c.leaves[a.0], a.1, c.leaves[b.0], b.1)).collect::<Vec<_>>();
+        let c = cuts(&joined_plan("SELECT c.seg, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg", &[]).await?)?;
+        assert_eq!((said(&c), c.padded.clone()), (vec!["o.c_id=c.c_id".to_string()], vec![0, 0]));
+        let c = cuts(&joined_plan("SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON c.c_id = o.c_id GROUP BY c.c_id", &[]).await?)?;
+        assert_eq!((said(&c), c.padded.clone()), (vec!["c.c_id=o.c_id".to_string()], vec![0, 1]));
+        // (p padded by both outer joins over it, o by the RIGHT JOIN's, c by none)
+        let c = cuts(&joined_plan("SELECT c.c_id, count(o.o_id) AS n FROM o LEFT JOIN p ON o.amt = p.k RIGHT JOIN c ON o.c_id = c.c_id GROUP BY c.c_id", &[]).await?)?;
+        assert_eq!(c.padded, [1, 2, 0], "{:?}", c.leaves);
+        // (m.c_id is an INT, c.c_id a BIGINT: no link)
+        let c = cuts(&joined_plan("SELECT c.seg, count(*) AS n FROM c JOIN m ON c.c_id = m.c_id GROUP BY c.seg", &[]).await?)?;
+        assert!(c.links.is_empty(), "{:?}", said(&c));
         Ok(())
     }
 

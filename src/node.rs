@@ -3062,14 +3062,14 @@ mod tests {
             run("INSERT INTO o VALUES ('a', 5), ('d', 6), ('d', 7)".into()).await;
             let now = lake.visible();
             let (moved, c, _) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
-            assert_eq!((moved, c), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }), "all in the log");
+            assert_eq!((moved, c), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, ..Default::default() }), "all in the log");
             assert_eq!(crate::rerun::sized(&lake, "med", &tables, now, now).await.unwrap(), (false, Change::default(), false), "nothing moved: nothing counted");
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&c).1);
             // (the same three, in files now)
             app.tier_all(0).await.unwrap();
-            assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, cut: false }, false), "in files now");
+            assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, ..Default::default() }, false), "in files now");
             caught_up("three rows").await;
             let done = mark(&lake, "med").await;
             // (thirty rows, most of the table: run whole)
@@ -7796,6 +7796,54 @@ mod tests {
                 let want: Vec<String> = after.iter().filter(|&r| keys.contains(&key(r))).cloned().collect();
                 assert_eq!(got, want, "{name}: its touched groups worked out as a whole run gives them");
             }
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 piece 2 (P6): what a read of a table kept to a span of a column reads (`rerun::overlapping`), from its records:
+    /// the rows of the files whose bounds meet the span, and its log's rows, which no bound rules out; all of it with no
+    /// span, or one on a column it hasn't; a keyed table's all, its past too. A span of another integer type is cast.
+    #[tokio::test]
+    async fn a_span_reads_the_files_whose_ranges_meet_it() {
+        use crate::rerun::Near;
+        use datafusion::common::ScalarValue;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE o (o_id BIGINT, c_id BIGINT)".into()).await;
+            // (four files of 100 rows: customers 1-50, 51-100, 101-150, 151-200; then three rows in the log)
+            for lo in [1, 51, 101, 151] {
+                run(format!("INSERT INTO o SELECT value AS o_id, {lo} + value % 50 AS c_id FROM range(0, 100)")).await;
+                app.tier_all(0).await.unwrap();
+            }
+            run("INSERT INTO o VALUES (1001, 7), (1002, 7), (1003, 400)".into()).await;
+            let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("o")).await.unwrap().unwrap();
+            assert_eq!(m.files.len(), 4, "a file a band");
+            let held = crate::rerun::held(&lake, &["o"], lake.visible()).await.unwrap()[0];
+            assert_eq!((held.filed, held.rest, held.past, held.keyed), (400, 3, 0, false));
+            let near = |column: &str, lo: ScalarValue, hi: ScalarValue| vec![Near { column: column.into(), lo, hi }];
+            let int = |n: i64| ScalarValue::Int64(Some(n));
+            for (said, n, want) in [
+                ("no span: all of it", vec![], 403),
+                ("one file, and the log", near("c_id", int(7), int(7)), 103),
+                ("two files meet it", near("c_id", int(40), int(60)), 203),
+                ("none: the log alone", near("c_id", int(300), int(500)), 3),
+                ("a column it hasn't: all of it", near("nothing", int(7), int(7)), 403),
+                ("an INT span, cast", near("c_id", ScalarValue::Int32(Some(7)), ScalarValue::Int32(Some(7))), 103),
+            ] {
+                assert_eq!(crate::rerun::overlapping(&lake, "o", &held, &n).await.unwrap(), want, "{said}");
+            }
+            run("CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)".into()).await;
+            run("INSERT INTO k SELECT value AS c_id, 'gold' AS tier FROM range(1, 51)".into()).await;
+            app.tier_all(0).await.unwrap();
+            let k = crate::rerun::held(&lake, &["k"], lake.visible()).await.unwrap()[0];
+            assert!(k.keyed && k.filed + k.rest == 50, "{k:?}");
+            assert_eq!(crate::rerun::overlapping(&lake, "k", &k, &near("c_id", int(7), int(7))).await.unwrap(), 50 + k.past, "keyed: all of it");
             marks.abort();
         })
         .await
