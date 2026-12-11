@@ -2312,7 +2312,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 298. **A VARCHAR(n) holds at most n characters, and every door checks it** (`types.rs`,
    `TableMeta::sql_types`: `varchar(n)` by stored name, as a uuid is kept; ADD COLUMN and `LIKE`
    keep it): `defaults::check` refuses a longer value with Postgres's 22001, but for trailing
-   spaces (Postgres takes those and cuts them; they are kept here). A length only grows (`ALTER
+   spaces, cut to n as Postgres cuts them (`rules::typed::as_held`), so the Postgres port's typmod n + 4
+   holds for every value (`pg::typmod`; a named enum column goes as its type's oid). A length only grows (`ALTER
    COLUMN … TYPE VARCHAR(m)`, m ≥ n, or to text, which drops it); a column holding text never takes
    one (42804), since its rows were never checked, and `CREATE OR ALTER TABLE` refuses that before it
    changes anything (`types::grows`). `CHAR(n)` is still plain text. `harness.py ddlgaps`:

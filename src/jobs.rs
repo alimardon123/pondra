@@ -82,6 +82,9 @@ impl<P> Turns<P> {
     pub(crate) fn failing_longer_than(&self, job: &str, of: &str, hold: Duration) -> bool { self.lock().get(job).is_some_and(|r| r.of == of && r.failed.failing_longer_than(hold)) }
     /// Forgets the jobs `keep` says no to (dropped): a run of one still going then ends leaving the runs of its name be.
     pub(crate) fn retain(&self, mut keep: impl FnMut(&str) -> bool) { self.lock().retain(|job, _| keep(job)) }
+    /// `retain` for the jobs not running: a running one's entry stays until a look after its run ends (a job made again
+    /// under its name meanwhile would otherwise run beside it, and its end free the new one's turn).
+    pub(crate) fn retain_idle(&self, mut keep: impl FnMut(&str) -> bool) { self.lock().retain(|job, r| r.running || keep(job)) }
 }
 
 impl<P: Default> Turns<P> {
@@ -250,6 +253,16 @@ pub(crate) fn ask(lake: &crate::store::Lake, kind: &str) {
     }
 }
 
+/// Kind `k`'s run: a vital kind's panic stops the node (`spawns::stops_the_node`); any other's is its failure, noted as
+/// an error's is, with its backoff and `job_failed` (12-09 audit M1: it ran again at every commit).
+pub(crate) async fn run_of(k: &Kind, a: crate::app::App) -> anyhow::Result<()> {
+    let run = (k.run)(a.clone());
+    match k.vital {
+        true => crate::spawns::stops_the_node(a.lake.node.tasks.life(), run).await,
+        false => crate::spawns::caught(run).await.unwrap_or_else(|p| Err(anyhow::anyhow!(p))),
+    }
+}
+
 /// The node's runner: one task that starts each kind of job when it is due (`Wakes`) and its turn is free (`Turns`, the
 /// job named by its kind), aside on the queries' runtime, for the kinds that run on this node (`On`: `leader`, `reader`
 /// as `node::keep` decides them). Woken by a commit, an ask (`ask`) or the soonest due time; `quiet`: how long a `Commits`
@@ -287,8 +300,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 let Some(mut turn) = r.turns.take(k.name, k.name, std::mem::take, ready) else { continue };
                 let (a, r) = (app.clone(), r.clone());
                 app.lake.node.tasks.aside(crate::spawns::Node, async move {
-                    let run = (k.run)(a.clone());
-                    let out = if k.vital { crate::spawns::stops_the_node(a.lake.node.tasks.life(), run).await } else { run.await };
+                    let out = run_of(k, a.clone()).await;
                     let failed = out.is_err();
                     if failed {
                         a.lake.node.metrics.job_failed(k.counted);
@@ -730,6 +742,13 @@ mod tests {
         assert_eq!(next_due(Wakes::CommitsOr(Duration::from_secs(5)), &d, &paces), Some(now + Duration::from_secs(5)), "CommitsOr: its own time");
         let never = Due::default();
         assert_eq!(next_due(Wakes::Commits, &never, &paces), None, "never run: no time of its own");
+    }
+
+    #[tokio::test]
+    async fn a_panic_caught_is_its_err() {
+        let e = crate::spawns::caught(async { panic!("boom") }).await.expect_err("a panic");
+        assert!(e.contains("internal error: boom"), "{e}");
+        assert_eq!(crate::spawns::caught(async { 7 }).await, Ok(7));
     }
 
     #[test]

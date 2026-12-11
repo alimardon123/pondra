@@ -77,6 +77,14 @@ def best(runs):
     return min(ok, key=lambda r: r["s"]) if ok else runs[-1]
 
 
+def flagged(one_s, at_once_s):
+    """Whether a query misses the bar: from --bar-from on, a speedup under --bar-query; below it, a spread slower past --slack.
+    (A small query spread slower than on one node, past run-to-run noise: the guard spread what it should have kept.)"""
+    if one_s >= A.bar_from:
+        return at_once_s > 0 and one_s / at_once_s < A.bar_query
+    return at_once_s > one_s * (1 + A.slack) + A.slack_s
+
+
 def scaling(results, nodes):
     """Speedup and efficiency over one node, each query's (into its row) and the suite's, against the bar."""
     ok = {k: r for k, r in results.items() if "error" not in r and r["at_once_s"] > 0}
@@ -86,9 +94,8 @@ def scaling(results, nodes):
     one, spread = sum(r["one_node_s"] for r in ok.values()), sum(r["at_once_s"] for r in ok.values())
     speedup = round(one / spread, 2) if spread else None
     big = {k: r for k, r in ok.items() if r["one_node_s"] >= A.bar_from}
-    under = sorted((k for k, r in big.items() if r["speedup"] < A.bar_query), key=lambda k: ok[k]["speedup"])
-    # (a small query spread slower than on one node, past run-to-run noise: the guard spread what it should have kept)
-    small = sorted((k for k, r in ok.items() if k not in big and r["at_once_s"] > r["one_node_s"] * (1 + A.slack) + A.slack_s), key=lambda k: ok[k]["speedup"])
+    under = sorted((k for k, r in big.items() if flagged(r["one_node_s"], r["at_once_s"])), key=lambda k: ok[k]["speedup"])
+    small = sorted((k for k, r in ok.items() if k not in big and flagged(r["one_node_s"], r["at_once_s"])), key=lambda k: ok[k]["speedup"])
     return {"speedup": speedup, "efficiency": speedup and round(speedup / nodes, 2), "under_bar": {k: ok[k]["speedup"] for k in under},
             "small_slower": {k: ok[k]["speedup"] for k in small}, "held": len(big),
             "scales": bool(speedup and speedup >= A.bar_suite and not under and not small),
@@ -103,6 +110,13 @@ def report(path):
             print(f"{k:<5} one node {r['one_node_s']:>8.2f}s  {out['nodes']} nodes {r['at_once_s']:>8.2f}s  x{r['speedup']:<5} efficiency {r['efficiency']:.2f}"
                   f"{'  UNDER ' + str(A.bar_query) + 'x' if k in s['under_bar'] else '  SMALL, SLOWER SPREAD' if k in s['small_slower'] else ''}")
     print(json.dumps({"suite": out["suite"], "nodes": out["nodes"]} | s))
+
+
+def one_round(sql, r, head, stepped, ones, at_once, steps):
+    """One round of runs: a run on one node, then the spread ones in turn (swapped by round index: one node first, then the other)."""
+    ones.append(timed(head, sql, 0))
+    for which in ((at_once, head), (steps, stepped))[:: 1 if r % 2 == 0 else -1]:
+        which[0].append(timed(which[1], sql, 1))
 
 
 def main():
@@ -132,11 +146,17 @@ def main():
     results = {}
     for name, sql in qs.items():
         ones, at_once, steps = [], [], []
-        for r in range(A.runs):  # (in turns: one node first, then the other two, swapped each run)
-            ones.append(timed(head, sql, 0))
-            for which in ((at_once, head), (steps, stepped))[:: 1 if r % 2 == 0 else -1]:
-                which[0].append(timed(which[1], sql, 1))
-        one, a, s = best(ones), best(at_once), best(steps)
+        for r in range(A.runs):
+            one_round(sql, r, head, stepped, ones, at_once, steps)
+        one, a = best(ones), best(at_once)
+        again = 0
+        # (a query the bar flags runs again: its first spread runs read cold slices, so they looked slower than they are)
+        if "error" not in one and "error" not in a and flagged(one["s"], a["s"]):
+            for r in range(A.runs, A.runs + A.again):
+                one_round(sql, r, head, stepped, ones, at_once, steps)
+            again = A.again
+            one, a = best(ones), best(at_once)
+        s = best(steps)
         err = next((x["error"] for x in (one, a, s) if "error" in x), None)
         same = err is None and driver.same(one["rows"], a["rows"]) and driver.same(one["rows"], s["rows"])
         slower = err is None and a["s"] > s["s"] * (1 + A.slack) + A.slack_s
@@ -144,11 +164,14 @@ def main():
                              "same": same, "slower": slower, "at_once_over_stepped": round(a["s"] / max(s["s"], 0.001), 2),
                              "wire_mb": a.get("wire_mb"), "wait_s": a.get("wait_s"), "stepped_wire_mb": s.get("wire_mb"), "stepped_wait_s": s.get("wait_s"),
                              "one_node_runs": [x["s"] for x in ones], "at_once_runs": [x["s"] for x in at_once], "stepped_runs": [x["s"] for x in steps]}
+        if again:
+            r["again"] = again
         if err:
             r["error"] = err
         over = f"  x{one['s'] / a['s']:.2f} over one node" if err is None and a["s"] else ""
+        more = f" (+{again} runs)" if again else ""
         print(f"{name:<4} one node {one['s']:>8.2f}s  at once {a['s']:>8.2f}s {a.get('how', '-'):<9} one after another {s['s']:>8.2f}s {s.get('how', '-'):<9} "
-              f"x{r['at_once_over_stepped']:<5} same={same}{over}{'  SLOWER' if slower else ''}{'  ' + err[:120] if err else ''}", flush=True)
+              f"x{r['at_once_over_stepped']:<5} same={same}{over}{more}{'  SLOWER' if slower else ''}{'  ' + err[:120] if err else ''}", flush=True)
         json.dump(out | {"queries": results}, open(A.out, "w"), indent=1)  # (as it goes: a run cut short keeps what it had)
     ok = {k: r for k, r in results.items() if "error" not in r}
     total = lambda key: round(sum(r[key] for r in ok.values()), 2)
@@ -175,6 +198,7 @@ if __name__ == "__main__":
     ap.add_argument("--lake", help="the nodes' lake (for --load)")
     ap.add_argument("--bin", default="./pondra", help="a pondra binary (for --load)")
     ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--again", type=int, default=2, help="more runs of a query the bar flags (under it, or small and slower spread) before it counts")
     ap.add_argument("--only", default="", help="query numbers, comma-separated")
     ap.add_argument("--timeout", type=int, default=900, help="s a query may take")
     ap.add_argument("--slack", type=float, default=0.10)

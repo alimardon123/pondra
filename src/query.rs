@@ -2626,12 +2626,21 @@ pub fn peak_pool(ctx: &SessionContext) -> Arc<PeakRecordingPool> {
     Arc::new(PeakRecordingPool::new(ctx.runtime_env().memory_pool.clone()))
 }
 
-/// The task a statement's plan runs on: `state`'s own (`SessionState::task_ctx`), but with `peak` for its memory pool.
-/// Only the runtime differs: the caches, the object stores and the spill disk are the lake's, and the session isn't
-/// made again.
-pub fn task_with_peak(state: &SessionState, peak: &Arc<PeakRecordingPool>) -> Result<Arc<TaskContext>> {
+/// The task a statement's plan runs on: `state`'s own (`SessionState::task_ctx`), but with `peak` for its memory pool,
+/// and without the session's tables of functions where `plan` doesn't read them. The caches, the object stores and the
+/// spill disk are the lake's, and the session isn't made again. A plan's calls were bound as it was planned, so it runs
+/// without the tables; only DataFusion's `information_schema.routines` and `parameters` read them as they run (a
+/// streaming table's, `StreamingTableExec`), so a plan with a streaming table keeps them. (Copying them, four maps of
+/// every function the session has, was 42k instructions a statement: step 8's optimize stage.) A spread plan's stages
+/// keep them (`spmd::stage_ctx`).
+pub fn task_with_peak(state: &SessionState, peak: &Arc<PeakRecordingPool>, plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<TaskContext>> {
+    use datafusion::physical_plan::streaming::StreamingTableExec;
     let rt = RuntimeEnvBuilder::from_runtime_env(state.runtime_env()).with_memory_pool(peak.clone()).build_arc()?;
-    Ok(Arc::new(TaskContext::from(state).with_runtime(rt)))
+    if crate::optimize::any_exec(plan, &mut |p| p.is::<StreamingTableExec>()) {
+        return Ok(Arc::new(TaskContext::from(state).with_runtime(rt)));
+    }
+    use std::collections::HashMap;
+    Ok(Arc::new(TaskContext::new(None, state.session_id().to_string(), state.config().clone(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), rt)))
 }
 
 /// A job's run's pool (`peaked`), over the lake's (`lake`), and the lake's session states over it by their partitions:
@@ -3799,6 +3808,24 @@ mod tests {
         assert_eq!(memo.by_key.bytes(), 0, "and empty manifests count for nothing");
     }
 
+    /// A statement's task has no tables of functions (its calls were bound as it was planned, `task_with_peak`), but one whose
+    /// plan lists them (DataFusion's `information_schema.routines`, a streaming table) keeps them, and lists them.
+    #[tokio::test]
+    async fn a_task_keeps_the_functions_only_where_its_plan_lists_them() -> anyhow::Result<()> {
+        use datafusion::arrow::array::AsArray;
+        let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_information_schema(true));
+        let (state, peak) = (ctx.state(), peak_pool(&ctx));
+        for (sql, lists) in [("SELECT abs(-1) + sum(x) AS n FROM (VALUES (1), (2)) AS t(x)", false), ("SELECT count(*) AS n FROM information_schema.routines", true)] {
+            let plan = state.create_physical_plan(&state.create_logical_plan(sql).await?).await?;
+            let task = task_with_peak(&state, &peak, &plan)?;
+            let kept = [task.scalar_functions().len(), task.aggregate_functions().len(), task.window_functions().len()];
+            assert_eq!(kept, if lists { [state.scalar_functions().len(), state.aggregate_functions().len(), state.window_functions().len()] } else { [0; 3] }, "{sql}");
+            let n = datafusion::physical_plan::collect(plan, task).await?[0].column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0);
+            assert!(if lists { n > 100 } else { n == 4 }, "{sql}: {n}");
+        }
+        Ok(())
+    }
+
     /// A statement's memory goes through `task_with_peak`'s pool, and its lake is busy on the line while it runs (11-06
     /// audit L9): with A's statement holding 80 of 100, B's spiller has B's half of the line, not the 20 A leaves; were A
     /// not marked busy, B's share would be the whole line.
@@ -3808,7 +3835,8 @@ mod tests {
         let (a, b): (Arc<dyn MemoryPool>, Arc<dyn MemoryPool>) = (ledger.pool(), ledger.pool());
         let ctx = SessionContext::new_with_config_rt(datafusion::prelude::SessionConfig::new(), RuntimeEnvBuilder::new().with_memory_pool(a).build_arc().unwrap());
         let peak = peak_pool(&ctx);
-        let task = task_with_peak(&ctx.state(), &peak).unwrap();
+        let empty: Arc<dyn datafusion::physical_plan::ExecutionPlan> = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(datafusion::arrow::datatypes::Schema::empty())));
+        let task = task_with_peak(&ctx.state(), &peak, &empty).unwrap();
         let sort = MemoryConsumer::new("a's sort").with_can_spill(true).register(task.memory_pool());
         sort.try_grow(80).unwrap();
         let b_sort = MemoryConsumer::new("b's sort").with_can_spill(true).register(&b);
