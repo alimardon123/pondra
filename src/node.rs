@@ -8051,6 +8051,43 @@ mod tests {
         .await
     }
 
+    /// A statement runs on a task without its session's tables of functions (`query::task_with_peak`): its calls were bound as
+    /// it was planned, ours and the Spark front's, scalar and aggregate alike. A plan that lists them keeps them: DataFusion's
+    /// `information_schema.routines`, read through a view (which the Postgres door's listing doesn't stand in for).
+    #[tokio::test]
+    async fn a_statement_runs_its_calls_without_its_sessions_tables_of_functions() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            run("CREATE TABLE calls (g BIGINT, v BIGINT, s TEXT)").await.unwrap();
+            run("INSERT INTO calls VALUES (1, 2, 'ab cd'), (1, 3, 'x'), (2, 5, NULL)").await.unwrap();
+            let ask = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let batches = app.query(&sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let text = |c: &dyn Array| datafusion::arrow::compute::cast(c, &datafusion::arrow::datatypes::DataType::Utf8).unwrap();
+                    batches.iter().flat_map(|b| {
+                        let columns: Vec<_> = b.columns().iter().map(|c| text(c.as_ref())).collect();
+                        (0..b.num_rows()).map(move |i| columns.iter().map(|c| if c.is_null(i) { String::new() } else { c.as_string::<i32>().value(i).to_string() }).collect::<Vec<_>>().join("|"))
+                    }).collect::<Vec<_>>()
+                }
+            };
+            // (ours: a scalar and an aggregate)
+            assert_eq!(ask("SELECT g, safe_divide(sum(v), 2) AS h, CAST(product(v) AS BIGINT) AS p FROM calls GROUP BY g ORDER BY g".into()).await, ["1|2.5|6", "2|2.5|5"]);
+            // (the Spark front's: its sum and its initcap)
+            let spark = crate::sparksql::statements("SELECT g, sum(v) AS t, max(initcap(s)) AS i FROM calls GROUP BY g ORDER BY g").unwrap().remove(0).to_string();
+            assert!(spark.contains("spark_sum") && spark.contains("spark_initcap"), "{spark}");
+            assert_eq!(ask(spark).await, ["1|5|X", "2|5|"]);
+            run("CREATE VIEW listed AS SELECT routine_name FROM information_schema.routines").await.unwrap();
+            assert_eq!(ask("SELECT count(*) > 0 AS found FROM listed WHERE routine_name = 'safe_divide'".into()).await, ["true"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A bulk INSERT … SELECT's rows (`write::write_rows`, which COPY INTO and a member's share of a spread INSERT write through
     /// too) are shaped as every other write's (`rules::shape`, step 9 piece 2d-ii): by position into the table's live columns,
     /// a renamed one's and one added after a drop (stored `a~2`) too, the columns left out taking their DEFAULT, cast as an
