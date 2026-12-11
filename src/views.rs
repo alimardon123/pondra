@@ -2441,15 +2441,13 @@ pub(crate) fn alone(p: &LogicalPlan, grouped: bool) -> bool {
 /// `runs` names each batch of `new` (same table, same place): its producer, whose job it names (`rejects::run`).
 /// A view that drops rows works out each run's rows on their own, so each reject names its own; any
 /// other view takes a table's new rows at once, as it did, and its rows name the runs it had.
-/// Every flush makes and boxes this future (`derive_hook`), views or none: each view's work is boxed where it is made,
-/// so what the box moves stays small (rust-futures rule 1).
-async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>) -> Result<Vec<(String, RecordBatch)>> {
+/// `views`: the lake's, `in_order` (`derive_hook` reads them).
+async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>, views: Vec<(String, View)>) -> Result<Vec<(String, RecordBatch)>> {
     let (mut out, mut made) = (vec![], BTreeMap::<String, Vec<(RecordBatch, String)>>::new());
     let fed = |t: &str| -> Option<Vec<(RecordBatch, String)>> {
         let named = runs.get(t);
         new.get(t).map(|b| b.iter().enumerate().map(|(i, b)| (b.clone(), named.and_then(|r| r.get(i)).map_or(String::new(), |p| crate::rejects::run(p).to_string()))).collect())
     };
-    let views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
     let followed: std::collections::HashSet<String> = views.iter().map(|(_, v)| v.source.clone()).collect();
     for (target, v) in views {
         if !v.inline() {
@@ -2490,7 +2488,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             // The views that follow it take those rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
-            let (now, was) = Box::pin(rework_rows(lake, &target, &v, &meta, &old, &new, joined)).await?;
+            let (now, was) = rework_rows(lake, &target, &v, &meta, &old, &new, joined).await?;
             let (kept, also, rejected) = expected(&target, &v, now, false, &run)?;
             out.push((target.clone(), kept.clone()));
             out.push((crate::sys::deleted(&target), was.clone()));
@@ -2508,7 +2506,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             // (M18a, M18b). The views that follow it take those groups' rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
-            let (marks, now, was) = Box::pin(rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target))).await?;
+            let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target)).await?;
             let (kept, also, rejected) = expected(&target, &v, now, false, &run)?;
             out.push((target.clone(), datafusion::arrow::compute::concat_batches(&marks.schema(), &[marks.clone(), crate::query::conform(&kept, &marks.schema())?])?));
             out.extend(also);
@@ -2522,22 +2520,22 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         let mut parts = vec![];
         for rows in rows {
             for (run, rows) in by_run(rows, keeps) {
-                let (kept, also, rejected) = expected(&target, &v, Box::pin(view_rows(lake, &v, &meta, &rows, false)).await?, false, &run)?;
+                let (kept, also, rejected) = expected(&target, &v, view_rows(lake, &v, &meta, &rows, false).await?, false, &run)?;
                 parts.push((target.clone(), kept, run.clone()));
                 parts.extend(also.into_iter().map(|(t, b)| (t, b, String::new())));
                 if let (Some(r), Some(with_id)) = (rejected, takes) {
                     parts.push((crate::rejects::TABLE.to_string(), crate::rejects::as_taken(r, with_id)?, String::new()));
                 }
                 if let Some(o) = &v.once {
-                    parts.extend(Box::pin(crate::once::late(lake, &target, &v, o, &rows)).await?.map(|l| (EXPECTED.to_string(), l, String::new()))); // (rows for groups already kept)
+                    parts.extend(crate::once::late(lake, &target, &v, o, &rows).await?.map(|l| (EXPECTED.to_string(), l, String::new()))); // (rows for groups already kept)
                 }
             }
         }
         for gone in gone {
             match () {
-                _ if !meta.merge.is_empty() => parts.push((target.clone(), negated(&Box::pin(view_rows(lake, &v, &meta, &gone, false)).await?, &meta)?, String::new())),
+                _ if !meta.merge.is_empty() => parts.push((target.clone(), negated(&view_rows(lake, &v, &meta, &gone, false).await?, &meta)?, String::new())),
                 _ if v.ids => {
-                    let back = let_in(&v, Box::pin(view_rows(lake, &v, &meta, &gone, true)).await?)?;
+                    let back = let_in(&v, view_rows(lake, &v, &meta, &gone, true).await?)?;
                     parts.extend(taken_back(&v, &back)?.into_iter().map(|(t, b)| (t, b, String::new())));
                     parts.push((crate::sys::deleted(&target), back, String::new()));
                 }
@@ -2826,8 +2824,17 @@ pub fn hook() -> crate::log::CommitHook {
     crate::log::CommitHook { name: "views", derive: derive_hook, refused, commit: commit_hook, led: forget }
 }
 
+/// Every flush's: `derive`'s future, big and moved into its box whole, is made only for a flush whose rows feed an inline view,
+/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`).
 fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
-    Box::pin(derive(lake, new, by))
+    Box::pin(async move {
+        let views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
+        let fed = |t: &String| new.contains_key(t) || new.contains_key(&crate::sys::deleted(t));
+        if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
+            return Ok(vec![]);
+        }
+        Box::pin(derive(lake, new, by, views)).await
+    })
 }
 
 fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>)>> {
