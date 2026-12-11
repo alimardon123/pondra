@@ -685,11 +685,12 @@ pub(crate) fn placed_for(table: &str) -> Option<u64> {
 }
 
 /// `run` with the statement's `placed` (`write::in_sql_order`): an INSERT without a column list, or one a page put by its
-/// own order (`writer::insert_staged`), whose order is kept.
-pub(crate) async fn placed_as<T>(placed: Option<(String, u64)>, run: impl std::future::Future<Output = T>) -> T {
+/// own order (`writer::insert_staged`), whose order is kept. A plain fn, so `run` is held once: an async fn would keep it as
+/// its argument beside the scope it awaits (rust-futures rule 4: around a statement's, 528 KB where 264 KB will do).
+pub(crate) fn placed_as<F: std::future::Future>(placed: Option<(String, u64)>, run: F) -> impl std::future::Future<Output = F::Output> + use<F> {
     match placed {
-        Some(p) => PLACED.scope(p, run).await,
-        None => run.await,
+        Some(p) => Either::Left(PLACED.scope(p, run)),
+        None => Either::Right(run),
     }
 }
 
