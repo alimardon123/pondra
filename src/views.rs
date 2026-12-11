@@ -2441,6 +2441,8 @@ pub(crate) fn alone(p: &LogicalPlan, grouped: bool) -> bool {
 /// `runs` names each batch of `new` (same table, same place): its producer, whose job it names (`rejects::run`).
 /// A view that drops rows works out each run's rows on their own, so each reject names its own; any
 /// other view takes a table's new rows at once, as it did, and its rows name the runs it had.
+/// Every flush makes and boxes this future (`derive_hook`), views or none: each view's work is boxed where it is made,
+/// so what the box moves stays small (rust-futures rule 1).
 async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>) -> Result<Vec<(String, RecordBatch)>> {
     let (mut out, mut made) = (vec![], BTreeMap::<String, Vec<(RecordBatch, String)>>::new());
     let fed = |t: &str| -> Option<Vec<(RecordBatch, String)>> {
@@ -2488,7 +2490,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             // The views that follow it take those rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
-            let (now, was) = rework_rows(lake, &target, &v, &meta, &old, &new, joined).await?;
+            let (now, was) = Box::pin(rework_rows(lake, &target, &v, &meta, &old, &new, joined)).await?;
             let (kept, also, rejected) = expected(&target, &v, now, false, &run)?;
             out.push((target.clone(), kept.clone()));
             out.push((crate::sys::deleted(&target), was.clone()));
@@ -2506,7 +2508,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             // (M18a, M18b). The views that follow it take those groups' rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
-            let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target)).await?;
+            let (marks, now, was) = Box::pin(rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target))).await?;
             let (kept, also, rejected) = expected(&target, &v, now, false, &run)?;
             out.push((target.clone(), datafusion::arrow::compute::concat_batches(&marks.schema(), &[marks.clone(), crate::query::conform(&kept, &marks.schema())?])?));
             out.extend(also);
@@ -2520,22 +2522,22 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         let mut parts = vec![];
         for rows in rows {
             for (run, rows) in by_run(rows, keeps) {
-                let (kept, also, rejected) = expected(&target, &v, view_rows(lake, &v, &meta, &rows, false).await?, false, &run)?;
+                let (kept, also, rejected) = expected(&target, &v, Box::pin(view_rows(lake, &v, &meta, &rows, false)).await?, false, &run)?;
                 parts.push((target.clone(), kept, run.clone()));
                 parts.extend(also.into_iter().map(|(t, b)| (t, b, String::new())));
                 if let (Some(r), Some(with_id)) = (rejected, takes) {
                     parts.push((crate::rejects::TABLE.to_string(), crate::rejects::as_taken(r, with_id)?, String::new()));
                 }
                 if let Some(o) = &v.once {
-                    parts.extend(crate::once::late(lake, &target, &v, o, &rows).await?.map(|l| (EXPECTED.to_string(), l, String::new()))); // (rows for groups already kept)
+                    parts.extend(Box::pin(crate::once::late(lake, &target, &v, o, &rows)).await?.map(|l| (EXPECTED.to_string(), l, String::new()))); // (rows for groups already kept)
                 }
             }
         }
         for gone in gone {
             match () {
-                _ if !meta.merge.is_empty() => parts.push((target.clone(), negated(&view_rows(lake, &v, &meta, &gone, false).await?, &meta)?, String::new())),
+                _ if !meta.merge.is_empty() => parts.push((target.clone(), negated(&Box::pin(view_rows(lake, &v, &meta, &gone, false)).await?, &meta)?, String::new())),
                 _ if v.ids => {
-                    let back = let_in(&v, view_rows(lake, &v, &meta, &gone, true).await?)?;
+                    let back = let_in(&v, Box::pin(view_rows(lake, &v, &meta, &gone, true)).await?)?;
                     parts.extend(taken_back(&v, &back)?.into_iter().map(|(t, b)| (t, b, String::new())));
                     parts.push((crate::sys::deleted(&target), back, String::new()));
                 }
@@ -2951,7 +2953,7 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
         let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}),
             crate::runs::Started { by: Some(format!("commit {upto}")), ..crate::runs::Started::of("view.fill") });
-        match fill_one(lake, log, name, &v, upto, producer).await {
+        match Box::pin(fill_one(lake, log, name, &v, upto, producer)).await { // (boxed: every commit wakes `fill_all`; only a view still filling gets here)
             // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
             // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
             Ok(Filling::Streams(filling)) => {
