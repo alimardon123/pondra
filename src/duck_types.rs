@@ -1,7 +1,7 @@
 //! DuckDB's functions that are scalar functions of their own (`register`): `typeof(x)`, the name of a value's type as DuckDB
 //! writes it (`duck_name`), and `strip_accents(s)` and `nfc_normalize(s)`, the text in Unicode's NFD without its combining
 //! marks, and in NFC. Each is NULL for a NULL.
-use crate::answer::sql_name;
+use crate::answer::cast_name;
 use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -75,10 +75,12 @@ fn strip_accents(s: &str) -> String { s.nfd().filter(|c| !is_combining_mark(*c))
 /// `s` composed (`e` and a combining acute are `é`).
 fn nfc(s: &str) -> String { s.nfc().collect() }
 
-/// The name DuckDB gives an Arrow type, for `typeof`: `sql_name`'s, where DuckDB writes it another way (INTEGER for INT,
-/// FLOAT for REAL, BLOB for BYTEA, `DECIMAL(10,2)` with no space, the unsigned integers and the second, millisecond and
-/// nanosecond timestamps by their own names, `"NULL"` for the untyped NULL, `STRUCT(a INTEGER)` in parentheses), and the
-/// same inside a list, a struct or a map.
+/// The name DuckDB gives an Arrow type, for `typeof`, DuckDB's function: DuckDB's words, not the one name every door gives
+/// a column's type (`type_names::name`), on purpose: Postgres has no `typeof`, so it answers as DuckDB's does (D1), and a
+/// ported `typeof(x) = 'VARCHAR'` answers as it did. `cast_name`'s upper-case words, where DuckDB writes it another way
+/// (INTEGER for INT, FLOAT for REAL, BLOB for BYTEA, `DECIMAL(10,2)` with no space, the unsigned integers and the second,
+/// millisecond and nanosecond timestamps by their own names, `"NULL"` for the untyped NULL, `STRUCT(a INTEGER)` in
+/// parentheses), and the same inside a list, a struct or a map.
 fn duck_name(t: &DataType) -> String {
     match t {
         DataType::Null => "\"NULL\"".to_string(),
@@ -105,9 +107,9 @@ fn duck_name(t: &DataType) -> String {
         }
         DataType::Map(entries, _) => match entries.data_type() {
             DataType::Struct(kv) if kv.len() == 2 => format!("MAP({}, {})", duck_name(kv[0].data_type()), duck_name(kv[1].data_type())),
-            _ => sql_name(t),
+            _ => cast_name(t),
         },
-        _ => sql_name(t),
+        _ => cast_name(t),
     }
 }
 

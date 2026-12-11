@@ -18,10 +18,30 @@ type Parsed = crate::context::Parsed;
 /// for `signed`'s parentheses. Under the one-parse check (`checked`) each query is held to its print: it reads back as
 /// it means (`reads_back`).
 pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    Arc::try_unwrap(shared(sql)).unwrap_or_else(|kept| (*kept).clone()) // (a kept parse copied outside the lock: another statement's look waits for no copy)
+}
+
+/// `generic`'s parse of `sql`, kept as `generic` keeps it and not copied: for a caller that hands it on as it is (a door's
+/// query: `engine::handed_query`) or copies it only to change it (`sys::planned_front`).
+pub fn shared(sql: &str) -> Parsed {
     if sql.len() > LONGEST {
-        return Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
+        return Arc::new(Parser::parse_sql(&GenericDialect {}, sql).map(signed_all));
     }
-    let parsed = crate::context::parse(sql, |sql| {
+    kept_generic(sql)
+}
+
+/// Whether GenericDialect refuses `sql`: `generic`'s parse, kept as it keeps it, without a copy of its statements (a
+/// hook's trigger fired, `passes::Wants`).
+pub fn refuses(sql: &str) -> bool {
+    match sql.len() > LONGEST {
+        true => Parser::parse_sql(&GenericDialect {}, sql).is_err(),
+        false => kept_generic(sql).is_err(),
+    }
+}
+
+/// `generic`'s parse of `sql`, kept in the statement's context.
+fn kept_generic(sql: &str) -> Parsed {
+    crate::context::parse(sql, |sql| {
         let parsed = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
         if let (Ok(stmts), true) = (&parsed, checked()) {
             // (a panic: a request's is answered as an error, so a gate's run names the text)
@@ -30,8 +50,7 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
             }
         }
         Arc::new(parsed)
-    });
-    (*parsed).clone() // (copied outside the lock: another statement's look waits for no copy)
+    })
 }
 
 /// A minus before anything printed with a minus first (`- -3`, or `- $x` once -3 is bound to `$x`) with that operand in
@@ -69,7 +88,7 @@ pub fn signed_all(mut stmts: Vec<Statement>) -> Vec<Statement> {
 /// that prints as the same text (a print sqlparser reads back to another tree of the same text). A print that a comment
 /// or a quote cut short reads back as less, or not at all.
 pub fn reads_back(s: &Statement) -> bool {
-    let printed = s.to_string();
+    let printed = crate::text::print(s); // (its literals as they read back; not `text::sql`, whose other fixes would hide a print that misreads)
     // (parsed here, not by `generic`: its check would ask this of the print again)
     match Parser::parse_sql(&GenericDialect {}, &printed).map(signed_all).as_deref() {
         Ok([back]) => back == s || back.to_string() == printed,
@@ -101,31 +120,15 @@ pub fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
 }
 
 /// Pondra's SQL, a language of the registry's (`languages.rs`): the core's, read as the front reads a statement (`pondra`).
-pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "pondra", names: &[], parse: statements, settled: None, inline: None, expr: None, about: "Pondra's SQL" };
+pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "pondra", names: &[], parse: statements, settled: None, inline: None, expr: None, about: "Pondra's SQL", type_name: None };
 
 fn statements(sql: &str) -> anyhow::Result<Vec<Statement>> {
     Ok(pondra(sql)?)
 }
 
-/// `sql` as Pondra's SQL: as `read` reads it, and DuckDB's FROM first with clauses after it (`FROM t WHERE …`) as
-/// `SELECT * FROM t WHERE …`; `read`'s error when neither reads it.
-pub fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> {
-    read(sql).or_else(|e| match from_first(sql) {
-        true => {
-            let all = format!("SELECT * {sql}");
-            Parser::parse_sql(&GenericDialect {}, &all).or_else(|_| crate::dialect::parse(&all).0).map_err(|_| e)
-        }
-        false => Err(e),
-    })
-}
-
-/// Whether `sql` begins with FROM (after any comments), which `pondra` reads as `SELECT * FROM …` where `read` can't:
-/// a place in that parse is then one in a longer text (E1, `codes::Places`).
-pub fn from_first(sql: &str) -> bool {
-    static LEADING_FROM: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b").expect("a regex"));
-    LEADING_FROM.is_match(sql)
-}
+/// `sql` as Pondra's SQL: as `read` reads it (DuckDB's FROM first with a WHERE and no SELECT is a hook's,
+/// `friendly::from_first`).
+pub fn pondra(sql: &str) -> Result<Vec<Statement>, ParserError> { read(sql) }
 
 /// Where in the text a parse error stood, as sqlparser says it (`at Line: l, Column: c`; the text's end for `found:
 /// EOF`), to compare two errors: (0, 0) when it says nowhere.
@@ -178,12 +181,19 @@ pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
     if sql.len() > LONGEST {
         return;
     }
-    if checked() {
-        let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
-        // (a panic: a request's is answered as an error, so a gate's run names the text; keep says nothing to its caller)
-        assert!(theirs.as_ref().is_ok_and(|t| *t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
-    }
+    held(sql, &stmts);
     crate::context::keep(sql, stmts);
+}
+
+/// Under the one-parse check (`checked`), that `stmts` is `sql`'s own parse: a tree kept as its text's (`keep`), or handed
+/// down as a value with the text that the nodes a query spreads to are sent (`text::text_held`), is the tree they plan.
+/// A text past `LONGEST` is neither kept nor held.
+pub(crate) fn held(sql: &str, stmts: &[Statement]) {
+    if checked() && sql.len() <= LONGEST {
+        let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
+        // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
+        assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
+    }
 }
 
 /// Whether the front's trees are checked against the parse of their text (`keep`, `engine::datafusions_parse`):
@@ -236,5 +246,13 @@ mod tests {
         }
         assert!(differ.is_empty(), "{} of {} print as a text that reads otherwise:\n{}", differ.len(), texts.len(), differ[..differ.len().min(5)].join("\n"));
         assert!(minus > 0 || texts.len() < 1000, "the texts have a minus before a minus, as the generator writes: none among {}", texts.len());
+    }
+
+    #[test]
+    fn reads_back_holds_the_print_of_held_literals_to_their_text() {
+        let sql = r"SELECT 'a''''b' AS x, 'it\''s' AS y, N'p''''q' AS z, 'it''s' AS v, 'plain' AS w";
+        assert!(reads_back(&generic(sql).unwrap()[0]));
+        let sql = r"SELECT * FROM spark_sql('SELECT ''it\''s'' AS j, locate('''', ''abc'', 9) AS k')";
+        assert!(reads_back(&generic(sql).unwrap()[0]));
     }
 }

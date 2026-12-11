@@ -4,7 +4,7 @@
 
 use pgwire::api::Type;
 use postgres_types::Kind;
-use crate::pg_oids::VECTOR;
+use crate::type_names::VECTOR;
 use crate::pg_bytea;
 use crate::pg_text::{interval_text, time_text};
 
@@ -303,7 +303,7 @@ fn binary_text(t: &Type, raw: &[u8]) -> anyhow::Result<String> {
     })
 }
 
-/// pgvector's `vector` (`pg_oids::VECTOR`): a parameter's type when the client names it by its oid (`types`).
+/// pgvector's `vector` (`type_names::VECTOR`): a parameter's type when the client names it by its oid (`types`).
 pub(crate) fn vector_type() -> Type { Type::new("vector".into(), VECTOR, Kind::Simple, "public".into()) }
 
 /// A Parse's parameter types, as the client gave them, with pgvector's `vector` among them: pgwire knows Postgres's own

@@ -45,7 +45,7 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize) -> Result<(RecordBatc
             at += used;
             continue;
         };
-        match whole_batch(&batch, schema, &mut text)? {
+        match whole_batch(&batch, schema, &mut text, &body[at..at + used])? {
             Some(batch) => {
                 batches.push(batch);
                 at += used;
@@ -65,6 +65,8 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize) -> Result<datafu
         (true, false) => Arc::new(f.as_ref().clone().with_data_type(DataType::Float64)),
         // (a type whose storage isn't its text, INET, is given as its text: `whole_batch` reads it; a struct, FILE, as its object)
         (false, _) if !f.data_type().is_nested() && crate::column_types::of(f).is_some_and(|t| t.parse.is_some()) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)),
+        // (a TIMESTAMP's or an INTERVAL's, as its text: `whole_batch` reads it as INSERT does)
+        (false, _) if as_inserted(f.data_type()) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)),
         (false, _) => f.clone(),
     });
     let read = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
@@ -73,13 +75,14 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize) -> Result<datafu
 
 /// A batch of rows, read as `json_decoder` reads them, as `schema`'s columns with each integer column whole: the doubles'
 /// whole numbers or the text's. A double column with a value it can't give exactly, or a value that doesn't fit its
-/// type, is flagged as text in `text`, and None is returned: the batch is read again.
-fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool]) -> Result<Option<RecordBatch>> {
+/// type, is flagged as text in `text`, and None is returned: the batch is read again. `rows_json` is the JSON the batch was read from.
+fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], rows_json: &[u8]) -> Result<Option<RecordBatch>> {
     let mut columns = Vec::with_capacity(schema.fields().len());
     let mut flagged = false;
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
+            (false, _) if as_inserted(t) && c.data_type() == &DataType::Utf8 => inserted(c, f, rows_json)?,
             (false, _) => crate::column_types::parsed(c, f).transpose()?.unwrap_or_else(|| c.clone()), // (an INET's text: its bytes)
             (true, true) => text_column(c.as_string_view(), t)?,
             (true, false) => match doubles(c.as_primitive::<Float64Type>(), t) {
@@ -97,6 +100,40 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool]) -> Re
         return Ok(None);
     }
     Ok(Some(RecordBatch::try_new(schema.clone(), columns)?))
+}
+
+/// A column type whose text JSON gives is read as INSERT reads it (12-09 audit M5), not by arrow's rules: a TIMESTAMP with no
+/// zone, its text the wall-clock time it writes (arrow kept an offset's instant), and an INTERVAL, as Postgres reads one.
+fn as_inserted(t: &DataType) -> bool {
+    matches!(t, DataType::Timestamp(_, None) | DataType::Interval(_))
+}
+
+/// Text JSON gave for a column `as_inserted` names, as INSERT reads it (`fit::strict_to`). A JSON number for a TIMESTAMP is the
+/// count of its unit since 1970, as arrow reads it (Kafka's rows: their microseconds). A JSON string is its text, as INSERT
+/// reads it, digits too (`'20240102'`, 12-10 audit L4).
+fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, rows_json: &[u8]) -> Result<ArrayRef> {
+    let texts = c.as_string::<i32>();
+    let number = |s: &str| s.parse::<i64>().ok();
+    if !matches!(f.data_type(), DataType::Timestamp(..)) || !texts.iter().flatten().any(|s| number(s).is_some()) {
+        return crate::rules::fit::strict_to(c, f);
+    }
+    let strings = strings_of(rows_json, f.name(), texts.len()).unwrap_or_else(|| vec![false; texts.len()]);
+    let counts: ArrayRef = Arc::new(texts.iter().zip(&strings).map(|(s, &string)| s.and_then(number).filter(|_| !string)).collect::<datafusion::arrow::array::Int64Array>());
+    let rest: ArrayRef = Arc::new(texts.iter().zip(&strings).map(|(s, &string)| s.filter(|s| string || number(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
+    let counts = datafusion::arrow::compute::cast(&counts, f.data_type())?;
+    let read = crate::rules::fit::strict_to(&rest, f)?;
+    Ok(datafusion::arrow::compute::kernels::zip::zip(&datafusion::arrow::compute::is_not_null(&counts)?, &counts, &read)?)
+}
+
+/// Whether each row's value for `name` was a JSON string, in `rows_json`'s rows; None when the rows don't read as `len` JSON
+/// objects (then every all-digit text is a count, as before).
+fn strings_of(rows_json: &[u8], name: &str, len: usize) -> Option<Vec<bool>> {
+    let mut strings = Vec::with_capacity(len);
+    for row in serde_json::Deserializer::from_slice(rows_json).into_iter::<serde_json::Value>() {
+        let serde_json::Value::Object(m) = row.ok()? else { return None };
+        strings.push(matches!(m.get(name), Some(serde_json::Value::String(_))));
+    }
+    (strings.len() == len).then_some(strings)
 }
 
 /// Doubles at and above 2^52 are not all whole, and below it a double holds a whole number exactly (`exact_whole`).
@@ -305,6 +342,41 @@ mod tests {
     }
 
     #[test]
+    fn json_timestamp_and_interval_text_reads_as_insert_does() {
+        // (12-09 audit M5: a TIMESTAMP's text is the wall-clock time it writes, an offset dropped, as INSERT's; a JSON number its
+        // microseconds; an INTERVAL's text as Postgres reads it)
+        use datafusion::arrow::datatypes::{IntervalUnit, TimeUnit};
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let iv = DataType::Interval(IntervalUnit::MonthDayNano);
+        let s = Arc::new(Schema::new(vec![Field::new("ts", ts.clone(), true), Field::new("i", iv.clone(), true)]));
+        let b = from_json(b"{\"ts\":\"2024-01-02 03:04:05+02\",\"i\":\"1 day 02:00:00\"}\n{\"ts\":1704164645000000,\"i\":\"1 mon 2 days\"}\n{\"ts\":null,\"i\":null}\n", &s).unwrap();
+        let micros = b.column(0).as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
+        assert_eq!((micros.value(0), micros.value(1), micros.is_null(2)), (1704164645000000, 1704164645000000, true));
+        let text: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![Some("1 day 02:00:00"), Some("1 mon 2 days"), None]));
+        assert_eq!(b.column(1).as_ref(), crate::rules::fit::strict(&text, &iv).unwrap().as_ref(), "as INSERT reads them");
+    }
+
+    #[test]
+    fn a_string_of_digits_is_text_not_a_count() {
+        // (a JSON number is its count of microseconds since 1970; a JSON string is its text, as INSERT reads it)
+        use datafusion::arrow::datatypes::{TimeUnit, TimestampMicrosecondType};
+        let s = table_of(&[("ts", DataType::Timestamp(TimeUnit::Microsecond, None))]);
+        let want = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap().and_hms_opt(3, 4, 5).unwrap().and_utc().timestamp_micros();
+        let b = from_json(&lines(&[r#"{"ts": 1704153600000000}"#, r#"{"ts": "2024-01-02 03:04:05"}"#]), &s).unwrap();
+        let micros = b.column(0).as_primitive::<TimestampMicrosecondType>();
+        assert_eq!((micros.value(0), micros.value(1)), (1704153600000000, want));
+        // "20240102" is text: INSERT either refuses it or reads it as a date, never as 20240102 microseconds after 1970
+        match from_json(&lines(&[r#"{"ts": 1704153600000000}"#, r#"{"ts": "20240102"}"#]), &s) {
+            Err(_) => {}
+            Ok(b) => {
+                let micros = b.column(0).as_primitive::<TimestampMicrosecondType>();
+                assert_eq!(micros.value(0), 1704153600000000);
+                assert_ne!(micros.value(1), 20240102);
+            }
+        }
+    }
+
+    #[test]
     fn json_a_number_in_a_string_column_is_its_text() {
         let s = table_of(&[("s", DataType::Utf8)]);
         let body = lines(&[r#"{"s": 5}"#, r#"{"s": true}"#, r#"{"s": 2.50}"#, r#"{"s": 1e3}"#, r#"{"s": null}"#, r#"{"s": "x"}"#]);
@@ -350,7 +422,7 @@ mod tests {
             for round in 1..=3 {
                 let (before, after) = (best_of_five(&old), best_of_five(&new));
                 let decode = best_of_five(&decoded);
-                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone()).unwrap()).count());
+                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone(), &[]).unwrap()).count());
                 let change = 100.0 * (after.as_secs_f64() / before.as_secs_f64() - 1.0);
                 println!("{name}, round {round}: main's path {before:?}, from_json {after:?} ({change:+.1}%), decode {decode:?}, kernel {kernel:?}");
             }

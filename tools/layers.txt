@@ -182,10 +182,12 @@ lateral engine
 lateral_join engine
 tried engine
 list_reduce engine
+sort_by engine
 late_rows engine
 layout engine
 learned engine
 lineage engine
+column_lineage engine
 usage engine
 read_by engine
 table_metrics engine
@@ -194,7 +196,7 @@ anomalies engine
 health engine
 seasonal engine
 lifted engine
-type_names engine
+type_names base
 literals engine
 locks engine
 median engine
@@ -236,6 +238,7 @@ served engine
 set engine
 set_all engine
 join_filters engine
+place engine
 skew engine
 spill engine
 node_metrics engine
@@ -249,6 +252,7 @@ string_agg engine
 sys engine
 signin engine
 similar_to engine
+window_exclude engine
 tasks engine
 temp engine
 tier engine
@@ -321,7 +325,6 @@ pg_json_edit extensions:postgres
 pg_json_make extensions:postgres
 pg_json_sets extensions:postgres
 pg_names extensions:postgres
-pg_oids extensions:postgres
 pg_text extensions:postgres
 pg_trace extensions:postgres
 pg_types extensions:postgres

@@ -252,7 +252,7 @@ fn allowed<T>(_: &App, req: &Request<T>, need: Role) -> Result<Role, Status> {
     }
 }
 
-/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who`); or a name and
+/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who_at`); or a name and
 /// password (`Basic`: what ADBC's and pyarrow's handshakes send), a token as the password whatever the name. Signed in as
 /// every door signs in (`signin::Attempt`: the lock, the count, 400 ms, the audit). With nothing sent, or on a node
 /// nothing locks, nothing is refused: anyone is the open node's admin, else no one (`Gate` refuses what needs a sign-in).
@@ -342,7 +342,7 @@ fn first_announced(batches: &[RecordBatch]) -> Schema { crate::answer::arrow_sch
 async fn query(app: &App, sql: &str, params: Given, who: crate::statement::Who) -> anyhow::Result<crate::answer::Answer> {
     reads_only(sql)?;
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
-    let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
+    let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false };
     let got = crate::auth::reading(statement::run(app, req, how, who, ARROW)).await?; // (nothing it runs moves a sequence: a view's nextval neither)
     let Some(answer) = got else { return Ok(crate::answer::Answer::rows(vec![])) }; // (its answer went to the stream in pieces: `answered` takes those)
     Ok(match answer.settled().await? {
@@ -406,7 +406,7 @@ async fn kept(app: &App, sql: &str, params: Given, who: crate::statement::Who, t
     let lake = app.lake.clone(); // (the answer is kept in this lake: its ticket is read at this lake's doors)
     let batches = worked(w, lake.clone(), txn, Box::pin(async move {
         let req = crate::statement::Request { sql, params, ..Default::default() };
-        let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
+        let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false };
         rows_of(statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.map_err(w.err())?).await.map_err(w.err())
     }))
     .await?;
@@ -561,7 +561,7 @@ async fn write(app: &App, who: crate::statement::Who, sql: &str, params: Given) 
         return Err(refused("22023", "not a write statement"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
-    let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false };
+    let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false };
     let w = Worded::of(&who.scope);
     // (sent as an update, a write with RETURNING answers how many rows it wrote; a CALL's rows are its own: `run_count`)
     statement::run_count(app, req, how, who).await.map_err(w.err())

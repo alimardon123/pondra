@@ -1856,11 +1856,8 @@ pub async fn any(lake: &Lake) -> bool {
 pub async fn provided(lake: &Lake) -> Result<bool> { crate::sso::all(lake).await.map(|p| !p.is_empty()) }
 
 /// Whom a credential signs in (`auth::Credential`, read alike at every door): a token's role, a user's token or session,
-/// or a user's name and password. None: nobody (refused where a sign-in is needed).
-pub async fn who(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential) -> Option<Principal> { who_at(lake, auth, credential, false).await }
-
-/// `who`, for a request from this machine or with the nodes' authority's certificate (`vouched`) or from anyone
-/// else: the nodes' key counts as `nodes_key` says.
+/// or a user's name and password. None: nobody (refused where a sign-in is needed). For a request from this machine or
+/// with the nodes' authority's certificate (`vouched`) or from anyone else: the nodes' key counts as `nodes_key` says.
 pub async fn who_at(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential, vouched: bool) -> Option<Principal> { who_or_why(lake, auth, credential, vouched).await.ok() }
 
 /// `who_at`, or why it signs nobody in when there is something to say: an identity provider's token says why (expired,
@@ -1942,6 +1939,7 @@ pub fn token_form(auth: &crate::auth::Auth, password: &str) -> bool {
 /// signs in the token's principal whatever the name (redesign step 7, piece 2): a node's token, a user's `pt_`, a session,
 /// an identity provider's. The name tells nothing a token doesn't, and the audit line records it beside (`signin`). Else
 /// a user's own password; a token's name (`admin`, `writer`, `reader`) takes none.
+#[cfg(test)]
 pub async fn sign_in(lake: &Lake, auth: &crate::auth::Auth, user: &str, password: &str) -> Option<Principal> { signed_in(lake, auth, user, password).await.ok().map(|(p, _)| p) }
 
 /// `sign_in`, or why not when a token says (`who_or_why`). A value in a token's form that signs no one in as a token is

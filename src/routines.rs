@@ -46,10 +46,10 @@ pub fn key(name: &str) -> String { format!("r/{name}") }
 
 /// `CREATE [OR REPLACE] MACRO …`, as sqlparser reads it.
 pub fn of_macro(args: &Option<Vec<ast::MacroArg>>, def: &ast::MacroDefinition) -> Routine {
-    let params = args.iter().flatten().map(|a| Param { name: ident(&a.name), ty: None, default: a.default_expr.as_ref().map(|e| e.to_string()) }).collect();
+    let params = args.iter().flatten().map(|a| Param { name: ident(&a.name), ty: None, default: a.default_expr.as_ref().map(crate::text::print) }).collect();
     let (kind, body) = match def {
-        ast::MacroDefinition::Expr(e) => (Kind::Macro, e.to_string()),
-        ast::MacroDefinition::Table(q) => (Kind::Table, q.to_string()),
+        ast::MacroDefinition::Expr(e) => (Kind::Macro, crate::text::print(e)),
+        ast::MacroDefinition::Table(q) => (Kind::Table, crate::text::print(&**q)),
     };
     grouped(Routine { kind, params, language: String::new(), body, returns: None, with: Options::default() })
 }
@@ -184,7 +184,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 r.returns = Some(p.parse_data_type()?.to_string());
             }
         } else if !procedure && p.parse_keyword(Keyword::RETURN) {
-            (body, expression) = (Some(p.parse_expr()?.to_string()), true);
+            (body, expression) = (Some(crate::text::print(&p.parse_expr()?)), true);
         } else if p.parse_keyword(Keyword::AS) {
             body = match text_of(p)? {
                 Some(t) => Some(t),
@@ -195,11 +195,11 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 }
                 None if p.parse_keyword(Keyword::TABLE) => {
                     r.kind = Kind::Table; // (DuckDB's: CREATE FUNCTION f(x) AS TABLE SELECT …)
-                    Some(p.parse_query()?.to_string())
+                    Some(crate::text::print(&p.parse_query()?))
                 }
                 None => {
                     expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1)
-                    Some(p.parse_expr()?.to_string())
+                    Some(crate::text::print(&p.parse_expr()?))
                 }
             };
         } else if let Some(k) = p.parse_one_of_keywords(&[Keyword::IMMUTABLE, Keyword::STABLE, Keyword::VOLATILE]) {
@@ -677,8 +677,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     }
     crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`: binding prints the text back without it, 11-07 audit M2)
     let sql = &crate::languages::inline(sql)?; // (a parameter of Spark SQL's is in its text: bound once it is Pondra's)
-    let sql = &crate::past_names::syntax(sql); // (`t AT (VERSION => $v)`)
-    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`)
+    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`)
     let values = params.iter().map(|(k, v)| Ok((k.clone(), literal(v).map_err(|e| unbound(&[format!("${k}")], Some(format!("{e:#}"))))?))).collect::<Result<HashMap<_, _>>>()?;
     let bound = |p: &str| numbered || p.trim_start_matches('$').starts_with(|c: char| c.is_alphabetic() || c == '_');
     named_as_written(&mut stmts, |e| {
@@ -967,9 +966,9 @@ fn show_defined(sql: &str) -> Option<String> {
 /// `SHOW SCHEMAS`, `SHOW DATABASES`, `SHOW SECRETS`, `SHOW EXTENSIONS`, `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS`
 /// (`[LIKE 'pattern']`; shares and recipients: `show_shares`): this lake's own, from `pondra.routines`, `pondra.tasks`, `pondra.tables`,
 /// `information_schema.schemata`, `secrets()`, `pondra.users` and `pondra.grants`, as Snowflake has them. (`SHOW FUNCTIONS` is every function a query may call,
-/// as DataFusion lists them: its own, and the Python ones.) `SHOW TABLES` answers as DuckDB does: the current schema's
+/// the lake's own and the session's others, with DataFusion's columns, from `information_schema`'s one listing: step 8 R.) `SHOW TABLES` answers as DuckDB does: the current schema's
 /// tables and views by name, and the session's temporary ones; `SHOW ALL TABLES` every schema's, with their columns and
-/// types (`pondra.tables`, `information_schema.columns`).
+/// types by their one names (`pondra.tables`, `pondra.parts`: step 8 D2b).
 pub(crate) fn show(sql: &str) -> Option<String> {
     // (SHOW, and DESCRIBE / DESC SHARE: the only words the regexes below can start with; any other statement skips them.)
     if !matches!(crate::text::head(sql).as_str(), "show" | "describe" | "desc") {
@@ -978,7 +977,7 @@ pub(crate) fn show(sql: &str) -> Option<String> {
     static TABLES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(all\s+)?tables\s*;?\s*$").expect("a regex"));
     if let Some(m) = TABLES.captures(sql) {
         return Some(match m.get(1) {
-            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
+            Some(_) => "SELECT t.lake AS database, t.schema, t.name, array_agg(c.name ORDER BY c.position) AS column_names, array_agg(c.type ORDER BY c.position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN pondra.parts c ON c.position IS NOT NULL AND c.lake = t.lake AND c.schema = t.schema AND c.object = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3".to_string(),
             None => {
                 // (and the session's temporary tables and views, as DuckDB lists them: `temp.rs`)
                 let (tables, views) = crate::temp::listed();
@@ -994,13 +993,13 @@ pub(crate) fn show(sql: &str) -> Option<String> {
     if let Some(q) = crate::set::show(sql) {
         return Some(q); // (`SHOW search_path`, `SHOW application_name`: the session's)
     }
-    static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(user\s+functions|procedures|tasks|materialized\s+views|views|schemas|databases|secrets|extensions|users|roles|grants)(?:\s+like\s+('(?:[^']|'')*'))?\s*;?\s*$").expect("a regex"));
+    static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(user\s+functions|functions|procedures|tasks|materialized\s+views|views|schemas|databases|secrets|extensions|users|roles|grants)(?:\s+like\s+('(?:[^']|'')*'))?\s*;?\s*$").expect("a regex"));
     if let Some(q) = show_shares(sql) {
         return Some(q);
     }
     let Some(m) = SHOW.captures(sql) else { return show_defined(sql) };
     let what = m[1].split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
-    let named = match what.as_str() { "schemas" => "schema_name", "databases" => "catalog_name", "grants" => "grantee", _ => "name" };
+    let named = match what.as_str() { "schemas" => "schema_name", "databases" => "catalog_name", "grants" => "grantee", "functions" => "function_name", _ => "name" };
     let like = m.get(2).map(|l| format!(" AND {named} LIKE {}", l.as_str())).unwrap_or_default();
     Some(match what.as_str() {
         "schemas" => format!("SELECT catalog_name AS lake, schema_name AS name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema', 'pg_catalog') AND schema_name NOT LIKE 'pg_temp%'{like} ORDER BY 1, 2"),
@@ -1010,6 +1009,17 @@ pub(crate) fn show(sql: &str) -> Option<String> {
         "users" => format!("SELECT * FROM pondra.users WHERE kind <> 'role'{like} ORDER BY name"),
         "roles" => format!("SELECT * FROM pondra.users WHERE kind = 'role'{like} ORDER BY name"),
         "grants" => format!("SELECT * FROM pondra.grants WHERE true{like} ORDER BY 1, 2"),
+        // (every function a statement may call, the lake's own too, with DataFusion's columns: its signatures from
+        // `information_schema`, one listing for both doors (step 8 R; DataFusion's own text joins `specific_name` to `routine_name`,
+        // which Postgres's `name_oid` names aren't))
+        "functions" => format!("SELECT DISTINCT function_name, return_type, parameters, parameter_types, function_type, description, syntax_example FROM (\
+            SELECT r.routine_name AS function_name, p.return_type, p.parameters, p.parameter_types, r.function_type, r.description, r.syntax_example FROM (\
+            SELECT o.specific_name, o.data_type AS return_type, array_agg(i.parameter_name ORDER BY i.ordinal_position) AS parameters, \
+            array_agg(i.data_type ORDER BY i.ordinal_position) AS parameter_types FROM information_schema.parameters o LEFT JOIN information_schema.parameters i \
+            ON i.parameter_mode = 'IN' AND i.specific_name = o.specific_name AND i.rid = o.rid WHERE o.parameter_mode = 'OUT' GROUP BY o.specific_name, o.data_type, o.rid) p \
+            JOIN information_schema.routines r ON r.specific_name = p.specific_name AND r.function_type <> 'TABLE' UNION ALL \
+            SELECT routine_name, data_type, NULL, NULL, function_type, description, syntax_example FROM information_schema.routines WHERE function_type = 'TABLE') sc \
+            WHERE true{like} ORDER BY 1, 2"),
         "user functions" => format!("SELECT name, kind, language, arguments, returns, volatility FROM pondra.routines WHERE kind <> 'procedure'{like} ORDER BY name"),
         "procedures" => format!("SELECT name, language, arguments FROM pondra.routines WHERE kind = 'procedure'{like} ORDER BY name"),
         "tasks" => format!("SELECT * FROM pondra.tasks WHERE true{like} ORDER BY name"),
@@ -1173,6 +1183,7 @@ pub fn split(text: &str) -> Vec<String> {
 /// One statement that another statement answered with, as a procedure's body is run: here, as its caller, one deeper
 /// (`Who::depth`, which a procedure's CALL counts too). An installed extension's statement answers with these
 /// (`extension::answered`, step 15-5).
+#[cfg(feature = "wasm-host")]
 pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
     ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");
     one(app, sql, Who { depth: who.depth + 1, ..who.clone() }, job).await
@@ -1337,7 +1348,7 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     // `app::answering`. A FOR loop's query, a variable's and a writing WITH's reads never come here, and run whole)
     let answer = crate::app::answering(async {
         match who.files {
-            true => app.query_as(&crate::sys::planned(sql)?, Some("0"), true, &who.scope).await, // (a file here: this node only)
+            true => app.query_as(&crate::sys::planned(sql)?, None, Some("0"), true, &who.scope).await, // (a file here: this node only)
             false => app.query(sql, None, &who.scope).await,
         }
     });
@@ -1850,7 +1861,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
 /// Does `sql` call a Python function that may answer differently each time (so its result mustn't
 /// be remembered)? In a view it reads too.
 pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "wasm-host")]
     if crate::extension::calls(lake, sql, |_, f| f.volatile, scope).await {
         return true; // (an extension's function that says it may answer the same arguments differently: `extension.rs`)
     }
@@ -1862,7 +1873,7 @@ pub async fn volatile(lake: &Lake, sql: &str, scope: &Scope) -> bool {
 /// each would call it. So does a query that calls a function of an extension that reads files: they are read as its caller
 /// may, whose scope only the node it was asked of has (another node runs its share as itself).
 pub async fn pinned(lake: &Lake, sql: &str, scope: &Scope) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "wasm-host")]
     if crate::extension::calls(lake, sql, |r, f| !f.columns.is_empty() || !r.files.is_empty(), scope).await {
         return true; // (an extension's table function, as a Python one, and one that reads files as its caller: `extension.rs`)
     }
@@ -2009,7 +2020,7 @@ mod tests {
                 for (sql, want, places) in [
                     ("SELECT a FROM t", "SELECT a FROM crm.t", Places::Tree),
                     ("INSERT INTO t VALUES (1)", "INSERT INTO crm.t VALUES (1)", Places::Tree),
-                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Lost),
+                    ("SELECT a FROM t AT (VERSION => 1)", "SELECT a FROM pondra_at(crm.t, version => 1) AS t", Places::Tree),
                     ("SELECT 1 AS a", "SELECT 1 AS a", Places::Sent),
                 ] {
                     crate::context::scope(async {
@@ -2023,6 +2034,14 @@ mod tests {
                     let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?;
                     assert!(front.text.contains("crm.t") || front.text.contains("\"at:") || places == Places::Sent, "{sql}: {}", front.text);
                     assert_eq!(front.sent, places, "{sql}: the door's places, then the front's");
+                }
+                // (a CTE read at a moment with a comment in its AT, which only the fallback's hook reads: the CTE's query as it
+                // was, never the lake's c, as with no comment)
+                for sql in ["WITH c AS (SELECT 1 AS x) SELECT * FROM c AT (VERSION => 3)", "WITH c AS (SELECT 1 AS x) SELECT * FROM c AT /*x*/ (VERSION => 3)"] {
+                    let front = crate::context::scope(expand_front(&lake, sql, &scope)).await?;
+                    let at = front.text.split('"').find(|p| p.starts_with("at:")).ok_or_else(|| anyhow::anyhow!("{sql}: {}", front.text))?;
+                    let spec = crate::past_names::Spec::of(at)?;
+                    assert!(spec.query.as_deref().is_some_and(|q| q.contains("SELECT 1 AS x")), "{sql}: {}", front.text);
                 }
                 crate::context::scope(async {
                     let current = crate::path::currents(&lake, "SELECT current_schema() AS s");
@@ -2219,7 +2238,7 @@ mod tests {
     #[test]
     fn show_tables_answers_as_duckdb() {
         assert_eq!(show("SHOW TABLES").unwrap(), "SELECT name FROM pondra.tables WHERE lake = current_database() AND schema = current_schema() ORDER BY name");
-        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.column_name ORDER BY c.ordinal_position) AS column_names, array_agg(c.data_type ORDER BY c.ordinal_position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN information_schema.columns c ON c.table_catalog = t.lake AND c.table_schema = t.schema AND c.table_name = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
+        assert_eq!(show("show all tables;").unwrap(), "SELECT t.lake AS database, t.schema, t.name, array_agg(c.name ORDER BY c.position) AS column_names, array_agg(c.type ORDER BY c.position) AS column_types, false AS temporary FROM pondra.tables t LEFT JOIN pondra.parts c ON c.position IS NOT NULL AND c.lake = t.lake AND c.schema = t.schema AND c.object = t.name GROUP BY t.lake, t.schema, t.name ORDER BY 1, 2, 3");
         assert_eq!(show("SHOW TABLES LIKE 'a%'"), None);
     }
 }

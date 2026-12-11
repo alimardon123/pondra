@@ -54,6 +54,11 @@ pub struct Installed {
     pub from: String,
     pub by: String,
     pub at_ms: u64,
+    /// The fingerprint of the ed25519 key whose signature the file carried: `ed25519:` then the key's SHA-256 in lower-case
+    /// hex. The root that key belongs to is Pondra's index, the lake's admin key, or (after the redesign) a repository. None:
+    /// unsigned, installed under `PONDRA_ALLOW_UNSIGNED_EXTENSIONS` (ADR-075 §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
     /// Its functions, as its `describe()` said when it was installed: a session registers those its query names.
     #[serde(default)]
     pub functions: Vec<Described>,
@@ -480,8 +485,8 @@ fn key(name: &str) -> String { format!("xt/{name}") }
 #[cfg(feature = "lake")]
 pub async fn fetch(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d: Ddl, by: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
     let Ddl::FetchExtension { name, from, version, network, secrets, files } = d else { anyhow::bail!("only INSTALL … FROM is read on the node") };
-    if cfg!(target_arch = "wasm32") {
-        return Err(coded("0A000", format!("{name}: extensions in the page come after 1.0 (X3 in the plan)")));
+    if !cfg!(feature = "wasm-host") {
+        return Err(coded("0A000", format!("{name}: {}", no_host())));
     }
     unsigned_allowed(&name)?;
     let max = crate::env::value::<u64>("PONDRA_EXTENSION_FILE_MB") * (1 << 20);
@@ -535,7 +540,7 @@ async fn the_file(lake: &Lake, name: &str, r: &Installed) -> Result<bytes::Bytes
 }
 
 /// An extension's functions as its record keeps them, from its loaded part.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 fn described(part: &crate::wasm::Loaded) -> Vec<Described> {
     part.functions.iter().map(|f| Described {
         name: f.name.clone(),
@@ -577,7 +582,7 @@ async fn bytes_of(lake: &Lake, from: &str, max: u64, scope: &crate::rights::Scop
 /// `grants` doesn't cover by the `WITH` that would (42501: the admin who installs it says what it reaches and reads, all in
 /// one `WITH`, since what it reads it can send to what it reaches). `by`: who installs it, a name (none: the node's own,
 /// "admin").
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, grants: Grants, bytes: Vec<u8>, by: &str) -> Result<Installed> {
     let file = file_of(from);
     if !bytes.starts_with(b"\0asm") {
@@ -633,6 +638,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         from: kept_from(from),
         by: if by.is_empty() { "admin".to_string() } else { by.to_string() },
         at_ms: crate::log::now_ms(),
+        signed_by: None,
         functions,
         kinds: part.kinds.clone(),
         statements: part.statements.clone(),
@@ -644,10 +650,21 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
     })
 }
 
-/// A page has no host for an extension's part (X3 in the plan: after 1.0); `fetch` refuses before this.
-#[cfg(all(feature = "lake", target_arch = "wasm32"))]
+/// Why this build runs no extension's part, and where one runs: a page has no host for one yet (X3 in the plan: after
+/// 1.0), and a node built without the `wasm-host` feature (a lean build, Cargo.toml) leaves the host out.
+#[cfg(feature = "lake")]
+fn no_host() -> String {
+    if cfg!(target_arch = "wasm32") {
+        "extensions in the page come after 1.0 (X3 in the plan): a node runs them".into()
+    } else {
+        format!("this lean build leaves out the extension host (built without the wasm-host feature): {}", crate::codes::IN_THE_STANDARD_BUILD)
+    }
+}
+
+/// A build with no host for an extension's part (`no_host`); `fetch` refuses before this.
+#[cfg(all(feature = "lake", not(feature = "wasm-host")))]
 pub async fn keep(_: &Lake, name: &str, _: &str, _: Option<String>, _: Grants, _: Vec<u8>, _: &str) -> Result<Installed> {
-    Err(coded("0A000", format!("{name}: extensions in the page come after 1.0 (X3 in the plan)")))
+    Err(coded("0A000", format!("{name}: {}", no_host())))
 }
 
 /// Refuses functions whose names are taken: by the engine's own functions (`upper`), the lake's routines, or another
@@ -656,7 +673,7 @@ pub async fn keep(_: &Lake, name: &str, _: &str, _: Option<String>, _: Grants, _
 /// installed extension has that kind, and a statement's words when they begin as a statement of the core's, a built-in
 /// extension's or another installed one's does, or another's begin as they do: the core's statements are read first, and a
 /// later release's words win (`statements::taken_by`).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAdded], statements: &[StatementAdded], formats: &[FormatAdded]) -> Result<()> {
     let state = lake.session().state();
     let routines = crate::routines::listed(lake).await?;
@@ -726,13 +743,13 @@ async fn clash(lake: &Lake, name: &str, functions: &[Described], kinds: &[KindAd
 /// The parts loaded in this process, by their file's SHA-256: a part holds no lake's state and its file never changes under
 /// its hash, so one serves every lake and node in the process. (Kept until the process ends: an extension installed again is
 /// a new file, a new entry.)
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 static PARTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<crate::wasm::Loaded>>>> = std::sync::LazyLock::new(Default::default);
 
 /// A part from its bytes, compiled off the async threads (a megabyte takes Cranelift a second the first time; the disk cache
 /// makes it milliseconds after) and kept in `PARTS`. One that needs a capability this Pondra doesn't offer is refused naming
 /// `who` and the import (`words (words-0.2.wasm) needs pondra:http/http@2.0.0, …`, 0A000).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 async fn part_of(bytes: Vec<u8>, sha256: &str, who: &str) -> Result<Arc<crate::wasm::Loaded>> {
     if let Some(p) = PARTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sha256) {
         return Ok(p.clone());
@@ -750,7 +767,7 @@ async fn part_of(bytes: Vec<u8>, sha256: &str, who: &str) -> Result<Arc<crate::w
 /// An installed extension's part, on a node its admin allows unsigned extensions on (`unsigned_allowed`): from `PARTS`, else
 /// its file read from the lake its record is in, hashing to the record's `sha256` (`the_file`). Its functions are those its
 /// record names, or it is refused (XX001): a record is what a session registers by, and a node runs only what was installed.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm::Loaded>> {
     unsigned_allowed(name)?;
     let cached = PARTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&r.sha256).cloned();
@@ -786,7 +803,7 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
 /// its session (`query::session_for`): each a scalar function by its own name, run by its extension's part. An extension no
 /// query names is never loaded, so one whose file can't be read fails only the queries that call it. On every node a spread
 /// query reaches, its session registers the same, from the same records.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, calls: &(dyn Fn(&str) -> bool + Sync)) -> Result<()> {
     let installed = listed(lake).await?;
     if installed.is_empty() {
@@ -816,19 +833,19 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
     Ok(())
 }
 
-/// A page has no host for an extension's part (X3 in the plan: after 1.0): a query naming a function of one of the lake's
-/// installed extensions is refused by its name, as INSTALL is, not as an unknown function (audit 11-01 L2).
-#[cfg(all(feature = "lake", target_arch = "wasm32"))]
+/// A build with no host for an extension's part (`no_host`): a query naming a function of one of the lake's installed
+/// extensions is refused by its name, as INSTALL is, not as an unknown function (audit 11-01 L2).
+#[cfg(all(feature = "lake", not(feature = "wasm-host")))]
 pub async fn functions(lake: &Lake, _: &datafusion::prelude::SessionContext, calls: &(dyn Fn(&str) -> bool + Sync)) -> Result<()> {
     match named(listed(lake).await?, calls).first() {
-        Some((name, _)) => Err(coded("0A000", format!("{name} is an extension, and extensions in the page come after 1.0 (X3 in the plan): run its functions on a node"))),
+        Some((name, _)) => Err(coded("0A000", format!("{name} is an extension, and {}", no_host()))),
         None => Ok(()),
     }
 }
 
 /// Does `sql`, or a view it reads, call one of the installed extensions' functions that `which` picks? The views are read
 /// only when an extension has such a function and `sql` alone doesn't name it (most lakes have no extension).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 pub async fn calls(lake: &Lake, sql: &str, which: impl Fn(&Installed, &Described) -> bool, scope: &crate::rights::Scope) -> bool {
     let Ok(installed) = listed(lake).await else { return true };
     let names: Vec<&str> = installed.iter().flat_map(|(_, r)| r.functions.iter().filter(|f| which(r, f))).map(|f| f.name.as_str()).collect();
@@ -843,14 +860,14 @@ pub async fn calls(lake: &Lake, sql: &str, which: impl Fn(&Installed, &Described
 
 /// One of an extension's table functions in a session: `f(…)` in FROM, its arguments values worked out once, as a
 /// Python table function's are (`pyfn::TableFn`).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 #[derive(Debug)]
 struct TableCall {
     part: Arc<crate::wasm::Loaded>,
     function: crate::wasm::Function,
 }
 
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 impl datafusion::catalog::TableFunctionImpl for TableCall {
     fn call(&self, args: &[datafusion::prelude::Expr]) -> datafusion::error::Result<Arc<dyn datafusion::catalog::TableProvider>> {
         use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -867,7 +884,7 @@ impl datafusion::catalog::TableFunctionImpl for TableCall {
 }
 
 /// A table function called with its arguments: its rows, streamed from the part as the query reads them.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 #[derive(Debug)]
 struct Called {
     part: Arc<crate::wasm::Loaded>,
@@ -875,7 +892,7 @@ struct Called {
     values: Vec<datafusion::arrow::array::ArrayRef>,
 }
 
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 #[async_trait::async_trait]
 impl datafusion::catalog::TableProvider for Called {
     fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef { self.function.schema() }
@@ -891,7 +908,7 @@ impl datafusion::catalog::TableProvider for Called {
 /// thread for as long as that takes within the call's limits (`calling`), and no thread held between them. A query that
 /// stops reading drops the stream, and with it the call. (Made two batches ahead on a thread of its own, a call held that
 /// thread while a slow client wasn't reading: audit 11-01 M1.)
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 #[derive(Debug)]
 struct Streamed {
     part: Arc<crate::wasm::Loaded>,
@@ -900,7 +917,7 @@ struct Streamed {
     schema: datafusion::arrow::datatypes::SchemaRef,
 }
 
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 impl datafusion::physical_plan::streaming::PartitionStream for Streamed {
     fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef { &self.schema }
 
@@ -933,7 +950,7 @@ impl datafusion::physical_plan::streaming::PartitionStream for Streamed {
 /// Runs one extension call (a scalar function's batch, a table function's opening or next batch), waiting while
 /// [`CALLS`] others run: each holds a thread for as long as its batch takes, up to `PONDRA_EXTENSION_SECS`, and past
 /// that many the queries that call more wait their turn rather than take every thread of the node (audit 11-01 M1).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 pub(crate) fn calling<T>(f: impl FnOnce() -> T) -> T {
     use std::sync::{Condvar, LazyLock, Mutex};
     static TURNS: LazyLock<(Mutex<usize>, Condvar)> = LazyLock::new(|| (Mutex::new(0), Condvar::new()));
@@ -955,11 +972,11 @@ pub(crate) fn calling<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// How many extension calls a node runs at once: one a core.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 static CALLS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| crate::env::cores().max(1));
 
 /// An extension's scalar functions (`Call`) and aggregates (`fold::Folded`) in a session, each batch to its part.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 mod call {
     use super::*;
 
@@ -1466,7 +1483,7 @@ mod call {
 #[cfg(feature = "lake")]
 pub async fn install(lake: &Lake, name: &str, record: Installed) -> Result<serde_json::Value> {
     the_file(lake, name, &record).await?;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "wasm-host")]
     clash(lake, name, &record.functions, &record.kinds, &record.statements, &record.file_formats).await?;
     if let Some(have) = lake.cat.get::<Installed>(&key(name)).await? {
         if have.sha256 == record.sha256 {
@@ -1585,7 +1602,7 @@ fn named(installed: Vec<(String, Installed)>, calls: &(dyn Fn(&str) -> bool + Sy
 
 /// Where a record says its file came from: the file or URL as INSTALL named it, without a URL's query or fragment (a presigned
 /// URL's signature is a credential, and the record is shown to every reader by `extensions()`).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 fn kept_from(from: &str) -> String { from.split(['?', '#']).next().unwrap_or(from).to_string() }
 
 /// The file's own name (`words-0.1.wasm`), for what is said of it: the part after its last `/`, before any `?` or `#`.
@@ -1612,10 +1629,12 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::settings::Installed>().set(setting_of);
         r.section_mut::<crate::records::Prefixes>().add(PREFIXES);
         r.section_mut::<crate::ext_names::FormatHost>().lists(|lake| Box::pin(formats(lake)));
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(feature = "wasm-host")]
         {
             r.section_mut::<crate::statements::Installs>().set(asked::ask, keep_object, asked::claims);
             r.section_mut::<crate::ext_names::FormatHost>().loads(|lake, ctx, format| Box::pin(call::formats_into(lake, ctx, format)));
+            // (a call's work is its part's, which no row count bounds: a plan that makes one is never light)
+            r.section_mut::<crate::query::OwnCode>().add(|f| f.inner().is::<call::Call>(), |f| f.inner().is::<call::fold::Folded>());
         }
     },
 };
@@ -1626,7 +1645,7 @@ const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "
 
 /// The lake's installed statements, asked of on the node (`statements::Installs`), off the page: a page runs no
 /// extension's part.
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 mod asked {
     use super::*;
 
@@ -1673,7 +1692,7 @@ mod asked {
 /// statements are: one job for all of them answered every write after the first a duplicate, 12-05 audit H4); `{"put": …}` or `{"drop": …}` of an object of one of its kinds,
 /// sent to the leader (`keep_object`) once the caller may define the lake (an admin's right, as CREATE VIEW's: 42501). Anything
 /// else is refused in the extension's name (38000).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 #[allow(clippy::too_many_arguments)]
 async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str, sql: &str, answer: serde_json::Value, who: &crate::routines::Who, job: Option<String>) -> Result<crate::answer::Answer> {
     let wrong = |why: &str| coded("38000", format!("{name}'s {words} answered {why}"));
@@ -1708,7 +1727,7 @@ async fn answered(app: &crate::app::App, name: &str, r: &Installed, words: &str,
 
 /// Leader: an object of an installed extension's kind kept (`definition` given) or dropped, as `answered` sent it. Checked
 /// again here: the extension is installed and has the kind, and the definition fits the kind's schema (`fits`).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 fn keep_object(lake: &Lake, tree: serde_json::Value) -> futures::future::BoxFuture<'_, Result<serde_json::Value>> {
     Box::pin(async move {
         let text = |k: &str| tree[k].as_str().unwrap_or_default().to_string();
@@ -1734,7 +1753,7 @@ fn keep_object(lake: &Lake, tree: serde_json::Value) -> futures::future::BoxFutu
 /// Whether `v` fits `schema`, a JSON Schema's small part an extension's kind may use: `type` (object, array, string,
 /// integer, number, boolean, null), an object's `properties` and `required`, an array's `items`, and `enum`. Other words
 /// are passed over. The first place it doesn't fit is named (`widget w1: size: not an integer`).
-#[cfg(all(feature = "lake", not(target_arch = "wasm32")))]
+#[cfg(feature = "wasm-host")]
 fn fits(v: &serde_json::Value, schema: &serde_json::Value, at: &str) -> Result<()> {
     use serde_json::Value;
     let is = |t: &str| match t {
@@ -1831,9 +1850,9 @@ fn statement_rows(lake: &dyn std::any::Any) -> Vec<serde_json::Value> {
 }
 
 /// `extensions()`: each extension's name, version, file's hash and size, where it came from, who installed it and when,
-/// whether it is built in (the DuckDB names, with the version `built in`), and what its grants give it: the hosts it reaches
-/// (`network`), the secrets it reads, by name (`secrets`), and the places it reads files from (`files`, step 15-4). `SHOW
-/// EXTENSIONS` reads it.
+/// which key signed it (`signed_by`, NULL when unsigned), whether it is built in (the DuckDB names, with the version
+/// `built in`), and what its grants give it: the hosts it reaches (`network`), the secrets it reads, by name (`secrets`),
+/// and the places it reads files from (`files`, step 15-4). `SHOW EXTENSIONS` reads it.
 #[cfg(feature = "lake")]
 pub fn register(ctx: &datafusion::prelude::SessionContext, lake: std::sync::Weak<Lake>) {
     ctx.register_udtf("extensions", Arc::new(Listing(lake)));
@@ -1871,6 +1890,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Field::new("installed_from", DataType::Utf8, true),
             Field::new("installed_by", DataType::Utf8, true),
             Field::new("installed_at", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new("signed_by", DataType::Utf8, true),
             Field::new("built_in", DataType::Boolean, false),
             Field::new("network", DataType::Utf8, true),
             Field::new("secrets", DataType::Utf8, true),
@@ -1893,6 +1913,7 @@ impl datafusion::catalog::TableProvider for Extensions {
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.from.as_str())).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.by.as_str())).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().map(|r| r.at_ms as i64)).collect::<TimestampMillisecondArray>()),
+            Arc::new(rows.iter().map(|(_, r)| r.as_ref().and_then(|r| r.signed_by.as_deref())).collect::<StringArray>()),
             Arc::new(BooleanArray::from(rows.iter().map(|(_, r)| r.is_none()).collect::<Vec<bool>>())),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.network.is_empty()).map(|r| r.network.join(", "))).collect::<StringArray>()),
             Arc::new(rows.iter().map(|(_, r)| r.as_ref().filter(|r| !r.secrets.is_empty()).map(|r| r.secrets.join(", "))).collect::<StringArray>()),
@@ -2093,6 +2114,18 @@ mod tests {
         let e = answered("INSTALL words FROM spatial").err().unwrap();
         assert!(format!("{e:#}").starts_with("FROM spatial: the DuckDB repositories"), "{e:#}");
         assert!(answered("INSTALL 'a/b' FROM 'x'").is_err_and(|e| crate::codes::of(&e) == "0A000"));
+    }
+
+    #[test]
+    fn an_old_record_reads_unsigned_and_a_signers_fingerprint_round_trips() {
+        let old = r#"{"version":"0.1.0","sha256":"ab","bytes":3,"from":"x","by":"admin","at_ms":1}"#;
+        let r: Installed = serde_json::from_str(old).unwrap();
+        assert_eq!(r.signed_by, None);
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(!text.contains("signed_by"), "{text}");
+        let signed = Installed { signed_by: Some("ed25519:0f".to_string()), ..r };
+        let back: Installed = serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
+        assert_eq!(back.signed_by.as_deref(), Some("ed25519:0f"));
     }
 
     #[test]

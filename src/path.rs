@@ -458,11 +458,10 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
 }
 
 /// `sql` read as statements, with the past's and DuckDB's forms first (as `front::expand` reads them).
-/// `sql` parsed as the path reads it, after the text passes that write a form sqlparser can't read (`t AT (…)`, DuckDB's):
-/// with `Sent` where those left it as it came, so the tree's places are `sql`'s, else `Lost`.
+/// `sql` parsed as the path reads it, after the text pass that writes a form sqlparser can't read (DuckDB's, `friendly::text`;
+/// `t AT (…)` is a hook's): with `Sent` where it left it as it came, so the tree's places are `sql`'s, else `Lost`.
 fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
-    let passed = crate::past_names::syntax(sql);
-    let passed = crate::friendly::text(&passed).ok()?.into_owned();
+    let passed = crate::friendly::text(sql).ok()?.into_owned();
     let places = Places::of(&passed, sql);
     crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
 }
@@ -759,7 +758,7 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `pondra_at(t, version => …)` (`past_names::syntax`'s form of `t AT (…)`): `t` is the first argument.
+    /// `pondra_at(t, version => …)` (`past_names::at`'s reading of `t AT (…)`): `t` is the first argument.
     fn at(&mut self, a: &mut ast::TableFunctionArgs) {
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) = a.args.first_mut() else { return };
         let mut name = match e {

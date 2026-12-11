@@ -89,6 +89,8 @@ pub struct Object {
     pub definition: Option<String>,
     /// What it means (`about.rs`): a table's, a view's or a schema's label, synonyms, instructions and hierarchy.
     pub about: Option<About>,
+    /// A table's or materialized view's entry, when its listing read it: its parts are read from it (`find`).
+    pub entry: Option<Arc<crate::store::TableMeta>>,
 }
 
 impl Object {
@@ -97,7 +99,7 @@ impl Object {
             Some("relation" | "routine" | "task" | "type") => split(name),
             _ => ("", name),
         };
-        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None }
+        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None, entry: None }
     }
     /// Its name in its lake's catalog: `schema.name`, or `name` in public.
     pub(crate) fn local(&self) -> String { self.schema.as_deref().map_or_else(|| self.name.clone(), |s| join(s, &self.name)) }
@@ -189,8 +191,15 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
     })
 }
 
+tokio::task_local! {
+    /// A listing made only for its objects' parts or tags (`tables`): no relation's definition is written, as none is read
+    /// (a table's `CREATE TABLE` text, for each of a lake's tables).
+    static BARE: bool;
+}
+
 fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
+        let bare = BARE.try_with(|b| *b).unwrap_or(false);
         let mut views = HashMap::new();
         let mut kept = HashMap::new(); // (one kept by another record: a topic's feed)
         let mut facts = HashMap::new(); // (a stored view's key facts, shown in its definition: ADR-065 §2, and its query as written)
@@ -213,6 +222,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             let catalog = if o.lake == here { local.clone() } else { format!("{}.{local}", o.lake) };
             let partial = (if o.lake == here { scope.columns(&catalog) } else { scope.columns_named(&catalog) }) != Some(None); // (another lake's: the grants naming it)
             let def = match o.kind {
+                _ if bare => None,
                 "table" => o.meta.as_ref().map(|m| table_sql(&named, m)),
                 "view" => o.sql.as_ref().map(|s| {
                     let (kept, authored) = facts.get(&(o.lake.clone(), local.clone())).map_or((&[][..], None), |(f, a)| (f.as_slice(), crate::authored::Authored::of(a, s)));
@@ -224,7 +234,7 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             };
             let def = def.filter(|_| !partial);
             let kind = all_kinds().find(|k| k.name == o.kind).map_or("table", |k| k.name);
-            Object { about: Some(o.own).filter(|a| !a.is_empty()), ..Object::new(kind, &o.lake, &local, def) }
+            Object { about: Some(o.own).filter(|a| !a.is_empty()), entry: o.entry, ..Object::new(kind, &o.lake, &local, def) }
         }).collect())
     })
 }
@@ -613,10 +623,6 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     }
     with.extend(v.rerun.as_ref().and_then(|r| r.versions.as_ref()).map(|vs| vs.with()).unwrap_or_default()); // (scd = 2 or 0 from commits, M10b)
     with.extend(newest.map(|n| n.with()).unwrap_or_default());
-    if let Some(b) = v.rerun.as_ref().filter(|b| b.asked) {
-        // (chosen, it is chosen again from the query; asked for, it is asked for again)
-        with.push(format!("refresh = '{}'", if b.full.is_some() { "full" } else { "by key" }));
-    }
     let with = if with.is_empty() { String::new() } else { format!(" WITH ({})", with.join(", ")) };
     let moves = v.rerun.as_ref().and_then(|b| b.moves.words(b.lag_secs)).map(|w| format!(" {w}")).unwrap_or_default(); // (SCHEDULE or AFTER: M17; an older lag as its schedule)
     let query = crate::authored::Authored::of(&v.authored, query).map_or_else(|| crate::views::shown(query), str::to_string); // (as written: `authored.rs`)
@@ -958,7 +964,7 @@ fn view_columns<'a>(lake: &'a Lake, view: &'a str, scope: &'a Scope) -> BoxFutur
 
 /// Does carrying out `d` drop or rename something a comment may be on?
 pub fn moves(d: &Ddl) -> bool {
-    matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. }
+    matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
         | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_)
         | Ddl::Shares(crate::shares::Change::DropShare { .. } | crate::shares::Change::DropRecipient { .. }) | Ddl::Entry { .. })
 }
@@ -1122,7 +1128,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
     let mut changed = vec![];
     for ((c, t), (_, new)) in was.iter().zip(&columns) {
         if crate::answer::dtype(t).ok() != crate::answer::dtype(new).ok() || sql_types.get(c) != old.col(c).and_then(|h| h.held.as_ref()) {
-            let written = create.columns.iter().find(|d| d.name.value == *c || d.name.value.to_lowercase() == *c).map_or_else(|| sql_type(new), |d| d.data_type.to_string());
+            let written = create.columns.iter().find(|d| d.name.value == *c || d.name.value.to_lowercase() == *c).map_or_else(|| crate::answer::cast_named(new), |d| d.data_type.to_string()); // (read by a plain session: `ddl::alter`)
             alter(Ddl::AlterColumn { table: table.clone(), column: c.clone(), change: crate::ddl::Change::Type(written) }).await?;
             changed.push(format!("{c} {}", sql_type(new)));
         }
@@ -1407,9 +1413,10 @@ pub async fn tables(lake: &Lake, text: &str, scope: &Scope) -> Result<Vec<(&'sta
         return Ok(vec![]);
     }
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
-    let all = list(lake, scope).await?;
-    // (each object's row, what it means beside it, `about.rs`; its parts' and the tags when a query names them)
+    // (each object's row, what it means beside it, `about.rs`; its parts' and the tags when a query names them. A query that
+    // reads no object's row (no `objects` in it or a view it reads) gets no definition written: `BARE`)
     let s = text.to_lowercase();
+    let all = BARE.scope(!s.contains("objects"), list(lake, scope)).await?;
     crate::find::batches(lake, &all, (s.contains("pondra.parts"), s.contains("pondra.tags")), scope).await?.into_iter().map(|(name, b)| Ok((name, mem(b)?))).collect()
 }
 
@@ -1517,7 +1524,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!((ident("orders"), ident("Orders"), ident("order"), ident("2nd")), ("orders".into(), "\"Orders\"".into(), "\"order\"".into(), "\"2nd\"".into()));
-        assert_eq!((span(7200), span(86400 * 7), span(90), sql_type("Timestamp(Microsecond, None)"), sql_type("Float32[]")), ("2 hours".into(), "7 days".into(), "90 seconds".into(), "TIMESTAMP".into(), "REAL[]".into()));
+        assert_eq!((span(7200), span(86400 * 7), span(90), sql_type("Timestamp(Microsecond, None)"), sql_type("Float32[]")), ("2 hours".into(), "7 days".into(), "90 seconds".into(), "timestamp without time zone".into(), "real[]".into()));
     }
 
     #[test]

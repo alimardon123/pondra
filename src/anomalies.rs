@@ -20,10 +20,10 @@ pub(crate) fn mentioned(sql: &str) -> bool { crate::find::names(sql, "pondra", "
 
 /// `pondra.anomalies` as `scope` may read it, now (`kept`: `pondra$monitors` as `query::table_view` reads it).
 pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
-    let (metrics, shown) = Box::pin(crate::table_metrics::read(lake, ctx, kept, scope)).await?;
+    let (metrics, shown) = Box::pin(crate::table_metrics::read(lake, &ctx.state(), kept, scope)).await?;
     let mut tables: BTreeMap<String, BTreeMap<i64, Version>> = BTreeMap::new(); // (each table's versions, by version)
     let mut types: BTreeMap<String, BTreeMap<String, DataType>> = BTreeMap::new(); // (each table's columns' types, as read)
-    for b in ctx.read_table(metrics)?.collect().await? {
+    for b in metrics {
         let [table, change, column, min, max] = ["table_name", "change", "column_name", "min", "max"].map(|c| text(&b, c));
         let [version, rows] = ["version", "rows"].map(|c| b.column_by_name(c).map(|a| a.as_primitive::<Int64Type>().clone()));
         let (Ok(table), Ok(change), Ok(column), Ok(min), Ok(max), Some(version), Some(rows)) = (table, change, column, min, max, version, rows) else { continue };
@@ -48,10 +48,7 @@ pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dy
             }
         }
     }
-    let kept = match shown {
-        Some(shown) => kept_columns(ctx, shown).await?,
-        None => BTreeMap::new(),
-    };
+    let kept = kept_columns(&shown)?;
     let now = crate::log::now_ms() as i64;
     let mut found = vec![];
     for (name, versions) in tables {
@@ -92,13 +89,13 @@ fn number(text: &str, t: &DataType) -> Option<f64> {
 }
 
 /// The columns of each version the monitors kept, by table, oldest first: the rows of `shown` (`table_metrics::read`).
-async fn kept_columns(ctx: &SessionContext, shown: Arc<dyn TableProvider>) -> Result<BTreeMap<String, Vec<(i64, Vec<String>)>>> {
+fn kept_columns(shown: &[RecordBatch]) -> Result<BTreeMap<String, Vec<(i64, Vec<String>)>>> {
     let mut by: BTreeMap<String, BTreeMap<i64, (i64, Vec<String>)>> = BTreeMap::new();
-    let rows = ctx.read_table(shown)?.filter(datafusion::prelude::col("column_name").is_not_null())?.select_columns(&["table_name", "version", "at", "column_name"])?;
-    for b in rows.collect().await? {
-        let (table, column) = (text(&b, "table_name")?, text(&b, "column_name")?);
-        let (version, at) = (b.column(1).as_primitive::<Int64Type>(), b.column(2).as_primitive::<TimestampMicrosecondType>());
-        for i in (0..b.num_rows()).filter(|&i| !table.is_null(i) && !version.is_null(i) && !at.is_null(i)) {
+    for b in shown {
+        let (table, column) = (text(b, "table_name")?, text(b, "column_name")?);
+        let (Some(version), Some(at)) = (b.column_by_name("version"), b.column_by_name("at")) else { continue };
+        let (version, at) = (version.as_primitive::<Int64Type>(), at.as_primitive::<TimestampMicrosecondType>());
+        for i in (0..b.num_rows()).filter(|&i| !table.is_null(i) && !column.is_null(i) && !version.is_null(i) && !at.is_null(i)) {
             let v = by.entry(table.value(i).to_string()).or_default().entry(version.value(i)).or_insert_with(|| (at.value(i) / 1000, vec![]));
             v.1.push(column.value(i).to_string());
         }

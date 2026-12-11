@@ -101,8 +101,8 @@ as its write is acknowledged.
 The port answers from the lake's own catalog:
 
 - `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type` (arrays too), `pg_index`, `pg_constraint`,
-  `pg_tables`, `pg_views`, `pg_matviews`, `pg_proc`, `pg_database`, `pg_roles` and the other tables
-  these tools read;
+  `pg_tables`, `pg_views`, `pg_matviews`, `pg_proc` (the lake's functions and the built-ins),
+  `pg_database`, `pg_roles` and the other tables these tools read;
 - `information_schema.tables`, `columns`, `views`, `schemata`, `routines`, `table_constraints` and
   `key_column_usage`;
 - functions such as `format_type`, `pg_get_viewdef`, `pg_get_constraintdef`, `pg_table_is_visible`,

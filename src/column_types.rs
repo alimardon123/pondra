@@ -22,9 +22,9 @@ use std::sync::Arc;
 pub use file::FILE;
 pub use inet::INET;
 
-/// The field metadata that marks a column with its type's entry (`uuid`, `json`, `jsonb`): the Postgres port reads it,
-/// other doors pass it by.
-pub const MARK: &str = "pg_type";
+/// The field metadata that marks a column with its type's entry (`uuid`, `json`, `jsonb`): the Postgres port sends that
+/// type, and every answer's header names it (`type_names::of_field`, whose key it is).
+pub const MARK: &str = crate::type_names::MARK;
 
 /// A column type: what a column of it is, beside its Arrow type.
 pub struct ColumnType {

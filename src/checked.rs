@@ -3,10 +3,10 @@
 //! constant's the same way. `Checked` marks each `+`, `-` and `*` the plan's nodes work out as checked (`BinaryExpr`'s
 //! `fail_on_overflow`, which DataFusion's planner never sets: a DECIMAL's product, a date's sum too); `Constants` writes a
 //! constant's that overflows as a call that refuses where it is worked out (`CASE WHEN false THEN …` isn't), before the
-//! simplifier folds it; `sum` is DataFusion's (or `fsum`'s) with a BIGINT's and a UBIGINT's added in 128 bits and its answer checked
-//! (`sparksql::sums` is Spark's, in Spark's words).
+//! simplifier folds it; `sum` is DataFusion's (or `fsum`'s) with a BIGINT's and a UBIGINT's added exactly (a 64-bit sum that wraps,
+//! and a count of its wraps, in each group) and its answer checked (`sparksql::sums` is Spark's, in Spark's words).
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array, Int64Array, PrimitiveArray, UInt64Array};
-use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -22,7 +22,6 @@ use datafusion::logical_expr::{
 };
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::sort_properties::ExprProperties;
-use datafusion::logical_expr::statistics::Distribution;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
@@ -142,9 +141,6 @@ impl PhysicalExpr for Negated {
     fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
         self.0.propagate_constraints(interval, children)
     }
-    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
-        self.0.evaluate_statistics(children)
-    }
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         self.0.get_properties(children)
     }
@@ -204,12 +200,6 @@ impl PhysicalExpr for Fast {
     fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
         self.0.propagate_constraints(interval, children)
     }
-    fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
-        self.0.evaluate_statistics(children)
-    }
-    fn propagate_statistics(&self, parent: &Distribution, children: &[&Distribution]) -> Result<Option<Vec<Distribution>>> {
-        self.0.propagate_statistics(parent, children)
-    }
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         self.0.get_properties(children)
     }
@@ -256,20 +246,26 @@ fn all<'a>(es: impl IntoIterator<Item = &'a Arc<dyn PhysicalExpr>>, any: &mut bo
         .collect()
 }
 
-/// `p` rebuilt with its expressions checked, where it has any arithmetic (a node of a kind not listed is left as it is).
+/// `p` rebuilt with its expressions checked, where it has any arithmetic: a node with nothing to check comes back as `p` itself,
+/// before anything is built (a node of a kind not listed is left as it is).
 fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let mut any = false;
     let new: Arc<dyn ExecutionPlan> = if let Some(x) = p.downcast_ref::<ProjectionExec>() {
         let es = all(x.expr().iter().map(|e| &e.expr), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         let named = es.into_iter().zip(x.expr()).map(|(e, old)| ProjectionExpr::new(e, old.alias.clone()));
         Arc::new(ProjectionExec::try_new_with_schema_metadata(named, Arc::clone(x.input()), &x.schema())?)
     } else if let Some(x) = p.downcast_ref::<FilterExec>() {
         let e = all([x.predicate()], &mut any)?.remove(0);
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(FilterExecBuilder::from(x).with_predicate(e).build()?)
     } else if let Some(x) = p.downcast_ref::<AggregateExec>() {
         let g = x.group_expr();
         let groups = all(g.expr().iter().map(|(e, _)| e), &mut any)?;
-        let groups = PhysicalGroupBy::new(groups.into_iter().zip(g.expr()).map(|(e, (_, n))| (e, n.clone())).collect(), g.null_expr().to_vec(), g.groups().to_vec(), g.has_grouping_set());
         let filters: Vec<Option<Arc<dyn PhysicalExpr>>> = x.filter_expr().iter().map(|f| f.as_ref().map(|f| all([f], &mut any).map(|mut v| v.remove(0))).transpose()).collect::<Result<_>>()?;
         let aggregates = x
             .aggr_expr()
@@ -300,30 +296,49 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
                 })
             })
             .collect::<Result<_>>()?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
+        let groups = PhysicalGroupBy::new(groups.into_iter().zip(g.expr()).map(|(e, (_, n))| (e, n.clone())).collect(), g.null_expr().to_vec(), g.groups().to_vec(), g.has_grouping_set());
         Arc::new(AggregateExec::try_new(*x.mode(), groups, aggregates, filters, Arc::clone(x.input()), x.input_schema())?)
     } else if let Some(x) = p.downcast_ref::<SortExec>() {
         let es = all(x.expr().iter().map(|s| &s.expr), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         let Some(order) = LexOrdering::new(es.into_iter().zip(x.expr().iter()).map(|(expr, s)| PhysicalSortExpr { expr, options: s.options })) else {
             return Ok(Transformed::no(p));
         };
         Arc::new(SortExec::new(order, Arc::clone(x.input())).with_fetch(x.fetch()).with_preserve_partitioning(x.preserve_partitioning()))
     } else if let Some(x) = p.downcast_ref::<BoundedWindowAggExec>() {
         let ws = windows(x.window_expr(), &x.input().schema(), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(BoundedWindowAggExec::try_new(ws, Arc::clone(x.input()), x.input_order_mode.clone(), repartitions(config))?)
     } else if let Some(x) = p.downcast_ref::<WindowAggExec>() {
         let ws = windows(x.window_expr(), &x.input().schema(), &mut any)?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(WindowAggExec::try_new(ws, Arc::clone(x.input()), repartitions(config))?)
     } else if let Some(x) = p.downcast_ref::<HashJoinExec>() {
         let on = x.on().iter().map(|(l, r)| Ok((all([l], &mut any)?.remove(0), all([r], &mut any)?.remove(0)))).collect::<Result<_>>()?;
         let filter = x.filter().map(|f| join_filter(f, &mut any)).transpose()?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         x.builder().with_on(on).with_filter(filter).build_exec()?
     } else if let Some(x) = p.downcast_ref::<NestedLoopJoinExec>() {
         let filter = x.filter().map(|f| join_filter(f, &mut any)).transpose()?;
+        if !any {
+            return Ok(Transformed::no(p));
+        }
         Arc::new(NestedLoopJoinExecBuilder::from(x).with_filter(filter).build()?)
     } else {
         return Ok(Transformed::no(p));
     };
-    Ok(if any { Transformed::yes(new) } else { Transformed::no(p) })
+    Ok(Transformed::yes(new))
 }
 
 /// A window's functions with their arguments, partitions and orders checked, over `input`'s rows. DataFusion rebuilds a
@@ -442,7 +457,7 @@ fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if (lo..=hi).contains(&answer) {
         return None;
     }
-    let why = format!("{} out of range: {text}", crate::answer::sql_name(&t));
+    let why = format!("{} out of range: {text}", crate::type_names::name(&t));
     let null = ScalarValue::try_from(&t).ok()?;
     let call = ScalarUDF::new_from_impl(Overflowed(Signature::any(2, Volatility::Volatile)));
     Some(Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(call), vec![Expr::Literal(ScalarValue::Utf8(Some(why)), None), Expr::Literal(null, None)])))
@@ -598,7 +613,7 @@ impl AggregateUDFImpl for CheckedSum {
 const WIDE: DataType = DataType::Decimal128(38, 0);
 
 /// A UBIGINT sum past its range refuses in these words (the way out is a cast).
-const UBIGINT_WORDS: &str = "UBIGINT out of range: a sum past a UBIGINT (cast its values to DECIMAL(38, 0) to sum past it)";
+const UBIGINT_WORDS: &str = "ubigint out of range: a sum past a ubigint (cast its values to DECIMAL(38, 0) to sum past it)";
 
 fn over(words: &'static str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("22003", words))
@@ -620,6 +635,20 @@ fn sum_scalar(unsigned: bool, words: &'static str, sum: Option<i128>) -> Result<
 }
 
 /// A BIGINT's values, or partial sums' (`WIDE`), each with whether it is there (not NULL, and kept by the filter).
+/// The rows of `xs` that count, as one bitmap: valid, and kept by `filter` where there is one (a NULL there keeps none).
+fn counted(xs: &dyn Array, filter: Option<&BooleanArray>) -> BooleanBuffer {
+    let filter = filter.map(|f| match f.nulls() {
+        Some(n) => f.values() & n.inner(),
+        None => f.values().clone(),
+    });
+    match (xs.nulls(), filter) {
+        (Some(n), Some(f)) => n.inner() & &f,
+        (Some(n), None) => n.inner().clone(),
+        (None, Some(f)) => f,
+        (None, None) => BooleanBuffer::new_set(xs.len()),
+    }
+}
+
 fn each<'a, T: ArrowPrimitiveType>(xs: &'a PrimitiveArray<T>, filter: Option<&'a BooleanArray>) -> impl Iterator<Item = Option<i128>> + 'a
 where
     T::Native: Into<i128>,
@@ -757,33 +786,104 @@ impl Accumulator for Distinct {
     }
 }
 
-/// A sum per group, in 128 bits as `Total`'s: each group's so far, and whether it has one.
+/// A sum per group, exact as `Total`'s: `sums` is each group's sum modulo 2⁶⁴ (it wraps), `carry` is how many times that
+/// has wrapped past it (the sum is `carry · 2⁶⁴ + sums`), and `seen` is whether the group has a value. Only `evaluate` and
+/// `state` read the sum whole.
+///
+/// `seen` is kept only once a batch has a NULL or a filtered row (`gaps`). Until then every group has a value, as each
+/// was made for a row of a batch with none, so the common batch writes nothing per row but the sum (DataFusion's
+/// `SeenValues::All`).
 #[derive(Debug, Default)]
 struct Sums {
     words: &'static str,
     unsigned: bool,
-    sums: Vec<i128>,
+    sums: Vec<i64>,
+    carry: Vec<i64>,
     seen: Vec<bool>,
+    gaps: bool,
+}
+
+/// A group's exact sum, from its wrapping low 64 bits and its carry of 2⁶⁴s.
+fn exact(lo: i64, carry: i64) -> i128 {
+    ((carry as i128) << 64) + lo as i128
 }
 
 impl Sums {
-    fn add(&mut self, xs: &ArrayRef, groups: &[usize], filter: Option<&BooleanArray>, total: usize) {
-        self.sums.resize(total, 0);
-        self.seen.resize(total, false);
-        let mut add = |g: usize, x: i128| {
-            self.sums[g] += x;
+    /// Adds `lo + hi · 2⁶⁴` to group `g`: `lo` into its wrapping `sums`, where a wrap moves `carry` by one (the way `lo`
+    /// goes: up for a positive `lo`, down for a negative one), and `hi` into `carry`.
+    fn put(&mut self, g: usize, lo: i64, hi: i64) {
+        let (s, o) = self.sums[g].overflowing_add(lo);
+        self.sums[g] = s;
+        self.carry[g] += hi;
+        if o {
+            self.carry[g] += if lo < 0 { -1 } else { 1 };
+        }
+        if self.gaps {
             self.seen[g] = true;
-        };
-        match xs.data_type() {
-            DataType::Decimal128(..) => groups.iter().zip(each(xs.as_primitive::<Decimal128Type>(), filter)).for_each(|(&g, x)| x.into_iter().for_each(|x| add(g, x))),
-            DataType::UInt64 => match xs.as_primitive::<UInt64Type>() {
-                xs if xs.null_count() == 0 && filter.is_none() => groups.iter().zip(xs.values().iter()).for_each(|(&g, &x)| add(g, x.into())),
-                xs => groups.iter().zip(each(xs, filter)).for_each(|(&g, x)| x.into_iter().for_each(|x| add(g, x))),
-            },
-            _ if xs.null_count() == 0 && filter.is_none() => {
-                groups.iter().zip(xs.as_primitive::<Int64Type>().values().iter()).for_each(|(&g, &x)| add(g, x.into())) // (the common case)
+        }
+    }
+    /// Adds a 128-bit `x` to group `g`, split into its low 64 bits and the rest.
+    fn put_wide(&mut self, g: usize, x: i128) {
+        let lo = x as i64;
+        self.put(g, lo, ((x - lo as i128) >> 64) as i64);
+    }
+    /// Adds each row's value to its group (`groups`'s entry), where there is one (NULLs and filtered rows are `None`).
+    fn put_each(&mut self, groups: &[usize], xs: impl Iterator<Item = Option<i128>>) {
+        for (&g, x) in groups.iter().zip(xs) {
+            if let Some(x) = x {
+                self.put_wide(g, x);
             }
-            _ => groups.iter().zip(each(xs.as_primitive::<Int64Type>(), filter)).for_each(|(&g, x)| x.into_iter().for_each(|x| add(g, x))),
+        }
+    }
+    fn add(&mut self, xs: &ArrayRef, groups: &[usize], filter: Option<&BooleanArray>, total: usize) {
+        let whole = xs.null_count() == 0 && filter.is_none();
+        if !whole && !self.gaps {
+            // (the first batch with a NULL or a filtered row: every group so far has a value)
+            self.seen = vec![true; self.sums.len()];
+            self.gaps = true;
+        }
+        self.sums.resize(total, 0);
+        self.carry.resize(total, 0);
+        if self.gaps {
+            self.seen.resize(total, false);
+        }
+        match xs.data_type() {
+            DataType::Decimal128(..) => self.put_each(groups, each(xs.as_primitive::<Decimal128Type>(), filter)),
+            DataType::UInt64 => self.put_each(groups, each(xs.as_primitive::<UInt64Type>(), filter)),
+            _ if whole => {
+                // (the common case: the loop works on slices, with no call that borrows `self` per row, and writes only
+                // the sum, a carry where it wraps)
+                let values: &[i64] = xs.as_primitive::<Int64Type>().values();
+                let (sums, carry) = (&mut self.sums[..], &mut self.carry[..]);
+                for (&g, &x) in groups.iter().zip(values.iter()) {
+                    let (s, o) = sums[g].overflowing_add(x);
+                    sums[g] = s;
+                    if o {
+                        carry[g] += if x < 0 { -1 } else { 1 };
+                    }
+                }
+                if self.gaps {
+                    for &g in groups {
+                        self.seen[g] = true;
+                    }
+                }
+            }
+            _ => {
+                // (a BIGINT with NULLs or a filter: only the rows that count, found 64 at a time in one bitmap, their i64
+                // values as they are, on slices as in the common case; `gaps` is set here, so each marks its group seen)
+                let xs = xs.as_primitive::<Int64Type>();
+                let (values, rows) = (xs.values(), counted(xs, filter));
+                let (sums, carry, seen) = (&mut self.sums[..], &mut self.carry[..], &mut self.seen[..]);
+                for r in rows.set_indices() {
+                    let (g, x) = (groups[r], values[r]);
+                    let (s, o) = sums[g].overflowing_add(x);
+                    sums[g] = s;
+                    if o {
+                        carry[g] += if x < 0 { -1 } else { 1 };
+                    }
+                    seen[g] = true;
+                }
+            }
         }
     }
 }
@@ -807,26 +907,29 @@ impl GroupsAccumulator for Sums {
     }
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         let sums = emit_to.take_needed(&mut self.sums);
-        let seen = emit_to.take_needed(&mut self.seen);
-        let nulls = NullBuffer::from(seen);
+        let carry = emit_to.take_needed(&mut self.carry);
+        let nulls = self.gaps.then(|| NullBuffer::from(emit_to.take_needed(&mut self.seen)));
+        let wide = sums.iter().zip(&carry).map(|(&lo, &c)| exact(lo, c));
         match self.unsigned {
             true => {
-                let sums = sums.into_iter().map(u64::try_from).collect::<std::result::Result<Vec<u64>, _>>().map_err(|_| over_for(true, self.words))?;
-                Ok(Arc::new(UInt64Array::new(sums.into(), Some(nulls))))
+                let sums = wide.map(u64::try_from).collect::<std::result::Result<Vec<u64>, _>>().map_err(|_| over_for(true, self.words))?;
+                Ok(Arc::new(UInt64Array::new(sums.into(), nulls)))
             }
             false => {
-                let sums = sums.into_iter().map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| over_for(false, self.words))?;
-                Ok(Arc::new(Int64Array::new(sums.into(), Some(nulls))))
+                let sums = wide.map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| over_for(false, self.words))?;
+                Ok(Arc::new(Int64Array::new(sums.into(), nulls)))
             }
         }
     }
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let sums = emit_to.take_needed(&mut self.sums);
-        let seen = emit_to.take_needed(&mut self.seen);
-        Ok(vec![Arc::new(Decimal128Array::new(sums.into(), Some(NullBuffer::from(seen))).with_precision_and_scale(38, 0)?)])
+        let carry = emit_to.take_needed(&mut self.carry);
+        let nulls = self.gaps.then(|| NullBuffer::from(emit_to.take_needed(&mut self.seen)));
+        let wide: Vec<i128> = sums.iter().zip(&carry).map(|(&lo, &c)| exact(lo, c)).collect();
+        Ok(vec![Arc::new(Decimal128Array::new(wide.into(), nulls).with_precision_and_scale(38, 0)?)])
     }
     fn size(&self) -> usize {
-        self.sums.capacity() * size_of::<i128>() + self.seen.capacity()
+        (self.sums.capacity() + self.carry.capacity()) * size_of::<i64>() + self.seen.capacity()
     }
 }
 
@@ -976,6 +1079,128 @@ mod tests {
             got => wrong.push(format!("{sql}: {got:?}, not 22003")),
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A plan with nothing to check comes back as the same `Arc` at every node: a filter, two aggregates, a sort and a projection
+    /// with no `+`, `-` or `*` (`Checked` builds nothing). With them, the plan is rebuilt once, and running `Checked` on that
+    /// again returns it as it is (a checked `+` is a `Fast`, which it doesn't check again).
+    #[tokio::test]
+    async fn a_plan_with_nothing_to_check_comes_back_as_the_same_plan() -> anyhow::Result<()> {
+        use super::Checked;
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        let ctx = SessionContext::new(); // (a bare session: none of Pondra's rules)
+        let from = "(VALUES (1, 2), (1, 3), (2, 4)) v(k, x)";
+        let plain = ctx.sql(&format!("SELECT k, count(*), sum(x) FROM {from} WHERE x > 1 GROUP BY k ORDER BY k")).await?.create_physical_plan().await?;
+        let same = Checked.optimize(plain.clone(), ctx.state().config_options())?;
+        assert!(Arc::ptr_eq(&plain, &same), "a plan with nothing to check was rebuilt");
+
+        let arithmetic = ctx.sql(&format!("SELECT k, count(*), sum(x + 1) FROM {from} WHERE x > 1 GROUP BY k ORDER BY k * 2")).await?.create_physical_plan().await?;
+        let checked = Checked.optimize(arithmetic.clone(), ctx.state().config_options())?;
+        assert!(!Arc::ptr_eq(&arithmetic, &checked), "a plan with `+` and `*` was not rebuilt");
+        let again = Checked.optimize(checked.clone(), ctx.state().config_options())?;
+        assert!(Arc::ptr_eq(&checked, &again), "a plan with nothing left to check was rebuilt");
+        Ok(())
+    }
+
+    /// A group's sum past BIGINT on its way answers, and one that ends past it refuses (22003). `range(0, 20000)` by
+    /// `value % 4`, with M = 9223372036854775807 and each row 0 unless listed (the other rows of each group are 0):
+    /// - group 0 (values 0, 4, 8, 12, 16 as M, M, -M, -M, 5): running sums M, 2M (past i64::MAX), M, 0, 5. Answers 5.
+    /// - group 1 (values 1, 5, 9, 13, 17 as -M, -M, M, M, 2): running sums -M, -2M (past i64::MIN), -M, 0, 2. Answers 2.
+    /// - group 2 (values 2, 6 as M, 1): M + 1 = 2^63, past i64::MAX at the end. Refuses (asked alone: a refusal refuses the statement).
+    /// - group 3 as a UBIGINT (values 3, 7, 11 as M, M, 1): 2M + 1 = 2^64 - 1 = 18446744073709551615, past i64::MAX on
+    ///   its way and within UBIGINT's range. Answers that.
+    #[tokio::test]
+    async fn a_group_sum_past_bigint_on_its_way_answers_and_one_that_ends_past_refuses() {
+        let ctx = session();
+        let (m, n) = ("CAST(9223372036854775807 AS BIGINT)", "CAST(-9223372036854775807 AS BIGINT)");
+        let v = format!(
+            "(SELECT value % 4 AS k, CASE value WHEN 0 THEN {m} WHEN 4 THEN {m} WHEN 8 THEN {n} WHEN 12 THEN {n} WHEN 16 THEN 5 \
+             WHEN 1 THEN {n} WHEN 5 THEN {n} WHEN 9 THEN {m} WHEN 13 THEN {m} WHEN 17 THEN 2 \
+             WHEN 2 THEN {m} WHEN 6 THEN 1 ELSE 0 END AS x FROM range(0, 20000)) v"
+        );
+        let mut wrong = Vec::new(); // (every case's mismatch, at once)
+        let sql = format!("SELECT k, sum(x) FROM {v} WHERE k <> 2 GROUP BY k ORDER BY k");
+        match rows(&ctx, &sql).await {
+            Ok(r) if r.join(";") == "0,5;1,2;3,0" => {}
+            got => wrong.push(format!("{sql}: {got:?}, not 0,5;1,2;3,0")),
+        }
+        let sql = format!("SELECT k, sum(x) FROM {v} WHERE k = 2 GROUP BY k");
+        match rows(&ctx, &sql).await {
+            Err(e) if crate::codes::of(&e) == "22003" => {}
+            got => wrong.push(format!("{sql}: {got:?}, not 22003")),
+        }
+        // (grouped, so it is `Sums`'s: a sum with no GROUP BY is `Total`'s; one group, k = 3. A searched CASE: sqlparser's
+        // generic dialect reads `CASE value WHEN` inside a call's parentheses as no expression)
+        let sql = "SELECT k, sum(x), arrow_typeof(sum(x)) FROM (SELECT 3 AS k, arrow_cast(CASE WHEN value IN (3, 7) \
+            THEN 9223372036854775807 WHEN value = 11 THEN 1 ELSE 0 END, 'UInt64') AS x FROM range(0, 20000)) v GROUP BY k";
+        match rows(&ctx, sql).await {
+            Ok(r) if r == ["3,18446744073709551615,UInt64"] => {}
+            got => wrong.push(format!("{sql}: {got:?}, not 3,18446744073709551615,UInt64")),
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `Sums` itself, with its rows in a known order (a query's partitions may meet them in any): a group's sum that passes
+    /// BIGINT's MAX on its way and one that passes its MIN answer exactly, through `state` and `merge_batch` as a final
+    /// aggregate reads them, and one that ends past MAX refuses (22003). A UBIGINT's wraps past i64's range as its low 64
+    /// bits do and answers its MAX.
+    #[test]
+    fn a_groups_sum_carries_past_bigint_and_back() {
+        use super::Sums;
+        use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, UInt64Array};
+        use datafusion::arrow::datatypes::{Int64Type, UInt64Type};
+        use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+        let m = i64::MAX;
+        let mut partial = Sums { words: "sum", ..Default::default() };
+        let xs: ArrayRef = Arc::new(Int64Array::from(vec![m, m, -m, -m, 5, -m, -m, m, m, 2, m, 1]));
+        partial.update_batch(&[xs], &[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2], None, 3).unwrap();
+        let mut last = Sums { words: "sum", ..Default::default() };
+        last.merge_batch(&partial.state(EmitTo::All).unwrap(), &[0, 1, 2], 3).unwrap();
+        let first = last.evaluate(EmitTo::First(2)).unwrap();
+        assert_eq!(first.as_primitive::<Int64Type>().values().to_vec(), vec![5, 2]);
+        let e = last.evaluate(EmitTo::All).unwrap_err();
+        assert_eq!(crate::codes::of(&anyhow::Error::from(e)), "22003");
+
+        let u = m as u64;
+        let mut partial = Sums { words: "sum", unsigned: true, ..Default::default() };
+        let xs: ArrayRef = Arc::new(UInt64Array::from(vec![u, u, 1]));
+        partial.update_batch(&[xs], &[0, 0, 0], None, 1).unwrap();
+        let mut last = Sums { words: "sum", unsigned: true, ..Default::default() };
+        last.merge_batch(&partial.state(EmitTo::All).unwrap(), &[0], 1).unwrap();
+        assert_eq!(last.evaluate(EmitTo::All).unwrap().as_primitive::<UInt64Type>().values().to_vec(), vec![u64::MAX]);
+
+        // (a batch with no NULL keeps no `seen`; the first with a NULL or a filtered row starts it, every group so far
+        // with a value: a group whose only row is NULL, or filtered, answers NULL, in `evaluate` and in `state`)
+        let mut s = Sums { words: "sum", ..Default::default() };
+        s.update_batch(&[Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef], &[0, 1], None, 2).unwrap();
+        s.update_batch(&[Arc::new(Int64Array::from(vec![Some(3), None])) as ArrayRef], &[0, 2], None, 3).unwrap();
+        let keep = datafusion::arrow::array::BooleanArray::from(vec![true, false]);
+        s.update_batch(&[Arc::new(Int64Array::from(vec![4, 5])) as ArrayRef], &[1, 3], Some(&keep), 4).unwrap();
+        let state = s.state(EmitTo::First(2)).unwrap();
+        let state = state[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+        assert_eq!((state.value(0), state.value(1), state.null_count()), (4, 6, 0));
+        let rest = s.evaluate(EmitTo::All).unwrap();
+        let rest = rest.as_primitive::<Int64Type>();
+        assert_eq!((rest.len(), rest.is_null(0), rest.is_null(1)), (2, true, true), "a group with only a NULL, and one with only a filtered row");
+
+        // (a BIGINT with a NULL adds its other rows in i64 with the carry, as the common case does: past MAX and back)
+        let mut s = Sums { words: "sum", ..Default::default() };
+        let xs: ArrayRef = Arc::new(Int64Array::from(vec![Some(m), None, Some(m), Some(-m), Some(m)]));
+        s.update_batch(&[xs], &[0, 0, 0, 0, 1], None, 2).unwrap();
+        assert_eq!(s.evaluate(EmitTo::All).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![m, m]);
+
+        // (a slice of a column, its bitmap starting inside a byte: rows None, 1, None, 2, 3; then with a filter whose NULL
+        // keeps no row, so group 0 has none left)
+        let column = Int64Array::from(vec![Some(100), None, Some(1), None, Some(2), Some(3)]);
+        let mut s = Sums { words: "sum", ..Default::default() };
+        s.update_batch(&[Arc::new(column.slice(1, 5)) as ArrayRef], &[0, 0, 1, 1, 0], None, 2).unwrap();
+        assert_eq!(s.evaluate(EmitTo::All).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![4, 2]);
+        let keep = datafusion::arrow::array::BooleanArray::from(vec![Some(true), None, Some(true), Some(true), Some(false)]);
+        let mut s = Sums { words: "sum", ..Default::default() };
+        s.update_batch(&[Arc::new(column.slice(1, 5)) as ArrayRef], &[0, 0, 1, 1, 0], Some(&keep), 2).unwrap();
+        let sums = s.evaluate(EmitTo::All).unwrap();
+        let sums = sums.as_primitive::<Int64Type>();
+        assert_eq!((sums.is_null(0), sums.value(1)), (true, 2));
     }
 
     /// What checking costs: the same sums and products with DataFusion's wrapping ones (its `sum`, no `checked_arithmetic`)

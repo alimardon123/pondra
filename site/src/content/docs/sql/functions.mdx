@@ -137,8 +137,12 @@ f  tail  sunday
 2  SQL   1
 ```
 
-`SELECT routine_name FROM information_schema.routines` lists every function name a node has, the
-aliases and Spark's names too.
+`SELECT routine_name FROM information_schema.routines` lists every function a statement may call, at
+every door from one listing: the node's own under `pg_catalog`, as Postgres lists its built-ins (the aliases and
+Spark's names too), and the lake's SQL functions, macros and procedures in their schemas.
+`information_schema.parameters` holds their arguments, and `SHOW FUNCTIONS [LIKE 'pattern']` reads the two. Types
+are named as Postgres names them (`text`, `bigint`, `ARRAY`). Before step 8 the SQL door listed DataFusion's own
+under `public` with Arrow's names (`Utf8`), and left the lake's SQL functions out.
 
 ## JSON
 
