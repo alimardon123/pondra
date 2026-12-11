@@ -101,11 +101,20 @@ pub fn is_light() -> bool {
 /// core, 16 at least, it levels off, and TPC-H reads files as fast (`harness.py memory`). Windows
 /// keeps tokio's 512: there a child's pipes are read on blocking threads (each Python worker
 /// holds one), and a cap could leave none for files.
+///
+/// A debug build's threads get 64 MB (virtual: only the pages a thread touches are held). A debug
+/// async fn's poll frame doesn't overlap its branches' locals, so the write path's frames alone took
+/// the 8 MB (gdb, 12-11: `write::run_listed` 2.9 MB, `log::placed_as` 1.5, `write::on_node_listed`
+/// 1.4, `write::listed_in_order` 1.35, `write::ddl_listed` 0.6) and three node tests overflowed a
+/// query thread in debug builds only: `outer_joins_of_an_append_and_a_keyed_table`,
+/// `full_join_kept_from_the_change` and `a_by_key_runs_row_has_its_peak_memory`. A release build
+/// keeps 8 MB.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn runtime() -> tokio::runtime::Builder {
     let most = crate::env::value("PONDRA_BLOCKING_THREADS");
     let mut b = tokio::runtime::Builder::new_multi_thread();
-    b.enable_all().thread_stack_size(8 << 20).thread_keep_alive(std::time::Duration::from_secs(1)).max_blocking_threads(most);
+    let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
+    b.enable_all().thread_stack_size(stack).thread_keep_alive(std::time::Duration::from_secs(1)).max_blocking_threads(most);
     b
 }
 
