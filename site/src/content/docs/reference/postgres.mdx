@@ -318,6 +318,8 @@ Drivers and tools look at Postgres's catalog when they connect and when you brow
 `pg_proc`, `pg_database`, `pg_roles` and the other tables they read) and `information_schema`, with the
 lake's tables, views, schemas, functions and keys. It also has the enum types (`pg_enum`), the sequences
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
+`pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
+`\dfS` and a tool's function list show every function a query can call.
 That is what psql's backslash commands, SQLAlchemy, JDBC, ODBC and dbt read:
 
 ```bash

@@ -829,9 +829,21 @@ async fn held_rows(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatc
     let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(|c| format!("t.{}", q(c))).collect::<Vec<_>>().join(", ");
     let on = meta.key.iter().map(|k| format!("t.{0} = n.{0}", q(k))).collect::<Vec<_>>().join(" AND ");
     let sql = format!("SELECT {cols} FROM {} AS t JOIN {KEYS} AS n ON {on}", crate::write::sql_name(table));
-    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
+    let ctx = looked_up_in(lake, crate::constraints::every_row(lake, &sql, at).await?);
     ctx.register_batch(KEYS, keys.clone())?;
     Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
+}
+
+/// The session a keyed load's keys are looked up in (`held_rows`, `held_rows_in`): `every_row`'s, run as one partition while the
+/// node has other requests in flight (`Drain::in_flight`: the doors' requests, and appends under a table's lock, `leader_with`).
+/// The keys find few rows: split over the cores (a repartition, each aggregate twice, a task per partition), lookups of loads
+/// at once contended for them (4 loaders of a keyed view's table: 83.1k rows/s, so 95.2k), while a lookup alone still ends
+/// sooner split (one partition always: a lone loader 3% fewer rows/s).
+pub(crate) fn looked_up_in(lake: &Lake, ctx: datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext {
+    if lake.node.drain.in_flight() > 1 {
+        ctx.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
+    }
+    ctx
 }
 
 /// The rows `rows`' keys (each once; `meta` under SQL's names) find in `table` as of commit `at`, read as `held_rows` reads them:
@@ -962,7 +974,7 @@ async fn held_rows_in(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordB
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
     let cols = meta.columns().map(|(c, _)| c).chain([crate::text::ROW_ID, crate::text::CREATED, crate::text::VERSION]).map(q).collect::<Vec<_>>().join(", ");
     let sql = format!("SELECT {cols} FROM {}", crate::write::sql_name(table));
-    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
+    let ctx = looked_up_in(lake, crate::constraints::every_row(lake, &sql, at).await?);
     let read = crate::engine::sql(&ctx, &sql).await?;
     let key = &meta.key[0];
     // (the keys as the plan reads the column: `IN` cast its values so too)

@@ -470,7 +470,12 @@ impl datafusion::common::runtime::JoinSetTracer for Tracer {
             Ok(used) => charge(used, fut).boxed(),
             Err(_) => fut,
         };
-        crate::spawns::off_node(fut) // (on the queries' runtime, wherever its query runs: the node's own work never waits behind it)
+        // (and whether its plan is light: the tasks it spawns in turn stay where they are spawned too, `spawns::light`)
+        let fut = match crate::spawns::is_light() {
+            true => crate::spawns::light(true, fut).boxed(),
+            false => fut,
+        };
+        crate::spawns::off_node(fut) // (on the queries' runtime, wherever its query runs, but for a light plan's: the node's own work never waits behind a long poll)
     }
 
     fn trace_block(

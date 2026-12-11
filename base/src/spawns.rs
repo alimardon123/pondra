@@ -54,8 +54,12 @@ fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
 /// held the node's own runtime then: on 2 vCPUs a leader running TPC-DS q23 at SF10 answered no heartbeat for 12 s, and
 /// its followers took its term (12-02, Google Cloud). Here the OS shares the cores between the two runtimes, as it does
 /// for a request that hopped. A runtime of one thread (a test's, the sim's members', a page's) keeps its work: its time
-/// may be paused.
+/// may be paused. A light plan's run ([`light`]) keeps its tasks where they are spawned: its polls are all short, and
+/// the hop woke a parked thread of the queries' runtime on the statement's way, about 0.25 ms of a 4 ms grouped query.
 pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
+    if is_light() {
+        return f;
+    }
     let Some(queries) = queries_here(true) else { return f };
     struct Ends(tokio::task::AbortHandle); // (the task, ended when its wait is dropped: a stopped query's partitions stop too)
     impl Drop for Ends {
@@ -72,6 +76,20 @@ pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) ->
         }
     }
     .boxed()
+}
+
+tokio::task_local! {
+    /// Whether the plan this task runs, or runs a part of, is light (`query::light`): its partition tasks stay where they
+    /// are spawned (`off_node`). `oom`'s tracer carries it into the tasks a run spawns, as their tasks are spawned there too.
+    static LIGHT: bool;
+}
+
+/// `f`, a plan's run, its partition tasks kept where they are spawned when `light` (`off_node`).
+pub fn light<F: Future>(light: bool, f: F) -> impl Future<Output = F::Output> { LIGHT.scope(light, f) }
+
+/// Is the running task's plan light (`light`)? No outside a run.
+pub fn is_light() -> bool {
+    LIGHT.try_with(|l| *l).unwrap_or(false)
 }
 
 /// A runtime as the node's are made (`main.rs`'s and the queries'): Linux's main stack on every
