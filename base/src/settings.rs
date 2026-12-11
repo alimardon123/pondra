@@ -335,6 +335,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_FILES_CACHE_MB", Mb, Is("512")),
     node("PONDRA_FILE_VERSIONS", Int, Is("50")),
     node("PONDRA_FILE_VERSIONS_DAYS", Days, Is("90")),
+    node("PONDRA_FOLLOW_DRAIN_SECS", Secs, Is("300")),
     node("PONDRA_FSYNC", Bool, No).flag("replicas", "With `--ack replicated`: followers flush each copy to disk before acknowledging \
         it, so an acked write survives a power loss of the follower too (costs a disk flush per change)."),
     node("PONDRA_FUNCTION_CACHE_MB", Mb, Is("256")),
@@ -613,6 +614,12 @@ impl Values {
         debug_assert!(find(var).is_some_and(|s| s.scope == Scope::Node), "{var} isn't a node's setting in settings.rs");
         self.0.insert(var, value.into());
         self
+    }
+
+    /// A value given to one node (the sim's members: `sim::cluster::Cluster::set_setting`).
+    pub fn put(&mut self, var: &'static str, value: &str) {
+        debug_assert!(find(var).is_some_and(|s| s.scope == Scope::Node), "{var} isn't a node's setting in settings.rs");
+        self.0.insert(var, value.to_string());
     }
 
     /// Without a setting of the process's that isn't the node's (`--idle-exit`, for a node its host stops once idle).
