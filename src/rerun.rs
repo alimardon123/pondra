@@ -666,7 +666,6 @@ fn join_under(p: &LogicalPlan) -> Option<&LogicalPlan> {
 /// Where a GROUP BY over joins is cut to the groups a run works out again (J8 piece 2, F4 item 3), worked out on the
 /// view's shape (`shape`: each table an empty scan): `join`, the first join under its key nodes; `leaves`, the tables
 /// under the GROUP BY (each read once), in order; `cuts`; `links` and `padded`.
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
 struct Cuts {
     join: LogicalPlan,
     leaves: Vec<TableReference>,
@@ -735,11 +734,22 @@ fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
     Ok(Cuts { join: join.clone(), leaves: tables, cuts, links, padded })
 }
 
+/// View `v`'s `Cuts` (a GROUP BY over joins kept by key), worked out on its shape as of `now` (`shape`, from the text
+/// `work_plan` plans, `sys::planned`), and the name of each of their tables (`Cuts::leaves`' order) among those it
+/// follows (`follows`). Planned in `scope`, the run's.
+async fn joined_cuts(lake: &Lake, v: &View, now: u64, scope: &crate::rights::Scope) -> Result<(Cuts, Vec<String>)> {
+    let sql = crate::sys::planned(&v.sql)?;
+    let shape = shape(lake, &sql, &v.source, Some(now), scope).await?.context("a GROUP BY over joins reads only this lake's tables")?;
+    let c = cuts(&shape)?;
+    let tables = follows(v);
+    let names = c.leaves.iter().map(|t| named(t, &tables).cloned().with_context(|| format!("it reads {t}, which it doesn't follow"))).collect::<Result<Vec<_>>>()?;
+    Ok((c, names))
+}
+
 /// What of table `j` of `c` may meet `rows`, a change to table `i` (J8 piece 2): each column of `j` an equality of the join
 /// holds equal to one of `i` (`Cuts::links`), kept to that column's span in `rows` (`spanned`). A row of `j` outside
 /// meets no changed row: no row the change gives or takes away holds it (an outer join's padded rows only gain from its
 /// absence: `rules_of_change::join_delta`).
-#[allow(dead_code)] // (no caller until J8 piece 2's pick, P6b: the tests don't call it either)
 fn meets(c: &Cuts, i: usize, j: usize, rows: &[RecordBatch]) -> Vec<Near> {
     c.links.iter().filter_map(|[a, b]| match (a.0, b.0) {
         (x, y) if x == i && y == j => Some((&a.1, &b.1)),
@@ -755,7 +765,6 @@ fn meets(c: &Cuts, i: usize, j: usize, rows: &[RecordBatch]) -> Vec<Near> {
 /// whose bounds meet it (`manifest::lists_kept`, then `manifest::may_match`, as a scan keeps them; a sealed manifest kept
 /// counts whole), and the rest (`Held::rest`), which no bound rules out. A keyed table's every row, its past too: its
 /// files merge by key. A near on a column `t` hasn't, or whose values won't cast to its type, says nothing.
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
 pub(crate) async fn overlapping(lake: &Lake, t: &str, held: &Held, near: &[Near]) -> Result<u64> {
     let all = held.filed + held.rest;
     if held.keyed {
@@ -791,7 +800,6 @@ pub(crate) async fn overlapping(lake: &Lake, t: &str, held: &Held, near: &[Near]
 ///   where every changed table holds a column of that key's class with a span (each step's keys of it are that column's
 ///   values, so the touched keys' range lies within the widest); every other table whole.
 /// `names`, `held` and `moved` (each table's change, empty where it didn't move) are in `c.leaves`' order. Sums saturate.
-#[allow(dead_code)] // (no caller until J8 piece 2's pick, P6b: the tests don't call it either)
 async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], moved: &[Vec<RecordBatch>]) -> Result<(u64, u64)> {
     let changed: Vec<usize> = (0..moved.len()).filter(|&i| moved[i].iter().any(|b| b.num_rows() > 0)).collect();
     let mut others = 0_u64;
@@ -1648,7 +1656,6 @@ pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[St
 /// `tier::Brief` counts them (`filed`); the rest a read of it reads, which no file's bounds rule out (`rest`: its log rows
 /// past its files' mark, and, changed, its old versions, `{t}$deleted`, in their files and log); and, keyed, its past
 /// (`past`: `TableMeta::versions`, which a read as of an earlier commit reads).
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Held {
     pub(crate) filed: u64,
@@ -1806,7 +1813,8 @@ pub(crate) fn ran_before(r: &Rerun, done: Option<u64>) -> bool {
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`), and why, as the run says it: a view kept by key whose change
 /// keeps no first rows goes from the change or whole by what each reads (`rules_of_change::pick`, G1d); a GROUP BY over joins
-/// from the keys its steps touch, or whole where they can't read its change exactly (`by_steps`).
+/// from the keys its steps touch, or whole where they can't read its change exactly or would read more than a whole run
+/// (`by_steps`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<(Work, String)>> {
     if ran_before(r, done) {
@@ -1856,7 +1864,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                                 // (a GROUP BY over joins: its change taken a table a step, J8 piece 2; the scope is bound
                                 // first, so no lock on the session's state is held across the await)
                                 let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config());
-                                by_steps(lake, v, r, d, now, filed_out, &scope, why).await?
+                                Box::pin(by_steps(lake, v, r, d, now, filed_out, change, &scope)).await?
                             } else {
                                 match or_whole(touched_in(lake, v, &ctx, &plan, d, now, true).await)? {
                                     // (a table it reads moved past `d` as the run read it, and keeps no past to read it as it was:
@@ -1880,12 +1888,15 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
 }
 
 /// What a run of a GROUP BY over joins kept by key works out once its change is picked (J8 piece 2): the keys its steps
-/// touch (`touched_joined`, `why` the pick's), or every key, and why, where its steps can't read its change exactly: it
-/// follows no table it joins, one can't be read as it was at its last run (`whole`: made since, or keyed with no past
-/// kept), another engine's commit took rows out of one since (`filed_out`, F1 item 6), one moved as the run read it
-/// (40001, F1 item 5), or the join rule can't take a step (`step_keys`).
+/// touch (`touched_joined`), or every key, and why. Every key where its steps can't read its change exactly: it follows
+/// no table it joins, one can't be read as it was at its last run (`whole`: made since, or keyed with no past kept),
+/// another engine's commit took rows out of one since (`filed_out`, F1 item 6), one moved as the run read it (40001,
+/// F1 item 5), or the join rule can't take a step (`step_keys`). And where a run from its keys would read more than a
+/// whole run (`rules_of_change::pick`, F5): besides `change` (`sized`'s), a keyed table's change, read whole as it was
+/// and as it is (`moved_rows`), weighed before the change is read; then what its steps read beside it and its work-out
+/// (`joined_reads`, from the change's spans). The change is read once.
 #[allow(clippy::too_many_arguments)]
-async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, scope: &crate::rights::Scope, why: String) -> Result<(Work, String)> {
+async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, change: Change, scope: &crate::rights::Scope) -> Result<(Work, String)> {
     let every = |w: &str| (Work::Every, format!("{w}: every key worked out again"));
     if r.joins.is_empty() {
         return Ok(every("its query reads a join of tables it wasn't made to follow"));
@@ -1898,7 +1909,37 @@ async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out:
         // `$deleted`, so a step's read as of `d` lacks them, F1 item 6)
         return Ok(every("another engine's commit took rows out of a table it joins since its last run"));
     }
-    Ok(match or_whole(touched_joined(lake, v, d, now, scope).await)? {
+    // (what a run from its keys reads besides the change, from the records: first without reading the change, a keyed
+    // table's change counted whole as it was and as it is)
+    // (cuts that can't be worked out on the view's shape as of now, say a table it reads that it doesn't follow: whole, as
+    // a change it can't read is; `work_plan` keeps failing the run, and the next pick lands here)
+    let (c, names) = match joined_cuts(lake, v, now, scope).await {
+        Ok(cut) => cut,
+        Err(e) => return Ok(every(&format!("its joins can't be cut as it was made ({e:#})"))),
+    };
+    let counts = held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?;
+    let steps = steps_of(lake, v, d, now).await?;
+    let mut keyed = 0_u64;
+    for (l, name) in names.iter().enumerate() {
+        if counts[l].keyed && steps.order.contains(name) {
+            keyed = keyed.saturating_add(2_u64.saturating_mul(overlapping(lake, name, &counts[l], &[]).await?));
+        }
+    }
+    let first = Change { others: keyed, cut: true, ..change };
+    if let (Pick::Whole, why) = crate::rules_of_change::pick(&first) {
+        return Ok((Work::Every, why));
+    }
+    let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
+        return Ok(every("a table it reads could not be read as of its last run (it moved meanwhile)"));
+    };
+    // (then with it: what its steps read beside each change and its work-out reads, each table's change in `names`' order)
+    let of_leaf: Vec<Vec<RecordBatch>> = names.iter().map(|n| steps.order.iter().position(|t| t == n).map_or_else(Vec::new, |i| moved[i].clone())).collect();
+    let (others, at_keys) = joined_reads(lake, &c, &names, &counts, &of_leaf).await?;
+    let (pick, why) = crate::rules_of_change::pick(&Change { others: keyed.saturating_add(others), at_keys, ..first });
+    if pick == Pick::Whole {
+        return Ok((Work::Every, why));
+    }
+    Ok(match or_whole(stepped(lake, v, d, now, &steps, moved, scope).await)? {
         None => every("a table it reads could not be read as of its last run (it moved meanwhile)"),
         Some(None) => every("a step of its change can't be taken through its joins (a table read on both sides of one)"),
         Some(Some(keys)) => (Work::Keys(keys), why),
@@ -2419,18 +2460,42 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
     Ok((touched, span))
 }
 
+#[cfg(test)]
 /// The keys commits (done, now] touched in a GROUP BY over joins kept by key (J8 piece 2, F3): its tables' changes taken
 /// a table a step (`Steps`: those that moved, in `follows`' order, its source first). A step reads the tables before it
 /// exactly as of `now`, those after it as of `done` (`query::session_as_of`, F1), and its own as its rows gone and added
 /// (`moved_rows`, one `MemTable`, F3 item 6). Its keys are its lowest GROUP BY's (`Keyed::low_by`) over the rows of the
 /// join under it (`Keyed::low`) that its change gives or takes away (`step_keys`). None where the join rule can't take
 /// a step: the run works every key out. A table that can't be read so refuses (40001, `or_whole`). Read in `scope`, the
-/// run's.
+/// run's: `steps_of`, `moved_of`, then `stepped` (`by_steps` calls the three, between its picks; the tests call this).
 pub(crate) async fn touched_joined(lake: &Lake, v: &View, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+    let steps = steps_of(lake, v, done, now).await?;
+    let moved = moved_of(lake, &steps, done, now, scope).await?;
+    stepped(lake, v, done, now, &steps, moved, scope).await
+}
+
+/// The tables whose change (done, now] a GROUP BY over joins kept by key takes a step each (`Steps`, F3): those it follows
+/// that a commit moved, in `follows`' order, its source first.
+async fn steps_of(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Steps> {
+    let segments = lake.cat.segments(&seg_key(done + 1), &seg_key(now + 1)).await?;
+    Ok(Steps { order: follows(v).into_iter().filter(|t| segments.iter().any(|(_, s)| moved(s, t))).collect() })
+}
+
+/// Each of `steps`' tables' change (done, now], in their order: its rows gone, then those added (`moved_rows`, in its SQL
+/// columns); none where commits moved it without a row in or out.
+async fn moved_of(lake: &Lake, steps: &Steps, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Vec<Vec<RecordBatch>>> {
+    let mut moved = vec![];
+    for t in &steps.order {
+        let Moved { added, gone } = moved_rows(lake, t, done, now, scope).await?;
+        moved.push(gone.into_iter().chain(added).collect());
+    }
+    Ok(moved)
+}
+
+/// `touched_joined`'s keys from its change as `moved_of` read it (`moved`, in `steps`' order).
+async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, moved: Vec<Vec<RecordBatch>>, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
     let sql = crate::sys::planned(&v.sql)?;
     let tables = follows(v);
-    let segments = lake.cat.segments(&seg_key(done + 1), &seg_key(now + 1)).await?;
-    let steps = Steps { order: tables.iter().filter(|t| segments.iter().any(|(_, s)| moved(s, t))).cloned().collect() };
     let then = crate::query::session_as_of(lake, &sql, done, scope).await?;
     let ctx = crate::query::session_as_of(lake, &sql, now, scope).await?;
     kept_as_written(&ctx);
@@ -2444,10 +2509,8 @@ pub(crate) async fn touched_joined(lake: &Lake, v: &View, done: u64, now: u64, s
         read.push((t, schema, was, is));
     }
     let mut touched = vec![];
-    for (i, t) in steps.order.iter().enumerate() {
+    for (i, (t, rows)) in steps.order.iter().zip(moved).enumerate() {
         let (_, schema, was, is) = read.iter().find(|(n, ..)| *n == t).context("a table it follows")?;
-        let Moved { added, gone } = moved_rows(lake, t, done, now, scope).await?;
-        let rows: Vec<RecordBatch> = gone.into_iter().chain(added).collect();
         if rows.is_empty() {
             continue; // (no row in or out: it reads alike as it was and as it is)
         }
@@ -2470,14 +2533,15 @@ pub(crate) async fn touched_joined(lake: &Lake, v: &View, done: u64, now: u64, s
 }
 
 /// May a row commits write to view `v`'s source touch no key of it (`rules_of_change::Change::cut`): a WHERE or an unnest
-/// under its lowest key node, through which `touched` reads the changed rows' keys? A view over joined windows takes its
-/// keys from each table's changed rows whole: no.
+/// under its lowest key node, through which `touched` reads the changed rows' keys, or a join under its GROUP BYs (J8
+/// piece 2: a row may meet no row of the tables it joins; what its steps and work-out read `by_steps` counts apart)? A
+/// view over joined windows takes its keys from each table's changed rows whole: no.
 async fn cuts_keys(lake: &Lake, v: &View, now: u64) -> Result<bool> {
-    if v.rerun.as_ref().is_some_and(|r| !r.joins.is_empty()) {
-        return Ok(false);
-    }
     let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
+    if v.rerun.as_ref().is_some_and(|r| !r.joins.is_empty()) {
+        return Ok(over_joins(&plan));
+    }
     Ok(keyed(&plan).map_or(true, |k| k.low.exists(|p| Ok(matches!(p, LogicalPlan::Filter(_) | LogicalPlan::Unnest(_)))).unwrap_or(true)))
 }
 
@@ -2779,7 +2843,6 @@ fn prunes(c: &ArrayRef) -> bool { c.null_count() == 0 && crate::manifest::ordera
 
 /// A read kept to `column`'s values (its SQL name) between `lo` and `hi` (J8 piece 2): its scans skip the files whose
 /// bounds lie outside (`overlapping` counts what it reads).
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Near {
     pub(crate) column: String,
@@ -2789,14 +2852,12 @@ pub(crate) struct Near {
 
 /// The least and greatest of `column`'s values in `rows`, as `Touched::ranges` takes a key's (`prunes`): None where
 /// `rows` lack the column or a row, or it holds a NULL or a float.
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
 fn spanned(rows: &[RecordBatch], column: &str) -> Option<(ScalarValue, ScalarValue)> {
     let cols: Vec<ArrayRef> = rows.iter().map(|b| b.column_by_name(column).cloned()).collect::<Option<_>>()?;
     cols.iter().all(prunes).then(|| crate::sketch::min_max(&cols)).flatten().filter(|(lo, hi)| !lo.is_null() && !hi.is_null())
 }
 
 /// The least span holding each of `spans`: None where there is none, one is None, or two are of different types.
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's pick, P6b)
 fn widest(spans: impl IntoIterator<Item = Option<(ScalarValue, ScalarValue)>>) -> Option<(ScalarValue, ScalarValue)> {
     spans.into_iter().try_fold(None, |w: Option<(ScalarValue, ScalarValue)>, s| {
         let (lo, hi) = s?;
@@ -2837,8 +2898,8 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
     let ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
     kept_as_written(&ctx);
     let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
-    let shape = shape(lake, &sql, &v.source, Some(now), &scope).await?.context("a GROUP BY over joins reads only this lake's tables")?;
-    let plan = restrict(&plan, t, Some(&cuts(&shape)?))?;
+    let (c, _) = joined_cuts(lake, v, now, &scope).await?;
+    let plan = restrict(&plan, t, Some(&c))?;
     Ok((ctx, plan))
 }
 
