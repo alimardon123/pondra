@@ -144,7 +144,7 @@ A query is spread over the nodes of a cluster when that is cheaper than running 
 | `PONDRA_DRAIN_GRACE_SECS` | `0` | a node told to stop answers `GET /ready` with 503 for this long before it turns requests away, so a load balancer notices first ([upgrades](/pondra/guides/upgrades/#stop-a-node-without-dropping-work)) |
 | `PONDRA_DRAIN_SECS` | `30` | how long a stopping node waits for the requests that were running when it was told to stop to finish. Then a leader steps down and the node stops |
 | `PONDRA_REJOIN_DRAIN_SECS` | `10` | how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. A node that only follows a newer leader waits `PONDRA_FOLLOW_DRAIN_SECS` instead. `0`: it restarts at once |
-| `PONDRA_FOLLOW_DRAIN_SECS` | `300` | how long a node whose leader changed, and that follows the new one, lets the statements it is running answer before it restarts, as soon as they have; new ones go to other nodes meanwhile. `0`: it restarts as a node that claimed the term does (`PONDRA_REJOIN_DRAIN_SECS`) |
+| `PONDRA_FOLLOW_DRAIN_SECS` | `300` | how long a node whose leader changed, and that follows the new one, lets the requests and spread parts it is running answer before it restarts, as soon as they have; new ones go to other nodes meanwhile. `0`: it restarts as a node that claimed the term does (`PONDRA_REJOIN_DRAIN_SECS`) |
 
 ## Housekeeping
 

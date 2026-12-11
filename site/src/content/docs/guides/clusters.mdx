@@ -216,8 +216,8 @@ alive[1].sql("INSERT INTO events VALUES (30002, 'u2', 3.0)")
 ```
 
 A reader node follows the new leader within about a second after a failover. A node running statements when its leader
-changes lets them answer first (up to `PONDRA_FOLLOW_DRAIN_SECS`), and a node running a client's statement leaves the next
-term to an idle one for 3 s. Give your clients every node's address so they carry on by themselves, and see
+changes lets them answer first (up to `PONDRA_FOLLOW_DRAIN_SECS`), along with the spread parts it runs for other nodes'
+queries, and a node running a client's statement or a spread part leaves the next term to an idle one for 3 s. Give your clients every node's address so they carry on by themselves, and see
 [What Pondra survives](/pondra/concepts/failures/) for the bucket, disks and each door.
 
 Stop what is left when you're done:

@@ -40,11 +40,15 @@ pub type Said = Arc<dyn Fn() -> Vec<(&'static str, String)> + Send + Sync>;
 const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reached the bucket this long steps aside
 const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
-/// A client's statement that has run this long makes its node busy: a busy node about to claim the next term first waits
-/// `YIELD` for an idle member to claim it (`yields`).
+/// A client's statement that has run this long makes its node busy (a spread part running there makes it busy at once: `Drain::parts`).
+/// A busy node about to claim the next term first waits `YIELD` for an idle member to claim it (`yields`).
 const BUSY: Duration = Duration::from_secs(1);
 /// How long a busy node waits for an idle member to claim the next term instead of it (`yields`).
 const YIELD: Duration = Duration::from_secs(3);
+/// How long a follower's spread parts must have been quiet before it restarts to follow a newer leader (`before_following`).
+/// A spread's steps on one member can be this far apart (in production, the coordinator's /healthz probes of a member it has lost,
+/// up to 5 s, before its stand-in reruns). A follower with no part running restarts at once.
+const QUIET: Duration = Duration::from_secs(5);
 
 pub struct Cluster {
     pub addr: String, // a node is known by its address
@@ -461,7 +465,7 @@ impl Cluster {
 
     /// Before restarting to follow `t`: new requests are turned away and the running ones answer, for at most
     /// `follow_bound`, while this node tells `t`'s leader each second what they read (`tell`). So a leader change cuts no
-    /// long statement here. Its job runner starts no new turn (`following`), and its view is emptied: `nodes()` is then empty,
+    /// long statement or spread part here. Its job runner starts no new turn (`following`), and its view is emptied: `nodes()` is then empty,
     /// so no shard and no new spread runs here, and the new leader's placement (`place::Shards::here`) never lists it, since it
     /// never beats the new leader. A run already going finishes or fails; its commit is fenced by its progress mark.
     async fn before_following(&self, t: Option<&Term>, said: &Said) {
@@ -481,7 +485,7 @@ impl Cluster {
             }
         };
         let left = tokio::select! {
-            left = self.node.drain.settle(0, bound, |left| eprintln!("term {} is led by {}: this node restarts to follow it once its {left} running request(s) answer (at most {} s)", t.n, t.addr, bound.as_secs_f64())) => left,
+            left = self.node.drain.settle(0, bound, QUIET, |left| eprintln!("term {} is led by {}: this node restarts to follow it once its {left} running request(s) and spread part(s) answer (at most {} s)", t.n, t.addr, bound.as_secs_f64())) => left,
             _ = tell => 0,
         };
         if left > 0 {
@@ -492,12 +496,12 @@ impl Cluster {
         }
     }
 
-    /// About to claim the next term while one of this node's clients' statements has run `BUSY` or more (`Drain::oldest_asked`):
-    /// waits `YIELD` for an idle member to claim it instead, so this node follows it (`before_following`) and the statement isn't
-    /// cut by the claimer's restart. The term another member claimed meanwhile, or None: claim. (Failover is `YIELD` later only when
+    /// About to claim the next term while one of this node's clients' statements has run `BUSY` or more (`Drain::oldest_asked`), or
+    /// a spread part runs here (`Drain::parts`, with no threshold): waits `YIELD` for an idle member to claim it instead, so this
+    /// node follows it (`before_following`) and the statement or part isn't cut by the claimer's restart. The term another member claimed meanwhile, or None: claim. (Failover is `YIELD` later only when
     /// every member is busy.)
     async fn yields(&self, store: &Store) -> Option<Term> {
-        if self.node.drain.oldest_asked() < Some(BUSY) {
+        if self.node.drain.oldest_asked() < Some(BUSY) && self.node.drain.parts() == 0 {
             return None;
         }
         tokio::time::sleep(YIELD).await;
