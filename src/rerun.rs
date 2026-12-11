@@ -624,6 +624,19 @@ fn cut_scan(plan: &LogicalPlan, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>)
     }
 }
 
+/// `plan` with its read of table `of` replaced by `f` of it, the nodes over it as they are: the lowest node that names the
+/// table (`names`), its scan or, where its columns were renamed, dropped, moved or relabeled, the alias of the view
+/// `query::named` reads it through, whose columns are SQL's (the scan under it holds the stored ones). What takes its
+/// place in SQL's columns (a change's rows, `in_place_of`) takes the alias's.
+fn cut_read(plan: &LogicalPlan, of: &TableReference, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>) -> Result<LogicalPlan> {
+    let lowest = || names(plan, of) && !plan.inputs().iter().any(|i| i.exists(|p| Ok(names(p, of))).unwrap_or(true));
+    match plan {
+        LogicalPlan::TableScan(_) => f(plan),
+        _ if lowest() => f(plan),
+        _ => Ok(plan.with_new_exprs(plan.expressions(), vec![cut_read(plan.inputs()[0], of, f)?])?),
+    }
+}
+
 /// The columns of a projection over `agg` that are its `GROUP BY` expressions, in their order, if
 /// every one is.
 fn selected(plan: &LogicalPlan, agg: &Aggregate) -> Option<Vec<String>> {
@@ -1530,7 +1543,8 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
         }
     }
     let rows = rows.into_unoptimized_plan();
-    let over_rows = |p: &LogicalPlan| cut_scan(p, &|scan: &LogicalPlan| in_place_of(scan, &rows));
+    let of = table_ref(&v.source);
+    let over_rows = |p: &LogicalPlan| cut_read(p, &of, &|read: &LogicalPlan| in_place_of(read, &rows));
     let first = match Top::beneath(&plan) {
         // (a window's: the rows under it read, and each key's first counted from them, not sorted whole by the window)
         Some((under, shown)) => {
@@ -1947,7 +1961,7 @@ async fn touched_in(lake: &Lake, v: &View, done: u64, now: u64, spanned: bool) -
     // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
     let k = keyed(&plan).context("a view kept by key is a GROUP BY or windows within keys")?;
     let rows = crate::jobs::changed(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?.into_unoptimized_plan();
-    let low = cut_scan(&k.low, &|scan: &LogicalPlan| in_place_of(scan, &rows))?;
+    let low = cut_read(&k.low, &table_ref(&v.source), &|read: &LogicalPlan| in_place_of(read, &rows))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
     let Some(f) = spanned.then(|| Frame::of(&plan)).flatten() else {
         let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
@@ -2142,16 +2156,20 @@ impl Span {
     }
 }
 
-/// `rows` in the place of the table's `scan`: the scan's columns by name and type (NULL where `rows` has
-/// none, as a system column), under the scan's name, so the nodes over it read them as they read the table.
+/// `rows` in the place of the table's `scan` (or of the alias over it, `cut_read`): its columns by name and type (NULL
+/// where `rows` has none, as a system column), under its name, so the nodes over it read them as they read the table.
 /// (A view registered under the table's name would be planned inline, as a union under the stack.)
 fn in_place_of(scan: &LogicalPlan, rows: &LogicalPlan) -> Result<LogicalPlan> {
-    let LogicalPlan::TableScan(t) = scan else { bail!("the view's table is read another way") };
+    let name = match scan {
+        LogicalPlan::TableScan(t) => t.table_name.clone(),
+        LogicalPlan::SubqueryAlias(a) => a.alias.clone(),
+        _ => bail!("the view's table is read another way"),
+    };
     let columns = scan.schema().fields().iter().map(|f| Ok(match rows.schema().has_column_with_unqualified_name(f.name()) {
         true => cast(ident(f.name()), f.data_type().clone()).alias(f.name()),
         false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
     }));
-    Ok(LogicalPlanBuilder::from(rows.clone()).project(columns.collect::<Result<Vec<_>>>()?)?.alias(t.table_name.clone())?.build()?)
+    Ok(LogicalPlanBuilder::from(rows.clone()).project(columns.collect::<Result<Vec<_>>>()?)?.alias(name)?.build()?)
 }
 
 /// The keys a run works out again: a table of them to join with, and each key's least and

@@ -3314,7 +3314,10 @@ mod tests {
 
     /// A view over a table with a renamed column is read through `query::named`'s view, not its scan: its window and its
     /// ORDER BY … LIMIT still look across the table's rows, so each write works them out whole, and a DELETE is allowed.
-    /// After every write each equals its query, and the refresh each takes says so.
+    /// A change's rows, in SQL's columns, take that view's place (`rerun::cut_read`): the first rows kept from an insert
+    /// and the keys a window partitioned by the renamed column works out come out of the column's values, not NULLs (a
+    /// GROUP BY on it, kept from each change, too). After every write each equals its query, and the refresh each takes
+    /// says so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_view_over_a_renamed_column_looks_across_its_rows() {
         crate::auth::as_node(async {
@@ -3327,6 +3330,8 @@ mod tests {
             let views = [
                 ("r", "SELECT a, w, row_number() OVER (PARTITION BY a ORDER BY w DESC) AS rn FROM t", "a, w, rn"),
                 ("top2", "SELECT a, w FROM t ORDER BY w DESC LIMIT 2", "a, w"),
+                ("g", "SELECT w, count(*) AS n FROM t GROUP BY w", "w, n"),
+                ("p", "SELECT a, w, row_number() OVER (PARTITION BY w ORDER BY a) AS rn FROM t", "a, w, rn"),
             ];
             for (name, query, _) in views {
                 run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await.unwrap();
@@ -3359,7 +3364,7 @@ mod tests {
                 }
             }
             // (a row written while rows are only added is kept from the change; a delete or an update works the whole view out)
-            for (name, refresh) in [("r", "by key"), ("top2", "full")] {
+            for (name, refresh) in [("r", "by key"), ("top2", "full"), ("g", "incremental"), ("p", "by key")] {
                 let flow = run_sql(&app, &node, &format!("SELECT refresh FROM pondra.flows WHERE name = '{name}'")).await.unwrap();
                 assert_eq!(flow, refresh, "{name}: its refresh over a renamed column");
             }
