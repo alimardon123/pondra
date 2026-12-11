@@ -10980,30 +10980,32 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
             assert_eq!(got, want, "the node reads every view's runs");
-            let ann = crate::signin::again(&app, &Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await.map_err(anyhow::Error::msg)?;
-            let read = || {
-                let (app, ann) = (&app, &ann);
-                async move {
-                    let mut read = vec![];
-                    for b in app.query(sql, None, &ann.scope).await.unwrap() {
-                        let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap();
-                        let c = c.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().expect("text");
-                        read.extend((0..datafusion::arrow::array::Array::len(c)).map(|i| c.value(i).to_string()));
-                    }
-                    read
+            // (ann's rights as she signs in: a grant made later is hers at her next sign-in)
+            async fn ann(app: &crate::app::App) -> anyhow::Result<Principal> {
+                crate::signin::again(app, &Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await.map_err(anyhow::Error::msg)
+            }
+            async fn read(app: &crate::app::App, sql: &str, ann: &Principal) -> Vec<String> {
+                let mut read = vec![];
+                for b in app.query(sql, None, &ann.scope).await.unwrap() {
+                    let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap();
+                    let c = c.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().expect("text");
+                    read.extend((0..datafusion::arrow::array::Array::len(c)).map(|i| c.value(i).to_string()));
                 }
-            };
-            assert_eq!(read().await, ["seen ok"], "ann sees seen alone, so reads its runs alone");
+                read
+            }
+            let her = ann(&app).await?;
+            assert_eq!(read(&app, sql, &her).await, ["seen ok"], "ann sees seen alone, so reads its runs alone");
             // (12-11 audit L2: hidden dropped and another made under its name, which ann may read: she reads the new one's
             // runs, never the old one's, by its id)
             for sql in ["DROP MATERIALIZED VIEW hidden", "CREATE MATERIALIZED VIEW hidden AS SELECT a FROM t", "GRANT SELECT ON hidden TO ann"] {
                 crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await?;
             }
-            assert_eq!(read().await, ["seen ok"], "the old hidden's failed run stays hidden from her");
+            let her = ann(&app).await?;
+            assert_eq!(read(&app, sql, &her).await, ["seen ok"], "the old hidden's failed run stays hidden from her");
             ran(&app, how(), "hidden", &job("hidden").await, crate::log::now_ms(), 0, &Ok(Did::Wrote(1)), None);
             let mut seen = vec![];
             for _ in 0..34 {
-                seen = read().await;
+                seen = read(&app, sql, &her).await;
                 if seen.len() == 2 {
                     break;
                 }
