@@ -4282,6 +4282,33 @@ def refreshed():
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
         "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
+    # (J8 piece 2: a GROUP BY over tables joined on equal columns that moves at ticks is kept by key: each tick works out the
+    # groups its tables' changes touched, or runs whole where that reads fewer rows, and == its query after each)
+    q("CREATE TABLE jo (region VARCHAR, customer VARCHAR, coupon VARCHAR, amount DOUBLE, ts TIMESTAMP)")
+    q("CREATE TABLE jt (customer VARCHAR, tier VARCHAR)")
+    q("INSERT INTO jo " + ORDER_ROWS.format(1, 300))
+    q("INSERT INTO jt SELECT 'c' || CAST(value AS VARCHAR), CASE WHEN value % 2 = 0 THEN 'gold' ELSE 'plain' END FROM generate_series(0, 12)")
+    joined = {
+        "j_dist": ("SELECT t.tier, count(DISTINCT o.customer) AS n, median(o.amount) AS m FROM jo o JOIN jt t ON o.customer = t.customer GROUP BY t.tier", "1"),
+        "j_med": ("SELECT o.customer, t.tier, median(o.amount) AS m, count(*) AS n FROM jo o JOIN jt t ON o.customer = t.customer GROUP BY o.customer, t.tier", "1, 2"),
+        "j_left": ("SELECT t.customer, count(DISTINCT o.region) AS n FROM jt t LEFT JOIN jo o ON o.customer = t.customer GROUP BY t.customer", "1"),
+    }
+    for name, (query, _) in joined.items():
+        q(f"CREATE MATERIALIZED VIEW {name} SCHEDULE '1 minute' AS {query}")
+    joined_way = {r["name"]: (r["refresh"], r["reason"]) for r in q("SELECT name, refresh, reason FROM pondra.flows WHERE name IN ('j_dist', 'j_med', 'j_left')")}
+    joined_same = []
+    for step in ([], ["INSERT INTO jo " + ORDER_ROWS.format(301, 330)], ["INSERT INTO jo VALUES ('east', 'c11', NULL, 5.5, TIMESTAMP '2026-11-01 00:00:00')"],
+                 ["UPDATE jt SET tier = 'gold' WHERE customer = 'c1'"], ["DELETE FROM jo WHERE customer = 'c2'"], ["INSERT INTO jt VALUES ('c99', 'gold')"],
+                 ["INSERT INTO jo " + ORDER_ROWS.format(331, 360), "CHECKPOINT"]):
+        for s in step:
+            q(s)
+        for name, (query, by) in joined.items():
+            q(f"REFRESH MATERIALIZED VIEW {name}")
+            # (its tick's pick, from its keys or whole, for the dump: the rows are the check)
+            joined_same.append([step[:1], name, q(f"SELECT why FROM pondra.flows WHERE name = '{name}'")[0]["why"], _bykey_same(q, name, query, by, secs=5)])
+    for name in joined:
+        q(f"DROP MATERIALIZED VIEW {name}")
+    q("DROP TABLE jo"); q("DROP TABLE jt")
     q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP MATERIALIZED VIEW r5"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held AS SELECT count(*) AS n FROM loaded")
@@ -4368,6 +4395,9 @@ def refreshed():
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
         "a schedule on a GROUP BY view kept from each change keeps it by key (M17)": scheduled_way[0]["refresh"] == "by key" and scheduled_way[0]["moves"] == "SCHEDULE '1 minute'" and "SCHEDULE '1 minute'" in scheduled_way[0]["reason"],
+        "a GROUP BY over tables joined on equal columns that moves at ticks is kept by key (J8 piece 2): == its query after each REFRESH, past inserts, a padded group's first row, the joined table's update, a delete, a joined row no order meets and a CHECKPOINT":
+            len(joined_way) == 3 and all(w == "by key" and "the groups a change touches are worked out again" in why for w, why in joined_way.values())
+            and len(joined_same) == 21 and all(s[-1] for s in joined_same),
         "refused by name: AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
             "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"]
             and "2 different schedules" in moves_refused["two schedules"],
@@ -4397,7 +4427,7 @@ def refreshed():
     if not ok:
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
                           "shown": shown, "refused": refused, "asked_now": asked_now, "moved": moved, "moves": moves, "shown_moves": shown_moves,
-                          "kept_task": kept_task, "moves_refused": moves_refused, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
+                          "kept_task": kept_task, "moves_refused": moves_refused, "joined_way": joined_way, "joined_same": joined_same, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
         sys.exit(1)  # (`all` counts a section that ends so as failed: without it, a false check here passed CI)
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
