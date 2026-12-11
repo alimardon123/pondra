@@ -1391,12 +1391,12 @@ mod tests {
             assert_eq!(header, ["text", "text"], "an answer's header: Arrow's types");
             // A header that names types (piece E): `?format=typed`'s `sql`, an agent answer's `type` and MCP's rows
             // (`How::types`) are marked from the front's tree by the Postgres door's own trace (`pg_types::stamped`), so each
-            // names what that door sends: a plain uuid, json or jsonb column its type, an expression over one its Arrow
-            // type's, a cast to uuid uuid. varchar(n) and an enum are text there too (a later piece, both doors at once).
+            // names what that door sends: a plain uuid, json, jsonb, varchar(n) or named enum column its type, an expression
+            // over one its Arrow type's, a cast to uuid uuid. An inline `ENUM('x', 'y')` column has no type of its own: text.
             use futures::TryStreamExt;
             run("INSERT INTO held VALUES (2, '0f0e5a1c-0000-4000-8000-000000000001', '[]', '[]', 'xyz', '10.0.0.2', 'sad', 'y', 'q')").await.unwrap();
-            const MARKED: &str = "SELECT u, j, b, plain, upper(u) AS up, CAST(lower(u) AS UUID) AS cu, v, m, coalesce(u, u) AS co FROM held ORDER BY id";
-            let want = ["uuid", "json", "jsonb", "text", "text", "uuid", "text", "text", "uuid"];
+            const MARKED: &str = "SELECT u, j, b, plain, upper(u) AS up, CAST(lower(u) AS UUID) AS cu, v, m, coalesce(u, u) AS co, e, upper(v) AS uv, coalesce(v, 'x') AS cv FROM held ORDER BY id";
+            let want = ["uuid", "json", "jsonb", "text", "text", "uuid", "character varying(3)", "mood", "uuid", "text", "text", "text"];
             let asked = |how: crate::statement::How<'static>, takes: crate::answer::Takes<'static>| {
                 let (app, node) = (&app, node.clone());
                 async move {
@@ -1426,7 +1426,7 @@ mod tests {
             // (rows no header names aren't traced: a plain column keeps the scan's own mark (`TableMeta::read_schema`), a cast to
             // uuid its cast's, and a function's answer none, which only the trace names: `co`)
             let marks: Vec<(String, Option<&str>)> = plain[0].schema().fields().iter().map(|f| (f.name().clone(), crate::column_types::of(f).map(|t| t.name))).collect();
-            assert_eq!(marks.iter().map(|(_, t)| t.unwrap_or("")).collect::<Vec<_>>(), ["uuid", "json", "jsonb", "", "", "uuid", "", "", ""], "rows no header names: not traced: {marks:?}");
+            assert_eq!(marks.iter().map(|(_, t)| t.unwrap_or("")).collect::<Vec<_>>(), ["uuid", "json", "jsonb", "", "", "uuid", "", "", "", "", "", ""], "rows no header names: not traced: {marks:?}");
             // (the Postgres door's own marks for the same text, `pg_types::columns`, name the same)
             let pg = crate::pg_types::typed(&plain[0].schema(), &crate::pg_types::columns(&app.lake, MARKED, scope).await);
             assert_eq!(pg.fields().iter().map(|f| crate::type_names::of_field(f)).collect::<Vec<_>>(), want, "as the Postgres door marks them");

@@ -22,7 +22,7 @@ use crate::text::object;
 
 /// The type an answer's column is marked with: `typed` marked it, or a catalog function that answers
 /// json did (`pg_catalog.rs`).
-pub fn marked_type(f: &Field) -> Option<Ty> { crate::column_types::of(f).and_then(|t| Ty::of(t.name)) }
+pub fn marked_type(f: &Field) -> Option<Ty> { f.metadata().get(crate::column_types::MARK).and_then(|m| Ty::marked(m)) }
 
 /// Postgres's one-byte `"char"`, which its catalogs' kinds are (`pg_type.typtype`): a catalog column marked with it
 /// (`char_field`) is sent as one (`pg::field_type`). asyncpg reads a type's kind as that byte, and takes a codec for a
@@ -94,10 +94,15 @@ fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {
         return schema.clone();
     }
     let fields: Vec<Arc<Field>> = fields.iter().zip(marks).map(|(f, m)| match m {
-        Some(t) => match crate::column_types::named(t.name()) {
-            Some(entry) => Arc::new(crate::column_types::mark(f.as_ref().clone(), entry)),
-            None => f.clone(),
-        },
+        Some(t) => Arc::new(match crate::column_types::named(&t.mark()) {
+            Some(entry) => crate::column_types::mark(f.as_ref().clone(), entry),
+            None => {
+                // (a `varchar(n)` or an enum: its mark alone, `Ty::marked`, which no column type's entry reads)
+                let mut meta = f.metadata().clone();
+                meta.insert(crate::column_types::MARK.into(), t.mark().into_owned());
+                f.as_ref().clone().with_metadata(meta)
+            }
+        }),
         None => f.clone(),
     }).collect();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))

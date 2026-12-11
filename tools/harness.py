@@ -22991,7 +22991,7 @@ def ddlgaps():
         cv == {"s": "abc", "s2": "q", "z": "zz"}
 
     # VARCHAR(n): a longer value refused at every door (22001), as Postgres refuses it, but for
-    # trailing spaces; kept by SHOW CREATE and ADD COLUMN; its length only grows
+    # trailing spaces, cut to the length as Postgres stores them; kept by SHOW CREATE and ADD COLUMN; its length only grows
     def posted(path, body, kind):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         c.request("POST", path, body, {"content-type": kind})
@@ -23001,6 +23001,9 @@ def ddlgaps():
     q("CREATE TABLE vn (id INT, name VARCHAR(5), code CHARACTER VARYING(3))")
     q("INSERT INTO vn VALUES (1, 'héllo', 'ab  '), (2, 'ab     ', NULL)")  # (5 characters in 6 bytes; spaces past the length)
     made = q("SHOW CREATE TABLE vn")[0]["definition"]
+    # (the Postgres door sends a varchar(n) column as character varying with its length, which drivers read: psycopg's
+    # display_size is n; an expression over one is text, as Postgres's is)
+    described = [(d.name, d.type_code, d.display_size) for d in conn.execute("SELECT name, code, upper(code) AS up, id FROM vn WHERE id = 1").description]
     def copied(line):
         try:
             with conn.cursor().copy("COPY vn FROM STDIN") as cp:
@@ -23014,6 +23017,16 @@ def ddlgaps():
             "merge": err("MERGE INTO vn USING (SELECT 1 AS id) s ON vn.id = s.id WHEN MATCHED THEN UPDATE SET code = 'abcd'")[:2]}
     q("ALTER TABLE vn ADD COLUMN tag VARCHAR(2)")
     long["added"] = err("INSERT INTO vn (id, tag) VALUES (4, 'abc')")[:2]
+    # (a value longer only by trailing spaces is cut to the length at every door, as Postgres stores it)
+    q("CREATE TABLE vc (id INT, s VARCHAR(3))")
+    q("INSERT INTO vc VALUES (1, 'a     '), (5, 'x'), (6, 'y')")
+    pg_state("INSERT INTO vc VALUES (2, 'b     ')")
+    with conn.cursor().copy("COPY vc FROM STDIN") as cp:
+        cp.write("3\tc     \n")
+    posted("/append/vc", b'{"id": 4, "s": "d     "}\n', "application/x-ndjson")
+    q("UPDATE vc SET s = 'e     ' WHERE id = 5")
+    q("MERGE INTO vc USING (SELECT 6 AS id) s ON vc.id = s.id WHEN MATCHED THEN UPDATE SET s = 'f     '")
+    cut = [(r["id"], r["s"]) for r in q("SELECT id, s FROM vc ORDER BY id")]
     q("ALTER TABLE vn ALTER COLUMN name TYPE VARCHAR(10)")
     q("ALTER TABLE vn ALTER COLUMN code TYPE TEXT")
     q("INSERT INTO vn (id, name, code) VALUES (5, 'longer', 'abcdef')")
@@ -23021,12 +23034,14 @@ def ddlgaps():
     narrow = [err("ALTER TABLE vn ALTER COLUMN name TYPE VARCHAR(3)")[:2], err("ALTER TABLE vt ALTER COLUMN s TYPE VARCHAR(5)")[:2],
               err("CREATE TABLE v0 (s VARCHAR(0))")[:2]]
     grown = q("SHOW CREATE TABLE vn")[0]["definition"]
-    info["varchar(n)"] = [made, long, narrow, grown]
+    info["varchar(n)"] = [made, long, narrow, grown, described, cut]
     checks["VARCHAR(n): a longer value refused (22001) by INSERT, Postgres, UPDATE, MERGE, COPY, an append and an added column; "
-           "trailing spaces taken; SHOW CREATE keeps it; its length grows, or goes, and never narrows or comes to text there (42804)"] = \
+           "trailing spaces cut to the length by each; the Postgres door sends its length; SHOW CREATE keeps it; its length grows, or goes, and never narrows or comes to text there (42804)"] = \
         "varchar(5)" in made and "varchar(3)" in made and \
+        described == [("name", 1043, 5), ("code", 1043, 3), ("up", 25, None), ("id", 23, None)] and \
+        cut == [(1, "a  "), (2, "b  "), (3, "c  "), (4, "d  "), (5, "e  "), (6, "f  ")] and \
         all(v in ((400, "22001"), "22001") for v in long.values()) and \
-        q("SELECT id, name, code FROM vn ORDER BY id") == [{"id": 1, "name": "héllo", "code": "ab  "}, {"id": 2, "name": "ab     "}, {"id": 5, "name": "longer", "code": "abcdef"}] and \
+        q("SELECT id, name, code FROM vn ORDER BY id") == [{"id": 1, "name": "héllo", "code": "ab "}, {"id": 2, "name": "ab   "}, {"id": 5, "name": "longer", "code": "abcdef"}] and \
         narrow[:2] == [(400, "42804")] * 2 and narrow[2] == (400, "22023") and "varchar(10)" in grown and "varchar(3)" not in grown and "varchar(2)" in grown
 
     # A table's definition refused says why with a code, never as a fault of the node (500); a body
@@ -23428,14 +23443,38 @@ def enums():
     # column's type (format_type, information_schema's USER-DEFINED with the type's name)
     q("CREATE TYPE shade AS ENUM ('light', 'dark')")
     q("CREATE TABLE paint (id INT, c shade)")
+    q("INSERT INTO paint VALUES (1, 'dark')")
     with psycopg.connect(f"host=127.0.0.1 port={pg} user=u dbname=lake", autocommit=True) as conn:
+        # (a column of it is sent as the type's oid, pg_type's, its value as its label's text; an expression over it is text;
+        # psycopg's EnumInfo finds it by name, to_regtype's, with its labels)
+        cur = conn.execute("SELECT c, c::text AS t, id FROM paint")
+        sent = [[d.type_code for d in cur.description], cur.fetchall(), conn.execute("SELECT oid FROM pg_type WHERE typname = 'shade'").fetchone()[0]]
+        from psycopg.types.enum import EnumInfo
+        found = EnumInfo.fetch(conn, "shade")
+        sent.append(found and (found.oid, found.labels))
         ty = conn.execute("SELECT typtype, typcategory, typlen, typbyval, typinput, typreceive, typarray <> 0 FROM pg_type WHERE typname = 'shade'").fetchall()
         lab = conn.execute("SELECT e.enumsortorder, e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'shade' ORDER BY e.enumsortorder").fetchall()
         col = conn.execute("SELECT format_type(a.atttypid, a.atttypmod), a.atttypid = (SELECT oid FROM pg_type WHERE typname = 'shade') FROM pg_attribute a WHERE a.attrelid = 'paint'::regclass AND a.attname = 'c'").fetchall()
         ic = conn.execute("SELECT data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'paint' AND column_name = 'c'").fetchall()
-    info["catalog"] = [ty, lab, col, ic]
-    checks["Postgres's catalog shows the enum type: pg_type, pg_enum, the column's type"] = \
-        ty == [("e", "E", 4, True, "enum_in", "enum_recv", True)] and lab == [(1.0, "light"), (2.0, "dark")] and col == [("shade", True)] and ic == [("USER-DEFINED", "public", "shade")]
+    # (asyncpg reads it too: it looks the oid up with its own catalog query, which Pondra answers, `pg_catalog::driver_query`;
+    # asyncpg has no fallback, so a lookup not answered fails the read)
+    import asyncio, asyncpg
+    async def apg():
+        c = await asyncpg.connect(host="127.0.0.1", port=pg, user="u", database="lake", password="x")
+        try:
+            st = await c.prepare("SELECT c, id FROM paint")
+            return [(a.name, a.type.name, a.type.kind, a.type.schema) for a in st.get_attributes()], [tuple(r) for r in await st.fetch()]
+        finally:
+            await c.close()
+    try:
+        sent.append(asyncio.run(apg()))
+    except Exception as e:  # noqa: BLE001 (a read that fails is the answer)
+        sent.append(f"{type(e).__name__}: {e}")
+    info["catalog"] = [ty, lab, col, ic, sent]
+    checks["Postgres's catalog shows the enum type: pg_type, pg_enum, the column's type; the Postgres door sends a column of it as that type, which psycopg's EnumInfo and asyncpg read"] = \
+        ty == [("e", "E", 4, True, "enum_in", "enum_recv", True)] and lab == [(1.0, "light"), (2.0, "dark")] and col == [("shade", True)] and ic == [("USER-DEFINED", "public", "shade")] and \
+        sent[:3] == [[sent[2], 25, 23], [("dark", "dark", 1)], sent[2]] and sent[2] >= 16384 and sent[3] == (sent[2], ["light", "dark"]) and \
+        sent[4] == ([("c", "shade", "scalar", "public"), ("id", "int4", "scalar", "pg_catalog")], [("dark", 1)])
     # DROP TYPE … CASCADE is the plain drop: with no column using the type it is dropped; with one, CASCADE,
     # RESTRICT and a plain DROP are all refused (2BP01) naming the column, and the type stays as it was
     q("CREATE TYPE rank AS ENUM ('low', 'high')")

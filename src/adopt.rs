@@ -22,8 +22,13 @@ use futures::{StreamExt, TryStreamExt};
 /// day or its truncated value but not its bucket, so those appends are copied too, split as the table's own writes are
 /// (audit 11-21 M1). (A keyed table's: not yet.) Not a table with checks: no footer says a row holds a condition (a NOT NULL
 /// its null counts do, `footer`), so its rows are copied through them (`write::write_files`): a row that breaks a CHECK is
-/// refused (23514), and what the others find commits with them. Not a table with FOREIGN KEYs checked on writes either (`links`).
-pub fn fits_as_written(meta: &TableMeta) -> bool { !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() && meta.links().next().is_none() }
+/// refused (23514), and what the others find commits with them. Not a table with FOREIGN KEYs checked on writes either (`links`),
+/// nor one with a `varchar(n)` column: no footer says a value's length, and the Postgres port sends `n` as the column's typmod
+/// (`pg::typmod`), so its rows are copied through `rules::checked` (22001, or cut to `n`).
+pub fn fits_as_written(meta: &TableMeta) -> bool {
+    !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() && meta.links().next().is_none()
+        && !meta.list().columns.iter().any(|c| c.held.as_deref().and_then(crate::rules::typed::length).is_some())
+}
 
 /// Is a field of the table's partition spec a bucket?
 fn bucketed(meta: &TableMeta) -> bool {
@@ -56,6 +61,18 @@ mod as_written_tests {
         assert!(fits_as_written(&meta));
         meta.checks = vec![("t_id_check".into(), "id > 0".into())];
         assert!(!fits_as_written(&meta));
+    }
+
+    /// A table with a `varchar(n)` column takes another engine's files through its rules too: no footer says a value's
+    /// length, and the Postgres port sends `n` as the column's typmod. A plain text column or a uuid doesn't stop it.
+    #[test]
+    fn a_varchar_tables_appends_are_copied_through_its_rules() {
+        let made = |held: &str| {
+            let columns = vec![("id".into(), "Int64".into()), ("s".into(), "Utf8".into())];
+            TableMeta::made(crate::store::Made { columns, sql_types: [("s".to_string(), held.to_string())].into(), ..Default::default() })
+        };
+        assert!(!fits_as_written(&made("varchar(3)")));
+        assert!(fits_as_written(&made("uuid")));
     }
 }
 
