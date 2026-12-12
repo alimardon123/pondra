@@ -34,6 +34,7 @@ use crate::routines::Who;
 use crate::expander::{Kind, Routine};
 use crate::app::App;
 use crate::store::{json, table_key, Lake, TableMeta};
+use crate::records::Of;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Datelike, TimeZone, Timelike};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -773,11 +774,15 @@ impl Tick {
     fn as_owner(&self, lake: &Lake, name: &str, task: &Task) -> bool { owners(lake, task.owner.as_deref(), &task.what(name)) && owners(lake, self.owner.as_deref(), &self.what(name)) }
 }
 
-pub fn task_key(name: &str) -> String { format!("j/{name}") }
-fn tick_key(name: &str) -> String { format!("jt/{name}") }
+/// A task (`Task`), by name: a statement run on a schedule, or after other tasks.
+pub const TASKS: Of<Task> = Of::new("j/");
+pub fn task_key(name: &str) -> String { TASKS.key(name) }
+/// A task's last tick (`Tick`): when it last ran, and how.
+const LAST_TICKS: Of<Tick> = Of::new("jt/");
+fn tick_key(name: &str) -> String { LAST_TICKS.key(name) }
 
 /// The tasks' runs in the catalog (`records`), beside the task kind's `j/`.
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "jt/", owner: "runs", holds: "a task's last tick: when it last ran (tick_key)" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: LAST_TICKS.prefix, owner: "runs", holds: "a task's last tick: when it last ran (tick_key)" }];
 
 /// `what`, signed with the key of the program that started this process's node on `lake` (`Lake::owner_key`), as hex;
 /// None when no program did. The lake's URL is signed too, so a mark copied into a restored or branched lake holds there
@@ -1124,7 +1129,7 @@ pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
             return Ok(all.clone());
         }
     }
-    let all = Arc::new(lake.cat.scan::<Task>("j/", "j0").await?.into_iter().map(|(k, t)| (k[2..].to_string(), t)).collect::<Vec<_>>());
+    let all = Arc::new(TASKS.all(&lake.cat).await?);
     if let Some(v) = version {
         *kept.tasks.lock().unwrap() = Some((v, all.clone()));
     }
@@ -1641,14 +1646,14 @@ pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionConte
     }
     use datafusion::functions::unicode::expr_fn::{strpos, substr};
     let (mut views, mut tasks): (Vec<datafusion::prelude::Expr>, Vec<datafusion::prelude::Expr>) = (vec![], vec![]);
-    for (k, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        if scope.sees(Object::Table(&k[2..])) {
-            views.push(lit(crate::views::job_id(&k[2..], &v).to_string()));
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        if scope.sees(Object::Table(&name)) {
+            views.push(lit(crate::views::job_id(&name, &v).to_string()));
         }
     }
-    for (k, task) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+    for (name, task) in crate::tasks::STREAMS.all(&lake.cat).await? {
         if scope.sees(Object::Table(&task.target)) {
-            tasks.push(lit(k[2..].to_string()));
+            tasks.push(lit(name));
         }
     }
     let mut shown = col("kind").is_null().or(col("kind").in_list(vec![lit("call"), lit("task")], false));
