@@ -303,7 +303,9 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 let Some(mut turn) = r.turns.take(k.name, k.name, std::mem::take, ready) else { continue };
                 let (a, r) = (app.clone(), r.clone());
                 app.lake.node.tasks.aside(crate::spawns::Node, async move {
+                    let t = crate::clock::Instant::now();
                     let out = run_of(k, a.clone()).await;
+                    a.lake.node.metrics.job_ran(k.counted, t.elapsed());
                     let failed = out.is_err();
                     if failed {
                         a.lake.node.metrics.job_failed(k.counted);
