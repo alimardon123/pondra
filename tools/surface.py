@@ -36,8 +36,10 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT = os.path.join(REPO, "docs", "surface.json")
-# The Rust sources: src/'s and the base floor's (base/src/, whose lib.rs only declares modules).
-SRC = sorted(glob.glob(os.path.join(REPO, "src", "*.rs")) + [f for f in glob.glob(os.path.join(REPO, "base", "src", "*.rs")) if os.path.basename(f) != "lib.rs"])
+# The Rust sources: src/'s and the other crates' (base/src/, platform/src/: whose lib.rs only declares modules), from layers.py.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from layers import SOURCES as CRATE_FOLDERS, SRC as ROOT_SRC  # noqa: E402
+SRC = sorted(f for d in CRATE_FOLDERS for f in glob.glob(os.path.join(d, "*.rs")) if d == ROOT_SRC or os.path.basename(f) != "lib.rs")
 ROUTINES = "SELECT DISTINCT routine_name FROM information_schema.routines ORDER BY 1"
 # information_schema.columns doesn't list pondra's own tables (system_tables says what is used instead).
 SYSTEM_COLUMNS = ("SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns "

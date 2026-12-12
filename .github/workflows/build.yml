@@ -157,7 +157,7 @@ jobs:
             files=ALL
           fi
           has() { [ "$files" = ALL ] || grep -qE "$1" <<< "$files"; }
-          bin='^(src/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
+          bin='^(src/|base/|platform/|capi/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
           pkg='^(python/|js/|install\.(sh|ps1)$|tools/(package|smoke|package_check)\.py$|tools/(package_check\.mjs|try_packages\.sh|npm_publish\.sh|try_install\.ps1)$)' # (the packages, and what tries them)
           self='^\.github/workflows/build\.yml$'
           release=false
@@ -235,7 +235,7 @@ jobs:
           # `full-ci` when the core under it or the module changes, so a core change that breaks it is said on its
           # pull request, `red`, without a pull request's `ci` waiting for a wasm build)
           web=false
-          if [ "$FULL" = true ] && has "^(src/|web/|tools/web_|Cargo\.(toml|lock)\$)|$self"; then web=true; fi
+          if [ "$FULL" = true ] && has "^(src/|base/|platform/|web/|tools/web_|Cargo\.(toml|lock)\$)|$self"; then web=true; fi
           # (and a pull request's, or a train's, when the module itself, the core's list of modules or its
           # dependencies change: `page-core` checks the core without the server feature, but not for wasm32)
           if [ "$event" = pull_request ] && has '^(web/|tools/web_|src/lib\.rs$|Cargo\.toml$)'; then web=true; fi
@@ -257,9 +257,9 @@ jobs:
           if [ "$release" = true ]; then upgrade=true; fi
           if [ "$event" = pull_request ]; then
             if has "$bin|^python/|^tools/(upgrade_check|history_check|environments_check|backup_check|git_check|project_check|fake_github|sim_r2)\.py\$|^tools/(ci_artifact\.sh|requirements\.txt)\$|^\.github/workflows/(upgrade|build)\.yml\$"; then upgrade=true; fi
-            if has '^(src/|Cargo\.(toml|lock)$|python/pondra/client\.py$|js/index\.js$|tools/(resilience_check|faulty_s3|sim_r2|harness)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(resilience|build)\.yml$)'; then resilience=true; fi
+            if has '^(src/|base/|platform/|Cargo\.(toml|lock)$|python/pondra/client\.py$|js/index\.js$|tools/(resilience_check|faulty_s3|sim_r2|harness)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(resilience|build)\.yml$)'; then resilience=true; fi
             if has '^(src/(shares|sharing|sharing_client|public|vend|read_delta|delta|ext|scan|audit|server)\.rs$|tools/(sharing_check|sim_r2)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sharing|build)\.yml$)'; then sharing=true; fi
-            if has '^(src/(sso|sso_flow|signin|users|auth|pg|flight|kafka|tls|server|dbserver|project)\.rs$|src/console/(core|settings|sso)\.js$|python/pondra/client\.py$|js/index\.js$|tools/fake_idp\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sso|build)\.yml$)'; then sso=true; fi
+            if has '^(src/(sso|sso_flow|signin|users|auth|pg|flight|kafka|server|dbserver|project)\.rs$|platform/src/tls\.rs$|src/console/(core|settings|sso)\.js$|python/pondra/client\.py$|js/index\.js$|tools/fake_idp\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sso|build)\.yml$)'; then sso=true; fi
           fi
           binary=false
           if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ "$sharing" = true ] || [ "$sso" = true ] || [ "$forms" = true ] || [ "$dbt" = true ]; then binary=true; fi

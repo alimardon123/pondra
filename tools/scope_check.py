@@ -28,12 +28,9 @@ import os, re, sys
 from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "src")
-BASE_SRC = os.path.join(ROOT, "base", "src")  # (the base floor's crate: its files are counted by name, as src/'s are)
-BASE_NAMES = {f for f in os.listdir(BASE_SRC) if f.endswith(".rs") and f != "lib.rs"}
-BASELINE = os.path.join(ROOT, "tools", "scope-baseline.txt")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from layers import strip_comments  # noqa: E402
+from layers import SOURCES, SHOWN, CRATE_FOLDER, SRC, strip_comments  # noqa: E402
+BASELINE = os.path.join(ROOT, "tools", "scope-baseline.txt")
 
 KINDS = {
     "reads": (re.compile(r"\b(?:rights::scope|auth::current|rights::said)\b|\b(?:may_here|may_as|may_run|as_role)\(|\bfollow::may\(None\b"), {"auth.rs", "rights.rs"}),  # (a call, or the function passed as a value; `follow::may(None, …)` is `may_here`'s)
@@ -69,10 +66,10 @@ def code(path):
 
 def counts():
     out = Counter()
-    for top in (SRC, BASE_SRC):
+    for top in SOURCES:  # (the crates' folders: each file counted by its path in its folder, as src/'s are)
         for dirpath, _, names in os.walk(top):
             for name in names:
-                if not name.endswith(".rs") or (top == BASE_SRC and name == "lib.rs"):
+                if not name.endswith(".rs") or (top != SRC and name == "lib.rs"):
                     continue
                 path = os.path.join(dirpath, name)
                 rel = os.path.relpath(path, top).replace(os.sep, "/")
@@ -134,7 +131,7 @@ def main():
     base = load()
     rose = [(k, r, n, base.get((k, r), 0)) for (k, r), n in sorted(now.items()) if n > base.get((k, r), 0)]
     for kind, rel, n, was in rose:
-        print(f"{('base/src/' if rel in BASE_NAMES else 'src/')}{rel}: {n} {kind}, the baseline has {was}: {DESCRIBED[kind]} may only fall (tools/scope_check.py)")
+        print(f"{SHOWN[CRATE_FOLDER.get(rel, SRC)]}{rel}: {n} {kind}, the baseline has {was}: {DESCRIBED[kind]} may only fall (tools/scope_check.py)")
     fell = sum(1 for key, n in base.items() if now.get(key, 0) < n)
     if fell:
         print(f"({fell} counts fell below the baseline: --write-baseline records them)")
