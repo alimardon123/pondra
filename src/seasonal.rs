@@ -11,7 +11,7 @@
 //! - `out_of_range`: a column's least or greatest value now, past its range in the versions a day old and older (a week of
 //!   them at least) by more than half that range: a key that grows adds less than that in a day once a week is behind it.
 //! - `nulls`: a column that holds a NULL now and held none in a week of versions before.
-//! - `schema`: a column added or dropped in the last day, or since the last version kept.
+//! - `schema`: a column added, dropped or renamed in the last day, or since the last version the monitors kept.
 //!
 //! Pure: the caller reads the versions (`anomalies.rs`) and gives the time.
 
@@ -52,8 +52,8 @@ pub(crate) struct Finding {
 }
 
 /// Every finding about a table: `versions` oldest first; `kept`, the columns of each version the monitors kept (`at`,
-/// oldest first), and `current`, its columns now, for its schema's changes.
-pub(crate) fn find(versions: &[Version], kept: &[(i64, Vec<String>)], current: &[String], now_ms: i64) -> Vec<Finding> {
+/// oldest first), and `current`, its columns now, each as (stored name, name), for its schema's changes.
+pub(crate) fn find(versions: &[Version], kept: &[(i64, Vec<(String, String)>)], current: &[(String, String)], now_ms: i64) -> Vec<Finding> {
     let mut out: Vec<Finding> = volume(versions, now_ms).into_iter().chain(freshness(versions, now_ms)).collect();
     out.extend(columns(versions));
     out.extend(schema(kept, current, now_ms));
@@ -163,12 +163,13 @@ fn columns(versions: &[Version]) -> Vec<Finding> {
     out
 }
 
-/// Columns added or dropped: between the versions kept in the last day (and the one before them), and since the last one
-/// kept (`current`: its columns now).
-fn schema(kept: &[(i64, Vec<String>)], current: &[String], now_ms: i64) -> Vec<Finding> {
+/// Columns added, dropped or renamed: between the versions kept in the last day (and the one before them), and since the
+/// last one kept (`current`: its columns now). A column is the same one by its stored name: one whose name changed is
+/// renamed, and one dropped and added again under its name is two changes.
+fn schema(kept: &[(i64, Vec<(String, String)>)], current: &[(String, String)], now_ms: i64) -> Vec<Finding> {
     let Some(last) = kept.last() else { return vec![] };
     let from = kept.iter().rposition(|(at, _)| *at < now_ms - DAY_MS).unwrap_or(0); // (the one before the last day's)
-    let mut pairs: Vec<(&[String], &[String], i64, bool)> = kept[from..].windows(2).map(|w| (&w[0].1[..], &w[1].1[..], w[1].0, false)).collect();
+    let mut pairs: Vec<(&[(String, String)], &[(String, String)], i64, bool)> = kept[from..].windows(2).map(|w| (&w[0].1[..], &w[1].1[..], w[1].0, false)).collect();
     pairs.push((&last.1, current, last.0, true));
     let mut out = vec![];
     for (old, new, at, since) in pairs {
@@ -177,8 +178,13 @@ fn schema(kept: &[(i64, Vec<String>)], current: &[String], now_ms: i64) -> Vec<F
             false => format!("by {}", time(at)),
         };
         for (cols, others, did) in [(new, old, "added"), (old, new, "dropped")] {
-            for c in cols.iter().filter(|c| !others.contains(c)) {
-                out.push(Finding { column: Some(c.clone()), kind: "schema", at_ms: at, observed: did.into(), expected: String::new(), what: format!("{c} {did} {when}"), samples: 0 });
+            for (_, name) in cols.iter().filter(|(s, _)| !others.iter().any(|(o, _)| o == s)) {
+                out.push(Finding { column: Some(name.clone()), kind: "schema", at_ms: at, observed: did.into(), expected: String::new(), what: format!("{name} {did} {when}"), samples: 0 });
+            }
+        }
+        for (stored, now) in new.iter() {
+            if let Some((_, was)) = old.iter().find(|(s, _)| s == stored).filter(|(_, was)| was != now) {
+                out.push(Finding { column: Some(now.clone()), kind: "schema", at_ms: at, observed: "renamed".into(), expected: String::new(), what: format!("{now} renamed from {was} {when}"), samples: 0 });
             }
         }
     }
@@ -259,11 +265,23 @@ mod tests {
 
     #[test]
     fn columns_added_or_dropped_are_schema_findings() {
-        let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cols = |c: &[&str]| c.iter().map(|s| (s.to_string(), s.to_string())).collect::<Vec<_>>();
         let kept = vec![(NOW - 3 * DAY_MS, cols(&["a", "b"])), (NOW - 2 * HOUR_MS, cols(&["a", "b", "c"])), (NOW - HOUR_MS, cols(&["a", "c"]))];
         let found: Vec<_> = schema(&kept, &cols(&["a", "c", "d"]), NOW).into_iter().map(|f| (f.column.unwrap(), f.observed)).collect();
         assert_eq!(found, [("c".to_string(), "added".to_string()), ("b".into(), "dropped".into()), ("d".into(), "added".into())]);
         assert!(schema(&kept[..1], &cols(&["a", "b"]), NOW).is_empty(), "no change");
         assert!(schema(&[], &cols(&["a"]), NOW).is_empty(), "nothing kept: nothing to compare");
+    }
+
+    /// A column is the same one by its stored name: a renamed one is "renamed" (not added and dropped), and one dropped and
+    /// added again under the same name (a new stored name) is "dropped" and "added".
+    #[test]
+    fn a_renamed_column_is_renamed_and_a_re_added_one_is_new() {
+        let pair = |s: &str, n: &str| (s.to_string(), n.to_string());
+        let kept = vec![(NOW - 2 * HOUR_MS, vec![pair("x", "x"), pair("y", "y")]), (NOW - HOUR_MS, vec![pair("x", "x"), pair("y", "w")])];
+        let found: Vec<_> = schema(&kept, &[pair("x", "x"), pair("y", "w")], NOW).into_iter().map(|f| (f.column.unwrap(), f.observed)).collect();
+        assert_eq!(found, [("w".to_string(), "renamed".to_string())], "y became w: its history is its own");
+        let found: Vec<_> = schema(&kept[1..], &[pair("x~2", "x"), pair("y", "w")], NOW).into_iter().map(|f| (f.column.unwrap(), f.observed)).collect();
+        assert_eq!(found, [("x".to_string(), "added".to_string()), ("x".into(), "dropped".into())], "x dropped, and x added as a new column");
     }
 }

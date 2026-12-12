@@ -65,7 +65,7 @@ pub(crate) async fn table(lake: &Lake, kept: Option<Arc<dyn TableProvider>>, sco
 async fn found(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProvider>>, scope: &Scope, wanted: Option<&HashSet<String>>) -> Result<Vec<(String, crate::seasonal::Finding)>> {
     let (metrics, shown) = Box::pin(crate::table_metrics::read(lake, state, kept, scope, wanted)).await?;
     let mut tables: BTreeMap<String, BTreeMap<i64, Version>> = BTreeMap::new(); // (each table's versions, by version)
-    let mut types: BTreeMap<String, BTreeMap<String, DataType>> = BTreeMap::new(); // (each table's columns' types, as read)
+    let mut types: BTreeMap<String, BTreeMap<String, (Option<DataType>, String)>> = BTreeMap::new(); // (each table's columns' types and stored names, as read)
     for b in metrics {
         let [table, change, column, min, max] = ["table_name", "change", "column_name", "min", "max"].map(|c| text(&b, c));
         let [version, rows] = ["version", "rows"].map(|c| b.column_by_name(c).map(|a| a.as_primitive::<Int64Type>().clone()));
@@ -83,7 +83,7 @@ async fn found(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProv
                     if !types.contains_key(&name) {
                         types.insert(name.clone(), column_types(lake, &name).await?);
                     }
-                    let t = types[&name].get(column.value(i));
+                    let t = types[&name].get(column.value(i)).and_then(|(t, _)| t.as_ref());
                     let end = |a: &StringArray| (!a.is_null(i)).then(|| a.value(i)).and_then(|s| Some((number(s, t?)?, s.to_string())));
                     let has_nulls = (!nulls.is_null(i)).then(|| nulls.value(i));
                     v.columns.push(Column { name: column.value(i).to_string(), min: end(&min), max: end(&max), has_nulls });
@@ -97,7 +97,8 @@ async fn found(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProv
     for (name, versions) in tables {
         let mut versions: Vec<Version> = versions.into_values().collect();
         versions.sort_by_key(|v| v.at_ms);
-        let current: Vec<String> = versions.last().map(|v| v.columns.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
+        let names = types.get(&name); // (each live column's stored name, by name)
+        let current: Vec<(String, String)> = versions.last().map(|v| v.columns.iter().map(|c| (names.and_then(|m| m.get(&c.name)).map_or_else(|| c.name.clone(), |(_, s)| s.clone()), c.name.clone())).collect()).unwrap_or_default();
         let none = vec![];
         found.extend(crate::seasonal::find(&versions, kept.get(&name).unwrap_or(&none), &current, now).into_iter().map(|f| (name.clone(), f)));
     }
@@ -110,10 +111,10 @@ fn text(b: &RecordBatch, column: &str) -> Result<StringArray> {
     Ok(datafusion::arrow::compute::cast(a, &DataType::Utf8)?.as_string::<i32>().clone())
 }
 
-/// The types `table`'s live columns are read as, by their names.
-async fn column_types(lake: &Lake, table: &str) -> Result<BTreeMap<String, DataType>> {
+/// The types `table`'s live columns are read as, by their names, each with its stored name.
+async fn column_types(lake: &Lake, table: &str) -> Result<BTreeMap<String, (Option<DataType>, String)>> {
     let Some(meta) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(BTreeMap::new()) };
-    Ok(meta.live().filter_map(|(_, name, t)| Some((name.to_string(), crate::answer::dtype(t).ok()?))).collect())
+    Ok(meta.live().map(|(stored, name, t)| (name.to_string(), (crate::answer::dtype(t).ok(), stored.to_string()))).collect())
 }
 
 /// A least or greatest value, as `pondra.table_metrics` writes it, as a number: a number's own, a moment's or a date's
@@ -131,20 +132,21 @@ fn number(text: &str, t: &DataType) -> Option<f64> {
     }
 }
 
-/// The columns of each version the monitors kept, by table, oldest first: the rows of `shown` (`table_metrics::read`).
-fn kept_columns(shown: &[RecordBatch]) -> Result<BTreeMap<String, Vec<(i64, Vec<String>)>>> {
-    let mut by: BTreeMap<String, BTreeMap<i64, (i64, Vec<String>)>> = BTreeMap::new();
+/// The columns of each version the monitors kept, by table, oldest first, each as its stored name and its name then: the
+/// rows of `shown` (`table_metrics::read`'s second batches).
+fn kept_columns(shown: &[RecordBatch]) -> Result<BTreeMap<String, Vec<(i64, Vec<(String, String)>)>>> {
+    let mut by: BTreeMap<String, BTreeMap<i64, (i64, Vec<(String, String)>)>> = BTreeMap::new();
     for b in shown {
-        let (table, column) = (text(b, "table_name")?, text(b, "column_name")?);
+        let (table, column, stored) = (text(b, "table_name")?, text(b, "column_name")?, text(b, "stored")?);
         let (Some(version), Some(at)) = (b.column_by_name("version"), b.column_by_name("at")) else { continue };
         let (version, at) = (version.as_primitive::<Int64Type>(), at.as_primitive::<TimestampMicrosecondType>());
-        for i in (0..b.num_rows()).filter(|&i| !table.is_null(i) && !column.is_null(i) && !version.is_null(i) && !at.is_null(i)) {
+        for i in (0..b.num_rows()).filter(|&i| !table.is_null(i) && !column.is_null(i) && !stored.is_null(i) && !version.is_null(i) && !at.is_null(i)) {
             let v = by.entry(table.value(i).to_string()).or_default().entry(version.value(i)).or_insert_with(|| (at.value(i) / 1000, vec![]));
-            v.1.push(column.value(i).to_string());
+            v.1.push((stored.value(i).to_string(), column.value(i).to_string()));
         }
     }
     Ok(by.into_iter().map(|(t, vs)| {
-        let mut vs: Vec<(i64, Vec<String>)> = vs.into_values().collect();
+        let mut vs: Vec<(i64, Vec<(String, String)>)> = vs.into_values().collect();
         vs.sort_by_key(|v| v.0);
         (t, vs)
     }).collect())

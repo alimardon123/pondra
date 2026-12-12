@@ -6770,6 +6770,87 @@ mod tests {
         .await
     }
 
+    /// A column keeps its kept history through a rename, and one dropped and added again starts anew (audit M2, 12-12):
+    /// `pondra.table_metrics` shows a kept version's column by its name now, and `pondra.anomalies` says renamed, not added.
+    /// A `pondra$monitors` made before its rows named columns by stored name gets the column (L1).
+    #[test]
+    fn kept_history_follows_a_column_by_its_stored_name() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(kept_history_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn kept_history_steps() {
+        use datafusion::arrow::array::{Array, RecordBatch};
+        use datafusion::arrow::util::display::array_value_to_string;
+        fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { Box::pin(crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let read = |sql: &'static str| {
+                let (lake, scope) = (lake.clone(), node.scope.clone());
+                Box::pin(async move {
+                    let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
+                    let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
+                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        None => None,
+                    };
+                    if let Some(k) = &kept {
+                        ctx.register_table("kept", k.clone()).unwrap();
+                    }
+                    ctx.register_table("table_metrics", Box::pin(crate::table_metrics::table(&lake, kept.clone(), &scope)).await.unwrap()).unwrap();
+                    ctx.register_table("anomalies", Box::pin(crate::anomalies::table(&lake, kept, &scope)).await.unwrap()).unwrap();
+                    rows_of(&ctx.sql(sql).await.unwrap().collect().await.unwrap())
+                })
+            };
+            let findings = "SELECT table_name, column_name, kind, observed FROM anomalies ORDER BY table_name, column_name";
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            // (a pondra$monitors made before its rows named columns by stored name: the sweep gives it the column it lacks)
+            let old: Vec<(String, String)> = crate::monitors::columns().into_iter().filter(|(c, _)| c != "stored").collect();
+            let mut old_meta = crate::store::TableMeta::with_columns(old);
+            (old_meta.ttl, old_meta.tiered) = (Some(("at".into(), 90 * 86400)), lake.visible());
+            lake.cat.commit(vec![(crate::store::table_key(crate::monitors::TABLE), crate::store::json(&old_meta))], &[]).await.unwrap();
+            run("CREATE TABLE t (x BIGINT, y TEXT)").await;
+            run("INSERT INTO t VALUES (1, 'a'), (5, NULL)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            (crate::monitors::KIND.run)(app.clone()).await.unwrap();
+            let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
+            assert!(meta.live().any(|(_, name, _)| name == "stored"), "a monitors table from before stored names has them now");
+            // (a rename is a version; the sweep keeps it; the record then tells only its newest, as `monitors_steps` trims it)
+            run("ALTER TABLE t RENAME COLUMN y TO w").await;
+            (crate::monitors::KIND.run)(app.clone()).await.unwrap();
+            let key = crate::store::table_key("t");
+            let mut meta = (*lake.cat.meta(&key).await.unwrap().unwrap()).clone();
+            let newest = *meta.moments.last().unwrap();
+            meta.moments.retain(|m| *m == newest);
+            lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();
+            let shown = "SELECT column_name, version = (SELECT max(version) FROM table_metrics) FROM table_metrics ORDER BY version, column_name NULLS FIRST";
+            assert_eq!(read(shown).await, ["- false", "w false", "x false", "- true", "w true", "x true"], "the kept version's y is w by its name now");
+            assert_eq!(read(findings).await, ["t w schema renamed"], "renamed, not added");
+            // (dropped and added again under the same name: a new stored name, so the old x's history is not its)
+            run("ALTER TABLE t DROP COLUMN x").await;
+            run("ALTER TABLE t ADD COLUMN x BIGINT").await;
+            (crate::monitors::KIND.run)(app.clone()).await.unwrap();
+            let found = read(findings).await;
+            assert!(found.contains(&"t x schema added".to_string()) && found.contains(&"t x schema dropped".to_string()), "{found:?}");
+            assert_eq!(read("SELECT count(*) FROM table_metrics WHERE column_name = 'x' AND min IS NOT NULL").await, ["0"], "the new x shows no kept values of the old one");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// `pondra.health` (step 12) gives a table's facts a row each, as the tables that hold them show them: the table, its
     /// newest write, each check with the rows that broke it, a column's tag; each broken check's next query runs and finds
     /// the rows it names. A user who may not read the table sees none of its rows.
