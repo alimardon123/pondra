@@ -36,8 +36,9 @@ tokio::task_local! {
     /// parsed once. The next statement lists again: a file changed under its name is read as it is now, never by an
     /// old size.
     static LISTED: std::cell::RefCell<Statement>;
-    /// An own table's folder, lake-relative (`data/<folder>/`), while `table_formats::current` reads its metadata (I9b). The lake's
-    /// own files under it need no secret of the caller's (the session checks its SELECT). Only that path sets it: `iceberg_scan('<lake>/data/t/')`
+    /// An own table's folder, lake-relative (`data/<folder>/`), while `table_formats::current` reads its metadata (I9b), and while its
+    /// writer puts its files (I9d, `write_outside::Way::kept`, never around a query it plans). The lake's own files under it need no
+    /// secret of the caller's (the session checks its SELECT). Only those paths set it: `iceberg_scan('<lake>/data/t/')`
     /// is checked as any URL is.
     static KEPT_FOLDER: String;
 }
@@ -61,6 +62,10 @@ pub(crate) fn in_kept_folder<F: std::future::Future>(folder: String, f: F) -> im
 
 /// Is `u` a file under the folder `KEPT_FOLDER` names (while an own table's metadata is read)? False when none is set.
 fn kept_file(lake: &Lake, u: &str) -> bool { KEPT_FOLDER.try_with(|d| lake.inside(u).is_some_and(|p| p.starts_with(d.as_str()))).unwrap_or(false) }
+
+/// `u`'s path in the lake when it is under the folder `KEPT_FOLDER` names: an own table's file, written by the lake's own client
+/// while it is written (I9d, `write_outside::put_new`). None when no folder is set, or `u` is outside it.
+pub(crate) fn kept_path(lake: &Lake, u: &str) -> Option<String> { KEPT_FOLDER.try_with(|d| lake.inside(u).filter(|p| p.starts_with(d.as_str()))).ok().flatten() }
 
 /// Run `f`, a statement sent to the lake at `url` (`ROOT`): `audit::statement` runs every door's so.
 pub async fn rooted<F: std::future::Future>(url: &str, f: F) -> F::Output {

@@ -1283,7 +1283,6 @@ async fn kept_format(c: &ast::CreateTable, d: &crate::rules::create::Declared, f
 async fn kept_refused(c: &ast::CreateTable, d: &crate::rules::create::Declared, format: &str, target: &Lake) -> Result<()> {
     let opt = |k: &str| d.options.get(k).is_some_and(|v| !v.trim().is_empty());
     let why = [
-        (c.query.is_some(), "CREATE TABLE … AS isn't taken on it yet (I9d): CREATE it, then INSERT … SELECT"),
         (c.or_replace, "CREATE OR REPLACE isn't taken on it yet"),
         (crate::txn::open(), "it isn't made in a transaction yet: CREATE it outside BEGIN … COMMIT"),
         (!d.key.is_empty(), "a PRIMARY KEY, and the upserts it keeps, isn't taken on it yet"),
@@ -2729,6 +2728,35 @@ pub(crate) async fn holds(lake: &Lake, c: u64, cap: std::time::Duration) -> bool
     }
 }
 
+/// An own table's INSERT or TRUNCATE (`own_target`): the table, its format, the INSERT's column list and its query (None: no
+/// rows, a TRUNCATE).
+struct OwnWrite {
+    table: String,
+    format: String,
+    names: Option<Vec<String>>,
+    query: Option<String>,
+}
+
+/// An INSERT into a table this lake keeps in another format (I9d: `CREATE TABLE … USING iceberg`), or its TRUNCATE: a DELETE with
+/// no WHERE, which a one-table TRUNCATE is parsed to (`Stmt::Delete(t, None)`). None for any other statement or table: an UPDATE,
+/// a DELETE with a WHERE and a MERGE of an own table go on to `TableMeta::rules`' refusal.
+async fn own_target(app: &crate::app::App, stmt: &Stmt) -> Result<Option<OwnWrite>> {
+    let (t, names, query) = match stmt {
+        Stmt::Insert(t, q) => (t, None, Some(q)),
+        Stmt::InsertInto(t, names, q) => (t, Some(names), Some(q)),
+        Stmt::Delete(t, None) => (t, None, None),
+        _ => return Ok(None),
+    };
+    let Ok((None, table)) = crate::ddl::resolve(&app.lake, t).await else { return Ok(None) }; // (another lake's table: its own leader's)
+    let mut entry = app.lake.cat.meta(&table_key(&table)).await?;
+    if entry.is_none() {
+        seen_here(app).await; // (a table made through another node: this node's catalog may not hold it yet, R4)
+        entry = app.lake.cat.meta(&table_key(&table)).await?;
+    }
+    let Some(format) = entry.and_then(|m| m.kept_by().map(str::to_string)) else { return Ok(None) };
+    Ok(Some(OwnWrite { table, format, names: names.cloned(), query: query.cloned() }))
+}
+
 /// Is there a table for SQL's INSERT into `table` to write? A file, another engine's table
 /// attached, and a name this lake can't resolve answer yes: their own paths take them (or refuse
 /// them by name).
@@ -2986,6 +3014,28 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         if let Some((table, names, query)) = staging(&stmt) {
             return stage_insert(app, table, names, query, &job, files, &by.scope).await;
         }
+    }
+    // An own table's INSERT or TRUNCATE (I9d): its next snapshot, written from here, its pointer moved by the leader
+    // (`table_formats::Writer::own`). What it doesn't take yet is refused in `TableMeta::kept_elsewhere`'s words.
+    if let Some(o) = own_target(app, &stmt).await? {
+        use crate::rights::Privilege;
+        let filtered = match o.query.is_some() {
+            true => by.scope.rows(&Privilege::Insert, &o.table).is_some(),
+            false => [Privilege::Delete, Privilege::Select].iter().any(|p| by.scope.rows(p, &o.table).is_some()),
+        };
+        let refused = if inbox {
+            Some("a write to it needs the lake's leader, which is alive but doesn't answer from here")
+        } else if crate::returning::asked() {
+            Some("RETURNING isn't taken on it yet")
+        } else if filtered {
+            Some("a grant that filters the rows this user may write isn't checked on it yet")
+        } else {
+            None
+        };
+        if let Some(what) = refused {
+            return Err(TableMeta::kept_elsewhere(&o.table, &o.format, what));
+        }
+        return (crate::table_formats::writer()?.own)(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope).await;
     }
     let stmt = match stmt {
         Stmt::InsertInto(t, names, query) => match crate::ext::outside_target(&app.lake, &t).await? {
