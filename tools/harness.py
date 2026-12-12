@@ -9587,6 +9587,13 @@ def temps():
         and next(r["_row_id"] for r in got if r["id"] == 1) == before[1]
     run("CREATE TEMP TABLE top AS SELECT who, sum(amount) AS total FROM orders GROUP BY who")
     run("CREATE TEMP VIEW mine AS SELECT o.* FROM orders o JOIN picked USING (id)")
+    try:  # (a name given twice: refused as CREATE VIEW refuses it, 42701)
+        run("CREATE TEMP VIEW twice AS SELECT * FROM (SELECT 1 AS x) a CROSS JOIN (SELECT 2 AS x) b")
+        twice = None
+    except Exception as e:
+        twice = (getattr(e, "sqlstate", None), str(e))
+    checks["CREATE TEMP VIEW refuses a name given twice (42701, as CREATE VIEW does)"] = \
+        twice is not None and twice[0] == "42701" and 'column "x" specified more than once' in twice[1]
     joined = rows("SELECT count(*) AS n FROM mine")
     spread = [call(A.port, "POST", f"/sql?spread={s}", b"SELECT count(*) AS n, sum(o.amount) AS s FROM orders o JOIN picked USING (id)", headers={"x-pondra-session": db.session}) for s in (0, 1)]
     checks["TEMP VIEW, CTAS; a query spread over three nodes reading one runs on its node, with the same answer"] = \
