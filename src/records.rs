@@ -25,10 +25,12 @@ pub struct Prefix {
 pub const LAKE_KEYS: &str = "z/auth";
 
 /// The node's own records, which its writer appends (`history::writer`) and no remembered answer reads: the statements'
-/// history and the audit log (`history::TABLE`, `audit::TABLE`, whose they are). The catalog reads their names: a commit
+/// history and the audit log (`history::TABLE`, `audit::TABLE`, whose they are), and the monitors' sweep's rows. The catalog reads their names: a commit
 /// only to them is quiet (`store::quiet`).
 pub const HISTORY: &str = "pondra$history";
 pub const AUDIT: &str = "pondra$audit";
+/// The monitors' sweep's (`monitors::TABLE`): each hour, each changed table's newest version, as `pondra.table_metrics` tells it.
+pub const MONITORS: &str = "pondra$monitors";
 
 /// Where an installed extension's records go: `ex/<extension>/…`.
 pub const EXTENSIONS: &str = "ex/";

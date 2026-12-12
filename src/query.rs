@@ -705,6 +705,16 @@ impl datafusion::optimizer::OptimizerRule for KeepGuarded {
     fn apply_order(&self) -> Option<datafusion::optimizer::optimizer::ApplyOrder> { self.0.apply_order() }
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: datafusion::logical_expr::LogicalPlan, config: &dyn datafusion::optimizer::OptimizerConfig) -> datafusion::error::Result<datafusion::common::tree_node::Transformed<datafusion::logical_expr::LogicalPlan>> {
+        // (`eliminate_join` rewrites a join and nothing else, the rest of its walk only rebuilds each step as it was: a plan
+        // with no join, its subqueries' plans none either, is its own answer: the rule's walk was about 13k instructions a
+        // pass on such a plan, its look a fraction of that, step 8)
+        if self.0.name() == "eliminate_join" && !crate::optimize::any_step(&plan, &mut |p| matches!(p, datafusion::logical_expr::LogicalPlan::Join(_))) {
+            // (where the checks are on, the rule runs anyway and must change nothing: every plan a test makes proves the look)
+            if crate::env::front_checked() && self.0.rewrite(plan.clone(), config).is_ok_and(|t| t.transformed || t.data != plan) {
+                return datafusion::common::plan_err!("eliminate_join changed a plan with no join: {}", plan.display_indent());
+            }
+            return Ok(datafusion::common::tree_node::Transformed::no(plan));
+        }
         match empties(self.0.name(), &plan) && reads_guarded(&plan) {
             true => Ok(datafusion::common::tree_node::Transformed::no(plan)),
             false => self.0.rewrite(plan, config),
@@ -1458,26 +1468,34 @@ pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext
 pub const LIGHT_ROWS: usize = 100_000;
 pub const LIGHT_BYTES: usize = 8 << 20;
 
-/// The functions whose answer grows with an argument's value, not with the rows or bytes they read (`repeat('x', n)`,
-/// `range(n)`, a width in Spark's format text, `format_string('%100000000s', s)`): a plan that calls one is never light,
-/// as its scans' counts don't bound how long a poll builds its value.
-const GROWS: &[&str] = &["repeat", "space", "lpad", "rpad", "array_repeat", "array_resize", "range", "generate_series", "sequence", "format_string", "printf"];
+/// The functions whose work their scans' counts don't bound: an answer that grows with an argument's value (`repeat('x',
+/// n)`, `range(n)`, a pad's width, Spark's `sequence`, a width in Spark's format text: `format_string('%100000000s', s)`;
+/// `duck_lists::fits` holds what one builds to 1 GB, still seconds of a poll), or work that grows with the product of
+/// two texts' lengths (`levenshtein`, Spark's too, `damerau_levenshtein` and the Jaro measures): a plan that calls one is
+/// never light. By the names its plan holds: a function's own, never an alias (`printf` is `format_string`), and
+/// Spark's own where DataFusion has the name (`spark_lpad`).
+const UNBOUNDED: &[&str] = &[
+    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string",
+    "levenshtein", "damerau_levenshtein", "jaro_similarity", "jaro_winkler_similarity",
+];
 
 /// Is `plan` light: is each poll of its run short, so that its partitions may run on the node's own runtime, where they
 /// start at once, rather than wake a thread of the queries' runtime (`spawns::off_node`, which keeps the node's own work
 /// from waiting behind a poll of seconds: a big join's build)? Its scans' rows and bytes are known (exact: not a file's
 /// bytes, which are its compressed ones) and `LIGHT_ROWS` and `LIGHT_BYTES` at most in all, and it has nothing whose work
-/// they don't bound: a join, a recursive query, rows a table function makes
-/// (`range`, `generate_series`) or an unnest, a function of the lake's own (Python's or a Flight server's, which run apart,
-/// `AsyncFuncExec`; an extension's, `OwnCode`), or one whose answer grows with an argument (`GROWS`). A function made in
-/// SQL is SQL in the query by now (`expander`).
+/// they don't bound: a join, a recursive query, rows a table function makes (`range`, `generate_series`) or an unnest, a
+/// window (each row's answer is its frame's, worked out again or copied for each row: `array_agg(v) OVER ()` gives each
+/// of n rows all n values, `first_value(t) OVER (ORDER BY k)` one long text each, a median over a running frame selects
+/// from its frame again for each row), a function of the lake's own (Python's or a Flight server's, which run apart,
+/// `AsyncFuncExec`; an extension's, `OwnCode`), or one of `UNBOUNDED`. A function made in SQL is SQL in the query by now
+/// (`expander`).
 pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     use datafusion::common::stats::Precision;
     let own = crate::registry::get().find::<OwnCode>();
     fn walk(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>, read: &mut (usize, usize)) -> bool {
         let name = p.name();
         let apart = p.downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>().is_some();
-        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec") || apart || unbounded(p, own) {
+        if name.contains("Join") || matches!(name, "RecursiveQueryExec" | "WorkTableExec" | "UnnestExec" | "LazyMemoryExec" | "WindowAggExec" | "BoundedWindowAggExec") || apart || unbounded(p, own) {
             return false;
         }
         let children = p.children();
@@ -1496,12 +1514,11 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
     walk(plan, own, &mut (0, 0))
 }
 
-/// Does `p` call a function whose work its scans' counts don't bound: one of `GROWS`, or one of the lake's own code
-/// (`own`'s: in its expressions, as one of its aggregates or as a window function)? Its expressions are walked once, for
-/// both.
+/// Does `p` call a function whose work its scans' counts don't bound: one of `UNBOUNDED`, or one of the lake's own code
+/// (`own`'s: in its expressions, or as one of its aggregates)? Its expressions are walked once, for both.
 fn unbounded(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>) -> bool {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    let scalar = |f: &datafusion::logical_expr::ScalarUDF| GROWS.contains(&f.name()) || own.is_some_and(|own| own.scalar.iter().any(|is| is(f)));
+    let scalar = |f: &datafusion::logical_expr::ScalarUDF| UNBOUNDED.contains(&f.name()) || own.is_some_and(|own| own.scalar.iter().any(|is| is(f)));
     let mut found = false;
     let _ = p.apply_expressions(&mut |e| {
         e.apply(|e| {
@@ -1530,19 +1547,11 @@ impl OwnCode {
         self.aggregate.push(aggregate);
     }
 
-    /// Does `p` call an aggregate one, as one of its aggregates or as a window function (an aggregate over a window)? (A
-    /// scalar one: `unbounded`'s walk of its expressions.)
+    /// Does `p` aggregate with an aggregate one? (A scalar one: `unbounded`'s walk of its expressions; over a window: a
+    /// window is never light, `light`.)
     fn aggregates(&self, p: &Arc<dyn ExecutionPlan>) -> bool {
-        use datafusion::physical_expr::window::{PlainAggregateWindowExpr, SlidingAggregateWindowExpr};
-        use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
-        let aggregate = |f: &datafusion::physical_expr::aggregate::AggregateFunctionExpr| self.aggregate.iter().any(|is| is(f.fun()));
-        let windows = p.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr()).or_else(|| p.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
-        fn over(w: &Arc<dyn datafusion::physical_expr::window::WindowExpr>) -> Option<&datafusion::physical_expr::aggregate::AggregateFunctionExpr> {
-            let w = w.as_any();
-            w.downcast_ref::<PlainAggregateWindowExpr>().map(|a| a.get_aggregate_expr()).or_else(|| w.downcast_ref::<SlidingAggregateWindowExpr>().map(|a| a.get_aggregate_expr()))
-        }
-        p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| aggregate(&**f)))
-            || windows.is_some_and(|w| w.iter().filter_map(over).any(aggregate))
+        let aggregates = p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().map_or(&[][..], |a| a.aggr_expr());
+        aggregates.iter().any(|f| self.aggregate.iter().any(|is| is(f.fun())))
     }
 }
 
@@ -2110,7 +2119,6 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
 /// purge, a file commit since) is read through its past (`past::in_snapshot`), as a REPEATABLE READ snapshot reads it,
 /// and one that can't be read so (made since, its past let go, keyed with none kept: `past::as_of`) refuses it (40001).
 /// J8 piece 2's steps read a GROUP BY's joined tables so, at a run's last commit and at its own (F1).
-#[cfg_attr(not(test), allow(dead_code))] // (its first caller outside the tests is J8 piece 2's join steps, P5)
 pub async fn session_as_of(lake: &Lake, sql: &str, at: u64, scope: &crate::rights::Scope) -> Result<SessionContext> {
     session_reading(lake, sql, None, "", Some(at), Some(at), false, scope).await
 }
@@ -2528,7 +2536,12 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             }
         }
         if crate::table_metrics::mentioned(&text) {
-            system.register_table("table_metrics".into(), Box::pin(crate::table_metrics::table(lake, scope)).await?)?; // (each table's versions as its files tell them)
+            let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await? {
+                Some(meta) => Some(named(&ctx, table_view(lake, &ctx, crate::monitors::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?),
+                None => None,
+            };
+            // (each table's versions as its files tell them, and the older ones the monitors' sweep kept)
+            system.register_table("table_metrics".into(), Box::pin(crate::table_metrics::table(lake, kept, scope)).await?)?;
         }
         if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
@@ -2983,7 +2996,7 @@ mod tests {
     /// A light plan's partitions run on the runtime its query runs on, where they start at once, and so do the tasks they
     /// spawn; a plan that may hold a thread long (a join, scans over `LIGHT_ROWS` rows or `LIGHT_BYTES`) has its partitions
     /// on the queries' runtime (`spawns::off_node`), as has every task outside a run. Heavy whatever its rows: a recursive query, rows a
-    /// table function makes, an unnest, a function that runs apart (Python's, a Flight server's).
+    /// table function makes, an unnest, a window, a function that runs apart (Python's, a Flight server's), one of `UNBOUNDED`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_light_plans_partitions_run_where_its_query_runs() -> anyhow::Result<()> {
         use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
@@ -3050,6 +3063,10 @@ mod tests {
             "SELECT apart(v) FROM t",
             "SELECT length(repeat('x', v)) FROM t",
             "SELECT cardinality(range(v)) FROM t",
+            "SELECT levenshtein(CAST(v AS TEXT), 'x') FROM t",
+            "SELECT max(v) OVER (ORDER BY v) FROM t",
+            // (a whole partition's one value goes to each of its rows: over 100k rows, 10^10 values in one poll)
+            "SELECT cardinality(array_agg(v) OVER ()) FROM t",
         ] {
             assert!(!super::light(&plan(sql).await?), "{sql}");
         }
@@ -3063,9 +3080,9 @@ mod tests {
         Ok(())
     }
 
-    /// `OwnCode`: a function of its own is found where the plan aggregates with it and where it runs over a window.
+    /// `OwnCode`: an aggregate of its own is found where the plan aggregates with it.
     #[tokio::test]
-    async fn own_code_is_found_in_aggregates_and_windows() -> anyhow::Result<()> {
+    async fn own_code_is_found_in_aggregates() -> anyhow::Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::arrow::record_batch::RecordBatch;
@@ -3079,10 +3096,7 @@ mod tests {
         let own = super::OwnCode { scalar: vec![], aggregate: vec![|f| f.name() == "sum"] };
         for (sql, called) in [
             ("SELECT sum(v) FROM t", true),
-            ("SELECT sum(v) OVER () FROM t", true),
-            ("SELECT sum(v) OVER (ORDER BY v) FROM t", true),
-            ("SELECT sum(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", true),
-            ("SELECT max(v) OVER (ORDER BY v) FROM t", false),
+            ("SELECT v % 2, sum(v) FROM t GROUP BY v % 2", true),
             ("SELECT max(v) FROM t", false),
         ] {
             let plan = ctx.sql(sql).await?.create_physical_plan().await?;
@@ -3094,6 +3108,17 @@ mod tests {
             assert_eq!(found, called, "{sql}");
         }
         Ok(())
+    }
+
+    /// `UNBOUNDED` holds the names plans hold: each is the own name of one of the engine's functions, never an alias,
+    /// which a plan never shows.
+    #[cfg(feature = "spark")] // (`format_string`, `spark_*`)
+    #[test]
+    fn the_unbounded_are_functions_own_names() {
+        let state = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default())).state();
+        for name in super::UNBOUNDED {
+            assert!(state.scalar_functions().get(*name).is_some_and(|f| f.name() == *name), "{name}");
+        }
     }
 
     /// `sql`'s answer as a door is handed it (`Pieces`, `arm`, `collect_or_send`): its statement, running, and the answer.

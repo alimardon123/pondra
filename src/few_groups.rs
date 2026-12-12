@@ -614,6 +614,13 @@ impl Default for FewGroups {
     }
 }
 
+/// It changes a partial aggregate `FewGroupsExec::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
+impl crate::optimize::PhysicalLooks for FewGroups {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| !(p.as_ref() as &dyn Any).is::<FewGroupsExec>() && FewGroupsExec::of(Arc::clone(p), self.most).map_or(true, |f| f.is_some()))
+    }
+}
+
 impl PhysicalOptimizerRule for FewGroups {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|p| {

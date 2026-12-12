@@ -1103,6 +1103,9 @@ struct HotSource {
     shown: Arc<Vec<Arc<dyn PhysicalExpr>>>,
     /// Whether the batches hold a column in about its order (`in_order`), by name, once worked out: the copies share it.
     ordered: Arc<Mutex<HashMap<String, bool>>>,
+    /// The rows each partition gave as it ran, past the batches it skipped (`output_rows`, as a file's scan counts them):
+    /// EXPLAIN ANALYZE shows them, and a view's run adds them up under PONDRA_TRACE_RERUN (`rerun::scans_read`).
+    ran: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
 }
 
 impl HotSource {
@@ -1124,6 +1127,7 @@ impl HotSource {
             metrics,
             shown: Default::default(),
             ordered: Default::default(),
+            ran: Default::default(),
         }
     }
 
@@ -1251,6 +1255,7 @@ impl DataSource for HotSource {
             _ => None,
         };
         let (mut left, mut at) = (self.fetch, 0); // (the rows a fetch has left, and the next batch of the list)
+        let output = datafusion::physical_plan::metrics::MetricBuilder::new(&self.ran).output_rows(partition);
         let batches = std::iter::from_fn(move || loop {
             if left == Some(0) {
                 return None;
@@ -1271,6 +1276,7 @@ impl DataSource for HotSource {
                 _ => batch,
             };
             left = left.map(|n| n.saturating_sub(rows));
+            output.add(batch.num_rows());
             return Some(Ok(batch));
         });
         let stream = datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.projected_schema.clone(), futures::stream::iter(batches));
@@ -1329,6 +1335,7 @@ impl DataSource for HotSource {
         }
         Ok(slot.get_or_init(|| Arc::new(s)).clone())
     }
+    fn metrics(&self) -> datafusion::physical_plan::metrics::ExecutionPlanMetricsSet { self.ran.clone() }
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn DataSource>> { Some(Arc::new(HotSource { fetch: limit, ..self.clone() })) }
     fn fetch(&self) -> Option<usize> { self.fetch }
     fn try_swapping_with_projection(&self, projection: &datafusion::physical_expr::projection::ProjectionExprs) -> datafusion::error::Result<Option<Arc<dyn DataSource>>> {
@@ -2058,6 +2065,8 @@ mod tests {
         assert_eq!(rows(filtered, 1), [12, 13, 14, 15]); // (4..8 is skipped; 12..16 is kept whole, as no filter above it runs here)
         assert!(matches!(filtered.pruning.get(), Some(Some(_)))); // (built by the first partition read, and the second shares it)
         assert_eq!(metrics.hot_skipped.load(std::sync::atomic::Ordering::Relaxed), 3, "the three batches skipped, counted on the source's node");
+        let given = filtered.metrics().clone_inner().output_rows();
+        assert_eq!(given, Some(4), "the rows its partitions gave, past the skipped batches (`output_rows`, as EXPLAIN ANALYZE shows it)");
     }
 
     /// A join's keys skip the batches of a hot column held in their order, as Parquet's row groups do: the source shows

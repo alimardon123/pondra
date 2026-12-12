@@ -51,8 +51,9 @@ pub struct Metrics {
     failed: [AtomicU64; JOBS.len()],
 }
 
-/// The background loops a node counts the failures of: tiering, publishing, window emission, streaming tasks, checkpoints.
-const JOBS: [&str; 5] = ["tiering", "publish", "emission", "tasks", "checkpoint"];
+/// The background loops a node counts the failures of: tiering, publishing, window emission, streaming tasks, checkpoints,
+/// the monitors' sweep.
+const JOBS: [&str; 6] = ["tiering", "publish", "emission", "tasks", "checkpoint", "monitors"];
 
 impl Metrics {
     pub fn job_failed(&self, job: &str) {
