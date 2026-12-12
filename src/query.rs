@@ -60,13 +60,14 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
 }
 
 /// `tail_of`'s rows a segment at a time, and the newest segment the scan saw, of any table: the
-/// view held every segment up to it (commits number them in order).
+/// view held every segment up to it (commits number them in order), and of those it skipped none
+/// names the table (`Catalog::segments_naming`).
 async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
     let meta = lake.cat.meta(&table_key(table)).await?;
     let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
     let (mut segs, mut seen) = (vec![], after);
-    for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
+    for (key, seg) in lake.cat.segments_naming(table, after, &end).await? {
         let n = key[2..].parse::<u64>()?;
         seen = seen.max(n);
         if seg.parts.contains_key(table) || (filed && seg.files.contains_key(table)) {
