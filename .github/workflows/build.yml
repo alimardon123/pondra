@@ -225,7 +225,7 @@ jobs:
           if [ "$FULL" = true ] && [ "$release" = false ]; then echo "macOS Intel is built on a version commit (the one a release tags) or a run started by hand." >> "$GITHUB_STEP_SUMMARY"; fi
           code=false; unit=false; harness=false; docs=false; site=false; deploy=false; full=false
           if has "$bin|$pkg|$self"; then code=true; fi
-          if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
+          if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|^tools/scans(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
           # (a check, or what one starts: tools/bench/, tools/cloud/, tools/soak.py and tools/train*.py are the benches', the
           # soak's and the merge train's own: train.yml tests the train's)
           if [ "$code" = true ] || [ "$files" = ALL ] || grep -qE '^tools/[^/]+$' <<< "$(grep -vxE 'tools/(soak|train|train_test)\.py' <<< "$files")"; then harness=true; fi
