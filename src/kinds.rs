@@ -30,7 +30,7 @@ pub struct Kind {
     pub also: &'static [&'static str],
     /// How an extension's kind is shown: the statement that makes one again, from its name and the definition the
     /// catalog keeps for it as JSON under its prefix. Such a kind is listed, shown, described and granted with no edit
-    /// outside its extension (redesign.md §6). None: one of the core's, listed by its family's lister in `FAMILIES`.
+    /// outside its extension (redesign.md §6). None: one of the core's, listed by the lister its extension registers in `Listers`.
     pub shown: Option<fn(&str, &Value) -> String>,
 }
 
