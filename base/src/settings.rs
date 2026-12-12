@@ -506,7 +506,7 @@ impl Settings {
 
 /// What checks a setting of one of a lake's installed extensions as a session sets it (`SET h3.resolution = 9`, step 15-4),
 /// which the frozen registry can't hold: a lake's extensions are its own records, and one process serves several lakes.
-/// The extension host gives it (`extension::EXT_HOST`); a build without one has none, and such a name is refused as any
+/// The installed extensions give it (`extension::INSTALLED_EXTENSIONS`); a build without one has none, and such a name is refused as any
 /// name with a dot no setting has (`set.rs`).
 #[derive(Default)]
 pub struct Installed(Option<Check>);
