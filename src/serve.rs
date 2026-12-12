@@ -165,8 +165,8 @@ impl Point {
 
     /// Its key's values in key order, as its columns' types, each parameter's taken from `params` (a request's, by name: a
     /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a parameter with no value there (a session's
-    /// variable, say), one SQL reads otherwise than the same text written in its place (NULL, an expression, a list, a
-    /// number for a text key: `key_of`), or a value its column's type can't hold.
+    /// variable, say), one SQL reads otherwise than the same text written in its place (NULL, an expression but a whole-number
+    /// constant, a list, a number for a text key: `key_of`), or a value its column's type can't hold.
     pub fn key_by(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<(&str, ScalarValue)>> {
         use serde_json::Value;
         let text = |c: &str| self.meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
@@ -341,6 +341,7 @@ fn pointable(meta: &TableMeta) -> bool {
 fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<(Vec<Option<String>>, HashMap<String, String>)> {
     use datafusion::sql::sqlparser::ast::{BinaryOperator, DollarQuotedString, Expr, Value};
     let text = |c: &str| meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
+    let whole = |c: &str| meta.columns().any(|(n, t)| n == c && matches!(t, "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"));
     let (mut eqs, mut params) = (vec![], HashMap::new());
     let mut stack = vec![filter];
     while let Some(e) = stack.pop() {
@@ -360,6 +361,9 @@ fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> O
                     Value::Boolean(b) => eqs.push((c.value.clone(), Some(b.to_string()))),
                     _ => return None, // (NULL, X'…', b'…', U&'…' and the like: SQL answers them)
                 },
+                // (a whole-number constant for an integer key, `id = 7 * 12345` or `id = -5`: its value; a value its column's
+                // type can't hold is SQL's, `Point::key_by`)
+                (Expr::Identifier(c), e) if whole(&c.value) => eqs.push((c.value.clone(), Some(folded(e)?.to_string()))),
                 _ => return None,
             },
             _ => return None,
@@ -375,6 +379,30 @@ fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> O
     // (a uuid key written another way Postgres takes, `'A0EE…'`, is looked up as the column holds it)
     let key = meta.key.iter().map(|k| eqs.iter().find(|(c, _)| c == k).and_then(|(_, v)| v.clone()).map(|v| spelled(meta, k, v))).collect();
     Some((key, params))
+}
+
+/// The whole number a constant `e` comes to: whole-number literals with unary `-` and `+`, `+`, `-` and `*`, in parentheses or
+/// not, as SQL works them out. None for anything else (a division, a column, a parameter) or past an i64: SQL answers those.
+fn folded(e: &datafusion::sql::sqlparser::ast::Expr) -> Option<i64> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator as B, Expr, UnaryOperator as U, Value};
+    match e {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, false) => n.parse().ok(),
+            _ => None,
+        },
+        Expr::Nested(e) | Expr::UnaryOp { op: U::Plus, expr: e } => folded(e),
+        Expr::UnaryOp { op: U::Minus, expr } => folded(expr)?.checked_neg(),
+        Expr::BinaryOp { left, op, right } => {
+            let (l, r) = (folded(left)?, folded(right)?);
+            match op {
+                B::Plus => l.checked_add(r),
+                B::Minus => l.checked_sub(r),
+                B::Multiply => l.checked_mul(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// A key column's value as the column holds it: a uuid written another way Postgres takes (`'A0EE…'`), as its own.
@@ -1497,7 +1525,15 @@ mod tests {
         assert_eq!(key("a = 1 AND b = 'x'"), k("1", "x"));
         assert_eq!(key("b = 'O''Brien' AND a = 2"), k("2", "O'Brien"), "in key order, a string as its value");
         assert_eq!(key("(a = 1) AND b = 'x'"), None, "the shapes a lookup takes, no others");
-        for other in ["a = 1", "a = 1 AND b = 'x' AND v = 3", "a = 1 AND a = 2", "a = 1 OR b = 'x'", "a > 1 AND b = 'x'", "a = NULL AND b = 'x'", "a = $1 AND b = 'x'", "a = 1 AND b = 'x' x", "a = -1 AND b = 'x'", ""] {
+        for other in ["a = 1", "a = 1 AND b = 'x' AND v = 3", "a = 1 AND a = 2", "a = 1 OR b = 'x'", "a > 1 AND b = 'x'", "a = NULL AND b = 'x'", "a = $1 AND b = 'x'", "a = 1 AND b = 'x' x", ""] {
+            assert_eq!(key(other), None, "{other}");
+        }
+        // (a whole-number constant for an integer key is its value, as SQL works it out; any other expression is SQL's)
+        for (folds, to) in [("a = 7 * 12345 AND b = 'x'", "86415"), ("a = -5 AND b = 'x'", "-5"), ("a = (1 + 2) * -(3 - 1) AND b = 'x'", "-6"), ("a = +4 AND b = 'x'", "4")] {
+            assert_eq!(key(folds), k(to, "x"), "{folds}");
+        }
+        for other in ["a = 7 / 2 AND b = 'x'", "a = 7 % 2 AND b = 'x'", "a = 9223372036854775807 + 1 AND b = 'x'", "a = -(-9223372036854775807 - 1) AND b = 'x'",
+                      "a = v + 1 AND b = 'x'", "a = $1 + 1 AND b = 'x'", "a = 1.5 * 2 AND b = 'x'", "a = 1 AND b = 1 + 2", "a = 1 AND b = 'x' || 'y'"] {
             assert_eq!(key(other), None, "{other}");
         }
         // (a string written any way Postgres takes is its value; a form not taken here is SQL's to answer)
