@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.anomalies, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -403,6 +403,37 @@ of shows none.
 ```sql
 SELECT version, at, change, rows FROM pondra.table_metrics
 WHERE table_name = 'events' AND column_name IS NULL ORDER BY version;  -- how the table grew
+```
+
+## What looks unusual
+
+`pondra.anomalies` says what looks unusual about each table now, from its versions in `pondra.table_metrics`,
+with nothing to set up. A table's usual is the same hour of the week in the weeks before (three at least);
+before three weeks, the same hour of the day in the days before (seven at least). With less history it says
+nothing. Each row is one finding:
+
+| `kind` | When |
+|---|---|
+| `volume` | the rows the last whole hour added are outside the usual band: the median of the same hour before, give or take three spreads (the median absolute deviation, scaled as a standard deviation) |
+| `freshness` | no write for two hours or more, where in nine of ten weeks (or days) before the table was written in the same stretch of time |
+| `out_of_range` | a number's or a moment's least or greatest value is past its range in the versions a day old and older by more than half that range (a week of them at least), so a key that grows doesn't count |
+| `nulls` | a column holds a NULL, where it held none in a week of versions before |
+| `schema` | a column was added or dropped in the last day, or since the last version the monitors kept |
+
+| Column | Meaning |
+|---|---|
+| `table_name`, `column_name` | the table, as `pondra.tables` lists it, and the column (null for the table's own) |
+| `kind` | one of the five above |
+| `at` | the moment it is about: the hour for `volume`, the last write for `freshness`, the version otherwise |
+| `observed`, `expected` | what was seen, and the usual band or range |
+| `what` | the finding in a sentence, with how many weeks or days it compared |
+| `samples` | how many weeks, days or versions the usual came from |
+
+Nothing is sent: an alert on `pondra.anomalies` sends what you want sent. You see the tables and columns
+`pondra.table_metrics` shows you.
+
+```sql
+SELECT table_name, kind, what FROM pondra.anomalies ORDER BY at DESC;  -- what looks unusual now
 ```
 
 ## Parts and finding things

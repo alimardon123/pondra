@@ -469,9 +469,19 @@ fn set(session: &str, variable: &str, value: String) -> Result<()> {
     // (`mysql`, until step 8's PR 9) is Pondra's SQL read so)
     let value = if n == "language" {
         language_named(&value)?
-    } else if let Some(l) = (n == DIALECT).then(|| crate::languages::get().named(&value)).flatten() {
-        n = "language".into();
-        l.name.to_string()
+    } else if n == DIALECT {
+        match crate::languages::get().named(&value) {
+            Some(l) => {
+                n = "language".into();
+                l.name.to_string()
+            }
+            // (Spark SQL's dialect in a lean build: refused by name, not kept as a dialect of Pondra's SQL, which would read
+            // `7 / 2` as 3 where Spark SQL reads 3.5: 12-11 audit H1)
+            None => match spark_left_out(&value, cfg!(feature = "spark")) {
+                Some(refused) => return Err(refused),
+                None => value,
+            },
+        }
     } else {
         value
     };

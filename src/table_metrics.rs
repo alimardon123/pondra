@@ -86,7 +86,9 @@ impl TableProvider for Metrics {
         let mut batches = vec![record_batch(&rows).map_err(failed)?];
         if let Some(kept) = &self.kept {
             let Some(state) = state.as_any().downcast_ref::<SessionState>() else { return datafusion::common::plan_err!("pondra.table_metrics is read in a query's session") };
-            batches.extend(Box::pin(kept_rows(state, kept.clone(), &self.schema, &shown, wanted.as_ref())).await.map_err(failed)?);
+            for (b, older) in Box::pin(kept_rows(state, kept.clone(), &self.schema, &shown, wanted.as_ref())).await.map_err(failed)? {
+                batches.push(datafusion::arrow::compute::filter_record_batch(&b, &older)?); // (the ones its record tells are told)
+            }
         }
         let mem = MemTable::try_new(self.schema.clone(), vec![batches])?;
         mem.scan(state, projection, filters, limit).await
@@ -119,9 +121,26 @@ pub(crate) async fn table(lake: &Lake, kept: Option<Arc<dyn TableProvider>>, sco
     Ok(Arc::new(Metrics { lake: lake.arc(), scope: scope.clone(), schema, kept }))
 }
 
+/// Every row `pondra.table_metrics` shows `scope` (the versions each table's record tells, and the older ones the monitors'
+/// sweep kept), and beside them every kept row it may read, the ones the record tells too: `pondra.anomalies` reads the
+/// columns each kept version had.
+pub(crate) async fn read(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let (rows, shown) = Box::pin(rows(lake, scope, None)).await?;
+    let mut metrics = vec![record_batch(&rows)?];
+    let Some(kept) = kept else { return Ok((metrics, vec![])) };
+    let schema = metrics[0].schema();
+    let mut all = vec![];
+    for (b, older) in Box::pin(kept_rows(state, kept, &schema, &shown, None)).await? {
+        metrics.push(datafusion::arrow::compute::filter_record_batch(&b, &older)?);
+        all.push(b);
+    }
+    Ok((metrics, all))
+}
+
 /// The rows the monitors' sweep kept (`kept`) that `shown` lets the asker read, of the tables `wanted` names (None: every
-/// one), as `schema`'s batches. The query's own session reads them (no name registered: its catalog is the query's).
-async fn kept_rows(state: &SessionState, kept: Arc<dyn TableProvider>, schema: &SchemaRef, shown: &[Shown], wanted: Option<&HashSet<String>>) -> Result<Vec<RecordBatch>> {
+/// one), as `schema`'s batches, each with which of its rows are older than the oldest version its table's record tells
+/// (the rest are told by the record too). The query's own session reads them (no name registered: its catalog is the query's).
+async fn kept_rows(state: &SessionState, kept: Arc<dyn TableProvider>, schema: &SchemaRef, shown: &[Shown], wanted: Option<&HashSet<String>>) -> Result<Vec<(RecordBatch, BooleanArray)>> {
     let names: Vec<String> = columns().into_iter().map(|(c, _)| c).collect();
     let mut read = SessionContext::new_with_state(state.clone()).read_table(kept)?.filter(col("fact").is_null())?;
     if let Some(w) = wanted {
@@ -134,11 +153,10 @@ async fn kept_rows(state: &SessionState, kept: Arc<dyn TableProvider>, schema: &
         let b = RecordBatch::try_new(schema.clone(), columns)?;
         let (table, column) = (b.column(0).as_string::<i32>(), b.column(4).as_string::<i32>());
         let version = b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>();
-        let shown: BooleanArray = (0..b.num_rows()).map(|i| {
-            let span = spans.get(&(table.value(i), if column.is_null(i) { "" } else { column.value(i) }));
-            Some(!version.is_null(i) && span.is_some_and(|&(since, until)| version.value(i) >= since && until.is_none_or(|u| version.value(i) < u)))
-        }).collect();
-        batches.push(datafusion::arrow::compute::filter_record_batch(&b, &shown)?);
+        let span = |i: usize| spans.get(&(table.value(i), if column.is_null(i) { "" } else { column.value(i) })).filter(|&&(since, _)| !version.is_null(i) && version.value(i) >= since);
+        let shown: BooleanArray = (0..b.num_rows()).map(|i| Some(span(i).is_some())).collect();
+        let older: BooleanArray = (0..b.num_rows()).filter(|&i| span(i).is_some()).map(|i| Some(span(i).is_some_and(|&(_, until)| until.is_none_or(|u| version.value(i) < u)))).collect();
+        batches.push((datafusion::arrow::compute::filter_record_batch(&b, &shown)?, older));
     }
     Ok(batches)
 }

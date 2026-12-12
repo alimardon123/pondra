@@ -55,12 +55,12 @@ def main():
     one = lambda q, env=None: subprocess.run([BIN, "sql", "--format", "json", q], cwd=work, capture_output=True, text=True, timeout=120, env=env)
     mode = one("SELECT mode(x) AS m, list_mode([3, 3, 4]) AS l FROM (VALUES (1), (1), (2)) AS t(x)")
     checks["mode and list_mode, the most frequent value, are the core's: every build has them"] = mode.returncode == 0 and json.loads(mode.stdout) == [{"m": 1, "l": 3}]
-    spark = [one("SELECT * FROM spark_sql('SELECT 1 AS a')"), one("SELECT spark_expr('1 + 1') AS e"), one("SET language = spark; SELECT 1 AS a")]
+    spark = [one("SELECT * FROM spark_sql('SELECT 1 AS a')"), one("SELECT spark_expr('1 + 1') AS e"), one("SET language = spark; SELECT 1 AS a"), one("SET datafusion.sql_parser.dialect = 'databricks'; SELECT 1 AS a")]
     if LEAN:
         checks["the lean build refuses Spark SQL's functions and language by name, saying the standard program has it"] = \
             all(r.returncode != 0 and "this lean build leaves out" in r.stderr and "Spark SQL" in r.stderr and STANDARD in r.stderr for r in spark)
     else:
-        checks["Spark SQL's functions and its language answer"] = [json.loads(r.stdout) if r.returncode == 0 else None for r in spark] == [[{"a": 1}], [{"e": 2}], [{"a": 1}]]
+        checks["Spark SQL's functions and its language answer"] = [json.loads(r.stdout) if r.returncode == 0 else None for r in spark] == [[{"a": 1}], [{"e": 2}], [{"a": 1}], [{"a": 1}]]
     # A function of the spark set (`pmod`, a plain name) is refused by name in the lean build, and answers in the full one.
     pmod = one("SELECT pmod(-7, 3) AS p")
     if LEAN:
