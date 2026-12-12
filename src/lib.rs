@@ -220,6 +220,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod history;
 #[cfg(feature = "lake")] mod chosen; // (P1: the path each statement takes, pinned by tests/paths/choices.txt)
 #[cfg(feature = "lake")] mod ddl;
+#[cfg(feature = "lake")] mod applies; // (an apply's record, as the lake keeps it: listed, and read by a protected database)
 #[cfg(feature = "lake")] mod apply;
 #[cfg(feature = "lake")] mod defaults;
 #[cfg(feature = "lake")] mod delta;

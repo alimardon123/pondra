@@ -398,7 +398,7 @@ pub enum Ddl {
     Binding { database: String, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER DATABASE d SET (binding = …) | RESET (binding): d's default for a rename's readers (`binding_default`)
     // (the wire op keeps the old word: a node of the last release sends it to the leader)
     #[serde(rename = "deploy")]
-    Apply { claim: bool, after: u64, record: Vec<u8> }, // an apply's entry: its claim, its record, a migration done (`apply::keep`, ADR-047 §4)
+    Apply { claim: bool, after: u64, record: Vec<u8> }, // an apply's entry: its claim, its record, a migration done (`applies::keep`, ADR-047 §4)
     DropDatabase { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] purge: bool }, // a folder of databases' (`dbserver.rs`): its node stopped, its folder kept to be undropped (`undrop::LAKE_MARK`), or deleted with PURGE (ADR-030)
     AlterColumn { table: String, column: String, change: Change }, // ALTER TABLE … RENAME/DROP/ALTER COLUMN (ADR-022)
     RenameTable { name: String, to: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] stays: bool, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER TABLE | VIEW … RENAME TO (ADR-030); `stays`: its readers and grants stay on the name; `binding`: the RENAME's `WITH (binding = …)` (`readers_follow`)
@@ -816,7 +816,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::Backup(t) => crate::backup::take(lake, t).await,
         Ddl::Protect { database, on, by } => crate::protect::set(lake, &database, on, &by).await,
         Ddl::Binding { database, binding } => binding_default(lake, &database, binding).await,
-        Ddl::Apply { claim, after, record } => crate::apply::keep(lake, claim, after, &record).await,
+        Ddl::Apply { claim, after, record } => crate::applies::keep(lake, claim, after, &record).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
             database_name(&name)?;
             let dir = dir.unwrap_or_else(|| beside(&lake.url, &name));
