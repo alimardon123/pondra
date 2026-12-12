@@ -365,7 +365,7 @@ fn providers<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             return Ok(vec![]); // (an admin's to list, as users are)
         }
         let here = crate::naming::lake_name(lake);
-        Ok(crate::sso::all(lake).await?.iter().map(|(n, p)| Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
+        Ok(crate::users::providers(lake).await?.iter().map(|(n, p)| Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
     })
 }
 
@@ -823,7 +823,7 @@ async fn there(lake: &Lake, key: &str) -> Result<bool> {
         "database" => name == crate::naming::lake_name(lake) || has(crate::ddl::attachment_key(name)).await? || has(format!("o/{name}")).await?,
         "share" => has(crate::shares::share_key(name)).await?,
         "recipient" => has(crate::shares::recipient_key(name)).await?,
-        "identity provider" => has(crate::sso::key(name)).await?,
+        "identity provider" => has(crate::users::provider_key(name)).await?,
         family => match all_kinds().find(|k| k.family == family && k.shown.is_some()) {
             Some(k) => has(format!("{}{name}", k.prefix)).await?, // (an extension's kind: its definitions under its prefix)
             None => false,
