@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
-    /// answers both as duplicates, and neither answers the other.
+    /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
     #[tokio::test]
     async fn each_ddl_of_a_statement_has_its_own_mark() {
         crate::auth::as_node(async {
@@ -1022,6 +1022,10 @@ mod tests {
                 let key = crate::store::producer_key(&format!("ddl:j-drop#ddl{i}:drop_table"));
                 assert_eq!(app.lake.cat.get::<u64>(&key).await.unwrap(), Some(1), "{key}");
             }
+            // (no job named, on its leader: the job made here is never sent again, so its DDL commits no mark)
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE c (id BIGINT)").unwrap(), None, &node).await.unwrap();
+            let marks = app.lake.cat.scan::<u64>("p/ddl:", "p/ddl;").await.unwrap();
+            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-drop#ddl0:drop_table", "p/ddl:j-drop#ddl1:drop_table"]);
         })
         .await
     }

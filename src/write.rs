@@ -2865,7 +2865,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     };
     crate::constraints::may_reference_in(lake, &stmt, &by.scope).await?; // (a FOREIGN KEY's maker reads all of its parent: 12-08 audit M1)
     if let Stmt::Ddl(ddls) = stmt {
-        return Box::pin(ddl_listed(app, ddls, &job, files, by)).await;
+        return Box::pin(ddl_listed(app, ddls, &job, named, files, by)).await;
     }
     if inbox {
         return Box::pin(by_inbox(app, stmt, &job, files, &by.scope)).await;
@@ -3488,7 +3488,7 @@ fn not_by_inbox(stmt: &Stmt) -> Result<()> {
 /// the leader's machine. The rest is carried out here when this node leads, else posted to the leader, or sent through the
 /// bucket's inbox (`through_bucket_one`). Each is settled before the next (ATTACH, DETACH: here at once; a materialized
 /// view: filled, `App::settle`), and its notice told here (carried out on the leader, perhaps over HTTP).
-async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str, named: bool, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let lake = &app.lake;
     let mut out = j!({});
     for (i, mut d) in ddls.into_iter().enumerate() {
@@ -3498,11 +3498,11 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         let done = match &d {
             // (CREATE OR REPLACE MATERIALIZED VIEW: its new view is made, filled outside the lock, and swapped in, in steps)
             crate::ddl::Ddl::Replacing { then, .. } if matches!(**then, crate::ddl::Ddl::CreateMaterialized { .. }) => {
-                crate::replace::view_staged(app, d.clone(), job, move |s| sent_one(app, s, job, files, by)).await
+                crate::replace::view_staged(app, d.clone(), job, move |s| sent_one(app, s, job, named, files, by)).await
             }
             // (each DDL of the statement has its own job: a statement's `DROP TABLE a, b` is two, and a CTAS's two are
             // told apart by their ops, `once_mark`. The staged view's steps keep the statement's, and are never marked)
-            _ => sent_one(app, d.clone(), &format!("{job}#ddl{i}"), files, by).await,
+            _ => sent_one(app, d.clone(), &format!("{job}#ddl{i}"), named, files, by).await,
         };
         if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
             let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
@@ -3518,7 +3518,10 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
 /// One DDL of a statement, carried out as `ddl_listed` says: here when this node leads, else posted to the leader, or sent through the
 /// bucket's inbox (`through_bucket_one`). A backup's, restore's or extension's file is read and written by the node it reached
 /// (`backup::statement`, `extension::fetch`). `replace::view_staged` sends its steps through here too.
-pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+/// Carried out here, it keeps its mark (`apply_once`) only for a job its client `named`: a job this node made
+/// (`log::auto_job`) is sent to it once, and its mark would be a commit for nothing. Posted, or sent through the inbox, it
+/// always goes with its job: a request the leader took may reach it again (the inbox read after a leader's death).
+pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &str, named: bool, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let (lake, lock) = (&app.lake, app.seq.is_some().then_some(&*app.lock));
     match &d {
         // (a backup's and an extension's futures on the heap: 59 and 48 KB, which every DDL would hold)
@@ -3526,7 +3529,7 @@ pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &st
         crate::ddl::Ddl::FetchExtension { .. } => Box::pin(crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope)).await,
         _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
         _ => match &app.seq {
-            Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by, Some(job)).await,
+            Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by, named.then_some(job)).await,
             None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone(), Some(job.into()))).await,
         },
     }
