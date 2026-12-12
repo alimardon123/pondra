@@ -2201,6 +2201,13 @@ fn bounds_whole(a: &AggregateExec) -> bool {
 ///   own, and each thread groups its own keys (TPC-H q13 counts 150,000 customers' orders). With fewer
 ///   keys, grouping first leaves little to move;
 /// - a semi or anti join that only looks its keys up in a big table, many times over (`probed`).
+///
+/// An inner join that would be hashed for its side to build, where its other side is small enough to share, is turned
+/// instead: it builds one table of the other side (`turns`). DataFusion builds on the side of fewer bytes, so a narrow
+/// side of many rows is built over a wide side of fewer, then hashed for its rows: TPC-DS q38 at SF10 built a year of
+/// web sales, 1.44 million rows of a key and a date, and shuffled them and 500,000 customers with their names. Built
+/// on the customers, every thread probes one table, and neither side moves.
+///
 /// Never a HAVING's few groups (`HavingBuilds`: their estimate is the whole table's), a NOT IN
 /// (null-aware: one table sees every NULL), or a spread query's slices, whose exchanges are the spread
 /// analysis's (a broadcast side hashed would cross the network).
@@ -2215,6 +2222,16 @@ impl SharedBuilds {
     /// regardless of the other side, q97 and q75 ran 10-20% slower.
     fn splits(build: usize, probe: Option<usize>, most: usize) -> bool {
         build >= most || (build >= most / 4 && !probe.is_some_and(|probe| probe >= 8 * build))
+    }
+
+    /// Whether an inner join hashed for its side to build of `build` rows builds on its other side instead, one table that
+    /// every thread probes: when that side of `probe` rows is one `splits` would share, built on, and DataFusion would
+    /// collect it (under its bytes, `bytes`, or with none known, its rows: `config`'s thresholds).
+    fn turns(j: &HashJoinExec, build: usize, probe: Option<usize>, bytes: Option<usize>, config: &ConfigOptions) -> bool {
+        let (most, most_bytes) = (config.optimizer.hash_join_single_partition_threshold_rows, config.optimizer.hash_join_single_partition_threshold);
+        *j.join_type() == JoinType::Inner
+            && !j.null_aware
+            && probe.is_some_and(|probe| !Self::splits(probe, Some(build), most) && bytes.map_or(probe < most, |bytes| bytes < most_bytes))
     }
 }
 
@@ -2241,9 +2258,13 @@ impl PhysicalOptimizerRule for SharedBuilds {
                     None => Ok(Transformed::no(p)),
                 };
             }
-            match p.downcast_ref::<HashJoinExec>() {
-                Some(j) if hashable(j) && (rows(j.left()).is_some_and(|n| Self::splits(n, rows(j.right()), most)) || probed(j)) => Ok(Transformed::yes(partitioned(j)?)),
-                _ => Ok(Transformed::no(p)),
+            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| hashable(j)) else { return Ok(Transformed::no(p)) };
+            let (build, probe) = (rows(j.left()), rows(j.right()));
+            match build.filter(|&n| Self::splits(n, probe, most)) {
+                Some(n) if Self::turns(j, n, probe, bytes(j.right()), config) => Ok(Transformed::yes(j.swap_inputs(datafusion::physical_plan::joins::PartitionMode::CollectLeft)?)),
+                Some(_) => Ok(Transformed::yes(partitioned(j)?)),
+                None if probed(j) => Ok(Transformed::yes(partitioned(j)?)),
+                None => Ok(Transformed::no(p)),
             }
         })
         .data()
@@ -2328,6 +2349,12 @@ fn partitioned(j: &HashJoinExec) -> Result<Arc<dyn ExecutionPlan>> {
 fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied())
+}
+
+/// The bytes DataFusion expects of `p`.
+fn bytes(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.total_byte_size.get_value().copied())
 }
 
 /// A recursive query runs its recursive term again on every iteration, and a hash join in that term
@@ -3533,6 +3560,51 @@ mod tests {
         assert!(!SharedBuilds::splits(2_000_000, Some(16_000_000), most), "2 million probed with 16 million: shared");
         assert!(SharedBuilds::splits(2_000_000, Some(15_900_000), most), "2 million probed with 15.9 million");
         assert!(!SharedBuilds::splits(900_000, None, most), "under a million: shared");
+    }
+
+    /// TPC-DS q38's slip, in small (`most` = 4,000 rows): 2,000 sales of a customer and a day, narrow, joined to
+    /// customers with their names, wide. DataFusion builds on the sales, the fewer bytes, and their 2,000 rows are then
+    /// hashed (`splits`). Of 600 customers, a side to share, the join builds one table of them instead
+    /// (`SharedBuilds::turns`); of 1,200, which would be hashed too, it is hashed as it was. The answer is the same as
+    /// without the rule.
+    #[tokio::test]
+    async fn a_join_hashed_for_a_narrow_side_of_many_rows_builds_on_its_other_side_when_that_is_shared() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use datafusion::arrow::datatypes::Schema;
+        let int = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let sales = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("s_cust", DataType::Int64, false), Field::new("s_day", DataType::Int64, false)])),
+            vec![int((0..2_000).map(|i| i % 600).collect()), int((0..2_000).map(|i| i % 365).collect())],
+        )
+        .unwrap();
+        let name = |i: i64, part: &str| format!("{part} name of customer {i:04} {}", "x".repeat(40));
+        let customers = |n: i64| {
+            let names = |part: &str| Arc::new(StringArray::from_iter_values((0..n).map(|i| name(i, part)))) as ArrayRef;
+            let schema = Schema::new(vec![Field::new("c_id", DataType::Int64, false), Field::new("c_first", DataType::Utf8, false), Field::new("c_last", DataType::Utf8, false)]);
+            RecordBatch::try_new(Arc::new(schema), vec![int((0..n).collect()), names("first"), names("last")]).unwrap()
+        };
+        let sql = "SELECT s_day, c_first, c_last FROM sales JOIN customers ON s_cust = c_id";
+        for (n, turned) in [(600, true), (1_200, false)] {
+            let (ctx, plain) = (physical_session(None), physical_session(Some("shared_builds")));
+            for c in [&ctx, &plain] {
+                c.register_batch("sales", sales.clone()).unwrap();
+                c.register_batch("customers", customers(n)).unwrap();
+                for set in ["SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 4000", "SET datafusion.execution.target_partitions = 4"] {
+                    c.sql(set).await.unwrap().collect().await.unwrap();
+                }
+            }
+            let join = |text: &str| text.lines().find(|l| l.contains("HashJoinExec")).unwrap_or_default().trim().to_string();
+            let plain_text = plan_text(&plain, sql).await;
+            assert!(join(&plain_text).contains("mode=CollectLeft, join_type=Inner, on=[(s_cust@0, c_id@0)]"), "{n} customers: DataFusion builds on the sales, the fewer bytes:\n{plain_text}");
+            let text = plan_text(&ctx, sql).await;
+            let want = if turned { "mode=CollectLeft, join_type=Inner, on=[(c_id@0, s_cust@0)]" } else { "mode=Partitioned, join_type=Inner, on=[(s_cust@0, c_id@0)]" };
+            assert!(join(&text).contains(want), "{n} customers: {want}\n{text}");
+            let (mut got, mut was) = (answer(&ctx, sql).await, answer(&plain, sql).await);
+            got.1.sort();
+            was.1.sort();
+            assert_eq!(got.1.len(), 2_000, "{n} customers: each sale with its customer");
+            assert_eq!(got, was, "{n} customers: the answer without the rule");
+        }
     }
 
     /// A table's size: its rows, and each column's (name, distinct values, least, greatest).
