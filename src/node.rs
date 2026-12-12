@@ -8732,7 +8732,9 @@ mod tests {
                 async move {
                     let sql = format!("SELECT id, v FROM k AT (VERSION => {at}) ORDER BY id");
                     let b = app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap(), &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-                    b.iter().flat_map(|b| (0..b.num_rows()).map(|i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i))).collect::<Vec<_>>()).collect::<BTreeMap<i64, i64>>()
+                    let rows = b.iter().flat_map(|b| (0..b.num_rows()).map(|i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i))).collect::<Vec<_>>()).collect::<Vec<_>>();
+                    assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "{sql}: one row a key, {rows:?}");
+                    rows.into_iter().collect::<BTreeMap<i64, i64>>()
                 }
             };
             let entry = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap() };
