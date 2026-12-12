@@ -14154,7 +14154,7 @@ def max_rows():
     tightest (smallest nonzero) of its own and its roles' MAX_ROWS, a superuser to none; any answer SENT TO A CLIENT has at most
     n rows, and when it had more it is cut and the door says so (x-pondra-cut and a WARNING notice over HTTP, pondra.cut in an
     Arrow or Flight SQL schema, "cut" in a typed body, a WARNING notice over Postgres, notices over MCP); a cut answer is never
-    served from a cache unmarked; a write runs whole; a bad MAX_ROWS is refused with a message saying why."""
+    served from a cache unmarked; a write runs whole, and its own answer (RETURNING, a writing WITH's) is cut too; a bad MAX_ROWS is refused with a message saying why."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow.ipc as ipc
@@ -14363,6 +14363,34 @@ def max_rows():
     info["writes fed"] = fed
     checks["a write reads whole: ann's writing WITH and a script's FOR loop each insert all 10 rows into u (11-20 audit H1)"] = \
         all(f["count"] == [{"n": 10}] for f in fed.values())
+    # (12-12, set C of the agent benchmark: a write's own answer is a door's answer too, cut as a query's is, `app::cut`. Before,
+    # ann's RETURNING and a writing WITH's answer sent her all 10 rows. Its write still runs whole; Postgres's tag counts the
+    # rows sent, as pgwire counts any rows)
+    returned = {}
+    for name, q in [("RETURNING", "INSERT INTO u SELECT id FROM t RETURNING id"),
+                    ("a WITH's query", "WITH ins AS (INSERT INTO u SELECT id FROM t RETURNING id) SELECT id FROM ins ORDER BY id"),
+                    ("a WITH's RETURNING", "WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")]:
+        as_(boss, "DELETE FROM u")
+        sr, hr, br = raw(ann, q)
+        returned[name] = {"status": sr, "rows": jload(br), "cut": hr.get("x-pondra-cut"), "notices": notes_of(hr), "count": as_(boss, "SELECT count(*) AS n FROM u")}
+    pg_returned = {}
+    try:
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        pc.add_notice_handler(lambda d: pg_returned.setdefault("notices", []).append((d.severity, d.message_primary)))
+        cur = pc.execute("INSERT INTO u SELECT id FROM t RETURNING id")
+        pg_returned.update(rows=cur.fetchall(), tag=cur.statusmessage)
+        pc.close()
+    except Exception as e:
+        pg_returned["error"] = str(e)[:300]
+    pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    info["returned"] = {"http": returned, "pg": pg_returned}
+    checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
+        all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
+            and r["count"] == [{"n": 10}] for r in returned.values())
+    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows sent (INSERT 0 3, as pgwire counts any rows), all 10 inserted"] = \
+        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 3" and pg_returned["count"] == [{"n": 10}] \
+        and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
     # (11-22 audit M1: a live query's answer is a door's answer too, cut as the others are, and its line says so)
     c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
     try:

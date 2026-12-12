@@ -1240,7 +1240,7 @@ pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, s
 async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     match crate::txn::locked_read(app, sql, &who.scope).await? {
         Some(rows) => Ok(Answer::rows(rows)),
-        None => one_of(app, sql, who, job).await,
+        None => one_of(app, sql, who, job, true).await,
     }
 }
 
@@ -1248,7 +1248,10 @@ async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> R
 /// body's last statement was.
 pub(crate) fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Kind::new("CALL"), None) }
 
-pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
+/// One statement's outcome. `door`: its answer is the one its door is sent, which `MAX_ROWS` cuts (`app::cut`), a query's
+/// as a RETURNING's or a writing WITH's; a writing WITH's own parts (`with_writes::steps`) are read whole, as the parts after
+/// them read their rows.
+pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {
@@ -1324,11 +1327,20 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if let Some(w) = crate::with_writes::of(sql) {
         let w = w?;
         let kind = w.kind();
-        return Box::pin(crate::with_writes::run(app, &w, who, job)).await.map(|a| a.kinded(kind, None)); // (a WITH that writes: its writes in one transaction, then its answer)
+        let cap = who.scope.max_rows().filter(|_| door);
+        let answer = Box::pin(crate::with_writes::run(app, &w, who, job)).await?.kinded(kind, None); // (a WITH that writes: its writes in one transaction, then its answer)
+        if cap.is_none() {
+            return Ok(answer);
+        }
+        let mut whole = answer.whole().await?; // (`MAX_ROWS`: cut as a query's answer is; its writes ran whole)
+        whole.rows = crate::app::cut(std::mem::take(&mut whole.rows), cap)?.0;
+        return Ok(whole.answer());
     }
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
-        return Ok(Answer::rows(vec![Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?]).kinded(kind, None)); // (INSERT … RETURNING: the rows it wrote)
+        let rows = Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
+        let (rows, _) = crate::app::cut(vec![rows], who.scope.max_rows().filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
+        return Ok(Answer::rows(rows).kinded(kind, None));
     }
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
@@ -1567,7 +1579,7 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
         }
-        last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")))).await?);
+        last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true)).await?);
     }
     last.context("no statement to run")
 }
