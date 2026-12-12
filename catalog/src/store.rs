@@ -3028,7 +3028,7 @@ impl Lake {
     /// node doesn't wait on the bucket either. One slot at a time: the copies a miss or a commit asks for never queue behind it.
     pub async fn warm(&self) -> Result<()> {
         let Some(disk) = &self.disk else { return Ok(()) };
-        let tables = self.cat.scan::<TableMeta>("t/", "t0").await?;
+        let tables = TABLES.all(&self.cat).await?;
         let tiered = tables.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
         let logs: Vec<String> = self.cat.segments(&seg_key(tiered + 1), "s0").await?.into_iter().map(|(_, seg)| seg.path.clone()).filter(|p| !p.is_empty()).collect();
         let files: Vec<String> = tables.iter().flat_map(|(_, m)| m.files.iter().rev()).map(|f| f.path.clone()).filter(|p| !p.starts_with("_base/")).collect();
