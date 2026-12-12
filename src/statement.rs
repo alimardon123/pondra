@@ -1430,7 +1430,7 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     let applying = crate::protect::APPLYING.try_with(|_| ()).is_ok();
     let applied = async move { if applying { crate::protect::APPLYING.scope((), go).await } else { go.await } };
     // (a lent token's code holds a slot: what it calls takes none; traced with PONDRA_TRACE_QUERY; boxed where it is made: `query::told`)
-    let statement = Box::pin(crate::query::traced(crate::python::holder(vars.is_some(), applied)));
+    let statement = Box::pin(crate::query::traced(crate::routines::holder(vars.is_some(), applied)));
     // (what it said before its first piece is in the header; what it says later goes with its answer's End)
     match crate::query::told(&node, statement, true, ended).await {
         (crate::query::Told::Done(out), heard) => Said { reply: settled(out).await, heard, session },
