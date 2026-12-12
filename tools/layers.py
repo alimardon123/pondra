@@ -32,6 +32,18 @@ from collections import Counter, defaultdict
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 BASE_SRC = os.path.join(ROOT, "base", "src")  # (the base floor's crate: its lib.rs only declares modules)
+PLATFORM_SRC = os.path.join(ROOT, "platform", "src")  # (the platform floor's crate: its lib.rs declares its modules and the test registry)
+# The crates' source folders, the root's first: every tool that reads the floors takes them from here, so each gives the same
+# answer about a module. A file outside the root's folder is named by its file name (CRATE_FOLDER); a crate's lib.rs is no
+# module (the root's `lib` is the root's).
+SOURCES = [SRC, BASE_SRC, PLATFORM_SRC]
+SHOWN = {SRC: "src/", BASE_SRC: "base/src/", PLATFORM_SRC: "platform/src/"}  # (a folder as the repository names it)
+CRATE_FOLDER = {}
+for _folder in SOURCES[1:]:
+    for _name in os.listdir(_folder):
+        if _name.endswith(".rs") and _name != "lib.rs":
+            assert _name not in CRATE_FOLDER, f"{_name} is in two crates' folders"
+            CRATE_FOLDER[_name] = _folder
 MAP = os.path.join(ROOT, "tools", "layers.txt")
 BASELINE = os.path.join(ROOT, "tools", "layers-baseline.txt")
 ORDER = {"base": 0, "catalog": 1, "engine": 2, "extensions": 3, "hosts": 4}
@@ -68,13 +80,13 @@ def door_calls(name, dst, floors):
 
 
 def modules():
-    """Each top-level module and the files it is made of: src/'s, and base/src/'s (the base floor's crate)."""
+    """Each top-level module and the files it is made of: src/'s, and the other crates' (base/src/, platform/src/)."""
     out = {}
-    for src in (SRC, BASE_SRC):
+    for src in SOURCES:
         for entry in sorted(os.listdir(src)):
             path = os.path.join(src, entry)
             if entry.endswith(".rs"):
-                if src == BASE_SRC and entry == "lib.rs":
+                if src != SRC and entry == "lib.rs":
                     continue
                 out.setdefault(entry[:-3], []).append(path)
             elif os.path.isdir(path):

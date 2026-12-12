@@ -6,7 +6,7 @@
 rustc="$1"
 shift
 case " $* " in
-  *" --crate-name pondra "* | *" --crate-name pondra_base "*)
+  *" --crate-name pondra "* | *" --crate-name pondra_base "* | *" --crate-name pondra_platform "*)
     exec "$rustc" "$@" -C instrument-coverage -C llvm-args=-runtime-counter-relocation ;;
 esac
 exec "$rustc" "$@"

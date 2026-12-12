@@ -14,7 +14,7 @@ pub use pondra_base::env;
 pub use pondra_base::lifecycle;
 pub use pondra_base::machine;
 pub use pondra_base::clock;
-use pondra_base::cipher;
+#[cfg(any(feature = "spark", feature = "doors"))] use pondra_base::cipher; // (Spark SQL's AES and the node's install: `sparksql::aes`, `node/run.rs`)
 // The sim (redesign step 3): a cluster's members in one process, on a test's paused time, with faults placed on purpose.
 #[cfg(all(feature = "doors", any(test, feature = "sim")))] pub mod sim;
 #[cfg(feature = "lake")] pub use pondra_base::net;
@@ -181,7 +181,7 @@ mod table_record;
 // A node: the catalog in the bucket, the doors, the cluster and the command line (`cli.rs`).
 // Feature `server`, on by default; every module the node is made of is one of these.
 #[cfg(feature = "doors")] pub mod cli;
-#[cfg(feature = "doors")] mod os; // (the native machine: the program's and a library's process install it)
+#[cfg(feature = "doors")] use pondra_platform::os; // (the native machine: the program's and a library's process install it)
 #[cfg(feature = "lake")] mod adopt;
 #[cfg(feature = "lake")] mod agent;
 #[cfg(feature = "lake")] mod app;
@@ -203,7 +203,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod rights; // (what a principal may do, decided in one place: step 6)
 #[cfg(feature = "lake")] mod row_filter; // (a grant's filter on its rows: checked when set, filled in for its reader)
 #[cfg(feature = "lake")] mod row_scan; // (a table read under a grant's filter on its rows: `query::Guarded`'s scan)
-#[cfg(feature = "lake")] mod budget;
+#[cfg(feature = "lake")] use pondra_platform::budget;
 #[cfg(feature = "lake")] use pondra_base::buckets; // (what opens a lake's bucket: the hosts fill it, `hosted`)
 #[cfg(feature = "lake")] mod hosted;
 #[cfg(feature = "lake")] use pondra_base::byte_range;
@@ -212,7 +212,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod change;
 #[cfg(feature = "lake")] mod follow; // (one follow reader for /watch, Flight and MCP: step 13-3)
 #[cfg(feature = "lake")] mod copy;
-#[cfg(feature = "lake")] pub mod crypto;
+#[cfg(feature = "lake")] pub use pondra_platform::crypto;
 #[cfg(feature = "lake")] mod cursors;
 #[cfg(feature = "lake")] mod guard;
 #[cfg(feature = "lake")] mod hilbert;
@@ -225,7 +225,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod delta;
 #[cfg(feature = "lake")] mod outside; // (the formats a table is published in: Delta, Iceberg; step 14b)
 #[cfg(feature = "lake")] pub use pondra_base::calls;
-#[cfg(feature = "lake")] pub mod dial;
+#[cfg(feature = "lake")] pub use pondra_platform::dial;
 #[cfg(feature = "lake")] mod ext;
 #[cfg(feature = "lake")] use pondra_base::fetch;
 #[cfg(feature = "lake")] mod facts;
@@ -258,7 +258,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod iceberg;
 #[cfg(feature = "doors")] mod iceberg_rest;
 #[cfg(feature = "lake")] mod inbox;
-#[cfg(feature = "lake")] pub mod joined; // (a page's store for the lake it joined: its node's `/store`, read with the page's sign-in)
+#[cfg(feature = "lake")] pub use pondra_platform::joined; // (a page's store for the lake it joined: its node's `/store`, read with the page's sign-in)
 #[cfg(feature = "doors")] mod kafka;
 #[cfg(feature = "lake")] mod kafka_client;
 #[cfg(feature = "lake")] mod kafka_wire;
@@ -270,7 +270,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod serve;
 #[cfg(feature = "doors")] mod served;
-#[cfg(feature = "doors")] mod served_store;
+#[cfg(feature = "doors")] use pondra_platform::served_store;
 #[cfg(all(feature = "doors", test))] mod served_tests;
 #[cfg(feature = "lake")] mod set;
 #[cfg(feature = "lake")] mod shares;
@@ -291,7 +291,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod objects;
 #[cfg(feature = "lake")] mod kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
-#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] mod jemalloc;
+#[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] use pondra_platform::jemalloc;
 #[cfg(feature = "lake")] mod once;
 #[cfg(feature = "lake")] mod matches;
 #[cfg(feature = "doors")] mod origins;
@@ -306,7 +306,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod panics;
 #[cfg(feature = "lake")] use pondra_base::spawns; // (what the node starts, every floor's: redesign step 5, piece 7)
 #[cfg(feature = "lake")] mod page_records; // (a joined page's own statements, written by its node: audit 11-01 M8)
-#[cfg(feature = "doors")] mod tls;
+#[cfg(feature = "doors")] use pondra_platform::tls;
 #[cfg(feature = "lake")] mod txn;
 #[cfg(feature = "lake")] mod returning;
 #[cfg(feature = "lake")] mod with_writes;
