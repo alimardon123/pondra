@@ -278,9 +278,10 @@ fn outside_branch(who: &Principal, action: Action, object: Object) -> Result<(),
 }
 
 /// MAX_ROWS (step 6 piece 6b): an answer its member is sent holds n rows at most, and a read of a table's rows whole (a
-/// stream of them: `/watch`, MCP's `changes`, Kafka's fetch, Flight's follow, the Iceberg catalog's files, a key lookup) has
-/// no end to cut at, so it is refused, at every door at once. SQL's own write reading the rows it wrote (RETURNING) asks as
-/// SQL (`Via::Sql`): its answer is a statement's.
+/// stream of them: `/watch`, MCP's `changes`, Kafka's fetch, Flight's follow, the Iceberg catalog's files) has no end to
+/// cut at, so it is refused, at every door at once. What asks as SQL (`Via::Sql`) isn't a stream: SQL's own write reading
+/// the rows it wrote (RETURNING, its answer a statement's, cut there), and a key's one row (`/lookup`, which n >= 1 never
+/// cuts).
 fn uncut(who: &Principal, action: Action, via: Via) -> Result<(), Refusal> {
     match who.scope.max_rows() {
         Some(n) if action == Action::SelectAll && via != Via::Sql => Err(Refusal::new(format!(
@@ -673,7 +674,8 @@ impl Scope {
 
     /// Does it read all of `table` (as the catalog names it): every column, and every row (no grant's filter on its rows)?
     /// Whole: always. `may`'s SelectAll asks it (a whole read: a load, COPY TO, a stream), and a listing tells it of each
-    /// table it lists (`ddl::Listed::whole`), so the two never differ.
+    /// table it lists (`ddl::Listed::whole`), so the two differ only under MAX_ROWS, which `may` refuses a stream (`uncut`)
+    /// while this still says the grants read it all.
     pub fn reads_all(&self, table: &str) -> bool { self.columns(table) == Some(None) && self.rows(&Privilege::Select, table).is_none() }
 
     /// The same, for a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count (`named`).
@@ -892,8 +894,9 @@ mod tests {
     }
 
     /// MAX_ROWS: a stream of a table's rows whole has no end to cut at, so a principal under it may not read one (SelectAll:
-    /// `/watch`, MCP's `changes`, Kafka, Flight's follow, the Iceberg catalog, a key lookup), whatever it is granted; it
-    /// queries as granted, its writes read their own rows (RETURNING), and with MAX_ROWS 0 or none it streams as before.
+    /// `/watch`, MCP's `changes`, Kafka, Flight's follow, the Iceberg catalog), whatever it is granted; it queries as granted,
+    /// its writes read their own rows (RETURNING) and a key's row is read (`/lookup`), both as SQL, and with MAX_ROWS 0 or
+    /// none it streams as before.
     #[test]
     fn a_principal_under_max_rows_streams_no_table_whole() {
         let capped = |max_rows: Option<u64>| {
@@ -906,7 +909,7 @@ mod tests {
         assert_eq!(said(may(&bot, Action::SelectAll, Object::Table("t"))), refused);
         assert_eq!(may(&bot, Action::SelectAll, Object::Table("t")).err().map(|r| r.code), Some("42501"));
         assert_eq!(said(may(&bot, Action::Select, Object::Table("t"))), "ok", "a query: its answer is cut instead");
-        assert_eq!(may_in(&bot, Action::SelectAll, Object::Table("t"), Via::Sql).map_err(|r| r.text), Ok(()), "RETURNING: SQL's own write");
+        assert_eq!(may_in(&bot, Action::SelectAll, Object::Table("t"), Via::Sql).map_err(|r| r.text), Ok(()), "RETURNING, a key's row: as SQL");
         for unlimited in [capped(None), capped(Some(0))] {
             assert_eq!(said(may(&unlimited, Action::SelectAll, Object::Table("t"))), "ok", "no MAX_ROWS, or MAX_ROWS 0: streams as before");
         }

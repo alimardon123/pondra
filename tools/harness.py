@@ -14379,7 +14379,7 @@ def max_rows():
         isinstance(live_line, dict) and live_line.get("cut") == 3 and [r["id"] for r in live_line.get("rows", [])] == [1, 2, 3]
 
     # (12-12, set C of the agent benchmark: a stream of a table's rows has no end to cut at, so ann may not read one whole,
-    # at any door: `rights::uncut`. Before, /watch and MCP's changes sent her all 10)
+    # at any door: `rights::uncut`. Before, /watch and MCP's changes sent her all 10. A key's one row is still hers)
     for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, v VARCHAR)", "INSERT INTO k VALUES (1, 'a'), (2, 'b')", "GRANT SELECT ON k TO ann"]:
         as_(boss, q)
     whole = {"watch": as_(ann, "", "GET", "/watch/t?after=0", timeout=5), "lookup": as_(ann, "", "GET", "/lookup/k/1"),
@@ -14408,8 +14408,9 @@ def max_rows():
         whole["kafka fetch"] = f"{type(e).__name__}: {e}"
     info["whole"] = whole
     capped_said = "MAX_ROWS 3 holds ann (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at"
-    checks["a stream of a table's rows whole is refused at every door, saying MAX_ROWS has no end to cut it at: /watch, /lookup, the Iceberg catalog, MCP's changes, Flight's follow"] = \
-        all(capped_said in str(whole[d]).replace("\\'", "'") for d in ("watch", "lookup", "iceberg", "mcp changes", "flight follow"))
+    checks["a stream of a table's rows whole is refused at every door, saying MAX_ROWS has no end to cut it at: /watch, the Iceberg catalog, MCP's changes, Flight's follow"] = \
+        all(capped_said in str(whole[d]).replace("\\'", "'") for d in ("watch", "iceberg", "mcp changes", "flight follow"))
+    checks["...and a key's one row, which MAX_ROWS never cuts, is served: /lookup/k/1 answers its row"] = whole["lookup"] == [{"id": 1, "v": "a"}]
     checks["...and Kafka's fetch, TOPIC_AUTHORIZATION_FAILED: no message of t"] = "TopicAuthorization" in whole["kafka fetch"]
 
     # A superuser takes no option from a role
