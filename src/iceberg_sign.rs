@@ -341,12 +341,13 @@ mod tests {
             assert!(asked(m, &q(s), &none, bucket).is_err(), "{m} ?{s} {bucket}");
         }
         assert!(asked("PUT", &q(""), &[("x-amz-copy-source".to_string(), vec!["/b/other".to_string()])], false).is_err());
-        let b = Bucket { s3: object_store::aws::AmazonS3Builder::new().with_bucket_name("b").with_region("auto").build().unwrap(), region: "auto".into(), endpoint: Some(url::Url::parse("http://127.0.0.1:9000").unwrap()), vhost: false };
+        // (a named endpoint: a bucket in the host, `b.127.0.0.1`, is no host the URL standard takes)
+        let b = Bucket { s3: object_store::aws::AmazonS3Builder::new().with_bucket_name("b").with_region("auto").build().unwrap(), region: "auto".into(), endpoint: Some(url::Url::parse("http://store.test:9000").unwrap()), vhost: false };
         let k = |u: &str| key(&b, "b", &url::Url::parse(u).unwrap());
-        assert_eq!(k("http://127.0.0.1:9000/b/lake/data/t/x%20y.parquet").unwrap(), "lake/data/t/x y.parquet");
-        assert_eq!(k("http://b.127.0.0.1:9000/lake/data/t/a").unwrap(), "lake/data/t/a");
-        assert_eq!((k("http://127.0.0.1:9000/b").unwrap(), k("http://127.0.0.1:9000/b/?list-type=2").unwrap()), (String::new(), String::new()));
-        for u in ["http://127.0.0.1:9000/other/lake/data/t/a", "http://elsewhere:9000/b/lake/data/t/a", "http://127.0.0.1:9000/b/lake/data//a", "http://127.0.0.1:9000/bb/x", "http://127.0.0.1:9000/b//x"] {
+        assert_eq!(k("http://store.test:9000/b/lake/data/t/x%20y.parquet").unwrap(), "lake/data/t/x y.parquet");
+        assert_eq!(k("http://b.store.test:9000/lake/data/t/a").unwrap(), "lake/data/t/a");
+        assert_eq!((k("http://store.test:9000/b").unwrap(), k("http://store.test:9000/b/?list-type=2").unwrap()), (String::new(), String::new()));
+        for u in ["http://store.test:9000/other/lake/data/t/a", "http://elsewhere:9000/b/lake/data/t/a", "http://store.test:9000/b/lake/data//a", "http://store.test:9000/bb/x", "http://store.test:9000/b//x"] {
             assert!(k(u).is_err(), "{u}");
         }
     }
