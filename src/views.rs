@@ -2447,13 +2447,13 @@ pub(crate) fn alone(p: &LogicalPlan, grouped: bool) -> bool {
 /// `runs` names each batch of `new` (same table, same place): its producer, whose job it names (`rejects::run`).
 /// A view that drops rows works out each run's rows on their own, so each reject names its own; any
 /// other view takes a table's new rows at once, as it did, and its rows name the runs it had.
-async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>) -> Result<Vec<(String, RecordBatch)>> {
+/// `views`: the lake's, `in_order` (`derive_hook` reads them).
+async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>, views: Vec<(String, View)>) -> Result<Vec<(String, RecordBatch)>> {
     let (mut out, mut made) = (vec![], BTreeMap::<String, Vec<(RecordBatch, String)>>::new());
     let fed = |t: &str| -> Option<Vec<(RecordBatch, String)>> {
         let named = runs.get(t);
         new.get(t).map(|b| b.iter().enumerate().map(|(i, b)| (b.clone(), named.and_then(|r| r.get(i)).map_or(String::new(), |p| crate::rejects::run(p).to_string()))).collect())
     };
-    let views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
     let followed: std::collections::HashSet<String> = views.iter().map(|(_, v)| v.source.clone()).collect();
     for (target, v) in views {
         if !v.inline() {
@@ -2830,8 +2830,17 @@ pub fn hook() -> crate::log::CommitHook {
     crate::log::CommitHook { name: "views", derive: derive_hook, refused, commit: commit_hook, led: forget }
 }
 
+/// Every flush's: `derive`'s future, big and moved into its box whole, is made only for a flush whose rows feed an inline view,
+/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`).
 fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
-    Box::pin(derive(lake, new, by))
+    Box::pin(async move {
+        let views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
+        let fed = |t: &String| new.contains_key(t) || new.contains_key(&crate::sys::deleted(t));
+        if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
+            return Ok(vec![]);
+        }
+        Box::pin(derive(lake, new, by, views)).await
+    })
 }
 
 fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>)>> {
@@ -2957,7 +2966,7 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
         let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}),
             crate::runs::Started { by: Some(format!("commit {upto}")), ..crate::runs::Started::of("view.fill") });
-        match fill_one(lake, log, name, &v, upto, producer).await {
+        match Box::pin(fill_one(lake, log, name, &v, upto, producer)).await { // (boxed: every commit wakes `fill_all`; only a view still filling gets here)
             // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
             // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
             Ok(Filling::Streams(filling)) => {

@@ -164,8 +164,9 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
             let began = crate::log::now_ms();
             let how = crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
             // (a panic in one shard's run is that shard's failure, its row in the run log saying so, as an error's is: the
-            // other shards' runs still go, and the kind backs off no task for it: 12-11 audit L1, as `jobs::run_of`)
-            let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch, usize)>> = own(async {
+            // other shards' runs still go, and the kind backs off no task for it: 12-11 audit L1, as `jobs::run_of`). Boxed:
+            // every commit wakes `run_all`, and only a task with commits it has not read gets here.
+            let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch, usize)>> = own(Box::pin(async {
                 let rows = crate::jobs::added(lake, &crate::jobs::Input::commits(&task.source, done, hwm)).await?;
                 if rows.iter().all(|b| b.num_rows() == 0) {
                     return Ok(None); // nothing new for this task: no run, no commit
@@ -177,7 +178,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 let (rows, peak) = crate::query::peaked(&lake.rt.memory_pool, run(lake, task, s as u32, rows)).await; // (its row's peak_memory, J9)
                 let batch = target_rows(&meta, task, &rows?)?;
                 Ok(Some((meta, batch, peak)))
-            })
+            }))
             .await;
             let (meta, batch, peak) = match read {
                 Ok(Some(read)) => read,
