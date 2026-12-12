@@ -226,6 +226,12 @@ impl NodeState {
             eprintln!("start: {what} {:.2} s", self.began.elapsed().as_secs_f64());
         }
     }
+
+    /// When this node's start began, in microseconds on the wall clock: when its counters began counting (an OpenTelemetry
+    /// push's start time, `telemetry`).
+    pub fn began_wall_us(&self) -> u64 {
+        crate::clock::wall_us().saturating_sub(self.began.elapsed().as_micros() as u64)
+    }
 }
 
 /// How a node calls its lake's other nodes (`dial::http`): the key they call each other with when no admin token is set

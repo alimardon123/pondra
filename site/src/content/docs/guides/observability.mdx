@@ -289,9 +289,10 @@ unless an endpoint is set. The variables are OpenTelemetry's own, and the node r
 | `OTEL_RESOURCE_ATTRIBUTES` | none | more resource attributes, as `k=v,k2=v2` |
 
 The metrics are the ones `GET /metrics` gives, with the same names (`pondra_` and the name): a counter is sent as a
-cumulative sum and a gauge as a gauge, each with its labels. The resource carries `service.name`, `service.version`,
-`service.instance.id` (the node's id), `pondra.lake` (the lake's name) and the attributes of
-`OTEL_RESOURCE_ATTRIBUTES`. The node looks at the clock every 10 seconds and pushes once the export interval has
+cumulative sum that starts at the node's start, and a gauge as a gauge, each with its labels. The resource carries
+`service.name`, `service.version`, `service.instance.id` (the node's id), `pondra.lake` (the lake's name) and the
+attributes of `OTEL_RESOURCE_ATTRIBUTES`, whose values are percent-decoded as the headers' are. The node's own keys win
+over that list's, except `service.name`: it is `OTEL_SERVICE_NAME` when that is set, else the list's, else `pondra`. The node looks at the clock every 10 seconds and pushes once the export interval has
 passed since its last push, so with the default a collector gets a push a minute. The push goes out with the
 system's certificates and proxy settings, and never with the node's tokens.
 

@@ -56,8 +56,9 @@ pub(crate) const KIND: jobs::Kind = jobs::Kind {
     vital: false,
 };
 
-/// What the push keeps for its lake (`lake_state.rs`): when it last pushed, and the time its counters began (the first
-/// push's), which every cumulative counter's start time is.
+/// What the push keeps for its lake (`lake_state.rs`): when it last pushed, and when its counters began (the node's start,
+/// `NodeState::began_wall_us`, read once so that every push gives a counter the same start time: a collector takes a
+/// new one for a reset).
 pub(crate) struct Pushed {
     last: Mutex<Option<crate::clock::Instant>>,
     began: OnceLock<u64>,
@@ -90,8 +91,9 @@ fn pairs(text: &str) -> Vec<(String, String)> {
     text.split(',').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(k, _)| !k.is_empty()).collect()
 }
 
-/// `OTEL_EXPORTER_OTLP_HEADERS` as its pairs, the values percent-decoded (`abc%20d` is `abc d`).
-fn headers_of(text: &str) -> Vec<(String, String)> {
+/// `OTEL_EXPORTER_OTLP_HEADERS` or `OTEL_RESOURCE_ATTRIBUTES` as its pairs, the values percent-decoded (`abc%20d` is
+/// `abc d`), as the standard reads both.
+fn decoded(text: &str) -> Vec<(String, String)> {
     pairs(text).into_iter().map(|(k, v)| (k, percent_decode_str(&v).decode_utf8_lossy().into_owned())).collect()
 }
 
@@ -100,17 +102,29 @@ fn kv(key: &str, value: String) -> Value {
 }
 
 /// The OTLP/JSON request for one push (`ExportMetricsServiceRequest`): the resource, and one metric for each entry of the
-/// metrics section with a sample now (`node_metrics::samples`, so each entry's cap holds). `start_ns` is the first push's
-/// time, `now_ns` this push's, both as the nanoseconds OTLP's JSON writes as strings. The push is the operator's: the one
-/// who names the endpoint is given every entry (`node_metrics::sees_process`, an operator's scope), the process's among them.
+/// metrics section with a sample now (`node_metrics::samples`, so each entry's cap holds). `start_ns` is when the
+/// counters began, `now_ns` this push's time, both as the nanoseconds OTLP's JSON writes as strings. The push is the
+/// operator's: the one who names the endpoint is given every entry (`node_metrics::sees_process`, an operator's scope), the
+/// process's among them.
 pub(crate) fn body(lake: &Lake, start_ns: u64, now_ns: u64) -> Value {
-    let mut attributes = vec![
-        kv("service.name", env::text("OTEL_SERVICE_NAME")),
-        kv("service.version", crate::node_state::BUILD.to_string()),
-        kv("service.instance.id", lake.node.id.clone()),
-        kv("pondra.lake", crate::ddl::lake_name(lake)),
+    attributes_and(lake, decoded(&env::get("OTEL_RESOURCE_ATTRIBUTES").unwrap_or_default()), start_ns, now_ns)
+}
+
+/// `body` with the attributes `OTEL_RESOURCE_ATTRIBUTES` gives. The service's name is `OTEL_SERVICE_NAME`'s, else theirs,
+/// else `pondra`, as the standard has it; the node's own three keys win over theirs; each key is given once.
+fn attributes_and(lake: &Lake, extra: Vec<(String, String)>, start_ns: u64, now_ns: u64) -> Value {
+    let service = env::get("OTEL_SERVICE_NAME")
+        .or_else(|| extra.iter().find(|(k, _)| k == "service.name").map(|(_, v)| v.clone()))
+        .unwrap_or_else(|| env::text("OTEL_SERVICE_NAME"));
+    let own = [
+        ("service.name", service),
+        ("service.version", crate::node_state::BUILD.to_string()),
+        ("service.instance.id", lake.node.id.clone()),
+        ("pondra.lake", crate::ddl::lake_name(lake)),
     ];
-    attributes.extend(pairs(&env::get("OTEL_RESOURCE_ATTRIBUTES").unwrap_or_default()).into_iter().map(|(k, v)| kv(&k, v)));
+    let mut attributes: Vec<Value> = own.iter().map(|(k, v)| kv(k, v.clone())).collect();
+    let mut seen: std::collections::HashSet<String> = own.iter().map(|(k, _)| k.to_string()).collect();
+    attributes.extend(extra.into_iter().filter(|(k, _)| seen.insert(k.clone())).map(|(k, v)| kv(&k, v)));
     let metrics: Vec<Value> = registry::get().section::<Entries>().all().iter().filter_map(|m| metric(m, lake, start_ns, now_ns)).collect();
     json!({"resourceMetrics": [{
         "resource": {"attributes": attributes},
@@ -124,7 +138,11 @@ fn metric(m: &Metric, lake: &Lake, start_ns: u64, now_ns: u64) -> Option<Value> 
         .into_iter()
         .map(|(labels, v)| {
             let attributes: Vec<Value> = labels.iter().map(|(k, v)| kv(k, v.clone())).collect();
-            json!({"attributes": attributes, "startTimeUnixNano": start_ns.to_string(), "timeUnixNano": now_ns.to_string(), "asDouble": v})
+            let mut point = json!({"attributes": attributes, "timeUnixNano": now_ns.to_string(), "asDouble": v});
+            if m.kind == node_metrics::Kind::Counter {
+                point["startTimeUnixNano"] = json!(start_ns.to_string()); // (a cumulative sum's start; a gauge has none)
+            }
+            point
         })
         .collect();
     if points.is_empty() {
@@ -141,7 +159,7 @@ fn metric(m: &Metric, lake: &Lake, start_ns: u64, now_ns: u64) -> Option<Value> 
 
 /// One push, if an endpoint is set and the export interval has passed since the last one: the body POSTed to it as JSON with
 /// the headers, through the admin-named service's client (`Policy::ENDPOINT`: the system's certificates and the proxy, never
-/// the nodes' token), with one time limit of the interval or 10 s, whichever is less. A response that isn't 2xx fails the run:
+/// the nodes' token), with one time limit of the interval within 1 to 10 s. A response that isn't 2xx fails the run:
 /// the runner counts it under `background_failures_total{job="telemetry"}` and backs it off.
 async fn push(app: App) -> anyhow::Result<()> {
     let Some(url) = url() else { return Ok(()) };
@@ -153,14 +171,14 @@ async fn push(app: App) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut headers = HeaderMap::new();
-    for (k, v) in headers_of(&env::get("OTEL_EXPORTER_OTLP_HEADERS").unwrap_or_default()) {
+    for (k, v) in decoded(&env::get("OTEL_EXPORTER_OTLP_HEADERS").unwrap_or_default()) {
         headers.insert(HeaderName::from_bytes(k.as_bytes())?, HeaderValue::from_str(&v)?);
     }
     let now_ns = crate::clock::wall_us() * 1000;
-    let start_ns = *state.began.get_or_init(|| now_ns);
+    let start_ns = *state.began.get_or_init(|| lake.node.began_wall_us() * 1000);
     let payload = serde_json::to_vec(&body(lake, start_ns, now_ns))?;
     let client = lake.node.net.client(crate::net::Policy::ENDPOINT);
-    let limit = interval.min(Duration::from_secs(10));
+    let limit = interval.clamp(Duration::from_secs(1), Duration::from_secs(10)); // (an interval of 0 still gives a push its second)
     let answer = crate::net::timeout(client.post(&url).headers(headers).header(reqwest::header::CONTENT_TYPE, "application/json").body(payload), limit).send().await?;
     let status = answer.status();
     if !status.is_success() {
@@ -188,9 +206,9 @@ mod tests {
     /// Headers are `k=v` pairs with the values percent-decoded; a pair without `=` is skipped.
     #[test]
     fn the_headers_are_decoded_pairs_and_a_pair_without_equals_is_skipped() {
-        assert_eq!(headers_of("x-key=abc%20d,bare,x-two=a%2Cb"), vec![("x-key".to_string(), "abc d".to_string()), ("x-two".to_string(), "a,b".to_string())]);
+        assert_eq!(decoded("x-key=abc%20d,bare,x-two=a%2Cb"), vec![("x-key".to_string(), "abc d".to_string()), ("x-two".to_string(), "a,b".to_string())]);
         assert_eq!(pairs("deployment.environment=test, team = core ,bare"), vec![("deployment.environment".to_string(), "test".to_string()), ("team".to_string(), "core".to_string())]);
-        assert!(headers_of("").is_empty());
+        assert!(decoded("").is_empty());
     }
 
     /// On a test lake the body is the OTLP shape: a Sum for a counter, a Gauge for a gauge, nanos as strings, the resource's
@@ -217,6 +235,7 @@ mod tests {
         assert!(point["asDouble"].as_f64().is_some_and(|v| v >= 7.0), "{point}");
         let depth = named("pondra_queries_running");
         assert!(depth["gauge"]["dataPoints"].is_array() && depth["sum"].is_null(), "a gauge is a Gauge");
+        assert!(depth["gauge"]["dataPoints"][0]["startTimeUnixNano"].is_null(), "a gauge's point has no start time");
         for m in registry::get().section::<Entries>().all() {
             let pushed = metrics.iter().find(|x| x["name"] == format!("pondra_{}", m.name));
             if let Some(pushed) = pushed {
@@ -225,5 +244,23 @@ mod tests {
                 assert!(points >= 1 && points <= m.most as usize, "{}: {points} points, {} the most", m.name, m.most);
             }
         }
+    }
+
+    /// The node's own keys win over `OTEL_RESOURCE_ATTRIBUTES`' and each key is given once; its `service.name` is taken
+    /// when `OTEL_SERVICE_NAME` is not set (no test sets it). A counter's start time is the node's start, before now.
+    #[tokio::test]
+    async fn the_resource_keeps_the_nodes_keys_and_takes_their_service_name() {
+        let lake = Lake::open(&format!("memory://telemetry-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
+        let theirs = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let extra = vec![theirs("service.name", "shop"), theirs("service.instance.id", "theirs"), theirs("team", "core"), theirs("team", "two")];
+        let b = attributes_and(&lake, extra, 1, 2);
+        let attributes = b["resourceMetrics"][0]["resource"]["attributes"].as_array().expect("the resource's attributes").clone();
+        let keys: Vec<&str> = attributes.iter().filter_map(|a| a["key"].as_str()).collect();
+        assert_eq!(keys, ["service.name", "service.version", "service.instance.id", "pondra.lake", "team"]);
+        assert_eq!(attributes[0]["value"]["stringValue"], "shop", "their service.name, OTEL_SERVICE_NAME unset");
+        assert_eq!(attributes[2]["value"]["stringValue"], lake.node.id.as_str(), "the node's own id wins");
+        assert_eq!(attributes[4]["value"]["stringValue"], "core", "a key once, the first");
+        let began = lake.node.began_wall_us();
+        assert!(began > 0 && began <= crate::clock::wall_us(), "the node's start is before now");
     }
 }
