@@ -13607,7 +13607,7 @@ def users():
         "boss_tables": as_(A.port, boss, "SELECT name, definition FROM pondra.tables WHERE name IN ('v_orders', 'm_orders') ORDER BY name"),
         "parts": as_(A.port, vee, "SELECT kind, name, definition FROM pondra.parts WHERE object = 'v_orders' ORDER BY name"),
         "boss_parts": as_(A.port, boss, "SELECT kind, name, definition FROM pondra.parts WHERE object = 'v_orders' ORDER BY name"),
-        "flows": as_(A.port, vee, "SELECT name, definition, follows, reads FROM pondra.flows WHERE name = 'sales.m_orders'"),
+        "flows": as_(A.port, vee, "SELECT name, definition, follows, reads, how FROM pondra.flows WHERE name = 'sales.m_orders'"),  # (how: the plan's shape is its code's too, 12-11 audit L7)
         "boss_flows": as_(A.port, boss, "SELECT name, definition, follows FROM pondra.flows WHERE name = 'sales.m_orders'"),
         "location": as_(A.port, vee, "SELECT location FROM pondra.databases"), "boss_location": as_(A.port, boss, "SELECT location FROM pondra.databases"),
         "show_tables": as_(A.port, vee, "SHOW ALL TABLES"),

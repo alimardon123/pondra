@@ -9408,6 +9408,29 @@ mod tests {
         .await
     }
 
+    /// A table's or a view's columns made from a `*` over two tables that share a name are refused (42701), as Postgres refuses
+    /// them; the tree alone doesn't show it (12-11 audit L10). Named apart, or through USING, they are made.
+    #[tokio::test]
+    async fn a_star_over_two_tables_sharing_a_name_makes_no_table() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE a (id BIGINT, x BIGINT)", "CREATE TABLE b (id BIGINT, y BIGINT)", "INSERT INTO a VALUES (1, 2)", "INSERT INTO b VALUES (1, 3)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for made in ["CREATE TABLE ab AS", "CREATE VIEW ab AS", "CREATE MATERIALIZED VIEW ab AS"] {
+                let e = run_sql(&app, &node, &format!("{made} SELECT * FROM a JOIN b ON a.id = b.id")).await.expect_err(made);
+                assert_eq!((crate::codes::of(&e), format!("{e:#}").contains("column \"id\" specified more than once")), ("42701", true), "{made}: {e:#}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'ab'").await.unwrap(), "0", "nothing made");
+            run_sql(&app, &node, "CREATE TABLE ab AS SELECT * FROM a JOIN b USING (id)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, x, y FROM ab").await.unwrap(), "1 2 3");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// Text that names an offset is the instant it names in a Spark session in UTC, where none is given, as in Paris (12-09 audit
     /// H2): written by INSERT VALUES, INSERT SELECT, a cast, a TIMESTAMP literal and UPDATE's SET, and found by a comparison.
     /// Text with no offset is wall-clock time in the zone. 2024-01-02 03:04:05+02 is 01:04:05 UTC; 03:04:05 in Paris 02:04:05 UTC.
@@ -9910,6 +9933,32 @@ mod tests {
     }
 
     /// The columns `t`'s entry says it is fed from (`TableMeta::fed`), each as `(object, column)`.
+    /// A write from a session's temporary table, over a lake table of its name, notes no lineage from the lake's table: its
+    /// query is planned with the writer's session (12-11 audit L8 asked whether it was).
+    #[test]
+    fn a_write_from_a_temporary_table_notes_none_of_the_lakes() {
+        std::thread::Builder::new()
+            .stack_size(32 << 20) // (as `a_refused_or_rolled_back_write_notes_no_lineage`: the write path's debug frames)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                crate::auth::as_node(async {
+                    let (app, marks) = lake_app().await;
+                    crate::format::alone(&app.lake).await.unwrap();
+                    for sql in ["CREATE TABLE s (c VARCHAR)", "CREATE TABLE u (c VARCHAR)", "CREATE TABLE t (c VARCHAR)", "CREATE TEMP TABLE s (c VARCHAR)", "INSERT INTO s VALUES ('x')", "INSERT INTO t SELECT c FROM s"] {
+                        Box::pin(in_session(&app, "s1", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                    assert!(fed_of_t(&app).await.is_empty(), "t's c came from the session's own s: none of the lake's");
+                    Box::pin(in_session(&app, "s1", "INSERT INTO t SELECT c FROM u")).await.unwrap();
+                    assert_eq!(fed_of_t(&app).await, [("u".to_string(), "c".to_string())], "from the lake's u: noted");
+                    marks.abort();
+                    crate::memory_lake::forget_memory(&app.lake.url);
+                })
+                .await
+            }))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     async fn fed_of_t(app: &crate::app::App) -> Vec<(String, String)> {
         let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
         meta.fed.values().flatten().cloned().collect()
