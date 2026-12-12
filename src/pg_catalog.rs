@@ -500,7 +500,7 @@ const CATALOG: &[(&str, u32)] = &[("pg_class", 1259), ("pg_namespace", 2615), ("
 async fn log_rows(lake: &Lake, metas: &[(String, TableMeta)]) -> Result<BTreeMap<String, u64>> {
     const FAR: u64 = 100_000;
     let mut out = BTreeMap::new();
-    let shown = metas.iter().filter(|(k, _)| !crate::sys::hidden(&k[2..]));
+    let shown = metas.iter().filter(|(t, _)| !crate::sys::hidden(t));
     let (Some(from), to) = (shown.clone().map(|(_, m)| m.tiered).min(), lake.visible()) else { return Ok(out) };
     let from = from.max(to.saturating_sub(FAR)); // (an idle table's mark stays where it was, `tier::expire`: the log after it holds none of its rows)
     if from >= to {
@@ -508,10 +508,10 @@ async fn log_rows(lake: &Lake, metas: &[(String, TableMeta)]) -> Result<BTreeMap
     }
     let segs = lake.cat.segments(&crate::store::seg_key(from + 1), &crate::store::seg_key(to + 1)).await?;
     let numbered: Vec<(u64, &crate::store::Segment)> = segs.iter().filter_map(|(k, s)| Some((k[2..].parse().ok()?, s.as_ref()))).collect();
-    for (k, m) in shown {
-        let n: u64 = numbered.iter().filter(|(at, _)| *at > m.tiered).map(|(_, s)| s.rows_of(&k[2..])).sum();
+    for (t, m) in shown {
+        let n: u64 = numbered.iter().filter(|(at, _)| *at > m.tiered).map(|(_, s)| s.rows_of(t)).sum();
         if n > 0 {
-            out.insert(k[2..].to_string(), n);
+            out.insert(t.clone(), n);
         }
     }
     Ok(out)
@@ -561,11 +561,11 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     // COMMENT ON, as `objects.rs` keeps it (`cm/relation/{name}`, `cm/column/{name}/{stored column}`).
     let notes: BTreeMap<String, String> = lake.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
     let mut rels = vec![];
-    let mut metas = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    let mut metas = crate::store::TABLES.all(&lake.cat).await?;
     // (the tables this session's transaction made: its own listings name them, nobody else's: `txn::made_in`)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (and none it dropped)
-    let made: Vec<_> = made.into_iter().filter_map(|t| Some((crate::store::table_key(&t), (*crate::txn::made_in(lake, &t)?).clone()))).collect();
-    metas.retain(|(k, _)| !dropped.iter().any(|d| k[2..] == **d) && !made.iter().any(|(m, _)| m == k));
+    let made: Vec<_> = made.into_iter().filter_map(|t| Some((t.clone(), (*crate::txn::made_in(lake, &t)?).clone()))).collect();
+    metas.retain(|(name, _)| !dropped.iter().any(|d| name == d) && !made.iter().any(|(m, _)| m == name));
     if !made.is_empty() {
         metas.extend(made);
         metas.sort_by(|a, b| a.0.cmp(&b.0)); // (in the catalog's order, as the scan gives it)
@@ -573,8 +573,8 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let logged = if counts { log_rows(lake, &metas).await? } else { BTreeMap::new() };
     crate::query::mark("catalog's records read");
     let mut read = HashMap::new(); // (the types read: `table_columns`)
-    for (k, m) in metas {
-        let name = &k[2..];
+    for (name, m) in metas {
+        let name = name.as_str();
         if crate::sys::hidden(name) {
             continue;
         }

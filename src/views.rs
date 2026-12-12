@@ -3737,8 +3737,8 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     }
     // (a table's checks: those that must hold, which no row written breaks, then those that keep or leave out a row, each
     // counted under its own id, and its whole-table rules, which count no rows but hold or not)
-    let tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty() || m.constraints.iter().any(|c| c.kind == crate::constraints::Kind::ForeignKey));
-    for (n, m) in tables.map(|(k, m)| (k.trim_start_matches("t/").to_string(), m)).filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
+    let tables = crate::store::TABLES.all(&lake.cat).await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty() || m.constraints.iter().any(|c| c.kind == crate::constraints::Kind::ForeignKey));
+    for (n, m) in tables.filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
         let counts = scope.whole() || scope.reads_all(&n);
         let must = m.checks.iter().map(|(name, check)| (Expect { name: name.clone(), check: check.clone(), on: OnViolation::Fail, id: String::new() }, 0));
         for (x, c) in must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))) {

@@ -74,9 +74,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             }
             // (every table using it takes the label in the same commit: a write checks its own copy)
             let mut puts = vec![(key(&name), json(&t))];
-            for (k, mut m) in users(lake, &name).await? {
+            for (table, mut m) in users(lake, &name).await? {
                 m.edit_enums(&name, |e| e.labels = t.labels.clone());
-                puts.push((k, json(&m)));
+                puts.push((table_key(&table), json(&m)));
             }
             lake.cat.commit(puts, &[]).await?;
             Ok(j!({"type": name, "added": label}))
@@ -86,9 +86,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             let to = crate::ddl::new_name(lake, &crate::text::join(crate::text::split(&name).0, &to)).await?;
             ensure!(lake.cat.get::<Type>(&key(&to)).await?.is_none(), exists(&to));
             let mut puts = vec![(key(&to), json(&t))];
-            for (k, mut m) in users(lake, &name).await? {
+            for (table, mut m) in users(lake, &name).await? {
                 m.edit_enums(&name, |e| e.of = Some(to.clone()));
-                puts.push((k, json(&m)));
+                puts.push((table_key(&table), json(&m)));
             }
             lake.cat.commit(puts, &[key(&name)]).await?;
             Ok(j!({"type": name, "renamed": to}))
@@ -103,9 +103,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 // Every column that uses the type, named as table.column (SQL's names), for the same message
                 // whichever way the drop was written.
                 let mut using = vec![];
-                for (k, m) in users(lake, &n).await? {
+                for (table, m) in users(lake, &n).await? {
                     for c in m.list().columns.iter().filter(|c| uses(c, &n)) {
-                        using.push(format!("{}.{}", &k[2..], c.name));
+                        using.push(format!("{table}.{}", c.name));
                     }
                 }
                 in_use(&n, &using)?;
@@ -131,9 +131,9 @@ async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Type)>> {
 /// The labels of the enum type `name` names in this lake, in order (`Host::enum_labels`); None when there is no such type.
 pub(crate) async fn labels(lake: &Lake, name: &str) -> Option<Vec<String>> { find(lake, name).await.ok().flatten().map(|(_, t)| t.labels) }
 
-/// The tables (their catalog keys and entries) with a column of this type, dropped columns aside.
+/// The tables (their names and entries) with a column of this type, dropped columns aside.
 async fn users(lake: &Lake, name: &str) -> Result<Vec<(String, TableMeta)>> {
-    let all = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    let all = crate::store::TABLES.all(&lake.cat).await?;
     Ok(all.into_iter().filter(|(_, m)| m.list().columns.iter().any(|c| uses(c, name))).collect())
 }
 

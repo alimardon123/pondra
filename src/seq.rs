@@ -207,7 +207,7 @@ async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<()> {
     if lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?.is_some() {
         return Ok(());
     }
-    for (_, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
+    for (_, m) in crate::store::TABLES.all(&lake.cat).await? {
         if m.list().columns.iter().filter_map(|c| c.identity.as_ref()).any(|i| i.sequence == name) {
             return Ok(());
         }
@@ -252,7 +252,7 @@ pub async fn drop_owned(lake: &Lake, meta: &TableMeta) -> Result<()> {
     }
     let numbered = |t: &TableMeta| t.list().columns.iter().filter_map(|c| Some(c.identity.as_ref()?.sequence.clone())).collect::<Vec<_>>();
     let mut used: std::collections::HashSet<String> = Default::default();
-    for (_, t) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
+    for (_, t) in crate::store::TABLES.all(&lake.cat).await? {
         used.extend(numbered(&t));
     }
     for (_, d) in crate::ddl::dropped(lake).await? {
@@ -315,9 +315,9 @@ pub async fn named_exist(lake: &Lake, expr: &str) -> Result<()> {
 
 /// A table's column whose default takes values from the sequence (`table.column`), if one does.
 async fn used_by(lake: &Lake, name: &str) -> Result<Option<String>> {
-    for (k, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
+    for (table, m) in crate::store::TABLES.all(&lake.cat).await? {
         if let Some(c) = m.list().columns.iter().find(|c| c.identity.is_none() && c.default.as_ref().is_some_and(|e| named(e).iter().any(|n| n == name))) {
-            return Ok(Some(format!("{}.{}", &k[2..], c.name)));
+            return Ok(Some(format!("{table}.{}", c.name)));
         }
     }
     Ok(None)
@@ -466,8 +466,8 @@ async fn takers(lake: &Lake, name: &str) -> Result<Vec<String>> {
                 }
             }
             None => {
-                let all = lake.cat.scan::<TableMeta>("t/", "t0").await?;
-                *by_table = all.into_iter().map(|(k, m)| (k[2..].to_string(), takes_from(&m))).filter(|(_, of)| !of.is_empty()).collect();
+                let all = crate::store::TABLES.all(&lake.cat).await?;
+                *by_table = all.into_iter().map(|(t, m)| (t, takes_from(&m))).filter(|(_, of)| !of.is_empty()).collect();
             }
         }
         anyhow::Ok(())

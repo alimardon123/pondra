@@ -951,8 +951,7 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
         return Ok(vec![]);
     }
     let mut by_folder: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (key, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = key[2..].to_string();
+    for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
         let folder = m.folder(&name).to_string();
         let (schema, table) = crate::text::split(&name);
         by_folder.entry(folder).or_default().push((schema.to_string(), table.to_string()));

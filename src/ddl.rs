@@ -212,17 +212,16 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             materialized.insert(k[2..].to_string(), sql);
         }
         materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
-        for (k, m) in l.cat.scan::<TableMeta>("t/", "t0").await? {
-            let name = &k[2..];
-            if crate::sys::hidden(name) {
+        for (name, m) in crate::store::TABLES.all(&l.cat).await? {
+            if crate::sys::hidden(&name) {
                 continue;
             }
-            let (schema, table) = split(name);
-            let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
+            let (schema, table) = split(&name);
+            let found = materialized.get(&name).or_else(|| materialized.get(&crate::once::open(&name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
             let m = Arc::new(m);
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(&name).cloned(), columns_about: Default::default(), own: m.about.clone() });
         }
         for (name, v) in QUERIES.all(&l.cat).await? {
             let (schema, view) = split(&name);
@@ -2552,11 +2551,10 @@ pub enum Use {
 /// The tables that use each folder under `data/`, and how: the live tables, and the dropped ones kept to be undropped.
 pub async fn folder_users(lake: &Lake) -> Result<std::collections::BTreeMap<String, Vec<(String, Use)>>> {
     let mut users: std::collections::BTreeMap<String, Vec<(String, Use)>> = Default::default();
-    for (k, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = &k[2..];
-        users.entry(m.folder(name).to_string()).or_default().push((name.to_string(), Use::Own));
+    for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
+        users.entry(m.folder(&name).to_string()).or_default().push((name.clone(), Use::Own));
         for folder in m.shares {
-            users.entry(folder).or_default().push((name.to_string(), Use::Shares));
+            users.entry(folder).or_default().push((name.clone(), Use::Shares));
         }
     }
     for (n, d) in dropped(lake).await? {
@@ -2659,7 +2657,7 @@ pub(crate) async fn schema_objects(lake: &Lake, name: &str) -> Result<(Vec<Strin
     let views: Vec<String> = lake.cat.scan::<Value>("v/", "v0").await?.into_iter().chain(lake.cat.scan::<Value>("q/", "q0").await?)
         .filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
     let routines: Vec<String> = lake.cat.scan::<Value>("r/", "r0").await?.into_iter().filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
-    let tables: Vec<String> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(k, _)| inside(k, 2) && !crate::sys::hidden(k)).map(|(k, _)| k[2..].to_string()).collect();
+    let tables: Vec<String> = crate::store::TABLES.all(&lake.cat).await?.into_iter().map(|(t, _)| t).filter(|t| inside(t, 0) && !crate::sys::hidden(t)).collect();
     Ok((views, routines, tables))
 }
 

@@ -127,10 +127,9 @@ pub async fn shown(lake: &Lake, ctx: &SessionContext, upto: Option<u64>, scope: 
     }
     // (a table's rows its checks left out, under its name and its own id, `views::table_checked`: shown for its retention, as a
     // view's, whatever its checks are now; a table made again under the name has none of the earlier one's)
-    for (key, m) in lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await? {
-        let name = &key[2..];
-        let Some(id) = m.marks.as_ref().filter(|_| !crate::sys::hidden(name) && (scope.whole() || scope.reads_all(name))) else { continue };
-        objects.push(name.to_string());
+    for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
+        let Some(id) = m.marks.as_ref().filter(|_| !crate::sys::hidden(&name) && (scope.whole() || scope.reads_all(&name))) else { continue };
+        objects.push(name);
         ids.push(id.clone());
         since.push(now.saturating_sub(i64::try_from(held(Some(&m))).unwrap_or(i64::MAX).saturating_mul(1_000_000)));
     }

@@ -266,8 +266,7 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
     let mut own: HashMap<(String, String), Vec<(String, Option<String>)>> = HashMap::new();
     let mut edges: Vec<((String, String), Sources)> = vec![];
     let mut queries: Vec<(String, String)> = vec![]; // (views' and materialized views' names and queries)
-    for (k, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = k[2..].to_string();
+    for (name, meta) in crate::store::TABLES.all(&lake.cat).await? {
         for c in meta.list().columns.iter().filter(|c| !c.dropped) {
             if let Some(about) = &c.about {
                 own.insert((name.clone(), c.name.clone()), crate::store::tags(about).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect());
