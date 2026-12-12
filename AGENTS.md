@@ -1706,7 +1706,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    check is off (its two analyses of a CASE's nullability disagree; the rows are the same).
    `harness.py friendly`'s last five checks fail without them.
 227. **Every kind of object is one registry entry, and its comments live apart from it** (`objects.rs`,
-   ADR-049): a new kind adds a `KINDS` entry (and a lister in `FAMILIES` for a new family), never a
+   ADR-049): a new kind adds a `KINDS` entry (and, for a new family, a lister in `Listers`, registered by the extension that owns it), never a
    listing of its own; `pondra.objects`, `SHOW CREATE`, `COMMENT ON` and `GET /kinds` read the
    registry. A comment is `cm/{family}/{name}` (a column's by its stored name), moved by a rename and
    removed by a drop in `objects::follow`, which `ddl::apply` calls. `SHOW CREATE` of every kind, run

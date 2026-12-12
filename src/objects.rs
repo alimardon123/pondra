@@ -1,8 +1,8 @@
-//! The listing of every object a lake holds, as a user's scope may see it (`list`, `lakes`, one lister per kind in `FAMILIES`),
+//! The listing of every object a lake holds, as a user's scope may see it (`list`, `lakes`, one lister per family, registered in the `Listers` section),
 //! and what the statements say of them: SHOW CREATE (`show_create`), COMMENT ON (`comment_of`) and `CREATE OR ALTER TABLE`
 //! (`Op`). Comments are kept apart (`cm/{family}/{name}`, and follow a rename or go with a drop, from `ddl::apply`). The kinds
 //! themselves, their prefixes and the registry's `kinds` section are in `kinds.rs`, which this module re-exports.
-//! A new kind is an entry in the registry's kinds section and its family's lister in `FAMILIES`.
+//! A new kind is an entry in the registry's kinds section and, for a new family, its lister in `Listers`, registered by the extension that owns the kind.
 use crate::branch::{Bases, BASES};
 /// The catalog's one listing (step 13-1): every table and view of a lake and those attached to it, as a scope may see them,
 /// with the lake each is in and what each holds. A door serves it from here (step 13-10's gate, `tools/layers.py`).
