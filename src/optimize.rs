@@ -40,6 +40,7 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
         datafusion.execution.perfect_hash_join_small_build_threshold=262144,\
         datafusion.execution.skip_physical_aggregate_schema_check=true,\
         datafusion.execution.spill_compression=lz4_frame,\
+        datafusion.optimizer.enable_window_topn=true,\
         datafusion.execution.skip_partial_aggregation_probe_ratio_threshold={SKIP_PARTIAL}");
     // (collect_spans: the planner keeps each column's place in the text it planned, so its error for an unknown column, an
     // ambiguous name or an unknown function says where the name stood (`engine::spot`), as its error for an unknown table
@@ -56,6 +57,14 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // none ran slower (join building 60 M rows 15.1 s to 10.9 s, the median 25.8 s to 22.4 s), and the full sort of 60 M
     // rows by a string reached its merge instead of its 8 GB spill limit; zstd spilled less again but sorted 43% slower.
     // `datafusion.execution.spill_compression=uncompressed` in PONDRA_SQL_OPTIONS turns it off)
+    // (enable_window_topn: a filter that keeps the first K of a ranking, `rank() OVER (PARTITION BY a ORDER BY b) <= K` or
+    // ROW_NUMBER's, keeps each partition's top K in a heap as the rows come (`PartitionedTopKExec`), not a sort of them all.
+    // TPC-DS q67 (the top 100 of each of ~11 categories over a ROLLUP of store_sales), SF1 on 3 local nodes: spread 0.74 to
+    // 0.33 s, one node 0.45 to 0.25 s; q44, q49 and q70, the other rank filters, within noise. DataFusion leaves it off for
+    // fear of many partitions: a rank by 100,000 customers, a ROW_NUMBER() <= 1 by 240,000 tickets and a rank by item and
+    // day (millions) ran 0.96, 0.91 and 0.91 times as long, best of 10 each way, the same answers; 23 M partitions under
+    // --memory-gb 1, 9.9 s against 10.7. Its heaps don't spill: a frugal retry sorts instead (`query::frugal`). Only where
+    // no window step computes another function beside the ranking: `LoneRanking`. 12-12, L7)
     // (`SKIP_PARTIAL`: a partial GROUP BY whose first 100,000 rows of a partition hold more than 30% as many groups, not 80%, hands its
     // rows on as they are, for the final one to group: grouping them twice cost more than it saved. ClickBench from
     // memory: GROUP BY URL 602 to 522 ms, (UserID, minute, SearchPhrase) 492 to 355, (SearchEngineID, ClientIP) 99 to 74, all 43
@@ -1806,6 +1815,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         match r.name() {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),
             "HashJoinBuffering" => *r = Arc::new(EarlyProbes),
+            "WindowTopN" => *r = Arc::new(LoneRanking(r.clone())),
             _ => {}
         }
     }
@@ -1861,6 +1871,31 @@ impl PhysicalOptimizerRule for GuardedPushdown {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let over = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<ProjectionExec>().and_then(|p| p.input().downcast_ref::<FilterExec>()).is_some_and(|f| f.projection().is_some());
         match plan.exists(|p| Ok(over(p)))? {
+            true => Ok(plan),
+            false => self.0.optimize(plan, config),
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
+}
+
+/// DataFusion's `WindowTopN` (`enable_window_topn`, on in `config`) only where no window step computes more than one
+/// window function. It cuts a window step's input to each partition's top K and checks only the ranking the filter reads,
+/// so another function of that step (`lead(v) OVER w`, `count(*) OVER w` beside `row_number() OVER w`) was computed over
+/// the cut rows: the K-th row's `lead` came out NULL (L1's review of #1648). A plan with such a step is left as it was.
+#[derive(Debug)]
+struct LoneRanking(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl PhysicalOptimizerRule for LoneRanking {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::physical_plan::windows::BoundedWindowAggExec;
+        match plan.exists(|p| Ok(p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)))? {
             true => Ok(plan),
             false => self.0.optimize(plan, config),
         }
@@ -4021,6 +4056,28 @@ mod tests {
             Some(j) => Some(Arc::clone(j.left())),
             None => plan.children().into_iter().find_map(build_side_of),
         }
+    }
+
+    /// A filter that keeps a ranking's first K keeps each partition's top K as its rows come (`PartitionedTopKExec`, the
+    /// `enable_window_topn` of `config`), not a sort of them all, and answers as that sort does.
+    #[tokio::test]
+    async fn a_rank_filter_keeps_each_partitions_top_k_as_the_rows_come() {
+        let ctx = crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        ctx.sql("CREATE TABLE s (c INT, v INT) AS SELECT x % 3, (x * 7) % 11 FROM generate_series(1, 300) AS t(x)").await.unwrap().collect().await.unwrap();
+        let sql = "SELECT c, v, rk FROM (SELECT c, v, rank() OVER (PARTITION BY c ORDER BY v DESC) AS rk FROM s) WHERE rk <= 2 ORDER BY c, v, rk";
+        let text = plan_text(&ctx, sql).await;
+        assert!(text.contains("PartitionedTopKExec"), "{text}");
+        let sorting = crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        sorting.sql("SET datafusion.optimizer.enable_window_topn = false").await.unwrap().collect().await.unwrap(); // (DataFusion's own default)
+        sorting.register_table("s", ctx.table_provider("s").await.unwrap()).unwrap();
+        assert!(!plan_text(&sorting, sql).await.contains("PartitionedTopKExec"));
+        let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(sql).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
+        assert_eq!(rows(&ctx).await, rows(&sorting).await);
+        // (a step with another function beside the ranking keeps its sort: each function over every row)
+        let beside = "SELECT c, v, rn, nx, n FROM (SELECT c, v, row_number() OVER w AS rn, lead(v) OVER w AS nx, count(*) OVER w AS n FROM s WINDOW w AS (PARTITION BY c ORDER BY v DESC)) WHERE rn <= 2 ORDER BY c, rn";
+        assert!(!plan_text(&ctx, beside).await.contains("PartitionedTopKExec"));
+        let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(beside).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
+        assert_eq!(rows(&ctx).await, rows(&sorting).await);
     }
 
     /// A query's physical plan as `displayable` shows it (inputs indented).

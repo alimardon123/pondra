@@ -389,7 +389,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     let _ = lake.to.set(to.clone()); // (a follower's sequences' values: the leader's sequencer)
     let log = (!reader).then(|| Arc::new(log::Log::start(lake.clone(), Duration::from_millis(s.flush_ms), to)));
     lake.node.trace("the sequencer");
-    python::init(s.python.clone());
+    python::init(s.python.clone(), lake.node.life.program().ok()); // (the Python beside the program is one to try: `python::candidates`)
     if s.auth.on() {
         lake.node.tokens.store(true, std::sync::atomic::Ordering::Relaxed); // (this node's doors take tokens: `auth::tokens_on`)
     }
@@ -1297,6 +1297,40 @@ mod tests {
             assert!(looked("INSERT INTO t VALUES (4, 'four', 40)", HashMap::new()).await.unwrap().is_none(), "a write: SQL's");
             let renamed = looked("SELECT name AS n FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup with an alias");
             assert_eq!(json(&renamed), serde_json::json!([{"n": "one"}]), "the alias's column holds the value, not NULL");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A key written as a whole-number constant is looked up as its value (`serve::folded`); one past an i64, or past its
+    /// column's type (`2147483647 + 1` for an INT key), is SQL's, and answers as SQL does with the key on the right (which
+    /// is never a lookup).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_constant_key_is_looked_up_and_one_its_type_cant_hold_is_sqls() {
+        use std::collections::HashMap;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ti (id INT PRIMARY KEY, v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ti VALUES (86415, 'a'), (-5, 'b'), (2147483647, 'max')").await.unwrap();
+            let looked = |sql: String| {
+                let (lake, scope) = (app.lake.clone(), node.scope.clone());
+                async move { crate::statement::lookup(&lake, &sql, &HashMap::new(), &scope).await.unwrap().is_some() }
+            };
+            for (key, want) in [("7 * 12345", "a"), ("-5", "b"), ("(2147483640 + 7) * 1", "max")] {
+                let sql = format!("SELECT v FROM ti WHERE id = {key}");
+                assert!(looked(sql.clone()).await, "{key}: a lookup");
+                assert_eq!(run_sql(&app, &node, &sql).await.unwrap(), want, "{key}");
+            }
+            for past in ["2147483647 + 1", "9223372036854775807 + 1", "-2147483647 - 2"] {
+                let (left, right) = (format!("SELECT v FROM ti WHERE id = {past}"), format!("SELECT v FROM ti WHERE {past} = id"));
+                assert!(!looked(left.clone()).await, "{past}: SQL's");
+                match (run_sql(&app, &node, &left).await, run_sql(&app, &node, &right).await) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{past}: as SQL answers it"),
+                    (Err(_), Err(_)) => {}
+                    (a, b) => panic!("{past}: {a:?} against SQL's {b:?}"),
+                }
+            }
             marks.abort();
         })
         .await
@@ -4997,7 +5031,7 @@ mod tests {
             on_topic(&app, &node, "CREATE MATERIALIZED VIEW f (CONSTRAINT f_k PRIMARY KEY (key) NOT ENFORCED) AS SELECT key AS key WITH (label = 'Key'), value FROM 'kafka://127.0.0.1:9/clicks'").await.unwrap();
             let e = crate::ddl::failed_after_drop(&app.lake, "f", anyhow::anyhow!("a fill failed"), &node).await.unwrap();
             assert_eq!(format!("{e:#}"), "a fill failed");
-            assert!(app.lake.cat.get::<crate::feeds::Feed>(&crate::feeds::feed_key("f")).await.unwrap().is_some(), "f's feed is back");
+            assert!(app.lake.cat.get::<crate::views::Feed>(&crate::views::feed_key("f")).await.unwrap().is_some(), "f's feed is back");
             let f = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("f")).await.unwrap().unwrap();
             assert!(f.output_about("key").is_some_and(|a| a.get("label") == Some(&serde_json::json!("Key"))), "f's label");
             assert!(crate::facts::key_facts_in(&app.lake, "f").await.unwrap().is_some_and(|fs| format!("{fs:?}").contains("key")), "f's key fact");
@@ -6730,6 +6764,64 @@ mod tests {
             let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec!["x".into(), "y".into()], rows: None }]));
             let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
             assert_eq!(ask(ann.scope).await, Vec::<String>::new(), "granted x and y: not z, nor that it was added");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// `pondra.health` (step 12) gives a table's facts a row each, as the tables that hold them show them: the table, its
+    /// newest write, each check with the rows that broke it, a column's tag; each broken check's next query runs and finds
+    /// the rows it names. A user who may not read the table sees none of its rows.
+    #[test]
+    fn health_lists_a_tables_facts_and_the_query_to_run_next() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(health_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn health_steps() {
+        use crate::users::{Access, Grant, On};
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let json = |b: Vec<datafusion::arrow::array::RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            for sql in ["CREATE TABLE t (a BIGINT, b TEXT, CONSTRAINT small EXPECT (a < 100), CONSTRAINT positive CHECK (a > 0) ON VIOLATION DROP ROW)",
+                "INSERT INTO t VALUES (-1, 'x'), (5, 'y'), (500, 'z')", "ALTER TABLE t ALTER COLUMN b SET TAG pii", "CREATE TABLE u (x BIGINT)"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            Box::pin(app.tier_all(0)).await.unwrap();
+            let health = "SELECT fact, column_name, name, detail, rows, ok, next_action FROM pondra.health WHERE table_name = 't' ORDER BY fact, name";
+            let shown = json(Box::pin(app.query(health, None, &node.scope)).await.unwrap());
+            let version = shown.as_array().unwrap().iter().find(|r| r["fact"] == "newest").map(|r| r["detail"].clone()).unwrap_or_default();
+            assert_eq!(shown, j!([
+                {"fact": "check", "name": "positive", "detail": "a > 0", "rows": 1, "ok": false, "next_action": "SELECT row, time FROM pondra.rejects WHERE object = 't' AND rule = 'positive'"},
+                {"fact": "check", "name": "small", "detail": "a < 100", "rows": 1, "ok": false, "next_action": "SELECT * FROM \"t\" WHERE NOT (a < 100)"},
+                {"fact": "newest", "name": "write", "detail": version, "rows": 2,
+                 "next_action": "SELECT version, at, change, rows FROM pondra.table_metrics WHERE table_name = 't' AND column_name IS NULL ORDER BY version DESC LIMIT 48"},
+                {"fact": "object", "name": "table", "rows": 2},
+                {"fact": "tag", "column_name": "b", "name": "pii"},
+            ]));
+            // (each next query runs, and finds what its fact says)
+            let next = |i: usize| shown[i]["next_action"].as_str().unwrap().to_string();
+            let rejected = json(Box::pin(app.query(&next(0), None, &node.scope)).await.unwrap());
+            assert!(rejected.as_array().unwrap().len() == 1 && rejected[0]["row"].as_str().unwrap().contains("-1"), "{rejected}");
+            assert_eq!(json(Box::pin(app.query(&next(1), None, &node.scope)).await.unwrap()), j!([{"a": 500, "b": "z"}]));
+            let versions = json(Box::pin(app.query(&next(2), None, &node.scope)).await.unwrap());
+            assert!(versions.as_array().unwrap().iter().any(|r| r["change"] == "write" && r["rows"] == 2), "{versions}");
+            // (a user granted u alone sees none of t's rows, and u's own)
+            let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("u".into()), columns: vec![], rows: None }]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            let seen = json(Box::pin(app.query("SELECT table_name, fact FROM pondra.health WHERE table_name IN ('t', 'u') ORDER BY 1, 2", None, &ann.scope)).await.unwrap());
+            let seen: Vec<&serde_json::Value> = seen.as_array().unwrap().iter().collect();
+            assert!(seen.iter().all(|r| r["table_name"] == "u") && seen.iter().any(|r| r["fact"] == "object"), "{seen:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

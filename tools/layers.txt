@@ -108,6 +108,7 @@ authored engine
 avg engine
 branch engine
 backup engine
+memory engine  # (a lake in memory moving out: ALTER DATABASE … SET LOCATION's copy and settle; the host only stops and starts the node)
 casts engine
 change engine
 chosen engine
@@ -193,6 +194,7 @@ read_by engine
 table_metrics engine
 monitors engine
 anomalies engine
+health engine
 seasonal engine
 lifted engine
 type_names base
@@ -351,7 +353,6 @@ lib hosts
 library hosts
 sim hosts
 main hosts
-memory hosts
 memory_lake catalog
 node hosts
 page hosts
