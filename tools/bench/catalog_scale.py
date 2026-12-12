@@ -23,9 +23,11 @@ job's own, from /metrics (`pondra_background_run_seconds_total{job="monitors"}`)
 from that start: a full look at every table. Then ten tables that hold key facts (`UNIQUE (k) NOT ENFORCED`, two
 duplicate rows each, made at the first step) get one row each, right after a run ends, and the next run is measured
 (`monitors_after_commits`: ten tables looked at, ten facts counted). `monitors_idle` is the run after that, with no
-commit between. The bar: `monitors_after_commits` and `monitors_idle` the same at every step (upkeep follows commits,
-not tables); `monitors_full` grows with the tables (it is daily). (The catalog records read in a run's window are not
-given: the node's other rounds read in that window too, many times more at 100,000 tables, see the idle rates.)
+commit between. Then the leader starts once more without the test pace, so the rows after these, and the next step's,
+measure a leader at its own paces, as a run without `--monitors` does. The bar: `monitors_after_commits` and
+`monitors_idle` the same at every step (upkeep follows commits, not tables); `monitors_full` grows with the tables (it
+is daily). (The catalog records read in a run's window are not given: right after a grow the leader's other rounds still
+read the grow's leftovers in that window, until they are let go after the grace, see `leader_idle_later_*`.)
 
 A CREATE TABLE reads its own records since piece 10c, so the four steps take about half an hour on 4 cores
 (`logs/catalog-scale/`: each run's numbers, and docs/roadmap.md's row "Many tables in one lake").
@@ -281,6 +283,10 @@ try:
         leader, row["leader_start_s"] = start(A.port, extra={"PONDRA_TEST_EVERY_SECS": "10"} if A.monitors else None)
         if A.monitors:  # (at once: the first sweep runs from the start, and rss_settled's seconds would pass it)
             row.update(monitors(A.port, first=n == STEPS[0]))
+            # (and once more without the test pace: the rows after this one, and the next step's, measure a leader whose
+            # jobs keep their own periods, as an unflagged run's does)
+            stop(leader)
+            leader, row["leader_start_s"] = start(A.port)
         row["leader_restarted_rss_mb"] = rss_settled(leader.pid)
         out["steps"].append(row)
         print(json.dumps(row), flush=True)
