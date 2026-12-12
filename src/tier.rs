@@ -827,6 +827,7 @@ pub struct Rounds {
     next: AtomicUsize,
     floors: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>>,
     swept: std::sync::Mutex<(u64, std::collections::HashMap<String, u64>)>,
+    upkeep: std::sync::Mutex<Vec<(String, String)>>, // (I9g: the live own tables, and their folders, the orphan sweep's last hourly turn found: `own_upkeeps` keeps them up outside the lake's lock)
     being_merged: std::sync::Mutex<std::collections::HashSet<String>>, // (`BeingMerged`)
 }
 
@@ -1576,6 +1577,98 @@ async fn own_folder_gone(lake: &Lake, folder: &str, ends_ms: u64) -> Result<()> 
     Ok(())
 }
 
+/// (I9g) The live own tables (CREATE TABLE … USING iceberg), with their folders, that `own_upkeeps` keeps up next: those the orphan
+/// sweep's hourly turn found (`collect_orphans`, under the lake's lock, which their upkeep doesn't hold while it reads), never a dropped
+/// table's (its folder goes whole when its drop expires, `expire_with`; a drop is kept for the table's retention, its snapshots' span).
+pub(crate) fn queue_upkeeps(lake: &Lake, tables: Vec<(String, String)>) -> Result<()> {
+    *lake.state::<Rounds>()?.upkeep.lock().unwrap() = tables;
+    Ok(())
+}
+
+/// (I9g) The own tables the last hourly turn queued (`queue_upkeeps`), each kept up as of now (`own_upkeep`), from the compaction step
+/// before it takes the lake's lock (`App::compact_step`), so their reads of lists and manifests stall no writer: each takes `lock` only
+/// for its move. `grace_ms`: the lake's (`App::retain_ms`). One whose upkeep fails is named and counted (`background_failures_total`,
+/// `job="tiering"`, as the round it runs in), and the others go on.
+pub async fn own_upkeeps(lake: &Lake, lock: &crate::lake_lock::LakeLock, grace_ms: u64) {
+    let Ok(rounds) = lake.state::<Rounds>() else { return };
+    let tables = std::mem::take(&mut *rounds.upkeep.lock().unwrap());
+    if tables.is_empty() {
+        return;
+    }
+    let (now, held) = match crate::pins::held(lake).await {
+        Ok(held) => (crate::log::now_ms(), held),
+        Err(e) => {
+            eprintln!("upkeep of own tables: {e:#}");
+            lake.node.metrics.job_failed("tiering");
+            return;
+        }
+    };
+    for (name, _) in tables {
+        if let Err(e) = own_upkeep(lake, &name, now, grace_ms, held, false, lock).await {
+            eprintln!("upkeep of {name}: {e:#}");
+            lake.node.metrics.job_failed("tiering");
+        }
+    }
+}
+
+/// (I9g) An own table's upkeep as of `now`, as an INSERT into it is written: its format's work outside the lake's lock (`own_read`),
+/// then its move under `lock` (`own_point`). A move another write beat (an INSERT landed while it read) is read and written again, three
+/// times at most this turn, else the next hourly turn goes again; a file it wrote and didn't point at is left for the orphan pass.
+/// `held`: `pins::held`'s. `orphans`: its format says too what its kept chain names (I9g-2).
+pub(crate) async fn own_upkeep(lake: &Lake, name: &str, now: u64, grace_ms: u64, held: Option<(u64, u64)>, orphans: bool, lock: &crate::lake_lock::LakeLock) -> Result<()> {
+    for _ in 0..3 {
+        let Some((from, up)) = own_read(lake, name, now, grace_ms, held, orphans).await? else { return Ok(()) };
+        if own_point(lake, lock, name, &from, &up).await? {
+            return Ok(());
+        }
+    }
+    Ok(()) // (beaten each time: the next hourly turn goes again)
+}
+
+/// (I9g) `own_upkeep`'s reads, outside the lake's lock: the pointer its entry has (`from`), and its format's upkeep there
+/// (`TableFormat::upkeep`), which lets go of the snapshots no longer current by its retention's start (its `retention`, else
+/// `ddl::KEEP_MS`, at least the lake's grace `grace_ms`) or by the oldest pinned moment (`held`) if that is earlier, though not before the
+/// table was made (a reader older than it reads none of it); and of its past metadata current only before the grace. None: no such
+/// table, or one its format keeps none up of.
+pub(crate) async fn own_read(lake: &Lake, name: &str, now: u64, grace_ms: u64, held: Option<(u64, u64)>, orphans: bool) -> Result<Option<(String, crate::table_formats::Upkept)>> {
+    let Some(meta) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(None) };
+    let Some(upkeep) = meta.kept_by().and_then(crate::table_formats::named).and_then(|f| f.upkeep) else { return Ok(None) };
+    let Some(from) = meta.ext.as_ref().and_then(|s| s.urls.first()).cloned() else { return Ok(None) };
+    let pinned = held.map_or(u64::MAX, |p| p.0).max(meta.made.map_or(0, |m| m.1)); // (a reader older than the table reads none of it)
+    let keep = crate::table_formats::Keep {
+        snapshots_from: now.saturating_sub(keep_ms(&meta).max(grace_ms)).min(pinned),
+        metadata_from: now.saturating_sub(grace_ms).min(pinned),
+        named: orphans,
+    };
+    Ok(Some((from, upkeep(lake, name, &meta, keep).await?)))
+}
+
+/// (I9g) `own_upkeep`'s move, under the lake's `lock` (as `App::record_pointer`'s is, and its check: `write::record_pointer`): the entry
+/// read again, and pointed at the file its format wrote (`Upkept::to`) only if it still points at `from` (false: another write moved
+/// it, or the table went, meanwhile: read again). In the same commit, its past kept from its oldest snapshot kept (`past_from`:
+/// `past::own_then` refuses a moment before it; its versions are snapshot ids, so only the time is read, the version is the log's end
+/// now), and what only the snapshots let go named put in its garbage as of now: `expire_with` deletes them once the lake's grace has
+/// passed and no statement that began before this still runs (`readings.rs`), as a Pondra table's replaced files. True: moved, or
+/// nothing to move.
+pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, from: &str, up: &crate::table_formats::Upkept) -> Result<bool> {
+    let Some(to) = &up.to else { return Ok(true) };
+    let key = table_key(name);
+    let _guard = lock.lock().await;
+    let Some(mut entry) = lake.cat.get::<TableMeta>(&key).await? else { return Ok(false) };
+    match entry.ext.as_mut().and_then(|s| s.urls.first_mut()) {
+        Some(at) if at.as_str() == from => *at = to.clone(),
+        _ => return Ok(false),
+    }
+    if let Some(ms) = up.past_from_ms {
+        let v = lake.visible();
+        entry.past_from = Some(entry.past_from.map_or((v, ms), |(a, b)| (a.max(v), b.max(ms))));
+    }
+    let at = crate::log::now_ms();
+    entry.garbage.extend(up.gone.iter().map(|p| (p.clone(), at)));
+    lake.cat.commit(vec![(key, json(&entry))], &[]).await?;
+    Ok(true)
+}
+
 /// The position-delete files the table's files name: a replaced file's stay while another names
 /// them, and go with the last (the orphan sweep's).
 async fn named_deletes(lake: &Lake, meta: &TableMeta) -> Result<std::collections::HashSet<String>> {
@@ -1591,7 +1684,7 @@ async fn named_deletes(lake: &Lake, meta: &TableMeta) -> Result<std::collections
 /// a huge bulk insert writes its files long before it commits them.) One part of the lake at a
 /// time, never the whole bucket at once (C5): `log/`, each table's folder, and the folders of
 /// tables gone, each looked at once a day at most, and in each hourly round only as many as a day
-/// of rounds needs to cover them all.
+/// of rounds needs to cover them all. Hourly, first, it hands the live own tables to their upkeep, which runs outside the lake's lock (`queue_upkeeps`, I9g).
 async fn collect_orphans(lake: &Lake) -> Result<()> {
     use futures::TryStreamExt;
     const HOUR: u64 = 3_600_000;
@@ -1623,6 +1716,7 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     }
     let key = |raw: &str| Path::from(raw).to_string(); // (a path as the store lists it: a few characters escaped)
     let mut tables = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    queue_upkeeps(lake, tables.iter().filter(|(_, m)| m.kept_by().is_some()).map(|(k, m)| (k[2..].to_string(), m.folder(&k[2..]).to_string())).collect())?; // (I9g: the live own tables, before the dropped ones join `tables`: a dropped one's folder goes whole when its drop expires)
     for (n, d) in crate::ddl::dropped(lake).await? {
         tables.push((format!("t/{n}"), d.meta)); // (kept to be undropped: its files are in use)
         tables.extend(d.deleted.map(|m| (format!("t/{}", crate::sys::deleted(&n)), m)));

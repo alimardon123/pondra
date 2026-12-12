@@ -58,6 +58,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     prime: Some(|lake, spec, meta, scope| Box::pin(async move { if spec.options.contains_key("namespace") { crate::catalogs::prime(lake, spec, meta, scope).await } else { Ok(()) } })),
     splits: Some(crate::table_formats::by_offsets),
     first: Some(crate::iceberg::first),
+    upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {
@@ -248,6 +249,123 @@ async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Re
     let e = Arc::new(crate::avro::records(&crate::reach::get(&crate::ext::Asking { lake, scope }, &path).await?)?);
     let bytes = e.iter().map(crate::ledger::json_bytes).sum();
     let left = kept.0.lock().unwrap_or_else(|e| e.into_inner()).put(path, e.clone(), bytes);
+    drop(left); // (let go of outside the lock)
+    Ok(e)
+}
+
+/// The most past metadata files an own table's log keeps (I9g, `upkeep`): Iceberg's own default (`write.metadata.previous-versions-max`).
+const METADATA_KEPT: usize = 100;
+
+fn snapshot_id(s: &Value) -> i64 { s["snapshot-id"].as_i64().unwrap_or(-1) }
+
+/// An own table's upkeep (I9g, `TableFormat::upkeep`: CREATE TABLE … USING iceberg), on the metadata its entry points at. Its snapshots
+/// no longer current by `keep.snapshots_from` go: on its main line (the current snapshot, then each one's parent), the first whose next
+/// one came by then, and every one before it; never the current one or one a ref names, and one off the main line stays (none is, today).
+/// Its next metadata file (`to`) leaves them out, and its log keeps the past metadata files current by `keep.metadata_from`, the newest
+/// `METADATA_KEPT`: written only when a snapshot goes or the log is longer than that, so an idle table is left as it is. `gone`: what only
+/// the snapshots let go name, and the past metadata files that left the log no longer current by then (one only the cap took out stays,
+/// for the orphan pass). Read and written with the lake's own client, in the table's folder only: a path its metadata names elsewhere is
+/// neither deleted nor counted. The caller points the entry at `to` (`tier::own_point`, under the lake's lock; this runs outside it).
+async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_formats::Keep) -> Result<crate::table_formats::Upkept> {
+    use std::collections::HashSet;
+    let folder = format!("data/{}/", meta.folder(name));
+    let pointer = meta.ext.as_ref().and_then(|s| s.urls.first()).with_context(|| format!("{name}: no metadata pointer"))?;
+    ensure!(pointer.starts_with(&format!("{folder}metadata/")) && pointer.ends_with(".metadata.json") && !crate::lake_files::leaves(pointer), "{name}: its metadata {pointer} isn't a metadata file in its folder");
+    let current: Value = serde_json::from_slice(&lake.object(pointer).await.with_context(|| format!("{name}: reading its metadata {pointer}"))?)?;
+    let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(&folder));
+    let snaps: Vec<Value> = current["snapshots"].as_array().cloned().unwrap_or_default();
+    // (its main line, newest first)
+    let mut line: Vec<&Value> = vec![];
+    let mut at = current["current-snapshot-id"].as_i64().filter(|i| *i >= 0);
+    while let Some(s) = at.and_then(|i| snaps.iter().find(|s| snapshot_id(s) == i)) {
+        if line.iter().any(|l| snapshot_id(l) == snapshot_id(s)) {
+            break; // (a loop: none in a table its own writer wrote)
+        }
+        line.push(s);
+        at = s["parent-snapshot-id"].as_i64();
+    }
+    let refs: HashSet<i64> = current["refs"].as_object().into_iter().flatten().filter_map(|(_, r)| r["snapshot-id"].as_i64()).collect();
+    let mut let_go: HashSet<i64> = HashSet::new();
+    let mut next_came: Option<i64> = None; // (when the one after it came: None for the current one)
+    for s in line.iter().copied() {
+        if !let_go.is_empty() || next_came.is_some_and(|t| t <= keep.snapshots_from as i64) {
+            let_go.insert(snapshot_id(s));
+        }
+        next_came = s["timestamp-ms"].as_i64();
+    }
+    let_go.retain(|i| !refs.contains(i));
+    // (its past is whole from its oldest snapshot kept on the main line, once one before it went)
+    let past_from_ms = match line.iter().any(|s| let_go.contains(&snapshot_id(s))) {
+        true => line.iter().copied().take_while(|s| !let_go.contains(&snapshot_id(s))).last().and_then(|s| s["timestamp-ms"].as_u64()),
+        false => None,
+    };
+    // (its metadata log, with the file the entry points at now: each current from its time until the next one's)
+    let mut log: Vec<Value> = current["metadata-log"].as_array().cloned().unwrap_or_default();
+    let logged = log.len();
+    log.push(serde_json::json!({"metadata-file": lake.full(pointer), "timestamp-ms": current["last-updated-ms"]}));
+    let now = crate::clock::wall_ms() as i64;
+    let ends: Vec<i64> = (0..log.len()).map(|i| log.get(i + 1).map_or(now, |e| e["timestamp-ms"].as_i64().unwrap_or(0))).collect();
+    let from = (0..log.len()).rev().take_while(|i| ends[*i] > keep.metadata_from as i64).last().unwrap_or(log.len()).max(log.len().saturating_sub(METADATA_KEPT));
+    let write = !let_go.is_empty() || logged > METADATA_KEPT;
+    let mut up = crate::table_formats::Upkept { past_from_ms, ..Default::default() };
+    if !write && !keep.named {
+        return Ok(up); // (nothing to let go, nothing asked: its metadata alone read)
+    }
+    let kept: Vec<&Value> = snaps.iter().filter(|s| !let_go.contains(&snapshot_id(s))).collect();
+    for s in kept.iter().copied() {
+        up.named.extend(snapshot_objects(lake, &folder, s).await?);
+    }
+    if !write {
+        up.named.extend(log.iter().filter_map(|e| ours(e["metadata-file"].as_str()?))); // (the pointer's file is the log's last here)
+        return Ok(up);
+    }
+    let mut gone: HashSet<String> = HashSet::new();
+    for s in snaps.iter().filter(|s| let_go.contains(&snapshot_id(s))) {
+        gone.extend(snapshot_objects(lake, &folder, s).await?);
+    }
+    gone.retain(|p| !up.named.contains(p)); // (never what a kept snapshot names)
+    gone.extend(log[..from].iter().zip(&ends).filter(|(_, end)| **end <= keep.metadata_from as i64).filter_map(|(e, _)| ours(e["metadata-file"].as_str()?)));
+    let mut next = current.clone();
+    next["snapshots"] = Value::Array(kept.iter().map(|s| (*s).clone()).collect());
+    next["snapshot-log"] = Value::Array(current["snapshot-log"].as_array().into_iter().flatten().filter(|e| e["snapshot-id"].as_i64().is_some_and(|i| !let_go.contains(&i))).cloned().collect());
+    next["metadata-log"] = Value::Array(log[from..].to_vec());
+    next["last-updated-ms"] = serde_json::json!(now);
+    let number: u64 = pointer.rsplit('/').next().and_then(|f| f.split('-').next()).and_then(|n| n.parse().ok()).with_context(|| format!("{pointer}: which version is this metadata?"))?;
+    let to = format!("{folder}metadata/{:05}-{}.metadata.json", number + 1, uuid::Uuid::new_v4());
+    lake.put(&to, serde_json::to_vec_pretty(&next)?).await?;
+    up.named.insert(to.clone());
+    up.named.extend(log[from..].iter().filter_map(|e| ours(e["metadata-file"].as_str()?)));
+    gone.retain(|p| !up.named.contains(p));
+    up.gone = gone.into_iter().collect();
+    up.to = Some(to);
+    Ok(up)
+}
+
+/// The objects an own table's snapshot names, lake-relative, in `folder` only (I9g, `upkeep`): its manifest list, the manifests in it,
+/// and every file those name (data and deletes, whatever their entries' status).
+async fn snapshot_objects(lake: &Lake, folder: &str, s: &Value) -> Result<Vec<String>> {
+    let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(folder));
+    let Some(list) = s["manifest-list"].as_str().and_then(ours) else { return Ok(vec![]) };
+    let mut out = vec![];
+    for m in crate::avro::records(&lake.object(&list).await?)? {
+        let Some(path) = m["manifest_path"].as_str().and_then(ours) else { continue };
+        out.extend(own_manifest(lake, &path).await?.iter().filter_map(|e| e["data_file"]["file_path"].as_str().and_then(ours)));
+        out.push(path);
+    }
+    out.push(list);
+    Ok(out)
+}
+
+/// An own table's manifest (lake-relative), read with the lake's own client and kept as `manifest` keeps one, by its full URL (I9g).
+async fn own_manifest(lake: &Lake, path: &str) -> Result<Arc<Vec<Value>>> {
+    let kept = lake.state::<Manifests>()?;
+    let key = lake.full(path);
+    if let Some(e) = kept.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Ok(e);
+    }
+    let e = Arc::new(crate::avro::records(&lake.object(path).await?)?);
+    let bytes = e.iter().map(crate::ledger::json_bytes).sum();
+    let left = kept.0.lock().unwrap_or_else(|e| e.into_inner()).put(key, e.clone(), bytes);
     drop(left); // (let go of outside the lock)
     Ok(e)
 }

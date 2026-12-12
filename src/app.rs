@@ -570,6 +570,7 @@ impl App {
         if crate::backup::frozen(&self.lake) {
             return Ok((Duration::ZERO, Duration::ZERO)); // (its tables never change: the tier step tends its clones' pins)
         }
+        crate::tier::own_upkeeps(&self.lake, &self.lock, self.retain_ms).await; // (I9g: the own tables the last hourly sweep queued, kept up outside the lake's lock, which each move takes)
         crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since: a tier step's folds too)
         let untidy: Vec<String> = {
             // Tables with files to merge or seal (bulk INSERTs don't go through the log), or history to let go.
