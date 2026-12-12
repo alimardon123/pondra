@@ -16,23 +16,33 @@ use datafusion::scalar::ScalarValue;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-/// Decoded blocks (least recently used out past `new`'s bytes), the rows lookups found in blocks too big to keep whole,
-/// and files' indexes, per node.
+/// Decoded blocks and the rows lookups found in blocks too big to keep whole, in one budget (least recently used out past
+/// `new`'s bytes), and files' indexes, per node.
 pub struct Groups {
-    rows: Mutex<ByteLru<(String, usize), (RecordBatch, bool, bool)>>, // (rows, sorted by key, whole: else its key alone), each charged its rows' memory
-    found: Mutex<ByteLru<(String, usize, usize), RecordBatch>>,      // (by file, block and first place: rows read around a key, `SLAB`)
+    kept: Mutex<ByteLru<Held, Kept>>, // (each charged its rows' memory)
     indexes: Mutex<HashMap<String, Arc<dyn BlockIndex>>>,
 }
 
-/// The row groups and rows held for lookups (at most `max` bytes, and a quarter of it in rows), the least recently used
-/// given back first, rows before blocks.
-impl Charged for Groups {
-    fn held(&self) -> usize { self.rows.held() + self.found.held() }
+/// What a lookup keeps of a file: a block decoded (`block`), or the rows read around a key in a block too big to keep
+/// whole (`row_at`, `SLAB`), by block and first place.
+#[derive(Hash, PartialEq, Eq)]
+enum Held {
+    Block(String, usize),
+    Rows(String, usize, usize),
+}
 
-    fn give_back(&self, bytes: usize) -> usize {
-        let rows = self.found.give_back(bytes);
-        rows + self.rows.give_back(bytes.saturating_sub(rows))
-    }
+/// A block's rows, sorted by key or not, and whole or its key alone; or the rows read around a key.
+#[derive(Clone)]
+enum Kept {
+    Block(RecordBatch, bool, bool),
+    Rows(RecordBatch),
+}
+
+/// The blocks and rows held for lookups (at most `max` bytes), the least recently used given back first.
+impl Charged for Groups {
+    fn held(&self) -> usize { self.kept.held() }
+
+    fn give_back(&self, bytes: usize) -> usize { self.kept.give_back(bytes) }
 
     fn gives_back(&self) -> bool { true }
 
@@ -40,9 +50,10 @@ impl Charged for Groups {
 }
 
 impl Groups {
-    /// At most `max` bytes in all: a quarter of it in rows found, the rest in blocks (each its own LRU: given `max`, the
-    /// blocks held their whole budget beside the rows' quarter, 1.25 times it, 12-01 audit L15).
-    pub fn new(max: usize) -> Self { Groups { rows: Mutex::new(ByteLru::new(max - max / 4)), found: Mutex::new(ByteLru::new(max / 4)), indexes: Default::default() } }
+    /// At most `max` bytes in all, blocks and rows found alike: one LRU. (A quarter of it for rows found held out a 2M-row
+    /// table's, 88 MB of 67 at a 512 MB cache, while its blocks' keys held 16 MB of the rest: a quarter of its lookups read
+    /// their pages again, 0.44 ms a lookup against 0.10 ms, 12-12.)
+    pub fn new(max: usize) -> Self { Groups { kept: Mutex::new(ByteLru::new(max)), indexes: Default::default() } }
 }
 
 /// A lake's row groups for lookups, made as it opens (`lake_state::Registered::add_at_open`): its caches give memory back
@@ -854,9 +865,9 @@ async fn index(lake: &Lake, f: &DataFile) -> Result<Arc<dyn BlockIndex>> {
 /// (`WHOLE`), else its key columns `key` alone; whether it is sorted by the first (files are written sorted by key; older
 /// ones may not be); and whether it is whole.
 async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &[&str]) -> Result<(RecordBatch, bool, bool)> {
-    let id = (f.path.clone(), g);
-    if let Some(b) = groups(lake).rows.lock().unwrap().get(&id) {
-        return Ok(b.clone());
+    let id = Held::Block(f.path.clone(), g);
+    if let Some(Kept::Block(b, sorted, whole)) = groups(lake).kept.lock().unwrap().get(&id) {
+        return Ok((b.clone(), *sorted, *whole));
     }
     let whole = index.decoded(g).is_none_or(|b| b <= WHOLE);
     let batch = match whole {
@@ -867,7 +878,7 @@ async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key:
     let n = col.len();
     let sorted = n < 2 || lt_eq(&col.slice(0, n - 1), &col.slice(1, n - 1))?.true_count() == n - 1;
     let bytes = batch.get_array_memory_size();
-    let left = groups(lake).rows.lock().unwrap().put(id, (batch.clone(), sorted, whole), bytes);
+    let left = groups(lake).kept.lock().unwrap().put(id, Kept::Block(batch.clone(), sorted, whole), bytes);
     drop(left); // (let go of outside the lock)
     Ok((batch, sorted, whole))
 }
@@ -883,8 +894,11 @@ const SLAB: u64 = 256 << 10;
 async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: usize) -> Result<RecordBatch> {
     let n = index.rows(g).zip(index.decoded(g)).map_or(1, |(rows, bytes)| (SLAB * rows as u64 / bytes.max(1)).clamp(1, rows.max(1) as u64) as usize);
     let from = i - i % n;
-    let id = (f.path.clone(), g, from);
-    let kept = groups(lake).found.lock().unwrap().get(&id).cloned();
+    let id = Held::Rows(f.path.clone(), g, from);
+    let kept = match groups(lake).kept.lock().unwrap().get(&id) {
+        Some(Kept::Rows(slab)) => Some(slab.clone()),
+        _ => None,
+    };
     let slab = match kept {
         Some(slab) => slab,
         None => {
@@ -892,7 +906,7 @@ async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: 
             // (in buffers of its own: rows decoded from their pages hold theirs, a MB a column of P1's spans)
             let slab = datafusion::arrow::compute::take_record_batch(&read, &datafusion::arrow::array::UInt32Array::from_iter_values(0..read.num_rows() as u32))?;
             let bytes = slab.get_array_memory_size();
-            let left = groups(lake).found.lock().unwrap().put(id, slab.clone(), bytes);
+            let left = groups(lake).kept.lock().unwrap().put(id, Kept::Rows(slab.clone()), bytes);
             drop(left); // (let go of outside the lock)
             slab
         }
@@ -910,6 +924,21 @@ fn stored(lake: &Lake, f: &DataFile) -> Result<Stored> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocks and rows found share one budget, the least recently used out first: rows found may take more than a quarter.
+    #[test]
+    fn rows_found_and_blocks_share_one_budget() {
+        let g = Groups::new(1_000);
+        let none = RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::empty()));
+        let put = |id: Held, kept: Kept| drop(g.kept.lock().unwrap().put(id, kept, 300));
+        (0..3).for_each(|from| put(Held::Rows("f".into(), 0, from), Kept::Rows(none.clone())));
+        assert_eq!(g.held(), 900, "rows found past a quarter of the budget");
+        put(Held::Block("f".into(), 1), Kept::Block(none.clone(), true, false));
+        assert_eq!(g.held(), 900, "the least recently used left for the block");
+        assert!(!g.kept.lock().unwrap().contains(&Held::Rows("f".into(), 0, 0)));
+        assert_eq!(g.give_back(600), 600);
+        assert!(g.kept.lock().unwrap().contains(&Held::Block("f".into(), 1)), "the newest stays");
+    }
 
     /// A tail's index is charged what its maps hold, which grows as lookups bring it up to date; a point plan what its
     /// own parts hold, not its table's meta, which the catalog keeps.
@@ -985,11 +1014,11 @@ mod tests {
                 assert_eq!(row.column_by_name("body").unwrap().as_string::<i32>().value(0), body(k, width), "{}: {k}'s body", f.path);
             }
             assert!(newest_in_files(&lake, &meta, &[("id", ScalarValue::Int64(Some(last + 1)))]).await?.is_none(), "a key not there");
-            let (kept, sorted, kept_whole) = groups(&lake).rows.lock().unwrap().get(&(f.path.clone(), 0)).cloned().expect("its block kept");
+            let Some(Kept::Block(kept, sorted, kept_whole)) = groups(&lake).kept.lock().unwrap().get(&Held::Block(f.path.clone(), 0)).cloned() else { panic!("its block kept") };
             assert!(sorted && kept_whole == whole, "{}: whole {kept_whole}", f.path);
             assert_eq!(kept.num_columns(), if whole { 2 } else { 1 }, "{}: a big block's key alone is kept", f.path);
             // (a big block's rows around one read by its place are kept: about SLAB's bytes, 52 of these 5 KB rows)
-            let found = groups(&lake).found.lock().unwrap().get(&(f.path.clone(), 0, 0)).cloned();
+            let found = match groups(&lake).kept.lock().unwrap().get(&Held::Rows(f.path.clone(), 0, 0)).cloned() { Some(Kept::Rows(slab)) => Some(slab), _ => None };
             assert_eq!(found.is_some(), !whole, "{}: rows read by their place are kept, a whole block's aren't", f.path);
             if let Some(slab) = found {
                 assert_eq!(slab.num_rows(), 52, "the rows around 37, from the first: about SLAB's bytes");
