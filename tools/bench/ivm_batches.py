@@ -323,12 +323,25 @@ def run_feldera(mode, data, want, api, workers, meta):
 
 def traced(log, at, name):
     """What view `name`'s run did since byte `at` of its node's log (PONDRA_TRACE_RERUN): the rows its statements' scans
-    read (`rerun::scans_read`'s lines) and its work (`rerun::here`'s: "every group", "touched 12 keys", …)."""
+    read (`rerun::scans_read`'s lines), each counted for the step `rerun::here` names next: the work's (working rows out,
+    the change's keys, …) apart from the read of the view's own rows (`old rows`), whose count follows the view table's
+    layout (rows deleted and not yet merged away), not the work; and its work (`rerun::here`'s: "every group", "touched 12
+    keys", …)."""
     with open(log, "rb") as f:
         f.seek(at)
         text = f.read().decode(errors="replace")
     work = re.search(rf"^rerun {re.escape(name)}: (every group|touched \d+ keys|first rows of the change \d+) \(", text, re.M)
-    return sum(int(n) for n in re.findall(r"^rerun: its scans read (\d+) rows$", text, re.M)), work and work.group(1)
+    read, own, held = 0, 0, 0
+    for m in re.finditer(rf"^rerun: its scans read (\d+) rows$|^rerun {re.escape(name)}: (\w+ \w+)", text, re.M):
+        if m.group(1) is not None:
+            held += int(m.group(1))
+        elif held:
+            if m.group(2) == "old rows":
+                own += held
+            else:
+                read += held
+            held = 0
+    return read + held, own, work and work.group(1)
 
 
 def counters(port):
@@ -346,7 +359,7 @@ def refresh(node, name, want):
     at, c0, t0 = os.path.getsize(node.log), counters(PORT), time.time()
     harness.sql(PORT, f"REFRESH MATERIALIZED VIEW {name}")
     wall, c1 = time.time() - t0, counters(PORT)
-    rows, work = traced(node.log, at, name)
+    rows, own, work = traced(node.log, at, name)
     deadline, run = time.time() + 10, {}
     while time.time() < deadline:  # (the run's row is logged as it ends, maybe after the REFRESH is told: its own, not the last one's)
         run = (harness.sql(PORT, last) or [{}])[0]
@@ -357,7 +370,7 @@ def refresh(node, name, want):
         run = {}
     got, ok = once(lambda: harness.sql(PORT, ANSWER_OF.format(src=name)), want)
     rec = {"wall_s": round(wall, 3), "run_ms": round((run.get("us") or 0) / 1000, 1), "work": work, "why": run.get("why"), "peak_memory": run.get("peak_memory"),
-           "rows_read": rows, **{k: c1[k] - c0[k] for k in c0}, "same": ok}
+           "rows_read": rows, "own_rows_read": own, **{k: c1[k] - c0[k] for k in c0}, "same": ok}
     return rec if ok else {**rec, "got": got}
 
 
@@ -409,6 +422,9 @@ def ticks(rounds):
             "run_ratio": out["tick"]["run_ms"] / out["tick-whole"]["run_ms"] if late and out["tick-whole"]["run_ms"] else None,
             "paired_run_ratio": statistics.median([b["tick"]["run_ms"] / b["tick-whole"]["run_ms"] for b in late if b["tick-whole"]["run_ms"]] or [math.nan]),
             "rows_at_most_whole": all(b["tick"]["rows_read"] <= b["tick-whole"]["rows_read"] for b in every),
+            # (where both run whole, a table merged between the two runs moves their counts apart a little: the most by-key
+            # read over whole on any batch, as a share of whole's, shows how much)
+            "rows_over_whole_max": max([(b["tick"]["rows_read"] - b["tick-whole"]["rows_read"]) / max(b["tick-whole"]["rows_read"], 1) for b in every] or [0]),
             "by_key": sum(1 for b in late if b["tick"]["work"] != "every group"), "late_batches": len(late),
             "same": all(b[m]["same"] for b in every for m in ("tick", "tick-whole"))}
 

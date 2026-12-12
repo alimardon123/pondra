@@ -1490,6 +1490,14 @@ def tried(f, *args):
         return False
 
 
+def settled(live, secs=60):
+    """Every node of `live` ready (`/ready` 200: none draining, restarting or starting) and one of them leading. A follower
+    whose leader stepped down restarts to rejoin (`drain::rejoin`, its requests answering first), and may still be on its way
+    when the step that stopped the leader ends: a node it queried then refused the connection (12-11, 0.33.0 leader first)."""
+    role = lambda x: x.get("/stats", timeout=5)["role"]
+    return until(lambda: all(y.plain("GET", "/ready")[0] == 200 for y in live) and [role(y) for y in live].count("leader") == 1, secs)
+
+
 def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     """A cluster of release `old_v` upgraded to this build a node at a time, under load: the
     followers first (or the leader first), each stopped and started again on the new binary; then
@@ -1510,6 +1518,7 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     steps, k, rounds = {}, 0, []
     for x in order:
         time.sleep(4)
+        settled(live)
         was = role(x)
         k += 1
         x.q(f"INSERT INTO kv2 VALUES ({k}, {k}) ")
@@ -1565,6 +1574,7 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     restarting = time.time()
     for x in sorted(list(live), key=lambda x: role(x) == "leader"):
         time.sleep(3)
+        settled(live)
         live.remove(x)
         was = role(x)
         x.stop()
@@ -1574,6 +1584,7 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
         until(lambda: y.plain("GET", "/ready")[0] == 200, 30)
         live.append(y)
     time.sleep(2)
+    settled(live)
     restarted = load.longest(restarting)
     result = load.finish(live[0])
     leader = next(y for y in live if role(y) == "leader")
@@ -1595,8 +1606,8 @@ def run(name, results, f, *args):
     t0 = time.time()
     try:
         checks, info = f(*args)
-    except Failed as e:
-        checks, info = {"ran without an error": False}, {"error": str(e)[:3000]}
+    except Exception as e:  # (a refusal, or a connection a node refused: this check fails, the others still run)
+        checks, info = {"ran without an error": False}, {"error": f"{type(e).__name__}: {e}"[:3000]}
     finally:
         stop_all()
         NODES.clear()

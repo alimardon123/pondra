@@ -43,6 +43,7 @@ machine ([system tables](/pondra/sql/system-tables/#settings)).
 | `PONDRA_HISTORY` | on | `off`: this node writes nothing to `pondra.history`, the row every statement leaves |
 | `PONDRA_HISTORY_RATE` | `500` | at most this many rows a second a node in `pondra.history`; past it, fast statements that went well are counted in one row (`class = 'skipped'`). Slow and failed ones are always written |
 | `PONDRA_HISTORY_DAYS` | `7` | how many days `pondra.history` keeps. Read when it is first made |
+| `PONDRA_MONITOR_DAYS` | `90` | how many days the hourly versions the monitors keep, which `pondra.table_metrics` shows past the ones a table's record tells, are kept. Read when they are first kept |
 | `PONDRA_SLOW_MS` | `1000` | a statement this slow keeps its plan and trace in `pondra.history` and writes a line to the node's log |
 | `PONDRA_LEARN_MS` | `100` | a query this slow notes in `pondra.history` how far its joins' rows were from what was expected (`misestimate`), ten times off keeping its plan too, and the filters it found 2× or more off (`learned`, `pondra.learned`) |
 | `PONDRA_LEARN` | off | `on`: the planner uses what runs learned (`pondra.learned`); by default they are learned and listed, not used |
@@ -144,7 +145,7 @@ A query is spread over the nodes of a cluster when that is cheaper than running 
 | `PONDRA_DRAIN_GRACE_SECS` | `0` | a node told to stop answers `GET /ready` with 503 for this long before it turns requests away, so a load balancer notices first ([upgrades](/pondra/guides/upgrades/#stop-a-node-without-dropping-work)) |
 | `PONDRA_DRAIN_SECS` | `30` | how long a stopping node waits for the requests that were running when it was told to stop to finish. Then a leader steps down and the node stops |
 | `PONDRA_REJOIN_DRAIN_SECS` | `10` | how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. A node that only follows a newer leader waits `PONDRA_FOLLOW_DRAIN_SECS` instead. `0`: it restarts at once |
-| `PONDRA_FOLLOW_DRAIN_SECS` | `300` | how long a node whose leader changed, and that follows the new one, lets the statements it is running answer before it restarts, as soon as they have; new ones go to other nodes meanwhile. `0`: it restarts as a node that claimed the term does (`PONDRA_REJOIN_DRAIN_SECS`) |
+| `PONDRA_FOLLOW_DRAIN_SECS` | `300` | how long a node whose leader changed, and that follows the new one, lets the requests and spread parts it is running answer before it restarts, as soon as they have; new ones go to other nodes meanwhile. `0`: it restarts as a node that claimed the term does (`PONDRA_REJOIN_DRAIN_SECS`) |
 
 ## Housekeeping
 

@@ -202,15 +202,17 @@ async fn commit(State(app): State<App>, body: Bytes) -> Result<Json<crate::log::
 /// This node's share of a distributed query, sent a piece at a time (a big share is on disk).
 async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(slice): Json<crate::spmd::Slice>) -> Result<Response, E> {
     let who = signed_of(who);
+    let part = app.lake.node.drain.part(); // (a spread part: counted until its answer is sent, `Drain::part`)
     let (shape, parts) = crate::spmd::stage(&app.lake, &slice, &who.scope).await?;
     let done = slice.shuffle.is_none().then(|| crate::spill::Gone(slice.id.clone(), app.lake.node.clone()));
-    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, done)).into_response())
+    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, (done, part))).into_response())
 }
 
 /// A shuffle's job opened here, its part planned, none of its steps run: its coordinator's word as it plans its own part
 /// (`spmd::open_early`).
 async fn shuffle_open(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(slice): Json<crate::spmd::Slice>) -> Result<Json<()>, E> {
     let who = signed_of(who);
+    let _part = app.lake.node.drain.part(); // (a spread part, `Drain::part`)
     Ok(Json(crate::spmd::open_early(&app.lake, &slice, &who.scope).await?))
 }
 
@@ -218,12 +220,14 @@ async fn shuffle_open(State(app): State<App>, who: Option<axum::Extension<crate:
 /// its columns, files, and what the table's checks did with its rows.
 async fn insert_share(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((slice, table, stamp)): Json<(crate::spmd::Slice, String, Option<crate::log::Reserved>)>) -> Result<Json<crate::write::Written>, E> {
     let who = signed_of(who);
+    let _part = app.lake.node.drain.part(); // (a spread part, `Drain::part`)
     Ok(Json(crate::spmd::insert_share(&app.lake, &slice, &table, stamp, &who.scope).await?))
 }
 
 /// This node's share of a `COPY … TO` a folder, written (see `spmd::copy`): how many rows.
 async fn copy(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((slice, target)): Json<(crate::spmd::Slice, crate::copy::Target)>) -> Result<Json<u64>, E> {
     let who = signed_of(who);
+    let _part = app.lake.node.drain.part(); // (a spread part, `Drain::part`)
     Ok(Json(crate::spmd::copy_share(&app.lake, &slice, &target, &who.scope).await?))
 }
 
@@ -246,7 +250,8 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
         return Ok(Body::empty().into_response());
     }
     let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
-    Ok(Body::from_stream(crate::spmd::reply("", buckets, None)).into_response()) // (a piece at a time: a big bucket is on disk)
+    let part = app.lake.node.drain.part(); // (taken once the take has its buckets, not across its wait: `Drain::part`)
+    Ok(Body::from_stream(crate::spmd::reply("", buckets, part)).into_response()) // (a piece at a time: a big bucket is on disk)
 }
 
 /// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).

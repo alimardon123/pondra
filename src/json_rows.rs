@@ -79,10 +79,15 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize) -> Result<datafu
 fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], rows_json: &[u8]) -> Result<Option<RecordBatch>> {
     let mut columns = Vec::with_capacity(schema.fields().len());
     let mut flagged = false;
+    // (a TIMESTAMP column with an all-digit text: which rows gave it as a JSON string, every such column's in one pass)
+    let digits: Vec<&str> = schema.fields().iter().zip(batch.columns())
+        .filter(|(f, c)| matches!(f.data_type(), DataType::Timestamp(_, None)) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| s.parse::<i64>().is_ok()))
+        .map(|(f, _)| f.name().as_str()).collect();
+    let strings = (!digits.is_empty()).then(|| strings_of(rows_json, &digits, batch.num_rows())).flatten();
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
-            (false, _) if as_inserted(t) && c.data_type() == &DataType::Utf8 => inserted(c, f, rows_json)?,
+            (false, _) if as_inserted(t) && c.data_type() == &DataType::Utf8 => inserted(c, f, strings.as_ref().and_then(|s| digits.iter().position(|n| n == f.name()).map(|i| &s[i])))?,
             (false, _) => crate::column_types::parsed(c, f).transpose()?.unwrap_or_else(|| c.clone()), // (an INET's text: its bytes)
             (true, true) => text_column(c.as_string_view(), t)?,
             (true, false) => match doubles(c.as_primitive::<Float64Type>(), t) {
@@ -110,30 +115,82 @@ fn as_inserted(t: &DataType) -> bool {
 
 /// Text JSON gave for a column `as_inserted` names, as INSERT reads it (`fit::strict_to`). A JSON number for a TIMESTAMP is the
 /// count of its unit since 1970, as arrow reads it (Kafka's rows: their microseconds). A JSON string is its text, as INSERT
-/// reads it, digits too (`'20240102'`, 12-10 audit L4).
-fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, rows_json: &[u8]) -> Result<ArrayRef> {
+/// reads it, digits too (`'20240102'`, 12-10 audit L4): `strings` says which rows gave a string (`strings_of`; None: none did).
+fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, strings: Option<&Vec<bool>>) -> Result<ArrayRef> {
     let texts = c.as_string::<i32>();
     let number = |s: &str| s.parse::<i64>().ok();
     if !matches!(f.data_type(), DataType::Timestamp(..)) || !texts.iter().flatten().any(|s| number(s).is_some()) {
         return crate::rules::fit::strict_to(c, f);
     }
-    let strings = strings_of(rows_json, f.name(), texts.len()).unwrap_or_else(|| vec![false; texts.len()]);
-    let counts: ArrayRef = Arc::new(texts.iter().zip(&strings).map(|(s, &string)| s.and_then(number).filter(|_| !string)).collect::<datafusion::arrow::array::Int64Array>());
-    let rest: ArrayRef = Arc::new(texts.iter().zip(&strings).map(|(s, &string)| s.filter(|s| string || number(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
+    let string = |i: usize| strings.is_some_and(|s| s[i]);
+    let counts: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.and_then(number).filter(|_| !string(i))).collect::<datafusion::arrow::array::Int64Array>());
+    let rest: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.filter(|s| string(i) || number(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
     let counts = datafusion::arrow::compute::cast(&counts, f.data_type())?;
     let read = crate::rules::fit::strict_to(&rest, f)?;
     Ok(datafusion::arrow::compute::kernels::zip::zip(&datafusion::arrow::compute::is_not_null(&counts)?, &counts, &read)?)
 }
 
-/// Whether each row's value for `name` was a JSON string, in `rows_json`'s rows; None when the rows don't read as `len` JSON
-/// objects (then every all-digit text is a count, as before).
-fn strings_of(rows_json: &[u8], name: &str, len: usize) -> Option<Vec<bool>> {
-    let mut strings = Vec::with_capacity(len);
-    for row in serde_json::Deserializer::from_slice(rows_json).into_iter::<serde_json::Value>() {
-        let serde_json::Value::Object(m) = row.ok()? else { return None };
-        strings.push(matches!(m.get(name), Some(serde_json::Value::String(_))));
+/// For each of `names`, whether each row's value for it was a JSON string, in `rows_json`'s rows: one pass over the text that
+/// builds nothing of the rows (12-11 audit M6: it parsed the whole batch into a tree once per such column, and Kafka's rows
+/// give every TIMESTAMP as digits). None when the rows don't read as `len` JSON objects (then every all-digit text is a count).
+fn strings_of(rows_json: &[u8], names: &[&str], len: usize) -> Option<Vec<Vec<bool>>> {
+    use serde::de::DeserializeSeed;
+    let mut strings = vec![Vec::with_capacity(len); names.len()];
+    let mut read = serde_json::Deserializer::from_slice(rows_json);
+    while read.end().is_err() { // (whitespace alone left: every row read)
+        let row = Strings(names).deserialize(&mut read).ok()?;
+        strings.iter_mut().zip(row).for_each(|(s, string)| s.push(string));
     }
-    (strings.len() == len).then_some(strings)
+    strings.iter().all(|s| s.len() == len).then_some(strings)
+}
+
+/// One JSON object read for which of `names` it gives as a string, and nothing kept of the rest (`IgnoredAny`).
+struct Strings<'a>(&'a [&'a str]);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Strings<'_> {
+    type Value = Vec<bool>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Vec<bool>, D::Error> { d.deserialize_map(self) }
+}
+
+impl<'de> serde::de::Visitor<'de> for Strings<'_> {
+    type Value = Vec<bool>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a row's JSON object") }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> std::result::Result<Vec<bool>, M::Error> {
+        let mut strings = vec![false; self.0.len()];
+        while let Some(key) = m.next_key::<std::borrow::Cow<'de, str>>()? {
+            match self.0.iter().position(|n| *n == key) {
+                Some(i) => strings[i] = m.next_value::<IsString>()?.0,
+                None => {
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(strings)
+    }
+}
+
+/// Whether a JSON value is a string (anything else is read past, keeping nothing).
+struct IsString(bool);
+
+impl<'de> serde::Deserialize<'de> for IsString {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> { d.deserialize_any(IsString(false)) }
+}
+
+impl<'de> serde::de::Visitor<'de> for IsString {
+    type Value = IsString;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a JSON value") }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<IsString, E> { Ok(IsString(true)) }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<IsString, E> { Ok(self) }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<IsString, E> { Ok(self) }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<IsString, E> { Ok(self) }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<IsString, E> { Ok(self) }
+    fn visit_unit<E>(self) -> std::result::Result<IsString, E> { Ok(self) }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, m: M) -> std::result::Result<IsString, M::Error> {
+        serde::de::Visitor::visit_map(serde::de::IgnoredAny, m).map(|_| self)
+    }
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, s: S) -> std::result::Result<IsString, S::Error> {
+        serde::de::Visitor::visit_seq(serde::de::IgnoredAny, s).map(|_| self)
+    }
 }
 
 /// Doubles at and above 2^52 are not all whole, and below it a double holds a whole number exactly (`exact_whole`).
@@ -354,6 +411,16 @@ mod tests {
         assert_eq!((micros.value(0), micros.value(1), micros.is_null(2)), (1704164645000000, 1704164645000000, true));
         let text: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![Some("1 day 02:00:00"), Some("1 mon 2 days"), None]));
         assert_eq!(b.column(1).as_ref(), crate::rules::fit::strict(&text, &iv).unwrap().as_ref(), "as INSERT reads them");
+    }
+
+    /// Which rows gave each TIMESTAMP column a JSON string, every column's in the one pass, past nested values and other keys.
+    #[test]
+    fn each_columns_strings_are_told_in_one_pass() {
+        let rows = br#"{"a": 1, "x": {"a": "in"}, "b": "2"} {"b": 3, "a": "4", "y": [1, "a"]}
+{"a": null}"#;
+        assert_eq!(strings_of(rows, &["a", "b"], 3), Some(vec![vec![false, true, false], vec![true, false, false]]));
+        assert_eq!(strings_of(rows, &["a"], 2), None, "rows past the count asked: None");
+        assert_eq!(strings_of(b"[1, 2]", &["a"], 1), None, "not an object: None");
     }
 
     #[test]

@@ -2487,8 +2487,9 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             ctx.register_catalog(ns.clone(), catalog);
         }
     }
-    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty() || crate::lineage::mentioned(&text) || crate::usage::mentioned(&text) || crate::table_metrics::mentioned(&text); // (a system table: its rows are the node's, not the tables' entries)
+    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty() || crate::lineage::mentioned(&text) || crate::usage::mentioned(&text) || crate::table_metrics::mentioned(&text) || crate::anomalies::mentioned(&text) || crate::health::mentioned(&text); // (a system table: its rows are the node's, not the tables' entries)
     if system_read && default.schema("pondra").is_none() {
+        let text = crate::health::widened(&text); // (`pondra.health` reads the tables that hold its facts: each is there as if named)
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
@@ -2535,8 +2536,20 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
                 system.register_table("history".into(), history)?;
             }
         }
-        if crate::table_metrics::mentioned(&text) {
-            system.register_table("table_metrics".into(), Box::pin(crate::table_metrics::table(lake, scope)).await?)?; // (each table's versions as its files tell them)
+        let (metrics, anomalies) = (crate::table_metrics::mentioned(&text), crate::anomalies::mentioned(&text));
+        if metrics || anomalies {
+            let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await? {
+                Some(meta) => Some(named(&ctx, table_view(lake, &ctx, crate::monitors::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?),
+                None => None,
+            };
+            if metrics {
+                // (each table's versions as its files tell them, and the older ones the monitors' sweep kept)
+                system.register_table("table_metrics".into(), Box::pin(crate::table_metrics::table(lake, kept.clone(), scope)).await?)?;
+            }
+            if anomalies {
+                // (what looks unusual in them now: `seasonal.rs`)
+                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, &ctx, kept, scope)).await?)?;
+            }
         }
         if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
@@ -2558,7 +2571,11 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
         if crate::vars::mentioned(&text) {
             system.register_table("variables".into(), crate::vars::table()?)?; // (the session's or the run's: `vars.rs`)
         }
-        default.register_schema("pondra", system)?;
+        default.register_schema("pondra", system.clone())?;
+        if crate::health::mentioned(&text) {
+            // (a view over the tables just registered: planned once they are there)
+            system.register_table("health".into(), Box::pin(crate::health::table(&ctx, &crate::naming::lake_name(lake))).await?)?;
+        }
     }
     if let Ok(sent) = SENT.try_with(|t| t.clone()) {
         for (name, batches) in sent.iter() {

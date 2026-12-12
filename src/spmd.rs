@@ -855,15 +855,15 @@ async fn read_framed(body: impl futures::Stream<Item = Result<bytes::Bytes>> + U
     Ok((shape, parts))
 }
 
-/// A stage's reply as it goes on the wire (`remote` reads it back). `done` frees what the stage
-/// spilled once it has been sent — a shuffle passes none, because its buckets are kept for a step
-/// that has to be run again.
-pub fn reply(shape: &str, parts: Vec<Spill>, done: Option<crate::spill::Gone>) -> impl futures::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+/// A stage's reply as it goes on the wire (`remote` reads it back). `keep` is held until the stream ends or drops: a stage's
+/// `done` frees what it spilled once sent (a shuffle passes none, because its buckets are kept for a step that has to be run
+/// again), and a spread part's mark (`Drain::part`) counts until its answer is sent.
+pub fn reply(shape: &str, parts: Vec<Spill>, keep: impl Send + 'static) -> impl futures::Stream<Item = Result<Vec<u8>, std::io::Error>> {
     use crate::spill::frame;
     use futures::StreamExt;
     let head = vec![Ok(frame(shape.as_bytes())), Ok(frame(&(parts.len() as u32).to_le_bytes()))];
     let body = parts.into_iter().map(|s| futures::stream::once(std::future::ready(Ok(frame(&(s.count() as u32).to_le_bytes())))).chain(s.framed()));
-    futures::stream::iter(head).chain(futures::stream::iter(body).flatten()).map(move |x| { let _keep = &done; x })
+    futures::stream::iter(head).chain(futures::stream::iter(body).flatten()).map(move |x| { let _keep = &keep; x })
 }
 
 /// The physical plan of the slice's query, its tables standing for just their parts.
@@ -958,8 +958,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
         ctx.register_table(table_ref(&p.table), table)?;
     }
     crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, true, false).await?; // (over the shares)
-    let df = crate::engine::sql_from(&ctx, &s.sql, parse.get(), &[]).await?;
-    crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a spread read's and a spread write's too, 12-10 audit M7)
+    let df = crate::engine::sql_from(&ctx, &s.sql, parse.get(), &[]).await?; // (its columns noted: a spread read's and a spread write's too)
     Ok((ctx, df))
 }
 

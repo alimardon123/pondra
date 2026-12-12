@@ -2725,12 +2725,14 @@ def serverless_idle(port):
     code = ended(node, 30)
     checks["a used, then nobody for 2 s: it ends by itself (exit 0), saying why"] = code == 0 and "it stops (--idle-exit)" in open(node.log).read()
     quiet_s = round(time.time() - t, 2)
-    # b. the next start leads at once (the term was given back), and finds every row tiered (nothing was left in the log)
+    # b. the next start leads at once (the term was given back), and finds every row tiered (nothing was left in the log): t's
+    # rows all in its files. (Not the lake's untiered rows: a node that starts to lead sweeps the monitors at once, and its
+    # rows of pondra$monitors are in the log for a moment, as any write's are.)
     t = time.time()
     plain = Node(lake, port + 1).start()
-    stats = call(plain.port, "GET", "/stats")
+    filed = sql(plain.port, "SELECT rows_in_files AS n FROM pondra.tables WHERE name = 't'")
     checks["b the next node leads at once and finds the rows tiered"] = (time.time() - t < 10 and "pondra leader" in open(plain.log).read()
-                                                                        and stats.get("untiered_rows") == 0
+                                                                        and filed == [{"n": 5000}]
                                                                         and sql(plain.port, "SELECT count(*) AS n FROM t") == [{"n": 5000}])
     # c. a task on a schedule keeps the leader up (it runs only while a node does), said once; suspended, the node ends
     sql(plain.port, "CREATE TASK hourly SCHEDULE '1 hour' AS SELECT 1")
@@ -3007,7 +3009,11 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind"] and {"users", "docs", "sales.orders"} <= tables \
+    health = tool("r-tok", "health", table="docs")
+    checks["MCP health: a table's facts, its own row first, with the query it ran"] = health is not None and health["rows"][0]["fact"] == "object" \
+        and health["rows"][0]["name"] == "table" and health["sql"].startswith("SELECT fact, column_name, name, detail, rows, at, ok, next_action FROM pondra.health WHERE table_name = 'docs'") \
+        and tool("r-tok", "health", table="no_such_table")["rows"] == []
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind", "health"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -10362,6 +10368,11 @@ def history():
         checks["pondra.table_metrics: a table's versions as its files tell them, rows rising with each file written; a column's range"] = \
             len(tm) >= 6 and [r["rows"] for r in tm] == sorted(r["rows"] for r in tm) and max(r["rows"] for r in tm) >= 60000 \
             and all(r["change"] in ("write", "rewrite") for r in tm) and [r["max"] for r in k] == ["59999"]
+        # pondra.anomalies (step 12, Q2): the seasonal detector says nothing of a table with no weeks behind it, and nothing
+        # was kept of it yet (the monitors' sweep ran as the node started, before it was made)
+        an = q("SELECT kind, what FROM pondra.anomalies WHERE table_name = 't'")
+        seen["anomalies"] = an
+        checks["pondra.anomalies: nothing said of a table with no history"] = an == []
         # Q4 (step 12): in a protected database, a column the history saw read is neither dropped nor renamed (2BP01, naming
         # who read it); one no one read goes; once a deprecated date on it has passed, it goes
         db = (q("SELECT current_database() AS d") or [{}])[0].get("d")
@@ -13630,7 +13641,7 @@ def users():
         "boss_tables": as_(A.port, boss, "SELECT name, definition FROM pondra.tables WHERE name IN ('v_orders', 'm_orders') ORDER BY name"),
         "parts": as_(A.port, vee, "SELECT kind, name, definition FROM pondra.parts WHERE object = 'v_orders' ORDER BY name"),
         "boss_parts": as_(A.port, boss, "SELECT kind, name, definition FROM pondra.parts WHERE object = 'v_orders' ORDER BY name"),
-        "flows": as_(A.port, vee, "SELECT name, definition, follows, reads FROM pondra.flows WHERE name = 'sales.m_orders'"),
+        "flows": as_(A.port, vee, "SELECT name, definition, follows, reads, how FROM pondra.flows WHERE name = 'sales.m_orders'"),  # (how: the plan's shape is its code's too, 12-11 audit L7)
         "boss_flows": as_(A.port, boss, "SELECT name, definition, follows FROM pondra.flows WHERE name = 'sales.m_orders'"),
         "location": as_(A.port, vee, "SELECT location FROM pondra.databases"), "boss_location": as_(A.port, boss, "SELECT location FROM pondra.databases"),
         "show_tables": as_(A.port, vee, "SHOW ALL TABLES"),

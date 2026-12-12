@@ -264,8 +264,9 @@ pub enum Door {
     Closed,
 }
 
-/// A node's drain (`drain.rs`): whether it began, the requests in flight that came before it, the HTTP door's state,
-/// when the drain began (its `PONDRA_DRAIN_SECS` are counted from it), and whether a second signal came.
+/// A node's drain (`drain.rs`): whether it began, the requests in flight that came before it and the spread parts it runs
+/// (`part`), the HTTP door's state, when the drain began (its `PONDRA_DRAIN_SECS` are counted from it), and whether a second
+/// signal came.
 pub struct Drain {
     draining: AtomicBool,
     // (each request holds its own node's count: one that outlives its node's stop counts down that node's)
@@ -284,11 +285,13 @@ pub struct Drain {
     stopping: AtomicBool,
     // (set by `cluster::Cluster::before_following`: this node waits to restart to follow a newer term)
     following: AtomicBool,
+    // (the spread parts this node runs for a query, held while each runs: `part`)
+    parts: Idle,
 }
 
 impl Default for Drain {
     fn default() -> Drain {
-        Drain { draining: AtomicBool::new(false), in_flight: Default::default(), door: tokio::sync::watch::channel(Door::Unopened).0, started: Mutex::new(None), took: AtomicBool::new(false), hurried: AtomicBool::new(false), others: Default::default(), asked: Default::default(), stopping: AtomicBool::new(false), following: AtomicBool::new(false) }
+        Drain { draining: AtomicBool::new(false), in_flight: Default::default(), door: tokio::sync::watch::channel(Door::Unopened).0, started: Mutex::new(None), took: AtomicBool::new(false), hurried: AtomicBool::new(false), others: Default::default(), asked: Default::default(), stopping: AtomicBool::new(false), following: AtomicBool::new(false), parts: Idle::default() }
     }
 }
 
@@ -303,6 +306,21 @@ impl Drain {
     /// The requests in flight now that came before the drain.
     #[cfg_attr(not(feature = "doors"), allow(dead_code))]
     pub fn in_flight(&self) -> usize { self.in_flight.load(SeqCst) }
+
+    /// The spread parts running now that were counted (`part`).
+    pub fn parts(&self) -> usize { self.parts.using() }
+
+    /// A spread part's mark, held while its work runs or its answer streams (`peers.rs`): counted if it comes before the drain,
+    /// or while this node waits to follow a newer leader (`following`), but not once a stop began. So a follow waits for the
+    /// parts that come meanwhile (`settle`), and a stop or a rejoin doesn't.
+    pub fn part(&self) -> Option<Use> {
+        // (begun, then the flags read, as `busy` does: a part that comes before the drain is counted, one that comes after isn't)
+        let used = self.parts.begin();
+        if self.draining() && !(self.following() && !self.stopping()) {
+            return None;
+        }
+        Some(used)
+    }
 
     /// Held by a request's work while it runs (`panics::door`): counted if it came before the drain.
     pub fn busy(&self) -> Busy {
@@ -323,18 +341,21 @@ impl Drain {
         Busy(Some(self.in_flight.clone()))
     }
 
-    /// Waits until no more than `own` requests are in flight, or `bound` has passed, and gives how many others are left. Once a
-    /// second has passed with some still running, `waiting` is told how many, once. One wait, for a restart and a stop alike
-    /// (`drain::rejoin`, `drain::drain`, `cluster::Cluster::before_following`).
-    pub async fn settle(&self, own: usize, bound: std::time::Duration, waiting: impl Fn(usize)) -> usize {
+    /// Waits until no more than `own` requests are in flight and no spread part runs (`part`), or `bound` has passed, and gives
+    /// how many others are left. With `quiet` non-zero, the wait also needs the last part to have begun or ended `quiet` ago
+    /// (a part's next step may be on its way). Once a second has passed with some still running, `waiting` is told how many,
+    /// once. One wait, for a restart and a stop alike (`drain::rejoin`, `drain::drain`, `cluster::Cluster::before_following`).
+    pub async fn settle(&self, own: usize, bound: std::time::Duration, quiet: std::time::Duration, waiting: impl Fn(usize)) -> usize {
         let start = crate::clock::Instant::now();
         let mut said = false;
         loop {
-            let left = self.in_flight().saturating_sub(own);
-            if left == 0 || start.elapsed() >= bound {
+            let left = self.in_flight().saturating_sub(own) + self.parts();
+            let last = self.parts.last();
+            let quiet_now = quiet.is_zero() || last == 0 || self.parts.now().saturating_sub(last) >= quiet.as_millis() as u64;
+            if (left == 0 && quiet_now) || start.elapsed() >= bound {
                 return left;
             }
-            if !said && start.elapsed() >= std::time::Duration::from_secs(1) {
+            if !said && left > 0 && start.elapsed() >= std::time::Duration::from_secs(1) {
                 said = true;
                 waiting(left);
             }
@@ -564,6 +585,36 @@ mod tests {
         assert_eq!((a.idle.using(), b.idle.using()), (1, 0));
         drop(used);
         assert!(a.idle.last() > 0 && b.idle.last() == 0);
+    }
+
+    /// A spread part counts while this node follows a newer leader, and one that came before a drain, but not one that comes
+    /// during a stop or after a plain drain. `settle` with a quiet time waits for the part to end and the quiet time after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_counts_while_following_but_not_while_stopping() {
+        let node = NodeState::unhosted();
+        let d = &node.drain;
+        d.follows();
+        d.begin();
+        let held = d.part();
+        assert!(held.is_some() && d.parts() == 1, "a part that comes while following counts");
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            drop(held);
+        });
+        let said = std::sync::Mutex::new(vec![]);
+        let t = tokio::time::Instant::now();
+        assert_eq!(d.settle(0, std::time::Duration::from_secs(10), std::time::Duration::from_secs(1), |n| said.lock().unwrap().push(n)).await, 0);
+        assert!(t.elapsed() >= std::time::Duration::from_secs(4) && t.elapsed() < std::time::Duration::from_millis(4100), "the part ended at 3 s, a second quiet: {:?}", t.elapsed());
+        assert_eq!(*said.lock().unwrap(), vec![1], "told once, while the part ran");
+        d.stop_begins();
+        d.begin();
+        assert!(d.part().is_none() && d.parts() == 0, "a part during a stop doesn't count");
+        let plain = NodeState::unhosted();
+        let before = plain.drain.part();
+        plain.drain.begin();
+        assert_eq!(plain.drain.parts(), 1, "a part that came before a drain counts");
+        assert!(plain.drain.part().is_none(), "a part after a plain drain doesn't");
+        drop(before);
     }
 
     /// A statement counted by `Drain::asked` is the oldest while it runs: two at one instant count twice, and none is told

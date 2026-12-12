@@ -74,6 +74,7 @@ Pages marked *(planned)* aren't written yet.
 | `other-engines.mdx` | publishing Delta and Iceberg, other engines reading them, the Iceberg REST catalog, other engines writing through it | `docs/lake-format.md`, ADR-028, ADR-029 |
 | `ai-and-files.mdx` | vectors and search, model calls in SQL, files in the lake (`files()`, `file_read`), JSON functions | ADR-013, ADR-051 |
 | `agents.mdx` | AI agents through MCP: connecting Claude, Cursor and others, their token, procedures as tools | `src/mcp.rs` |
+| `agent-traces.mdx` | keeping AI agents' spans: the table named after OpenTelemetry's span fields and AI conventions, questions over it, spans that arrive in parts | `tools/bench/agent_traces.py` (the same workload, measured) |
 
 ### Operate (`guides/`)
 

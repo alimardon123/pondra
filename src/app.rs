@@ -341,8 +341,7 @@ impl App {
             let out = crate::query::frugally(&self.lake.node, &ctx, |ctx| async move {
                 let df = crate::engine::sql_from(&ctx, query, parse.get(), params).await?; // (from its parse, handed down or made for what it names)
                 crate::query::mark("parsed to logical plan");
-                let (state, logical) = df.into_parts();
-                crate::history::named_columns(&logical); // (as SQL named them, before the planner's rules moved any)
+                let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
                 let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
                 let logical = state.optimize(&logical)?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
                 crate::query::mark("optimized plan");
@@ -756,11 +755,18 @@ impl App {
     }
 
     /// `wait`, while a guest that leads its lake for a moment takes the views' turns itself (`settle`): what a
-    /// `REFRESH MATERIALIZED VIEW` waits for is such a turn.
-    pub(crate) async fn keeping<T>(&self, wait: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-        if !(self.lake.node.life.one_off() && self.seq.is_some()) {
-            return wait.await;
+    /// `REFRESH MATERIALIZED VIEW` waits for is such a turn. A plain fn, so a node's `wait` is held once and the guest's turns
+    /// (`turns_while`, on the heap) cost it nothing: as an async fn it held `wait` twice beside the turns' loop (rust-futures
+    /// rule 4: a DDL's settle 73 KB).
+    pub(crate) fn keeping<'a, T, W: std::future::Future<Output = anyhow::Result<T>> + 'a>(&'a self, wait: W) -> impl std::future::Future<Output = anyhow::Result<T>> + use<'a, T, W> {
+        match self.lake.node.life.one_off() && self.seq.is_some() {
+            false => futures::future::Either::Left(wait),
+            true => futures::future::Either::Right(Box::pin(self.turns_while(wait))),
         }
+    }
+
+    /// `wait`, with a guest's turns of the views beside it (`keeping`).
+    async fn turns_while<T>(&self, wait: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
         let tasks = async {
             // (a failing turn backs off as a node's view runs do, 1 s doubling to 30 s, and its error is logged once)
             let mut failed = crate::jobs::Failures::default();

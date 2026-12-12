@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.anomalies, pondra.health, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -379,10 +379,12 @@ SELECT name, kind FROM pondra.usage WHERE reads = 0 AND writes = 0 ORDER BY name
 
 ## How each table changed
 
-`pondra.table_metrics` has each table's versions as its files tell them, with nothing stored for it. A table's
-record keeps its last 100 versions, each a commit that changed its files, with its time. Each file keeps its
-rows, bytes, its columns' least and greatest values and which of them hold a NULL. So each version has a row
-of its own (`column_name` null) and a row for each column:
+`pondra.table_metrics` has each table's versions as its files tell them. A table's record keeps its last 100
+versions, each a commit that changed its files, with its time. Each file keeps its rows, bytes, its columns'
+least and greatest values and which of them hold a NULL. So each version has a row of its own (`column_name`
+null) and a row for each column. Older versions come from the monitors: every hour, the node that leads the
+lake keeps the newest version of each table changed since, the same rows, for `PONDRA_MONITOR_DAYS` (90), so
+a table written all day keeps one version an hour past its last 100.
 
 | Column | Meaning |
 |---|---|
@@ -401,6 +403,70 @@ of shows none.
 ```sql
 SELECT version, at, change, rows FROM pondra.table_metrics
 WHERE table_name = 'events' AND column_name IS NULL ORDER BY version;  -- how the table grew
+```
+
+## What looks unusual
+
+`pondra.anomalies` says what looks unusual about each table now, from its versions in `pondra.table_metrics`,
+with nothing to set up. A table's usual is the same hour of the week in the weeks before (three at least);
+before three weeks, the same hour of the day in the days before (seven at least). With less history it says
+nothing. Each row is one finding:
+
+| `kind` | When |
+|---|---|
+| `volume` | the rows the last whole hour added are outside the usual band: the median of the same hour before, give or take three spreads (the median absolute deviation, scaled as a standard deviation) |
+| `freshness` | no write for two hours or more, where in nine of ten weeks (or days) before the table was written in the same stretch of time |
+| `out_of_range` | a number's or a moment's least or greatest value is past its range in the versions a day old and older by more than half that range (a week of them at least), so a key that grows doesn't count |
+| `nulls` | a column holds a NULL, where it held none in a week of versions before |
+| `schema` | a column was added or dropped in the last day, or since the last version the monitors kept |
+
+| Column | Meaning |
+|---|---|
+| `table_name`, `column_name` | the table, as `pondra.tables` lists it, and the column (null for the table's own) |
+| `kind` | one of the five above |
+| `at` | the moment it is about: the hour for `volume`, the last write for `freshness`, the version otherwise |
+| `observed`, `expected` | what was seen, and the usual band or range |
+| `what` | the finding in a sentence, with how many weeks or days it compared |
+| `samples` | how many weeks, days or versions the usual came from |
+
+Nothing is sent: an alert on `pondra.anomalies` sends what you want sent. You see the tables and columns
+`pondra.table_metrics` shows you.
+
+```sql
+SELECT table_name, kind, what FROM pondra.anomalies ORDER BY at DESC;  -- what looks unusual now
+```
+
+## How each table is now
+
+`pondra.health` puts what is known of each table and view now in one place, a row per fact, each with the query to
+run to look closer. It weighs nothing into one score: each fact says what it is. It reads the tables above, so you
+see the facts they show you.
+
+| `fact` | The row |
+|---|---|
+| `object` | the table or view: `name` its kind, `rows` the rows in its files (`pondra.tables`) |
+| `newest` | a table's newest version that added or took out rows: `name` the change, `detail` the version, `rows` its rows, `at` when (`pondra.table_metrics`) |
+| `check` | a rule: `name` the rule, `detail` its condition, `rows` the rows that broke it (`pondra.checks`) |
+| `anomaly` | what looks unusual now: `name` the kind, `detail` the finding, `at` the moment it is about (`pondra.anomalies`) |
+| `tag` | a tag of the object, or of its column: `name` the tag, `detail` its value (`pondra.tags`) |
+
+| Column | Meaning |
+|---|---|
+| `table_name`, `column_name` | the table or view, as `pondra.tables` lists it (`t`, `s.t`), and the column a fact is about (null for the object's own) |
+| `fact`, `name`, `detail`, `rows`, `at` | the fact, as above |
+| `ok` | false where the data breaks a rule (a check's rows, or a whole-table rule that doesn't hold) or looks unusual; true where a check holds; null for a fact that is neither |
+| `next_action` | a query to run next, or null: the rows a `DROP ROW` check left out (`pondra.rejects`), the rows that break an `EXPECT`, the table's or the column's versions, the rows holding a new NULL, what reads a table whose columns changed (`pondra.lineage`) |
+
+MCP's `health` tool gives one table's rows, its own first, then what is wrong, then what holds.
+
+```sql
+CREATE TABLE refund_log (id BIGINT, amount BIGINT, CONSTRAINT positive EXPECT (amount > 0));
+INSERT INTO refund_log VALUES (1, 50), (2, -5);
+SELECT fact, name, rows, ok, next_action FROM pondra.health WHERE table_name = 'refund_log' AND fact = 'check';
+```
+
+```text
+[{"fact":"check","name":"positive","rows":1,"ok":false,"next_action":"SELECT * FROM \"refund_log\" WHERE NOT (amount > 0)"}]
 ```
 
 ## Parts and finding things
@@ -639,7 +705,7 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `kind` | `rows` (no `GROUP BY`), `aggregate`, `window`, `sessions`, `stream join`, `history` or `matches` (a `MATCH_RECOGNIZE` with `EMIT FINAL`) |
 | `refresh` | `incremental` (from each write's rows, in its commit), `by key` (the groups a commit touched, worked out again right after it) or `full` (its query run whole again) |
 | `reason` | why a view is kept by key or run whole, or null |
-| `how` | each step of its query, top down, a text each in a list, with how it takes a change: `row by row`, `adds up`, `the join rule`, `by key` (and why: `median() needs every row of a group`), `first rows` or `run whole`, and what each changed row costs it (`per changed row, one merge into its group's row`); as `EXPLAIN CREATE MATERIALIZED VIEW` says it in its `node` rows. Null for a view of sessions, a stream join, `EMIT FINAL` or `MATCH_RECOGNIZE`, kept by their own rules. NULL for a view made by a release before this column; CREATE OR REPLACE fills it |
+| `how` | each step of its query, top down, a text each in a list, with how it takes a change: `row by row`, `adds up`, `the join rule`, `by key` (and why: `median() needs every row of a group`), `first rows` or `run whole`, and what each changed row costs it (`per changed row, one merge into its group's row`); as `EXPLAIN CREATE MATERIALIZED VIEW` says it in its `node` rows. Null for a view of sessions, a stream join, `EMIT FINAL` or `MATCH_RECOGNIZE`, kept by their own rules. NULL for a view made by a release before this column (CREATE OR REPLACE fills it), and for a reader who may not see the view's code, as `reads` is |
 | `why` | its newest run's pick: `by key` with the keys it worked out again, `whole`, a span; from the node that paces its runs, as `error` is (NULL on another node, or before its first run since that node started; `pondra.runs` keeps every run's); null for a view that follows row by row |
 | `moves` | when a view that runs its query again moves, if not as its tables change: `SCHEDULE '1 minute'` (at most once a minute), `SCHEDULE 'cron …'` (at each tick) or `AFTER task` (once the tasks it follows have ended well); null: with its tables |
 | `suspended` | true while `ALTER MATERIALIZED VIEW … SUSPEND` holds it still |

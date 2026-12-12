@@ -506,4 +506,32 @@ mod tests {
             assert_eq!(format!("{:?}", ours.self_filters()), format!("{:?}", theirs.self_filters()), "{phase:?}");
         }
     }
+
+    /// The wrapped filter's statistics are the filter's, by DataFusion 55's walk (`StatisticsContext::compute`, which calls
+    /// `statistics_from_inputs` with its children's), whole and per partition, so a join above it sizes its sides as above
+    /// the filter: none are lost to the deprecated `partition_statistics` answering unknown (L2's #1616 finding).
+    #[tokio::test]
+    async fn its_statistics_are_the_filters() {
+        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        let ctx = session(false);
+        let plan = ctx.sql("SELECT a FROM t WHERE a < 500 AND p > 1.0").await.unwrap().create_physical_plan().await.unwrap();
+        let mut found = None;
+        plan.apply(|p| {
+            if p.downcast_ref::<FilterExec>().is_some() {
+                found = Some(p.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        let found = found.expect("a filter");
+        let wrapped: Arc<dyn ExecutionPlan> = Arc::new(InTurnExec::of(found.clone()).unwrap().expect("two conditions"));
+        let walk = |p: &Arc<dyn ExecutionPlan>, part: Option<usize>| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new().with_partition(part)).unwrap();
+        let whole = walk(&wrapped, None);
+        assert!(whole.num_rows.get_value().is_some(), "its rows are known: {whole:?}");
+        assert_eq!(whole, walk(&found, None));
+        for part in 0..found.properties().partitioning.partition_count() {
+            assert_eq!(walk(&wrapped, Some(part)), walk(&found, Some(part)), "partition {part}");
+        }
+    }
 }
