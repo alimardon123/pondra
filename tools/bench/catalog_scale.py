@@ -195,9 +195,10 @@ def monitors_mark(port):
     return float(reads), float(runs), float(secs)
 
 
-def monitors_next(port, mark, scrape_reads, cap=1800):
-    """The monitors' next run after `mark`: its seconds, the catalog records it read, and how many runs were counted.
-    Polls /metrics every 0.2 s until its runs rise; each poll is a scrape whose own reads are taken out."""
+def monitors_next(port, mark, scrape_reads, cap=3600):
+    """The monitors' next run after `mark`: its seconds, the catalog records read meanwhile (the node's other rounds' too:
+    see the idle rates), and how many runs were counted. Polls /metrics every 0.2 s until its runs rise; each poll is a
+    scrape whose own reads are taken out. A mark with no reads (None) gives the seconds alone."""
     reads0, runs0, secs0 = mark
     polls, end = 0, time.time() + cap
     while True:
@@ -205,19 +206,26 @@ def monitors_next(port, mark, scrape_reads, cap=1800):
         reads, runs, secs = monitors_mark(port)
         polls += 1
         if runs > runs0:
-            return {"seconds": round(secs - secs0, 3), "records_read": max(0, int(round(reads - reads0 - polls * scrape_reads))), "runs": int(runs - runs0)}
+            got = {"seconds": round(secs - secs0, 3), "runs": int(runs - runs0)}
+            if reads0 is not None:
+                got["records_read"] = max(0, int(round(reads - reads0 - polls * scrape_reads)))
+            return got
         if time.time() > end:
             raise RuntimeError(f"the monitors did not run within {cap} s")
 
 
 def monitors(port, scrape_reads, first):
-    """The three monitors' numbers for one start of the leader (see the docstring). `first`: make the key-fact tables."""
-    out = {"monitors_full": monitors_next(port, monitors_mark(port), scrape_reads)}
+    """The three monitors' numbers for one start of the leader (see the docstring). `first`: make the key-fact tables.
+    The node's counters begin at 0 at its start, and its first sweep begins before its first answer: `monitors_full` is
+    that run's seconds, counted from 0. The commits go in right after a run ends, so the next run, its period later, sees
+    all ten (a run's period counts from its last one's end)."""
+    out = {"monitors_full": monitors_next(port, (None, 0.0, 0.0), scrape_reads)}
     keyed = [f"mk{i:02d}" for i in range(10)]
     if first:
         for t in keyed:
             sql(port, f"CREATE TABLE {t} (k BIGINT, v BIGINT, UNIQUE (k) NOT ENFORCED)")
             sql(port, f"INSERT INTO {t} VALUES (1, 1), (1, 2)")
+    monitors_next(port, monitors_mark(port), scrape_reads)  # (a run's end: the commits go in at the start of its period)
     mark = monitors_mark(port)
     for i, t in enumerate(keyed):
         sql(port, f"INSERT INTO {t} VALUES ({i + 2}, 0)")

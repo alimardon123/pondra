@@ -140,7 +140,7 @@ static CORE: &[Metric] = &[
     counter("background_runs_total", "background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep), failed or not", |l| {
         by("job", l.node.metrics.runs().into_iter().map(|(k, n, _)| (k, n as f64)))
     }),
-    counter("background_run_seconds_total", "the time those runs took", |l| {
+    counter("background_run_seconds_total", "the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep), failed or not", |l| {
         by("job", l.node.metrics.runs().into_iter().map(|(k, _, s)| (k, s)))
     }),
     counter("shuffle_spilled_bytes_total", "shuffle rows written to this node's disk", |l| one(get(&l.node.metrics.spilled))),
