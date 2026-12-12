@@ -15,7 +15,7 @@ use crate::clock::Instant;
 use crate::node_state::{At, Claims, Reading};
 use std::time::Duration;
 
-pub(crate) const LEASE: Duration = Duration::from_secs(5);
+pub const LEASE: Duration = Duration::from_secs(5);
 
 /// How long a claimer has to mark its term after its bell rang (`deaf`). It looks every second, and a mark is one
 /// request: the rest is a slow bucket's margin, as long as the lease a follower gives a leader it stopped hearing.
@@ -205,7 +205,7 @@ fn read_clock(node: At<'_>, at: chrono::DateTime<chrono::Utc>, read_us: u64) {
 /// What a node taking its own term back after a restart reads of the bucket's clock (`read_clock`): the reading its claim
 /// made went with the process it restarted (a follower that claims the next term restarts to lead it). Its alive mark is
 /// stamped again and read back: two calls, on a restart only.
-pub(crate) async fn reread_clock(store: &Store, n: u64, node: At<'_>) {
+pub async fn reread_clock(store: &Store, n: u64, node: At<'_>) {
     if mark_alive(store, n).await.is_err() {
         return; // (no reading: its catalog ticks on its own clock, as before)
     }
@@ -298,7 +298,7 @@ async fn prune(store: &Store, n: u64, terms: &[(u64, Path)]) {
 /// Is the leader of term `m` superseded? A newer term exists, or its own record is gone: `prune` keeps
 /// the newest `KEEP`, so a term with `KEEP` newer ones after it has no record. Only a record that isn't
 /// there counts (NotFound): a bucket that can't be reached says nothing, and a leader isn't restarted for it.
-pub(crate) async fn superseded(store: &Store, m: u64) -> bool {
+pub async fn superseded(store: &Store, m: u64) -> bool {
     if store.head(&Path::from(format!("cluster/term/{:020}", m + 1))).await.is_ok() {
         return true;
     }
@@ -336,7 +336,7 @@ pub async fn ring(store: &Store, id: &str) -> bool { store.put(&Path::from(BELL)
 /// A claimer's ear: has the inbox's bell rung since the last look (`heard`)? One HEAD a second, a cheap request class
 /// on S3 and R2, and its own turns of the bucket (`budget::urgent`), so a node busy with a scan still hears it. A first
 /// look counts as a ring: one may have come while the claimer started, and the writer that rang waits for its mark.
-pub(crate) async fn listen(store: &Store, heard: &mut Option<Option<(chrono::DateTime<chrono::Utc>, Option<String>)>>) -> bool {
+pub async fn listen(store: &Store, heard: &mut Option<Option<(chrono::DateTime<chrono::Utc>, Option<String>)>>) -> bool {
     let bell = store.head(&Path::from(BELL)).await.ok().map(|m| (m.last_modified, m.e_tag));
     heard.replace(bell.clone()) != Some(bell)
 }
@@ -458,7 +458,7 @@ pub async fn deaf(store: &Store, t: &Term, node: Option<At<'_>>) -> bool {
 /// looks again. A holder that doesn't answer its bell (`deaf`) is gone, and `alive` says so from then on, so the wait is
 /// over at once and the next look claims the lake. Each writer that waits for a one-off writer waits this way
 /// (`Cluster::join`, `Cluster::guest`, `write::deliver`, `claim_one_off`), so a killed one is passed in about 5 s.
-pub(crate) async fn wait_for(store: &Store, t: &Term, node: Option<At<'_>>) {
+pub async fn wait_for(store: &Store, t: &Term, node: Option<At<'_>>) {
     if !deaf(store, t, node).await {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -504,7 +504,7 @@ pub async fn release(store: &Store, n: u64, claims: &Claims) {
 /// Its base is the temp folder, never the spill folder: every process on the machine must find the
 /// same one (invariant 370). None: the claims go on without locks, and the mark decides.
 /// A page (wasm32) has no temp folder (`temp_dir` panics there), so there are none.
-pub(crate) fn lock_dir() -> Option<PathBuf> {
+pub fn lock_dir() -> Option<PathBuf> {
     if cfg!(target_arch = "wasm32") {
         return None;
     }
@@ -513,12 +513,12 @@ pub(crate) fn lock_dir() -> Option<PathBuf> {
 
 /// Where term `t`'s lock file would be here: its id is trusted only as 32 hex characters (it comes
 /// from the bucket, so it must never become a path).
-pub(crate) fn lock_path(t: &Term) -> Option<PathBuf> {
+pub fn lock_path(t: &Term) -> Option<PathBuf> {
     let ok = t.lock.len() == 32 && t.lock.bytes().all(|b| b.is_ascii_hexdigit());
     ok.then(|| lock_dir().map(|d| d.join(format!("{}.lock", t.lock)))).flatten()
 }
 
-pub(crate) fn open_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> { std::fs::OpenOptions::new().read(true).write(true).open(path) }
+pub fn open_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> { std::fs::OpenOptions::new().read(true).write(true).open(path) }
 
 /// A new claim's lock file: a random id (written into the term record) and the file, locked by this
 /// process. None when the folder can't take one: the claim goes on without it, and the next writer
@@ -564,7 +564,7 @@ fn discard(held: Option<(PathBuf, std::fs::File)>) {
 
 /// What a claim's lock file says: nothing while its process runs, `restarting <ms>` from when it
 /// restarts itself (`restart`) until it takes the lock back (`relock`).
-pub(crate) fn say(f: &std::fs::File, what: &str) {
+pub fn say(f: &std::fs::File, what: &str) {
     use std::io::{Seek, Write};
     let mut f = f;
     let _ = f.set_len(0).and_then(|_| f.seek(std::io::SeekFrom::Start(0))).and_then(|_| f.write_all(what.as_bytes()));
@@ -574,7 +574,7 @@ pub(crate) fn say(f: &std::fs::File, what: &str) {
 /// it, and it didn't say it was restarting in the last 30 s (an exec lets go of the lock, and so does
 /// a restart on Windows: the claimer is coming back, so it isn't gone). A claim made on another
 /// machine, or by another user, has no file here: its mark decides, as invariant 17 asks.
-pub(crate) fn gone_here(t: &Term, claims: Option<&Claims>) -> bool {
+pub fn gone_here(t: &Term, claims: Option<&Claims>) -> bool {
     let Some(path) = lock_path(t) else { return false };
     if claims.is_some_and(|c| c.0.lock().unwrap().contains_key(&t.n)) {
         return false; // this very process holds it (its node's claims)
@@ -592,7 +592,7 @@ pub(crate) fn gone_here(t: &Term, claims: Option<&Claims>) -> bool {
 /// Who holds a lake's leadership, as a writer or a guest reads it: the newest term when it is alive, led by a node
 /// (`Led`) or recorded by a one-off writer, which has no address (`Recording`); otherwise `Free`, with the newest term if
 /// there is one, so that the next claim numbers from it.
-pub(crate) enum Holder {
+pub enum Holder {
     Led(Term),
     Recording(Term),
     Free(Option<Term>),
@@ -601,7 +601,7 @@ pub(crate) enum Holder {
 /// The lake's holder now (`Holder`). The newest term's record and its mark are read side by side, one round trip and not
 /// two: the listing names the term by its number, and the mark is named by it too. (A node's start, a guest and a
 /// one-off writer each look here first.)
-pub(crate) async fn holder(store: &Store, node: Option<At<'_>>) -> Result<Holder> {
+pub async fn holder(store: &Store, node: Option<At<'_>>) -> Result<Holder> {
     let Some(newest) = newest_listed(store).await? else { return Ok(Holder::Free(None)) };
     let n = newest.filename().and_then(|f| f.parse::<u64>().ok());
     let (t, mark) = futures::join!(record(store, &newest), async {
@@ -630,7 +630,7 @@ pub async fn step_down(store: &Store, n: u64, claims: &Claims) {
 }
 
 /// Has the leader of term `n` stepped down?
-pub(crate) async fn stepped_down(store: &Store, n: u64) -> bool { store.head(&Path::from(format!("cluster/left/{n:020}"))).await.is_ok() }
+pub async fn stepped_down(store: &Store, n: u64) -> bool { store.head(&Path::from(format!("cluster/left/{n:020}"))).await.is_ok() }
 
 #[cfg(test)]
 mod tests {

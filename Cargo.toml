@@ -17,14 +17,14 @@ server = ["lake", "doors", "datafusion/compression"]
 # (designs/page-same-core.md §1). A page is to build it too: the deps here that a page can't build (SlateDB, moka,
 # aws-lc-rs, sysinfo, libc, tonic, tokio-rustls) go behind the platform layer, and `cargo check --no-default-features
 # --features lake` counts what is left.
-lake = ["pondra-base/lake", "dep:http", "dep:slatedb", "dep:slatedb-common", "dep:reqwest", "tokio/full", "dep:toml", "dep:serde_yaml", "dep:chrono-tz", "dep:postgres-types",
-        "dep:zstd", "dep:object_store", "dep:object_store_df", "dep:aws-lc-rs", "dep:sysinfo", "dep:libc", "dep:moka",
+lake = ["pondra-base/lake", "dep:http", "dep:reqwest", "tokio/full", "dep:toml", "dep:serde_yaml", "dep:chrono-tz", "dep:postgres-types",
+        "dep:zstd", "dep:object_store", "dep:object_store_df", "dep:aws-lc-rs", "dep:sysinfo", "dep:libc",
         "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:tokio-rustls", "dep:rustls-platform-verifier",
-        "dep:pondra-platform", "pondra-platform/lake"]
+        "dep:pondra-platform", "pondra-platform/lake", "pondra-catalog/lake"]
 # What listens and how a node is run: the HTTP, Postgres, Kafka and Flight doors, the cluster's own calls, the command
 # line and the service. A module is `lake` unless it is one of these; what reaches outside to answer a statement (Python,
 # Git, another Kafka cluster, a function's Flight server) is lake, and on a page it is the platform's or refused by name.
-doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log", "pondra-platform/doors"]
+doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log", "pondra-platform/doors", "pondra-catalog/doors"]
 # The extension host: an installed extension's WebAssembly part runs in wasmtime (`wasm.rs`, ADR-075 §2). A build without
 # it (`--no-default-features --features server`, a lean one) refuses such a part by name, as a page does (`extension.rs`):
 # wasmtime and Cranelift are 6.5% of the shipped program's code (12-09, step 16's lean pass).
@@ -40,23 +40,23 @@ spark = ["dep:datafusion-spark", "dep:quick-xml"]
 heap-profile = ["tikv-jemallocator?/profiling", "tikv-jemallocator?/stats"]
 # The sim (redesign step 3): a test's cluster in one process, on tokio's paused time, which the core's wall clock follows
 # too (`clock.rs`). The library's own tests have it without asking (`cfg(test)`).
-sim = ["server", "pondra-base/sim"]
+sim = ["server", "pondra-base/sim", "pondra-catalog/sim"]
 # Vortex's file format, an entry beside Parquet's (`file_formats/vortex.rs`): a table's `WITH (file_format = 'vortex')`.
 # Off by default, and out of release builds, until its loads and wide scans' memory are closer to Parquet's (it adds
 # 34 MB and 93 crates: the spike, PR 882).
-vortex = ["lake", "dep:vortex-datafusion", "dep:vortex"]
+vortex = ["lake", "pondra-catalog/vortex"]
 
 [workspace]
-members = ["base", "platform", "capi", "launcher"] # (pondra-base, the base floor: `base/`; pondra-platform, the platform floor: `platform/`, the native machine's implementations of base's traits; pondra_lib, the C ABI, and the launcher that loads it: `cargo build --workspace` builds them with the program, into one folder; a plain build at the root builds the program alone)
+members = ["base", "platform", "catalog", "capi", "launcher"] # (pondra-base, the base floor: `base/`; pondra-platform, the platform floor: `platform/`, the native machine's implementations of base's traits; pondra-catalog, the catalog floor: `catalog/`, the store, the log and the key-value catalog; pondra_lib, the C ABI, and the launcher that loads it: `cargo build --workspace` builds them with the program, into one folder; a plain build at the root builds the program alone)
 # (a plain `cargo test --lib` or `cargo build` at the root covers the base crate too: CI runs those, and the base floor's tests are part of them)
-default-members = [".", "base", "platform"]
+default-members = [".", "base", "platform", "catalog"]
 exclude = ["web"] # (the page form's module: a workspace of its own for wasm32, built by tools/web_build.sh)
 
 [workspace.package]
 version = "0.34.0"
 
 [workspace.dependencies]
-# (the dependencies the root crate, pondra-base and pondra-platform use, with one spec: each says `x.workspace = true`, and adds `optional = true` where it was optional)
+# (the dependencies the root crate, pondra-base, pondra-platform and pondra-catalog use, with one spec: each says `x.workspace = true`, and adds `optional = true` where it was optional)
 parquet = { version = "59", default-features = false, features = ["snap", "zstd", "lz4"] }
 datafusion = { version = "55", default-features = false, features = ["parquet", "sql", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions", "encoding_expressions"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
@@ -80,6 +80,7 @@ object_store_df = { package = "object_store", version = "0.13", default-features
 tokio = { version = "1", features = ["sync", "rt", "time", "test-util"] }
 object_store = { version = "0.14", features = ["aws", "gcp", "azure", "http"] } # (files outside the lake too: ADR-026)
 libc = { version = "0.2" } # (free disk space: statvfs)
+zstd = "0.13" # (the catalog's files and the root's codecs: Parquet's zstd, Kafka's and backups' compression)
 sha2 = "0.11" # (a manifest's name, `text::sha256`, on the base floor; a page's crypto bodies, `crypto.rs`)
 aws-lc-rs = { version = "1" } # (secrets sealed with AES-256-GCM: already built for object_store's TLS)
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] } # (Kafka clusters over TLS: already built for reqwest)
@@ -98,6 +99,7 @@ required-features = ["server"] # (the program is a node's command line)
 [dependencies]
 pondra-base = { path = "base" } # (the base floor: columns, names, errors, settings, the registry map and the platform's traits; `src/lib.rs` re-exports its modules)
 pondra-platform = { path = "platform", optional = true } # (the platform floor: the native machine's store, network, crypto, TLS and memory, behind base's traits; `src/lib.rs` re-exports its modules)
+pondra-catalog = { path = "catalog", default-features = false } # (the catalog floor: the store and its log, tables' records, files and manifests, kinds, names and the key-value catalog; `src/lib.rs` re-exports its modules)
 parquet.workspace = true
 datafusion.workspace = true
 arrow-ipc = { version = "59", features = ["zstd", "lz4"] }
@@ -143,7 +145,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["frame"] }
 snap = "1"
 strsim = "0.11" # (DuckDB's text distances, `duck_text.rs`: jaro, damerau_levenshtein; already in Cargo.lock)
-zstd = { version = "0.13", optional = true }
+zstd = { workspace = true, optional = true }
 crc-fast = "1.10"
 # S3 / R2 / MinIO. SlateDB and our own I/O use object_store 0.14; DataFusion 55 reads through 0.13.
 object_store_df = { workspace = true, optional = true }
@@ -158,14 +160,7 @@ tokio.workspace = true
 # What a page can't build, though the lake names it: a page has its own catalog store (`kv`), seal and hashes (`crypto`),
 # memory reading and no gRPC or TLS sockets (designs/page-same-core.md §5). Each is still `lake`'s, in `[features]`.
 object_store = { workspace = true, optional = true }
-# Vortex (designs/redesign/table-file-formats.md): a table's data files in Vortex's format, an entry beside Parquet's
-# (`file_formats/vortex.rs`). Only with the `vortex` feature.
-vortex-datafusion = { version = "0.93", optional = true }
-vortex = { version = "0.93", optional = true }
-slatedb = { version = "0.16", default-features = false, features = ["aws", "moka"], optional = true } # moka: in-memory block cache (foyer adds a disk tier we don't need)
-slatedb-common = { version = "0.16", default-features = false, optional = true } # (slatedb's own: its clock's trait, `kv::slate::Clock`)
 wasmtime = { version = "50", default-features = false, features = ["component-model", "cranelift", "runtime", "std", "anyhow", "parallel-compilation"], optional = true } # extensions' WebAssembly parts, sandboxed (`wasm.rs`, ADR-075 §2); a page's host comes after 1.0
-moka = { version = "0.12.8", features = ["future"], optional = true } # (the catalog's block caches, as slatedb's own over the same moka, saying what they hold: `store::blocks`)
 # Arrow Flight and Flight SQL (gRPC): ADBC, JDBC and pyarrow clients, columnar in and out
 arrow-flight = { version = "59", features = ["flight-sql"], optional = true }
 tonic = { workspace = true, optional = true }
@@ -194,6 +189,7 @@ windows-service = { version = "0.8", optional = true } # (`pondra server` on Win
 
 [dev-dependencies]
 pondra-base = { path = "base", features = ["testing"] } # (the cfg(test) the base floor has in the root crate's tests)
+pondra-catalog = { path = "catalog", features = ["testing"] } # (the cfg(test) the catalog floor has in the root crate's tests)
 
 [profile.release]
 # (panics unwind: a request's is answered as an error; the node's own loops still stop it: `panics.rs`)

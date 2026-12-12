@@ -523,8 +523,8 @@ pub fn watch(lake: Arc<Lake>) {
 }
 
 /// As if a node of this lake's cluster knew only format `n` (a test's node of a release before: `require` refuses past it).
-#[cfg(test)]
-pub(crate) fn as_if_a_node_knew(lake: &Lake, n: u32) { lake.format.ready.store(n + 2, std::sync::atomic::Ordering::Relaxed) }
+#[cfg(any(test, feature = "testing"))]
+pub fn as_if_a_node_knew(lake: &Lake, n: u32) { lake.format.ready.store(n + 2, std::sync::atomic::Ordering::Relaxed) }
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,6 @@
 # tools/scans_check.py's counts on main: each may only fall (`--write-baseline` after one does).
 # (a count's note says why it stays. records.rs is not counted: `Of` is the one way to a kind's records)
+scans catalog/src/store.rs 2
 scans src/agent.rs 1
 scans src/app.rs 2
 scans src/apply.rs 12
@@ -30,7 +31,6 @@ scans src/runs.rs 3
 scans src/seq.rs 4
 scans src/server.rs 1
 scans src/shares.rs 3
-scans src/store.rs 2
 scans src/tasks.rs 2
 scans src/tier.rs 4
 scans src/txn.rs 1

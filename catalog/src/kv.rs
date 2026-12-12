@@ -16,7 +16,7 @@ pub(crate) mod page;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod snapshot;
 
-pub(crate) mod remote;
+pub mod remote;
 
 /// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
 /// in `DEFAULT`'s. Another store is a file of `kv/` that implements `Kv`, and a line here: nothing else in the catalog
@@ -58,7 +58,7 @@ pub(crate) async fn reader(store: crate::store::Store, streamed: bool, cache_dir
 
 /// Does `text` (an error's words, as a guest reads them in a node's answer) say a writer was fenced out: `FENCED`, or a
 /// store's own words (an answer from a node before `FENCED`)?
-pub(crate) fn says_fenced(text: &str) -> bool { text.contains(FENCED) || STORES.iter().any(|b| text.contains(b.fenced)) }
+pub fn says_fenced(text: &str) -> bool { text.contains(FENCED) || STORES.iter().any(|b| text.contains(b.fenced)) }
 
 /// What a fenced writer's error says first, whichever store's (`Error`'s `Display`): the words a guest finds in an answer,
 /// where no error's kind survives.
@@ -74,7 +74,7 @@ pub(crate) const FENCED: &str = "fenced out by a newer writer";
 /// something changed. A store that can say when it changed itself (a database's notifications, as Postgres's LISTEN)
 /// would answer through the same two methods.
 #[async_trait::async_trait]
-pub(crate) trait Kv: crate::ledger::Charged {
+pub trait Kv: crate::ledger::Charged {
     /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
     /// store whose every write is in the bucket once it returns reads the same either way).
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error>;
@@ -118,7 +118,7 @@ pub(crate) trait Kv: crate::ledger::Charged {
 }
 
 /// One batch's handle: `durable` resolves once the batch is in the bucket.
-pub(crate) trait Written: Send + Sync {
+pub trait Written: Send + Sync {
     fn durable(&self) -> BoxFuture<'_, Result<(), Error>>;
 }
 
@@ -126,7 +126,7 @@ pub(crate) trait Written: Send + Sync {
 /// when a newer writer fenced this one out, so every log line and every check that greps one still finds them. `closed`
 /// is the store saying it was closed (fenced out, or closed under us): a writer that sees it restarts (`store::fatal`).
 #[derive(Debug)]
-pub(crate) struct Error {
+pub struct Error {
     closed: bool,
     fenced: bool,
     source: Box<dyn std::error::Error + Send + Sync>,
@@ -143,7 +143,7 @@ impl Error {
     }
 
     /// Whether the store was closed: fenced out by a newer writer, or closed under us.
-    pub(crate) fn closed(&self) -> bool {
+    pub fn closed(&self) -> bool {
         self.closed
     }
 

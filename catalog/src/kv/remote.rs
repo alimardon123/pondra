@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// A node's catalog as a `Kv`: its address, and the sign-in's Authorization header value (a `ps_` session, as `Bearer`).
-pub(crate) struct Remote {
+pub struct Remote {
     node: String,
     auth: String,
     http: reqwest::Client,
@@ -46,7 +46,7 @@ const RESTARTS: usize = 3;
 
 impl Remote {
     /// The catalog of the node at `node`, read with the sign-in `auth`.
-    pub(crate) fn new(node: &str, auth: &str) -> Remote {
+    pub fn new(node: &str, auth: &str) -> Remote {
         Remote { node: node.trim_end_matches('/').to_string(), auth: auth.to_string(), http: crate::net::process().client(crate::net::Policy::ENDPOINT) }
     }
 

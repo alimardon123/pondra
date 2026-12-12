@@ -276,12 +276,12 @@ fn touches(plan: &LogicalPlan) -> Result<bool> {
 }
 
 /// Whether a plan node's schema has a column of a type whose storage isn't text: the step part of `Casts`' look.
-pub(crate) fn typed_in_schema(p: &LogicalPlan) -> bool {
+pub fn typed_in_schema(p: &LogicalPlan) -> bool {
     p.schema().fields().iter().any(|f| typed_field(f).is_some())
 }
 
 /// Whether an expression is a cast to a type whose storage isn't text: the expression part of `Casts`' look.
-pub(crate) fn typed_cast(e: &Expr) -> bool {
+pub fn typed_cast(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if typed_field(field).is_some())
 }
 

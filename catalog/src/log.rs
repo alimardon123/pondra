@@ -660,7 +660,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
 }
 
 /// An append's answer: its ack, or why the sequencer refused it.
-pub(crate) fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
+pub fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
     match (ack.refused, ack.gone, ack.moved, ack.stale) {
         (true, _, _, _) => Err(format!("{} has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", a.table).into()),
         (_, true, _, _) => Err(format!("no table {}", a.table).into()),
@@ -680,14 +680,14 @@ tokio::task_local! {
 /// (`write::in_sql_order`): what its rows (`Part::placed`) and files (`write::Files`) take to the leader, which refuses
 /// them as 40001 when the table's columns moved since (`moved`). A node that hadn't seen a move yet filled the old order
 /// (11-03 audit M9).
-pub(crate) fn placed_for(table: &str) -> Option<u64> {
+pub fn placed_for(table: &str) -> Option<u64> {
     PLACED.try_with(|(t, placed)| (t == table).then_some(*placed)).ok().flatten()
 }
 
 /// `run` with the statement's `placed` (`write::in_sql_order`): an INSERT without a column list, or one a page put by its
 /// own order (`writer::insert_staged`), whose order is kept. A plain fn, so `run` is held once: an async fn would keep it as
 /// its argument beside the scope it awaits (rust-futures rule 4: around a statement's, 528 KB where 264 KB will do).
-pub(crate) fn placed_as<F: std::future::Future>(placed: Option<(String, u64)>, run: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+pub fn placed_as<F: std::future::Future>(placed: Option<(String, u64)>, run: F) -> impl std::future::Future<Output = F::Output> + use<F> {
     match placed {
         Some(p) => Either::Left(PLACED.scope(p, run)),
         None => Either::Right(run),
@@ -969,7 +969,7 @@ pub struct Kept {
     /// A flush this lake's node sent its leader that the leader didn't take (the connection refused or closed: a drained
     /// leader's door is closing, and it steps down a moment later). Its follow loop (`cluster.rs`) asks it again at once, then
     /// every tenth of a second (`To::outcome`, `send`).
-    pub(crate) untaken: Arc<tokio::sync::Notify>,
+    pub untaken: Arc<tokio::sync::Notify>,
     /// The copies of a write its ack waits for now, the leader's among them (1: the bucket's alone; 0: none said yet, the
     /// mode's own, `Ack`): its leader's commits say it (`acked_on`), a follower's beats (`Ack::copies_with` the lake's live
     /// nodes, `Cluster::follow`). What its flushes pack for (`inline_bytes`), and what `SHOW ack` and `/stats` say.
@@ -1571,7 +1571,7 @@ fn slices_here() -> usize {
 /// slices are encoded on scoped threads, each with a dictionary tracker and a codec context of its own, and their
 /// messages are appended in row order. A schema with a dictionary column is never cut: each slice would carry its own
 /// dictionaries, which a reader takes as replacements of the first.
-pub(crate) fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
+pub fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
     encode_as(batches, slices, CompressionType::ZSTD)
 }
 

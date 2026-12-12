@@ -35,7 +35,7 @@ pub type Store = Arc<dyn ObjectStore>;
 /// replaced or removed, so no cache keeps it (ADR-034). Everything else is written once.
 pub fn replaceable(path: &str) -> bool { path.starts_with("files/") }
 
-pub(crate) use crate::store_wire::lake_file;
+pub use crate::store_wire::lake_file;
 
 fn version_of(m: &object_store::ObjectMeta) -> String {
     match &m.e_tag {
@@ -481,7 +481,7 @@ impl Stored {
 
     /// The list of a table's replaced rows (`sys::deleted`): `of`'s columns as stored, each with its id, names, type and
     /// drop mark but none of its facts (no write is checked there), in stored order, then `_old_version`.
-    pub(crate) fn replaced(of: &Stored) -> Stored {
+    pub fn replaced(of: &Stored) -> Stored {
         let mut columns: Vec<Col> = of.columns.iter().map(|c| Col { id: c.id, name: c.name.clone(), stored: c.stored.clone(), dtype: c.dtype.clone(), dropped: c.dropped, ..Default::default() }).collect();
         columns.push(Col { id: of.next_id(), name: "_old_version".into(), dtype: "Int64".into(), ..Default::default() });
         Stored { columns, order: vec![] }
@@ -1116,7 +1116,7 @@ impl TableMeta {
     fn fields(&self) -> Made { self.list().fields() }
 
     /// Its columns as its entry keeps them: every one, dropped ones too, each with its facts, in field-id order.
-    pub(crate) fn list(&self) -> &Stored { &self.record.list }
+    pub fn list(&self) -> &Stored { &self.record.list }
 
     /// Every column the entry keeps, dropped ones too, as (stored name, Arrow type text), in stored order: a file's
     /// schema (`schema`, `read_schema`). SQL's view of them is `sql_columns`, `star` or the list (`cols`).
@@ -1173,16 +1173,16 @@ impl TableMeta {
 
     /// An entry with this list of columns and nothing else: a table made from another's columns (`Stored::replaced`), or
     /// a reader's copy. The rest is set on it as on any entry.
-    pub(crate) fn with_list(list: Stored) -> TableMeta { TableMeta { record: Record::new(list, false), ..Default::default() } }
+    pub fn with_list(list: Stored) -> TableMeta { TableMeta { record: Record::new(list, false), ..Default::default() } }
 
     /// Written as its list from now on (format 6's shape), whatever shape it was read in: an entry changed in what only the
     /// list holds (a column's meaning: `about.rs`, `replace::replace`), once the lake is format 6. Read in format 5's (written
     /// before the lake rose), it would be written so again, and that would leave it out.
-    pub(crate) fn listed_now(&mut self) { self.record.listed = true; }
+    pub fn listed_now(&mut self) { self.record.listed = true; }
 
     /// The entry written as its list (format 6's shape), as an entry read as one is: a test's.
-    #[cfg(test)]
-    pub(crate) fn as_list(mut self) -> TableMeta {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn as_list(mut self) -> TableMeta {
         self.record.listed = true;
         self
     }
@@ -1853,11 +1853,11 @@ const RECENT_BYTES: usize = 64 << 20; // …within this much memory (past it, a 
 // follower reads from its own view until it has caught up, instead of the leader buffering more)
 
 /// Query read cache in memory, MB (env PONDRA_MEMORY_CACHE_MB, default 1024).
-pub(crate) fn cache_mb() -> usize { crate::env::value("PONDRA_MEMORY_CACHE_MB") }
+pub fn cache_mb() -> usize { crate::env::value("PONDRA_MEMORY_CACHE_MB") }
 
 /// Did the user give the read caches (a bucket's byte ranges, lookups' row groups) a budget of their own, `PONDRA_MEMORY_CACHE_MB`?
 /// Then they keep it beside the whole line for queries and caches (`ledger::Charged::inside`).
-pub(crate) fn own_cache_budget() -> bool { crate::env::get("PONDRA_MEMORY_CACHE_MB").is_some() }
+pub fn own_cache_budget() -> bool { crate::env::get("PONDRA_MEMORY_CACHE_MB").is_some() }
 
 /// The folder the node's SSD tiers and replica logs go under: `PONDRA_CACHE_DIR` when set (the operator's own
 /// choice), else `pondra-cache-{uid}` in the temp dir, made 0700 and used only while it is this user's alone
@@ -1949,7 +1949,7 @@ static SPILLS: std::sync::OnceLock<Result<crate::scratch::Space, String>> = std:
 
 /// The folder of this process's spills (`SPILLS`), made on first use. Its error when there is none: DataFusion's
 /// spills then go to the OS temp folder, and a shuffle fails with the reason.
-pub(crate) fn spill_folder() -> std::io::Result<&'static std::path::Path> {
+pub fn spill_folder() -> std::io::Result<&'static std::path::Path> {
     let folder = SPILLS.get_or_init(|| {
         crate::scratch::process().space("spill").map_err(|e| {
             eprintln!("no spill folder of this process's ({e}): queries spill to the temporary folder, shuffles fail");
@@ -2027,7 +2027,7 @@ fn merge_fan_in(memory: usize, partitions: usize) -> usize { (memory / partition
 /// once for the process for each fan-in, as its spill folder is, which the node's memory for queries gives
 /// (`env::NodeMemory`); spills off, or a disk that can't be made, leave `ctx` as it is.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn window_sorts(ctx: Arc<datafusion::execution::TaskContext>) -> Arc<datafusion::execution::TaskContext> {
+pub fn window_sorts(ctx: Arc<datafusion::execution::TaskContext>) -> Arc<datafusion::execution::TaskContext> {
     static DISKS: Mutex<BTreeMap<usize, Option<Arc<DiskManager>>>> = Mutex::new(BTreeMap::new());
     let memory = crate::env::node_memory_of(ctx.session_config(), memory_limit);
     let fan_in = spill_fan_in().unwrap_or_else(|| merge_fan_in(memory, partitions_of(memory)));
@@ -2113,7 +2113,7 @@ fn set_room(gb: Option<f64>) {
 /// full disk spills once room is freed, and one started on an empty disk stops taking room that others need.
 /// Two queries at once may both look, which is harmless. Several lakes in a process each get their own spills
 /// plus the free room, so together they can overshoot between two looks, by what half a second writes.
-pub(crate) fn spill_room() {
+pub fn spill_room() {
     static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
     static LOOKED: AtomicU64 = AtomicU64::new(u64::MAX); // when the disk was last looked at, ms since `START` (MAX: never)
     let now = START.elapsed().as_millis() as u64;
@@ -2137,7 +2137,7 @@ pub(crate) fn piece_fits(gb: Option<f64>, held: u64, bytes: u64, disk: Option<(u
 
 /// Whether a shuffle's piece of `bytes` fits on the spill disk now: `Spill::write` asks before it writes one.
 /// No spill folder: it fits, and the write fails with its own error.
-pub(crate) fn spill_fits(bytes: u64) -> Result<()> {
+pub fn spill_fits(bytes: u64) -> Result<()> {
     let Ok(folder) = spill_folder() else { return Ok(()) };
     let gb = spill_gb();
     let held = gb.map_or(0, |_| crate::ledger::room_held()); // (everything this process spills: `ledger::room`)
@@ -2296,7 +2296,7 @@ pub struct Lake {
     pub disk: Option<Arc<crate::cache::Disk>>, // lakes on object storage: the local SSD tier
     pub(crate) manifests: Arc<crate::manifest::Kept>, // its tables' manifests and lists, decompressed (`manifest::object`)
     pub(crate) format: crate::format::Held, // what this process holds of its format: made here, what `raise` saw (`format.rs`)
-    pub(crate) log: crate::log::Kept, // what the log keeps for it between commits: producers to forget, a flush its leader didn't take (`log::Kept`)
+    pub log: crate::log::Kept, // what the log keeps for it between commits: producers to forget, a flush its leader didn't take (`log::Kept`)
     states: crate::lake_state::States, // what engine and extension modules keep for it, by type (`state`): the hot columns, the tables' tails and the lookups' row groups (`hot::Hot`, `query::Tails`, `serve::Groups`), the sequences' blocks (`seq::Blocks`), …
     pub attached: std::sync::RwLock<Vec<(String, Arc<Lake>)>>, // other lakes, read as `name.table` (`--attach`)
     cached: Option<Arc<crate::cache::CachedStore>>, // what DataFusion reads the bucket through
@@ -2306,7 +2306,7 @@ pub struct Lake {
     pub to: std::sync::OnceLock<crate::log::To>, // where this process's flushes and sequences' values go: its sequencer, or the leader's
     pub owner_key: std::sync::OnceLock<String>, // the key of the program that started this process's node on the lake (`Auth::owner_key`): what its owner's tasks are signed with (`runs::signed`)
     bases: std::sync::RwLock<BTreeMap<String, (String, Option<Store>)>>, // a branch's bases (ADR-047): id -> place, and its store once read
-    pub(crate) sessions: Mutex<std::collections::HashMap<usize, datafusion::execution::SessionState>>, // (`engine.rs`'s `Lake::session_with`'s, made once a partition count)
+    pub sessions: Mutex<std::collections::HashMap<usize, datafusion::execution::SessionState>>, // (`engine.rs`'s `Lake::session_with`'s, made once a partition count)
     me: std::sync::Weak<Lake>,
     /// The node it is open in, or the program or test that opened it (`node_state.rs`): its lifecycle, which its catalog's
     /// fence and its vital loops' failures stop or restart, and its doors' drain.
@@ -2355,7 +2355,7 @@ fn root_whole() -> usize {
 
 /// Every node's budget in the process now (`ledger::budgets`): the memory watch takes memory back from the caches charged
 /// to them (`oom.rs`).
-pub(crate) fn ledgers() -> Vec<Arc<crate::ledger::Ledger>> {
+pub fn ledgers() -> Vec<Arc<crate::ledger::Ledger>> {
     crate::ledger::budgets()
 }
 
@@ -2484,12 +2484,12 @@ pub fn open_store(url: &str, reaches: Option<&crate::reaches::Reaches>) -> Resul
 /// at rest, with its own keys. On its own object_store would ignore the variable, short of `AWS_SERVER_SIDE_ENCRYPTION`,
 /// which then says it all (`from_env` reads both). Only the lake's buckets take it (`ext::build`'s `For::Lake`): a bucket
 /// reached otherwise, maybe another account's, is sent a key only its own secret names (`kms_key_id`).
-pub(crate) fn sse_kms_from_env() -> Option<String> {
+pub fn sse_kms_from_env() -> Option<String> {
     std::env::var("AWS_SSE_KMS_KEY_ID").ok().filter(|k| !k.is_empty() && std::env::var_os("AWS_SERVER_SIDE_ENCRYPTION").is_none())
 }
 
 /// `b` encrypting what it writes with `key`, when there is one (`sse_kms_from_env`, or a secret's `kms_key_id`).
-pub(crate) fn with_kms(b: AmazonS3Builder, key: Option<String>) -> AmazonS3Builder {
+pub fn with_kms(b: AmazonS3Builder, key: Option<String>) -> AmazonS3Builder {
     match key {
         Some(k) => b.with_sse_kms_encryption(k),
         None => b,
@@ -2544,11 +2544,11 @@ const BUCKETS: [&str; 6] = ["s3", "gs", "az", "abfs", "abfss", "sim"];
 
 /// The kinds of place a lake can be (`place`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Place { Memory, Served, Bucket, Folder }
+pub enum Place { Memory, Served, Bucket, Folder }
 
 /// What kind of place `url` is: memory, a node's lake, a bucket, or a folder on this machine (no scheme). Any other
 /// scheme is refused here, before anything is opened: a URL no door knows was once made as a folder at a relative path.
-pub(crate) fn place(url: &str) -> Result<Place> {
+pub fn place(url: &str) -> Result<Place> {
     if in_memory(url) {
         return Ok(Place::Memory);
     }
@@ -2576,7 +2576,7 @@ pub fn bucket_url(url: &str) -> Option<String> {
 pub(crate) struct Counted(Store, Arc<crate::metrics::Metrics>);
 
 /// `store`, its requests counted into `metrics` (a node's: `NodeState::metrics`).
-pub(crate) fn counted(store: Store, metrics: &Arc<crate::metrics::Metrics>) -> Store {
+pub fn counted(store: Store, metrics: &Arc<crate::metrics::Metrics>) -> Store {
     let open: Store = Arc::new(Counted(store.clone(), metrics.clone()));
     crate::memory_lake::counts(&open, &store); // (a lake in memory's, it is still that lake's store: `held_in_memory`)
     open
@@ -2676,7 +2676,7 @@ impl object_store::MultipartUpload for CountedParts {
 /// None there); every other call is the folder's own.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
-pub(crate) struct Local(pub(crate) LocalFileSystem);
+pub struct Local(pub LocalFileSystem);
 
 /// One process's conditional updates of a folder take turns here, so a check and the overwrite after it
 /// never interleave. (Not `Lake::replace`'s `ONE`, which is held across its own put.)
@@ -2809,7 +2809,7 @@ impl Lake {
     /// A reader of the lake at `url` (a memory URL whose store is given: `memory_lake::give`) whose catalog is `kv`, a node's
     /// over `kv::remote` for a joined page (designs/l2-page-joins-cluster.md, J5). Nothing polls `kv`, and the lake's torn
     /// move is not checked here: the node that serves the catalog checks it.
-    pub(crate) async fn open_on(url: &str, streamed: bool, kv: Arc<dyn Kv>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    pub async fn open_on(url: &str, streamed: bool, kv: Arc<dyn Kv>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         Self::open_with(url, false, streamed, READER_POLL, Some(kv), node).await
     }
 
@@ -3179,7 +3179,7 @@ impl Lake {
     /// (`EngineHooks::session`). On a page every plan it makes runs its partitions in the page's task, as the page's own
     /// session's do (`EngineHooks::on_a_page`): a page has no runtime to start a partition's task on, and a plan of one
     /// partition still merges more than one below it. Plans made by hand from it (`fresh.rs`) are planned by it too.
-    pub(crate) fn made(&self, partitions: usize) -> datafusion::prelude::SessionContext {
+    pub fn made(&self, partitions: usize) -> datafusion::prelude::SessionContext {
         let config = datafusion::prelude::SessionConfig::new().with_target_partitions(partitions).with_default_catalog_and_schema(crate::naming::lake_name(self), crate::text::PUBLIC);
         let config = config.with_extension(Arc::new(crate::env::NodeMemory(node_memory(&self.node)))); // (what sizes itself by it: `env::NodeMemory`)
         let ctx = match engine().and_then(|e| e.session) {
@@ -3209,7 +3209,7 @@ impl Lake {
 
     /// What module `P` keeps for this lake (`lake_state.rs`): made the first time it is asked for, charged to the lake's
     /// line when it is a cache, and stopped when the lake goes. Refused when no extension of this build registered `P`.
-    pub(crate) fn state<P: crate::lake_state::LakeState>(&self) -> Result<Arc<P>> { self.states.get(self.ledger()) }
+    pub fn state<P: crate::lake_state::LakeState>(&self) -> Result<Arc<P>> { self.states.get(self.ledger()) }
 
     /// This lake's caches, each by the name `/metrics` gives it, in the order they give memory back when the node needs it
     /// (`ledger::Charged`; each is charged to the lake's line as it opens). The hot columns go first, decoded again from
@@ -4162,12 +4162,12 @@ impl Catalog {
     /// The recent frames plus a receiver for every frame from now on: the leader's own stream, or a follower's, which
     /// holds the leader's frames as it relayed them (`relay`). Either serves `GET /cluster/log` the same way.
     /// Leader: the newest form of its catalog's store in the bucket, as it changes (`Kv::published`; None: nothing to tell).
-    pub(crate) fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+    pub fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.kv.published()
     }
 
     /// Follower: what the leader's stream says of the store's newest form (`Kv::heard`; None: the stream is down).
-    pub(crate) fn heard(&self, at: Option<u64>) {
+    pub fn heard(&self, at: Option<u64>) {
         self.kv.heard(at)
     }
 
@@ -6837,41 +6837,6 @@ pub(crate) mod tests {
         assert!((*a).clone().column_memo.get().is_none(), "a clone's memo is empty");
     }
 
-    /// The parse and size measures' wide entry: 500 columns, renames, drops, a moved order, NOT NULLs, defaults, held
-    /// types and 200 files.
-    pub(crate) fn wide_entry() -> TableMeta {
-        let mut m = TableMeta::made(Made {
-            columns: (0..500).map(|i| (format!("column_{i}"), if i % 3 == 0 { "Int64" } else { "Utf8" }.to_string())).collect(),
-            names: (0..500).step_by(10).map(|i| (format!("column_{i}"), format!("renamed_{i}"))).collect(),
-            dropped: (5..500).step_by(25).map(|i| format!("column_{i}")).collect(),
-            shown: ["column_499", "column_1", "column_2"].map(String::from).to_vec(),
-            not_null: (0..100).map(|i| format!("column_{i}")).collect(),
-            defaults: (100..150).map(|i| (format!("column_{i}"), "'x'".to_string())).collect(),
-            sql_types: (200..230).map(|i| (format!("column_{i}"), "uuid".to_string())).collect(),
-            ..Default::default()
-        });
-        m.key = vec!["column_0".into()];
-        m.files = (0..200).map(|i| crate::data_file::DataFile { path: format!("data/t/{i:08}.parquet"), rows: 1000, bytes: 1 << 20, ..Default::default() }).collect();
-        m
-    }
-
-    /// Their 2,000 small entries: 1 to 8 columns, some renamed, some with a column dropped.
-    pub(crate) fn small_entries() -> Vec<TableMeta> {
-        (0..2000u64)
-            .map(|i| {
-                let n = 1 + (i % 8) as usize;
-                let mut f = Made { columns: (0..n).map(|c| (format!("c{c}"), "Int64".to_string())).collect(), ..Default::default() };
-                if i % 3 == 0 {
-                    f.names.insert("c0".into(), "r0".into());
-                }
-                if i % 5 == 0 && n > 1 {
-                    f.dropped.push(format!("c{}", n - 1));
-                }
-                TableMeta::made(f)
-            })
-            .collect()
-    }
-
     /// Format 6's list is no bigger than format 5's fields: the wide entry at or under its 35,088 bytes, and the small
     /// ones at or under their 269 bytes on average (the redesign thread's gate for 6b).
     #[test]
@@ -7316,9 +7281,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The entries of every release's lake since 0.22, as each release wrote them (`keep_old_entries`): a line each,
-    /// `{"release", "key", "entry"}`.
-    pub(crate) const OLD_ENTRIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/old-entries.jsonl");
 
     /// Keeps every table entry (`t/`) and dropped table's record (`dt/`) of each release's lake since 0.22 as it wrote
     /// them, for `old_entries_read_as_before`: `python3 tools/upgrade_check.py lakes --work DIR`, then
@@ -7530,4 +7492,46 @@ pub(crate) mod tests {
         m.history = Some(crate::table_record::History { key: vec!["id".into()], sequence_by: "at".into(), deletes: true });
         assert_eq!(m.as_read().to_columns(), columns(&[("id", "Int64"), ("name", "Utf8"), ("at", "Int64"), ("__start_at", "Int64"), ("__end_at", "Int64")]));
     }
+}
+
+/// The entries of every release's lake since 0.22, as each release wrote them (`keep_old_entries`): a line each,
+/// `{"release", "key", "entry"}`.
+#[cfg(any(test, feature = "testing"))]
+pub const OLD_ENTRIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/old-entries.jsonl");
+
+/// The parse and size measures' wide entry: 500 columns, renames, drops, a moved order, NOT NULLs, defaults, held
+/// types and 200 files.
+#[cfg(any(test, feature = "testing"))]
+pub fn wide_entry() -> TableMeta {
+    let mut m = TableMeta::made(Made {
+        columns: (0..500).map(|i| (format!("column_{i}"), if i % 3 == 0 { "Int64" } else { "Utf8" }.to_string())).collect(),
+        names: (0..500).step_by(10).map(|i| (format!("column_{i}"), format!("renamed_{i}"))).collect(),
+        dropped: (5..500).step_by(25).map(|i| format!("column_{i}")).collect(),
+        shown: ["column_499", "column_1", "column_2"].map(String::from).to_vec(),
+        not_null: (0..100).map(|i| format!("column_{i}")).collect(),
+        defaults: (100..150).map(|i| (format!("column_{i}"), "'x'".to_string())).collect(),
+        sql_types: (200..230).map(|i| (format!("column_{i}"), "uuid".to_string())).collect(),
+        ..Default::default()
+    });
+    m.key = vec!["column_0".into()];
+    m.files = (0..200).map(|i| crate::data_file::DataFile { path: format!("data/t/{i:08}.parquet"), rows: 1000, bytes: 1 << 20, ..Default::default() }).collect();
+    m
+}
+
+/// Their 2,000 small entries: 1 to 8 columns, some renamed, some with a column dropped.
+#[cfg(any(test, feature = "testing"))]
+pub fn small_entries() -> Vec<TableMeta> {
+    (0..2000u64)
+        .map(|i| {
+            let n = 1 + (i % 8) as usize;
+            let mut f = Made { columns: (0..n).map(|c| (format!("c{c}"), "Int64".to_string())).collect(), ..Default::default() };
+            if i % 3 == 0 {
+                f.names.insert("c0".into(), "r0".into());
+            }
+            if i % 5 == 0 && n > 1 {
+                f.dropped.push(format!("c{}", n - 1));
+            }
+            TableMeta::made(f)
+        })
+        .collect()
 }

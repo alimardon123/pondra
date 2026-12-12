@@ -36,7 +36,7 @@ import sys
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from layers import SHOWN  # (the crates' source folders as git names them: "src/", "base/src/", "platform/src/")
+from layers import SHOWN  # (the crates' source folders as git names them: "src/", "base/src/", "platform/src/", "catalog/src/")
 CRATE_DIRS = list(SHOWN.values())
 
 MAX_AGE_DAYS = 4
