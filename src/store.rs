@@ -21,6 +21,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::kv::{self, Kv, Written};
 use crate::lifecycle::Life;
 use crate::node_state::NodeState;
+use crate::records::Of;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
@@ -952,7 +953,9 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
-    /// Not the lake's: files outside it a query reads as a table (`ext.rs`), never in the catalog.
+    /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
+    /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
+    /// has no files and no log rows of its own (`kept_by`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<crate::table_record::Spec>,
     /// Another engine's table (`scan.rs`): what matches its files' columns to its own.
@@ -1058,6 +1061,17 @@ pub struct TableMeta {
 
 
 impl TableMeta {
+    /// The table format that keeps this table's versions, for an entry read from the catalog (I9): `iceberg` for a table made
+    /// `USING iceberg`, whose files and versions only its format's metadata lists. None: Pondra's own. What reads a table's
+    /// files or follows its log asks this first, and refuses or goes to the format's entry (`table_formats`).
+    pub fn kept_by(&self) -> Option<&str> { self.ext.as_ref().map(|s| s.format.as_str()) }
+
+    /// Why a table `kept_by` another format isn't read, written or followed as Pondra's own: `what` says what isn't done.
+    /// One place for the words (0A000), every refusal of such a table.
+    pub fn kept_elsewhere(table: &str, format: &str, what: &str) -> anyhow::Error {
+        crate::codes::coded("0A000", format!("{table}'s versions are kept by {format} (CREATE TABLE … USING {format}): {what}"))
+    }
+
     /// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks this table has: the ones that fail a write by
     /// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
     /// the ones that keep or leave out a row by condition and what they do.
@@ -1519,6 +1533,10 @@ impl TableMeta {
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
     pub fn rules(self: &Arc<Self>) -> Result<Arc<crate::table_record::Table>> {
+        // (a write's rules: a table another format keeps takes no row through Pondra's log, so none is checked here)
+        if let Some(f) = self.kept_by() {
+            return Err(Self::kept_elsewhere("this table", f, "its rows aren't written through Pondra's log"));
+        }
         self.rules.get_or_try_init(|| self.to_rules())
     }
 
@@ -1723,7 +1741,10 @@ fn is_zero_spec(n: &u32) -> bool { *n == 0 }
 
 fn is_zero_c(n: &u64) -> bool { *n == 0 }
 
-pub fn table_key(t: &str) -> String { format!("t/{t}") }
+/// A table's entry (`TableMeta`). A table's entry read on a query's path stays `cat.meta(…)` (the parsed cache, `Catalog::meta`);
+/// `TABLES.get` parses each time.
+pub const TABLES: Of<TableMeta> = Of::new("t/");
+pub fn table_key(t: &str) -> String { TABLES.key(t) }
 
 /// The folder table `t`'s files are in, under `data/` (its name, unless it was renamed).
 pub async fn folder_of(lake: &Lake, t: &str) -> Result<String> {
@@ -1764,10 +1785,15 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
 ///   a failed send goes back to the client as an error with the transaction gone, so nothing sends it again;
 ///   a named transaction (`txn:job-{j}:`) is sent again by its client, so it takes the named window;
 /// - a COPY chunk (`copy:{job}`, pg.rs ~642) is appended once, and its error goes back to the client, which
-///   can't resume a COPY: nothing sends a chunk again.
+///   can't resume a COPY: nothing sends a chunk again;
+/// - a statement's DDL (`ddl:{job}:{op}`, `write::once_mark`): kept as its job is (the `#ddl{i}` and `:{op}` suffixes
+///   don't change the window), since a resend of the job's DDL is sent by the same paths as the job's writes.
 pub fn kept_ms(producer: &str, now: u64) -> u64 {
     let named = |job: &str| job_kept(job, now);
     if let Some(job) = producer.strip_prefix("sql:") {
+        return named(job);
+    }
+    if let Some(job) = producer.strip_prefix("ddl:") {
         return named(job);
     }
     if let Some(job) = producer.strip_prefix("txn:job-") {
@@ -3024,7 +3050,7 @@ impl Lake {
     /// node doesn't wait on the bucket either. One slot at a time: the copies a miss or a commit asks for never queue behind it.
     pub async fn warm(&self) -> Result<()> {
         let Some(disk) = &self.disk else { return Ok(()) };
-        let tables = self.cat.scan::<TableMeta>("t/", "t0").await?;
+        let tables = TABLES.all(&self.cat).await?;
         let tiered = tables.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
         let logs: Vec<String> = self.cat.segments(&seg_key(tiered + 1), "s0").await?.into_iter().map(|(_, seg)| seg.path.clone()).filter(|p| !p.is_empty()).collect();
         let files: Vec<String> = tables.iter().flat_map(|(_, m)| m.files.iter().rev()).map(|f| f.path.clone()).filter(|p| !p.starts_with("_base/")).collect();

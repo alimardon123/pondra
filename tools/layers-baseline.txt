@@ -6,7 +6,6 @@ app -> pg_catalog  3
 auth -> crypto  2
 auth -> wasm32  2
 branch -> crypto  2
-branch -> extension  1
 catalogs -> crypto  2
 clock -> wasm32  4
 codes -> wasm32  2
@@ -14,7 +13,6 @@ console -> tls  1
 copy -> crypto  1
 crypto -> wasm32  4
 cursors -> pg_types  2
-ddl -> extension  3
 ddl -> matches  2
 ddl -> shares  7
 delta -> write_outside  1
@@ -26,7 +24,6 @@ ext -> catalogs  7
 ext -> crypto  8
 ext -> read_delta  1
 ext -> wasm32  6
-extension -> crypto  3
 extension -> wasm32  1
 facts -> measures  2
 fetch -> unsafe  5
@@ -56,8 +53,6 @@ machine -> wasm32  2
 memory_lake -> wasm32  10
 net -> wasm32  11
 node -> wasm32  1
-objects -> extension  1
-objects -> shares  7
 once -> matches  1
 once -> pattern  1
 oom -> wasm32  5
@@ -78,7 +73,6 @@ replace -> iceberg  1
 rerun -> matcher  1
 rerun -> pattern  1
 returning -> pg_types  1
-routines -> extension  3
 rules -> pg_bytea  1
 rules -> pg_casts  1
 rules -> pg_json  1
@@ -93,7 +87,6 @@ server -> python  9
 server -> tls  11
 server -> udf  4
 service -> unsafe  2
-set -> extension  2
 shares -> crypto  1
 sharing -> tls  2
 sharing_client -> read_delta  1
@@ -116,7 +109,6 @@ wasm -> unsafe  1
 with_writes -> pg_types  2
 workspace -> python  4
 write -> crypto  1
-write -> extension  2
 write -> iceberg  2
 write -> pattern  1
 write -> pg_types  1

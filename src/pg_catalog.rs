@@ -149,7 +149,7 @@ pub fn reads(sql: &str) -> (bool, bool) { (asked(sql), listed(sql)) }
 async fn columns_from_files(lake: &Lake) -> bool {
     let lakes: Vec<Arc<Lake>> = std::iter::once(lake.arc()).chain(lake.attached.read().unwrap().iter().map(|(_, l)| l.clone())).collect();
     for l in lakes {
-        match l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await {
+        match crate::ddl::QUERIES.all(&l.cat).await {
             Ok(views) if !views.iter().any(|(_, v)| v.external || !crate::ext_names::names(&v.sql).is_empty()) => {}
             _ => return true,
         }
@@ -411,13 +411,13 @@ fn members_of(all: &[(String, crate::users::User)], user: &str, whole: bool) -> 
         let mut todo = vec![user.to_string(), "public".to_string()];
         while let Some(n) = todo.pop() {
             if seen.insert(n.clone()) {
-                todo.extend(all.iter().find(|(k, _)| &k[2..] == n).into_iter().flat_map(|(_, u)| u.roles.clone()));
+                todo.extend(all.iter().find(|(k, _)| k == &n).into_iter().flat_map(|(_, u)| u.roles.clone()));
             }
         }
         seen
     });
-    all.iter().filter(|(k, _)| visible.as_ref().is_none_or(|v| v.contains(&k[2..]))).map(|(k, u)| Member {
-        name: k[2..].to_string(), login: u.login, superuser: u.superuser, roles: u.roles.clone(), grants: u.grants.clone(),
+    all.iter().filter(|(k, _)| visible.as_ref().is_none_or(|v| v.contains(k))).map(|(k, u)| Member {
+        name: k.clone(), login: u.login, superuser: u.superuser, roles: u.roles.clone(), grants: u.grants.clone(),
     }).collect()
 }
 
@@ -500,7 +500,7 @@ const CATALOG: &[(&str, u32)] = &[("pg_class", 1259), ("pg_namespace", 2615), ("
 async fn log_rows(lake: &Lake, metas: &[(String, TableMeta)]) -> Result<BTreeMap<String, u64>> {
     const FAR: u64 = 100_000;
     let mut out = BTreeMap::new();
-    let shown = metas.iter().filter(|(k, _)| !crate::sys::hidden(&k[2..]));
+    let shown = metas.iter().filter(|(t, _)| !crate::sys::hidden(t));
     let (Some(from), to) = (shown.clone().map(|(_, m)| m.tiered).min(), lake.visible()) else { return Ok(out) };
     let from = from.max(to.saturating_sub(FAR)); // (an idle table's mark stays where it was, `tier::expire`: the log after it holds none of its rows)
     if from >= to {
@@ -508,10 +508,10 @@ async fn log_rows(lake: &Lake, metas: &[(String, TableMeta)]) -> Result<BTreeMap
     }
     let segs = lake.cat.segments(&crate::store::seg_key(from + 1), &crate::store::seg_key(to + 1)).await?;
     let numbered: Vec<(u64, &crate::store::Segment)> = segs.iter().filter_map(|(k, s)| Some((k[2..].parse().ok()?, s.as_ref()))).collect();
-    for (k, m) in shown {
-        let n: u64 = numbered.iter().filter(|(at, _)| *at > m.tiered).map(|(_, s)| s.rows_of(&k[2..])).sum();
+    for (t, m) in shown {
+        let n: u64 = numbered.iter().filter(|(at, _)| *at > m.tiered).map(|(_, s)| s.rows_of(t)).sum();
         if n > 0 {
-            out.insert(k[2..].to_string(), n);
+            out.insert(t.clone(), n);
         }
     }
     Ok(out)
@@ -557,15 +557,15 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         (k[2..].to_string(), crate::views::shown(sql))
     }).collect();
     let types = enum_types(lake).await?;
-    let members = members_of(&lake.cat.scan::<crate::users::User>("u/", "u0").await?, user, scope.whole());
+    let members = members_of(&crate::users::USERS.all(&lake.cat).await?, user, scope.whole());
     // COMMENT ON, as `objects.rs` keeps it (`cm/relation/{name}`, `cm/column/{name}/{stored column}`).
     let notes: BTreeMap<String, String> = lake.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
     let mut rels = vec![];
-    let mut metas = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    let mut metas = crate::store::TABLES.all(&lake.cat).await?;
     // (the tables this session's transaction made: its own listings name them, nobody else's: `txn::made_in`)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (and none it dropped)
-    let made: Vec<_> = made.into_iter().filter_map(|t| Some((crate::store::table_key(&t), (*crate::txn::made_in(lake, &t)?).clone()))).collect();
-    metas.retain(|(k, _)| !dropped.iter().any(|d| k[2..] == **d) && !made.iter().any(|(m, _)| m == k));
+    let made: Vec<_> = made.into_iter().filter_map(|t| Some((t.clone(), (*crate::txn::made_in(lake, &t)?).clone()))).collect();
+    metas.retain(|(name, _)| !dropped.iter().any(|d| name == d) && !made.iter().any(|(m, _)| m == name));
     if !made.is_empty() {
         metas.extend(made);
         metas.sort_by(|a, b| a.0.cmp(&b.0)); // (in the catalog's order, as the scan gives it)
@@ -573,8 +573,8 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let logged = if counts { log_rows(lake, &metas).await? } else { BTreeMap::new() };
     crate::query::mark("catalog's records read");
     let mut read = HashMap::new(); // (the types read: `table_columns`)
-    for (k, m) in metas {
-        let name = &k[2..];
+    for (name, m) in metas {
+        let name = name.as_str();
         if crate::sys::hidden(name) {
             continue;
         }
@@ -599,10 +599,10 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
             true => l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("{column_notes}{}", m.stored(c)?))?.clone()))).collect(),
             false => BTreeMap::new(),
         };
-        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: Some(rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes });
+        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: m.kept_by().is_none().then(|| rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes }); // (another format keeps its rows: unknown)
     }
     crate::query::mark("catalog's tables listed");
-    let views = lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await?;
+    let views = crate::ddl::QUERIES.all(&lake.cat).await?;
     // (a view's columns are its query's: planned only when a client asks for columns, in a
     // session that has every table)
     // (planned in one copy of its state, typed as `query::run_schema` types them, with no frame made: a frame and
@@ -612,7 +612,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let every = match columns && !views.is_empty() {
         true => {
             let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
-            let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(&k[2..]); format!("{}.{}", quoted(schema), quoted(view)) }).collect();
+            let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(k); format!("{}.{}", quoted(schema), quoted(view)) }).collect();
             let ctx = match crate::query::session_for(lake, &format!("SELECT * FROM {}", named.join(", ")), "", None, scope).await {
                 Ok(ctx) => ctx,
                 Err(_) => crate::query::session_for(lake, "information_schema", "", None, scope).await?,
@@ -622,7 +622,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         false => None,
     };
     for (k, v) in views {
-        let name = &k[2..];
+        let name = k.as_str();
         let (schema, view) = crate::text::split(name);
         let cols: Vec<(String, DataType, bool, Option<String>)> = match &every {
             Some(state) => match state.create_logical_plan(&format!("SELECT * FROM \"{schema}\".\"{view}\" LIMIT 0")).await
@@ -2837,9 +2837,9 @@ mod tests {
     fn sample() -> Lakes {
         let grant = |privilege: &str, on: On, columns: &[&str]| Grant { privilege: privilege.into(), on, columns: columns.iter().map(|c| c.to_string()).collect(), rows: None };
         let users = vec![
-            ("u/pondra".to_string(), User { login: true, superuser: true, ..Default::default() }),
-            ("u/analyst".to_string(), User { grants: vec![grant("select", On::Table("sales".into()), &[]), grant("select", On::Schema("crm".into()), &[])], ..Default::default() }),
-            ("u/u".to_string(), User { login: true, roles: vec!["analyst".into()], grants: vec![grant("insert", On::Table("sales".into()), &[]), grant("select", On::Table("sales".into()), &["region"])], ..Default::default() }),
+            ("pondra".to_string(), User { login: true, superuser: true, ..Default::default() }),
+            ("analyst".to_string(), User { grants: vec![grant("select", On::Table("sales".into()), &[]), grant("select", On::Schema("crm".into()), &[])], ..Default::default() }),
+            ("u".to_string(), User { login: true, roles: vec!["analyst".into()], grants: vec![grant("insert", On::Table("sales".into()), &[]), grant("select", On::Table("sales".into()), &["region"])], ..Default::default() }),
         ];
         let sequence = SeqRel {
             oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(),

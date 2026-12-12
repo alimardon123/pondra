@@ -95,7 +95,7 @@ pub struct Record {
 }
 
 /// The apply entries, newest last.
-pub(crate) async fn records(lake: &Lake) -> Result<Vec<Record>> { Ok(lake.cat.scan::<Record>("dp/", "dp0").await?.into_iter().map(|(_, r)| r).collect()) }
+pub(crate) async fn records(lake: &Lake) -> Result<Vec<Record>> { Ok(crate::records::Of::<Record>::new("dp/").all(&lake.cat).await?.into_iter().map(|(_, r)| r).collect()) }
 
 /// Each project's last finished apply (a record that ended `ok` or `tests_failed`): what it left declared.
 pub(crate) fn last_finished(all: &[Record]) -> BTreeMap<String, &Record> {
