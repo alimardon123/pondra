@@ -26,4 +26,3 @@ scans src/tier.rs 4
 scans src/txn.rs 1
 scans src/udf.rs 1
 scans src/undrop.rs 5
-scans src/users.rs 1
