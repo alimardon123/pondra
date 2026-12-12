@@ -14201,7 +14201,8 @@ def max_rows():
     tightest (smallest nonzero) of its own and its roles' MAX_ROWS, a superuser to none; any answer SENT TO A CLIENT has at most
     n rows, and when it had more it is cut and the door says so (x-pondra-cut and a WARNING notice over HTTP, pondra.cut in an
     Arrow or Flight SQL schema, "cut" in a typed body, a WARNING notice over Postgres, notices over MCP); a cut answer is never
-    served from a cache unmarked; a write runs whole; a bad MAX_ROWS is refused with a message saying why."""
+    served from a cache unmarked; a write runs whole; a stream of a table's rows whole (which has no end to cut at) is refused at
+    every door; a bad MAX_ROWS is refused with a message saying why."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow.ipc as ipc
@@ -14423,6 +14424,41 @@ def max_rows():
     info["live"] = live_line
     checks["GET /live as ann answers 3 rows, its line saying \"cut\": 3 (11-22 audit M1)"] = \
         isinstance(live_line, dict) and live_line.get("cut") == 3 and [r["id"] for r in live_line.get("rows", [])] == [1, 2, 3]
+
+    # (12-12, set C of the agent benchmark: a stream of a table's rows has no end to cut at, so ann may not read one whole,
+    # at any door: `rights::uncut`. Before, /watch and MCP's changes sent her all 10. A key's one row is still hers)
+    for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, v VARCHAR)", "INSERT INTO k VALUES (1, 'a'), (2, 'b')", "GRANT SELECT ON k TO ann"]:
+        as_(boss, q)
+    whole = {"watch": as_(ann, "", "GET", "/watch/t?after=0", timeout=5), "lookup": as_(ann, "", "GET", "/lookup/k/1"),
+             "iceberg": as_(ann, "", "GET", "/v1/namespaces/default/tables/t")}
+    mc = as_(ann, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "t", "after": 0}}}), path="/mcp")
+    whole["mcp changes"] = mc["result"]["content"][0]["text"] if isinstance(mc, dict) and mc.get("result", {}).get("isError") else f"not refused: {str(mc)[:300]}"
+    try:
+        import pyarrow.flight as pafl
+        fc = pafl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}")
+        fopts = pafl.FlightCallOptions(headers=[fc.authenticate_basic_token("ann", PW)])
+        whole["flight follow"] = f"not refused: {fc.do_get(pafl.Ticket(json.dumps({'table': 't', 'after': 0, 'follow': False}).encode()), fopts).read_all().num_rows} rows"
+    except Exception as e:
+        whole["flight follow"] = f"{type(e).__name__}: {e}"
+    try:
+        import kafka as kp
+        kc = kp.KafkaConsumer(bootstrap_servers=f"127.0.0.1:{A.port + 20}", security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN",
+                              sasl_plain_username="ann", sasl_plain_password=PW, group_id=None, enable_auto_commit=False, consumer_timeout_ms=3000)
+        ktp = kp.TopicPartition("t", 0)
+        kc.assign([ktp])
+        kc.seek_to_beginning(ktp)
+        try:
+            whole["kafka fetch"] = f"not refused: {len(list(kc))} messages"
+        finally:
+            kc.close()
+    except Exception as e:
+        whole["kafka fetch"] = f"{type(e).__name__}: {e}"
+    info["whole"] = whole
+    capped_said = "MAX_ROWS 3 holds ann (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at"
+    checks["a stream of a table's rows whole is refused at every door, saying MAX_ROWS has no end to cut it at: /watch, the Iceberg catalog, MCP's changes, Flight's follow"] = \
+        all(capped_said in str(whole[d]).replace("\\'", "'") for d in ("watch", "iceberg", "mcp changes", "flight follow"))
+    checks["...and a key's one row, which MAX_ROWS never cuts, is served: /lookup/k/1 answers its row"] = whole["lookup"] == [{"id": 1, "v": "a"}]
+    checks["...and Kafka's fetch, TOPIC_AUTHORIZATION_FAILED: no message of t"] = "TopicAuthorization" in whole["kafka fetch"]
 
     # A superuser takes no option from a role
     sb, hb, body_b = raw(boss, "SELECT id FROM t ORDER BY id")
