@@ -326,7 +326,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         let urls: Vec<String> = lakes.values().filter(|b| b.read_only).map(|b| b.url.clone()).collect();
         let secrets = crate::ext::lent(lake, &urls).await?;
         let make = Make { base: base.clone(), me: dir.clone(), lakes, schemas, data: of.data, secrets, owner, owner_name, agent: of.agent.clone() };
-        Box::pin(crate::write::send(&dir, Request::Ddl(Ddl::Branch(make)), &lake.node)).await
+        Box::pin(crate::write::send(&dir, Request::Ddl(Ddl::Branch(make), None), &lake.node)).await
     }.await;
     let made = match made {
         Ok(v) => v,
@@ -400,7 +400,7 @@ struct Pinned {
 async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Option<&str>, lease: bool, asker: Option<&crate::auth::Principal>) -> Result<Pinned> {
     let v = match at == lake.url {
         true => pin(lake, branch, ms, lease, None, asker).await?,
-        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None }), key, &lake.node)).await?, // (the receiver stamps its release)
+        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None }, None), key, &lake.node)).await?, // (the receiver stamps its release)
     };
     Ok(Pinned {
         ms: v["ms"].as_u64().context("a pin's time")?,
@@ -413,7 +413,7 @@ async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Optio
 async fn unpin_in(lake: &Lake, at: &str, branch: &str, key: Option<&str>) -> Result<()> {
     match at == lake.url {
         true => drop(unpin(lake, branch).await?),
-        false => drop(Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Unpin { lake: branch.into() }), key, &lake.node)).await?),
+        false => drop(Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Unpin { lake: branch.into() }, None), key, &lake.node)).await?),
     }
     Ok(())
 }
@@ -1003,7 +1003,7 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
         // (another database's: its own leader does it, and this lake's lock isn't held meanwhile)
         let url = lake.attached.read().unwrap().iter().find(|(n, _)| *n == db).map(|(_, l)| l.url.clone());
         let url = url.with_context(|| format!("no database {db} here"))?;
-        return Box::pin(crate::write::send(&url, Request::Ddl(Ddl::Refresh { database: None, tables }), &lake.node)).await;
+        return Box::pin(crate::write::send(&url, Request::Ddl(Ddl::Refresh { database: None, tables }, None), &lake.node)).await;
     }
     let me: Bases = lake.cat.get(BASES).await?.with_context(|| format!("{} isn't a branch: REFRESH brings a branch's tables up to its base's", crate::ddl::lake_name(lake)))?;
     // A version of the base from after this statement: the pin written again (its time kept: the

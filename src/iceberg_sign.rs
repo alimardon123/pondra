@@ -2,19 +2,21 @@
 //! table of a lake on S3 (R2, MinIO) holds none of the bucket's keys. A table's load answer turns signing on (`config`);
 //! the engine sends each request it would make of the bucket to its table's `…/sign` route, and the node checks that the
 //! caller may make it of that table (a read: its whole rows, as a load asks; a write: INSERT, UPDATE or DELETE) and that
-//! it names the table's own objects, then signs it with the lake's credentials (AWS Signature Version 4). A grant decides
-//! which bytes an engine gets, and the keys never leave the node. Never signed: a delete of a file (a table's files go by
-//! its own upkeep), a copy (it reads another object), a listing, an overwrite (a whole PUT and a multipart upload's end
-//! carry `If-None-Match: *`), or any of S3's own settings of an object (an ACL, a lock, a storage class, tags, an
-//! encryption): of S3's `x-amz-*` headers, which S3 refuses unsigned, an engine sends its payload's alone (`SENDS`), and
-//! the node names the lake's encryption itself. A lake on a disk is read where it is, Iceberg signs S3's requests alone,
+//! it names the table's own objects (a reader's data file: one a version it may still read names, `named`), then signs
+//! it with the lake's credentials (AWS Signature Version 4). A grant decides which bytes an engine gets, and the keys
+//! never leave the node. Never signed: a delete of a file (a table's files go by its own upkeep), a copy (it reads
+//! another object), a listing, an overwrite (a whole PUT and a multipart upload's end carry `If-None-Match: *`), or any
+//! of S3's own settings of an object (an ACL, a lock, a storage class, tags, an encryption): of S3's `x-amz-*` headers,
+//! which S3 refuses unsigned, an engine sends its payload's alone (`SENDS`), and the node names the lake's encryption
+//! itself. A lake on a disk is read where it is, Iceberg signs S3's requests alone,
 //! and the node signs with the key the lake's own store holds when it reads the environment's (`as_env`), so other
 //! lakes answer no `config`.
 //! (The HMAC is over base's SHA-256: `crypto.rs` is the platform's, which an extension doesn't reach.)
+use crate::ledger::ByteLru;
 use crate::store::Lake;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// A bucket's credentials and where it answers, as the lake's own store reads them from the environment (`hosted.rs`).
@@ -180,8 +182,15 @@ pub async fn sign(lake: &Lake, table: &str, asked_for: &Value) -> Result<Value> 
     let writes = || may(Action::Insert).or_else(|_| may(Action::Update)).or_else(|_| may(Action::Delete));
     match what {
         Asked::Read | Asked::Look if reads.is_ok() => {
-            // (a reader's: in the table's folder, or a file its version names outside it)
-            if !inside && (listing || !named(lake, table, path).await?) {
+            // (a reader's: a listing of the table's folder, a HEAD there; its metadata; a data file a kept version names,
+            // in its folder or outside it, a branch's or a clone's. Not another in its folder: one a change replaced and
+            // the retention let go of, or one no commit made yours yet)
+            let ok = match what {
+                Asked::Look if listing => inside,
+                Asked::Look => inside || named(lake, table, path).await?,
+                _ => (inside && path.is_some_and(crate::iceberg::metadata_file)) || named(lake, table, path).await?,
+            };
+            if !ok {
                 return Err(not_its());
             }
         }
@@ -212,12 +221,79 @@ pub async fn sign(lake: &Lake, table: &str, asked_for: &Value) -> Result<Value> 
     Ok(json!({"uri": url.as_str(), "headers": headers})) // (as parsed: what was checked and signed is where it goes)
 }
 
-/// Does `table`'s version name the file at `path` (under the lake), one kept outside its folder (a branch's, a clone's)?
+/// Does a version of `table` a reader may still read name the file at `path` (under the lake): the current one (its
+/// files, sealed ones too, and their delete files), or one before it whose file a change replaced and the retention
+/// keeps for the readers still reading it (`TableMeta::garbage`: a snapshot the catalog still lists names no other)?
 async fn named(lake: &Lake, table: &str, path: Option<&str>) -> Result<bool> {
-    Ok(match (path, lake.table_meta_if(table).await?) {
-        (Some(p), Some(m)) => m.files.iter().any(|f| f.path == p),
-        _ => false,
+    let (Some(p), Some(m)) = (path, lake.table_meta_if(table).await?) else { return Ok(false) };
+    Ok(names(&m, p) || match &m.sealed {
+        Some(s) => sealed(lake, &m, &s.list).await?.contains(p),
+        None => false,
     })
+}
+
+/// `named` of the files the table's entry holds: its recent files and their delete files, and the replaced ones.
+fn names(m: &crate::store::TableMeta, p: &str) -> bool {
+    m.files.iter().any(|f| f.path == p || deletes(f).any(|d| d == p)) || m.garbage.iter().chain(&m.garbage_deletes).any(|(g, _)| g == p)
+}
+
+/// The files a file's deletes are in (an Iceberg engine's too: an equality delete, a deletion vector).
+fn deletes(f: &crate::store::DataFile) -> impl Iterator<Item = &str> {
+    use crate::scan::Delete;
+    f.deletes.iter().filter_map(|d| match d {
+        Delete::Positions { path, .. } | Delete::Blob { path, .. } | Delete::Vector { path, .. } | Delete::Equality { path, .. } => Some(path.as_str()),
+        Delete::Inline { .. } => None,
+    })
+}
+
+/// The paths of a table's sealed files (`manifest::list`) and their delete files: those its lake keeps (`Sealed`) for the
+/// list `list`, else read and kept.
+async fn sealed(lake: &Lake, meta: &crate::store::TableMeta, list: &str) -> Result<Arc<HashSet<String>>> {
+    let kept = lake.state::<Sealed>()?;
+    let lock = || kept.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(paths) = lock().get(list).cloned() {
+        return Ok(paths);
+    }
+    let mut paths = HashSet::new();
+    for m in crate::manifest::list(lake, meta).await? {
+        for f in crate::manifest::files(lake, &m).await? {
+            paths.extend(deletes(&f).map(str::to_string));
+            paths.insert(f.path);
+        }
+    }
+    let paths = Arc::new(paths);
+    let bytes = paths.iter().map(|p| p.len() + PER_PATH).sum();
+    let left = lock().put(list.to_string(), paths.clone(), bytes);
+    drop(left); // (let go of outside the lock)
+    Ok(paths)
+}
+
+/// The paths of the sealed files of the tables whose reads it signed lately, a lake's (its state, `lake_state.rs`), by
+/// their manifest list: a list is named by what it holds, so its paths never change. `manifest::list` and `files` keep
+/// the manifests' bytes (`Lake::manifests`) but parse them at each call, and an engine has a read of each file it reads
+/// signed, so each list's paths are kept as one set, looked up at once. At most `SEALED_BYTES`, the least recently used
+/// going first, charged to the lake's line (`cache_bytes{cache="iceberg_signed"}`), which takes them back when it needs
+/// the memory. A table with more sealed files than that (some 500,000) isn't kept: its manifests are read at each read
+/// signed. Never needed for a right answer.
+pub struct Sealed(Mutex<ByteLru<String, Arc<HashSet<String>>>>);
+
+/// The most the kept sets hold, a lake's.
+const SEALED_BYTES: usize = 64 << 20;
+
+/// What a set is charged for a path besides its bytes: the string's own and the set's slot.
+const PER_PATH: usize = 48;
+
+impl crate::lake_state::LakeState for Sealed {
+    const NAME: &'static str = "iceberg_signed";
+    const ABOUT: &'static str = "the paths of the sealed files of the tables it signed engines' reads of lately, by their manifest list";
+    fn make() -> Self { Sealed(Mutex::new(ByteLru::new(SEALED_BYTES))) }
+    fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self) }
+}
+
+impl crate::ledger::Charged for Sealed {
+    fn held(&self) -> usize { crate::ledger::Charged::held(&self.0) }
+    fn give_back(&self, bytes: usize) -> usize { crate::ledger::Charged::give_back(&self.0, bytes) }
+    fn gives_back(&self) -> bool { true }
 }
 
 /// The object `url` names in bucket `name`, as S3 names it (decoded; empty: the bucket itself), when `url` is that
@@ -393,5 +469,41 @@ mod tests {
         for u in ["http://store.test:9000/other/lake/data/t/a", "http://elsewhere:9000/b/lake/data/t/a", "http://store.test:9000/b/lake/data//a", "http://store.test:9000/bb/x", "http://store.test:9000/b//x"] {
             assert!(k(u).is_err(), "{u}");
         }
+    }
+
+    #[test]
+    fn a_reader_is_signed_the_files_a_version_it_may_read_names() {
+        use crate::scan::Delete;
+        let mut m = crate::store::TableMeta::default();
+        let positions = Delete::Positions { path: "data/t/a-deletes.parquet".into(), file: "data/t/a.parquet".into(), rows: 1, bytes: 1 };
+        let vector = Delete::Blob { path: "data/t/a.puffin".into(), offset: 4, size: 8 };
+        m.files = vec![crate::store::DataFile { path: "data/t/a.parquet".into(), deletes: vec![positions, vector], ..Default::default() }];
+        m.garbage = vec![("data/t/replaced.parquet".into(), 1)];
+        m.garbage_deletes = vec![("data/t/replaced-deletes.parquet".into(), 1)];
+        for p in ["data/t/a.parquet", "data/t/a-deletes.parquet", "data/t/a.puffin", "data/t/replaced.parquet", "data/t/replaced-deletes.parquet"] {
+            assert!(names(&m, p), "{p}");
+        }
+        // (a file in the folder no version names: one no commit made the table's, or one the retention let go of)
+        for p in ["data/t/stray.parquet", "data/t/a.parquet.tmp", "data/t/", ""] {
+            assert!(!names(&m, p), "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sealed_file_is_named_through_the_lakes_kept_paths() -> anyhow::Result<()> {
+        use crate::store::{json, table_key, DataFile, Made, TableMeta};
+        let lake = Lake::open(&format!("memory://signed-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let file = |n: usize| DataFile { path: format!("data/t/f{n}.parquet"), rows: 1, bytes: 10, ord: n as u64, ..Default::default() };
+        let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        meta.files = (0..crate::manifest::INLINE + 10).map(file).collect();
+        assert!(crate::manifest::seal(&lake, "t", &mut meta).await?);
+        lake.cat.commit(vec![(table_key("t"), json(&meta))], &[]).await?;
+        let sealed = meta.files.iter().map(|f| f.ord).min().expect("files kept inline") as usize - 1;
+        for (p, named) in [(file(0).path, true), (file(sealed).path, true), (file(crate::manifest::INLINE + 9).path, true), ("data/t/stray.parquet".into(), false)] {
+            assert_eq!(super::named(&lake, "t", Some(&p)).await?, named, "{p}");
+        }
+        // (read once, then kept by the lake, charged to its line)
+        assert!(crate::ledger::Charged::held(&*lake.state::<Sealed>()?) > 0);
+        Ok(())
     }
 }

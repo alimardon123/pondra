@@ -1182,8 +1182,8 @@ def remote_signed(s3p, s3):
     hold none. PyIceberg reads and appends to a table through the catalog's signer, as its load answer says; a reader's
     token reads and its append is refused; a user with no SELECT on the table has its files' signing refused (403). The
     node signs as botocore would with the bucket's key, a whole PUT and a multipart upload's end never overwrite, an
-    engine's own S3 settings (an ACL, a lock, a class, an encryption) aren't signed, and a delete, a copy, another
-    table's file and another bucket's are refused."""
+    engine's own S3 settings (an ACL, a lock, a class, an encryption) aren't signed, a reader's data file is one a
+    version names, and a delete, a copy, another table's file and another bucket's are refused."""
     import datetime, urllib.request, pyarrow as pa, botocore.auth as ba
     from botocore.awsrequest import AWSRequest
     from botocore.config import Config
@@ -1254,6 +1254,14 @@ def remote_signed(s3p, s3):
     kept = q("SELECT count(*) AS n, sum(id) AS s FROM sig") == [{"n": 4, "s": 10}] and sorted(writer.refresh().scan().to_arrow().column("id").to_pylist()) == [1, 2, 3, 4]
     checks["C3. a multipart upload's end never overwrites either: a writer's over a committed file is refused by the bucket (412), its rows kept"] = \
         "412" in over and aborted == 204 and kept
+    # (a reader's data file is one a version it may still read names: a stray file in the folder, which no commit made the
+    # table's, isn't signed for its bytes, even for the writer that put it there; the table's metadata is)
+    stray = url.rsplit("/", 1)[0] + "/stray.parquet"
+    send("PUT", stray, b"PAR1 rows no commit made the table's")
+    meta_at = call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest("r"))["metadata-location"].replace(f"s3://{lake_at}", base)
+    checks["C3. a reader is signed the data files a version names and the table's metadata, not a stray file in its folder"] = \
+        refused(lambda: sign("r", "GET", stray)) and refused(lambda: sign("w", "GET", stray)) and sign("r", "HEAD", stray)["uri"] == stray \
+        and sign("r", "GET", meta_at)["uri"] == meta_at and sign("r", "GET")["uri"] == url
     unknown = lambda f: (lambda e: e.startswith("404") and "no table sig" in e)(_raises_text(f))
     checks["C3. a user without SELECT: the table's files aren't signed for it (no such table, as its load answers)"] = \
         unknown(lambda: sign(ann, "GET")) and unknown(lambda: sign(ann, "HEAD")) and unknown(lambda: call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest(ann)))
