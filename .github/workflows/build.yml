@@ -83,6 +83,7 @@ jobs:
       lto: ${{ steps.plan.outputs.lto }}
       packages: ${{ steps.plan.outputs.packages }}
       unit: ${{ steps.plan.outputs.unit }}
+      crates: ${{ steps.plan.outputs.crates }}
       docs: ${{ steps.plan.outputs.docs }}
       suite: ${{ steps.plan.outputs.suite }}
       full: ${{ steps.plan.outputs.full }}
@@ -159,7 +160,7 @@ jobs:
           has() { [ "$files" = ALL ] || grep -qE "$1" <<< "$files"; }
           bin='^(src/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
           pkg='^(python/|js/|install\.(sh|ps1)$|tools/(package|smoke|package_check)\.py$|tools/(package_check\.mjs|try_packages\.sh|npm_publish\.sh|try_install\.ps1)$)' # (the packages, and what tries them)
-          self='^\.github/workflows/build\.yml$'
+          self='^(\.github/workflows/build\.yml|\.github/actions/crate-cache/.*|tools/(crates\.py|rustc_cache\.sh))$' # (the workflow, and its crate cache)
           release=false
           # (what the version is compared with: main's last passed run for a push (`base`: a landed train holds several
           # merges, and the version commit needn't be the last), the main a train was cut on, a pull request's main)
@@ -226,6 +227,10 @@ jobs:
           code=false; unit=false; harness=false; docs=false; site=false; deploy=false; full=false
           if has "$bin|$pkg|$self"; then code=true; fi
           if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
+          # (whose: the root crate's, and a crate below it only when the change reaches it, tools/crates.py: a crate it
+          # changes, or one under that; every crate for the lock file, the root manifest or the workflow)
+          crates=$(if has "$self"; then echo ALL; else echo "$files"; fi | python3 tools/crates.py tests)
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
           # (a check, or what one starts: tools/bench/, tools/cloud/, tools/soak.py and tools/train*.py are the benches', the
           # soak's and the merge train's own: train.yml tests the train's)
           if [ "$code" = true ] || [ "$files" = ALL ] || grep -qE '^tools/[^/]+$' <<< "$(grep -vxE 'tools/(soak|train|train_test)\.py' <<< "$files")"; then harness=true; fi
@@ -424,6 +429,13 @@ jobs:
           # the repository's 10 GB; the dependencies are what is cached, and they rarely change)
           # (and not a fat LTO build's: a release's own, rare, which the everyday thin builds after it would not use)
           save-if: ${{ needs.plan.outputs.event != 'pull_request' && needs.plan.outputs.lto != 'fat' }}
+      # (a pull request's linux-x64, in the release profile, takes what main's `host` kept of the same build: not the
+      # dist profile's, whose crates link with LTO)
+      - id: crates
+        if: needs.plan.outputs.profile == 'release' && matrix.platform == 'linux-x64'
+        uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
+        with:
+          name: host
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -458,7 +470,9 @@ jobs:
             # (without setup-python's PKG_CONFIG_PATH, as the host job that saves this cache builds: aws-lc-sys's build
             # script watches it, so with it set every run rebuilt aws-lc-sys and the 12 crates over it, 2.3 of the
             # build's 13.8 minutes, before the crate itself could start: run 40287278434)
-            env -u PKG_CONFIG_PATH cargo build --release --workspace # (for this runner's glibc: a pull request's packages are tried here, never published)
+            # (and without the dist profile's LTO setting, which this build doesn't read: sccache counts a crate's CARGO_*
+            # variables, and main's `host` job, whose crate cache this build takes, has none)
+            env -u PKG_CONFIG_PATH -u CARGO_PROFILE_DIST_LTO cargo build --release --workspace # (for this runner's glibc: a pull request's packages are tried here, never published)
           elif [ -n "${{ matrix.zig }}" ]; then
             pip install -r tools/zig-requirements.txt
             # (zig's linker says, on every build, that it ignores the -Wl,-O1 rustc passes it: not a warning of ours)
@@ -468,6 +482,10 @@ jobs:
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace --lib
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace
           fi
+      - if: ${{ !cancelled() && needs.plan.outputs.profile == 'release' && matrix.platform == 'linux-x64' }}
+        uses: ./.github/actions/crate-cache/save
+        with:
+          key: ${{ steps.crates.outputs.key }}
       - run: python tools/smoke.py "$BIN" # (on this OS: the shell, SQL, and memory read without /proc)
       - name: main's program, as CI last measured it (the release line follows it, tools/size_line.py)
         if: matrix.platform == 'linux-x64' && needs.plan.outputs.profile == 'release'
@@ -581,8 +599,16 @@ jobs:
         with:
           shared-key: unit # (the release profile's dependencies, which a pull request's linux-x64 reads too)
           save-if: false # (the unit tests' job saves them, on main)
+      - id: crates
+        uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
+        with:
+          name: host
       - name: Build # (as linux-x64 builds a pull request's, without PKG_CONFIG_PATH: that step says why)
         run: env -u PKG_CONFIG_PATH cargo build --release --workspace
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/crate-cache/save
+        with:
+          key: ${{ steps.crates.outputs.key }}
       - name: main's program, as CI last measured it (the release line follows it, tools/size_line.py)
         if: needs.plan.outputs.measure == 'check'
         env:
@@ -626,9 +652,20 @@ jobs:
           shared-key: unit
           cache-on-failure: true
           save-if: false # (the host's job saves this key, with the workspace's crates: `host`)
-      - run: cargo test --release --lib
+      - id: crates
+        uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
+        with:
+          name: unit
+      - run: cargo test --release --lib $CRATES
         env:
+          CRATES: ${{ needs.plan.outputs.crates }} # (the crates the change reaches, `-p` each: `plan`)
           PONDRA_SIM_SEEDS: 8 # (the sim's scenarios over 8 seeds, a few seconds: 200 a night, sim.yml)
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/crate-cache/save
+        with:
+          key: ${{ steps.crates.outputs.key }}
+          hit: ${{ steps.crates.outputs.hit }}
+          keep: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's, as rust-cache's)
 
   # The core as the page form builds it (web/: no server feature), checked: a module every build has that called one only
   # a node has broke main's browser build after a pull request merged on Linux's CI alone (#131). A job of its own beside
@@ -650,8 +687,18 @@ jobs:
           shared-key: unit
           cache-on-failure: true
           save-if: false # (the host's job saves this key, with the workspace's crates: `host`)
+      - id: crates
+        uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
+        with:
+          name: page
       - name: The browser's half of the crate compiles (as the page builds it, with the lake and no server feature)
         run: cargo check --release --lib --no-default-features --features lake
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/crate-cache/save
+        with:
+          key: ${{ steps.crates.outputs.key }}
+          hit: ${{ steps.crates.outputs.hit }}
+          keep: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's, as rust-cache's)
 
   host:
     needs: plan
@@ -670,6 +717,10 @@ jobs:
           shared-key: unit
           cache-on-failure: true
           save-if: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's caches only, as the build's)
+      - id: crates
+        uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
+        with:
+          name: host
       - run: python3 tools/per_node_check.py # (a node leaves nothing of itself in its process: the source alone, ADR-061)
       - run: python3 tools/layers.py --baseline # (no new use across the redesign's floors: tools/layers.txt; designs/redesign/redesign.md §1)
       - run: python3 tools/scope_check.py --baseline # (no new read of the task's caller, nor node work or whole scope by name: each count may only fall, 11-08 audit M8)
@@ -679,6 +730,12 @@ jobs:
       # builds from, in the release profile, and the program and the library need a few crates more)
       - if: needs.plan.outputs.event != 'pull_request'
         run: cargo build --release --workspace
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/crate-cache/save
+        with:
+          key: ${{ steps.crates.outputs.key }}
+          hit: ${{ steps.crates.outputs.hit }}
+          keep: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's, as rust-cache's)
 
   # The lean build (Cargo.toml: `--no-default-features --features server`, without the extension host and Spark SQL, a
   # tenth of the program), built and run, not only compiled: 12-09's compiled and then panicked on its first query (a
@@ -705,7 +762,17 @@ jobs:
         with:
           shared-key: unit # (the release profile's dependencies, main's: the host's job saves them)
           save-if: false
+      - id: crates
+        uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
+        with:
+          name: lean
       - run: cargo build --release --no-default-features --features server --bin pondra
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/crate-cache/save
+        with:
+          key: ${{ steps.crates.outputs.key }}
+          hit: ${{ steps.crates.outputs.hit }}
+          keep: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's, as rust-cache's)
       - name: Its size
         run: |
           strip -o pondra-lean target/release/pondra

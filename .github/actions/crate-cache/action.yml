@@ -1,0 +1,56 @@
+name: crate cache
+description: >-
+  The workspace's crates below the program (pondra-base, pondra-platform, and each floor cut into a crate of its own:
+  tools/crates.py) through sccache, which knows a compile by the hash of its sources, flags and dependencies, so a run
+  whose change leaves those crates alone takes them from the cache, where cargo, which goes by file times, builds every
+  workspace crate again on a fresh checkout (tools/rustc_cache.sh). The dependencies stay rust-cache's, and the program,
+  which nearly every change touches, goes to rustc as before. After rust-cache and the toolchain; ./save at the job's end.
+inputs:
+  name:
+    description: "The job's cache (its builds' flags and features: one job's entries are no use to another's)"
+    required: true
+outputs:
+  key:
+    description: "This run's cache key, for ./.github/actions/crate-cache/save"
+    value: ${{ steps.key.outputs.key }}
+  hit:
+    description: "'true' when the key was found as it is"
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    # (sccache itself, built once a runner OS from crates.io with the lock file it ships, 2 minutes, and kept: its local
+    # disk cache alone, no cloud storage, so --no-default-features)
+    - id: tool
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/.sccache-tool
+        key: sccache-0.21.0-${{ runner.os }}-${{ runner.arch }}
+    - if: steps.tool.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install sccache --version 0.21.0 --locked --no-default-features --root ~/.sccache-tool
+    - if: steps.tool.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ~/.sccache-tool
+        key: sccache-0.21.0-${{ runner.os }}-${{ runner.arch }}
+    # (the key: the compiler, the lock file, the root manifest (profiles, features) and the crates' own folders, as git
+    # hashes them; a new key is kept only when one of those changes, and the newest of the job's is taken meanwhile)
+    - id: key
+      shell: bash
+      run: |
+        crates=$(python3 tools/crates.py cached)
+        sum=$({ rustc -vV; git rev-parse HEAD:Cargo.lock HEAD:Cargo.toml; awk '{ print "HEAD:" $2 }' <<< "$crates" | xargs git rev-parse; } | sha256sum | cut -c1-16)
+        echo "key=crates-${{ inputs.name }}-$sum" >> "$GITHUB_OUTPUT"
+        echo "PONDRA_CACHED_CRATES=$(awk '{ print $1 }' <<< "$crates" | xargs)" >> "$GITHUB_ENV"
+        echo "$HOME/.sccache-tool/bin" >> "$GITHUB_PATH"
+        echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/tools/rustc_cache.sh" >> "$GITHUB_ENV"
+        # (a few versions of the crates a job; the server lives until ./save stops it, so its count covers the job)
+        echo "SCCACHE_CACHE_SIZE=200M" >> "$GITHUB_ENV"
+        echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+    - id: restore
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/.cache/sccache
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: crates-${{ inputs.name }}-
