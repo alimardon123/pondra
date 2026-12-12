@@ -24,7 +24,10 @@ fn conflict(message: String) -> Refusal { door(crate::iceberg::conflict(message)
 pub static ICEBERG_REST: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "iceberg rest",
     requires: &[],
-    register: |r| r.section_mut::<crate::statement::Routes>().add("iceberg rest", rest),
+    register: |r| {
+        r.section_mut::<crate::statement::Routes>().add("iceberg rest", rest);
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::iceberg_sign::Sealed>(); // (the sealed files' paths its signer read lately)
+    },
 };
 
 /// The Iceberg REST catalog API over what Pondra publishes: engines attach a node by URL —

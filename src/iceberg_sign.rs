@@ -12,10 +12,11 @@
 //! and the node signs with the key the lake's own store holds when it reads the environment's (`as_env`), so other
 //! lakes answer no `config`.
 //! (The HMAC is over base's SHA-256: `crypto.rs` is the platform's, which an extension doesn't reach.)
+use crate::ledger::ByteLru;
 use crate::store::Lake;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// A bucket's credentials and where it answers, as the lake's own store reads them from the environment (`hosted.rs`).
@@ -245,16 +246,15 @@ fn deletes(f: &crate::store::DataFile) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The paths a table's sealed files (`manifest::list`) and their delete files are at: kept for the few tables read last,
-/// by their list (named by what it holds, so one list is always the same files), as an engine signs a read of each.
-async fn sealed(lake: &Lake, meta: &crate::store::TableMeta, list: &str) -> Result<Arc<std::collections::HashSet<String>>> {
-    type Kept = lru::LruCache<(String, String), Arc<std::collections::HashSet<String>>>;
-    static SEALED: std::sync::LazyLock<Mutex<Kept>> = std::sync::LazyLock::new(|| Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(8).expect("not 0"))));
-    let at = (lake.url.clone(), list.to_string());
-    if let Some(s) = SEALED.lock().unwrap_or_else(|e| e.into_inner()).get(&at) {
-        return Ok(s.clone());
+/// The paths of a table's sealed files (`manifest::list`) and their delete files: those its lake keeps (`Sealed`) for the
+/// list `list`, else read and kept.
+async fn sealed(lake: &Lake, meta: &crate::store::TableMeta, list: &str) -> Result<Arc<HashSet<String>>> {
+    let kept = lake.state::<Sealed>()?;
+    let lock = || kept.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(paths) = lock().get(list).cloned() {
+        return Ok(paths);
     }
-    let mut paths = std::collections::HashSet::new();
+    let mut paths = HashSet::new();
     for m in crate::manifest::list(lake, meta).await? {
         for f in crate::manifest::files(lake, &m).await? {
             paths.extend(deletes(&f).map(str::to_string));
@@ -262,8 +262,38 @@ async fn sealed(lake: &Lake, meta: &crate::store::TableMeta, list: &str) -> Resu
         }
     }
     let paths = Arc::new(paths);
-    SEALED.lock().unwrap_or_else(|e| e.into_inner()).put(at, paths.clone());
+    let bytes = paths.iter().map(|p| p.len() + PER_PATH).sum();
+    let left = lock().put(list.to_string(), paths.clone(), bytes);
+    drop(left); // (let go of outside the lock)
     Ok(paths)
+}
+
+/// The paths of the sealed files of the tables whose reads it signed lately, a lake's (its state, `lake_state.rs`), by
+/// their manifest list: a list is named by what it holds, so its paths never change. `manifest::list` and `files` keep
+/// the manifests' bytes (`Lake::manifests`) but parse them at each call, and an engine has a read of each file it reads
+/// signed, so each list's paths are kept as one set, looked up at once. At most `SEALED_BYTES`, the least recently used
+/// going first, charged to the lake's line (`cache_bytes{cache="iceberg_signed"}`), which takes them back when it needs
+/// the memory. A table with more sealed files than that (some 500,000) isn't kept: its manifests are read at each read
+/// signed. Never needed for a right answer.
+pub struct Sealed(Mutex<ByteLru<String, Arc<HashSet<String>>>>);
+
+/// The most the kept sets hold, a lake's.
+const SEALED_BYTES: usize = 64 << 20;
+
+/// What a set is charged for a path besides its bytes: the string's own and the set's slot.
+const PER_PATH: usize = 48;
+
+impl crate::lake_state::LakeState for Sealed {
+    const NAME: &'static str = "iceberg_signed";
+    const ABOUT: &'static str = "the paths of the sealed files of the tables it signed engines' reads of lately, by their manifest list";
+    fn make() -> Self { Sealed(Mutex::new(ByteLru::new(SEALED_BYTES))) }
+    fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self) }
+}
+
+impl crate::ledger::Charged for Sealed {
+    fn held(&self) -> usize { crate::ledger::Charged::held(&self.0) }
+    fn give_back(&self, bytes: usize) -> usize { crate::ledger::Charged::give_back(&self.0, bytes) }
+    fn gives_back(&self) -> bool { true }
 }
 
 /// The object `url` names in bucket `name`, as S3 names it (decoded; empty: the bucket itself), when `url` is that
@@ -457,5 +487,23 @@ mod tests {
         for p in ["data/t/stray.parquet", "data/t/a.parquet.tmp", "data/t/", ""] {
             assert!(!names(&m, p), "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_sealed_file_is_named_through_the_lakes_kept_paths() -> anyhow::Result<()> {
+        use crate::store::{json, table_key, DataFile, Made, TableMeta};
+        let lake = Lake::open(&format!("memory://signed-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let file = |n: usize| DataFile { path: format!("data/t/f{n}.parquet"), rows: 1, bytes: 10, ord: n as u64, ..Default::default() };
+        let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        meta.files = (0..crate::manifest::INLINE + 10).map(file).collect();
+        assert!(crate::manifest::seal(&lake, "t", &mut meta).await?);
+        lake.cat.commit(vec![(table_key("t"), json(&meta))], &[]).await?;
+        let sealed = meta.files.iter().map(|f| f.ord).min().expect("files kept inline") as usize - 1;
+        for (p, named) in [(file(0).path, true), (file(sealed).path, true), (file(crate::manifest::INLINE + 9).path, true), ("data/t/stray.parquet".into(), false)] {
+            assert_eq!(super::named(&lake, "t", Some(&p)).await?, named, "{p}");
+        }
+        // (read once, then kept by the lake, charged to its line)
+        assert!(crate::ledger::Charged::held(&*lake.state::<Sealed>()?) > 0);
+        Ok(())
     }
 }
