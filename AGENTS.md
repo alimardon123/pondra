@@ -476,7 +476,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 10. **The Delta log is derived, never authoritative.** A Delta commit is computed from committed
    catalog state only and written put-if-absent; an unrecorded one found later is adopted (an
    Iceberg version already there is skipped: its next number is taken). Publishing runs one round
-   at a time, each committing what it published before the next reads it (`delta::publish_all`):
+   at a time, each committing what it published before the next reads it (`outside::publish_all`):
    a `CHECKPOINT` and a tiering round publishing at once wrote the same Iceberg version on R2.
    Only `_last_checkpoint` is ever overwritten, and nothing in `_delta_log/` goes through the SSD
    tier.
@@ -763,7 +763,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    min or max is missing or cut short (strings over 64 bytes) leaves the column without a range.
 66. **A keyed table's files come in generations** (one `ord` per tiering round: a file per
    partition). Compaction takes whole generations, newest back (`tier::run`), and counts them,
-   not files; a keyed table is published only as one generation (`delta::publishable`); reads let
+   not files; a keyed table is published only as one generation (`outside::publishable`); reads let
    a newer generation's row for a key shadow an older one's in any partition, so Pondra doesn't
    prune a keyed table by partition (`harness.py layouts`).
 67. **A table a stream join follows takes every write through the log** (`View::follows`): its
@@ -1267,7 +1267,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 164. **An upsert table that others read publishes every round** (`tier::shadow`, `TableMeta::shadows`):
    the older versions a round's files replace and its delete markers become positions, found by
    key; once a table held one generation (made, or compacted) every generation is published
-   (`delta::publishable`). Its `_deleted` is never published (`TableMeta::marker`: Iceberg reserves
+   (`outside::publishable`). Its `_deleted` is never published (`TableMeta::marker`: Iceberg reserves
    the name). Pondra's own reads of keyed files pass over those positions (`query::files_once`).
    Another engine's change to a keyed table is rows for the log (`iceberg::keyed`, `adopt::upserts`):
    its rows upserts, the keys it deletes (files taken out, positions, equality deletes by the key)
@@ -3458,6 +3458,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    (`__end_at`), a tracked change (`track`, else any column) closes and opens, an untracked one updates in place, no
    change does nothing. Type 0: a new key's first row in, a gone key's out. Never placed on a member; REFRESH or a tick
    with no commit does nothing. `cargo test --lib versions:: a_keyed_view_keeps_a_version`
+494. **A GROUP BY over joins kept by key answers what its query answers at every tick, whatever the pick**
+   (`rerun::by_steps`, `pick`, `slower`; ADR-076): a tick reads each table as of the last tick and as of now, never a
+   state that didn't exist (`session_at`); the keys its tables' changes touched are traced through the joins in one
+   step order, and each other table is cut only on join columns equal through plain `=`; a tick whose tables can't be
+   read as of the last (no kept past, another engine's commit took rows out, a rename since) runs whole. Only a view
+   that moves at ticks is kept so (format 28); one moving with every commit runs whole. `node::tests`:
+   `a_join_views_tick_misses_no_step`, `a_group_by_over_joins_is_kept_by_key_at_ticks`; `harness.py refreshed`: "a
+   GROUP BY over tables joined on equal columns that moves at ticks is kept by key (J8 piece 2) …".
 
 ```bash
 cargo build --release

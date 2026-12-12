@@ -3445,7 +3445,7 @@ impl ExecutionPlan for ExchangeExec {
 /// The tables of this lake a single query reads, by their names in it, through the stored views
 /// it reads too (whose tables every node's share must stand for as well). The parse handed down
 /// (`tree`), when there is one, gives the query's own tables; its text is parsed only without it.
-async fn read(lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>) -> Result<Option<Vec<String>>> {
+pub(crate) async fn read(lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>) -> Result<Option<Vec<String>>> {
     let named = match tree.and_then(|p| (**p).as_ref().ok()) {
         Some(stmts) => tables_of(stmts),
         None => tables(sql),

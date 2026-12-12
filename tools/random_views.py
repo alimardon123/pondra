@@ -24,8 +24,8 @@ GROUPS, CODES = ["east", "west", "north", "south"], ["a", "b", "c", "d", "e"]
 TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP)",
           "CREATE TABLE m (g VARCHAR, who VARCHAR)")
 
-# Each shape: (the way it is meant to be kept, its query; `{x}` a random amount, `{c}` a random code), and for a view
-# with a key (M10a) what goes before AS and the query it equals.
+# Each shape: (the way it is meant to be kept, its query; `{x}` a random amount, `{c}` a random code), and what goes
+# before AS: a SCHEDULE, or a key (M10a) with the query the view then equals.
 SHAPES = [
     ("incremental", "SELECT id, g, amount FROM o WHERE amount > {x}"),
     ("incremental", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> '{c}'"),  # (M18c: a write to m or a change of o works the o rows it touches out again)
@@ -49,7 +49,11 @@ SHAPES = [
                "FROM o JOIN m ON o.g = m.g) WHERE place <= 2"),
     ("by key", "SELECT id, g, ts, amount, sum(amount) OVER (PARTITION BY g ORDER BY ts RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW) AS s FROM o"),  # (G1e: its span alone read)
     ("by key", "SELECT id, g, c, ts, max(amount) OVER (PARTITION BY g, c ORDER BY ts DESC RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND INTERVAL '5 minutes' FOLLOWING) AS hi FROM o"),
-    ("full", "SELECT o.c, count(*) AS n, sum(o.amount) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c"),
+    ("incremental", "SELECT o.c, count(*) AS n, sum(o.amount) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c"),
+    # (J8 piece 2: a GROUP BY over joins that moves at ticks, kept by key: a tick works out the groups the writes since the last touched)
+    ("by key", "SELECT o.g, count(DISTINCT o.c) AS cs, count(m.who) AS nw FROM o JOIN m ON o.g = m.g GROUP BY o.g", " SCHEDULE '1 second'"),
+    ("by key", "SELECT m.who, o.c, median(o.amount) AS med, count(*) AS n FROM o JOIN m ON o.g = m.g WHERE o.amount > {x} GROUP BY m.who, o.c", " SCHEDULE '1 second'"),
+    ("by key", "SELECT o.c, count(DISTINCT m.who) AS ws, max(o.amount) AS hi FROM o LEFT JOIN m ON o.g = m.g GROUP BY o.c", " SCHEDULE '1 second'"),
     # (M10a: each key's newest row, by sequence_by: kept from the change while rows are only added, by key after a change)
     ("by key", "SELECT g, c, id, amount FROM o WHERE amount > {x}", " (PRIMARY KEY (g, c)) WITH (sequence_by = id)",
      "SELECT g, c, id, amount FROM (SELECT g, c, id, amount, row_number() OVER (PARTITION BY g, c ORDER BY id DESC) AS r FROM o WHERE amount > {x}) WHERE r = 1"),
@@ -71,12 +75,11 @@ class Gen:
         return "INSERT INTO o VALUES " + ", ".join(out)
 
     def view(self):
-        way, shape, *keyed = self.rnd.choice(SHAPES)
+        way, shape, *more = self.rnd.choice(SHAPES)
         x, c = self.rnd.randint(10, 80), self.rnd.choice(CODES)
         sql = shape.format(x=x, c=c)
-        if keyed:
-            return way, sql, keyed[0], keyed[1].format(x=x, c=c)
-        return way, sql, "", sql
+        # (what goes before AS, and the query the view equals: a key's own (M10a), else its query)
+        return way, sql, (more[0] if more else ""), (more[1].format(x=x, c=c) if len(more) > 1 else sql)
 
     def write(self):
         r = self.rnd
