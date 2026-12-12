@@ -60,4 +60,5 @@ incrementally by running the query whole on a schedule (a target lag, or a refre
   their source were wrong before; made again, they are right. Existing ones keep their old way
   until made again (`CREATE OR REPLACE MATERIALIZED VIEW`).
 - Next: joins kept by key on their join key. (`REFRESH MATERIALIZED VIEW v` runs one now and waits
-  for it since M17's first piece, 12-02.)
+  for it since M17's first piece, 12-02. A `GROUP BY` over joins that moves at ticks is kept by key
+  from format 28, J8 piece 2; one that moves with every commit still runs whole.)
