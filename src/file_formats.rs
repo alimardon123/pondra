@@ -80,12 +80,30 @@ pub trait BlockIndex: Send + Sync {
     /// Block `b`'s rows, decoded.
     fn read<'a>(&'a self, file: &'a Stored, b: usize) -> BoxFuture<'a, Result<RecordBatch>>;
     /// About the bytes block `b`'s rows decode to, where the index says (None: it doesn't). A lookup keeps a small block
-    /// whole, and of a big one only its key, reading the row it finds by its place (`serve::block`).
+    /// whole, and of a big one only its key columns, reading the row it finds by its place (`serve::block`). A big block
+    /// whose pages `pages_holding` can name is found through them instead: only the pages its keys are in are read.
     fn decoded(&self, _b: usize) -> Option<u64> { None }
     /// Block `b`'s columns `columns` alone, decoded: a lookup's key. Without a way to read some columns: every column.
     fn read_columns<'a>(&'a self, file: &'a Stored, b: usize, _columns: &'a [&'a str]) -> BoxFuture<'a, Result<RecordBatch>> { self.read(file, b) }
     /// Block `b`'s rows, where the index says (None: it doesn't).
     fn rows(&self, _b: usize) -> Option<usize> { None }
+    /// Block `b`'s pages `(first_row, rows)` of column `column` that may hold `key`, in order, where the index says (None:
+    /// it doesn't, or can't compare this key). Some(empty): no page can hold it. Needs the index `load_pages` loaded.
+    fn pages_holding(&self, _b: usize, _column: &str, _key: &ScalarValue) -> Option<Vec<(usize, usize)>> { None }
+    /// Block `b`'s columns `columns`, its rows in `pages` (`(first_row, rows)`, in order, none overlapping), in one batch.
+    /// Without a way to read only those: the columns read whole, and the rows taken from them.
+    fn read_column_rows<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str], pages: &'a [(usize, usize)]) -> BoxFuture<'a, Result<RecordBatch>> {
+        Box::pin(async move {
+            let block = self.read_columns(file, b, columns).await?;
+            let n = block.num_rows();
+            let parts: Vec<RecordBatch> = pages.iter().map(|&(from, rows)| block.slice(from.min(n), rows.min(n.saturating_sub(from)))).collect();
+            Ok(datafusion::arrow::compute::concat_batches(&block.schema(), &parts)?)
+        })
+    }
+    /// Loads what `pages_holding` and `read_column_rows` read (Parquet: the page index), once. Without one: nothing to load.
+    fn load_pages<'a>(&'a self, _file: &'a Stored) -> BoxFuture<'a, Result<()>> { Box::pin(async { Ok(()) }) }
+    /// The bytes its index holds in memory (`serve::Groups` charges them).
+    fn bytes(&self) -> usize { 0 }
     /// Block `b`'s rows from place `from`, `n` of them (fewer at its end), every column: where the format can, only what
     /// holds them (Parquet: their pages). Without a way to: the block read whole, and the rows taken from it.
     fn read_rows<'a>(&'a self, file: &'a Stored, b: usize, from: usize, n: usize) -> BoxFuture<'a, Result<RecordBatch>> {
