@@ -12101,4 +12101,184 @@ mod tests {
         })
         .await
     }
+
+    /// apply's `current` as it was before the listing (step 5 piece 3), verbatim from origin/main: its seven scans and the
+    /// statements they write. `current_reads_the_listing_and_says_what_the_scans_said` holds the listing's `current` to it.
+    async fn current_by_scans(lake: &crate::store::Lake) -> anyhow::Result<std::collections::BTreeMap<String, crate::apply::Current>> {
+        use crate::apply::{key, Current, Kind, Shape};
+        use std::collections::BTreeMap;
+        use crate::objects::{ident, materialized_sql, name_sql as quoted, routine_sql, table_sql, task_sql};
+        use crate::store::TableMeta;
+        let mut out = BTreeMap::new();
+        let mut put = |kind: Kind, name: &str, sql: String, meta: Option<TableMeta>, shape: Option<Shape>| {
+            out.insert(key(kind, name), Current { sql, meta, shape });
+        };
+        for s in crate::ddl::schemas(lake).await?.into_iter().filter(|s| s != crate::text::PUBLIC) {
+            put(Kind::of("schema").unwrap(), &s, format!("CREATE SCHEMA {}", ident(&s)), None, None);
+        }
+        let materialized: BTreeMap<String, crate::views::View> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), v)).collect();
+        // (a materialized view kept by another record, a topic's feed: its table is that view's, not a table of its own)
+        let kept = crate::objects::kept_views(lake).await?;
+        for (k, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
+            let name = &k[2..];
+            // (a window view's _final is made with it, views::kept_table: a table named so beside any other view is the project's own)
+            let made = |n: &str| materialized.contains_key(n) || kept.contains_key(n) || n.strip_suffix("_final").is_some_and(|v| materialized.get(v).and_then(|w| crate::views::kept_table(v, w)).as_deref() == Some(n));
+            if crate::sys::hidden(name) || made(name) || meta.ext.is_some() || meta.outside.is_some() {
+                continue;
+            }
+            let m = meta.logical();
+            let shape = Shape { folder: meta.folder(name).to_string(), columns: meta.live().map(|(s, n, _)| (s.to_string(), n.to_string())).collect() };
+            put(Kind::of("table").unwrap(), name, table_sql(&quoted(name), &m), Some(m), Some(shape));
+        }
+        for (k, s) in lake.cat.scan::<crate::seq::Sequence>("sq/", "sq0").await? {
+            if s.owned.is_none() {
+                // (an identity column's goes with its table, as its statement says)
+                put(Kind::of("sequence").unwrap(), &k[3..], crate::seq::create_sql(&quoted(&k[3..]), &s), None, None);
+            }
+        }
+        for (k, i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
+            let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(&i.table)).await?;
+            let sql = crate::index::create_sql(&ident(crate::text::split(&k[3..]).1), &quoted(&i.table), &i, meta.as_ref());
+            put(Kind::of("index").unwrap(), &k[3..], sql, None, None);
+        }
+        for (k, t) in lake.cat.scan::<crate::types::Type>("ty/", "ty0").await? {
+            put(Kind::of("type").unwrap(), &k[3..], crate::types::create_sql(&quoted(&k[3..]), &t), None, None);
+        }
+        for (name, v) in &materialized {
+            let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(name)).await?;
+            put(Kind::of("materialized view").unwrap(), name, materialized_sql(&quoted(name), v, meta.as_ref()), None, None);
+        }
+        for (name, k) in &kept {
+            if let Some((sql, _)) = k.written(&quoted(name)) {
+                put(Kind::of("materialized view").unwrap(), name, sql, None, None);
+            }
+        }
+        for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
+            let name = &k[2..];
+            put(Kind::of("view").unwrap(), name, format!("CREATE VIEW {}{} AS\n{}", quoted(name), crate::facts::in_list(&v.facts), crate::views::shown(v.sql.trim())), None, None);
+        }
+        for (name, r) in crate::routines::listed(lake).await?.iter() {
+            let kind = match r.what() {
+                "procedure" => Kind::of("procedure").unwrap(),
+                "macro" => Kind::of("macro").unwrap(),
+                _ => Kind::of("function").unwrap(),
+            };
+            put(kind, name, routine_sql(&quoted(name), r), None, None);
+        }
+        for (name, t) in crate::runs::tasks(lake).await?.iter() {
+            put(Kind::of("task").unwrap(), name, task_sql(&quoted(name), t), None, None);
+        }
+        for (k, u) in lake.cat.scan::<crate::users::User>("u/", "u0").await? {
+            let name = &k[2..];
+            if u.login {
+                continue; // (a user is the environment's, not the project's)
+            }
+            put(Kind::of("role").unwrap(), name, format!("CREATE ROLE {}", ident(name)), None, None);
+        }
+        Ok(out)
+    }
+
+    /// Step 5 piece 3: apply's `current` reads the listing for this lake (`objects::made`) and says what the seven scans said
+    /// (`current_by_scans`), key by key: each statement's bytes, its meta and its shape. The two known differences are the
+    /// bugs the listing fixes: an EMIT FINAL view `pm` is `materialized view pm` (not `materialized view pm$open` with a
+    /// `table pm`), and no `role public`. Every kind the listing has is made here, and `list` keeps the families' order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn current_reads_the_listing_and_says_what_the_scans_said() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE SCHEMA s2",
+                "CREATE TABLE clicks (a BIGINT, v TEXT)",
+                "INSERT INTO clicks VALUES (1, 'a'), (3, 'c')",
+                "CREATE TABLE s2.t (id BIGINT PRIMARY KEY, a TEXT, b BIGINT)",
+                "ALTER TABLE s2.t RENAME COLUMN a TO name",
+                "ALTER TABLE s2.t DROP COLUMN b",
+                "ALTER TABLE s2.t ADD COLUMN b BIGINT",
+                "CREATE TABLE ident (id BIGINT GENERATED BY DEFAULT AS IDENTITY, v TEXT)",
+                "CREATE TABLE ev (ts TIMESTAMP, k BIGINT)",
+                "CREATE SEQUENCE sq",
+                "CREATE INDEX ix ON clicks (v)",
+                "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+                "CREATE VIEW v1 AS select   a::bigint as x FROM clicks where a != 3",
+                "CREATE VIEW vk (PRIMARY KEY (a) NOT ENFORCED) AS SELECT a, v FROM clicks",
+                "CREATE MATERIALIZED VIEW mv AS SELECT a, count(*) AS n FROM clicks GROUP BY a",
+                "CREATE MATERIALIZED VIEW pm AS SELECT date_trunc('minute', ts) AS minute, count(*) AS n FROM ev GROUP BY date_trunc('minute', ts) EMIT FINAL",
+                "CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2",
+                "CREATE MACRO plus_one(x) AS x + 1",
+                "CREATE MACRO tm(n) AS TABLE SELECT n AS x",
+                "CREATE FUNCTION tf(n BIGINT) RETURNS TABLE (x BIGINT) LANGUAGE sql AS $$ SELECT n AS x $$",
+                "CREATE PROCEDURE noop() AS BEGIN SELECT 1; END",
+                "CREATE TASK tk SCHEDULE '1 day' AS SELECT 1",
+                "CREATE ROLE analyst",
+                "CREATE USER ana PASSWORD 'pw-ana-1234'",
+                "GRANT SELECT ON clicks TO analyst",
+                "GRANT SELECT ON clicks TO PUBLIC",
+                "CREATE SECRET k (TYPE s3, KEY_ID 'a', SECRET 'b')",
+                "CREATE CONNECTION landing TYPE s3 WITH (url = 's3://bucket/incoming')",
+                "CREATE SHARE acme",
+                "ALTER SHARE acme ADD TABLE clicks",
+                "CREATE RECIPIENT partner",
+                "GRANT SELECT ON SHARE acme TO RECIPIENT partner",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (a topic-fed view, made as apply's `topic_fed` makes one: its table is the topic's)
+            let topic = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["kafka://127.0.0.1:9/clicks".into()], format: "kafka".into(), options: Default::default() });
+            let named = "CREATE MATERIALIZED VIEW kclicks AS SELECT key, value FROM 'kafka://127.0.0.1:9/clicks'".replace("'kafka://127.0.0.1:9/clicks'", &format!("\"{topic}\""));
+            let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&named) else { panic!("{named}") };
+            for d in ds {
+                crate::ddl::apply(&app.lake, d, &node).await.unwrap();
+            }
+            // (an external table over a CSV file: the node's owner's, as `ext::scope` says)
+            let dir = std::env::temp_dir().join(format!("pondra-olo-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let csv = dir.join("c1.csv");
+            std::fs::write(&csv, "a,b\n1,x\n").unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("CREATE EXTERNAL TABLE c1 STORED AS CSV LOCATION '{}' OPTIONS ('format.has_header' 'true')", csv.display()))).await.unwrap();
+
+            let now = crate::apply::current(&app.lake).await.unwrap();
+            let then = current_by_scans(&app.lake).await.unwrap();
+            for k in ["schema s2", "table clicks", "table s2.t", "table ident", "table ev", "sequence sq", "index ix", "type mood", "view v1", "view vk", "view c1", "materialized view mv", "materialized view pm", "materialized view kclicks", "function twice", "macro plus_one", "macro tm", "function tf", "procedure noop", "task tk", "role analyst"] {
+                assert!(now.contains_key(k), "made by the listing: {k}; it has {:?}", now.keys().collect::<Vec<_>>());
+            }
+            let known = ["materialized view pm$open", "table pm", "role public"];
+            for k in known {
+                assert!(then.contains_key(k) && !now.contains_key(k), "the known difference {k}");
+            }
+            assert!(!then.contains_key("materialized view pm") && now.contains_key("materialized view pm"), "the known difference pm");
+            let scanned: Vec<&String> = then.keys().filter(|k| !known.contains(&k.as_str())).collect();
+            let listed: Vec<&String> = now.keys().filter(|k| k.as_str() != "materialized view pm").collect();
+            assert_eq!(listed, scanned, "the same objects, key by key");
+            for k in &listed {
+                let (a, b) = (&now[*k], &then[*k]);
+                assert_eq!(a.sql, b.sql, "{k}: its statement");
+                assert_eq!(serde_json::to_value(&a.meta).unwrap(), serde_json::to_value(&b.meta).unwrap(), "{k}: its meta");
+                assert_eq!(a.shape, b.shape, "{k}: its shape");
+            }
+            // (the EMIT FINAL view is written as SHOW CREATE writes it)
+            let shown = run_sql(&app, &node, "SHOW CREATE MATERIALIZED VIEW pm").await.unwrap();
+            assert_eq!(now["materialized view pm"].sql, shown.trim_end_matches(';'), "pm, as SHOW CREATE writes it (its statement, without the `;` SHOW CREATE ends it with)");
+
+            // (the families of the listing come in the order `list` always had: the floor's, then what extensions add)
+            let all = crate::objects::list(&app.lake, &crate::rights::Scope::everything()).await.unwrap();
+            let floor = ["schema", "relation", "type", "routine", "task", "secret", "user", "database", "share", "recipient", "identity provider", "extension"];
+            let mut families: Vec<&str> = vec![];
+            for o in &all {
+                if let Some(f) = crate::objects::kind(o.kind).map(|k| k.family).filter(|f| floor.contains(f)) {
+                    if families.last() != Some(&f) {
+                        families.push(f);
+                    }
+                }
+            }
+            let at: Vec<usize> = families.iter().map(|f| floor.iter().position(|x| x == f).unwrap()).collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "the families in order: {families:?}");
+            for f in ["schema", "relation", "type", "routine", "task", "secret", "user", "share", "recipient"] {
+                assert!(families.contains(&f), "a {f} is listed: {families:?}");
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
 }

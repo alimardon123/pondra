@@ -822,6 +822,22 @@ pub(crate) fn file_of(from: &str) -> String {
     from.split(['?', '#']).next().unwrap_or(from).rsplit('/').next().unwrap_or(from).to_string()
 }
 
+/// Installed extensions of this lake and those attached (`extension.rs`): by name, their records are read with `SHOW EXTENSIONS`.
+/// Registered by `INSTALLED_EXTENSIONS`.
+#[cfg(feature = "lake")]
+pub(crate) const EXTENSIONS: crate::objects::Lister = crate::objects::Lister { family: "extension", list: list_extensions };
+
+#[cfg(feature = "lake")]
+fn list_extensions<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
+    Box::pin(async move {
+        let mut out = vec![];
+        for (name, l) in crate::objects::lakes_for(lake, scope, form).await {
+            out.extend(listed(&l).await?.into_iter().map(|(n, _)| crate::objects::Object::new("extension", &name, &n, None)));
+        }
+        Ok(out)
+    })
+}
+
 /// The lake's installed extensions as the engine has them: `extensions()`, the functions a statement names (`functions`), the
 /// records' lists, settings, prefixes and formats; the host that runs a part comes with `ext_host::EXT_HOST`.
 #[cfg(feature = "lake")]
@@ -834,6 +850,7 @@ pub static INSTALLED_EXTENSIONS: crate::registry::BuiltIn = crate::registry::Bui
         // (only those it calls, even where it asks for every function: loading a part is not free, `functions`)
         sets.mentioned("installed", |lake, ctx, calls| Box::pin(async move { functions(lake, ctx, &|n| calls.names(ctx, n)).await }));
         r.section_mut::<crate::lake_state::Registered>().add::<Listed>();
+        r.section_mut::<crate::objects::Listers>().add(&EXTENSIONS);
         let lists = r.section_mut::<crate::lists::Mores>();
         lists.add(crate::lists::More { list: "kinds", rows: kind_rows });
         lists.add(crate::lists::More { list: "statements", rows: statement_rows });

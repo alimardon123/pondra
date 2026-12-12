@@ -17,8 +17,16 @@ use crate::registry::BuiltIn;
 use crate::text::contains_ci;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
-/// What a table's `USING x` says, where a table is made; `{}` is the format named.
-const USING: &str = "CREATE TABLE … USING {}: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)";
+/// What a table's `USING x` says, where a table is made: when tables kept in the format named come, as planned (11-09):
+/// Iceberg in 1.0, Delta in 1.1, any other format with extensions (1.2).
+fn using_said(format: &str) -> String {
+    let when = match format.to_lowercase().as_str() {
+        "iceberg" => "tables kept as Iceberg come in 1.0",
+        "delta" => "tables kept as Delta come in 1.1",
+        _ => "tables kept in another format come with extensions (1.2)",
+    };
+    format!("CREATE TABLE … USING {format}: {when}; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)")
+}
 /// The types kept free for after 1.0 (ADR-051), each a word written before `(`, and what it says: a vector is VECTOR(n)
 /// (`friendly::vector`: FLOAT[n]) and a tensor FLOAT[] until then. 1.1 gives them their meaning without changing what
 /// anything meant (designs/ai-data-plan.md).
@@ -161,7 +169,7 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
     }
     let tokens = crate::text::tokens(sql)?.solid_tokens();
     if let Some(format) = table_using(&tokens) {
-        return Some(USING.replace("{}", &format));
+        return Some(using_said(&format));
     }
     let typed = |i: usize| matches!(tokens.get(i + 1), Some(Token::LParen)) && !names_a_relation(&tokens, i);
     (0..tokens.len()).filter(|&i| typed(i)).find_map(|i| TYPES.iter().find(|t| is_word(&tokens[i], t.name))).map(|t| t.said())
@@ -450,8 +458,10 @@ mod tests {
     /// refused by name, with the words that say when they come. `VECTOR(n)` is a type now (FLOAT[n]), not refused here.
     #[test]
     fn names_the_types_kept_free() {
-        let using = "CREATE TABLE … USING delta: tables kept in another format come with extensions (1.2)";
-        assert!(refusal("CREATE TABLE t (id INT, name VARCHAR) USING delta").unwrap().starts_with(using));
+        // (when each format comes: Iceberg in 1.0, Delta in 1.1, any other with extensions in 1.2)
+        assert!(refusal("CREATE TABLE t (id INT, name VARCHAR) USING delta").unwrap().starts_with("CREATE TABLE … USING delta: tables kept as Delta come in 1.1;"));
+        assert!(refusal("CREATE TABLE t (id INT) USING ICEBERG").unwrap().starts_with("CREATE TABLE … USING ICEBERG: tables kept as Iceberg come in 1.0;"));
+        assert!(refusal("CREATE TABLE t (id INT) USING lance").unwrap().starts_with("CREATE TABLE … USING lance: tables kept in another format come with extensions (1.2);"));
         assert!(refusal("create or replace table if not exists t (a int) using Lance").unwrap().starts_with("CREATE TABLE … USING Lance: tables kept"));
         assert!(refusal("CREATE TABLE t USING parquet AS SELECT 1 AS a").unwrap().starts_with("CREATE TABLE … USING parquet: tables kept"));
         assert!(refusal("CREATE TABLE t (a INT) USING delta").unwrap().ends_with("published as Delta or Iceberg with WITH (publish = …)"));
