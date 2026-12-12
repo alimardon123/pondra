@@ -385,11 +385,12 @@ fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &Schem
 /// its files side by side, as `raw` reads them. Planned here, not as a query of its own: that
 /// query's optimizer passes are the ones the whole query runs over it again anyway, and they were
 /// a sixth of a dashboard query's time while rows streamed in.
-async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, filters: &[Expr], known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
     use datafusion::datasource::memory::MemorySourceConfig;
     let schema = meta.read_schema()?;
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
     let tail = tail_rows(lake, name, meta.tiered, upto, false, sys, &schema).await?;
+    let tail = kept_by_version(tail, filters, &schema);
     let mut parts: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> = vec![];
     if !tail.is_empty() {
         parts.push(MemorySourceConfig::try_new_exec(&[tail], schema.clone(), projection.cloned())?);
@@ -401,6 +402,50 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
         parts.push(MemorySourceConfig::try_new_exec(&[vec![]], schema, projection.cloned())?);
     }
     Ok(datafusion::physical_plan::union::UnionExec::try_new(parts)?)
+}
+
+/// The log tail's batches that may hold rows matching `filters` by their `_version` (`scan::may_match` over each batch's least
+/// and greatest `_version`): the scan's filters stay above it, so a batch none of whose versions fits holds no row it keeps. A
+/// change read's `_version > a AND _version <= b` then reads its own commits' batches, as it reads its own files, whether or not a
+/// tiering round has filed the commits before it (J8 P8, keys at SF1: an earlier commit's 600,000 rows read from the tail three
+/// times in one run when the round came late). Other columns are left to the filters above: their ranges, worked out at every
+/// scan of a tail, would cost more than they save.
+fn kept_by_version(tail: Vec<RecordBatch>, filters: &[Expr], schema: &SchemaRef) -> Vec<RecordBatch> {
+    let by_version = filters.iter().any(|f| f.column_refs().iter().any(|c| c.name == crate::text::VERSION));
+    let at = schema.index_of(crate::text::VERSION).ok().filter(|&i| schema.field(i).data_type() == &DataType::Int64);
+    let Some(at) = at.filter(|_| by_version && !tail.is_empty()) else { return tail };
+    let keep = crate::scan::may_match(&TailVersions { batches: &tail, at }, filters, schema);
+    tail.into_iter().zip(keep).filter(|(_, k)| *k).map(|(b, _)| b).collect()
+}
+
+/// A log tail's batches as the containers `scan::may_match` decides over: only `_version` has bounds, each batch's least or
+/// greatest value of it (null for a batch with none, which is kept).
+struct TailVersions<'a> {
+    batches: &'a [RecordBatch],
+    at: usize, // the column's index in the schema the batches share
+}
+
+impl TailVersions<'_> {
+    fn bounds(&self, c: &datafusion::common::Column, max: bool) -> Option<ArrayRef> {
+        use datafusion::arrow::array::AsArray;
+        if c.name != crate::text::VERSION {
+            return None;
+        }
+        let bound = |b: &RecordBatch| {
+            let v = b.column(self.at).as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+            if max { datafusion::arrow::compute::max(v) } else { datafusion::arrow::compute::min(v) }
+        };
+        Some(Arc::new(self.batches.iter().map(bound).collect::<Int64Array>()) as ArrayRef)
+    }
+}
+
+impl datafusion::physical_optimizer::pruning::PruningStatistics for TailVersions<'_> {
+    fn min_values(&self, c: &datafusion::common::Column) -> Option<ArrayRef> { self.bounds(c, false) }
+    fn max_values(&self, c: &datafusion::common::Column) -> Option<ArrayRef> { self.bounds(c, true) }
+    fn num_containers(&self) -> usize { self.batches.len() }
+    fn null_counts(&self, _: &datafusion::common::Column) -> Option<ArrayRef> { None }
+    fn row_counts(&self) -> Option<ArrayRef> { None }
+    fn contained(&self, _: &datafusion::common::Column, _: &std::collections::HashSet<datafusion::common::ScalarValue>) -> Option<datafusion::arrow::array::BooleanArray> { None }
 }
 
 /// Files of a table as one read, as `read_files` reads them but not through the hot columns (and
@@ -1127,7 +1172,7 @@ impl TableProvider for Pruned {
         let plan = match plain {
             true => {
                 let known = self.sized().1;
-                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, known, self.cuts()).await.map_err(e)?
+                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, &filters, known, self.cuts()).await.map_err(e)?
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry.changed = changed; entry };
@@ -4045,6 +4090,37 @@ mod tests {
         assert_eq!(t.rows.len(), 2);
         assert!(t.rows.iter().all(|b| Arc::ptr_eq(b.schema_ref(), &kept)), "every kept batch has the first kept batch's schema");
         assert_eq!(t.rows.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn a_tails_batches_outside_a_scans_version_filter_are_skipped() {
+        use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::prelude::{col, lit};
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false), Field::new(crate::text::VERSION, DataType::Int64, true)]));
+        // Each batch's `v` is its tag, so a kept batch is named by its first value.
+        let batch = |tag: i64, versions: Vec<Option<i64>>| {
+            let v: ArrayRef = Arc::new(Int64Array::from(vec![tag; versions.len()]));
+            let version: ArrayRef = Arc::new(Int64Array::from(versions));
+            RecordBatch::try_new(schema.clone(), vec![v, version]).unwrap()
+        };
+        let tail = vec![batch(1, vec![Some(5), Some(5)]), batch(2, vec![Some(6), Some(7)]), batch(3, vec![Some(8), Some(8)])];
+        let kept = |tail: &[RecordBatch], filters: &[datafusion::logical_expr::Expr], s: &Arc<Schema>| -> Vec<i64> {
+            super::kept_by_version(tail.to_vec(), filters, s).iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect()
+        };
+        assert_eq!(kept(&tail, &[col(crate::text::VERSION).gt(lit(5i64)).and(col(crate::text::VERSION).lt_eq(lit(7i64)))], &schema), vec![2]);
+        assert_eq!(kept(&tail, &[col(crate::text::VERSION).gt_eq(lit(5i64))], &schema), vec![1, 2, 3]);
+        assert_eq!(kept(&tail, &[col(crate::text::VERSION).eq(lit(8i64))], &schema), vec![3]);
+        assert_eq!(kept(&tail, &[col(crate::text::VERSION).gt(lit(8i64))], &schema), Vec::<i64>::new());
+        assert_eq!(kept(&tail, &[col("v").gt(lit(100i64))], &schema), vec![1, 2, 3]);
+        assert_eq!(kept(&tail, &[], &schema), vec![1, 2, 3]);
+        let without = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let plain: Vec<RecordBatch> = tail.iter().map(|b| b.project(&[0]).unwrap()).collect();
+        assert_eq!(kept(&plain, &[col(crate::text::VERSION).gt(lit(5i64))], &without), vec![1, 2, 3]);
+        // A batch whose `_version` is all null is unknown, so kept.
+        let with_null = vec![tail[0].clone(), batch(4, vec![None, None])];
+        assert_eq!(kept(&with_null, &[col(crate::text::VERSION).gt(lit(5i64))], &schema), vec![4]);
     }
 
     /// A query described and not run (Flight's GetFlightInfo, Postgres's Describe, a table made of it) has the types its rows
