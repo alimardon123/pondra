@@ -65,22 +65,31 @@ impl TableFileFormat for Parquet {
 /// A file's blocks are its row groups, its index its footer: a row group's min and max say whether it may hold a key.
 impl Blocks for Parquet {
     fn index<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<Arc<dyn BlockIndex>>> {
-        async move { Ok(Arc::new(Footer(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?, Default::default())) as Arc<dyn BlockIndex>) }.boxed()
+        async move { Ok(Arc::new(Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?)) as Arc<dyn BlockIndex>) }.boxed()
     }
 }
 
 /// A file's footer, as a lookup keeps it. Its page index (where each page is, and its min and max) is read the first time
 /// a big block's key or row is looked up (`paged`): a lookup that keeps its blocks whole never holds one.
-struct Footer(ArrowReaderMetadata, tokio::sync::OnceCell<ArrowReaderMetadata>);
+/// Its bytes in memory are counted as it is read and as its page index is (`bytes`): every request's start asks a node's
+/// caches what they hold (`ledger::note`), and walking every kept footer's metadata each time would cost each request.
+struct Footer(ArrowReaderMetadata, tokio::sync::OnceCell<ArrowReaderMetadata>, std::sync::atomic::AtomicUsize);
 
 impl Footer {
+    fn of(meta: ArrowReaderMetadata) -> Self {
+        let bytes = meta.metadata().memory_size();
+        Footer(meta, Default::default(), bytes.into())
+    }
+
     /// The footer with its page index, read the first time it is asked for (once only: `read_rows`, `read_column_rows` and
     /// `load_pages` all go through here).
     async fn paged(&self, file: &Stored) -> Result<&ArrowReaderMetadata> {
         self.1
             .get_or_try_init(|| async {
                 let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional); // (where its pages are, and their bounds)
-                ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await
+                let paged = ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await?;
+                self.2.fetch_add(paged.metadata().memory_size(), std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, datafusion::parquet::errors::ParquetError>(paged)
             })
             .await
             .map_err(anyhow::Error::from)
@@ -140,7 +149,7 @@ impl BlockIndex for Footer {
 
     fn load_pages<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<()>> { async move { self.paged(file).await.map(|_| ()) }.boxed() }
 
-    fn bytes(&self) -> usize { self.0.metadata().memory_size() + self.1.get().map_or(0, |paged| paged.metadata().memory_size()) }
+    fn bytes(&self) -> usize { self.2.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 /// The projection of `columns` (names) in a file's footer `meta`: their leaves, in the file's order of columns.
@@ -546,7 +555,7 @@ mod tests {
         let path = Path::from("t/a.parquet");
         store.put(&path, bytes.clone().into()).await?;
         let file = Stored { store, path, bytes: bytes.len() as u64 };
-        let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
+        let footer = Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?);
         assert!(footer.0.metadata().offset_index().is_none(), "a lookup's index is the footer alone");
         let row = footer.read_rows(&file, 0, 637, 1).await?;
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
@@ -615,7 +624,7 @@ mod tests {
         inner.put(&path, bytes.clone().into()).await?;
         let asked = Arc::new(Asked(inner, 0.into(), std::time::Duration::from_millis(20)));
         let file = Stored { store: asked.clone(), path, bytes: bytes.len() as u64 };
-        let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
+        let footer = Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?);
         footer.read_rows(&file, 0, 637, 1).await?; // (its footer's pages, read once)
         let before = asked.1.load(Relaxed);
         let t = std::time::Instant::now();
