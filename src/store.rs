@@ -1768,10 +1768,15 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
 ///   a failed send goes back to the client as an error with the transaction gone, so nothing sends it again;
 ///   a named transaction (`txn:job-{j}:`) is sent again by its client, so it takes the named window;
 /// - a COPY chunk (`copy:{job}`, pg.rs ~642) is appended once, and its error goes back to the client, which
-///   can't resume a COPY: nothing sends a chunk again.
+///   can't resume a COPY: nothing sends a chunk again;
+/// - a statement's DDL (`ddl:{job}:{op}`, `write::once_mark`): kept as its job is (the `#ddl{i}` and `:{op}` suffixes
+///   don't change the window), since a resend of the job's DDL is sent by the same paths as the job's writes.
 pub fn kept_ms(producer: &str, now: u64) -> u64 {
     let named = |job: &str| job_kept(job, now);
     if let Some(job) = producer.strip_prefix("sql:") {
+        return named(job);
+    }
+    if let Some(job) = producer.strip_prefix("ddl:") {
         return named(job);
     }
     if let Some(job) = producer.strip_prefix("txn:job-") {

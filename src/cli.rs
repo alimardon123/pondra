@@ -738,12 +738,12 @@ async fn run() -> anyhow::Result<()> {
             if user == "pondra" && no_user {
                 // (a lake with no user yet, as a follower on the network finds it: its first user, as a leader makes it)
                 let first = users::Change::Create { name: user.clone(), login: true, if_not_exists: true, verifier: None, superuser: true, limits: Default::default() };
-                write::through_bucket(&dir, write::Request::Ddl(ddl::Ddl::Users(first)), &here).await?;
+                write::through_bucket(&dir, write::Request::Ddl(ddl::Ddl::Users(first), None), &here).await?;
             }
             let (token, hash) = users::new_token(&user);
             let name = name.unwrap_or_else(|| format!("token-{}", crate::clock::wall_ms() / 1000));
             let change = users::Change::CreateToken { name: name.clone(), user: user.clone(), expires_secs: None, hash: Some(hash) };
-            write::through_bucket(&dir, write::Request::Ddl(ddl::Ddl::Users(change)), &here).await?; // (only the hash goes)
+            write::through_bucket(&dir, write::Request::Ddl(ddl::Ddl::Users(change), None), &here).await?; // (only the hash goes)
             println!("{token}"); // (alone on stdout: `T=$(pondra token --dir lake)`)
             eprintln!("a token for {user} (shown once; DROP TOKEN {name} FOR {user} takes it back)");
         }

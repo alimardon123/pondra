@@ -924,6 +924,108 @@ mod tests {
         (app, marks)
     }
 
+    /// A statement's DDL sent again with its job is carried out once (`write::apply_once`): the second answer is a duplicate,
+    /// both as a request over HTTP's route and as one through the inbox, and the table is renamed once.
+    #[tokio::test]
+    async fn a_ddl_sent_again_with_its_job_is_carried_out_once() {
+        use crate::ddl::Ddl;
+        use crate::write::{handle, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
+            let seq = app.seq.as_ref().unwrap();
+            let req = || Request::Ddl(Ddl::RenameTable { name: "t".into(), to: "u".into(), stays: false, binding: None }, Some("j1#ddl0".into()));
+            handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            let again = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_eq!(again, serde_json::json!({"duplicate": true}));
+            let (kind, body) = req().inbox().unwrap();
+            assert_eq!(kind, "ddl-once");
+            let through_inbox = Request::from_inbox(&kind, bytes::Bytes::from(body)).unwrap();
+            assert_eq!(handle(&app.lake, seq, &app.lock, through_inbox).await.unwrap(), serde_json::json!({"duplicate": true}));
+            assert!(run_sql(&app, &node, "SELECT id FROM u").await.is_ok());
+            assert!(run_sql(&app, &node, "SELECT id FROM t").await.is_err());
+        })
+        .await
+    }
+
+    /// `CREATE SCHEMA … IF NOT EXISTS` sent again with its job answers as a duplicate, not as `unchanged`.
+    #[tokio::test]
+    async fn an_if_not_exists_sent_again_answers_as_a_duplicate() {
+        use crate::ddl::Ddl;
+        use crate::write::{handle, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let seq = app.seq.as_ref().unwrap();
+            let req = || Request::Ddl(Ddl::CreateSchema { name: "s".into(), if_not_exists: true }, Some("j2#ddl0".into()));
+            let first = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert!(first.get("unchanged").is_none() && first.get("duplicate").is_none(), "the first makes it: {first}");
+            let second = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_eq!(second, serde_json::json!({"duplicate": true}));
+        })
+        .await
+    }
+
+    /// A DDL sent without a job goes to the routes and bodies it always had, and applies as before: no mark, so a second
+    /// one of it finds nothing to rename. Only a DDL with a job has a mark (`once_mark`).
+    #[tokio::test]
+    async fn a_ddl_without_a_job_goes_and_applies_as_before() {
+        use crate::ddl::{Ddl, Step};
+        use crate::write::{handle, once_mark, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
+            let seq = app.seq.as_ref().unwrap();
+            let rename = Ddl::RenameTable { name: "t".into(), to: "v".into(), stays: false, binding: None };
+            let plain = Request::Ddl(rename.clone(), None);
+            let body = serde_json::to_vec(&rename).unwrap();
+            assert_eq!(plain.http().unwrap(), ("/cluster/ddl".to_string(), body.clone()));
+            assert_eq!(plain.inbox().unwrap().0, "ddl");
+            let sent = Request::Ddl(rename.clone(), Some("j3#ddl0".into()));
+            assert_eq!(sent.http().unwrap().0, "/cluster/ddl/once");
+            assert_eq!(sent.inbox().unwrap().0, "ddl-once");
+            assert_eq!(sent.older().unwrap().http().unwrap(), ("/cluster/ddl".to_string(), body.clone()));
+            assert!(plain.older().is_none());
+            let (kind, bytes) = plain.inbox().unwrap();
+            let back = Request::from_inbox(&kind, bytes::Bytes::from(bytes)).unwrap();
+            assert!(matches!(back, Request::Ddl(_, None)));
+            handle(&app.lake, seq, &app.lock, back).await.unwrap();
+            assert!(run_sql(&app, &node, "SELECT id FROM v").await.is_ok());
+            assert!(handle(&app.lake, seq, &app.lock, Request::Ddl(rename.clone(), None)).await.is_err(), "no mark: it runs again, and finds no t");
+            assert_eq!(once_mark(None, &rename), None);
+            assert_eq!(once_mark(Some(""), &rename), None);
+            assert_eq!(once_mark(Some("j3"), &rename).as_deref(), Some("ddl:j3:rename_table"));
+            assert_eq!(once_mark(Some("j3"), &Ddl::RefreshView { name: "x".into() }), None);
+            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }), None);
+            assert_eq!(once_mark(Some("j3"), &Ddl::Staged { name: "x".into(), job: "j3".into(), step: Step::Swap }), None);
+        })
+        .await
+    }
+
+    /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
+    /// answers both as duplicates, and neither answers the other.
+    #[tokio::test]
+    async fn each_ddl_of_a_statement_has_its_own_mark() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let drop_both = || crate::write::parse("DROP TABLE a, b").unwrap();
+            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
+            assert!(run_sql(&app, &node, "SELECT id FROM a").await.is_err());
+            assert!(run_sql(&app, &node, "SELECT id FROM b").await.is_err());
+            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
+            for i in 0..2 {
+                let key = crate::store::producer_key(&format!("ddl:j-drop#ddl{i}:drop_table"));
+                assert_eq!(app.lake.cat.get::<u64>(&key).await.unwrap(), Some(1), "{key}");
+            }
+        })
+        .await
+    }
+
     /// J6: a job's input is read from the commits that wrote it, each row once over two runs: what the first two commits
     /// added; then an UPDATE's new version and the old one it replaced, and a DELETE's row. None of the other rows the
     /// table's tiered file holds is read beside them, and the rows a streaming task takes have no system columns.

@@ -32,6 +32,7 @@ pub static PEERS: crate::registry::BuiltIn = crate::registry::BuiltIn {
 fn routes(app: &App) -> Router<App> {
     let leader_only = Router::new()
         .route("/cluster/ddl", post(ddl))
+        .route("/cluster/ddl/once", post(ddl_once)) // (a statement's DDL with its job: carried out once for it, `write::apply_once`)
         .route("/cluster/change", post(change))
         .route("/cluster/txn", post(txn))
         .route("/cluster/txn/kept", post(txn)) // (one that makes, drops, alters or renames tables, or holds a keyed COPY's rows: `txn::Commit::kept`)
@@ -469,7 +470,17 @@ async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
 /// branch's pin (ADR-058). A follower sends it to the leader, asked with the caller's own token.
-async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json(mut d): Json<crate::ddl::Ddl>) -> Result<Json<Value>, E> {
+async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json(d): Json<crate::ddl::Ddl>) -> Result<Json<Value>, E> {
+    ddl_as(app, headers, role, who, d, None).await
+}
+
+/// `ddl`, for a statement's DDL that was sent with its job (`/cluster/ddl/once`): carried out once for that job.
+async fn ddl_once(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json((job, d)): Json<(String, crate::ddl::Ddl)>) -> Result<Json<Value>, E> {
+    ddl_as(app, headers, role, who, d, Some(job)).await
+}
+
+/// `ddl`'s body, with the job the DDL was sent with (`job`: None, for `/cluster/ddl`).
+async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, mut d: crate::ddl::Ddl, job: Option<String>) -> Result<Json<Value>, E> {
     crate::backup::sent(&d)?;
     let by = &signed_of(who);
     let credential = crate::auth::Credential::of_headers(&headers);
@@ -485,12 +496,9 @@ async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Exte
     crate::protect::stamp(&mut d, &by.name); // (who lifts a protection, when the statement doesn't say)
     crate::branch::said_release(&mut d, crate::format::said(&headers).0); // (who pins: the release its server runs, N1)
     let out = match &app.seq {
-        Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by).await?,
-        None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)
-        None => {
-            let _guard = app.lock.lock().await;
-            crate::ddl::apply(&app.lake, d.clone(), by).await?
-        }
+        Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by, job.as_deref()).await?,
+        None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone(), job.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)
+        None => crate::write::apply_once(&app.lake, &app.lock, d.clone(), by, job.as_deref()).await?,
     };
     app.settle(&d).await?; // (ATTACH, CREATE DATABASE: the leader too at once, not in a second)
     let mut out = out;
