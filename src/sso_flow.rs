@@ -9,7 +9,7 @@
 //! flow rides in a cookie signed with the lake's key, so any node of the lake finishes a flow another
 //! started.
 use crate::app::App;
-use crate::sso::Claimed;
+use crate::users::Claimed;
 use crate::tls::{self, Peer};
 use anyhow::{bail, ensure, Context, Result};
 use axum::body::Bytes;
@@ -87,7 +87,7 @@ pub async fn start(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>,
 }
 
 async fn begin(app: &App, peer: &Peer, name: &str, headers: &HeaderMap, uri: &axum::http::Uri, q: &HashMap<String, String>) -> Result<(String, String)> {
-    let all = crate::sso::all(&app.lake).await?;
+    let all = crate::users::providers(&app.lake).await?;
     let (_, p) = all.iter().find(|(n, _)| n == name).with_context(|| format!("no identity provider {name}"))?;
     let to = destination(q.get("to").map_or("/", String::as_str))?;
     let challenge = match to.starts_with('/') {
@@ -211,7 +211,7 @@ async fn finish(app: &App, flow: &Value, q: &HashMap<String, String>) -> Result<
     }
     let code = q.get("code").context("it sent no code")?;
     let name = flow["p"].as_str().unwrap_or_default();
-    let all = crate::sso::all(&app.lake).await?;
+    let all = crate::users::providers(&app.lake).await?;
     let provider = all.iter().find(|(n, _)| n == name).cloned().with_context(|| format!("no identity provider {name} now"))?;
     let p = &provider.1;
     let form = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", flow["r"].as_str().unwrap_or_default()), ("client_id", &p.client_id), ("code_verifier", flow["v"].as_str().unwrap_or_default())];
@@ -252,7 +252,7 @@ pub async fn redeem(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>
         let verifier = b["verifier"].as_str().context("no verifier: a code is redeemed with the verifier its sign-in started with")?;
         ensure!(s256(verifier) == challenge, "the verifier isn't the one this sign-in started with");
         let name = v["p"].as_str().unwrap_or_default();
-        let all = crate::sso::all(&app.lake).await?;
+        let all = crate::users::providers(&app.lake).await?;
         let (_, p) = all.iter().find(|(n, _)| n == name).with_context(|| format!("no identity provider {name} now"))?;
         let roles = v["r"].as_array().map(|r| r.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         let c = Claimed { user: v["u"].as_str().unwrap_or_default().into(), roles, provider: name.into(), any: p.any, expires_ms: 0 };

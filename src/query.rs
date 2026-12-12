@@ -60,13 +60,14 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
 }
 
 /// `tail_of`'s rows a segment at a time, and the newest segment the scan saw, of any table: the
-/// view held every segment up to it (commits number them in order).
+/// view held every segment up to it (commits number them in order), and of those it skipped none
+/// names the table (`Catalog::segments_naming`).
 async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
     let meta = lake.cat.meta(&table_key(table)).await?;
     let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
     let (mut segs, mut seen) = (vec![], after);
-    for (key, seg) in lake.cat.segments(&seg_key(after + 1), &end).await? {
+    for (key, seg) in lake.cat.segments_naming(table, after, &end).await? {
         let n = key[2..].parse::<u64>()?;
         seen = seen.max(n);
         if seg.parts.contains_key(table) || (filed && seg.files.contains_key(table)) {
@@ -127,27 +128,32 @@ pub struct Tail {
     through: u64,            // every segment up to here is in it
     /// Its batches share one schema `Arc`, the first kept batch's, so a scan can compare them by pointer.
     rows: Vec<RecordBatch>,
+    bounds: Vec<Lazy>, // (one a batch of `rows`, in their order)
     ends: Vec<(u64, usize)>, // each segment with rows of the table, and the rows up to its end
     bytes: usize,
 }
+
+/// One tail batch's columns' bounds (`scan::bounds`), each worked out on the first scan whose filters ask for that
+/// column (`kept_by_bounds`) and kept for the next: a commit, and a scan whose filters ask for none, pays nothing.
+type Lazy = Arc<[std::sync::OnceLock<Option<crate::scan::Bounds>>]>;
 
 const TAILS: usize = 128 << 20; // tails kept, per node
 const TAIL_BATCH: usize = 8192;
 
 impl Tail {
-    /// Its rows up to segment `u`: a prefix (a slice of a query as of an older commit).
-    fn upto(&self, u: u64) -> Vec<RecordBatch> {
+    /// Its rows up to segment `u`: a prefix (a slice of a query as of an older commit), with each whole batch's lazy bounds.
+    fn upto_bounded(&self, u: u64) -> (Vec<RecordBatch>, Vec<Option<Lazy>>) {
         let mut left = self.ends.iter().take_while(|(n, _)| *n <= u).last().map_or(0, |e| e.1);
         let mut out = vec![];
-        for b in &self.rows {
+        for (i, b) in self.rows.iter().enumerate() {
             if left == 0 {
                 break;
             }
             let k = left.min(b.num_rows());
-            out.push(if k == b.num_rows() { b.clone() } else { b.slice(0, k) });
+            out.push(if k == b.num_rows() { (b.clone(), self.bounds.get(i).cloned()) } else { (b.slice(0, k), None) });
             left -= k;
         }
-        out
+        out.into_iter().unzip()
     }
 
     fn add(&mut self, segs: Vec<(u64, Vec<RecordBatch>)>, s: &SchemaRef) -> Result<()> {
@@ -165,6 +171,7 @@ impl Tail {
             }
         }
         self.bytes += new.iter().map(|b| b.get_array_memory_size()).sum::<usize>();
+        let mut same = self.rows.len(); // (batches kept as they are, with their bounds)
         self.rows.extend(new);
         // The small batches at the end become one once they would fill it: a query a segment
         // copies nothing, and the batches stay few.
@@ -172,11 +179,15 @@ impl Tail {
         let rows: usize = self.rows[self.rows.len() - small..].iter().map(|b| b.num_rows()).sum();
         if small > 1 && rows >= TAIL_BATCH {
             let tail = self.rows.split_off(self.rows.len() - small);
+            same = same.min(self.rows.len());
             let all = datafusion::arrow::compute::concat_batches(&schema, &tail)?;
             self.bytes += all.get_array_memory_size();
             self.bytes = self.bytes.saturating_sub(tail.iter().map(|b| b.get_array_memory_size()).sum());
             self.rows.extend((0..all.num_rows()).step_by(TAIL_BATCH).map(|at| all.slice(at, TAIL_BATCH.min(all.num_rows() - at))));
         }
+        self.bounds.truncate(same);
+        let unknown = |b: &RecordBatch| -> Lazy { (0..b.num_columns()).map(|_| std::sync::OnceLock::new()).collect() };
+        self.bounds.extend(self.rows[self.bounds.len()..].iter().map(unknown));
         Ok(())
     }
 }
@@ -184,21 +195,26 @@ impl Tail {
 /// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes),
 /// as `sources` reads them, through the table's kept `Tail`.
 async fn tail_rows(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef) -> Result<Vec<RecordBatch>> {
+    Ok(tail_bounded(lake, table, after, upto, keyed, sys, s).await?.0)
+}
+
+/// `tail_rows`' rows, with each whole batch's lazy bounds (`kept_by_bounds`).
+async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef) -> Result<(Vec<RecordBatch>, Vec<Option<Lazy>>)> {
     if upto.is_some_and(|u| u <= after) {
-        return Ok(vec![]); // (a slice of a spread query that reads no log)
+        return Ok((vec![], vec![])); // (a slice of a spread query that reads no log)
     }
     let of = (after, format!("{keyed} {sys} {:?}", s.fields()));
     let kept = tails_of(lake).lock().unwrap().get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
     if let (Some(t), Some(u)) = (&kept, upto) {
         if u <= t.through {
-            return Ok(t.upto(u));
+            return Ok(t.upto_bounded(u));
         }
     }
-    let mut t = kept.as_deref().cloned().unwrap_or(Tail { of, through: after, rows: vec![], ends: vec![], bytes: 0 });
+    let mut t = kept.as_deref().cloned().unwrap_or(Tail { of, through: after, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 });
     let (segs, seen) = tail_segments(lake, table, t.through, upto, keyed, sys, false).await?;
     t.add(segs, s)?;
     t.through = t.through.max(seen);
-    let rows = t.upto(upto.unwrap_or(u64::MAX));
+    let rows = t.upto_bounded(upto.unwrap_or(u64::MAX));
     if t.bytes <= TAILS {
         keep(&mut tails_of(lake).lock().unwrap(), table, Arc::new(t));
     }
@@ -385,11 +401,12 @@ fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &Schem
 /// its files side by side, as `raw` reads them. Planned here, not as a query of its own: that
 /// query's optimizer passes are the ones the whole query runs over it again anyway, and they were
 /// a sixth of a dashboard query's time while rows streamed in.
-async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name: &str, meta: &TableMeta, files: Vec<DataFile>, upto: Option<u64>, projection: Option<&Vec<usize>>, filters: &[Expr], known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
     use datafusion::datasource::memory::MemorySourceConfig;
     let schema = meta.read_schema()?;
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
-    let tail = tail_rows(lake, name, meta.tiered, upto, false, sys, &schema).await?;
+    let (tail, bounds) = tail_bounded(lake, name, meta.tiered, upto, false, sys, &schema).await?;
+    let tail = kept_by_bounds(tail, &bounds, filters, &schema);
     let mut parts: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> = vec![];
     if !tail.is_empty() {
         parts.push(MemorySourceConfig::try_new_exec(&[tail], schema.clone(), projection.cloned())?);
@@ -401,6 +418,55 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
         parts.push(MemorySourceConfig::try_new_exec(&[vec![]], schema, projection.cloned())?);
     }
     Ok(datafusion::physical_plan::union::UnionExec::try_new(parts)?)
+}
+
+/// The log tail's batches that may hold rows matching `filters` (`scan::may_match` over each batch's bounds, as HotSource
+/// skips a file's batches): the scan's filters stay above it, so a batch they rule out holds no row it keeps. A by-key run's
+/// reads of a table's newest commits then skip the batches outside its keys and versions whether or not a tiering round
+/// has filed them first (J8 P8, keys at SF1: a by-key run's key-range read took 1,951,296 rows of the tail where the same
+/// read of files took 1,353,280). A column's bounds are worked out on the first scan that asks for them, and kept.
+fn kept_by_bounds(tail: Vec<RecordBatch>, bounds: &[Option<Lazy>], filters: &[Expr], schema: &SchemaRef) -> Vec<RecordBatch> {
+    let asks = filters.iter().any(|f| f.column_refs().iter().any(|c| schema.field_with_name(&c.name).is_ok_and(|field| crate::scan::has_bounds(field.data_type()))));
+    if tail.is_empty() || !asks {
+        return tail;
+    }
+    let keep = crate::scan::may_match(&TailBounds { batches: &tail, bounds, schema }, filters, schema);
+    tail.into_iter().zip(keep).filter(|(_, k)| *k).map(|(b, _)| b).collect()
+}
+
+/// A log tail's batches as the containers `scan::may_match` decides over: each column's least or greatest value in each
+/// whole batch (null for a batch cut short, or with none, which is kept).
+struct TailBounds<'a> {
+    batches: &'a [RecordBatch],
+    bounds: &'a [Option<Lazy>], // (beside `batches`, one each)
+    schema: &'a SchemaRef,      // the batches' columns, in their order
+}
+
+impl TailBounds<'_> {
+    fn values(&self, c: &datafusion::common::Column, max: bool) -> Option<ArrayRef> {
+        use datafusion::common::ScalarValue;
+        let i = self.schema.index_of(&c.name).ok()?;
+        let one = |(j, b): (usize, &RecordBatch)| -> Option<ScalarValue> {
+            let slot = self.bounds.get(j)?.as_ref()?.get(i)?;
+            let r = slot.get_or_init(|| crate::scan::bounds(std::slice::from_ref(b.columns().get(i)?))).as_ref()?;
+            ScalarValue::try_from_array(&r[max as usize], 0).ok()
+        };
+        let values: Vec<Option<ScalarValue>> = self.batches.iter().enumerate().map(one).collect();
+        if values.iter().all(Option::is_none) {
+            return None;
+        }
+        let null = ScalarValue::try_from(self.schema.field(i).data_type()).ok()?;
+        ScalarValue::iter_to_array(values.into_iter().map(|v| v.unwrap_or_else(|| null.clone()))).ok()
+    }
+}
+
+impl datafusion::physical_optimizer::pruning::PruningStatistics for TailBounds<'_> {
+    fn min_values(&self, c: &datafusion::common::Column) -> Option<ArrayRef> { self.values(c, false) }
+    fn max_values(&self, c: &datafusion::common::Column) -> Option<ArrayRef> { self.values(c, true) }
+    fn num_containers(&self) -> usize { self.batches.len() }
+    fn null_counts(&self, _: &datafusion::common::Column) -> Option<ArrayRef> { None }
+    fn row_counts(&self) -> Option<ArrayRef> { None }
+    fn contained(&self, _: &datafusion::common::Column, _: &std::collections::HashSet<datafusion::common::ScalarValue>) -> Option<datafusion::arrow::array::BooleanArray> { None }
 }
 
 /// Files of a table as one read, as `read_files` reads them but not through the hot columns (and
@@ -460,6 +526,16 @@ fn empty(ctx: &SessionContext, meta: &TableMeta) -> Result<DataFrame> {
 /// that is one compacted file reads as that file.
 async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     let (tail, files) = sources(lake, ctx, name, meta, upto, scope).await?;
+    match newest_rows(lake, meta, tail, files).await? {
+        Some(rows) => Ok(rows.into_view()),
+        None => Ok(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?)),
+    }
+}
+
+/// Each key's newest row, deleted ones left out (`live`), of an upsert table's `tail` (the log's rows, above every part:
+/// deduplicated itself, its delete markers still shadowing) and its `parts`, each holding one row per key, the newest
+/// first (`newest_of`): `upsert_view`'s read, and a keyed table's as of a commit (`past::keyed`). None with neither.
+pub(crate) async fn newest_rows(lake: &Lake, meta: &TableMeta, tail: Option<DataFrame>, parts: Vec<DataFrame>) -> Result<Option<DataFrame>> {
     let (mut names, aux) = (vec![], lake.session()); // (the parts live in their own context: SHOW TABLES lists only tables)
     if let Some(t) = tail {
         aux.register_table("__tail", t.into_view())?;
@@ -467,14 +543,14 @@ async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Table
         aux.register_table("__s0", aux.sql(&newest).await?.into_view())?;
         names.push("__s0".to_string());
     }
-    for (i, f) in files.into_iter().enumerate() {
+    for (i, f) in parts.into_iter().enumerate() {
         aux.register_table(format!("__f{i}").as_str(), f.into_view())?;
         names.push(format!("__f{i}"));
     }
     if names.is_empty() {
-        return Ok(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?));
+        return Ok(None);
     }
-    Ok(aux.sql(&newest_of(meta, &names)).await?.into_view())
+    Ok(Some(aux.sql(&newest_of(meta, &names)).await?))
 }
 
 /// The query `upsert_view` reads its parts with (`parts`: the newest first): each part's rows tagged with its place, less
@@ -1127,7 +1203,7 @@ impl TableProvider for Pruned {
         let plan = match plain {
             true => {
                 let known = self.sized().1;
-                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, known, self.cuts()).await.map_err(e)?
+                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, &filters, known, self.cuts()).await.map_err(e)?
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry.changed = changed; entry };
@@ -2538,6 +2614,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             }
         }
         let (metrics, anomalies) = (crate::table_metrics::mentioned(&text), crate::anomalies::mentioned(&text));
+        let mut monitored = None; // (the monitors' rows as this query reads them: `pondra.health` reads the key facts' counts)
         if metrics || anomalies {
             let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await? {
                 Some(meta) => Some(named(&ctx, table_view(lake, &ctx, crate::monitors::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?),
@@ -2549,8 +2626,9 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             }
             if anomalies {
                 // (what looks unusual in them now: `seasonal.rs`)
-                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, kept, scope)).await?)?;
+                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, kept.clone(), scope)).await?)?;
             }
+            monitored = kept;
         }
         if crate::find::names(&text, "pondra", "expectations") {
             // (its name until 12-02: the checks of tables too, later, so `pondra.checks`, M19)
@@ -2575,7 +2653,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
         default.register_schema("pondra", system.clone())?;
         if crate::health::mentioned(&text) {
             // (a view over the tables just registered: planned once they are there)
-            system.register_table("health".into(), Box::pin(crate::health::table(&ctx, &crate::naming::lake_name(lake))).await?)?;
+            system.register_table("health".into(), Box::pin(crate::health::table(lake, &ctx, monitored, scope)).await?)?;
         }
     }
     if let Ok(sent) = SENT.try_with(|t| t.clone()) {
@@ -3939,7 +4017,7 @@ mod tests {
 
     /// A tail of `form` at mark `of` through segment `through`, `bytes` long (the cache keeps only sizes here).
     fn tail(form: &str, of: u64, through: u64, bytes: usize) -> Arc<Tail> {
-        Arc::new(Tail { of: (of, form.to_string()), through, rows: vec![], ends: vec![], bytes })
+        Arc::new(Tail { of: (of, form.to_string()), through, rows: vec![], bounds: vec![], ends: vec![], bytes })
     }
 
     type Cache = Tails;
@@ -4049,13 +4127,69 @@ mod tests {
         // Two `Arc`s of one schema, as two segments' batches may carry them.
         let (first, second) = (fresh(), fresh());
         assert!(!Arc::ptr_eq(&first, &second));
-        let mut t = Tail { of: (1, "f".to_string()), through: 0, rows: vec![], ends: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, "f".to_string()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
         t.add(vec![(1, vec![batch(&first, vec![1, 2])])], &first).unwrap();
         t.add(vec![(2, vec![batch(&second, vec![3])])], &fresh()).unwrap();
+        assert_eq!(t.bounds.len(), t.rows.len());
         let kept = t.rows[0].schema();
         assert_eq!(t.rows.len(), 2);
         assert!(t.rows.iter().all(|b| Arc::ptr_eq(b.schema_ref(), &kept)), "every kept batch has the first kept batch's schema");
         assert_eq!(t.rows.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    }
+
+    /// The first `v` of each batch `kept_by_bounds` keeps, of a tail as of `u`, under `filters` (`v` is column 0).
+    fn kept_first_values(t: &Tail, u: u64, filters: &[datafusion::logical_expr::Expr], schema: &datafusion::arrow::datatypes::SchemaRef) -> Vec<i64> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        let (rows, bounds) = t.upto_bounded(u);
+        super::kept_by_bounds(rows, &bounds, filters, schema).iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect()
+    }
+
+    #[test]
+    fn a_tails_batches_its_scans_filters_rule_out_are_skipped() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::prelude::{col, lit};
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false), Field::new("s", DataType::Utf8, true), Field::new(crate::text::VERSION, DataType::Int64, true)]));
+        // A two-row batch: `v` is `from` and `from + 1`, `s` is "a" and "b", and `_version` is `version` twice.
+        let b = |from: i64, version: i64| {
+            let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![from, from + 1])), Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![version, version]))];
+            RecordBatch::try_new(schema.clone(), columns).unwrap()
+        };
+        let mut t = Tail { of: (1, "f".to_string()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        t.add(vec![(1, vec![b(1, 5)]), (2, vec![b(3, 6)]), (3, vec![b(5, 7)])], &schema).unwrap();
+        assert_eq!(t.bounds.len(), 3);
+        assert!(t.bounds.iter().all(|slots| slots.iter().all(|slot| slot.get().is_none())), "nothing is worked out before a scan asks");
+        let all = u64::MAX;
+        assert_eq!(kept_first_values(&t, all, &[col("v").gt_eq(lit(5i64))], &schema), vec![5]);
+        assert!(t.bounds.iter().all(|slots| slots[0].get().is_some() && slots[1].get().is_none() && slots[2].get().is_none()), "a scan works out only the columns its filters ask for");
+        assert_eq!(kept_first_values(&t, all, &[col(crate::text::VERSION).gt(lit(5i64)).and(col(crate::text::VERSION).lt_eq(lit(6i64)))], &schema), vec![3]);
+        assert_eq!(kept_first_values(&t, all, &[col("v").lt(lit(3i64)).or(col("v").gt(lit(4i64)))], &schema), vec![1, 5]);
+        assert_eq!(kept_first_values(&t, all, &[col("v").gt(lit(100i64))], &schema), Vec::<i64>::new());
+        assert_eq!(kept_first_values(&t, all, &[col("s").eq(lit("x"))], &schema), vec![1, 3, 5]);
+        assert_eq!(kept_first_values(&t, all, &[], &schema), vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn a_tails_batch_cut_short_is_kept_and_leaves_its_batchs_bounds_alone() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::prelude::{col, lit};
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let v = |range: std::ops::Range<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(range)) as ArrayRef]).unwrap();
+        // Two small batches that fill `TAIL_BATCH` together: `add` re-cuts them at 8,192, so segment 1 ends inside the first.
+        let mut t = Tail { of: (1, "f".to_string()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        t.add(vec![(1, vec![v(0..5000)]), (2, vec![v(5000..10000)])], &schema).unwrap();
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.bounds.len(), 2);
+        let (rows, bounds) = t.upto_bounded(1);
+        assert_eq!(rows.iter().map(|b| b.num_rows()).collect::<Vec<_>>(), vec![5000]);
+        assert!(bounds[0].is_none(), "a batch cut short has no bounds of its own");
+        assert_eq!(kept_first_values(&t, 1, &[col("v").gt_eq(lit(9000i64))], &schema), vec![0], "a batch cut short is kept");
+        assert_eq!(kept_first_values(&t, u64::MAX, &[col("v").gt_eq(lit(5000i64))], &schema), vec![0, 8192], "the cut scan left the whole batch's bounds alone");
+        assert_eq!(kept_first_values(&t, u64::MAX, &[col("v").gt_eq(lit(9000i64))], &schema), vec![8192]);
     }
 
     /// A query described and not run (Flight's GetFlightInfo, Postgres's Describe, a table made of it) has the types its rows
