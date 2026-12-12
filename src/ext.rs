@@ -10,6 +10,7 @@
 //! and each column's range — which the query engine, the pruning and the spreading treat as any
 //! append table's files (with no log).
 use crate::store::{json, DataFile, Lake, TableMeta};
+use crate::records::Of;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use datafusion::datasource::listing::ListingTableUrl;
@@ -1183,7 +1184,9 @@ pub struct Secret {
     pub lent: bool, // (a key a branch was lent to read its base with: `reach_base` alone, never a statement: ADR-058)
 }
 
-pub(crate) fn secret_key(name: &str) -> String { format!("e/{name}") }
+/// A credential sealed in the lake (`Secret`), by name: handed to a procedure, never shown.
+pub(crate) const SECRETS: Of<Secret> = Of::new("e/");
+pub(crate) fn secret_key(name: &str) -> String { SECRETS.key(name) }
 
 /// Each type's settings (DuckDB's names), and the URL schemes it serves.
 fn kind(t: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {

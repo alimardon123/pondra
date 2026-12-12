@@ -41,6 +41,59 @@ pub fn of_extension(name: &str) -> String {
     format!("{EXTENSIONS}{name}/")
 }
 
+/// One kind's records (or one owner's prefix of them), with the type each holds: the one way to their keys, to read
+/// one or all of them, and to write one (step 5 piece 2). `prefix` ends in `/`.
+pub struct Of<T> {
+    pub prefix: &'static str,
+    _t: std::marker::PhantomData<fn() -> T>, // (no #[derive]: it would bound T)
+}
+
+impl<T> Of<T> {
+    pub const fn new(prefix: &'static str) -> Self {
+        assert!(!prefix.is_empty() && prefix.as_bytes()[prefix.len() - 1] == b'/');
+        Of { prefix, _t: std::marker::PhantomData }
+    }
+
+    /// The key of the record `name`: the prefix and the name.
+    pub fn key(&self, name: &str) -> String {
+        format!("{}{name}", self.prefix)
+    }
+
+    /// `key` less the prefix: the record's name, or None for a key under another prefix.
+    #[cfg_attr(not(test), allow(dead_code))] // (2b's call sites take it)
+    pub fn name_of<'a>(&self, key: &'a str) -> Option<&'a str> {
+        key.strip_prefix(self.prefix)
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> Of<T> {
+    /// The record `name`, or None when there is none.
+    #[cfg_attr(not(test), allow(dead_code))] // (2b's call sites take it)
+    pub async fn get(&self, cat: &crate::store::Catalog, name: &str) -> anyhow::Result<Option<T>> {
+        cat.get(&self.key(name)).await
+    }
+
+    /// Every record, in key order, as `(name, value)`: each key's NAME (the prefix stripped), where `cat.scan` returns keys.
+    #[cfg_attr(not(test), allow(dead_code))] // (2b's call sites take it)
+    pub async fn all(&self, cat: &crate::store::Catalog) -> anyhow::Result<Vec<(String, T)>> {
+        let rows = cat.scan::<T>(self.prefix, &end(self.prefix)).await?;
+        Ok(rows.into_iter().map(|(k, v)| (self.name_of(&k).expect("a scan's keys are under its prefix").to_string(), v)).collect())
+    }
+}
+
+impl<T: serde::Serialize> Of<T> {
+    /// The record `name` as a write takes it: its key and its value (`store::json`), for `Catalog::commit`.
+    #[cfg_attr(not(test), allow(dead_code))] // (2b's call sites take it)
+    pub fn put(&self, name: &str, v: &T) -> (String, Vec<u8>) {
+        (self.key(name), crate::store::json(v))
+    }
+}
+
+/// The first key past every key under `prefix` (`"t/"` → `"t0"`): a scan's end.
+pub fn end(prefix: &str) -> String {
+    format!("{}0", prefix.strip_suffix('/').expect("a prefix ends in /"))
+}
+
 /// This module's own: the namespace it gives installed extensions.
 pub const PREFIXES: &[Prefix] = &[Prefix { prefix: EXTENSIONS, owner: "records", holds: "installed extensions' records, each under ex/<extension>/" }];
 
@@ -229,5 +282,20 @@ mod tests {
     #[test]
     fn prefixes_apart_by_their_slash_are_two() {
         Registry::build(&[&Adds(&[Prefix { prefix: "s/", owner: "test", holds: "one" }, Prefix { prefix: "sq/", owner: "test", holds: "two" }, Prefix { prefix: "sx", owner: "test", holds: "a key" }])]);
+    }
+
+    #[tokio::test]
+    async fn a_kinds_records_are_read_and_written_one_way() {
+        assert_eq!(end("t/"), "t0");
+        assert_eq!(crate::store::TABLES.name_of("t/a.b"), Some("a.b"));
+        assert_eq!(crate::store::TABLES.name_of("v/a"), None);
+        assert_eq!(crate::kinds::kind("table").unwrap().prefix, crate::store::TABLES.prefix);
+        let lake = crate::store::Lake::open(&format!("memory://records-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
+        let (ka, va) = crate::store::TABLES.put("a", &crate::store::TableMeta::default());
+        let (kb, vb) = crate::store::TABLES.put("b", &crate::store::TableMeta::default());
+        lake.cat.commit(vec![(ka, va), (kb, vb)], &[]).await.expect("a commit in memory");
+        assert!(crate::store::TABLES.get(&lake.cat, "a").await.expect("a read").is_some());
+        let names: Vec<String> = crate::store::TABLES.all(&lake.cat).await.expect("a scan").into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 }

@@ -673,6 +673,7 @@ jobs:
       - run: python3 tools/per_node_check.py # (a node leaves nothing of itself in its process: the source alone, ADR-061)
       - run: python3 tools/layers.py --baseline # (no new use across the redesign's floors: tools/layers.txt; designs/redesign/redesign.md §1)
       - run: python3 tools/scope_check.py --baseline # (no new read of the task's caller, nor node work or whole scope by name: each count may only fall, 11-08 audit M8)
+      - run: python3 tools/scans_check.py --baseline # (no new hand-written catalog scan: a kind's records are read through records::Of, and each file's count may only fall, step 5 piece 2)
       # Two lakes one after the other in one process, and the library's four checks.
       - run: cargo test --release --test node_twice --test node_library
       # (on main, the workspace too: the cache this job saves is the one a pull request's linux-x64
