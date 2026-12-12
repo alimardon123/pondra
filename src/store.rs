@@ -4479,6 +4479,10 @@ impl Catalog {
         }
     }
 
+    /// The last commit that changed anything other than tables' entries and rows (`Touched::rest`): a round that keeps what
+    /// it read of other entries (the monitors' stored views with key facts) reads them again only once this moved.
+    pub fn rest(&self) -> u64 { self.touched.lock().unwrap().rest }
+
     /// What an answer or plan made from the catalog as it was at `at` (`version()` read before anything it is made from) is
     /// kept by, if it reads only `tables`: the last commit that changed each (its rows, or only its entry: `part`), and
     /// `rest`. None where one of those is newer than `at`: it may have changed while the answer was made (sqlp1205/R1).
