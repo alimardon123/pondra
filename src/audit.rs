@@ -276,21 +276,22 @@ pub(crate) fn guarded<S: Stream>(flag: Arc<AtomicBool>, s: S) -> impl Stream<Ite
 
 /// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE).
 pub trait Refusal {
-    fn refusal(code: &str, message: String) -> Self;
+    fn refusal(code: &'static str, message: String) -> Self;
 }
 
 impl Refusal for anyhow::Error {
-    fn refusal(_: &str, message: String) -> Self { anyhow::anyhow!(message) }
+    // (coded, so HTTP, MCP and Flight answer the code too: a timeout is 57014 at every door, as Postgres's says, not XX000)
+    fn refusal(code: &'static str, message: String) -> Self { crate::codes::coded(code, message) }
 }
 
 #[cfg(feature = "doors")]
 impl Refusal for pgwire::error::PgWireError {
-    fn refusal(code: &str, message: String) -> Self { pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".into(), code.into(), message))) }
+    fn refusal(code: &'static str, message: String) -> Self { pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".into(), code.into(), message))) }
 }
 
 #[cfg(feature = "doors")]
 impl Refusal for tonic::Status {
-    fn refusal(_: &str, message: String) -> Self { tonic::Status::resource_exhausted(message) }
+    fn refusal(_: &'static str, message: String) -> Self { tonic::Status::resource_exhausted(message) }
 }
 
 /// A statement dropped before it ended, its client gone (a Stop, a closed tab, a timeout): a row of

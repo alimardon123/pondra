@@ -228,7 +228,7 @@ impl WithWrites {
 pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Result<Answer> {
     names(app, w, &who.scope).await?;
     if w.steps.is_empty() {
-        return Box::pin(routines::one_of(app, &w.rest, who, job)).await; // (a lone write: its own checks, and its job's)
+        return Box::pin(routines::one_of(app, &w.rest, who, job, false)).await; // (a lone write: its own checks, and its job's; cut by its caller)
     }
     temps(w)?;
     clash(&w.parts, &reads_with_views(app, w, &who.scope).await?)?;
@@ -287,7 +287,7 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
         let scope = Arc::new(sent.clone());
         match step {
             Step::Write { name, sql, returns, columns } => {
-                let out = crate::query::SENT.scope(scope, Box::pin(routines::one_of(app, sql, who.clone(), None))).await?;
+                let out = crate::query::SENT.scope(scope, Box::pin(routines::one_of(app, sql, who.clone(), None, false))).await?;
                 if *returns {
                     let rows = match out.whole().await? {
                         w if w.is_rows() => w.rows,
@@ -305,7 +305,7 @@ async fn steps(app: &App, w: &WithWrites, who: Who) -> Result<Answer> {
     let scope = Arc::new(sent);
     crate::query::SENT.scope(scope, async {
         match w.rest_writes() {
-            true => Box::pin(routines::one_of(app, &w.rest, who, None)).await,
+            true => Box::pin(routines::one_of(app, &w.rest, who, None, false)).await, // (cut by its caller, `routines::one_of`)
             false => Ok(Answer::rows(rows_of(app, &w.rest, who).await?)),
         }
     })
