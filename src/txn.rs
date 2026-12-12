@@ -2255,7 +2255,7 @@ fn pending(c: &Changes) -> bool { !c.new.is_empty() || !c.old.is_empty() }
 fn ddl_tables(stmt: &Stmt) -> Vec<String> {
     match stmt {
         Stmt::Create(c) => vec![crate::text::object(&c.name)],
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) => vec![t.clone()],
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.clone()],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_names).collect(),
         _ => vec![],
     }
