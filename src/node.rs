@@ -389,7 +389,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     let _ = lake.to.set(to.clone()); // (a follower's sequences' values: the leader's sequencer)
     let log = (!reader).then(|| Arc::new(log::Log::start(lake.clone(), Duration::from_millis(s.flush_ms), to)));
     lake.node.trace("the sequencer");
-    python::init(s.python.clone());
+    python::init(s.python.clone(), lake.node.life.program().ok()); // (the Python beside the program is one to try: `python::candidates`)
     if s.auth.on() {
         lake.node.tokens.store(true, std::sync::atomic::Ordering::Relaxed); // (this node's doors take tokens: `auth::tokens_on`)
     }
@@ -1297,6 +1297,40 @@ mod tests {
             assert!(looked("INSERT INTO t VALUES (4, 'four', 40)", HashMap::new()).await.unwrap().is_none(), "a write: SQL's");
             let renamed = looked("SELECT name AS n FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup with an alias");
             assert_eq!(json(&renamed), serde_json::json!([{"n": "one"}]), "the alias's column holds the value, not NULL");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A key written as a whole-number constant is looked up as its value (`serve::folded`); one past an i64, or past its
+    /// column's type (`2147483647 + 1` for an INT key), is SQL's, and answers as SQL does with the key on the right (which
+    /// is never a lookup).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_constant_key_is_looked_up_and_one_its_type_cant_hold_is_sqls() {
+        use std::collections::HashMap;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ti (id INT PRIMARY KEY, v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ti VALUES (86415, 'a'), (-5, 'b'), (2147483647, 'max')").await.unwrap();
+            let looked = |sql: String| {
+                let (lake, scope) = (app.lake.clone(), node.scope.clone());
+                async move { crate::statement::lookup(&lake, &sql, &HashMap::new(), &scope).await.unwrap().is_some() }
+            };
+            for (key, want) in [("7 * 12345", "a"), ("-5", "b"), ("(2147483640 + 7) * 1", "max")] {
+                let sql = format!("SELECT v FROM ti WHERE id = {key}");
+                assert!(looked(sql.clone()).await, "{key}: a lookup");
+                assert_eq!(run_sql(&app, &node, &sql).await.unwrap(), want, "{key}");
+            }
+            for past in ["2147483647 + 1", "9223372036854775807 + 1", "-2147483647 - 2"] {
+                let (left, right) = (format!("SELECT v FROM ti WHERE id = {past}"), format!("SELECT v FROM ti WHERE {past} = id"));
+                assert!(!looked(left.clone()).await, "{past}: SQL's");
+                match (run_sql(&app, &node, &left).await, run_sql(&app, &node, &right).await) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{past}: as SQL answers it"),
+                    (Err(_), Err(_)) => {}
+                    (a, b) => panic!("{past}: {a:?} against SQL's {b:?}"),
+                }
+            }
             marks.abort();
         })
         .await

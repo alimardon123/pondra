@@ -261,6 +261,9 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&
     if over.live < 2 {
         return Ok(None);
     }
+    if stays_here(lake, sql, force) {
+        return Ok(refused("it ran both ways, and runs faster here"));
+    }
     let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, tree, force, scope).await? else { return Ok(None) };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
@@ -1105,8 +1108,14 @@ impl Drop for Ends<'_> {
 /// coordinator's plan and theirs one after the other (TPC-DS q64, SF1, 3 local nodes, 12-10: 354 ms forced against 292 ms
 /// opened early).
 fn opens_early(lake: &Lake, sql: &str, forced: bool, write: bool) -> bool {
-    !write && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && (forced || crate::guard::settled(lake, sql) != Some(false))
+    !write && !lake.node.pieces_in_store && !lake.node.shuffles_stepped && !stays_here(lake, sql, forced)
 }
+
+/// Whether query `sql` stays on this node, its spread not planned: it ran both ways here and spreading it didn't pay
+/// (`guard::settled`), and it isn't `forced` (`/sql?spread=1`). Planned anyway, its spread was made only for `Job::pays`
+/// to turn it down, and then the query was planned again to run here: TPC-DS q64's spread plan took 120 ms of its 150 ms
+/// on one node (SF1, 3 local nodes, 12-12).
+fn stays_here(lake: &Lake, sql: &str, forced: bool) -> bool { !forced && crate::guard::settled(lake, sql) == Some(false) }
 
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
@@ -4161,7 +4170,7 @@ mod tests {
     }
 
     /// A forced spread's members open their parts early even where the guard keeps its query on one node (`opens_early`); a
-    /// guarded one's don't there, and a write's never do.
+    /// guarded one's don't there, and a write's never do. And a guarded one isn't planned spread at all there (`stays_here`).
     #[tokio::test]
     async fn a_forced_spread_opens_early_where_the_guard_keeps_its_query_on_one_node() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-early-forced-{}", uuid::Uuid::new_v4().simple()));
@@ -4169,11 +4178,16 @@ mod tests {
         let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
         let sql = "SELECT count(*) FROM t";
         assert!(opens_early(&lake, sql, false, false), "nothing learned yet: it opens early");
+        assert!(!stays_here(&lake, sql, false), "nothing learned yet: its spread is planned");
         crate::guard::ran_here(&lake, sql, 0, std::time::Duration::from_millis(100));
         crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(300));
         crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(250));
         assert_eq!(crate::guard::settled(&lake, sql), Some(false), "slower spread, twice: it stays on one node");
         assert!(!opens_early(&lake, sql, false, false), "guarded: its spread wouldn't pay");
+        assert!(stays_here(&lake, sql, false), "guarded: its spread isn't planned");
+        assert!(!stays_here(&lake, sql, true), "forced: it is planned spread anyway");
+        crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(50));
+        assert!(!stays_here(&lake, sql, false), "once faster spread, it spreads again");
         assert!(opens_early(&lake, sql, true, false), "forced: it spreads anyway, so it opens early");
         assert!(!opens_early(&lake, sql, true, true), "a write's: never");
         let _ = std::fs::remove_dir_all(&dir);
