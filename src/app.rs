@@ -471,11 +471,11 @@ impl App {
         crate::tier::expire_with(&self.lake, self.retain_ms, &briefs, Some(&mut *self.log_pass.lock().await)).await
     }
 
-    /// What changed published for other engines (`delta::publish_all`), under the lake's lock its caller holds
+    /// What changed published for other engines (`outside::publish_all`), under the lake's lock its caller holds
     /// (`iceberg::record`). A table whose publish fails is named by `publish_all`; it mustn't stop the step's other work
     /// (storage would grow with no way out), so its error joins `failed` and the step carries on.
     async fn publish(&self, failed: &mut Vec<String>) {
-        if let Err(e) = crate::delta::publish_all(&self.lake).await {
+        if let Err(e) = crate::outside::publish_all(&self.lake).await {
             failed.push(format!("publish: {e:#}"));
             self.lake.node.metrics.job_failed("publish");
         }
@@ -668,7 +668,7 @@ impl App {
                 }
             }
             if !purged.is_empty() {
-                crate::delta::publish_all(&self.lake).await?; // (publishing happens under the lock: `iceberg::record`)
+                crate::outside::publish_all(&self.lake).await?; // (publishing happens under the lock: `iceberg::record`)
             }
         }
         match one_off {

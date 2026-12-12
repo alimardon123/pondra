@@ -189,6 +189,32 @@ impl TableFormats {
     pub fn add(&mut self, f: &'static TableFormat) { self.0.push(f) }
 }
 
+/// The writer of other engines' tables (`write_outside`: Delta's and Iceberg's): an INSERT's rows, the columns a guest's
+/// INSERT fills, and COPY … TO's table. Its extension adds it (`Writers`); a build without it refuses those by name.
+pub struct Writer {
+    pub insert: for<'a> fn(&'a Lake, &'a str, &'a str, Option<Vec<String>>, &'a str, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
+    pub columns: for<'a> fn(&'a Lake, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<Vec<String>>>,
+    #[allow(clippy::type_complexity)]
+    pub copy_table: for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, datafusion::prelude::DataFrame, &'a str, &'a str, bool, bool, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
+}
+
+/// The registry's writer of other engines' tables: one, or none.
+#[derive(Default)]
+pub struct Writers(Option<&'static Writer>);
+
+impl crate::registry::Section for Writers {
+    const NAME: &'static str = "other engines' table writer";
+}
+
+impl Writers {
+    pub fn set(&mut self, w: &'static Writer) { self.0 = Some(w) }
+}
+
+/// The writer of other engines' tables, or why there is none.
+pub fn writer() -> Result<&'static Writer> {
+    crate::registry::get().find::<Writers>().and_then(|w| w.0).ok_or_else(|| anyhow::anyhow!("this build writes no other engine's table"))
+}
+
 /// The table format a spec's `format` names, if one does.
 pub fn named(format: &str) -> Option<&'static TableFormat> {
     crate::registry::get().find::<TableFormats>()?.0.iter().copied().find(|f| f.name == format)

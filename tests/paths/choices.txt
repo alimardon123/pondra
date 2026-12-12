@@ -32,7 +32,6 @@ SELECT o_day, count(*) FROM orders WHERE o_day < 3 GROUP BY o_day ORDER BY o_day
   here
   sort
     group by, Linear
-      scan memory (o_day)
       scan hot (o_day), filtered
 
 SELECT c_region, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_region ORDER BY c_region
@@ -80,7 +79,6 @@ SELECT o_id, sum(o_total) OVER (PARTITION BY o_customer ORDER BY o_id) AS runnin
     BoundedWindowAgg
       HeldIn
         sort
-          scan memory (o_id, o_customer, o_total)
           scan hot (o_id, o_customer, o_total), filtered
 
 SELECT * FROM big_orders ORDER BY o_id LIMIT 2

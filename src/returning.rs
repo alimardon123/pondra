@@ -149,7 +149,7 @@ pub async fn run(app: &App, r: &Returning, role: Role, files: bool, by: &crate::
     let (table, shown) = target(app, r, &stmt).await?;
     let items = r.items();
     answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(&table))?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks)
+    crate::rights::may_via(None, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't refuse as a stream: `rights::uncut`)
     let kept = Arc::new(Mutex::new(None));
     let out = KEPT.scope(kept.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
     if out["duplicate"] == true {

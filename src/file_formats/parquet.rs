@@ -27,6 +27,8 @@ use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::metadata::ParquetMetaData;
+use datafusion::parquet::file::page_index::column_index::{ColumnIndex, ColumnIndexMetaData};
+use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
 use std::collections::BTreeMap;
 
@@ -63,18 +65,41 @@ impl TableFileFormat for Parquet {
 /// A file's blocks are its row groups, its index its footer: a row group's min and max say whether it may hold a key.
 impl Blocks for Parquet {
     fn index<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<Arc<dyn BlockIndex>>> {
-        async move { Ok(Arc::new(Footer(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?, Default::default())) as Arc<dyn BlockIndex>) }.boxed()
+        async move { Ok(Arc::new(Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(file), ArrowReaderOptions::new()).await?)) as Arc<dyn BlockIndex>) }.boxed()
     }
 }
 
-/// A file's footer, as a lookup keeps it; and with its page index, read the first time a row is read by its place
-/// (`read_rows`), so a lookup that keeps its blocks whole never holds one.
-struct Footer(ArrowReaderMetadata, tokio::sync::OnceCell<ArrowReaderMetadata>);
+/// A file's footer, as a lookup keeps it. Its page index (where each page is, and its min and max) is read the first time
+/// a big block's key or row is looked up (`paged`): a lookup that keeps its blocks whole never holds one.
+/// Its bytes in memory are counted as it is read and as its page index is (`bytes`): every request's start asks a node's
+/// caches what they hold (`ledger::note`), and walking every kept footer's metadata each time would cost each request.
+struct Footer(ArrowReaderMetadata, tokio::sync::OnceCell<ArrowReaderMetadata>, std::sync::atomic::AtomicUsize);
+
+impl Footer {
+    fn of(meta: ArrowReaderMetadata) -> Self {
+        let bytes = meta.metadata().memory_size();
+        Footer(meta, Default::default(), bytes.into())
+    }
+
+    /// The footer with its page index, read the first time it is asked for (once only: `read_rows`, `read_column_rows` and
+    /// `load_pages` all go through here).
+    async fn paged(&self, file: &Stored) -> Result<&ArrowReaderMetadata> {
+        self.1
+            .get_or_try_init(|| async {
+                let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional); // (where its pages are, and their bounds)
+                let paged = ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await?;
+                self.2.fetch_add(paged.metadata().memory_size(), std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, datafusion::parquet::errors::ParquetError>(paged)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+    }
+}
 
 impl BlockIndex for Footer {
     fn holding(&self, column: &str, key: &ScalarValue) -> Result<Vec<usize>> {
         let meta = self.0.metadata();
-        let col = meta.file_metadata().schema_descr().columns().iter().position(|c| c.name() == column).context("key column not in file")?;
+        let col = leaf(meta, column).context("key column not in file")?;
         Ok((0..meta.num_row_groups()).filter(|g| may_hold(meta.row_group(*g).column(col).statistics(), key)).collect())
     }
 
@@ -83,28 +108,57 @@ impl BlockIndex for Footer {
     fn decoded(&self, b: usize) -> Option<u64> { u64::try_from(self.0.metadata().row_group(b).total_byte_size()).ok() }
 
     fn read_columns<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str]) -> BoxFuture<'a, Result<RecordBatch>> {
-        async move {
-            let fields = self.0.schema().fields();
-            let at = columns.iter().map(|c| fields.iter().position(|f| f.name() == c).with_context(|| format!("{}: no column {c}", file.path))).collect::<Result<Vec<_>>>()?;
-            rows_of(&self.0, file, b, ProjectionMask::roots(self.0.metadata().file_metadata().schema_descr(), at), None).await
-        }
-        .boxed()
+        async move { rows_of(&self.0, file, b, projection(&self.0, file, columns)?, None).await }.boxed()
     }
 
     fn rows(&self, b: usize) -> Option<usize> { usize::try_from(self.0.metadata().row_group(b).num_rows()).ok() }
 
     fn read_rows<'a>(&'a self, file: &'a Stored, b: usize, from: usize, n: usize) -> BoxFuture<'a, Result<RecordBatch>> {
         async move {
-            let paged = self.1.get_or_try_init(|| async {
-                let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional); // (where its pages are)
-                ArrowReaderMetadata::load_async(&mut Reader::of(file), options).await
-            });
+            let paged = self.paged(file).await?;
             let n = n.min(self.rows(b).unwrap_or(usize::MAX).saturating_sub(from));
             let only = RowSelection::from(vec![RowSelector::skip(from), RowSelector::select(n)]);
-            rows_of(paged.await?, file, b, ProjectionMask::all(), Some(only)).await
+            rows_of(paged, file, b, ProjectionMask::all(), Some(only)).await
         }
         .boxed()
     }
+
+    fn pages_holding(&self, b: usize, column: &str, key: &ScalarValue) -> Option<Vec<(usize, usize)>> {
+        let meta = self.1.get()?.metadata();
+        let col = leaf(meta, column)?;
+        let index = meta.column_index()?.get(b)?.get(col)?;
+        let locations = meta.offset_index()?.get(b)?.get(col)?.page_locations();
+        let pages = page_rows(locations, usize::try_from(meta.row_groups().get(b)?.num_rows()).ok()?)?;
+        match (index, key) {
+            (ColumnIndexMetaData::INT64(c), ScalarValue::Int64(Some(k))) => pages_within(&pages, &**c, |p| (c.min_value(p), c.max_value(p)), k),
+            (ColumnIndexMetaData::INT32(c), ScalarValue::Int32(Some(k))) => pages_within(&pages, &**c, |p| (c.min_value(p), c.max_value(p)), k),
+            (ColumnIndexMetaData::BYTE_ARRAY(c), ScalarValue::Utf8(Some(k))) => pages_within(&pages, &**c, |p| (c.min_value(p), c.max_value(p)), k.as_bytes()),
+            _ => None,
+        }
+    }
+
+    fn read_column_rows<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str], pages: &'a [(usize, usize)]) -> BoxFuture<'a, Result<RecordBatch>> {
+        async move {
+            let paged = self.paged(file).await?;
+            let rows = self.rows(b).context("no such row group")?;
+            let only = RowSelection::from_consecutive_ranges(pages.iter().map(|&(from, n)| from..from + n), rows);
+            rows_of(paged, file, b, projection(paged, file, columns)?, Some(only)).await
+        }
+        .boxed()
+    }
+
+    fn load_pages<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<()>> { async move { self.paged(file).await.map(|_| ()) }.boxed() }
+
+    fn pages_loaded(&self) -> bool { self.1.get().is_some() }
+
+    fn bytes(&self) -> usize { self.2.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+/// The projection of `columns` (names) in a file's footer `meta`: their leaves, in the file's order of columns.
+fn projection(meta: &ArrowReaderMetadata, file: &Stored, columns: &[&str]) -> Result<ProjectionMask> {
+    let fields = meta.schema().fields();
+    let at = columns.iter().map(|c| fields.iter().position(|f| f.name() == c).with_context(|| format!("{}: no column {c}", file.path))).collect::<Result<Vec<_>>>()?;
+    Ok(ProjectionMask::roots(meta.metadata().file_metadata().schema_descr(), at))
 }
 
 /// Row group `b`'s columns `mask` of a file whose footer is `meta`, its rows `only` (all: None), in one batch. With the
@@ -121,16 +175,49 @@ async fn rows_of(meta: &ArrowReaderMetadata, file: &Stored, b: usize, mask: Proj
     Ok(datafusion::arrow::compute::concat_batches(&schema, &batches)?)
 }
 
+/// The position of the leaf column named `column` in `meta`'s schema (the page index counts columns this way too).
+fn leaf(meta: &ParquetMetaData, column: &str) -> Option<usize> { meta.file_metadata().schema_descr().columns().iter().position(|c| c.name() == column) }
+
+/// Whether a range of values can hold `k`: `min` is at most `k` and `max` at least `k`, each where it is known (None: any).
+fn within<T: PartialOrd + ?Sized>(min: Option<&T>, max: Option<&T>, k: &T) -> bool { min.is_none_or(|m| m <= k) && max.is_none_or(|m| k <= m) }
+
 /// Whether a row group's min/max can contain `key` (unknown types and missing statistics: yes).
 fn may_hold(stats: Option<&Statistics>, key: &ScalarValue) -> bool {
     match (stats, key) {
-        (Some(Statistics::Int64(s)), ScalarValue::Int64(Some(k))) => s.min_opt().is_none_or(|m| m <= k) && s.max_opt().is_none_or(|m| k <= m),
-        (Some(Statistics::Int32(s)), ScalarValue::Int32(Some(k))) => s.min_opt().is_none_or(|m| m <= k) && s.max_opt().is_none_or(|m| k <= m),
-        (Some(Statistics::ByteArray(s)), ScalarValue::Utf8(Some(k))) => {
-            s.min_opt().is_none_or(|m| m.data() <= k.as_bytes()) && s.max_opt().is_none_or(|m| k.as_bytes() <= m.data())
-        }
+        (Some(Statistics::Int64(s)), ScalarValue::Int64(Some(k))) => within(s.min_opt(), s.max_opt(), k),
+        (Some(Statistics::Int32(s)), ScalarValue::Int32(Some(k))) => within(s.min_opt(), s.max_opt(), k),
+        (Some(Statistics::ByteArray(s)), ScalarValue::Utf8(Some(k))) => within(s.min_opt().map(|m| m.data()), s.max_opt().map(|m| m.data()), k.as_bytes()),
         _ => true,
     }
+}
+
+/// The pages of a column's offset index, as `(first_row, rows)` each, if `locations` are what `keep_load` holds an index to
+/// be: the first page at row 0, each page's first row past the last one's, all within the row group's `group_rows`. None
+/// otherwise (an index that lies: the block is read whole instead).
+fn page_rows(locations: &[PageLocation], group_rows: usize) -> Option<Vec<(usize, usize)>> {
+    let firsts = locations.iter().map(|p| usize::try_from(p.first_row_index).ok()).collect::<Option<Vec<usize>>>()?;
+    let (first, last) = (*firsts.first()?, *firsts.last()?);
+    if first != 0 || last >= group_rows || !firsts.windows(2).all(|w| w[0] < w[1]) {
+        return None;
+    }
+    Some(firsts.iter().enumerate().map(|(p, &from)| (from, firsts.get(p + 1).copied().unwrap_or(group_rows) - from)).collect())
+}
+
+/// The pages `(first_row, rows)` of `pages` that may hold `k`, by each page's bounds (`bounds`: its min and max, None where
+/// the index has none). A null page holds nothing, and a page whose bound is missing may hold any. None unless `index` has
+/// a page for each of `pages`.
+fn pages_within<'a, T: PartialOrd + ?Sized + 'a>(pages: &[(usize, usize)], index: &ColumnIndex, bounds: impl Fn(usize) -> (Option<&'a T>, Option<&'a T>), k: &T) -> Option<Vec<(usize, usize)>> {
+    if index.num_pages() as usize != pages.len() {
+        return None;
+    }
+    let mut out = vec![];
+    for (p, &page) in pages.iter().enumerate() {
+        let (min, max) = bounds(p);
+        if !index.is_null_page(p) && within(min, max, k) {
+            out.push(page);
+        }
+    }
+    Some(out)
 }
 
 /// A file, read by byte range where it is.
@@ -470,7 +557,7 @@ mod tests {
         let path = Path::from("t/a.parquet");
         store.put(&path, bytes.clone().into()).await?;
         let file = Stored { store, path, bytes: bytes.len() as u64 };
-        let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
+        let footer = Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?);
         assert!(footer.0.metadata().offset_index().is_none(), "a lookup's index is the footer alone");
         let row = footer.read_rows(&file, 0, 637, 1).await?;
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
@@ -539,7 +626,7 @@ mod tests {
         inner.put(&path, bytes.clone().into()).await?;
         let asked = Arc::new(Asked(inner, 0.into(), std::time::Duration::from_millis(20)));
         let file = Stored { store: asked.clone(), path, bytes: bytes.len() as u64 };
-        let footer = Footer(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?, Default::default());
+        let footer = Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?);
         footer.read_rows(&file, 0, 637, 1).await?; // (its footer's pages, read once)
         let before = asked.1.load(Relaxed);
         let t = std::time::Instant::now();
