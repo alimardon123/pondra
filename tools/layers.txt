@@ -149,6 +149,7 @@ explain engine
 explain_view engine
 ext engine
 ext_names engine
+extension engine
 table_formats engine
 outside engine
 facts engine
@@ -291,7 +292,7 @@ read_iceberg extensions:iceberg
 avro extensions:iceberg
 catalogs extensions:iceberg
 write_outside extensions:outside_writes
-extension extensions:ext_host
+ext_host extensions:ext_host
 wasm extensions:ext_host
 feeds extensions:kafka
 kafka extensions:kafka

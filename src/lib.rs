@@ -310,6 +310,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod txn;
 #[cfg(feature = "lake")] mod returning;
 #[cfg(feature = "lake")] mod with_writes;
+#[cfg(feature = "wasm-host")] mod ext_host; // (the extension host: an installed extension's WebAssembly part run, filling extension::Hosts)
 #[cfg(feature = "wasm-host")] mod wasm; // (extensions' WebAssembly parts: a page has no host before 1.1, a lean build none)
 #[cfg(feature = "doors")] mod mcp;
 #[cfg(feature = "doors")] mod pg;
@@ -434,7 +435,9 @@ pub(crate) fn built_in() -> &'static registry::Built {
         #[cfg(feature = "lake")]
         &pyfn::PYTHON,
         #[cfg(feature = "lake")]
-        &extension::EXT_HOST,
+        &extension::INSTALLED_EXTENSIONS,
+        #[cfg(feature = "wasm-host")]
+        &ext_host::EXT_HOST,
         #[cfg(feature = "lake")]
         &hosted::HOSTED,
         #[cfg(feature = "doors")]

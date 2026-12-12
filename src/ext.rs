@@ -722,7 +722,7 @@ pub async fn store(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Resu
     store_following(lake, url, scope, true).await
 }
 
-/// `store`, a web address's redirects followed or not. An extension's read of a web address (`pondra:files`, `extension::Caller`)
+/// `store`, a web address's redirects followed or not. An extension's read of a web address (`pondra:files`, `ext_host::call::Caller`)
 /// follows none (audit 12-08 M3): its grant names the place it reads, and a redirect could lead anywhere, with the secret
 /// covering the URL. Its web address's store is made for the read alone, with that secret as `register` chooses it, and
 /// never registered: SQL's own reads keep theirs.

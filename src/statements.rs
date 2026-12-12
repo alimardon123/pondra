@@ -317,7 +317,7 @@ fn matched_in(r: &Registry, sql: &str) -> Option<crate::write::Stmt> {
 
 /// What carries out the statements a lake's installed extensions add (step 15-5), which the frozen registry can't hold: a
 /// lake's extensions are its own records (`xt/`), and one process serves several lakes. The extension host gives it
-/// (`extension::EXT_HOST`); a build without one has none, and such a statement fails as unknown, as before.
+/// (`ext_host::EXT_HOST`); a build without one has none, and such a statement fails as unknown, as before.
 #[derive(Default)]
 pub struct Installs(Option<(Ask, Keep, Claims)>);
 

@@ -185,7 +185,7 @@ struct Given {
 }
 
 /// What reads a file for a part's calls (`pondra:files`, step 15-4), as the caller of the query or statement that called it
-/// may read it (`extension::Caller`). Its futures run on the extensions' own runtime (`http::wait`), each within its call's
+/// may read it (`ext_host::call::Caller`). Its futures run on the extensions' own runtime (`http::wait`), each within its call's
 /// time.
 pub trait Reads: Send + Sync {
     /// The file's size in bytes.
@@ -195,7 +195,7 @@ pub trait Reads: Send + Sync {
 }
 
 /// What answers a statement's queries (`pondra:request`, step 15-4): read-only SQL as the statement's caller, with the
-/// caller's rights (`extension::Asker`), waited for from the call's own thread.
+/// caller's rights (`ext_host::call::Asker`), waited for from the call's own thread.
 pub trait Asks: Send + Sync {
     /// `sql`'s rows as Arrow IPC stream bytes, by `until`, at most `room` bytes of them; or why not, coded.
     fn query(&self, sql: String, until: crate::clock::Instant, room: usize) -> Result<Vec<u8>>;
@@ -415,7 +415,7 @@ fn cache() -> Option<PathBuf> {
 /// the cache can't read (another build's, cut short) is compiled again and replaced.
 fn compiled(bytes: &[u8], sha256: &str) -> Result<Component> {
     // (a hash names the cache's file, and only a hash: a record's `sha256` is read from a bucket, and a path in it would load
-    // a file elsewhere on this disk as native code. `extension::part` refuses such a record before this; anything else
+    // a file elsewhere on this disk as native code. `ext_host::part` refuses such a record before this; anything else
     // that isn't a hash is compiled, and not cached)
     let file = cache().filter(|_| crate::extension::sha_ok(sha256)).map(|dir| dir.join(format!("{sha256}.cwasm")));
     if let Some(file) = file.as_ref().filter(|f| f.exists()) {
@@ -632,7 +632,7 @@ fn described(json: &str) -> Result<Said> {
 }
 
 impl Loaded {
-    /// This part as a lake's record of it grants (`extension::part`): its calls' requests reaching `network`, its calls
+    /// This part as a lake's record of it grants (`ext_host::part`): its calls' requests reaching `network`, its calls
     /// reading the `secrets` it is lent and the files under the places `files` names.
     pub fn granted(&self, network: &[String], files: &[String], secrets: Vec<Lent>) -> Loaded {
         let given = Given { network: Arc::from(network), files: Arc::from(files), secrets: secrets.into(), ..self.given.clone() };
@@ -640,11 +640,11 @@ impl Loaded {
     }
 
     /// This part, its calls' file reads made as `reader` reads them: as the caller of the query or statement that calls it
-    /// may (`extension::functions`, `asked`).
+    /// may (`ext_host::functions`, `asked`).
     pub fn called_by(&self, reader: Arc<dyn Reads>) -> Loaded { Loaded { given: Given { reader: Some(reader), ..self.given.clone() }, ..self.clone() } }
 
     /// This part, the queries of a statement it carries out asked of `asker`: as that statement's caller reads
-    /// (`extension::statements`). Only a statement's call is given one.
+    /// (`ext_host::asked`). Only a statement's call is given one.
     pub fn asked_by(&self, asker: Arc<dyn Asks>) -> Loaded { Loaded { given: Given { asker: Some(asker), ..self.given.clone() }, ..self.clone() } }
 
     /// The hosts its calls' requests reach (`granted`).
@@ -652,7 +652,7 @@ impl Loaded {
     pub fn network(&self) -> &[String] { &self.given.network }
 
     /// This part, its calls reading the settings a session `set` (by their own names, `SET` having taken each) over their
-    /// defaults (`extension::functions`). A name it doesn't declare is passed over.
+    /// defaults (`ext_host::functions`). A name it doesn't declare is passed over.
     pub fn set(&self, set: &[(String, String)]) -> Loaded {
         let value = |s: &crate::extension::SettingAdded| set.iter().find(|(n, _)| *n == s.name).map(|(_, v)| v.clone()).or_else(|| s.default.clone());
         let given = Given { values: self.settings.iter().filter_map(|s| Some((s.name.clone(), value(s)?))).collect(), ..self.given.clone() };
@@ -773,7 +773,7 @@ impl Loaded {
 
 impl Loaded {
     /// Carries out one of the statements `describe()` names, by its leading words (`CREATE WIDGET`), given the whole
-    /// statement's text: what the extension answers, as JSON (`extension::carry_out` reads it), within `limits`. Its own
+    /// statement's text: what the extension answers, as JSON (`ext_host::answered` reads it), within `limits`. Its own
     /// error is the statement's refusal in its words (38000); a trap or a runaway fails as a function's call does.
     pub fn statement(&self, words: &str, text: &str, limits: Limits) -> Result<serde_json::Value> {
         let pre = self.said.as_ref().filter(|_| self.statements.iter().any(|s| s.words.join(" ") == words)).with_context(|| format!("{} has no statement {words}", self.name))?;

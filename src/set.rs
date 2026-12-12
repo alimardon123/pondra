@@ -201,7 +201,7 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String) -> Re
 }
 
 /// The settings the current session set for the installed extension `of` (`SET of.name = …`), by their own names: what its
-/// calls read (`pondra:settings`, `extension::functions`).
+/// calls read (`pondra:settings`, `ext_host::functions`).
 #[cfg(feature = "wasm-host")]
 pub fn of_extension(of: &str) -> Vec<(String, String)> {
     let Some(s) = crate::temp::current() else { return vec![] };
@@ -523,7 +523,7 @@ fn set(session: &str, variable: &str, value: String) -> Result<()> {
 
 /// Does the current session have settings of DataFusion's, or of an installed extension's (`h3.resolution`, the only other
 /// names with a dot `SET` keeps)? Its queries then run on its node, planned with them (an extension's calls read them as
-/// the query is planned: `extension::functions`), and aren't answered from what another query found.
+/// the query is planned: `ext_host::functions`), and aren't answered from what another query found.
 pub fn any() -> bool {
     crate::temp::current().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.settings.keys().any(|k| k.contains('.')))).unwrap_or(false))
 }

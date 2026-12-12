@@ -1182,7 +1182,7 @@ pub fn split(text: &str) -> Vec<String> {
 
 /// One statement that another statement answered with, as a procedure's body is run: here, as its caller, one deeper
 /// (`Who::depth`, which a procedure's CALL counts too). An installed extension's statement answers with these
-/// (`extension::answered`, step 15-5).
+/// (`ext_host::answered`, step 15-5).
 #[cfg(feature = "wasm-host")]
 pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
     ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");

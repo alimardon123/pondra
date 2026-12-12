@@ -435,7 +435,7 @@ pub struct FormatAdded {
 /// starting with a letter.
 pub fn word_ok(word: &str) -> bool { word.starts_with(|c: char| c.is_ascii_lowercase()) && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }
 
-/// The file formats installed extensions add, as the extension host gives them (`extension::EXT_HOST` registers it): what
+/// The file formats installed extensions add, as the extension host gives them (`extension::INSTALLED_EXTENSIONS` lists them, `ext_host::EXT_HOST` loads them): what
 /// lists them, and, where a part can run (a node; a page has none before 1.1, X3 in the plan), what loads one into a session.
 #[derive(Default)]
 pub struct FormatHost {
