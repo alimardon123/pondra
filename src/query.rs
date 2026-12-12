@@ -1469,13 +1469,14 @@ pub const LIGHT_ROWS: usize = 100_000;
 pub const LIGHT_BYTES: usize = 8 << 20;
 
 /// The functions whose work their scans' counts don't bound: an answer that grows with an argument's value (`repeat('x',
-/// n)`, `range(n)`, a pad's width, Spark's `sequence`, a width in Spark's format text: `format_string('%100000000s', s)`;
+/// n)`, `range(n)`, a pad's width, Spark's `sequence`, a width in Spark's format text: `format_string('%100000000s', s)`, or
+/// Postgres's `format('%*s', 1048576, v)`, a width given as an argument;
 /// `duck_lists::fits` holds what one builds to 1 GB, still seconds of a poll), or work that grows with the product of
 /// two texts' lengths (`levenshtein`, Spark's too, `damerau_levenshtein` and the Jaro measures): a plan that calls one is
 /// never light. By the names its plan holds: a function's own, never an alias (`printf` is `format_string`), and
 /// Spark's own where DataFusion has the name (`spark_lpad`).
 const UNBOUNDED: &[&str] = &[
-    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string",
+    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string", "format",
     "levenshtein", "damerau_levenshtein", "jaro_similarity", "jaro_winkler_similarity",
 ];
 
@@ -3089,6 +3090,10 @@ mod tests {
                 assert!(!super::light(&plan(sql).await?), "{sql}");
             }
         }
+        // (Postgres's `format`, a width given as an argument: a stand-in by its name, which is what the plan holds; the
+        // engine's own is `pg_functions`', above this floor)
+        ctx.register_udf(create_udf("format", vec![DataType::Utf8, DataType::Int64, DataType::Utf8], DataType::Utf8, Volatility::Immutable, Arc::new(|args: &[ColumnarValue]| Ok(args[2].clone()))));
+        assert!(!super::light(&plan("SELECT length(format('%*s', v, 'x')) FROM t").await?));
         Ok(())
     }
 
