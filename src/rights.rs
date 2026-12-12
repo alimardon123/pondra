@@ -277,6 +277,20 @@ fn outside_branch(who: &Principal, action: Action, object: Object) -> Result<(),
     Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", who.name)))
 }
 
+/// MAX_ROWS (step 6 piece 6b): an answer its member is sent holds n rows at most, and a read of a table's rows whole (a
+/// stream of them: `/watch`, MCP's `changes`, Kafka's fetch, Flight's follow, the Iceberg catalog's files, a key lookup) has
+/// no end to cut at, so it is refused, at every door at once. SQL's own write reading the rows it wrote (RETURNING) asks as
+/// SQL (`Via::Sql`): its answer is a statement's.
+fn uncut(who: &Principal, action: Action, via: Via) -> Result<(), Refusal> {
+    match who.scope.max_rows() {
+        Some(n) if action == Action::SelectAll && via != Via::Sql => Err(Refusal::new(format!(
+            "permission denied: MAX_ROWS {n} holds {} (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at: query it, with a LIMIT",
+            who.name
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// May `who` do `action` to `object`?
 pub fn may(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> { may_in(who, action, object, Via::Door) }
 
@@ -311,6 +325,7 @@ fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(
     let superuser = who.superuser();
     reads_only(who, action)?;
     outside_branch(who, action, object)?;
+    uncut(who, action, via)?;
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
     let need = action.role();
     let token = who.scope.whole() || who.role == Role::None;
@@ -874,6 +889,28 @@ mod tests {
         assert!(said(may(&ro, Action::Insert, Object::Table("bot_agent.t"))).contains("is READ ONLY"));
         // (a superuser and the node take no options: no branch)
         assert_eq!((Principal::node().scope.branch(), Principal::token(Role::Admin).scope.branch()), (None, None));
+    }
+
+    /// MAX_ROWS: a stream of a table's rows whole has no end to cut at, so a principal under it may not read one (SelectAll:
+    /// `/watch`, MCP's `changes`, Kafka, Flight's follow, the Iceberg catalog, a key lookup), whatever it is granted; it
+    /// queries as granted, its writes read their own rows (RETURNING), and with MAX_ROWS 0 or none it streams as before.
+    #[test]
+    fn a_principal_under_max_rows_streams_no_table_whole() {
+        let capped = |max_rows: Option<u64>| {
+            let mut a = Access::granted(vec![Grant { privilege: Privilege::Select, on: On::Table("t".into()), columns: vec![], rows: None }]);
+            a.limits = crate::users::Limits { max_rows, ..Default::default() };
+            Principal { name: "bot".into(), scope: Scope::granted(Arc::new(a)), ..Principal::of(Role::Read) }.asking()
+        };
+        let bot = capped(Some(5));
+        let refused = "permission denied: MAX_ROWS 5 holds bot (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at: query it, with a LIMIT";
+        assert_eq!(said(may(&bot, Action::SelectAll, Object::Table("t"))), refused);
+        assert_eq!(may(&bot, Action::SelectAll, Object::Table("t")).err().map(|r| r.code), Some("42501"));
+        assert_eq!(said(may(&bot, Action::Select, Object::Table("t"))), "ok", "a query: its answer is cut instead");
+        assert_eq!(may_in(&bot, Action::SelectAll, Object::Table("t"), Via::Sql).map_err(|r| r.text), Ok(()), "RETURNING: SQL's own write");
+        for unlimited in [capped(None), capped(Some(0))] {
+            assert_eq!(said(may(&unlimited, Action::SelectAll, Object::Table("t"))), "ok", "no MAX_ROWS, or MAX_ROWS 0: streams as before");
+        }
+        assert_eq!(said(may(&Principal::token(Role::Read), Action::SelectAll, Object::Table("t"))), "ok", "a token takes no options");
     }
 
     /// Every action, by a token of each role, a superuser and a user with grants: what `may` answers, in its words.
