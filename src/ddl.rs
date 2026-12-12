@@ -55,6 +55,10 @@ pub struct Schema {
     /// Its questions (`ALTER SCHEMA s ADD QUESTION …`, `questions.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<crate::questions::Question>,
+    /// Its defaults for a new table's format, `default_table_format` and `default_file_format` (`CREATE SCHEMA … WITH`, `ALTER
+    /// SCHEMA … SET`), read by `set::table_format`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub defaults: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -370,7 +374,7 @@ pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Ddl {
-    CreateSchema { name: String, if_not_exists: bool },
+    CreateSchema { name: String, if_not_exists: bool, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] defaults: std::collections::BTreeMap<String, String> }, // (`defaults`: CREATE SCHEMA … WITH (default_table_format = …), `set.rs`)
     DropSchema { name: String, if_exists: bool, cascade: bool },
     // (made_by: only the table that job made, a failed CREATE TABLE … AS undoing itself; any other table under the name is left)
     DropTable { name: String, if_exists: bool, #[serde(default)] purge: bool, #[serde(default, skip_serializing_if = "Option::is_none")] made_by: Option<String> }, // (PURGE: not kept to be undropped)
@@ -396,6 +400,8 @@ pub enum Ddl {
     Backup(crate::backup::Take), // the backup's (or the restored lake's) leader: a run
     Protect { database: String, on: bool, #[serde(default)] by: String }, // ALTER DATABASE b SET (protected = …): b's leader (ADR-058, `protect.rs`)
     Binding { database: String, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER DATABASE d SET (binding = …) | RESET (binding): d's default for a rename's readers (`binding_default`)
+    SchemaDefaults { name: String, #[serde(default)] set: std::collections::BTreeMap<String, String>, #[serde(default)] reset: Vec<String> }, // ALTER SCHEMA s SET (default_table_format = …) | RESET (…): the schema's default format for a new table (`schema_defaults`)
+    DatabaseDefaults { database: String, #[serde(default)] set: std::collections::BTreeMap<String, String>, #[serde(default)] reset: Vec<String> }, // ALTER DATABASE d SET (default_file_format = …) | RESET (…): the database's (`database_defaults`)
     // (the wire op keeps the old word: a node of the last release sends it to the leader)
     #[serde(rename = "deploy")]
     Apply { claim: bool, after: u64, record: Vec<u8> }, // an apply's entry: its claim, its record, a migration done (`apply::keep`, ADR-047 §4)
@@ -687,14 +693,14 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             ensure!(other.is_none(), "{view} is an attached lake's: change its facts from a node of that lake");
             crate::facts::apply(lake, &view, if_exists, change, &by.scope).await
         }
-        Ddl::CreateSchema { name, if_not_exists } => {
+        Ddl::CreateSchema { name, if_not_exists, defaults } => {
             check(&name)?;
             not_system(&name, "name the schema another way")?;
             if has_schema(lake, &name).await? {
                 ensure!(if_not_exists, "schema {name} already exists");
                 return Ok(j!({"schema": name, "unchanged": true}));
             }
-            lake.cat.commit(vec![(schema_key(&name), json(&Schema { created_ms: crate::log::now_ms(), ..Default::default() }))], &[]).await?;
+            lake.cat.commit(vec![(schema_key(&name), json(&Schema { created_ms: crate::log::now_ms(), defaults, ..Default::default() }))], &[]).await?;
             Ok(j!({"schema": name}))
         }
         Ddl::DropSchema { name, if_exists, cascade } => {
@@ -816,6 +822,8 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::Backup(t) => crate::backup::take(lake, t).await,
         Ddl::Protect { database, on, by } => crate::protect::set(lake, &database, on, &by).await,
         Ddl::Binding { database, binding } => binding_default(lake, &database, binding).await,
+        Ddl::SchemaDefaults { name, set, reset } => schema_defaults(lake, &name, set, reset).await,
+        Ddl::DatabaseDefaults { database, set, reset } => database_defaults(lake, &database, set, reset).await,
         Ddl::Apply { claim, after, record } => crate::apply::keep(lake, claim, after, &record).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
             database_name(&name)?;
@@ -1676,6 +1684,7 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: FOLDER_USES, owner: "ddl", holds: "a folder a table uses: its own, a clone's share, a dropped one's kept (fu/folder/entry)" },
     crate::records::Prefix { prefix: DEPENDS, owner: "ddl", holds: "an object another reads or calls, and who (dep/name/entry, dep/%fn/name/entry, dep/%task/name/entry)" },
     crate::records::Prefix { prefix: DEFAULT_KEY, owner: "ddl", holds: "a database's default setting for a rename's readers, 'object' or 'name' (ALTER DATABASE d SET (binding = …))" },
+    crate::records::Prefix { prefix: FORMAT_DEFAULTS_KEY, owner: "ddl", holds: "a database's default table and file format for a new table (ALTER DATABASE d SET (default_table_format = …))" },
 ];
 
 /// Where the folders tables use are recorded: `fu/{folder}/{entry}`, the entry `t/{name}` or `dt/{name}/{at}`.
@@ -3219,6 +3228,46 @@ impl Binding {
 
 /// The plain key a database's default setting is kept under (`ALTER DATABASE d SET (binding = …)`): read by `carried_readers`.
 pub(crate) const DEFAULT_KEY: &str = "binding";
+
+/// The plain key a database's default table and file format is kept under (`ALTER DATABASE d SET (default_table_format = …)`),
+/// a map of the two keys' values (not to be confused with `DEFAULT_KEY`): read by `set::table_format`.
+pub(crate) const FORMAT_DEFAULTS_KEY: &str = "defaults";
+
+/// `ALTER SCHEMA s SET (…)` and `RESET (…)` of a schema's default format (`set.rs`): run by the leader under the lake lock, as
+/// `about::schema` changes a schema's meaning. public has no record of its own, so its defaults are the database's.
+async fn schema_defaults(lake: &Lake, name: &str, set: std::collections::BTreeMap<String, String>, reset: Vec<String>) -> Result<Value> {
+    if name == PUBLIC {
+        return Err(crate::codes::coded("0A000", format!("public takes its defaults from the database: ALTER DATABASE {} SET (…)", crate::naming::lake_name(lake))));
+    }
+    let key = schema_key(name);
+    let Some(mut s) = lake.cat.get::<Schema>(&key).await? else {
+        return Err(crate::codes::coded("3F000", no_schema(name)));
+    };
+    s.defaults.extend(set);
+    for k in &reset {
+        s.defaults.remove(k);
+    }
+    lake.cat.commit(vec![(key, json(&s))], &[]).await?;
+    Ok(j!({"schema": name, "defaults": s.defaults}))
+}
+
+/// `ALTER DATABASE d SET (…)` and `RESET (…)` of a database's default format, run on d's own leader as `binding_default` is. A
+/// database with none left has no record.
+async fn database_defaults(lake: &Lake, database: &str, set: std::collections::BTreeMap<String, String>, reset: Vec<String>) -> Result<Value> {
+    let here = lake_name(lake);
+    ensure!(database == here, "this is the database {here}: ALTER DATABASE {database} SET (…) is run on {database}");
+    let mut defaults = lake.cat.get::<std::collections::BTreeMap<String, String>>(FORMAT_DEFAULTS_KEY).await?.unwrap_or_default();
+    defaults.extend(set);
+    for k in &reset {
+        defaults.remove(k);
+    }
+    let (puts, gone) = match defaults.is_empty() {
+        true => (vec![], vec![FORMAT_DEFAULTS_KEY.to_string()]),
+        false => (vec![(FORMAT_DEFAULTS_KEY.to_string(), json(&defaults))], vec![]),
+    };
+    lake.cat.commit(puts, &gone).await?;
+    Ok(j!({"database": database, "defaults": defaults}))
+}
 
 /// `ALTER DATABASE d SET (binding = …)` or `RESET (binding)`: run on d's own leader, as `protect::set` is (`database == here`).
 async fn binding_default(lake: &Lake, database: &str, binding: Option<Binding>) -> Result<Value> {
