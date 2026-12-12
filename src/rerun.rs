@@ -1292,6 +1292,11 @@ struct Timings {
     /// whole sets (`weighed`).
     unweighed: u32,
     backoff: u32,
+    /// The last weighing that read: its time and the rows it read (`Change::to_weigh`), so its cost a row (`costly`); and
+    /// this run's where it sent the run whole, till `timing` takes it out of that whole run's time (that run's own work is
+    /// what a weighing is held to).
+    weighing: Option<(Duration, u64)>,
+    this_run: Option<Duration>,
 }
 
 impl Timings {
@@ -1304,10 +1309,41 @@ impl Timings {
     }
 
     /// Notes how a weighing ended: whole, the next 1, 2, 4 … up to `AGAIN` runs skip it, each such weighing in a row doubling
-    /// it (its planning and reads are lost each time: P8); from its keys, none do.
-    fn weighed(&mut self, whole: bool) {
+    /// it (its planning and reads are lost each time: P8); from its keys, none do. `read`: the time and rows of the read
+    /// that weighed it, where it read.
+    fn weighed(&mut self, whole: bool, read: Option<(Duration, u64)>) {
         self.backoff = if whole { (self.backoff * 2).clamp(1, AGAIN) } else { 0 };
         self.unweighed = self.backoff;
+        if read.is_some() {
+            (self.weighing, self.this_run) = (read, read.filter(|_| whole).map(|(took, _)| took));
+        }
+    }
+
+    /// Notes what a run took (`timing`): from its keys, or whole (its weighing that sent it whole taken out), counted once a
+    /// run from its keys was noted; at `AGAIN` of those that run is let go.
+    fn ran(&mut self, work: &Work, took: Duration) {
+        match work {
+            Work::Keys(_) => (self.keys, self.since, self.this_run) = (Some(took), 0, None),
+            Work::Every => {
+                self.whole = Some(took.saturating_sub(self.this_run.take().unwrap_or_default()));
+                self.since += self.keys.is_some() as u32;
+                if self.since >= AGAIN {
+                    (self.keys, self.since) = (None, 0);
+                }
+            }
+            Work::Span(..) | Work::Top(..) => {}
+        }
+    }
+
+    /// Why a weighing of `rows` isn't read: at the last one's cost a row it would take more than half the last whole run's
+    /// time, or, after one that ran whole (`backoff`), more than a fifth (P8: dims' weighings read at 13 times a whole run's
+    /// cost a row, so a fifth of its rows took 3.75 times its run; order's ran whole at 1.55 times), and at least `WEIGHED`.
+    /// With none here, read.
+    fn costly(&self, rows: u64) -> Option<String> {
+        let ((took, read), whole) = (self.weighing?, self.whole?);
+        let would = Duration::try_from_secs_f64(took.as_secs_f64() * rows as f64 / read.max(1) as f64).unwrap_or(Duration::MAX);
+        let (part, said) = if self.backoff > 0 { (5, "a fifth of") } else { (2, "half") };
+        (would > (whole / part).max(WEIGHED)).then(|| format!("its last weighing read {read} rows in {} ms: this one's {rows} would take about {} ms, more than {said} its last whole run's {} ms: run whole", took.as_millis(), would.as_millis(), whole.as_millis()))
     }
 }
 
@@ -1321,6 +1357,10 @@ fn timings<T>(lake: &Lake, view: &str, r: &Rerun, f: impl FnOnce(&mut Timings) -
     }
     Some(f(t))
 }
+
+/// The least time `Timings::costly` holds a weighing to: one that would take less is read (a small view's weighings and
+/// runs, milliseconds either way, never turn on the clock).
+const WEIGHED: Duration = Duration::from_millis(10);
 
 /// Whole runs after which a view `slower` sent whole takes its keys again (Q10).
 const AGAIN: u32 = 8;
@@ -1336,17 +1376,7 @@ pub(crate) fn timing(lake: &Lake, view: &str, r: &Rerun, work: &Work, took: Dura
     if r.full.is_some() || r.joins.is_empty() {
         return;
     }
-    timings(lake, view, r, |t| match work {
-        Work::Keys(_) => (t.keys, t.since) = (Some(took), 0),
-        Work::Every => {
-            t.whole = Some(took);
-            t.since += t.keys.is_some() as u32;
-            if t.since >= AGAIN {
-                (t.keys, t.since) = (None, 0);
-            }
-        }
-        Work::Span(..) | Work::Top(..) => {}
-    });
+    timings(lake, view, r, |t| t.ran(work, took));
 }
 
 /// Why a GROUP BY over joins kept by key runs whole though its pick would read its change (`to_run`, F5 item 4b, Q10):
@@ -2014,13 +2044,17 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
     // weighing sends it whole, P8; a pick of whole here holds the next weighings off too, as their planning and records
     // cost each tick what main's whole tick doesn't)
     let (pick, why) = match crate::rules_of_change::pick(&first) {
-        (Pick::Change, _) => crate::rules_of_change::weighable(&first),
+        (Pick::Change, _) => match timings(lake, view, r, |t| t.costly(first.to_weigh())).flatten() {
+            Some(why) => (Pick::Whole, why),
+            None => crate::rules_of_change::weighable(&first),
+        },
         whole => whole,
     };
     if pick == Pick::Whole {
-        timings(lake, view, r, |t| t.weighed(true));
+        timings(lake, view, r, |t| t.weighed(true, None));
         return Ok((Work::Every, why));
     }
+    let read = Instant::now();
     let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
         return Ok(every("a table it reads could not be read as of its last run (it moved meanwhile)"));
     };
@@ -2028,7 +2062,7 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
     let of_leaf: Vec<Vec<RecordBatch>> = names.iter().map(|n| steps.order.iter().position(|t| t == n).map_or_else(Vec::new, |i| moved[i].clone())).collect();
     let (others, at_keys) = joined_reads(lake, &c, &names, &counts, &of_leaf).await?;
     let (pick, why) = crate::rules_of_change::pick(&Change { others: keyed.saturating_add(others), at_keys, ..first });
-    timings(lake, view, r, |t| t.weighed(pick == Pick::Whole));
+    timings(lake, view, r, |t| t.weighed(pick == Pick::Whole, Some((read.elapsed(), first.to_weigh()))));
     if pick == Pick::Whole {
         return Ok((Work::Every, why));
     }
@@ -4511,12 +4545,40 @@ mod tests {
         let skipped = |t: &mut Timings| std::iter::from_fn(|| Some(t.skips())).take_while(|s| *s).count();
         assert_eq!(skipped(&mut t), 0, "none noted");
         for want in [1, 2, 4, 8, 8] {
-            t.weighed(true);
+            t.weighed(true, None);
             assert_eq!(skipped(&mut t), want);
         }
-        t.weighed(false);
+        t.weighed(false, None);
         assert_eq!(skipped(&mut t), 0, "from its keys: none skipped");
-        t.weighed(true);
+        t.weighed(true, None);
         assert_eq!(skipped(&mut t), 1, "and the next starts over");
+    }
+
+    /// J8 piece 2 (P8, dims, order): a weighing is read only where, at the last one's cost a row, it takes at most half the
+    /// last whole run's time (which doesn't count the weighing that sent it whole), a fifth after one that ran whole.
+    #[test]
+    fn a_weighing_dearer_than_a_fifth_of_a_whole_run_is_not_read() {
+        let ms = Duration::from_millis;
+        let mut t = Timings::default();
+        assert_eq!(t.costly(1_000_000), None, "no weighing noted: read");
+        t.ran(&Work::Every, ms(36));
+        t.weighed(true, Some((ms(99), 340_000)));
+        t.ran(&Work::Every, ms(135));
+        assert_eq!(t.whole, Some(ms(36)), "the whole run's time, its weighing taken out");
+        let why = t.costly(340_000).expect("99 ms against a fifth of 36");
+        assert!(why.contains("read 340000 rows in 99 ms: this one's 340000 would take about 99 ms, more than a fifth of its last whole run's 36 ms"), "{why}");
+        assert_eq!(t.costly(20_000), None, "20,000 rows: about 6 ms, within 7");
+        t.weighed(false, Some((ms(5), 20_000)));
+        assert_eq!(t.costly(60_000), None, "after one from its keys: 15 ms, within half of 36");
+        let why = t.costly(200_000).expect("50 ms against half of 36");
+        assert!(why.ends_with("this one's 200000 would take about 50 ms, more than half its last whole run's 36 ms: run whole"), "{why}");
+        let mut small = Timings::default();
+        small.ran(&Work::Every, ms(10));
+        small.weighed(true, Some((ms(8), 1_000)));
+        small.ran(&Work::Every, ms(18));
+        assert_eq!((small.whole, small.costly(1_000)), (Some(ms(10)), None), "8 ms: under `WEIGHED`, read");
+        small.weighed(false, Some((ms(3), 1_000)));
+        small.ran(&Work::Every, ms(12));
+        assert_eq!(small.whole, Some(ms(12)), "a weighing that ran from its keys isn't taken out of a whole run after it");
     }
 }

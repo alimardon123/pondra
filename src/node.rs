@@ -8177,8 +8177,9 @@ mod tests {
             }
             run("INSERT INTO o VALUES (15, 4, 7)").await;
             let (kind, why) = way_of(&lake, "jv").await;
-            // (from its steps' keys, or whole where its pick counts more read so (P6): either way its steps read c2 now)
-            assert!(kind == "keys" || why.contains("most of what it reads"), "jv after the rename: {kind} ({why})");
+            // (from its steps' keys, or whole where its pick counts more read so (P6), or its weighing would cost more than the
+            // run it could save (P8): either way its steps read c2 now)
+            assert!(kind == "keys" || ["most of what it reads", "its last weighing"].iter().any(|w| why.contains(w)), "jv after the rename: {kind} ({why})");
             let touched = crate::rerun::touched_joined(&lake, &view("jv").await, done_of(&lake, "jv").await, lake.visible(), &node.scope).await.unwrap().expect("a step the join rule takes");
             assert_eq!(moved_text(&touched, &["__k0", "__k1"]), ["b,7"], "jv's step read c2's row for c4");
             for (name, cols, by) in VIEWS {
