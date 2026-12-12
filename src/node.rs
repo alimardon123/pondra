@@ -11911,8 +11911,9 @@ mod tests {
         listed.iter().map(|o| o.location.to_string()).collect()
     }
 
-    /// A kept table's folder is never swept as an orphan, its objects a day old and unlisted by any entry of ours: the
-    /// folder of a table gone (`gone`) is, which shows the sweep ran.
+    /// A kept table's folder is never swept as ours (its objects a day old and unlisted by any entry of ours), nor by its own upkeep while its
+    /// metadata can't be read (I9g-2: this one's pointer names no object; the failure is counted): the folder of a table gone (`gone`) is,
+    /// which shows the sweep ran.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kept_tables_folder_survives_the_orphan_sweep() {
         crate::auth::as_node(async {
@@ -11924,7 +11925,9 @@ mod tests {
             }
             app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
             crate::tier::expire(&app.lake, 0).await.unwrap();
+            crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await; // (the compaction step's next start: its upkeep fails reading its metadata)
             assert_eq!(under(&app, &folder).await, [mine.clone()], "the kept folder's object survives the sweep");
+            assert!(app.lake.node.metrics.failures().iter().any(|(k, n)| *k == "tiering" && *n == 1), "the failed upkeep is counted: {:?}", app.lake.node.metrics.failures());
             assert!(under(&app, "data/nobody").await.is_empty(), "a folder no table holds is swept: the sweep ran");
             marks.abort();
             Ok::<(), anyhow::Error>(())
@@ -13153,6 +13156,63 @@ mod tests {
             run_sql(&app, &node, "UNDROP TABLE gone").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM gone").await.unwrap(), "2");
             assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM gone AT (VERSION => {g1})")).await.unwrap(), "1");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An object of `p`'s path, written with the lake's own store (`x`): a lost race's, a killed writer's, an upkeep's left.
+    async fn put_x(app: &crate::app::App, p: &str) {
+        object_store::ObjectStoreExt::put(&app.lake.store, &object_store::path::Path::from(p), bytes::Bytes::from_static(b"x").into()).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_orphans_go_once_a_day_old_and_nothing_its_snapshots_name_goes() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (2)").await.unwrap();
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            let s1 = own_metadata(&app, "ice").await.1["snapshots"][0]["snapshot-id"].as_i64().unwrap();
+            run_sql(&app, &node, "CREATE TABLE ice2 (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice2 VALUES (1)").await.unwrap();
+            let lost = vec![format!("{folder}/metadata/99999-lost.metadata.json"), format!("{folder}/metadata/lost-m0.avro"), format!("{folder}/data/pondra-lost.parquet")];
+            for p in lost.iter().cloned().chain(["data/ice2/data/pondra-lost.parquet".to_string()]) {
+                put_x(&app, &p).await;
+            }
+            let all = under(&app, &folder).await;
+            let sibling = under(&app, "data/ice2").await;
+            let chain: Vec<String> = all.iter().filter(|p| !lost.contains(*p)).cloned().collect();
+            // (young: a day's grace)
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
+            assert_eq!(under(&app, &folder).await, all, "guard: a day's grace");
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            // (a pinned moment newer than them)
+            let now = crate::log::now_ms();
+            crate::tier::own_upkeep(&app.lake, "ice", now, 0, Some((now, now)), true, &app.lock).await.unwrap();
+            assert_eq!(under(&app, &folder).await, all, "nothing older than the pinned moment goes");
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
+            assert_eq!(under(&app, &folder).await, chain, "the lost objects go, what the chain names stays");
+            assert_eq!(under(&app, "data/ice2").await, sibling, "a path segment, never a sibling's folder");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (VERSION => {s1})")).await.unwrap(), "1", "nothing a kept snapshot names went");
+            // (the round's turn: a new lost object, the hourly sweep queues the live own tables, and each one's folder is due)
+            put_x(&app, &format!("{folder}/data/pondra-lost2.parquet")).await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await;
+            assert_eq!(under(&app, &folder).await, chain, "the round's turn sweeps its folder");
+            assert!(!under(&app, "data/ice2").await.iter().any(|p| p.ends_with("pondra-lost.parquet")), "its sibling's folder is swept by its own upkeep");
+            // (once a day: this folder was looked at already today)
+            put_x(&app, &format!("{folder}/data/pondra-lost3.parquet")).await;
+            crate::tier::queue_upkeeps(&app.lake, vec![("ice".to_string(), folder["data/".len()..].to_string())]).unwrap();
+            crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await;
+            assert!(under(&app, &folder).await.contains(&format!("{folder}/data/pondra-lost3.parquet")), "a folder looked at today is not again");
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())

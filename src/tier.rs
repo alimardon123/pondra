@@ -1588,7 +1588,7 @@ pub(crate) fn queue_upkeeps(lake: &Lake, tables: Vec<(String, String)>) -> Resul
 /// (I9g) The own tables the last hourly turn queued (`queue_upkeeps`), each kept up as of now (`own_upkeep`), from the compaction step
 /// before it takes the lake's lock (`App::compact_step`), so their reads of lists and manifests stall no writer: each takes `lock` only
 /// for its move. `grace_ms`: the lake's (`App::retain_ms`). One whose upkeep fails is named and counted (`background_failures_total`,
-/// `job="tiering"`, as the round it runs in), and the others go on.
+/// `job="tiering"`, as the round it runs in), and the others go on. Its folder's orphans once a day (`own_orphans`, I9g-2).
 pub async fn own_upkeeps(lake: &Lake, lock: &crate::lake_lock::LakeLock, grace_ms: u64) {
     let Ok(rounds) = lake.state::<Rounds>() else { return };
     let tables = std::mem::take(&mut *rounds.upkeep.lock().unwrap());
@@ -1603,10 +1603,21 @@ pub async fn own_upkeeps(lake: &Lake, lock: &crate::lake_lock::LakeLock, grace_m
             return;
         }
     };
-    for (name, _) in tables {
-        if let Err(e) = own_upkeep(lake, &name, now, grace_ms, held, false, lock).await {
-            eprintln!("upkeep of {name}: {e:#}");
-            lake.node.metrics.job_failed("tiering");
+    const DAY: u64 = 24 * 3_600_000;
+    for (name, folder) in tables {
+        // (its folder's orphans once a day, as the sweep looks at each of its parts)
+        let part = object_store::path::Path::from(format!("data/{folder}")).to_string();
+        let last = rounds.swept.lock().unwrap().1.get(&part).copied().unwrap_or(0);
+        let orphans = now.saturating_sub(last) >= DAY;
+        match own_upkeep(lake, &name, now, grace_ms, held, orphans, lock).await {
+            Ok(()) if orphans => {
+                rounds.swept.lock().unwrap().1.insert(part, now);
+            }
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("upkeep of {name}: {e:#}");
+                lake.node.metrics.job_failed("tiering");
+            }
         }
     }
 }
@@ -1614,11 +1625,14 @@ pub async fn own_upkeeps(lake: &Lake, lock: &crate::lake_lock::LakeLock, grace_m
 /// (I9g) An own table's upkeep as of `now`, as an INSERT into it is written: its format's work outside the lake's lock (`own_read`),
 /// then its move under `lock` (`own_point`). A move another write beat (an INSERT landed while it read) is read and written again, three
 /// times at most this turn, else the next hourly turn goes again; a file it wrote and didn't point at is left for the orphan pass.
-/// `held`: `pins::held`'s. `orphans`: its format says too what its kept chain names (I9g-2).
+/// `held`: `pins::held`'s. `orphans`: its format says too what its kept chain names, and its folder's orphans go (`own_orphans`, I9g-2).
 pub(crate) async fn own_upkeep(lake: &Lake, name: &str, now: u64, grace_ms: u64, held: Option<(u64, u64)>, orphans: bool, lock: &crate::lake_lock::LakeLock) -> Result<()> {
     for _ in 0..3 {
         let Some((from, up)) = own_read(lake, name, now, grace_ms, held, orphans).await? else { return Ok(()) };
         if own_point(lake, lock, name, &from, &up).await? {
+            if orphans {
+                own_orphans(lake, name, &up.named, held).await?; // (I9g-2: after its move, outside the lock)
+            }
             return Ok(());
         }
     }
@@ -1667,6 +1681,35 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
     entry.garbage.extend(up.gone.iter().map(|p| (p.clone(), at)));
     lake.cat.commit(vec![(key, json(&entry))], &[]).await?;
     Ok(true)
+}
+
+/// (I9g-2) The objects in an own table's folder (`data/{folder}`, a path segment: never a sibling's) that neither its kept chain names
+/// (`named`, its format's upkeep's) nor its entry's garbage holds (let go of, deleted once past the grace: `own_point`), a day old by the
+/// bucket's clock (as `collect_orphans` judges them: a bulk INSERT writes its files long before it commits them) and written after the
+/// newest pinned moment (a reader may read one nothing names): what a lost race, a killed writer or an upkeep beaten to its move left
+/// (I9d). Outside the lake's lock: a write landing meanwhile names only objects younger than that, or ones `named` has. A chain that
+/// names nothing sweeps nothing.
+async fn own_orphans(lake: &Lake, name: &str, named: &std::collections::HashSet<String>, held: Option<(u64, u64)>) -> Result<()> {
+    use futures::TryStreamExt;
+    use object_store::path::Path;
+    const DAY: i64 = 24 * 3_600_000;
+    let Some(entry) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(()) };
+    if named.is_empty() {
+        return Ok(());
+    }
+    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
+    let pinned = held.map_or(0, |p| p.1) as i64;
+    // (as the store lists a path)
+    let named: std::collections::HashSet<String> = named.iter().chain(entry.garbage.iter().map(|(p, _)| p)).map(|p| Path::from(p.as_str()).to_string()).collect();
+    let folder = format!("data/{}", entry.folder(name));
+    let objects: Vec<object_store::ObjectMeta> = lake.store.list(Some(&Path::from(folder))).try_collect().await?;
+    for o in objects {
+        let at = o.last_modified.timestamp_millis();
+        if bucket_now - at > DAY && at > pinned && !named.contains(o.location.as_ref()) {
+            let _ = object_store::ObjectStoreExt::delete(&lake.store, &o.location).await; // (by the listed path itself)
+        }
+    }
+    Ok(())
 }
 
 /// The position-delete files the table's files name: a replaced file's stay while another names
