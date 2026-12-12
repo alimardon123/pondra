@@ -33,17 +33,19 @@ uuid.workspace = true
 axum = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, optional = true }
-aws-lc-rs = { workspace = true, optional = true } # (secrets sealed with AES-256-GCM: already built for object_store's TLS)
-sysinfo = { workspace = true, optional = true } # (RAM and resident memory where there is no /proc: Windows, macOS; already built for SlateDB)
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # (asof.rs's OnceCell and clock.rs's `Instant` in every build; `server` adds the rest: "tokio/full". `test-util` lets a test
 # pause time, which the core's clock follows (`clock.rs`): in every build, so a node and its tests share one tokio and one
 # build of what depends on it.)
 tokio.workspace = true
+# (what a page can't build, though the lake names it: its seal and hashes are crypto.rs's page bodies, and it has no gRPC,
+# TLS sockets or memory reading, as in the root's table of the same target)
 object_store = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true } # (secrets sealed with AES-256-GCM: already built for object_store's TLS)
+tonic = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+sysinfo = { workspace = true, optional = true } # (RAM and resident memory where there is no /proc: Windows, macOS; already built for SlateDB)
 
 # (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`)
 [target.'cfg(target_arch = "wasm32")'.dependencies]
