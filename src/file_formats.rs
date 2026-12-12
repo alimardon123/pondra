@@ -102,6 +102,8 @@ pub trait BlockIndex: Send + Sync {
     }
     /// Loads what `pages_holding` and `read_column_rows` read (Parquet: the page index), once. Without one: nothing to load.
     fn load_pages<'a>(&'a self, _file: &'a Stored) -> BoxFuture<'a, Result<()>> { Box::pin(async { Ok(()) }) }
+    /// Whether `load_pages` has nothing left to load (a lookup then needs no place to read from).
+    fn pages_loaded(&self) -> bool { true }
     /// The bytes its index holds in memory (`serve::Groups` charges them).
     fn bytes(&self) -> usize { 0 }
     /// Block `b`'s rows from place `from`, `n` of them (fewer at its end), every column: where the format can, only what

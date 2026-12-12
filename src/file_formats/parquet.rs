@@ -149,6 +149,8 @@ impl BlockIndex for Footer {
 
     fn load_pages<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<()>> { async move { self.paged(file).await.map(|_| ()) }.boxed() }
 
+    fn pages_loaded(&self) -> bool { self.1.get().is_some() }
+
     fn bytes(&self) -> usize { self.2.load(std::sync::atomic::Ordering::Relaxed) }
 }
 

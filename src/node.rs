@@ -1302,6 +1302,40 @@ mod tests {
         .await
     }
 
+    /// A key written as a whole-number constant is looked up as its value (`serve::folded`); one past an i64, or past its
+    /// column's type (`2147483647 + 1` for an INT key), is SQL's, and answers as SQL does with the key on the right (which
+    /// is never a lookup).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_constant_key_is_looked_up_and_one_its_type_cant_hold_is_sqls() {
+        use std::collections::HashMap;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ti (id INT PRIMARY KEY, v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ti VALUES (86415, 'a'), (-5, 'b'), (2147483647, 'max')").await.unwrap();
+            let looked = |sql: String| {
+                let (lake, scope) = (app.lake.clone(), node.scope.clone());
+                async move { crate::statement::lookup(&lake, &sql, &HashMap::new(), &scope).await.unwrap().is_some() }
+            };
+            for (key, want) in [("7 * 12345", "a"), ("-5", "b"), ("(2147483640 + 7) * 1", "max")] {
+                let sql = format!("SELECT v FROM ti WHERE id = {key}");
+                assert!(looked(sql.clone()).await, "{key}: a lookup");
+                assert_eq!(run_sql(&app, &node, &sql).await.unwrap(), want, "{key}");
+            }
+            for past in ["2147483647 + 1", "9223372036854775807 + 1", "-2147483647 - 2"] {
+                let (left, right) = (format!("SELECT v FROM ti WHERE id = {past}"), format!("SELECT v FROM ti WHERE {past} = id"));
+                assert!(!looked(left.clone()).await, "{past}: SQL's");
+                match (run_sql(&app, &node, &left).await, run_sql(&app, &node, &right).await) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{past}: as SQL answers it"),
+                    (Err(_), Err(_)) => {}
+                    (a, b) => panic!("{past}: {a:?} against SQL's {b:?}"),
+                }
+            }
+            marks.abort();
+        })
+        .await
+    }
+
     /// One name for each type (step 8, `type_names.rs`): `DESCRIBE`, `SHOW COLUMNS` and an answer's header name a table's
     /// column types by one name (`information_schema.columns` in Postgres's own words, D2b), Postgres's (`format_type`'s words, lower case), DuckDB's or
     /// pgvector's for a type Postgres lacks, however a CREATE spelled them; and each is a name `CAST` takes at the SQL door,

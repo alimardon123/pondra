@@ -780,7 +780,7 @@ async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[S
         if by_block.is_empty() {
             continue;
         }
-        let s = stored(lake, f)?; // (once for the file, and only when a block of it is looked at)
+        let s = Place::of(lake, f); // (where it is, made once for the file, and only when one of its reads needs it)
         for (g, mut js) in by_block {
             js.retain(|&j| out[j].is_none());
             if js.is_empty() {
@@ -811,8 +811,10 @@ async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[S
 /// a key or the pages are over a quarter of the block (an unsorted file): the caller reads the block's keys whole instead,
 /// which is cheaper then.
 #[allow(clippy::too_many_arguments)]
-async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, names: &[&str], keys: &[ArrayRef], firsts: &[ScalarValue], s: &Stored, js: &[usize], out: &mut [Option<Hit>]) -> Result<bool> {
-    index.load_pages(s).await?;
+async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, names: &[&str], keys: &[ArrayRef], firsts: &[ScalarValue], s: &Place<'_>, js: &[usize], out: &mut [Option<Hit>]) -> Result<bool> {
+    if !index.pages_loaded() {
+        index.load_pages(s.get()?).await?;
+    }
     let Some(rows) = index.rows(g) else { return Ok(false) };
     let mut holding = vec![];
     for &j in js {
@@ -833,7 +835,7 @@ async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize,
     }
     if !missing.is_empty() {
         // (one read for them all, cut into the pages in order)
-        let read = index.read_column_rows(s, g, names, &missing).await?;
+        let read = index.read_column_rows(s.get()?, g, names, &missing).await?;
         let mut at = 0;
         for &(first, n) in &missing {
             anyhow::ensure!(at + n <= read.num_rows(), "{}: block {g}'s pages read short", f.path);
@@ -856,12 +858,12 @@ async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize,
 
 /// Page `page` (`(first_row, rows)`) of big block `g`'s key columns, as kept (`Held::Keys`), or read by itself and kept again
 /// (given back since it was kept): its rows, and whether they are sorted by the key.
-async fn key_page(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, page: (usize, usize), names: &[&str], s: &Stored) -> Result<(RecordBatch, bool)> {
+async fn key_page(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, page: (usize, usize), names: &[&str], s: &Place<'_>) -> Result<(RecordBatch, bool)> {
     let id = Held::Keys(f.path.clone(), g, page.0);
     if let Some(Kept::Keys(rows, sorted)) = groups(lake).kept.lock().unwrap().get(&id) {
         return Ok((rows.clone(), *sorted));
     }
-    let read = index.read_column_rows(s, g, names, &[page]).await?;
+    let read = index.read_column_rows(s.get()?, g, names, &[page]).await?;
     keep_page(lake, id, &read, names[0])
 }
 
@@ -1001,15 +1003,15 @@ async fn index(lake: &Lake, f: &DataFile) -> Result<Arc<dyn BlockIndex>> {
 /// Block `g` of a file, decoded (through the SSD tier and read cache, like any query's reads, from `s`): whole when it is
 /// small (`WHOLE`), else its key columns `key` alone; whether it is sorted by the first (files are written sorted by key;
 /// older ones may not be); and whether it is whole.
-async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &[&str], s: &Stored) -> Result<(RecordBatch, bool, bool)> {
+async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &[&str], s: &Place<'_>) -> Result<(RecordBatch, bool, bool)> {
     let id = Held::Block(f.path.clone(), g);
     if let Some(Kept::Block(b, sorted, whole)) = groups(lake).kept.lock().unwrap().get(&id) {
         return Ok((b.clone(), *sorted, *whole));
     }
     let whole = kept_whole(index, g);
     let batch = match whole {
-        true => index.read(s, g).await?,
-        false => index.read_columns(s, g, key).await?,
+        true => index.read(s.get()?, g).await?,
+        false => index.read_columns(s.get()?, g, key).await?,
     };
     let sorted = sorted_by_first(&batch, key[0])?;
     let bytes = batch.get_array_memory_size();
@@ -1026,7 +1028,7 @@ const SLAB: u64 = 256 << 10;
 
 /// Block `g`'s row at place `i` of a file whose block is too big to keep whole (`block`): read by its place (from `s`) with the
 /// rows around it (`SLAB`'s bytes, a whole number of them a block, so a place has one slab), which are kept.
-async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: usize, s: &Stored) -> Result<RecordBatch> {
+async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: usize, s: &Place<'_>) -> Result<RecordBatch> {
     let n = index.rows(g).zip(index.decoded(g)).map_or(1, |(rows, bytes)| (SLAB * rows as u64 / bytes.max(1)).clamp(1, rows.max(1) as u64) as usize);
     let from = i - i % n;
     let id = Held::Rows(f.path.clone(), g, from);
@@ -1038,7 +1040,7 @@ async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: 
         Some(slab) => slab,
         None => {
             // (in buffers of its own: rows decoded from their pages hold theirs, a MB a column of P1's spans)
-            let slab = owned(&index.read_rows(s, g, from, n).await?)?;
+            let slab = owned(&index.read_rows(s.get()?, g, from, n).await?)?;
             let bytes = slab.get_array_memory_size();
             let left = groups(lake).kept.lock().unwrap().put(id, Kept::Rows(slab.clone()), bytes);
             drop(left); // (let go of outside the lock)
@@ -1053,6 +1055,26 @@ async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: 
 fn stored(lake: &Lake, f: &DataFile) -> Result<Stored> {
     let url = ListingTableUrl::parse(lake.full(&f.path))?;
     Ok(Stored { store: lake.object_store(&url)?, path: url.prefix().clone(), bytes: f.bytes })
+}
+
+/// A file's `stored` place, made on a lookup's first read of it: one that finds what it needs kept reads nothing and makes
+/// none (a URL parsed and its store found, a tenth of a cached lookup's instructions).
+struct Place<'a> {
+    lake: &'a Lake,
+    f: &'a DataFile,
+    at: std::sync::OnceLock<Stored>,
+}
+
+impl<'a> Place<'a> {
+    fn of(lake: &'a Lake, f: &'a DataFile) -> Self { Place { lake, f, at: std::sync::OnceLock::new() } }
+
+    fn get(&self) -> Result<&Stored> {
+        if let Some(s) = self.at.get() {
+            return Ok(s);
+        }
+        let s = stored(self.lake, self.f)?;
+        Ok(self.at.get_or_init(|| s))
+    }
 }
 
 #[cfg(test)]
