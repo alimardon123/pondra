@@ -384,7 +384,7 @@ versions, each a commit that changed its files, with its time. Each file keeps i
 least and greatest values and which of them hold a NULL. So each version has a row of its own (`column_name`
 null) and a row for each column. Older versions come from the monitors: every hour, the node that leads the
 lake keeps the newest version of each table changed since, the same rows, for `PONDRA_MONITOR_DAYS` (90), so
-a table written all day keeps one version an hour past its last 100.
+a table written all day keeps one version an hour past its last 100. A column keeps its history through a rename; one dropped and added again starts a new one.
 
 | Column | Meaning |
 |---|---|
@@ -418,7 +418,7 @@ nothing. Each row is one finding:
 | `freshness` | no write for two hours or more, where in nine of ten weeks (or days) before the table was written in the same stretch of time |
 | `out_of_range` | a number's or a moment's least or greatest value is past its range in the versions a day old and older by more than half that range (a week of them at least), so a key that grows doesn't count |
 | `nulls` | a column holds a NULL, where it held none in a week of versions before |
-| `schema` | a column was added or dropped in the last day, or since the last version the monitors kept |
+| `schema` | a column was added, dropped or renamed in the last day, or since the last version the monitors kept |
 
 | Column | Meaning |
 |---|---|
