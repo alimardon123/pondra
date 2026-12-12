@@ -13,7 +13,6 @@ clock -> wasm32  4
 codes -> wasm32  2
 console -> tls  1
 copy -> crypto  1
-copy -> kafka_client  1
 crypto -> wasm32  4
 cursors -> pg_types  2
 ddl -> apply  1
@@ -29,9 +28,7 @@ engine -> pg_json_make  1
 env -> wasm32  1
 ext -> catalogs  7
 ext -> crypto  8
-ext -> kafka_client  2
 ext -> read_delta  1
-ext -> sharing_client  2
 ext -> wasm32  6
 extension -> crypto  3
 extension -> wasm32  1
