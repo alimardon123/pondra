@@ -11724,7 +11724,7 @@ mod tests {
             }
             // (the EMIT FINAL view is written as SHOW CREATE writes it)
             let shown = run_sql(&app, &node, "SHOW CREATE MATERIALIZED VIEW pm").await.unwrap();
-            assert_eq!(now["materialized view pm"].sql, shown, "pm, as SHOW CREATE writes it");
+            assert_eq!(now["materialized view pm"].sql, shown.trim_end_matches(';'), "pm, as SHOW CREATE writes it (its statement, without the `;` SHOW CREATE ends it with)");
 
             // (the families of the listing come in the order `list` always had: the floor's, then what extensions add)
             let all = crate::objects::list(&app.lake, &crate::rights::Scope::everything()).await.unwrap();
