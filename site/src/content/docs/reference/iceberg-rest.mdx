@@ -329,11 +329,20 @@ node signs it with the lake's credentials once the caller may make it:
 - a file's size (`HEAD`), or a listing of the table's folder: the right to read or write it;
 - a file written (a `PUT`, or a multipart upload): `INSERT`, `UPDATE` or `DELETE` on it.
 
-The file must be the table's: in its folder, or for a read, one its version names. A whole `PUT` is
-signed with `If-None-Match: *`, so a write never replaces a file. The catalog never signs a delete
-(a table's files go when its upkeep finds no version naming them), a copy, or another of S3's
-requests (ACLs, tags, a bucket's settings), so a grant decides what an engine reads and writes, and
-a revoked one stops its next request. An engine needs nothing but the catalog's URI and its token.
+The file must be the table's: in its folder, or for a read, one its version names. A whole `PUT`
+and a multipart upload's end are signed with `If-None-Match: *`, so a write never replaces a file:
+an engine that may only `INSERT` can't rewrite rows already committed. The catalog never signs a
+delete (a table's files go when its upkeep finds no version naming them), a copy, or another of
+S3's requests (ACLs, tags, a bucket's settings). Of S3's own `x-amz-*` headers it signs only the
+ones about the request itself (the payload's hash and checksums, its length, the date), and S3
+refuses any it finds unsigned: an engine can't make a file public, lock it, move it to another
+storage class or encrypt it with its own key. The node adds the lake's own encryption
+(`AWS_SSE_KMS_KEY_ID`) to each file an engine writes. So a grant decides what an engine reads and
+writes, and a revoked one stops its next request. An engine needs nothing but the catalog's URI and
+its token.
+
+The node signs with the key its environment gives it (`AWS_*`), the one the lake's own store uses.
+A lake whose bucket a secret reaches answers no signing `config`.
 
 Iceberg signs S3's requests alone: a lake on GCS, Azure or a disk answers no signing `config`, and
 an engine reaches those files with its own credentials (for PyIceberg on GCS or Azure, the `gcs.*`

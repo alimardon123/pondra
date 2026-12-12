@@ -1181,7 +1181,8 @@ def remote_signed(s3p, s3):
     """Remote signing (the catalog review's C3): a lake in a bucket, whose node holds the bucket's key, and engines that
     hold none. PyIceberg reads and appends to a table through the catalog's signer, as its load answer says; a reader's
     token reads and its append is refused; a user with no SELECT on the table has its files' signing refused (403). The
-    node signs as botocore would with the bucket's key, a whole PUT never overwrites, and a delete, a copy, another
+    node signs as botocore would with the bucket's key, a whole PUT and a multipart upload's end never overwrite, an
+    engine's own S3 settings (an ACL, a lock, a class, an encryption) aren't signed, and a delete, a copy, another
     table's file and another bucket's are refused."""
     import datetime, urllib.request, pyarrow as pa, botocore.auth as ba
     from botocore.awsrequest import AWSRequest
@@ -1235,6 +1236,24 @@ def remote_signed(s3p, s3):
     refused = lambda f: _raises_text(f).startswith("403")
     checks["C3. a whole PUT never overwrites (If-None-Match), and a delete, a copy, a reader's PUT are refused"] = put["headers"].get("If-None-Match") == ["*"] \
         and refused(lambda: sign("w", "DELETE")) and refused(lambda: sign("w", "PUT", headers={"x-amz-copy-source": f"/{lake_at}/x"})) and refused(lambda: sign("r", "PUT"))
+    fresh = url.rsplit("/", 1)[0] + "/new.parquet"
+    checks["C3. of S3's own headers an engine sends its payload's alone: an ACL, a lock, a class, tags, its own encryption are refused"] = all(
+        refused(lambda h=h: sign("w", "PUT", fresh, headers=h)) and refused(lambda h=h: sign("w", "POST", fresh + "?uploads", headers=h)) for h in
+        [{"x-amz-acl": "public-read"}, {"x-amz-object-lock-mode": "COMPLIANCE"}, {"x-amz-storage-class": "GLACIER"}, {"x-amz-tagging": "a=b"},
+         {"x-amz-server-side-encryption": "AES256"}, {"x-amz-server-side-encryption-customer-algorithm": "AES256"}]) \
+        and "x-amz-checksum-crc32" in sign("w", "PUT", fresh, headers={"x-amz-checksum-crc32": "AAAAAA==", "x-amz-sdk-checksum-algorithm": "CRC32"})["headers"]
+
+    def send(method, u, body=b""):  # (a writer's request, signed by the node and sent to the bucket as the engine would)
+        got = sign("w", method, u, headers={"Content-Type": "application/octet-stream"})  # (not urllib's form type, which moto won't take)
+        return urllib.request.urlopen(urllib.request.Request(got["uri"], data=body if method in ("PUT", "POST") else None, method=method,
+                                                             headers={k: ", ".join(v) for k, v in got["headers"].items()}), timeout=10)
+    upload = urllib.parse.quote(re.search(rb"<UploadId>([^<]+)</UploadId>", send("POST", url + "?uploads").read()).group(1).decode(), safe="")
+    etag = send("PUT", f"{url}?partNumber=1&uploadId={upload}", b"x" * 10).headers["ETag"]
+    over = _raises_text(lambda: send("POST", f"{url}?uploadId={upload}", f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>".encode()))
+    aborted = send("DELETE", f"{url}?uploadId={upload}").status
+    kept = q("SELECT count(*) AS n, sum(id) AS s FROM sig") == [{"n": 4, "s": 10}] and sorted(writer.refresh().scan().to_arrow().column("id").to_pylist()) == [1, 2, 3, 4]
+    checks["C3. a multipart upload's end never overwrites either: a writer's over a committed file is refused by the bucket (412), its rows kept"] = \
+        "412" in over and aborted == 204 and kept
     unknown = lambda f: (lambda e: e.startswith("404") and "no table sig" in e)(_raises_text(f))
     checks["C3. a user without SELECT: the table's files aren't signed for it (no such table, as its load answers)"] = \
         unknown(lambda: sign(ann, "GET")) and unknown(lambda: sign(ann, "HEAD")) and unknown(lambda: call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest(ann)))

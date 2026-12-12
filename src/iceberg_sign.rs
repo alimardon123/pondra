@@ -4,8 +4,12 @@
 //! caller may make it of that table (a read: its whole rows, as a load asks; a write: INSERT, UPDATE or DELETE) and that
 //! it names the table's own objects, then signs it with the lake's credentials (AWS Signature Version 4). A grant decides
 //! which bytes an engine gets, and the keys never leave the node. Never signed: a delete of a file (a table's files go by
-//! its own upkeep), a copy (it reads another object), a listing, an overwrite (a whole PUT carries `If-None-Match: *`).
-//! A lake on a disk is read where it is, and Iceberg signs S3's requests alone, so other lakes answer no `config`.
+//! its own upkeep), a copy (it reads another object), a listing, an overwrite (a whole PUT and a multipart upload's end
+//! carry `If-None-Match: *`), or any of S3's own settings of an object (an ACL, a lock, a storage class, tags, an
+//! encryption): of S3's `x-amz-*` headers, which S3 refuses unsigned, an engine sends its payload's alone (`SENDS`), and
+//! the node names the lake's encryption itself. A lake on a disk is read where it is, Iceberg signs S3's requests alone,
+//! and the node signs with the key the lake's own store holds when it reads the environment's (`as_env`), so other
+//! lakes answer no `config`.
 //! (The HMAC is over base's SHA-256: `crypto.rs` is the platform's, which an extension doesn't reach.)
 use crate::store::Lake;
 use anyhow::{Context, Result};
@@ -52,7 +56,7 @@ fn bucket(name: &str) -> Result<Arc<Bucket>> {
 /// client's `s3.remote-signing-enabled`, PyIceberg's `s3.signer` (on its fsspec files: pyarrow's don't sign), the table's
 /// route (`s3.signer.endpoint`, under the catalog's URI), and where the bucket answers. Nothing for a lake not on S3.
 pub fn config(lake: &Lake, ns: &str, table: &str) -> Map<String, Value> {
-    let Some(b) = on_s3(lake).and_then(|(name, _)| bucket(name).ok()) else { return Map::new() };
+    let Some(b) = on_s3(lake).filter(|_| as_env(lake).is_some()).and_then(|(name, _)| bucket(name).ok()) else { return Map::new() };
     let part = |s: &str| percent_encoding::utf8_percent_encode(s, UNRESERVED).to_string();
     let mut out = Map::new();
     out.insert("s3.remote-signing-enabled".into(), json!("true"));
@@ -76,14 +80,32 @@ enum Asked {
     /// A HEAD of an object, or a listing of the table's folder (`list-type=2`): names and sizes, no rows. A writer asks
     /// them too, before it writes (is the file there already?).
     Look,
-    /// A whole PUT, or a multipart upload's start (`uploads`): an object made, which never overwrites one.
+    /// A whole PUT, or a multipart upload's start (`uploads`): an object made, encrypted as the lake's are.
     Make { whole: bool },
-    /// A multipart upload's part, end or abort.
+    /// A multipart upload's part or abort.
     Upload,
+    /// A multipart upload's end, which makes its object.
+    Done,
+}
+
+/// Of S3's own headers (`x-amz-*`), the ones an engine sends: its payload's hash, checksums and length, the request's
+/// date and session. Any other would set what outlives the grant that wrote the file (who reads it, how long it stays,
+/// whether the lake can read it), so it isn't signed, and S3 refuses one unsigned.
+const SENDS: [&str; 6] = ["x-amz-content-sha256", "x-amz-date", "x-amz-security-token", "x-amz-trailer", "x-amz-decoded-content-length", "x-amz-sdk-checksum-algorithm"];
+
+/// How the lake's own store reaches its bucket, if with the key the environment gives it (`hosted::bucket`, which this
+/// module signs with too): not when a secret's settings name the lake (`reaches`), a key the node holds elsewhere.
+/// Some(true): nothing here may write it.
+fn as_env(lake: &Lake) -> Option<bool> {
+    match lake.node.reaches.of(&lake.url) {
+        Some(r) if r.params.is_some() => None,
+        r => Some(r.is_some_and(|r| r.read_only)),
+    }
 }
 
 /// What a request does, if the catalog signs such requests: an object's reads and writes and a listing of a folder
-/// (`Asked`), never a delete of an object, a copy or another of S3's sub-resources (an ACL, tags, a lifecycle).
+/// (`Asked`), never a delete of an object, a copy, another of S3's sub-resources (an ACL, tags, a lifecycle) or a
+/// header of S3's that sets one (`SENDS`).
 fn asked(method: &str, query: &[(String, String)], headers: &[(String, Vec<String>)], bucket: bool) -> Result<Asked> {
     let refuse = |why: String| crate::codes::coded("42501", format!("permission denied: the catalog doesn't sign {why}"));
     let takes: &[&str] = match bucket {
@@ -96,6 +118,10 @@ fn asked(method: &str, query: &[(String, String)], headers: &[(String, Vec<Strin
     if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-amz-copy-source")) {
         return Err(refuse("a copy (it reads another object)".into()));
     }
+    let sends = |n: &str| n.starts_with("x-amz-checksum-") || SENDS.contains(&n) || !n.starts_with("x-amz-");
+    if let Some((n, _)) = headers.iter().find(|(n, _)| !sends(&n.to_ascii_lowercase())) {
+        return Err(refuse(format!("{n}: of S3's own headers an engine sends its payload's (a hash, a checksum, a length) and the date alone")));
+    }
     let has = |k: &str| query.iter().any(|(n, _)| n == k);
     Ok(match (method, bucket, has("uploads"), has("uploadId"), has("partNumber")) {
         ("GET", true, ..) if query.iter().any(|(n, v)| n == "list-type" && v == "2") && has("prefix") => Asked::Look,
@@ -103,7 +129,8 @@ fn asked(method: &str, query: &[(String, String)], headers: &[(String, Vec<Strin
         ("HEAD", false, false, false, _) => Asked::Look,
         ("PUT", false, false, false, false) => Asked::Make { whole: true },
         ("POST", false, true, false, false) => Asked::Make { whole: false },
-        ("PUT", false, false, true, true) | ("POST", false, false, true, false) | ("DELETE", false, false, true, false) => Asked::Upload,
+        ("PUT", false, false, true, true) | ("DELETE", false, false, true, false) => Asked::Upload,
+        ("POST", false, false, true, false) => Asked::Done,
         ("DELETE", false, ..) => return Err(refuse("a file's delete: a table's files go when its upkeep finds no version naming them".into())),
         _ => return Err(refuse(format!("this {method} of {}", if bucket { "the bucket" } else { "an object" }))),
     })
@@ -113,9 +140,12 @@ fn asked(method: &str, query: &[(String, String)], headers: &[(String, Vec<Strin
 /// signed: its URI, and its headers with the signature's (Iceberg's S3SignResponse). Refused (42501) unless the object
 /// is the table's (in its folder; for a read, a file its version names too) and the caller may: read the table's rows
 /// for its bytes, read or write it for a HEAD or its folder's listing, write it (INSERT, UPDATE or DELETE) for an upload.
-/// A whole PUT is signed with `If-None-Match: *`, and the lake's encryption (`AWS_SSE_KMS_KEY_ID`) where it has one.
+/// A whole PUT and a multipart upload's end are signed with `If-None-Match: *` (S3 checks it on both: an INSERT never
+/// rewrites a committed file's rows), an upload's start and a whole PUT with the lake's encryption
+/// (`AWS_SSE_KMS_KEY_ID`) where it has one.
 pub async fn sign(lake: &Lake, table: &str, asked_for: &Value) -> Result<Value> {
     let (name, prefix) = on_s3(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} isn't in a bucket: an engine reads its files where they are (Iceberg signs S3's requests)", lake.url)))?;
+    let read_only = as_env(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} is reached with a secret's key: the catalog signs with the one the environment gives the node alone", lake.url)))?;
     let b = bucket(name)?;
     let said = |what: String| crate::codes::coded("22023", what);
     let method = asked_for["method"].as_str().ok_or_else(|| said("a request to sign names its method".into()))?.to_ascii_uppercase();
@@ -156,17 +186,20 @@ pub async fn sign(lake: &Lake, table: &str, asked_for: &Value) -> Result<Value> 
             }
         }
         Asked::Read => return Err(reads.unwrap_err()),
-        Asked::Look | Asked::Make { .. } | Asked::Upload => {
+        Asked::Look | Asked::Make { .. } | Asked::Upload | Asked::Done => {
             writes()?;
+            if read_only && what != Asked::Look {
+                return Err(crate::codes::coded("25006", format!("{} is read-only here: the catalog signs no write to it", lake.url)));
+            }
             if !inside {
                 return Err(not_its());
             }
         }
     }
-    if let Asked::Make { whole } = what {
-        if whole {
-            put(&mut headers, "If-None-Match", "*".into());
-        }
+    if matches!(what, Asked::Make { whole: true } | Asked::Done) {
+        put(&mut headers, "If-None-Match", "*".into());
+    }
+    if let Asked::Make { .. } = what {
         if let Some(k) = crate::store::sse_kms_from_env() {
             put(&mut headers, "x-amz-server-side-encryption", "aws:kms".into());
             put(&mut headers, "x-amz-server-side-encryption-aws-kms-key-id", k);
@@ -336,11 +369,21 @@ mod tests {
         assert_eq!(asked("POST", &q("uploads"), &none, false).unwrap(), Asked::Make { whole: false });
         assert_eq!(asked("PUT", &q("partNumber=1&uploadId=u"), &none, false).unwrap(), Asked::Upload);
         assert_eq!(asked("DELETE", &q("uploadId=u"), &none, false).unwrap(), Asked::Upload);
+        assert_eq!(asked("POST", &q("uploadId=u"), &none, false).unwrap(), Asked::Done);
         for (m, s, bucket) in [("DELETE", "", false), ("GET", "acl", false), ("PUT", "tagging", false), ("POST", "delete", true), ("GET", "uploadId=u", false),
             ("GET", "list-type=2", true), ("GET", "", true), ("PUT", "", true), ("GET", "list-type=2&prefix=p", false)] {
             assert!(asked(m, &q(s), &none, bucket).is_err(), "{m} ?{s} {bucket}");
         }
         assert!(asked("PUT", &q(""), &[("x-amz-copy-source".to_string(), vec!["/b/other".to_string()])], false).is_err());
+        // (of S3's own headers, an engine's payload's and the date pass; any setting of the object is refused)
+        let h = |n: &str| vec![(n.to_string(), vec!["v".to_string()])];
+        for n in ["x-amz-content-sha256", "X-Amz-Date", "x-amz-trailer", "x-amz-decoded-content-length", "x-amz-sdk-checksum-algorithm", "x-amz-checksum-crc32", "x-amz-checksum-mode", "Content-Type", "User-Agent"] {
+            assert!(asked("PUT", &q(""), &h(n), false).is_ok(), "{n}");
+        }
+        for n in ["x-amz-acl", "x-amz-grant-read", "x-amz-object-lock-mode", "x-amz-object-lock-legal-hold", "x-amz-storage-class", "X-Amz-Server-Side-Encryption",
+            "x-amz-server-side-encryption-aws-kms-key-id", "x-amz-server-side-encryption-customer-key", "x-amz-tagging", "x-amz-website-redirect-location", "x-amz-meta-a"] {
+            assert!(asked("PUT", &q(""), &h(n), false).is_err() && asked("POST", &q("uploads"), &h(n), false).is_err(), "{n}");
+        }
         // (a named endpoint: a bucket in the host, `b.127.0.0.1`, is no host the URL standard takes)
         let b = Bucket { s3: object_store::aws::AmazonS3Builder::new().with_bucket_name("b").with_region("auto").build().unwrap(), region: "auto".into(), endpoint: Some(url::Url::parse("http://store.test:9000").unwrap()), vhost: false };
         let k = |u: &str| key(&b, "b", &url::Url::parse(u).unwrap());
