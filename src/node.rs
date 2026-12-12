@@ -924,6 +924,22 @@ mod tests {
         (app, marks)
     }
 
+    /// A table made here, then turned by hand into one whose versions Iceberg keeps (I9: what `CREATE TABLE … USING iceberg`
+    /// will make): its entry points at a metadata file in its folder, with no files of its own and `publish` as given. The
+    /// folder (`data/{folder}`) is returned, for objects a test puts there.
+    async fn kept_by_iceberg(app: &crate::app::App, name: &str, publish: &[&str]) -> String {
+        let node = crate::auth::Principal::node();
+        run_sql(app, &node, &format!("CREATE TABLE {name} (id BIGINT)")).await.unwrap();
+        let key = crate::store::table_key(name);
+        let mut m = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().expect("its entry");
+        let folder = format!("data/{}", m.folder(name));
+        m.ext = Some(crate::table_record::Spec { format: "iceberg".into(), urls: vec![format!("{folder}/metadata/00001-x.metadata.json")], options: Default::default() });
+        m.files.clear();
+        m.publish = publish.iter().map(|p| p.to_string()).collect();
+        app.lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.unwrap();
+        folder
+    }
+
     /// J6: a job's input is read from the commits that wrote it, each row once over two runs: what the first two commits
     /// added; then an UPDATE's new version and the old one it replaced, and a DELETE's row. None of the other rows the
     /// table's tiered file holds is read beside them, and the rows a streaming task takes have no system columns.
