@@ -20551,11 +20551,14 @@ def begin():
             c.execute(f"INSERT INTO {t('w')} VALUES (1)")
             noted = any("before this write" in m for m in notes)
             c.execute("ROLLBACK")
-            r["written"] = (noted, rows(o, t("w")))
+            # (the hidden tk and w go a moment after their answers: the lake's count waits for rolled's n0 and the three kept
+            # (s, pt and the other session's tk), so the follower's `made` and T9 count from a lake without them. The follower
+            # once read its n0 while the leader's w was still counted; w's drop and its own hidden table left it n0: 0, not 1)
+            r["written"] = (noted, rows(o, t("w")), settled(n0 + 3))
         t10[door] = r
     info["t10"] = t10
     want10 = {"made": (([], "42P01", 1), [], [(1, "a")], True), "rolled": ("42P01", "42P01", True, "42P01"), "again": ([(1, 5)], None),
-              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (False, "42P01")}
+              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (False, "42P01", True)}
     checks["A CREATE TABLE with a key, an identity, a CHECK or partitions in a transaction is its own until COMMIT (T10, leader and follower): others read no table until COMMIT, then the table, its identity numbering from 1; ROLLBACK leaves neither the table nor its sequence; no notice; another session's CREATE of its name meanwhile refuses the COMMIT (42P07)"] = \
         all(t10[d] == want10 for d in ("leader", "follower"))
     # (step 10, T9) A write to a table the transaction's CREATE TABLE made under a hidden name is kept under the name, as any

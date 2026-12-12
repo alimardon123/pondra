@@ -4346,6 +4346,38 @@ mod tests {
         .unwrap();
     }
 
+    /// A table's first read reads its own segments of the log, not every one since its mark (step 5, piece 10): t0 written
+    /// once, then 1,000 commits to nine other tables, and its first SELECT reads under 20 catalog records. Its row, one
+    /// written after that read, and another table's rows, written before and after its own mark, are all read.
+    #[test]
+    fn a_tables_first_read_reads_its_own_segments() {
+        let rt = crate::spawns::runtime().build().unwrap();
+        rt.block_on(rt.spawn(crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, counts) = (crate::auth::Principal::node(), app.lake.node.metrics.clone());
+            for i in 0..10 {
+                run_sql(&app, &node, &format!("CREATE TABLE t{i} (x BIGINT)")).await.unwrap();
+            }
+            run_sql(&app, &node, "INSERT INTO t0 VALUES (1)").await.unwrap();
+            for i in 0..1000 {
+                run_sql(&app, &node, &format!("INSERT INTO t{} VALUES ({i})", 1 + i % 9)).await.unwrap();
+            }
+            let reads = || counts.catalog_reads.load(std::sync::atomic::Ordering::Relaxed);
+            let before = reads();
+            assert_eq!(run_sql(&app, &node, "SELECT x FROM t0").await.unwrap(), "1");
+            let read = reads() - before;
+            eprintln!("t0's first SELECT: read {read}"); // (the number, with --nocapture)
+            assert!(read < 20, "t0's first SELECT read {read} catalog records, after 1,000 commits to other tables; under 20");
+            run_sql(&app, &node, "INSERT INTO t0 VALUES (2)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t5 VALUES (-1)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT x FROM t0 ORDER BY x").await.unwrap(), "1\n2", "t0's rows, one written after its read");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*), min(x), max(x) FROM t5").await.unwrap(), "112 -1 994", "t5's rows");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })))
+        .unwrap();
+    }
+
     /// The records of who reads what (`ddl::depends_hook`) say what a scan of every view, stored view and task says
     /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader; and every `dep/` record,
     /// `dep/%task/` and `dep/%fn/` and `writes` too, is what a scan of the entries derives (`ddl::records_under`). (Here, with
@@ -4881,6 +4913,47 @@ mod tests {
         let who = crate::routines::Who::signed(node.clone(), node.role, false);
         let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?;
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
+    }
+
+    /// A schema's and a database's default table and file format (I11): CREATE SCHEMA's WITH and ALTER's SET and RESET keep the
+    /// two keys and their formats, refuse the rest and a schema's meaning in the same list, and public has none of its own;
+    /// `set::table_format` and `file_format` resolve each to the nearest that is set: the schema's, the database's, else Pondra's.
+    #[tokio::test]
+    async fn a_schemas_and_a_databases_default_format_is_read_checked_and_resolved() {
+        use crate::set::{file_format, table_format, Source};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let here = crate::ddl::lake_name(&app.lake);
+            run_sql(&app, &node, "CREATE SCHEMA s WITH (default_table_format = 'pondra')").await.unwrap();
+            assert_eq!(table_format(&app.lake, "s").await.unwrap(), ("pondra".to_string(), Source::Schema), "the schema's own");
+            let e = run_sql(&app, &node, "CREATE SCHEMA s2 WITH (nope = 1)").await.expect_err("a key it doesn't take");
+            assert_eq!(crate::codes::of(&e), "42601", "{e:#}");
+            let e = run_sql(&app, &node, "ALTER SCHEMA s SET (default_table_format = 'iceberg')").await.expect_err("a format that comes later");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("Iceberg tables come in 1.0"), "{e:#}");
+            let e = run_sql(&app, &node, "ALTER SCHEMA s SET (label = 'x', default_table_format = 'pondra')").await.expect_err("a meaning and a default in one list");
+            assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("two statements"), "{e:#}");
+            run_sql(&app, &node, "ALTER SCHEMA s SET (label = 'Sales')").await.expect("a meaning alone is the schema's own, as before");
+            assert_eq!(table_format(&app.lake, "s").await.unwrap().1, Source::Schema, "and the default stays");
+            let e = run_sql(&app, &node, "ALTER SCHEMA public SET (default_table_format = 'pondra')").await.expect_err("public has no record");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            let e = run_sql(&app, &node, "ALTER SCHEMA nope SET (default_table_format = 'pondra')").await.expect_err("no such schema");
+            assert_eq!(crate::codes::of(&e), "3F000", "{e:#}");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (default_file_format = 'parquet')")).await.unwrap();
+            assert_eq!(file_format(&app.lake, "public").await.unwrap(), ("parquet".to_string(), Source::Database), "public's is the database's");
+            assert_eq!(file_format(&app.lake, "s").await.unwrap().1, Source::Database, "and so is a schema's that sets none");
+            run_sql(&app, &node, "ALTER SCHEMA s RESET (default_table_format)").await.unwrap();
+            assert_eq!(table_format(&app.lake, "s").await.unwrap(), ("pondra".to_string(), Source::Pondra), "RESET falls back to Pondra's own");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (default_table_format = 'pondra')")).await.unwrap();
+            assert_eq!(table_format(&app.lake, "s").await.unwrap().1, Source::Database, "the database's, now the schema has none");
+            let e = run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (default_table_format = 'DEFAULT')")).await.expect_err("DEFAULT is RESET's");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} RESET (default_file_format, default_table_format)")).await.unwrap();
+            assert_eq!(file_format(&app.lake, "public").await.unwrap(), ("parquet".to_string(), Source::Pondra), "RESET of the last key: Pondra's own");
+            marks.abort();
+        })
+        .await
     }
 
     /// Runs `views::emit_all` until `sql` answers `want`: an EMIT FINAL view's groups come when a node emits, and the test app
@@ -8562,7 +8635,8 @@ mod tests {
                 crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[out]).await.unwrap();
             }
             let (kind, why) = way_of(&lake, "jv").await;
-            assert!(kind == "every" && why.contains("another engine's commit"), "jv: {kind} ({why})");
+            // (or P8's early gate, timing's: its weighing would cost more than half a whole run, so whole either way)
+            assert!(kind == "every" && (why.contains("another engine's commit") || why.contains("its last weighing")), "jv: {kind} ({why})");
             for (name, cols, by) in VIEWS {
                 refreshed_as_its_query(&app, name, cols, by, "another engine's commit").await;
             }
