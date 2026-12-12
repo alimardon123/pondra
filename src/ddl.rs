@@ -188,9 +188,12 @@ impl Listed {
 
 /// Every table and view of this lake and the lakes attached to it, lake by lake, as `scope` may see them (the asker's, or
 /// a planning session's: `query::session_for`).
-pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<Listed>> {
+pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<Listed>> { listed_in(lake, scope, true).await }
+
+/// The listing of this lake's tables and views, and (`attached`) of the lakes attached to it that `scope` may use.
+pub async fn listed_in(lake: &Lake, scope: &crate::rights::Scope, attached: bool) -> Result<Vec<Listed>> {
     let mut all = vec![];
-    let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
+    let attached: Vec<(String, Arc<Lake>)> = if attached { lake.attached.read().unwrap().clone() } else { vec![] };
     for (catalog, l) in std::iter::once((lake_name(lake), lake.arc())).chain(attached) {
         if catalog != lake_name(lake) && crate::users::across(lake, &l, &catalog, scope).await.is_err() {
             continue; // (another database that signs in on its own: not even its tables' names)

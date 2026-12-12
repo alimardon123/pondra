@@ -72,6 +72,11 @@ pub enum Change {
     Revoke { share: String, recipients: Vec<String> },
 }
 
+impl Change {
+    /// Does it drop a share or a recipient (what a comment on it may have been on)?
+    pub fn drops(&self) -> bool { matches!(self, Change::DropShare { .. } | Change::DropRecipient { .. }) }
+}
+
 // ---------------------------------------------------------------- statements
 
 /// `GRANT | REVOKE SELECT ON SHARE s TO | FROM RECIPIENT r`, `GRANT | REVOKE SELECT ON TABLE t TO | FROM SHARE s`; None
