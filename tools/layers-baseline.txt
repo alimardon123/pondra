@@ -16,7 +16,6 @@ crypto -> wasm32  4
 cursors -> pg_types  2
 ddl -> apply  1
 ddl -> extension  3
-ddl -> feeds  7
 ddl -> matches  2
 ddl -> shares  7
 delta -> write_outside  1

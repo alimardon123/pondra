@@ -1623,7 +1623,7 @@ impl Dropping {
 
 /// What a statement on a table leaves alone, for `doing` (the verb its refusal names: "dropped", "renamed", "swapped",
 /// "replaced"): a materialized view's own table, a window view's `_final` part (`views::final_of`), its open table, and a table a topic feeds
-/// (`feeds::feed_key`: a feed has no view of its own, so a drop missed it before). Drop, rename, swap and replace all call it.
+/// (`views::feed_key`: a feed has no view of its own, so a drop missed it before). Drop, rename, swap and replace all call it.
 pub(crate) async fn table_only(lake: &Lake, name: &str, doing: &str) -> Result<()> {
     let open = crate::once::open(name);
     for (key, view) in [(name, name), (open.as_str(), name)] {
@@ -1635,7 +1635,7 @@ pub(crate) async fn table_only(lake: &Lake, name: &str, doing: &str) -> Result<(
     if let Some(owner) = crate::views::final_of(lake, name).await? {
         bail!(kept_by(name, &owner, doing));
     }
-    ensure!(lake.cat.get::<Value>(&crate::feeds::feed_key(name)).await?.is_none(), "{name} is fed by a topic, so it can't be {doing}: DROP MATERIALIZED VIEW {name}");
+    ensure!(lake.cat.get::<Value>(&crate::views::feed_key(name)).await?.is_none(), "{name} is fed by a topic, so it can't be {doing}: DROP MATERIALIZED VIEW {name}");
     Ok(())
 }
 
@@ -4078,15 +4078,15 @@ async fn made_from(lake: &Lake, name: &str, what: &str, but: &[String]) -> Resul
 pub(crate) async fn is_materialized(lake: &Lake, name: &str) -> Result<bool> {
     Ok(lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some()
         || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(name))).await?.is_some()
-        || lake.cat.get::<Value>(&crate::feeds::feed_key(name)).await?.is_some())
+        || lake.cat.get::<Value>(&crate::views::feed_key(name)).await?.is_some())
 }
 
 /// The feed of topic's view `name`, if it is one.
-async fn feed_of(lake: &Lake, name: &str) -> Result<Option<crate::feeds::Feed>> { lake.cat.get(&crate::feeds::feed_key(name)).await }
+async fn feed_of(lake: &Lake, name: &str) -> Result<Option<crate::views::Feed>> { lake.cat.get(&crate::views::feed_key(name)).await }
 
 /// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, under `DRY`).
 pub(crate) async fn feed_made(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
-    crate::feeds::create(lake, name, sql, topic, options).await
+    (crate::views::feeder()?.create)(lake, name, sql, topic, options).await
 }
 
 /// The refusal of a view's name where an external table is (a view of files): DROP TABLE says how (42809).
@@ -4284,7 +4284,7 @@ async fn view_dropping(lake: &Lake, name: &str, removal: Removal) -> Result<Opti
             ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
         }
         let offsets = feed_offsets(lake, name).await?;
-        let gone: Vec<String> = [crate::feeds::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
+        let gone: Vec<String> = [crate::views::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
         let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?;
         let producers = offsets.into_iter().map(|k| k[2..].to_string()).collect(); // (its offsets: made again, it starts over)
         return Ok(Some(ViewDropping { puts: unshared, gone, copies: vec![], producers, out: left_shares(j!({"view": name, "dropped": true}), from), kind: None }));
@@ -4633,7 +4633,7 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     if feed_of(lake, name).await?.is_some() {
         // (its offsets go with the feed: a shard's append in flight, made against them, is refused)
         let offsets = feed_offsets(lake, name).await?;
-        let gone: Vec<String> = std::iter::once(crate::feeds::feed_key(name)).chain(offsets.iter().cloned()).collect();
+        let gone: Vec<String> = std::iter::once(crate::views::feed_key(name)).chain(offsets.iter().cloned()).collect();
         lake.cat.commit(vec![], &gone).await?;
         crate::log::forget_producers(lake, offsets.into_iter().map(|k| k[2..].to_string())); // (`p/…`: a feed made again starts over)
         return Ok(j!({"view": name, "detached": true, "table": name}));
