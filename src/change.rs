@@ -1266,8 +1266,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         let alone = format!("SELECT {} FROM {s} WHERE coalesce(({}), false)", values.join(", "), c.when.as_deref().unwrap_or("true"));
         marks[i] = ctx.sql(&crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect();
     }
-    let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
-    crate::history::named_columns(planned.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+    let planned = crate::engine::sql_from(&ctx, &crate::asof::as_of(&sql)?, None, &[]).await?; // (its source query: its columns noted)
     // (a volatile WHEN `steady` didn't know by its name: refused as it is there, never drawn again for each column's CASE)
     let drawn_again = match planned.logical_plan() {
         datafusion::logical_expr::LogicalPlan::Projection(p) => p.expr.iter().any(|e| e.is_volatile() && !matches!(e, datafusion::logical_expr::Expr::Alias(a) if a.name.starts_with("__n"))),

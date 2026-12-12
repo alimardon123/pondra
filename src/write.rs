@@ -1141,13 +1141,13 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
             let sql = crate::text::print(&**q);
             let ctx = session_for(from, &sql, "", None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-            let df = crate::engine::sql(&ctx, &sql).await?;
-            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+            let df = crate::engine::sql_from(&ctx, &sql, None, &[]).await?; // (its source query: its columns noted)
             planned = Some(ctx.clone());
             // (the types the query gives: the analyzer's rules make 1e15 a whole decimal and a float meeting a decimal a float, and the table must hold what the query gives)
             let fields = crate::query::run_schema(&ctx, df.logical_plan())?.fields().iter().cloned().collect::<Vec<_>>();
             match c.columns.is_empty() {
                 true => {
+                    crate::friendly::planned_twice(fields.iter().map(|f| f.name().as_str()))?; // (its columns: one of each name)
                     let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
                     sql_types.extend(query_types(from, &sql, &names, scope).await);
                     // (a column of a type whose storage isn't text keeps its type: an INET column's query gives it marked)
@@ -1531,8 +1531,7 @@ pub(crate) async fn filled(lake: &Lake, meta: &TableMeta, table: &str, query: &s
     let width = match crate::rules::rows::rows_width(query) {
         Some(w) => w,
         None => {
-            let df = crate::engine::sql(&session_for(lake, query, "", None, scope).await?, &crate::sys::planned(query)?).await?;
-            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+            let df = crate::engine::sql_from(&session_for(lake, query, "", None, scope).await?, &crate::sys::planned(query)?, None, &[]).await?; // (its source query: its columns noted)
             df.schema().fields().len()
         }
     };
@@ -1652,8 +1651,7 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
         }
         false => ctx,
     };
-    let df = crate::engine::sql(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?).await?;
-    crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+    let df = crate::engine::sql_from(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?, None, &[]).await?; // (its source query: its columns noted)
     let batches = df.collect().await?;
     let Some(first) = batches.first() else { return Ok(None) };
     Ok(Some(concat_batches(&first.schema(), &batches)?))
@@ -2070,8 +2068,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
         let meta = meta.clone();
         async move {
             in_order(&ctx);
-            let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
-            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+            let df = crate::engine::sql_from(&ctx, &crate::sys::planned(query)?, None, &[]).await?; // (its source query: its columns noted)
             match meta {
                 Some(meta) => write_rows_as(lake, &ctx, table, Some(meta), df, stamp).await,
                 None => write_rows(lake, &ctx, table, df, stamp).await,
@@ -2805,7 +2802,9 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
 }
 
 /// A statement once the session's own tables and its transaction have had their turn (`on_node_listed`): written here
-/// or by the leader.
+/// or by the leader. Its rarer or heavier branches' futures go on the heap where they are made (`Box::pin`), so a plain
+/// INSERT's holds what it awaits and no more: unboxed, an INSERT … SELECT's spread across the nodes (`everywhere`, 259 KB)
+/// made every statement's 264 KB (rust-futures rule 1).
 async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     if let Stmt::Invalid(why) = stmt {
         bail!(why);
@@ -2819,7 +2818,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     }
     // (COPY … TO reads the lake and writes no lake: a reader may export, as Postgres's read-only transactions allow it)
     if let Stmt::CopyTo(query, to, options) = &stmt {
-        return crate::copy::copy_to(&app.lake, query, to, options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope).await; // (files outside the lake: from here, or every node its share)
+        return Box::pin(crate::copy::copy_to(&app.lake, query, to, options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope)).await; // (files outside the lake: from here, or every node its share)
     }
     let named = job.is_some(); // (a job a client sent: its retry may be a duplicate already committed)
     let (lake, job) = (&app.lake, job.unwrap_or_else(crate::log::auto_job));
@@ -2835,7 +2834,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         return crate::files::undrop(&app.lake, path, &by.name).await; // (the lake's files: a writer's, and a `.py` an admin's, `rights::asks`)
     }
     if let Some((query, to, options)) = crate::ext::view_write(&app.lake, &stmt, &by.scope).await? {
-        let out = crate::copy::copy_to(&app.lake, &query, &to, &options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope).await?; // (a view of a folder: a new file in it)
+        let out = Box::pin(crate::copy::copy_to(&app.lake, &query, &to, &options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope)).await?; // (a view of a folder: a new file in it)
         return Ok(j!({"rows": out["copied"]}));
     }
     // A joined page's query INSERT is staged (`stage_insert`): its rows are written here as the page's own files, and its node writes
@@ -2866,13 +2865,13 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     };
     crate::constraints::may_reference_in(lake, &stmt, &by.scope).await?; // (a FOREIGN KEY's maker reads all of its parent: 12-08 audit M1)
     if let Stmt::Ddl(ddls) = stmt {
-        return ddl_listed(app, ddls, &job, files, by).await;
+        return Box::pin(ddl_listed(app, ddls, &job, files, by)).await;
     }
     if inbox {
-        return by_inbox(app, stmt, &job, files, &by.scope).await;
+        return Box::pin(by_inbox(app, stmt, &job, files, &by.scope)).await;
     }
     if let Stmt::CopyInto(table, from, options) = &stmt {
-        return crate::copy::copy_into(app, table, from, options, by).await; // (files into a table, each once a version)
+        return Box::pin(crate::copy::copy_into(app, table, from, options, by)).await; // (files into a table, each once a version)
     }
     if let Stmt::AddKey(table, key) = &stmt {
         return Box::pin(add_key_on_node(app, table, key, &job, by)).await; // (the table made again as a keyed one)
@@ -2895,7 +2894,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             Stmt::InsertInto(_, names, query) => (Some(names.clone()), query),
             _ => return Err(crate::table_formats::may(&stmt.table(), &crate::ext_names::spec(&target).map(|s| s.format).unwrap_or_default(), asks(&stmt)).err().unwrap_or_else(|| anyhow::anyhow!("{}: another engine's table", stmt.table()))),
         };
-        return crate::write_outside::insert(lake, &target, &stmt.table(), names, query, &job, &by.scope).await;
+        return Box::pin(crate::write_outside::insert(lake, &target, &stmt.table(), names, query, &job, &by.scope)).await;
     }
     // (an UPDATE's, DELETE's or MERGE's target reaches here named as its files already: it read
     // "no table" with a quoted path)
@@ -2912,7 +2911,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         let (other, local) = crate::ddl::resolve(lake, &stmt.table()).await?;
         if let (None, Some(seq)) = (&other, &app.seq) {
             let _guard = app.lock.lock().await;
-            return crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, &job, &by.scope)).await;
+            return Box::pin(crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, &job, &by.scope))).await;
         }
         if let Some(o) = &other {
             unfiltered_there(&stmt, &crate::auth::catalog_name(&stmt.table()), true, true, &by.scope)?; // (its leader reads the rows it changes as the node does)
@@ -2932,7 +2931,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
         crate::users::across_write(&app.lake, &other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
-        let req = prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope).await?;
+        let req = Box::pin(prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope)).await?;
         let mark = req.as_ref().and_then(|r| request_mark(r, &job));
         let out = deliver(&other.url, req, &job, false, &lake.node).await;
         if out.is_ok() {
@@ -2947,12 +2946,12 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     match &stmt {
         Stmt::Create(c) => {
             let spec = made_by_job(create_spec(c, lake, files, &by.scope).await?, &job)?; // (a plain CREATE TABLE is its statement's too)
-            return raced(c.if_not_exists, &object(&c.name), define(app, &table, &spec).await);
+            return raced(c.if_not_exists, &object(&c.name), Box::pin(define(app, &table, &spec)).await);
         }
-        Stmt::Define(_, spec) => return define(app, &table, spec).await,
+        Stmt::Define(_, spec) => return Box::pin(define(app, &table, spec)).await,
         Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) => {
             return match alter_spec(lake, &table, &stmt).await? {
-                Some(spec) => define(app, t, &spec).await,
+                Some(spec) => Box::pin(define(app, t, &spec)).await,
                 None => Ok(j!({"table": t, "unchanged": true})),
             };
         }
@@ -2993,7 +2992,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             let f = match crate::keep_load::kept(&crate::ext::Asking { lake, scope: &by.scope }, lake, &table, query, &job, stored.as_ref(), stamped).await {
                 Some(f) => Some(f),
                 None => {
-                    match everywhere(app, &table, query, &job, stamped, &to, files || meta.is_none(), &by.scope).await? {
+                    match Box::pin(everywhere(app, &table, query, &job, stamped, &to, files || meta.is_none(), &by.scope)).await? {
                         Some(f) => f,
                         None => {
                             let ctx = open(session_for(lake, query, "", None, &by.scope).await?);
@@ -3002,10 +3001,10 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
                                 Some(m) => {
                                     let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
                                     let writer = crate::writer::Writer::with(app, Some(by.clone()), &table, m.clone(), m.rules()?, crate::rules::How::Load, ask)?;
-                                    writer.stage(&ctx, query, &job, stamped).await?
+                                    Box::pin(writer.stage(&ctx, query, &job, stamped)).await?
                                 }
                                 // (a table the INSERT makes has no entry yet, so no rules: its rows go as the query gives them)
-                                None => write_files(lake, &ctx, &table, query, &job, stamped).await?,
+                                None => Box::pin(write_files(lake, &ctx, &table, query, &job, stamped)).await?,
                             }
                         }
                     }
@@ -3013,7 +3012,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             };
             let Some(f) = f else { return Ok(j!({"duplicate": true})) };
             crate::query::mark("INSERT: files written");
-            let recorded = app.record_files(f).await;
+            let recorded = Box::pin(app.record_files(f)).await;
             crate::query::mark("INSERT: files recorded");
             return match recorded {
                 Err(e) if format!("{e:#}").contains(AGAIN) => {
@@ -3099,8 +3098,7 @@ async fn stage_insert(app: &crate::app::App, table: &str, names: &[String], quer
                 return Err(crate::codes::coded("53200", "out of memory: this INSERT's query outgrew the page's memory after it had staged some of its rows, so it isn't run again, and nothing was written (memory_max_gb)"));
             }
             in_order(&ctx);
-            let df = crate::engine::sql(&ctx, &crate::sys::planned(query)?).await?;
-            crate::history::named_columns(df.logical_plan()); // (the columns its query reads, for the history's `columns`: a write's too, 12-10 audit M7)
+            let df = crate::engine::sql_from(&ctx, &crate::sys::planned(query)?, None, &[]).await?; // (its source query: its columns noted)
             let width = df.schema().fields().len();
             // (the columns its rows fill, as `whole_rows_of` works them out: the node reads the staged files by these names, so a
             // width that differs is refused here, in the words a node's own INSERT says it with)
@@ -3504,8 +3502,9 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
 pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let (lake, lock) = (&app.lake, app.seq.is_some().then_some(&*app.lock));
     match &d {
-        crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => crate::backup::statement(lake, lock, d.clone(), &by.scope).await,
-        crate::ddl::Ddl::FetchExtension { .. } => crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope).await,
+        // (a backup's and an extension's futures on the heap: 59 and 48 KB, which every DDL would hold)
+        crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => Box::pin(crate::backup::statement(lake, lock, d.clone(), &by.scope)).await,
+        crate::ddl::Ddl::FetchExtension { .. } => Box::pin(crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope)).await,
         _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
         _ => match &app.seq {
             Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by).await,
@@ -3660,7 +3659,7 @@ async fn deliver(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, 
             }
             Holder::Free(t) => {
                 let Some(term) = claim(&store, t.map_or(1, |t| t.n + 1), "", node.at(dir)).await? else { continue };
-                return match lead(dir, &store, term.n, &mut req, node).await {
+                return match Box::pin(lead(dir, &store, term.n, &mut req, node)).await { // (on the heap: 63 KB, a one-off writer's alone)
                     // Another one-off writer took the catalog while this one was leading (both
                     // found the lake idle). Start over with the same job: whoever wins records it
                     // once, and the rest go through them.
@@ -3780,7 +3779,7 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         crate::ddl::Ddl::Refresh { database, tables } => crate::branch::refresh(lake, seq, lock, database, tables, by).await,
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
         crate::ddl::Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (it waits for the view's run, which takes the lock)
-        d @ (crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. }) => crate::backup::statement(lake, Some(lock), d, &by.scope).await, // (a request the leader takes: its own owner, beside its lock)
+        d @ (crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. }) => Box::pin(crate::backup::statement(lake, Some(lock), d, &by.scope)).await, // (on the heap, as in `sent_one`; a request the leader takes: its own owner, beside its lock)
         d => {
             let _guard = lock.lock().await;
             crate::ddl::apply(lake, d, by).await

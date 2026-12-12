@@ -313,6 +313,9 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
         }
         for sql in crate::routines::split(text) {
             let Some((kind, name)) = head(&sql).with_context(|| format!("{path}: {}", first_line(&sql)))? else { continue };
+            // (an export made before M17b wrote a kept view's way as `refresh = …`, refused now since the way comes from its
+            // query: read as its new form, as UNDROP reads one, so an old export still applies: 12-11 audit L3)
+            let sql = if kind.is("materialized view") { crate::undrop::unasked(&sql) } else { sql };
             let d = Declared { kind, name, print: fingerprint(&sql, &values, &ask.secrets), sql: sql.trim().trim_end_matches(';').trim_end().to_string(), file: path.clone() };
             if let Some(other) = seen.insert(d.key(), path.clone()) {
                 bail!("{} is declared twice: in {other} and in {path}", d.key());
@@ -1730,6 +1733,18 @@ mod tests {
     }
 
     /// An apply keeps the hand version a step replaces: a view changed by hand is a `~` step with `drift` and `replaced`.
+    #[test]
+    fn an_old_exports_kept_way_is_read_as_its_new_form() {
+        // (exported before M17b: SHOW CREATE wrote `refresh = …`, which a CREATE now refuses, 0A000)
+        let mut files = BTreeMap::new();
+        files.insert("pondra.toml".to_string(), "[project]\nname = \"sales\"\n".to_string());
+        files.insert("objects/m.sql".to_string(), "CREATE MATERIALIZED VIEW m WITH (refresh = 'by key') AS\nSELECT a, count(*) AS n FROM t GROUP BY a;\n".to_string());
+        let p = project(&Ask { files, ..Default::default() }).unwrap();
+        let new = "CREATE MATERIALIZED VIEW m AS\nSELECT a, count(*) AS n FROM t GROUP BY a";
+        assert_eq!(p.objects[0].sql, new);
+        assert_eq!(p.objects[0].print, fingerprint(new, &HashMap::new(), &BTreeMap::new()), "it plans as the view the database now has");
+    }
+
     #[tokio::test]
     async fn an_apply_keeps_the_hand_version_it_replaces() {
         crate::auth::as_node(async {

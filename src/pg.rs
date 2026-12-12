@@ -1375,14 +1375,9 @@ fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
         Some(show) if *t == DataType::Utf8 => show(c),
-        _ => match typmod(f) {
-            // (a `varchar(n)` row a write kept before writes cut trailing spaces to `n`: cut so here, as its typmod says)
-            m if m >= 4 => {
-                let c = cast(c, t)?;
-                Ok(crate::rules::typed::cut_all(&c, (m - 4) as usize)?.unwrap_or(c))
-            }
-            _ => cast(c, t).map_err(anyhow::Error::from),
-        },
+        // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
+        // as written, not cut here alone. 12-11 audit L6)
+        _ => cast(c, t).map_err(anyhow::Error::from),
     };
     match b.columns().iter().zip(fields.iter().zip(types)).map(sent).collect::<anyhow::Result<Vec<_>>>() {
         Ok(cols) => (0..b.num_rows()).map(|i| row(&cols, i)).collect(),
@@ -1415,8 +1410,8 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
     }
 }
 
-/// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value of one is at
-/// most `n` characters: `rules::typed`, and `each_row` for a row kept before writes cut trailing spaces); -1 for the rest.
+/// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value written since
+/// writes cut trailing spaces is at most `n` characters: `rules::typed`); -1 for the rest.
 fn typmod(f: &datafusion::arrow::datatypes::Field) -> i32 {
     // (a varchar(n)'s mark is its held text, `varchar(n)`: read as it is, with no `Ty` made, since each batch asks)
     match f.metadata().get(crate::column_types::MARK).and_then(|m| crate::rules::typed::length(m)) {
@@ -2753,7 +2748,8 @@ mod tests {
 
     /// A `varchar(n)` column goes as character varying with its typmod `n + 4`, and a named enum's as its type's oid, as
     /// `pg_type` lists it, in a statement's Describe and in its run alike; a value kept longer only by trailing spaces (a
-    /// row written before writes cut them) is cut to `n` as it is sent, so the typmod holds. Any other column's typmod is -1.
+    /// row written before writes cut them) is sent as kept, as every other door sends it (12-11 audit L6). Any other
+    /// column's typmod is -1.
     #[test]
     fn a_varchar_and_an_enum_go_as_their_types() {
         let plain = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true), Field::new("m", DataType::Utf8, true), Field::new("t", DataType::Utf8, true)]));
@@ -2766,7 +2762,7 @@ mod tests {
         let b = RecordBatch::try_new(schema.clone(), ["ab     ", "ok", "ab     "].iter().map(|v| Arc::new(datafusion::arrow::array::StringArray::from(vec![Some(*v), None])) as ArrayRef).collect()).unwrap();
         let rows: Vec<Vec<Option<String>>> = each_row(&b, schema.fields(), &types, |cols, i| Ok(cols.iter().map(|c| c.is_valid(i).then(|| c.as_string::<i32>().value(i).to_string())).collect()))
             .into_iter().map(|r| r.unwrap()).collect();
-        assert_eq!(rows, [vec![Some("ab ".to_string()), Some("ok".to_string()), Some("ab     ".to_string())], vec![None, None, None]]);
+        assert_eq!(rows, [vec![Some("ab     ".to_string()), Some("ok".to_string()), Some("ab     ".to_string())], vec![None, None, None]]);
     }
 
     /// A COPY option's boolean in Postgres's other words (`FREEZE on`, pgbench -i's; `HEADER 1`, `HEADER off`) reads as TRUE and FALSE do.

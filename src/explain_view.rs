@@ -115,7 +115,7 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     let name = crate::ddl::new_name(lake, &name).await?;
     crate::about::said_apart(&mut options)?; // (its facts and its outputs' meaning say nothing of how it is kept)
     if crate::views::topic(&sql).is_some() {
-        return Ok(vec![("kept".into(), "a topic's records, each once, as they arrive".into())]);
+        return Ok(vec![("kept".into(), TOPIC.into())]);
     }
     crate::views::followable(&sql)?;
     let mut o = crate::views::options(&options)?;
@@ -180,64 +180,88 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     Ok(rows.into_iter().map(|(k, v)| (k, said(&v))).collect())
 }
 
-/// How view `v` (its table `meta`) is kept, in words: the way and why, its key, its history, and each node of its plan
-/// with its rule (`View::how`).
-fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
-    let mut rows = vec![];
-    let mut say = |k: &str, t: String| rows.push((k.to_string(), t));
+/// How view `v` is kept, and why: the words of EXPLAIN's "kept" row and of CREATE's notice (`notice`), said here only (M17).
+pub(crate) fn way_of(v: &View) -> String {
     let secs = |s: u64| crate::objects::span(s);
     match () {
         _ if v.rerun.is_some() => {
             let r = v.rerun.as_ref().expect("a rerun");
-            if let Some(n) = &r.newest {
-                let by = n.sequence_by.as_ref().map_or_else(|| "the commit that changed it".to_string(), |s| s.clone());
-                let gone = n.delete_when.as_ref().map_or(String::new(), |d| format!("; a key whose newest row {d} holds for is gone"));
-                let key = n.key.join(", ");
-                say("history", match &r.versions {
-                    Some(vs) => format!("{}{gone}", vs.said(&key)), // (M10b)
-                    None => format!("the newest row of each {key}, by {by}{gone} (scd = 1)"),
-                });
-            }
             match &r.full {
-                Some(f) => {
-                    say("kept", format!("run whole: {}", r.reason));
-                    let timed = if f.timed { ", and as time passes (now(), another lake's table)" } else { "" };
-                    say("runs", format!("after a commit to {}{timed}", f.reads.join(", ")));
-                }
-                None => {
-                    say("kept", format!("by key: {}", r.reason));
-                    if !r.keys.is_empty() {
-                        say("key", format!("{}: the ones a change touches are worked out again", r.keys.join(", ")));
-                    }
-                    if !r.joins.is_empty() {
-                        say("runs", format!("after a commit to {}", r.joins.join(", ")));
-                    }
-                }
-            }
-            if let Some(lag) = r.lag_secs {
-                say("lag", format!("at most one run each {}", secs(lag)));
+                Some(_) => format!("run whole: {}", r.reason),
+                None => format!("by key: {}", r.reason),
             }
         }
         _ if v.sessions.is_some() => {
             let s = v.sessions.as_ref().expect("sessions");
-            say("kept", format!("each session once it is over: rows of a key with no gap of {} in {}, rows up to {} late", secs(s.gap_secs), s.time, secs(s.lateness_secs)));
+            format!("each session once it is over: rows of a key with no gap of {} in {}, rows up to {} late", secs(s.gap_secs), s.time, secs(s.lateness_secs))
         }
         _ if v.join.is_some() => {
             let j = v.join.as_ref().expect("a join");
             let within = j.within_secs.map_or(String::new(), |w| format!(", within {} of each other", secs(w)));
-            say("kept", format!("a stream join: rows of {} paired as they arrive on either side{within}", j.tables.join(" and ")));
+            format!("a stream join: rows of {} paired as they arrive on either side{within}", j.tables.join(" and "))
         }
-        _ if v.matches.is_some() => say("kept", "each match once, when it is decided (EMIT FINAL)".into()),
+        _ if v.matches.is_some() => "each match once, when it is decided (EMIT FINAL)".into(),
         _ if v.once.is_some() => {
             let o = v.once.as_ref().expect("once");
-            say("kept", format!("each {} group once it is over (EMIT FINAL): once the newest {} is past it, rows up to {} late counted", o.column, o.time, secs(o.lateness_secs)));
+            format!("each {} group once it is over (EMIT FINAL): once the newest {} is past it, rows up to {} late counted", o.column, o.time, secs(o.lateness_secs))
         }
         _ if v.emit.is_some() => {
             let e = v.emit.as_ref().expect("windows");
             let slide = e.slide_secs.map_or(String::new(), |s| format!(", starting each {}", secs(s)));
-            say("kept", format!("windows of {} as {}{slide}, from each change", secs(e.size_secs), e.window));
+            format!("windows of {} as {}{slide}, from each change", secs(e.size_secs), e.window)
         }
-        _ => say("kept", "from each change: a write's rows are worked into it in the write's own commit".into()),
+        _ => "from each change: a write's rows are worked into it in the write's own commit".into(),
+    }
+}
+
+/// How a view over a topic is kept (it keeps no `View`): EXPLAIN's "kept" row for one, and CREATE's notice (M17).
+pub(crate) const TOPIC: &str = "a topic's records, each once, as they arrive";
+
+/// CREATE MATERIALIZED VIEW's notice (`ddl::apply`): how view `name` is kept and why, as EXPLAIN says it, from its entry
+/// `v` (None: a view over a topic, `TOPIC`), and, for a view whose plan has steps (`View::how`), where to see how each is
+/// kept.
+pub(crate) fn notice(name: &str, v: Option<&View>) -> String {
+    let Some(v) = v else { return format!("how {name} is kept: {TOPIC}") };
+    let steps = if v.how.is_empty() { "" } else { "; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept" };
+    format!("how {name} is kept: {}{steps}", way_of(v))
+}
+
+/// How view `v` (its table `meta`) is kept, in words: the way and why (`way_of`), its key, its history, and each node of
+/// its plan with its rule (`View::how`).
+fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
+    let mut rows = vec![];
+    let mut say = |k: &str, t: String| rows.push((k.to_string(), t));
+    let secs = |s: u64| crate::objects::span(s);
+    if let Some(r) = &v.rerun {
+        if let Some(n) = &r.newest {
+            let by = n.sequence_by.as_ref().map_or_else(|| "the commit that changed it".to_string(), |s| s.clone());
+            let gone = n.delete_when.as_ref().map_or(String::new(), |d| format!("; a key whose newest row {d} holds for is gone"));
+            let key = n.key.join(", ");
+            say("history", match &r.versions {
+                Some(vs) => format!("{}{gone}", vs.said(&key)), // (M10b)
+                None => format!("the newest row of each {key}, by {by}{gone} (scd = 1)"),
+            });
+        }
+    }
+    say("kept", way_of(v));
+    if let Some(r) = &v.rerun {
+        match &r.full {
+            Some(f) => {
+                let timed = if f.timed { ", and as time passes (now(), another lake's table)" } else { "" };
+                say("runs", format!("after a commit to {}{timed}", f.reads.join(", ")));
+            }
+            None => {
+                if !r.keys.is_empty() {
+                    say("key", format!("{}: the ones a change touches are worked out again", r.keys.join(", ")));
+                }
+                if !r.joins.is_empty() {
+                    say("runs", format!("after a commit to {}", r.joins.join(", ")));
+                }
+            }
+        }
+        if let Some(lag) = r.lag_secs {
+            say("lag", format!("at most one run each {}", secs(lag)));
+        }
     }
     if v.rerun.is_none() && !meta.merge.is_empty() {
         let kept: Vec<String> = meta.merge.iter().map(|(c, f)| format!("{c} ({f})")).collect();
@@ -332,7 +356,20 @@ mod tests {
         assert!(lake.cat.scan::<View>("v/", "v0").await?.is_empty() && lake.cat.get::<TableMeta>(&table_key("good")).await?.is_none(), "nothing made");
         let node = crate::auth::Principal::node();
         let Some(Stmt::Ddl(d)) = crate::write::parse("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region") else { panic!("a statement") };
-        crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
+        let made = crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
+        // (M17c: CREATE says how it is kept in EXPLAIN's words, and where to see each step)
+        assert_eq!(made["notice"], serde_json::json!(format!("how by_region is kept: {}; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept", get(&nullable, "kept")[0])), "{made}");
+        // (a table with a column renamed is read through `query::named`: its plan inlined under its name, over a scan of no name
+        // (`?table?`), said as the scan it is, of its source or of another table)
+        crate::write::create_table(&lake, "moved", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#).await?;
+        crate::write::create_table(&lake, "places", r#"{"columns": [["region", "Utf8"], ["team", "Utf8"]]}"#).await?;
+        for alter in ["ALTER TABLE moved RENAME COLUMN amount TO total", "ALTER TABLE places RENAME COLUMN team TO crew"] {
+            let Some(Stmt::Ddl(d)) = crate::write::parse(alter) else { panic!("{alter}") };
+            crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
+        }
+        let renamed = said("CREATE MATERIALIZED VIEW crews AS SELECT p.crew, max(m.total) AS most FROM moved m JOIN places p ON m.region = p.region GROUP BY p.crew", false).await?;
+        let scans: Vec<String> = get(&renamed, "node").into_iter().filter(|n| n.starts_with("scan")).collect();
+        assert_eq!(scans, [format!("scan of its source: {row}"), format!("scan of another table: {row}")], "{renamed:?}");
         let again = said("CREATE OR REPLACE MATERIALIZED VIEW by_region AS SELECT region, min(amount) AS least FROM orders GROUP BY region", false).await?;
         assert!(get(&again, "changes")[0].starts_with("an UPDATE or DELETE of orders") && get(&again, "note")[0].starts_with("by_region exists") && !format!("{again:?}").contains("explained_"), "{again:?}");
         let e = said("CREATE MATERIALIZED VIEW orders AS SELECT nope FROM orders", false).await.unwrap_err();

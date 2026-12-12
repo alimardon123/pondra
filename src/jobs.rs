@@ -288,7 +288,10 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
         loop {
             let now = crate::clock::now();
             let held = gated(&app.lake); // (a backup runs only the kinds that `backups`: the others are looked at again after `quiet`)
-            for k in kinds.iter().copied().filter(|k| !held || k.backups) {
+            // (a node waiting to restart to follow a newer leader (`cluster::Cluster::before_following`) starts nothing it couldn't
+            // commit: its runs going on finish or fail)
+            let following = app.lake.node.drain.following();
+            for k in kinds.iter().copied().filter(|k| !following && (!held || k.backups)) {
                 // (its turn when it is due and its backoff is over; the start noted: no commit since, started now)
                 let ready = |x: &mut Runs<Due>| {
                     let go = due(k.wakes, &x.own, now, &paces) && x.own.after.is_none_or(|t| t <= now);
@@ -319,7 +322,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 });
             }
             // (the next wake: a commit, a run's end, or the soonest time a kind not running is due by)
-            let next = kinds.iter().filter(|k| !held || k.backups).filter_map(|k| r.turns.with(k.name, |x| if x.running { None } else { next_due(k.wakes, &x.own, &paces) }).flatten()).min();
+            let next = kinds.iter().filter(|k| !following && (!held || k.backups)).filter_map(|k| r.turns.with(k.name, |x| if x.running { None } else { next_due(k.wakes, &x.own, &paces) }).flatten()).min();
             let at = next.unwrap_or(now + paces.quiet).max(now + Duration::from_millis(20));
             tokio::select! {
                 changed = commits.changed() => match changed {

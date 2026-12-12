@@ -148,6 +148,175 @@ async fn a_leaders_death_drops_no_query_a_member_is_running() {
     }
 }
 
+/// A leader's death cuts no long statement on a member that follows the new leader (`cluster::Cluster::before_following`).
+/// Member 1 runs a client's statement, held here as a request's two marks (`Drain::busy`, counted in flight, and
+/// `Drain::asked`, a client statement's start), from before the leader, member 0, is killed. Member 1 is busy, so it
+/// yields `cluster::YIELD` and idle member 2 claims the next term; member 1 follows it, and waits: 30 s past the rejoin's
+/// 10 s it has not restarted, and the new leader has not listed it. Once the statement ends it restarts and rejoins. The
+/// new leader's materialized view counts each row once (member 1's job runner started nothing while it waited). With
+/// `PONDRA_FOLLOW_DRAIN_SECS=0` member 1 restarts under the statement, as before. (A spread's parts on a member that
+/// restarts are run again by its coordinator: `a_leaders_death_drops_no_query_a_member_is_running`.)
+#[tokio::test(start_paused = true)]
+async fn a_leaders_death_cuts_no_long_statement_on_a_member_that_follows() {
+    for seed in seeds() {
+        a_follower_keeps_its_statement_through_a_leaders_death(seed, true).await;
+        a_follower_keeps_its_statement_through_a_leaders_death(seed, false).await;
+    }
+}
+
+/// The scenario of `a_leaders_death_cuts_no_long_statement_on_a_member_that_follows`: `wait` (the default setting)
+/// asserts that member 1 waited to restart; without it (`PONDRA_FOLLOW_DRAIN_SECS=0`) member 1 restarted under its
+/// statement, as before.
+async fn a_follower_keeps_its_statement_through_a_leaders_death(seed: u64, wait: bool) {
+    let c = Cluster::new(seed, 3);
+    if !wait {
+        c.set_setting("PONDRA_FOLLOW_DRAIN_SECS", "0");
+    }
+    for m in 0..3 {
+        c.start(m).await.unwrap();
+    }
+    c.until("the leader hears all three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+    c.sql(0, "INSERT INTO t SELECT i, i % 7 FROM generate_series(0, 3999) AS s(i)").await.unwrap();
+    c.sql(0, "CREATE MATERIALIZED VIEW tg AS SELECT k % 10 AS g, count(*) AS n FROM t GROUP BY 1").await.unwrap();
+    let before = c.node(1).expect("member 1 runs");
+    let held = (before.drain.busy(), before.drain.asked()); // (a client's statement, running on member 1)
+    tokio::time::sleep(Duration::from_secs(2)).await; // (past `cluster::BUSY`)
+    c.kill(0);
+    let killed = crate::clock::Instant::now();
+    c.until("member 2 leads", Duration::from_secs(30), || async { c.role(2).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    let same = || c.node(1).is_some_and(|n| n.id == before.id);
+    if wait {
+        c.until("member 1 follows term 2", Duration::from_secs(30), || async { before.drain.following() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for s in 0..30 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(same(), "seed {seed}: member 1 restarted under its statement, {s} s into its wait ({:?} after the kill)", killed.elapsed());
+            let listed = c.stats(2).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default();
+            assert!(!listed.iter().any(|n| n.as_str() == Some(c.name(1))), "seed {seed}: the new leader listed member 1 while it waited");
+        }
+        assert!(before.drain.draining(), "seed {seed}: member 1 turns new requests away while it waits");
+        drop(held);
+    } else {
+        c.until("member 1 restarted under its statement", Duration::from_secs(40), || async { !same() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        drop(held);
+    }
+    c.until("member 1 restarted to rejoin", Duration::from_secs(60), || async { !same() && c.role(1).await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    c.until("the new leader lists member 1", Duration::from_secs(30), || async {
+        c.stats(2).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default().iter().any(|n| n.as_str() == Some(c.name(1)))
+    })
+    .await
+    .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    println!("seed {seed} (wait {wait}): member 1 restarted {:?} after the kill", killed.elapsed());
+    c.sql(2, "INSERT INTO t SELECT i, i % 7 FROM generate_series(4000, 4999) AS s(i)").await.unwrap();
+    let want = c.sql(2, "SELECT k % 10 AS g, count(*) AS n FROM t GROUP BY 1 ORDER BY 1").await.unwrap();
+    let got = || async { c.sql(2, "SELECT g, n FROM tg ORDER BY g").await.ok() };
+    c.until("the view counts each group once", Duration::from_secs(60), || async { got().await.as_ref() == Some(&want) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+}
+
+/// A leader's death cuts no spread part on a member that follows the new leader (`Drain::part`, `cluster::Cluster::before_following`).
+/// Member 1 coordinates a query spread over the members that say its release, 0-2; member 3 says another, so it runs no part, is
+/// idle, and claims the next term. Member 2 is frozen between two of its steps (`after_shuffle_put`), its part running, when the
+/// leader, member 0, is killed. It waits to follow member 3's term while the part runs, and is frozen again at its next step, so
+/// it doesn't restart between the parts: the query answers as on one node, on the same member 2, and no member is given up
+/// (`streamed_failed` doesn't move). With `PONDRA_FOLLOW_DRAIN_SECS=0` member 2 restarts between its parts, as before: the answer
+/// may be lost, and must be the plain run's if there is one.
+#[tokio::test(start_paused = true)]
+async fn a_leaders_death_cuts_no_spread_part_on_a_member_that_follows() {
+    for seed in seeds() {
+        a_follower_keeps_its_parts_through_a_leaders_death(seed, true).await;
+        a_follower_keeps_its_parts_through_a_leaders_death(seed, false).await;
+    }
+}
+
+/// The scenario of `a_leaders_death_cuts_no_spread_part_on_a_member_that_follows`: `wait` (the default setting) asserts that member 2
+/// followed and hadn't restarted when the query answered; without it (`PONDRA_FOLLOW_DRAIN_SECS=0`) member 2 restarts as before.
+async fn a_follower_keeps_its_parts_through_a_leaders_death(seed: u64, wait: bool) {
+    const HOLD: Duration = Duration::from_secs(8); // (less than `spmd::GONE_AFTER`: member 2 is never given up)
+    let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+    let c = Cluster::new(seed, 4);
+    if !wait {
+        c.set_setting("PONDRA_FOLLOW_DRAIN_SECS", "0");
+    }
+    for m in 0..3 {
+        c.start(m).await.unwrap();
+    }
+    c.faults(3).say_release("other"); // (no query spreads over it, and it claims the next term)
+    c.start(3).await.unwrap();
+    c.until("the leader hears all four", Duration::from_secs(30), || async { c.known(0).await == 4 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+    for i in 0..4 {
+        c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+        c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+    }
+    for m in 1..4 {
+        c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+    c.until("member 1 knows all four", Duration::from_secs(30), || async { c.known(1).await == 4 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    let here = c.sql(1, q).await.unwrap(); // (a plain run, before any freeze is armed)
+    let before = c.node(2).expect("member 2 runs");
+    c.faults(2).freeze_at("after_shuffle_put");
+    let killed = std::cell::Cell::new(None::<crate::clock::Instant>);
+    let thaw = async {
+        let _ = c.until("member 2 freezes", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+        killed.set(Some(crate::clock::Instant::now()));
+        c.kill(0); // (the query waits on member 2's part meanwhile: member 0 dies mid-query)
+        tokio::time::sleep(HOLD).await;
+        c.faults(2).thaw();
+        c.faults(2).freeze_at("after_shuffle_put"); // (its next step freezes it again, while it follows)
+        let _ = c.until("member 2 freezes again", Duration::from_secs(30), || async { c.faults(2).is_frozen() }).await;
+        tokio::time::sleep(HOLD).await;
+        c.faults(2).thaw();
+    };
+    let ask = async {
+        let failed = || c.node(1).map(|n| n.metrics.streamed_failed.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or_default();
+        let failed_then = failed();
+        let began = crate::clock::Instant::now();
+        let asked = c.ask(1, "POST", "/sql?spread=1", format!("{q} -- through a leader's death").into_bytes()).await;
+        let answered = crate::clock::Instant::now();
+        let at_answer = (before.drain.following(), c.node(2).is_some_and(|n| n.id == before.id), failed() == failed_then);
+        (asked, began, answered, at_answer)
+    };
+    let watch = async {
+        let (mut claimed, mut followed) = (None, None);
+        for _ in 0..1200 { // (every 100 ms, 120 s at most)
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let Some(at) = killed.get() else { continue };
+            if claimed.is_none() && c.role(3).await.as_deref() == Some("leader") {
+                claimed = Some(at.elapsed());
+            }
+            if followed.is_none() && before.drain.following() {
+                followed = Some(at.elapsed());
+            }
+            if claimed.is_some() && followed.is_some() {
+                break;
+            }
+        }
+        (claimed, followed)
+    };
+    let ((), (asked, began, answered, (following, same, quiet)), (claimed, followed)) = tokio::join!(thaw, ask, watch);
+    let at = killed.get().expect("member 0 was killed");
+    println!("seed {seed} (wait {wait}): member 3 claimed {claimed:?} after the kill, member 2 followed {followed:?} after it, the answer came {:?} after it", answered.saturating_duration_since(at));
+    match asked {
+        Ok((status, spread)) => {
+            assert_eq!(status, 200, "seed {seed}: after {:?}: {}", began.elapsed(), String::from_utf8_lossy(&spread));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the leader's death");
+            if wait {
+                assert!(following, "seed {seed}: member 2 was following when its query answered");
+                assert!(same, "seed {seed}: member 2 restarted before its query answered");
+                assert!(quiet, "seed {seed}: a member was given up while the query ran (streamed_failed moved)");
+                assert_eq!(c.role(3).await.as_deref(), Some("leader"), "seed {seed}: member 3 leads");
+            }
+        }
+        Err(e) => assert!(!wait, "seed {seed}: no answer after {:?}: {e}", began.elapsed()),
+    }
+    c.until("member 2 restarted to rejoin", Duration::from_secs(60), || async { c.node(2).is_some_and(|n| n.id != before.id) && c.role(2).await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    c.until("member 3 lists member 2", Duration::from_secs(30), || async {
+        c.stats(3).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default().iter().any(|n| n.as_str() == Some(c.name(2)))
+    })
+    .await
+    .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+}
+
 /// A new leader whose machine's clock is two minutes behind the last leader's (past SlateDB's 10 s of grace) still writes,
 /// and keeps leading: its term claim read the bucket's clock in its own record's stamp, and its catalog ticks on that
 /// (`terms::read_clock`). On its own clock, its catalog's first write was refused (a tick behind the catalog's last), and

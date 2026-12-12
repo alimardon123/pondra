@@ -115,7 +115,11 @@ pub(crate) async fn of_query(lake: &Lake, sql: &str, scope: &crate::rights::Scop
     let df = crate::engine::sql(&ctx, sql).await.ok()?;
     let catalog = ctx.state().config().options().catalog.clone();
     let names = df.schema().fields().iter().map(|f| f.name().clone());
-    Some(names.zip(origins(df.logical_plan(), &catalog)).collect())
+    // (the session's temporary tables are planned over the lake's of their names (`temp::register`), so a column read from
+    // one names a lake table it never read: left out, as a temporary table is none of the lake's. 12-11 audit L8)
+    let temps: Vec<String> = crate::temp::listed().0.into_iter().filter_map(|(n, _)| local(&TableReference::bare(n), &catalog)).collect();
+    let lakes = |s: Sources| s.into_iter().filter(|(o, _)| !temps.contains(o)).collect::<Sources>();
+    Some(names.zip(origins(df.logical_plan(), &catalog).into_iter().map(lakes)).collect())
 }
 
 /// What a write fills its target's columns from: its rows' query, and the target's columns they go to, by place (an
@@ -156,8 +160,8 @@ impl crate::lake_state::LakeState for Noted {
 
 /// After `w` ran and committed (`write::on_node_listed`, or its transaction's COMMIT: `txn::fed_at_commit`): the columns
 /// its query reads that its target's entry doesn't name yet, added by the leader (`Ddl::Fed`), planned under the writer's
-/// `scope`, so a write that was refused, or rolled back, notes nothing. Best kept: a query that doesn't plan here (a
-/// session's temporary table) notes nothing, and never stops the write.
+/// `scope`, so a write that was refused, or rolled back, notes nothing; a session's temporary table it reads is none of the
+/// lake's (`of_query`). Best kept: a query that doesn't plan here notes nothing, and never stops the write.
 pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights::Scope) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();

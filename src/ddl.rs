@@ -1488,6 +1488,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
     let expanded = crate::routines::expand(lake, &sql, scope).await?; // (kept as written: macros are read when it is used)
     let planned = crate::sys::planned(&expanded)?;
     let df = crate::engine::sql(&crate::query::session_for(lake, &planned, "", None, scope).await?, &planned).await.context(if external { "reading its files" } else { "the view's query" })?; // (it plans)
+    crate::friendly::planned_twice(df.schema().fields().iter().map(|f| f.name().as_str()))?; // (its columns: one of each name)
     let facts = crate::facts::settled(lake, &name, &sql, df.schema(), facts, replace).await?; // (its key facts: `facts.rs`)
     let (authored, unkept) = match text {
         Some(text) if crate::authored::proved(lake, &text, &sql, false, scope).await => (Some(crate::authored::Authored { text, of: sql.clone() }), false),
@@ -3855,12 +3856,15 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     }
     crate::about::said_fits(lake, name, m.clone(), said).await?; // (what its outputs say, asked before its columns move: 12-09 audit H1)
     let first = order.iter().enumerate().find(|(i, &p)| *i != p).map_or(names[0].clone(), |(i, _)| now[i].0.clone());
+    let way = crate::explain_view::notice(name, Some(&v)); // (how it is kept, as CREATE says it: its query and steps are the same, M17)
     // (made again, it is its statement's text that is kept, or none: not its old one moved)
     let (notice, readers) = reorder_materialized(lake, name, v, m, &was, &order, written, &first, Some(text.unwrap_or_default())).await?;
     let mut out = j!({"view": name, "materialized": true, "rows": "kept, its columns in the new order"});
-    if let Some(n) = notice {
-        out["notice"] = n.into();
+    out["notice"] = match notice {
+        Some(n) => format!("{way}; {n}"),
+        None => way,
     }
+    .into();
     if !readers.is_empty() {
         out["readers"] = j!(readers);
     }
@@ -4361,7 +4365,8 @@ async fn materialized(lake: &Lake, name: &str, sql: String, mut options: std::co
             drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
             return Err(e);
         }
-        return Ok(j!({"view": name, "feed": true}));
+        let way = crate::explain_view::notice(name, None); // (how it is kept, in EXPLAIN's words for a topic's view, M17)
+        return Ok(j!({"view": name, "feed": true, "notice": way}));
     }
     crate::views::followable(&sql)?;
     crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key, as a view's: ADR-065 §3)
@@ -4379,11 +4384,16 @@ async fn materialized(lake: &Lake, name: &str, sql: String, mut options: std::co
         drop_view(lake, &name, true, Removal::Replaced).await?; // (refused: nothing made, so nothing kept)
         return Err(e);
     }
-    let mut out = j!({"view": name, "materialized": true});
+    // (how it is kept and why, in EXPLAIN's words, M17; a staged replace's name is said as the statement's, `replace::view_staged`)
+    let mut notes: Vec<String> = materialized_entry(lake, name).await?.iter().map(|(_, v)| crate::explain_view::notice(name, Some(v))).collect();
     if let Some(n) = lake.cat.get::<TableMeta>(&table_key(&name)).await?.and_then(|m| crate::outside::left_out(&name, &m)) {
-        out["notice"] = n.into();
+        notes.push(n);
     } else if unwritten {
-        out["notice"] = crate::authored::UNKEPT.into();
+        notes.push(crate::authored::UNKEPT.into());
+    }
+    let mut out = j!({"view": name, "materialized": true});
+    if !notes.is_empty() {
+        out["notice"] = notes.join("; ").into(); // (one notice: `write::told` says it at the door)
     }
     Ok(out)
 }
@@ -4483,7 +4493,7 @@ async fn make_staged(lake: &Lake, here: &str, staged: &str, d: Ddl, by: &crate::
     let made = async {
         let made = materialized(lake, staged, sql, options, text, by).await?;
         // (a new query that reads `here` through a view, a plain one over it or a view over that: refused, as a self-read is)
-        let through = readers_through(lake, here).await?;
+        let through = readers_through(lake, here, &["q/", "v/"]).await?;
         ensure!(!through.contains(&format!("v/{staged}")) && !through.contains(&format!("v/{}", crate::once::open(staged))), self_read(here));
         if let Some(meant) = meant {
             crate::about::carry(lake, staged, meant).await?;
@@ -4525,14 +4535,16 @@ async fn staged_fits(lake: &Lake, here: &str, d: &Ddl) -> Result<bool> {
     Ok(crate::format::reached_now(lake, crate::format::JOB_IDS).await? && crate::format::reached_now(lake, crate::format::NAMED).await?)
 }
 
-/// Every reader key reached from `name` through the views that read it, plain or materialized, at any depth (`reader_keys`, followed
-/// from each `q/` and `v/` key to that view's readers): what a new view over `name` would read through them. Each view is asked once,
-/// so a loop ends.
-pub(crate) async fn readers_through(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
+/// Every reader key reached from `name` through the views that read it, at any depth (`reader_keys`, followed from each key under
+/// one of `follow` to that view's readers): the one walk for who reads through a table or a view. `["q/", "v/"]`, plain and
+/// materialized: what a new view over `name` would read through them (`make_staged`). `["q/"]`, plain views alone: what reads a
+/// table's columns as they are, which a view of a materialized view doesn't (it reads its table's columns as nullable:
+/// `views::sums_nullable`). Each view is asked once, so a loop ends.
+pub(crate) async fn readers_through(lake: &Lake, name: &str, follow: &[&str]) -> Result<std::collections::BTreeSet<String>> {
     let (mut keys, mut asked, mut stack) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), vec![name.to_string()]);
     while let Some(n) = stack.pop() {
         for key in reader_keys(lake, &n).await? {
-            if let Some(view) = key.strip_prefix("q/").or_else(|| key.strip_prefix("v/")) {
+            if let Some(view) = follow.iter().find_map(|p| key.strip_prefix(p)) {
                 if asked.insert(view.to_string()) {
                     stack.push(view.to_string());
                 }

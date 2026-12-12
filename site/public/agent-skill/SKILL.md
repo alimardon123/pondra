@@ -110,6 +110,18 @@ DELETE FROM orders_try WHERE status = 'open';
 SELECT count(*) AS n FROM orders_try;
 ```
 
+## Make a lake ready for agents
+
+Asked to prepare a lake for other agents (or for yourself), do these five things, each a statement:
+
+1. `COMMENT ON DATABASE <its name> IS '…'`: the domain, its words, and which views hold the rules.
+2. `COMMENT ON COLUMN t.c IS '…'` on every code, flag and unit a stranger would misread, and
+   `ALTER TABLE t ALTER COLUMN c SET (label = '…', synonyms = ['…'])` for the words people use for it.
+3. A view for each business rule (what counts as revenue, who is active), so nobody writes the rule again.
+4. The business numbers as measures (`sum(amount) AS MEASURE revenue` in a view), so every grouping gets one sum.
+5. Keys: a `PRIMARY KEY`, and `REFERENCES u (id) NOT ENFORCED` for each join; then
+   `ALTER VIEW v SET TAG certified` on what to use and `SET TAG deprecated` on what to leave.
+
 ## When a call fails
 
 Every error carries a **SQLSTATE**, Postgres's five-character code (`42P01` no such table, `42703` no such column,
