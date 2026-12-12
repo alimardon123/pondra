@@ -2535,11 +2535,11 @@ use crate::memory_lake::in_memory;
 pub fn served(url: &str) -> bool { url.starts_with("pondra://") }
 
 /// The schemes of a bucket's lake (`s3://bucket/prefix`): `open_store` and `place` both take only these.
-#[cfg(not(all(feature = "doors", any(test, feature = "sim"))))]
+#[cfg(not(all(feature = "doors", any(test, feature = "testing", feature = "sim"))))]
 const BUCKETS: [&str; 5] = ["s3", "gs", "az", "abfs", "abfss"];
 
 /// (and the sim's members' bucket, in a test or sim build: `sim::store`)
-#[cfg(all(feature = "doors", any(test, feature = "sim")))]
+#[cfg(all(feature = "doors", any(test, feature = "testing", feature = "sim")))]
 const BUCKETS: [&str; 6] = ["s3", "gs", "az", "abfs", "abfss", "sim"];
 
 /// The kinds of place a lake can be (`place`).
