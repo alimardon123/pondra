@@ -8415,7 +8415,8 @@ mod tests {
                 crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[out]).await.unwrap();
             }
             let (kind, why) = way_of(&lake, "jv").await;
-            assert!(kind == "every" && why.contains("another engine's commit"), "jv: {kind} ({why})");
+            // (or P8's early gate, timing's: its weighing would cost more than half a whole run, so whole either way)
+            assert!(kind == "every" && (why.contains("another engine's commit") || why.contains("its last weighing")), "jv: {kind} ({why})");
             for (name, cols, by) in VIEWS {
                 refreshed_as_its_query(&app, name, cols, by, "another engine's commit").await;
             }
