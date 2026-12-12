@@ -13,6 +13,7 @@ use crate::auth::{Principal, Role};
 use crate::rights::Privilege;
 use crate::words::{Words, W};
 use crate::store::{json, Lake};
+use crate::records::Of;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD as B64U, Engine};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,9 @@ use serde_json::{json as j, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-pub fn user_key(name: &str) -> String { format!("u/{name}") }
+/// A user or a role (`User`), by name: who signs in, and the grants they hold.
+pub const USERS: Of<User> = Of::new("u/");
+pub fn user_key(name: &str) -> String { USERS.key(name) }
 pub const KEYS: &str = crate::records::LAKE_KEYS; // (the lake's own keys: sessions' signing key, and the nodes' key; `k/` is streaming tasks')
 /// Set once a lake has been served with tokens (S26, invariant 379): a node started by hand without them is not open.
 const SIGNED: &str = "z/signed";
