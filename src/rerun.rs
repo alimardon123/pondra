@@ -1440,6 +1440,19 @@ impl Timings {
         skip
     }
 
+    /// Why this run runs whole without planning its query or weighing its change (`to_run`, before either): one of the runs
+    /// a weighing that ran whole holds off (`skips`), or one whose change alone, `rows` written and taken out, would cost
+    /// more to weigh than it may (`costly`: its records and planning, 5 ms a tick on q5's 40 ms run, aren't spent), which
+    /// holds the next off as a weighing that ran whole does.
+    fn unweighed(&mut self, rows: u64) -> Option<String> {
+        if self.skips() {
+            return Some(format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)"));
+        }
+        let why = self.costly(rows)?;
+        self.weighed(true, None);
+        Some(why)
+    }
+
     /// Notes how a weighing ended: whole, the next 1, 2, 4 … up to `AGAIN` runs skip it, each such weighing in a row doubling
     /// it (its planning and reads are lost each time: P8); from its keys, none do. `read`: the time and rows of the read
     /// that weighed it, where it read.
@@ -2102,14 +2115,17 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                         Pick::Whole => Change { cut: cuts_keys(lake, v, now).await?, ..change },
                         Pick::Change => change,
                     };
-                    match crate::rules_of_change::pick(&change) {
-                        (Pick::Whole, why) => (Work::Every, why),
-                        // (a GROUP BY over joins whose last weighing ran whole: whole, its query not planned nor its change
-                        // weighed, for the runs `Timings::skips` counts down, P8)
-                        (Pick::Change, _) if !r.joins.is_empty() && timings(lake, view, r, Timings::skips).unwrap_or(false) => {
-                            (Work::Every, format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)"))
-                        }
-                        (Pick::Change, why) => {
+                    // (a GROUP BY over joins whose weighing is held off, or whose change alone would cost more to weigh than it
+                    // may: whole, its query not planned nor its change weighed, P8: `Timings::unweighed`)
+                    let picked = crate::rules_of_change::pick(&change);
+                    let held = match picked.0 {
+                        Pick::Change if !r.joins.is_empty() => timings(lake, view, r, |t| t.unweighed(change.to_weigh())).flatten(),
+                        _ => None,
+                    };
+                    match (picked, held) {
+                        ((Pick::Whole, why), _) => (Work::Every, why),
+                        (_, Some(held)) => (Work::Every, held),
+                        ((Pick::Change, why), None) => {
                             let ctx = run_session(lake, v, now).await?;
                             let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
                             if over_joins(&plan) {
@@ -4745,11 +4761,17 @@ mod tests {
         let ms = Duration::from_millis;
         let mut t = Timings::default();
         assert_eq!(t.costly(1_000_000), None, "no weighing noted: read");
+        assert_eq!(t.unweighed(1_000_000), None, "nor held off");
         t.ran(&Work::Every, ms(36));
         t.weighed(true, Some((ms(99), 340_000)));
         t.ran(&Work::Every, ms(135));
         assert_eq!(t.whole, Some(ms(36)), "the whole run's time, its weighing taken out");
         let why = t.costly(340_000).expect("99 ms against a fifth of 36");
+        let held = format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)");
+        let mut early = t;
+        assert_eq!(early.unweighed(0).as_deref(), Some(held.as_str()), "the run after a weighing that ran whole is held off");
+        assert_eq!(early.unweighed(340_000), Some(why.clone()), "to_run's check before planning gives costly's words");
+        assert_eq!((early.unweighed(0).as_deref(), early.unweighed(0).as_deref(), early.unweighed(0)), (Some(held.as_str()), Some(held.as_str()), None), "and holds the next two off, as a second weighing in a row that ran whole does");
         assert!(why.contains("read 340000 rows in 99 ms: this one's 340000 would take about 99 ms, more than a fifth of its last whole run's 36 ms"), "{why}");
         assert_eq!(t.costly(20_000), None, "20,000 rows: about 6 ms, within 7");
         t.weighed(false, Some((ms(5), 20_000)));
