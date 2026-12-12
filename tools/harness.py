@@ -6519,7 +6519,7 @@ def guard():
     # is learned here), then EXPLAIN says it spreads over the three (over the fast link, PONDRA_LINK given), and running it again spreads.
     e1 = "SELECT count(*) AS n, sum(v) AS s FROM f WHERE p < 3"
     q(e1, fast.port)
-    explained = json.loads(q("EXPLAIN " + e1, fast.port))
+    explained = q("EXPLAIN " + e1, fast.port)  # (`q` answers the rows, parsed)
     where = [r["plan"] for r in explained if r["plan_type"] == "where"]
     guard_rows = [r["plan"] for r in explained if r["plan_type"] == "guard"]
     before = spreads(fast.port)
