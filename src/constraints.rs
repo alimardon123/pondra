@@ -663,10 +663,9 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
 /// `DROP INDEX name` of a unique index made as a constraint: the table in `schema` holding a UNIQUE of
 /// that name, if one does.
 pub async fn index_of(lake: &Lake, schema: &str, name: &str) -> Result<Option<String>> {
-    for (key, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let table = &key[2..];
-        if crate::text::split(table).0 == schema && m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique) {
-            return Ok(Some(table.to_string()));
+    for (table, m) in crate::store::TABLES.all(&lake.cat).await? {
+        if crate::text::split(&table).0 == schema && m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique) {
+            return Ok(Some(table));
         }
     }
     Ok(None)

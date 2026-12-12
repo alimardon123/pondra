@@ -9733,6 +9733,13 @@ def temps():
         and next(r["_row_id"] for r in got if r["id"] == 1) == before[1]
     run("CREATE TEMP TABLE top AS SELECT who, sum(amount) AS total FROM orders GROUP BY who")
     run("CREATE TEMP VIEW mine AS SELECT o.* FROM orders o JOIN picked USING (id)")
+    try:  # (a name given twice: refused as CREATE VIEW refuses it, 42701)
+        run("CREATE TEMP VIEW twice AS SELECT * FROM (SELECT 1 AS x) a CROSS JOIN (SELECT 2 AS x) b")
+        twice = None
+    except Exception as e:
+        twice = (getattr(e, "sqlstate", None), str(e))
+    checks["CREATE TEMP VIEW refuses a name given twice (42701, as CREATE VIEW does)"] = \
+        twice is not None and twice[0] == "42701" and 'column "x" specified more than once' in twice[1]
     joined = rows("SELECT count(*) AS n FROM mine")
     spread = [call(A.port, "POST", f"/sql?spread={s}", b"SELECT count(*) AS n, sum(o.amount) AS s FROM orders o JOIN picked USING (id)", headers={"x-pondra-session": db.session}) for s in (0, 1)]
     checks["TEMP VIEW, CTAS; a query spread over three nodes reading one runs on its node, with the same answer"] = \
@@ -14347,8 +14354,8 @@ def max_rows():
     tightest (smallest nonzero) of its own and its roles' MAX_ROWS, a superuser to none; any answer SENT TO A CLIENT has at most
     n rows, and when it had more it is cut and the door says so (x-pondra-cut and a WARNING notice over HTTP, pondra.cut in an
     Arrow or Flight SQL schema, "cut" in a typed body, a WARNING notice over Postgres, notices over MCP); a cut answer is never
-    served from a cache unmarked; a write runs whole; a stream of a table's rows whole (which has no end to cut at) is refused at
-    every door; a bad MAX_ROWS is refused with a message saying why."""
+    served from a cache unmarked; a write runs whole, and its own answer (RETURNING, a writing WITH's) is cut too; a stream of a
+    table's rows whole (which has no end to cut at) is refused at every door; a bad MAX_ROWS is refused with a message saying why."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow.ipc as ipc
@@ -14557,6 +14564,48 @@ def max_rows():
     info["writes fed"] = fed
     checks["a write reads whole: ann's writing WITH and a script's FOR loop each insert all 10 rows into u (11-20 audit H1)"] = \
         all(f["count"] == [{"n": 10}] for f in fed.values())
+    # (12-12, set C of the agent benchmark: a write's own answer is a door's answer too, cut as a query's is, `app::cut`. Before,
+    # ann's RETURNING and a writing WITH's answer sent her all 10 rows. Its write still runs whole; Postgres's tag counts the
+    # rows sent, as pgwire counts any rows)
+    returned = {}
+    for name, q in [("RETURNING", "INSERT INTO u SELECT id FROM t RETURNING id"),
+                    ("a WITH's query", "WITH ins AS (INSERT INTO u SELECT id FROM t RETURNING id) SELECT id FROM ins ORDER BY id"),
+                    ("a WITH's RETURNING", "WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")]:
+        as_(boss, "DELETE FROM u")
+        sr, hr, br = raw(ann, q)
+        returned[name] = {"status": sr, "rows": jload(br), "cut": hr.get("x-pondra-cut"), "notices": notes_of(hr), "count": as_(boss, "SELECT count(*) AS n FROM u")}
+    pg_returned = {}
+    try:
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        pc.add_notice_handler(lambda d: pg_returned.setdefault("notices", []).append((d.severity, d.message_primary)))
+        cur = pc.execute("INSERT INTO u SELECT id FROM t RETURNING id")
+        pg_returned.update(rows=cur.fetchall(), tag=cur.statusmessage)
+        pc.close()
+    except Exception as e:
+        pg_returned["error"] = str(e)[:300]
+    pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    locked = {}  # (L3's review: SELECT … FOR UPDATE in a transaction is answered by txn::locked_read, not run_query)
+    try:
+        as_(boss, "GRANT UPDATE ON u TO ann")  # (FOR UPDATE asks UPDATE, as Postgres's does; u holds the 10 rows just written)
+        pc = pg(autocommit=False)
+        pc.add_notice_handler(lambda d: locked.setdefault("notices", []).append((d.severity, d.message_primary)))
+        locked["rows"] = pc.execute("SELECT id FROM u FOR UPDATE").fetchall()
+        pc.rollback()
+        pc.close()
+    except Exception as e:
+        locked["error"] = str(e)[:300]
+    finally:
+        as_(boss, "REVOKE UPDATE ON u FROM ann")
+    info["returned"] = {"http": returned, "pg": pg_returned, "locked": locked}
+    checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
+        all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
+            and r["count"] == [{"n": 10}] for r in returned.values())
+    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows sent (INSERT 0 3, as pgwire counts any rows), all 10 inserted"] = \
+        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 3" and pg_returned["count"] == [{"n": 10}] \
+        and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
+    checks["...and a SELECT … FOR UPDATE in a transaction (ann granted UPDATE on u) sends 3 rows after the WARNING"] = \
+        len(locked.get("rows") or []) == 3 and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in locked.get("notices", []))
     # (11-22 audit M1: a live query's answer is a door's answer too, cut as the others are, and its line says so)
     c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
     try:

@@ -60,7 +60,6 @@ net -> wasm32  11
 node -> wasm32  1
 objects -> extension  1
 objects -> shares  7
-objects -> sso  2
 once -> matches  1
 once -> pattern  1
 oom -> wasm32  5
@@ -116,7 +115,6 @@ types -> pg_casts  1
 udf -> wasm32  4
 users -> crypto  16
 users -> shares  1
-users -> sso  11
 vars -> workspace  1
 vend -> crypto  1
 views -> matches  4

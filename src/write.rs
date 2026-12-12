@@ -998,8 +998,19 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [one] => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
             many => Stmt::Truncate(many.iter().map(|t| object(&t.name)).collect()), // (pgbench -i's: `truncate_each`)
         },
-        Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, .. } => {
-            Stmt::Ddl(vec![Ddl::CreateSchema { name: object(&n), if_not_exists }])
+        Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, with, .. } => {
+            // (`WITH (default_table_format = …, default_file_format = …)`: the schema's defaults for a new table (`set::format_default`))
+            let defaults = with.iter().flatten().map(|o| match o {
+                ast::SqlOption::KeyValue { key, value } => {
+                    let key = key.value.to_lowercase();
+                    crate::set::format_default(&key, &option_text(value)).map(|v| (key, v))
+                }
+                _ => Err(crate::codes::coded("42601", "CREATE SCHEMA … WITH takes default_table_format and default_file_format")),
+            }).collect::<anyhow::Result<std::collections::BTreeMap<String, String>>>();
+            match defaults {
+                Ok(defaults) => Stmt::Ddl(vec![Ddl::CreateSchema { name: object(&n), if_not_exists, defaults }]),
+                Err(e) => Stmt::of_error(&e, format!("{e:#}")),
+            }
         }
         Statement::Drop { object_type, if_exists, names, cascade, purge, .. } => Stmt::Ddl(names.iter().map(object).map(|name| match object_type {
             ast::ObjectType::Schema => Some(Ddl::DropSchema { name, if_exists, cascade }),
@@ -1638,8 +1649,8 @@ fn through_log(meta: &TableMeta, stmt: &Stmt) -> bool {
 
 /// Do views or streaming tasks follow this table?
 pub async fn follows(lake: &Lake, table: &str) -> Result<bool> {
-    let views = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().any(|(_, v)| v.follows(table));
-    Ok(views || lake.cat.scan::<crate::tasks::Task>("k/", "k0").await?.into_iter().any(|(_, t)| t.source == table))
+    let views = crate::views::VIEWS.all(&lake.cat).await?.into_iter().any(|(_, v)| v.follows(table));
+    Ok(views || crate::tasks::STREAMS.all(&lake.cat).await?.into_iter().any(|(_, t)| t.source == table))
 }
 
 /// Run a row query here, its rows shaped once for `t`, the table `name` (`shaped`): in the table's column order and types,
@@ -4039,8 +4050,8 @@ mod section {
     #[test]
     fn a_form_written_wrong_is_refused_in_its_familys_words() {
         for (sql, said) in [
-            ("ALTER DATABASE b RENAME TO c", "expected SET near rename (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding))"),
-            ("ALTER DATABASE b SET (protected = maybe)", "protected is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding))"),
+            ("ALTER DATABASE b RENAME TO c", "expected SET near rename (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
+            ("ALTER DATABASE b SET (protected = maybe)", "protected is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
             ("ALTER VIEW v RENAME w", "expected TO near w (ALTER [MATERIALIZED] VIEW v RENAME TO w)"),
             ("ALTER MATERIALIZED VIEW m DETACH now", "unexpected words near now (ALTER MATERIALIZED VIEW v DETACH)"),
             ("CREATE TABLE c CLONE", "expected a name at the end (CREATE TABLE c [SHALLOW] CLONE t)"),
