@@ -9,7 +9,6 @@ scans src/column_lineage.rs 3
 scans src/constraints.rs 1
 scans src/copy.rs 4
 scans src/ddl.rs 21
-scans src/delta.rs 1
 scans src/ext.rs 4
 scans src/extension.rs 2
 scans src/feeds.rs 1
@@ -19,7 +18,9 @@ scans src/iceberg.rs 1
 scans src/iceberg_rest.rs 1
 scans src/index.rs 2
 scans src/kafka.rs 2
+scans src/monitors.rs 1
 scans src/objects.rs 17
+scans src/outside.rs 1
 scans src/pg_catalog.rs 10
 scans src/prometheus.rs 1
 scans src/rejects.rs 2
