@@ -25,7 +25,7 @@
 //! - **One owner per object**: an apply refuses to change an object another project's apply made.
 //!   In a branch, the tasks an apply makes start suspended, as the branch's own did (ADR-047 §3).
 
-use crate::objects::{ident, materialized_sql, name_sql as quoted, routine_sql, sql_type, table_sql, task_sql}; // (`SHOW CREATE`'s statements: an export reads as it does)
+use crate::objects::{ident, name_sql as quoted, sql_type}; // (`SHOW CREATE`'s statements: an export reads as it does)
 use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
@@ -534,73 +534,31 @@ pub(crate) struct Current {
     pub(crate) shape: Option<Shape>, // (a table's only)
 }
 
+/// The database as held, whoever asks: an apply's plan, export and run read and act on every definition; the asker's
+/// right is checked before (`applier`, `shows_code`, `clones_of`).
+fn held() -> crate::rights::Scope { crate::rights::Scope::everything() }
+
 /// Every object of the lake a project could declare, by its key, as the statement that makes it.
 pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
     let mut out = BTreeMap::new();
-    let mut put = |kind: Kind, name: &str, sql: String, meta: Option<TableMeta>, shape: Option<Shape>| {
-        out.insert(key(kind, name), Current { sql, meta, shape });
-    };
-    for s in crate::ddl::schemas(lake).await?.into_iter().filter(|s| s != crate::text::PUBLIC) {
-        put(Kind::named("schema"), &s, format!("CREATE SCHEMA {}", ident(&s)), None, None);
-    }
-    let materialized: BTreeMap<String, crate::views::View> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), v)).collect();
-    // (a materialized view kept by another record, a topic's feed: its table is that view's, not a table of its own)
-    let kept = crate::objects::kept_views(lake).await?;
-    for (k, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = &k[2..];
-        // (a window view's _final is made with it, views::kept_table: a table named so beside any other view is the project's own)
-        let made = |n: &str| materialized.contains_key(n) || kept.contains_key(n) || n.strip_suffix("_final").is_some_and(|v| materialized.get(v).and_then(|w| crate::views::kept_table(v, w)).as_deref() == Some(n));
-        if crate::sys::hidden(name) || made(name) || meta.ext.is_some() || meta.outside.is_some() {
-            continue;
-        }
-        let m = meta.logical();
-        let shape = Shape { folder: meta.folder(name).to_string(), columns: meta.live().map(|(s, n, _)| (s.to_string(), n.to_string())).collect() };
-        put(Kind::named("table"), name, table_sql(&quoted(name), &m), Some(m), Some(shape));
-    }
-    for (k, s) in lake.cat.scan::<crate::seq::Sequence>("sq/", "sq0").await? {
-        if s.owned.is_none() {
-            // (an identity column's goes with its table, as its statement says)
-            put(Kind::named("sequence"), &k[3..], crate::seq::create_sql(&quoted(&k[3..]), &s), None, None);
-        }
-    }
-    for (k, i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
-        let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(&i.table)).await?;
-        let sql = crate::index::create_sql(&ident(crate::text::split(&k[3..]).1), &quoted(&i.table), &i, meta.as_ref());
-        put(Kind::named("index"), &k[3..], sql, None, None);
-    }
-    for (k, t) in lake.cat.scan::<crate::types::Type>("ty/", "ty0").await? {
-        put(Kind::named("type"), &k[3..], crate::types::create_sql(&quoted(&k[3..]), &t), None, None);
-    }
-    for (name, v) in &materialized {
-        let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(name)).await?;
-        put(Kind::named("materialized view"), name, materialized_sql(&quoted(name), v, meta.as_ref()), None, None);
-    }
-    for (name, k) in &kept {
-        if let Some((sql, _)) = k.written(&quoted(name)) {
-            put(Kind::named("materialized view"), name, sql, None, None);
-        }
-    }
-    for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
-        let name = &k[2..];
-        put(Kind::named("view"), name, format!("CREATE VIEW {}{} AS\n{}", quoted(name), crate::facts::in_list(&v.facts), crate::views::shown(v.sql.trim())), None, None);
-    }
-    for (name, r) in crate::routines::listed(lake).await?.iter() {
-        let kind = match r.what() {
-            "procedure" => Kind::named("procedure"),
-            "macro" => Kind::named("macro"),
-            _ => Kind::named("function"),
+    for mut o in crate::objects::made(lake, &held()).await? {
+        let Some(sql) = o.definition.take() else { continue }; // (a secret; a window view's `_final`)
+        let word = match o.kind {
+            "table function" => "function",
+            "external table" => "view",
+            k => k,
         };
-        put(kind, name, routine_sql(&quoted(name), r), None, None);
-    }
-    for (name, t) in crate::runs::tasks(lake).await?.iter() {
-        put(Kind::named("task"), name, task_sql(&quoted(name), t), None, None);
-    }
-    for (k, u) in lake.cat.scan::<crate::users::User>("u/", "u0").await? {
-        let name = &k[2..];
-        if u.login {
-            continue; // (a user is the environment's, not the project's)
-        }
-        put(Kind::named("role"), name, format!("CREATE ROLE {}", ident(name)), None, None);
+        let Some(kind) = Kind::of(word) else { continue }; // (users, databases, shares…: not a project's)
+        let name = o.local();
+        let (meta, shape) = match (o.kind, o.entry.as_deref()) {
+            ("table", Some(entry)) if entry.ext.is_none() && entry.outside.is_none() => {
+                let shape = Shape { folder: entry.folder(&name).to_string(), columns: entry.live().map(|(s, n, _)| (s.to_string(), n.to_string())).collect() };
+                (Some(entry.logical()), Some(shape))
+            }
+            ("table", _) => continue, // (an external or outside table is the files', not the project's)
+            _ => (None, None),
+        };
+        out.insert(key(kind, &name), Current { sql, meta, shape });
     }
     Ok(out)
 }
@@ -1278,7 +1236,7 @@ async fn making(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who, applie
 /// The admin an APPLY holder below admin acts as for an apply's statements, and for the migrations `capture`
 /// records as run: making the project true takes an admin's statements, and the record keeps who asked.
 pub(crate) fn admin_for(who: &Who, applier: bool) -> Option<crate::auth::Principal> {
-    who.by.clone().filter(|_| applier && who.role < crate::auth::Role::Admin).map(|me| crate::auth::Principal { role: crate::auth::Role::Admin, scope: crate::rights::Scope::everything(), operator: false, ..me }.asking()) // (asked again: its scope is a superuser's, as the WHO the apply runs in)
+    who.by.clone().filter(|_| applier && who.role < crate::auth::Role::Admin).map(|me| crate::auth::Principal { role: crate::auth::Role::Admin, scope: held(), operator: false, ..me }.asking()) // (asked again: its scope is a superuser's, as the WHO the apply runs in)
 }
 
 /// The claim, the apply's statements (`statements`), and its record's end (`making`'s span).

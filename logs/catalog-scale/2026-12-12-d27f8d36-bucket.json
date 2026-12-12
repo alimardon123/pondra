@@ -1,0 +1,115 @@
+{
+ "bin": "/tmp/claude-0/wf/pondra-cs",
+ "lake": "bucket",
+ "steps": [
+  {
+   "tables": 1000,
+   "tables_made_per_s": 112.6,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 4.0,
+   "leader_idle_writes_per_s": 0.0,
+   "commit_insert": {
+    "reads": 10,
+    "writes": 5,
+    "p50_ms": 7.39
+   },
+   "select": {
+    "reads": 7,
+    "writes": 0,
+    "p50_ms": 4.21
+   },
+   "commit_create": {
+    "reads": 8,
+    "writes": 2,
+    "p50_ms": 8.75
+   },
+   "leader_rss_mb": 188.2,
+   "leader_lookup": {
+    "p50_ms": 0.134,
+    "p99_ms": 0.439
+   },
+   "follower_start_s": 0.2746483900000385,
+   "follower_first_query_ms": 17.9,
+   "follower_rss_mb": 148.2,
+   "follower_lookup": {
+    "p50_ms": 0.112,
+    "p99_ms": 0.272
+   },
+   "leader_start_s": 0.27962293799964755,
+   "leader_restarted_rss_mb": 158.1
+  },
+  {
+   "tables": 10000,
+   "tables_made_per_s": 96.7,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 13.6,
+   "leader_idle_writes_per_s": 0.6,
+   "commit_insert": {
+    "reads": 10,
+    "writes": 5,
+    "p50_ms": 7.62
+   },
+   "select": {
+    "reads": 654,
+    "writes": 0,
+    "p50_ms": 7.22
+   },
+   "commit_create": {
+    "reads": 10,
+    "writes": 2,
+    "p50_ms": 9.47
+   },
+   "leader_rss_mb": 303.9,
+   "leader_lookup": {
+    "p50_ms": 0.175,
+    "p99_ms": 0.771
+   },
+   "follower_start_s": 2.468171796000206,
+   "follower_first_query_ms": 100.0,
+   "follower_rss_mb": 187.1,
+   "follower_lookup": {
+    "p50_ms": 0.27,
+    "p99_ms": 1.9
+   },
+   "leader_start_s": 0.6283002009995471,
+   "leader_restarted_rss_mb": 285.0
+  },
+  {
+   "tables": 100000,
+   "tables_made_per_s": 67.6,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 73.0,
+   "leader_idle_writes_per_s": 116.2,
+   "commit_insert": {
+    "reads": 10,
+    "writes": 5,
+    "p50_ms": 8.32
+   },
+   "select": {
+    "reads": 9,
+    "writes": 0,
+    "p50_ms": 6.69
+   },
+   "commit_create": {
+    "reads": 10,
+    "writes": 2,
+    "p50_ms": 7.35
+   },
+   "leader_rss_mb": 855.7,
+   "leader_lookup": {
+    "p50_ms": 0.223,
+    "p99_ms": 1.18
+   },
+   "follower_start_s": 2.4708162269998866,
+   "follower_first_query_ms": 43.1,
+   "follower_rss_mb": 306.8,
+   "follower_lookup": {
+    "p50_ms": 0.149,
+    "p99_ms": 0.783
+   },
+   "leader_start_s": 2.1862783400001717,
+   "leader_restarted_rss_mb": 1064.7
+  }
+ ],
+ "version": "pondra 0.34.0"
+}

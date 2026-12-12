@@ -1025,6 +1025,17 @@ const RECHECK: u64 = 60_000;
 
 fn expiry_key(due: u64, producer: &str) -> String { format!("{EXPIRY}{due:020}/{producer}") }
 
+/// A mark the leader commits by itself, outside the sequencer (a statement's DDL's: `write::apply_once`):
+/// seq 1, with the expiry key `keyed` gives a sequenced one's, so `settle` lets it go after its window.
+pub(crate) fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
+    let mut puts = vec![(producer_key(producer), json(&1u64))];
+    let kept = kept_ms(producer, now);
+    if kept > 0 {
+        puts.push((expiry_key(now + kept, producer), json(&1u64)));
+    }
+    puts
+}
+
 /// A job id for a write that names none: `auto-` and 32 hex digits, kept for the retry window (`store::kept_ms`).
 pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) }
 
