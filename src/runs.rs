@@ -34,6 +34,7 @@ use crate::routines::Who;
 use crate::expander::{Kind, Routine};
 use crate::app::App;
 use crate::store::{json, table_key, Lake, TableMeta};
+use crate::records::Of;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Datelike, TimeZone, Timelike};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -773,11 +774,15 @@ impl Tick {
     fn as_owner(&self, lake: &Lake, name: &str, task: &Task) -> bool { owners(lake, task.owner.as_deref(), &task.what(name)) && owners(lake, self.owner.as_deref(), &self.what(name)) }
 }
 
-pub fn task_key(name: &str) -> String { format!("j/{name}") }
-fn tick_key(name: &str) -> String { format!("jt/{name}") }
+/// A task (`Task`), by name: a statement run on a schedule, or after other tasks.
+pub const TASKS: Of<Task> = Of::new("j/");
+pub fn task_key(name: &str) -> String { TASKS.key(name) }
+/// A task's last tick (`Tick`): when it last ran, and how.
+const LAST_TICKS: Of<Tick> = Of::new("jt/");
+fn tick_key(name: &str) -> String { LAST_TICKS.key(name) }
 
 /// The tasks' runs in the catalog (`records`), beside the task kind's `j/`.
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "jt/", owner: "runs", holds: "a task's last tick: when it last ran (tick_key)" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: LAST_TICKS.prefix, owner: "runs", holds: "a task's last tick: when it last ran (tick_key)" }];
 
 /// `what`, signed with the key of the program that started this process's node on `lake` (`Lake::owner_key`), as hex;
 /// None when no program did. The lake's URL is signed too, so a mark copied into a restored or branched lake holds there

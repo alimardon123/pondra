@@ -20,6 +20,7 @@
 //!   of `gap_secs` between them, each emitted once, when the watermark passes its last row plus
 //!   the gap. A row that falls inside a session already emitted is late, and left out.
 use crate::codes::coded;
+use crate::records::Of;
 use crate::query::{first_table, over, session_for};
 use crate::store::*;
 use anyhow::{bail, ensure, Context, Result};
@@ -210,7 +211,9 @@ pub struct Sessions {
     pub idle_secs: Option<u64>,
 }
 
-pub fn view_key(name: &str) -> String { format!("v/{name}") }
+/// A materialized view (`View`): its query's result, kept current.
+pub const VIEWS: Of<View> = Of::new("v/");
+pub fn view_key(name: &str) -> String { VIEWS.key(name) }
 
 /// The table a materialized view keeps beside its own, `entry` being its entry (`v/{entry}`): an EMIT FINAL view's groups
 /// (`Once::into`; its entry is `{into}$open`), or a window view's `{entry}_final` (`emit`: a view made with the options M16
