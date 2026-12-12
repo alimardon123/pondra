@@ -2722,13 +2722,14 @@ fn same_pool(a: &Pool, b: &Pool) -> bool { std::ptr::addr_eq(Arc::as_ptr(a), Arc
 pub fn exhausted(e: &anyhow::Error) -> bool { format!("{e:#}").contains("Resources exhausted") && crate::codes::of(e) != "53100" }
 
 /// A session made to run frugally: hash joins as sort-merge joins (hash joins can't spill), sorts
-/// keeping 1 MB aside to merge, and the rewrites in `frugal.rs` (a window over whole partitions as a GROUP BY).
+/// keeping 1 MB aside to merge, a ranking's top K by a sort, and the rewrites in `frugal.rs` (a window over whole partitions as a GROUP BY).
 /// Over one partition, where DataFusion plans every join as a hash join, `frugal::SpillingJoins` makes them sort-merge joins.
 pub fn frugal(ctx: &SessionContext) {
     let state = ctx.state_ref();
     let mut state = state.write();
     let o = state.config_mut().options_mut();
     (o.optimizer.prefer_hash_join, o.execution.sort_spill_reservation_bytes) = (false, 1 << 20);
+    o.optimizer.enable_window_topn = false; // (a ranking's top K by a sort, which spills: `PartitionedTopKExec`'s heaps don't)
     crate::frugal::mark(o);
 }
 

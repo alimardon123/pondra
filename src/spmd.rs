@@ -2337,7 +2337,8 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
             Some(Whole)
         }
         "SortExec" | "SortExec(TopK)" | "GlobalLimitExec" => (one? == Whole).then_some(Whole),
-        "BoundedWindowAggExec" | "WindowAggExec" => match single {
+        // (a ranking's top K of each partition, `optimize::LoneRanking`, keeps them as its window does: each partition's rows on one node)
+        "BoundedWindowAggExec" | "WindowAggExec" | "PartitionedTopKExec" => match single {
             true => (one? == Whole).then_some(Whole), // (a window over all rows)
             false => matches!(one?, Keyed | Whole).then_some(one?),
         },
@@ -4665,5 +4666,25 @@ mod tests {
         let mut exchanges = vec![];
         assert_eq!(spread(&p, &mut exchanges), Some(Spread::Keyed));
         assert!(at(&exchanges, &p).is_some(), "past a join of two shuffled sides: sent");
+    }
+
+    /// A ranking's top K of each partition (`optimize::LoneRanking`) spreads as a window over its partitions does: each
+    /// node keeps the top K of the partitions sent to it, by key. Over rows not sent by key, a partition's rows are on
+    /// every node, and it doesn't. TPC-DS q67 ran on one node with it, its top K refused (GCP 12-12d).
+    #[test]
+    fn a_rankings_top_k_of_each_partition_spreads_as_its_window_does() {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::{empty::EmptyExec, expressions::Column, repartition::RepartitionExec};
+        use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let col = |name: &str, at: usize| Arc::new(Column::new(name, at)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+        let sales = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "store_sales", 4_000_000, None, None).unwrap()) as Arc<dyn ExecutionPlan>;
+        let order = || LexOrdering::new([PhysicalSortExpr::new_default(col("k", 0)), PhysicalSortExpr::new(col("v", 1), SortOptions { descending: true, nulls_first: true })]).unwrap();
+        let top = |input: Arc<dyn ExecutionPlan>| Arc::new(PartitionedTopKExec::try_new(input, order(), 1, 100, WindowFnKind::Rank).unwrap()) as Arc<dyn ExecutionPlan>;
+        let keyed = Arc::new(RepartitionExec::try_new(sales.clone(), Partitioning::Hash(vec![col("k", 0)], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
+        assert_eq!(spread(&top(keyed), &mut vec![]), Some(Spread::Keyed), "over its rows sent by key");
+        assert_eq!(spread(&top(sales), &mut vec![]), None, "over each node's share as it is");
     }
 }
