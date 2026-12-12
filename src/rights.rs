@@ -256,18 +256,10 @@ impl From<Refusal> for anyhow::Error {
 /// READ ONLY, its own option or a role's: it reads, whatever it is granted. The session's temporary tables and its
 /// `$variables` write nothing to the lake and never ask (`may_run`); a CALL asks nothing itself, and its statements ask.
 fn reads_only(who: &Principal, action: Action) -> Result<(), Refusal> {
-    match read_only(who) && !matches!(action, Action::Select | Action::SelectAll) {
-        true => Err(Refusal::new(read_only_says(who, action.words()))),
-        false => Ok(()),
+    match matches!(action, Action::Select | Action::SelectAll) {
+        true => Ok(()),
+        false => who.scope.read_only_refusal(&who.name, action.words()).map_or(Ok(()), |words| Err(Refusal::new(words))),
     }
-}
-
-/// Whether `who` is READ ONLY, its own option or a role's (`reads_only`).
-pub fn read_only(who: &Principal) -> bool { who.scope.access.as_ref().is_some_and(|a| a.limits.read_only()) }
-
-/// The words a READ ONLY `who` is refused in, at every door, for what it may not do (`doing`).
-pub fn read_only_says(who: &Principal, doing: &str) -> String {
-    format!("permission denied: {} is READ ONLY (an option of its own or of a role it holds), so it may not {doing}", who.name)
 }
 
 /// WRITES TO BRANCH (step 6 piece 6d): its writes land on its branch alone. A write to anything but its branch's tables
@@ -494,6 +486,14 @@ impl Scope {
 
     /// A user's own quota (`users::quota`); None: whole, which has none.
     pub fn limits(&self) -> Option<crate::users::Limits> { self.access.as_ref().map(|a| a.limits) }
+
+    /// When it is READ ONLY (its own option or a role's: it reads, whatever it is granted), the words `name` is refused in at
+    /// every door for what it may not do (`doing`): a statement's (`reads_only`), and a door's that refuses it before one (the
+    /// HTTP role gate). None: it isn't.
+    pub fn read_only_refusal(&self, name: &str, doing: &str) -> Option<String> {
+        self.access.as_ref().is_some_and(|a| a.limits.read_only())
+            .then(|| format!("permission denied: {name} is READ ONLY (an option of its own or of a role it holds), so it may not {doing}"))
+    }
 
     /// The rows an answer sent to it may have (`MAX_ROWS`, the tightest of its own and its roles': step 6 piece 6b). None:
     /// no limit, as for a superuser and the node.

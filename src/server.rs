@@ -297,8 +297,10 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
                 // (insufficient_privilege at every door: 42501 rides along, and a READ ONLY user is told why, as a statement is)
                 let why = match pin {
                     true => "a pin needs CLONE on this database or a schema of it (GRANT CLONE ON DATABASE … TO …)".to_string(),
-                    false if needed == crate::auth::Role::Write && crate::rights::read_only(&who) => crate::rights::read_only_says(&who, "write"),
-                    false => "this needs more rights than this token's or user's".to_string(),
+                    false => (needed == crate::auth::Role::Write)
+                        .then(|| who.scope.read_only_refusal(&who.name, "write"))
+                        .flatten()
+                        .unwrap_or_else(|| "this needs more rights than this token's or user's".to_string()),
                 };
                 attempt.denied(&who.name, &why).await;
                 error_response(Some(StatusCode::FORBIDDEN), &crate::codes::coded("42501", why))
