@@ -16,11 +16,20 @@
 The write-set rule (§4) says a commit's records may not grow with the tables it doesn't touch: the commit rows
 should read the same at every step. It changes nothing; it is the measure the other pieces are held to.
 
+With `--monitors`, each step also measures the monitors' sweep (the job that looks over the tables' upkeep: hourly on
+the leader, a full look at every table when it first runs, daily, or after a failure). The restarted leader runs with
+PONDRA_TEST_EVERY_SECS=10, so the sweep runs every ten seconds, and each run's seconds and the catalog records it read
+come from /metrics (`pondra_background_run_seconds_total`, `pondra_catalog_records_total`). `monitors_full` is the first
+run from that start: a full look at every table. Then ten tables that hold key facts (`UNIQUE (k) NOT ENFORCED`, two
+duplicate rows each, made at the first step) get one row each, and the next run is measured (`monitors_after_commits`).
+`monitors_idle` is the run after that, with no commit between. The bar: `monitors_after_commits` and `monitors_idle` are
+the same at every step (upkeep follows commits, not tables); `monitors_full` grows with the tables (it is daily).
+
 A CREATE TABLE reads its own records since piece 10c, so the four steps take about half an hour on 4 cores
 (`logs/catalog-scale/`: each run's numbers, and docs/roadmap.md's row "Many tables in one lake").
 
   catalog_scale.py [--bin target/release/pondra] [--lake DIR | s3://bucket/prefix] [--steps 1000,10000,50000,100000]
-                   [--workers 8] [--out results.json]
+                   [--workers 8] [--out results.json] [--monitors]
 
 For a bucket, the node takes AWS_ENDPOINT, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION from the
 environment (MinIO: AWS_ALLOW_HTTP=true)."""
@@ -36,6 +45,7 @@ ap.add_argument("--workers", type=int, default=8, help="requests making tables a
 ap.add_argument("--port", type=int, default=9740)
 ap.add_argument("--lookups", type=int, default=2000)
 ap.add_argument("--out", default="")
+ap.add_argument("--monitors", action="store_true", help="also measure the monitors' sweep at each step (monitors_full, monitors_after_commits, monitors_idle)")
 A = ap.parse_args()
 STEPS = [int(s) for s in A.steps.split(",")]
 OWNER = "catalog-scale-owner-key-0123456789"
@@ -58,11 +68,11 @@ def sql(port, q):
     return call(port, "POST", "/sql", q.encode())
 
 
-def start(port, reader=False):
-    """A node on the lake, and the seconds to its first answer."""
+def start(port, reader=False, extra=None):
+    """A node on the lake, and the seconds to its first answer. `extra`: more of its environment."""
     args = [A.bin, "serve", "--dir", LAKE, "--addr", f"127.0.0.1:{port}"] + (["--reader"] if reader else [])
     t0 = time.perf_counter()
-    p = subprocess.Popen(args, env=ENV, stdout=subprocess.DEVNULL, stderr=open(os.path.join(LOG, f"{port}.stderr"), "a"))
+    p = subprocess.Popen(args, env={**ENV, **(extra or {})}, stdout=subprocess.DEVNULL, stderr=open(os.path.join(LOG, f"{port}.stderr"), "a"))
     NODES.append(p)
     while True:
         if p.poll() is not None:
@@ -176,6 +186,46 @@ def lookups(port):
     return {"p50_ms": round(statistics.median(ts), 3), "p99_ms": round(ts[int(len(ts) * 0.99)], 3)}
 
 
+def monitors_mark(port):
+    """The catalog reads, the monitors' runs and their seconds, as /metrics has them now (one scrape)."""
+    m = call(port, "GET", "/metrics").decode()
+    reads = dict(re.findall(r'pondra_catalog_records_total\{op="(\w+)"\} (\S+)', m)).get("read", 0)
+    runs = dict(re.findall(r'pondra_background_runs_total\{job="(\w+)"\} (\S+)', m)).get("monitors", 0)
+    secs = dict(re.findall(r'pondra_background_run_seconds_total\{job="(\w+)"\} (\S+)', m)).get("monitors", 0)
+    return float(reads), float(runs), float(secs)
+
+
+def monitors_next(port, mark, scrape_reads, cap=1800):
+    """The monitors' next run after `mark`: its seconds, the catalog records it read, and how many runs were counted.
+    Polls /metrics every 0.2 s until its runs rise; each poll is a scrape whose own reads are taken out."""
+    reads0, runs0, secs0 = mark
+    polls, end = 0, time.time() + cap
+    while True:
+        time.sleep(0.2)
+        reads, runs, secs = monitors_mark(port)
+        polls += 1
+        if runs > runs0:
+            return {"seconds": round(secs - secs0, 3), "records_read": max(0, int(round(reads - reads0 - polls * scrape_reads))), "runs": int(runs - runs0)}
+        if time.time() > end:
+            raise RuntimeError(f"the monitors did not run within {cap} s")
+
+
+def monitors(port, scrape_reads, first):
+    """The three monitors' numbers for one start of the leader (see the docstring). `first`: make the key-fact tables."""
+    out = {"monitors_full": monitors_next(port, monitors_mark(port), scrape_reads)}
+    keyed = [f"mk{i:02d}" for i in range(10)]
+    if first:
+        for t in keyed:
+            sql(port, f"CREATE TABLE {t} (k BIGINT, v BIGINT, UNIQUE (k) NOT ENFORCED)")
+            sql(port, f"INSERT INTO {t} VALUES (1, 1), (1, 2)")
+    mark = monitors_mark(port)
+    for i, t in enumerate(keyed):
+        sql(port, f"INSERT INTO {t} VALUES ({i + 2}, 0)")
+    out["monitors_after_commits"] = monitors_next(port, mark, scrape_reads)
+    out["monitors_idle"] = monitors_next(port, monitors_mark(port), scrape_reads)
+    return out
+
+
 def grow(port, have, want):
     def one(i):
         for attempt in range(5):
@@ -224,7 +274,9 @@ try:
         row["leader_idle_later_reads_per_s"], row["leader_idle_later_writes_per_s"] = idle_rate(A.port, base)
         # (the leader again on the lake as grown: what a restart or a failover costs at this many tables)
         stop(leader)
-        leader, row["leader_start_s"] = start(A.port)
+        leader, row["leader_start_s"] = start(A.port, extra={"PONDRA_TEST_EVERY_SECS": "10"} if A.monitors else None)
+        if A.monitors:  # (at once: the first sweep runs from the start, and rss_settled's seconds would pass it)
+            row.update(monitors(A.port, base[0], first=n == STEPS[0]))
         row["leader_restarted_rss_mb"] = rss_settled(leader.pid)
         out["steps"].append(row)
         print(json.dumps(row), flush=True)
