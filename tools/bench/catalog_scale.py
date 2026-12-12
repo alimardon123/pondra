@@ -6,7 +6,8 @@
 - what one statement reads and writes: `pondra_catalog_records_total` around one INSERT into one table, one SELECT
   of one table (`select`) and one CREATE TABLE, the least of five tries, less what reading /metrics reads itself
   (`metrics_scrape_reads`), each try in a quiet moment; a node's own rounds read and write records too, shown as
-  the idle rates;
+  the idle rates, taken again after the follower's part (`leader_idle_later_*`: a grow's commits are let go after
+  the grace, so the leader's rounds drain them for a couple of minutes after it);
 - the leader's resident memory;
 - a follower's start (to its first answer), its resident memory once settled, and its first query's latency;
 - the leader's start again on the grown lake (to its first answer), and its resident memory once settled after it;
@@ -219,6 +220,8 @@ try:
         row["follower_rss_mb"] = rss_settled(follower.pid)
         row["follower_lookup"] = lookups(A.port + 1)
         stop(follower)
+        # (the leader idle again, minutes after the grow: what its rounds keep doing once the grow's garbage went)
+        row["leader_idle_later_reads_per_s"], row["leader_idle_later_writes_per_s"] = idle_rate(A.port, base)
         # (the leader again on the lake as grown: what a restart or a failover costs at this many tables)
         stop(leader)
         leader, row["leader_start_s"] = start(A.port)
