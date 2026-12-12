@@ -14037,12 +14037,19 @@ def read_only():
         except Exception as e:
             return f"ERROR {e}"[:400]
 
-    def mcp_write(auth, q):
-        r = as_(auth, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {"sql": q}}}), path="/mcp")
+    def mcp_write(auth, q, tool="write"):
+        r = as_(auth, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"sql": q}}}), path="/mcp", timeout=60)
         try:
             return r["result"]["content"][0]["text"]
         except Exception:
             return str(r)[:400]
+
+    def told(auth, body, path="/sql", timeout=60):  # (status, SQLSTATE, words) as the HTTP door answers, a refusal included
+        import http.client as web  # (this mode's `http` is the HTTP door's answers)
+        c = web.HTTPConnection("127.0.0.1", A.port, timeout=timeout)
+        c.request("POST", path, body.encode(), {"Authorization": auth})
+        r = c.getresponse()
+        return r.status, r.getheader("x-pondra-sqlstate"), r.read().decode(errors="replace")
 
     def produce(who, password, topic, value):
         pr = KafkaProducer(bootstrap_servers=f"127.0.0.1:{A.port + 20}", security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN",
@@ -14120,6 +14127,10 @@ def read_only():
     checks["Flight SQL's writes are refused, naming READ ONLY"] = "is READ ONLY" in doors["flight insert"] and "is READ ONLY" in doors["flight delete"]
     checks["MCP's write tool is refused, naming READ ONLY"] = "is READ ONLY" in doors["mcp write"]
     checks["a Kafka produce into notes is refused: it is not delivered"] = doors["kafka produce"].startswith("ERROR")
+    # Rows through /append: refused at the door as every write is, 403 with 42501 and naming READ ONLY (L6's set C probes, 12-12)
+    appended = told(bot, json.dumps({"id": 3, "body": "append"}), path="/append/notes")
+    checks["its rows through /append are refused: 403, x-pondra-sqlstate 42501, naming READ ONLY"] = \
+        appended[:2] == (403, "42501") and "is READ ONLY" in appended[2]
     # CALL: a procedure that only reads runs; one that writes is refused at its INSERT, each statement checked as the caller's
     called = {"peek": as_(bot, "CALL peek()"), "jot": as_(bot, "CALL jot()")}
     checks["a CALL runs for a READ ONLY user when the procedure only reads"] = "ERROR" not in str(called["peek"])
@@ -14128,8 +14139,11 @@ def read_only():
     kept = as_(boss, "SELECT id, body FROM notes ORDER BY id")
     checks["every refused write changed nothing: notes still holds its one row"] = kept == [{"id": 1, "body": "first"}]
     # The role's one-second STATEMENT_TIMEOUT reaches its member
-    slow = as_(bot, "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)", timeout=60)
-    checks["bot's long query is stopped by its role's one-second STATEMENT_TIMEOUT, with a message starting quota:"] = "quota:" in str(slow)
+    long = "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)"
+    slow, mcp_slow = told(bot, long), mcp_write(bot, long, tool="query")
+    checks["bot's long query is stopped by its role's one-second STATEMENT_TIMEOUT, with a message starting quota:, and 57014 as over "
+           "Postgres: HTTP 503 with x-pondra-sqlstate 57014, MCP's SQLSTATE 57014"] = \
+        slow[:2] == (503, "57014") and "quota:" in slow[2] and mcp_slow.startswith("SQLSTATE 57014") and "quota:" in mcp_slow
     # A superuser holding the role takes no option from it
     boss_in = as_(boss, "INSERT INTO notes VALUES (7, 'boss')")
     checks["a superuser holding the role takes no option from it: its INSERT into notes works"] = isinstance(boss_in, dict) and boss_in.get("rows") == 1
@@ -14140,7 +14154,7 @@ def read_only():
     back = as_(bot, "INSERT INTO notes VALUES (8, 'back')")
     checks["after ALTER ROLE agent READ WRITE, bot's INSERT into notes works"] = "ERROR" not in str(altered) and isinstance(back, dict) and back.get("rows") == 1
     info = {"setup": setup, "reads": reads, "http": http, "pg": pg_refused, "temp": temp, "var": var, "doors": doors, "called": called,
-            "kept": kept, "slow": str(slow)[:300], "boss_in": boss_in, "flags": flags, "altered": altered, "back": back}
+            "kept": kept, "slow": str(slow)[:300], "mcp_slow": mcp_slow[:300], "appended": appended, "boss_in": boss_in, "flags": flags, "altered": altered, "back": back}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"read_only": checks, "ok": ok, "info": info}, indent=1, default=str))
