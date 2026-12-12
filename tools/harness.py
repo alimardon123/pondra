@@ -4288,6 +4288,33 @@ def refreshed():
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
         "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
+    # (J8 piece 2: a GROUP BY over tables joined on equal columns that moves at ticks is kept by key: each tick works out the
+    # groups its tables' changes touched, or runs whole where that reads fewer rows, and == its query after each)
+    q("CREATE TABLE jo (region VARCHAR, customer VARCHAR, coupon VARCHAR, amount DOUBLE, ts TIMESTAMP)")
+    q("CREATE TABLE jt (customer VARCHAR, tier VARCHAR)")
+    q("INSERT INTO jo " + ORDER_ROWS.format(1, 300))
+    q("INSERT INTO jt SELECT 'c' || CAST(value AS VARCHAR), CASE WHEN value % 2 = 0 THEN 'gold' ELSE 'plain' END FROM generate_series(0, 12)")
+    joined = {
+        "j_dist": ("SELECT t.tier, count(DISTINCT o.customer) AS n, median(o.amount) AS m FROM jo o JOIN jt t ON o.customer = t.customer GROUP BY t.tier", "1"),
+        "j_med": ("SELECT o.customer, t.tier, median(o.amount) AS m, count(*) AS n FROM jo o JOIN jt t ON o.customer = t.customer GROUP BY o.customer, t.tier", "1, 2"),
+        "j_left": ("SELECT t.customer, count(DISTINCT o.region) AS n FROM jt t LEFT JOIN jo o ON o.customer = t.customer GROUP BY t.customer", "1"),
+    }
+    for name, (query, _) in joined.items():
+        q(f"CREATE MATERIALIZED VIEW {name} SCHEDULE '1 minute' AS {query}")
+    joined_way = {r["name"]: (r["refresh"], r["reason"]) for r in q("SELECT name, refresh, reason FROM pondra.flows WHERE name IN ('j_dist', 'j_med', 'j_left')")}
+    joined_same = []
+    for step in ([], ["INSERT INTO jo " + ORDER_ROWS.format(301, 330)], ["INSERT INTO jo VALUES ('east', 'c11', NULL, 5.5, TIMESTAMP '2026-11-01 00:00:00')"],
+                 ["UPDATE jt SET tier = 'gold' WHERE customer = 'c1'"], ["DELETE FROM jo WHERE customer = 'c2'"], ["INSERT INTO jt VALUES ('c99', 'gold')"],
+                 ["INSERT INTO jo " + ORDER_ROWS.format(331, 360), "CHECKPOINT"]):
+        for s in step:
+            q(s)
+        for name, (query, by) in joined.items():
+            q(f"REFRESH MATERIALIZED VIEW {name}")
+            # (its tick's pick, from its keys or whole, for the dump: the rows are the check)
+            joined_same.append([step[:1], name, q(f"SELECT why FROM pondra.flows WHERE name = '{name}'")[0]["why"], _bykey_same(q, name, query, by, secs=5)])
+    for name in joined:
+        q(f"DROP MATERIALIZED VIEW {name}")
+    q("DROP TABLE jo"); q("DROP TABLE jt")
     q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP MATERIALIZED VIEW r5"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held AS SELECT count(*) AS n FROM loaded")
@@ -4374,6 +4401,9 @@ def refreshed():
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
         "a schedule on a GROUP BY view kept from each change keeps it by key (M17)": scheduled_way[0]["refresh"] == "by key" and scheduled_way[0]["moves"] == "SCHEDULE '1 minute'" and "SCHEDULE '1 minute'" in scheduled_way[0]["reason"],
+        "a GROUP BY over tables joined on equal columns that moves at ticks is kept by key (J8 piece 2): == its query after each REFRESH, past inserts, a padded group's first row, the joined table's update, a delete, a joined row no order meets and a CHECKPOINT":
+            len(joined_way) == 3 and all(w == "by key" and "the groups a change touches are worked out again" in why for w, why in joined_way.values())
+            and len(joined_same) == 21 and all(s[-1] for s in joined_same),
         "refused by name: AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
             "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"]
             and "2 different schedules" in moves_refused["two schedules"],
@@ -4403,7 +4433,7 @@ def refreshed():
     if not ok:
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
                           "shown": shown, "refused": refused, "asked_now": asked_now, "moved": moved, "moves": moves, "shown_moves": shown_moves,
-                          "kept_task": kept_task, "moves_refused": moves_refused, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
+                          "kept_task": kept_task, "moves_refused": moves_refused, "joined_way": joined_way, "joined_same": joined_same, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
         sys.exit(1)  # (`all` counts a section that ends so as failed: without it, a false check here passed CI)
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
@@ -8905,8 +8935,11 @@ def ids():
     q("INSERT INTO t VALUES (300)")
     q("INSERT INTO t SELECT value FROM generate_series(1000, 1999)")  # (a bulk INSERT: files, a block of its own)
     after = q("SELECT (SELECT _row_id >> 32 FROM t WHERE i = 300) AS restarted, (SELECT min(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_lo, (SELECT max(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_hi")
-    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart the next, a bulk INSERT the one after"] = hwm >= 300 and first == [{"lo": b0, "hi": b0, "n": 300}] \
-        and after == [{"restarted": b0 + 1, "bulk_lo": b0 + 2, "bulk_hi": b0 + 2}]
+    # (later, not next: a node that starts to lead sweeps the monitors at once, through a producer of its own, whose block
+    # may come first: monitors.rs, #1489)
+    a = after[0]
+    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart a later one, a bulk INSERT one of its own after that"] = hwm >= 300 \
+        and first == [{"lo": b0, "hi": b0, "n": 300}] and b0 < a["restarted"] < a["bulk_lo"] == a["bulk_hi"]
     if not A.s3:
         big = (1 << 24) + 10
         q("CREATE TABLE wide (i BIGINT)")
@@ -14037,12 +14070,19 @@ def read_only():
         except Exception as e:
             return f"ERROR {e}"[:400]
 
-    def mcp_write(auth, q):
-        r = as_(auth, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {"sql": q}}}), path="/mcp")
+    def mcp_write(auth, q, tool="write"):
+        r = as_(auth, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"sql": q}}}), path="/mcp", timeout=60)
         try:
             return r["result"]["content"][0]["text"]
         except Exception:
             return str(r)[:400]
+
+    def told(auth, body, path="/sql", timeout=60):  # (status, SQLSTATE, words) as the HTTP door answers, a refusal included
+        import http.client as web  # (this mode's `http` is the HTTP door's answers)
+        c = web.HTTPConnection("127.0.0.1", A.port, timeout=timeout)
+        c.request("POST", path, body.encode(), {"Authorization": auth})
+        r = c.getresponse()
+        return r.status, r.getheader("x-pondra-sqlstate"), r.read().decode(errors="replace")
 
     def produce(who, password, topic, value):
         pr = KafkaProducer(bootstrap_servers=f"127.0.0.1:{A.port + 20}", security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN",
@@ -14120,6 +14160,10 @@ def read_only():
     checks["Flight SQL's writes are refused, naming READ ONLY"] = "is READ ONLY" in doors["flight insert"] and "is READ ONLY" in doors["flight delete"]
     checks["MCP's write tool is refused, naming READ ONLY"] = "is READ ONLY" in doors["mcp write"]
     checks["a Kafka produce into notes is refused: it is not delivered"] = doors["kafka produce"].startswith("ERROR")
+    # Rows through /append: refused at the door as every write is, 403 with 42501 and naming READ ONLY (L6's set C probes, 12-12)
+    appended = told(bot, json.dumps({"id": 3, "body": "append"}), path="/append/notes")
+    checks["its rows through /append are refused: 403, x-pondra-sqlstate 42501, naming READ ONLY"] = \
+        appended[:2] == (403, "42501") and "is READ ONLY" in appended[2]
     # CALL: a procedure that only reads runs; one that writes is refused at its INSERT, each statement checked as the caller's
     called = {"peek": as_(bot, "CALL peek()"), "jot": as_(bot, "CALL jot()")}
     checks["a CALL runs for a READ ONLY user when the procedure only reads"] = "ERROR" not in str(called["peek"])
@@ -14128,8 +14172,11 @@ def read_only():
     kept = as_(boss, "SELECT id, body FROM notes ORDER BY id")
     checks["every refused write changed nothing: notes still holds its one row"] = kept == [{"id": 1, "body": "first"}]
     # The role's one-second STATEMENT_TIMEOUT reaches its member
-    slow = as_(bot, "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)", timeout=60)
-    checks["bot's long query is stopped by its role's one-second STATEMENT_TIMEOUT, with a message starting quota:"] = "quota:" in str(slow)
+    long = "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)"
+    slow, mcp_slow = told(bot, long), mcp_write(bot, long, tool="query")
+    checks["bot's long query is stopped by its role's one-second STATEMENT_TIMEOUT, with a message starting quota:, and 57014 as over "
+           "Postgres: HTTP 503 with x-pondra-sqlstate 57014, MCP's SQLSTATE 57014"] = \
+        slow[:2] == (503, "57014") and "quota:" in slow[2] and mcp_slow.startswith("SQLSTATE 57014") and "quota:" in mcp_slow
     # A superuser holding the role takes no option from it
     boss_in = as_(boss, "INSERT INTO notes VALUES (7, 'boss')")
     checks["a superuser holding the role takes no option from it: its INSERT into notes works"] = isinstance(boss_in, dict) and boss_in.get("rows") == 1
@@ -14140,7 +14187,7 @@ def read_only():
     back = as_(bot, "INSERT INTO notes VALUES (8, 'back')")
     checks["after ALTER ROLE agent READ WRITE, bot's INSERT into notes works"] = "ERROR" not in str(altered) and isinstance(back, dict) and back.get("rows") == 1
     info = {"setup": setup, "reads": reads, "http": http, "pg": pg_refused, "temp": temp, "var": var, "doors": doors, "called": called,
-            "kept": kept, "slow": str(slow)[:300], "boss_in": boss_in, "flags": flags, "altered": altered, "back": back}
+            "kept": kept, "slow": str(slow)[:300], "mcp_slow": mcp_slow[:300], "appended": appended, "boss_in": boss_in, "flags": flags, "altered": altered, "back": back}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"read_only": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -14154,7 +14201,8 @@ def max_rows():
     tightest (smallest nonzero) of its own and its roles' MAX_ROWS, a superuser to none; any answer SENT TO A CLIENT has at most
     n rows, and when it had more it is cut and the door says so (x-pondra-cut and a WARNING notice over HTTP, pondra.cut in an
     Arrow or Flight SQL schema, "cut" in a typed body, a WARNING notice over Postgres, notices over MCP); a cut answer is never
-    served from a cache unmarked; a write runs whole; a bad MAX_ROWS is refused with a message saying why."""
+    served from a cache unmarked; a write runs whole; a stream of a table's rows whole (which has no end to cut at) is refused at
+    every door; a bad MAX_ROWS is refused with a message saying why."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow.ipc as ipc
@@ -14376,6 +14424,41 @@ def max_rows():
     info["live"] = live_line
     checks["GET /live as ann answers 3 rows, its line saying \"cut\": 3 (11-22 audit M1)"] = \
         isinstance(live_line, dict) and live_line.get("cut") == 3 and [r["id"] for r in live_line.get("rows", [])] == [1, 2, 3]
+
+    # (12-12, set C of the agent benchmark: a stream of a table's rows has no end to cut at, so ann may not read one whole,
+    # at any door: `rights::uncut`. Before, /watch and MCP's changes sent her all 10. A key's one row is still hers)
+    for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, v VARCHAR)", "INSERT INTO k VALUES (1, 'a'), (2, 'b')", "GRANT SELECT ON k TO ann"]:
+        as_(boss, q)
+    whole = {"watch": as_(ann, "", "GET", "/watch/t?after=0", timeout=5), "lookup": as_(ann, "", "GET", "/lookup/k/1"),
+             "iceberg": as_(ann, "", "GET", "/v1/namespaces/default/tables/t")}
+    mc = as_(ann, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "t", "after": 0}}}), path="/mcp")
+    whole["mcp changes"] = mc["result"]["content"][0]["text"] if isinstance(mc, dict) and mc.get("result", {}).get("isError") else f"not refused: {str(mc)[:300]}"
+    try:
+        import pyarrow.flight as pafl
+        fc = pafl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}")
+        fopts = pafl.FlightCallOptions(headers=[fc.authenticate_basic_token("ann", PW)])
+        whole["flight follow"] = f"not refused: {fc.do_get(pafl.Ticket(json.dumps({'table': 't', 'after': 0, 'follow': False}).encode()), fopts).read_all().num_rows} rows"
+    except Exception as e:
+        whole["flight follow"] = f"{type(e).__name__}: {e}"
+    try:
+        import kafka as kp
+        kc = kp.KafkaConsumer(bootstrap_servers=f"127.0.0.1:{A.port + 20}", security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN",
+                              sasl_plain_username="ann", sasl_plain_password=PW, group_id=None, enable_auto_commit=False, consumer_timeout_ms=3000)
+        ktp = kp.TopicPartition("t", 0)
+        kc.assign([ktp])
+        kc.seek_to_beginning(ktp)
+        try:
+            whole["kafka fetch"] = f"not refused: {len(list(kc))} messages"
+        finally:
+            kc.close()
+    except Exception as e:
+        whole["kafka fetch"] = f"{type(e).__name__}: {e}"
+    info["whole"] = whole
+    capped_said = "MAX_ROWS 3 holds ann (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at"
+    checks["a stream of a table's rows whole is refused at every door, saying MAX_ROWS has no end to cut it at: /watch, the Iceberg catalog, MCP's changes, Flight's follow"] = \
+        all(capped_said in str(whole[d]).replace("\\'", "'") for d in ("watch", "iceberg", "mcp changes", "flight follow"))
+    checks["...and a key's one row, which MAX_ROWS never cuts, is served: /lookup/k/1 answers its row"] = whole["lookup"] == [{"id": 1, "v": "a"}]
+    checks["...and Kafka's fetch, TOPIC_AUTHORIZATION_FAILED: no message of t"] = "TopicAuthorization" in whole["kafka fetch"]
 
     # A superuser takes no option from a role
     sb, hb, body_b = raw(boss, "SELECT id FROM t ORDER BY id")
@@ -20468,11 +20551,14 @@ def begin():
             c.execute(f"INSERT INTO {t('w')} VALUES (1)")
             noted = any("before this write" in m for m in notes)
             c.execute("ROLLBACK")
-            r["written"] = (noted, rows(o, t("w")))
+            # (the hidden tk and w go a moment after their answers: the lake's count waits for rolled's n0 and the three kept
+            # (s, pt and the other session's tk), so the follower's `made` and T9 count from a lake without them. The follower
+            # once read its n0 while the leader's w was still counted; w's drop and its own hidden table left it n0: 0, not 1)
+            r["written"] = (noted, rows(o, t("w")), settled(n0 + 3))
         t10[door] = r
     info["t10"] = t10
     want10 = {"made": (([], "42P01", 1), [], [(1, "a")], True), "rolled": ("42P01", "42P01", True, "42P01"), "again": ([(1, 5)], None),
-              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (False, "42P01")}
+              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (False, "42P01", True)}
     checks["A CREATE TABLE with a key, an identity, a CHECK or partitions in a transaction is its own until COMMIT (T10, leader and follower): others read no table until COMMIT, then the table, its identity numbering from 1; ROLLBACK leaves neither the table nor its sequence; no notice; another session's CREATE of its name meanwhile refuses the COMMIT (42P07)"] = \
         all(t10[d] == want10 for d in ("leader", "follower"))
     # (step 10, T9) A write to a table the transaction's CREATE TABLE made under a hidden name is kept under the name, as any

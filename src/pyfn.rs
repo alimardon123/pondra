@@ -25,36 +25,8 @@ use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use serde_json::json;
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use crate::text::{is_json_type, loose};
-
-/// A SQL type as DataFusion reads it (`VARCHAR` → Utf8, `DOUBLE` → Float64, `INT[]` → a list),
-/// strings as plain Utf8; `VARIANT` and `JSON` are JSON text, and so are the types the lake holds as
-/// checked text (`types::declared`: `UUID`, `JSON`, `JSONB`, `VARCHAR(n)`, whose length a parameter or
-/// a result ignores, as Postgres does). Worked out once per type.
-pub async fn arrow_of(sql_type: &str) -> Result<DataType> {
-    static SEEN: LazyLock<Mutex<HashMap<String, DataType>>> = LazyLock::new(Default::default);
-    if let Some(t) = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sql_type) {
-        return Ok(t.clone());
-    }
-    let t = match is_json_type(Some(sql_type)) || crate::types::declared(sql_type)?.is_some() {
-        true => DataType::Utf8,
-        false => {
-            let df = SessionContext::new().sql(&format!("SELECT CAST(NULL AS {sql_type}) AS v")).await?;
-            plain(df.schema().field(0).data_type())
-        }
-    };
-    SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sql_type.to_string(), t.clone());
-    Ok(t)
-}
-
-fn plain(t: &DataType) -> DataType {
-    match t {
-        DataType::List(f) | DataType::LargeList(f) => DataType::List(Arc::new(Field::new("item", plain(f.data_type()), true))),
-        t => crate::answer::stored(t),
-    }
-}
 
 /// Python functions, as an extension: what a lake keeps for them (`Answered`, the lake's state for them: `lake_state.rs`).
 /// A statement's session gets the Python functions it names (`engine::Tier::Mentioned`).
@@ -65,6 +37,7 @@ pub static PYTHON: crate::registry::BuiltIn = crate::registry::BuiltIn {
         let states = r.section_mut::<crate::lake_state::Registered>();
         states.add::<Answered>();
         states.add::<crate::python::Workers>();
+        r.section_mut::<crate::routines::Pythons>().set(&crate::python::HOOK);
         r.section_mut::<crate::engine::Functions>().mentioned("python", |lake, ctx, calls| Box::pin(register(lake, ctx, calls)));
     },
 };
@@ -78,7 +51,7 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
         let mut args = vec![];
         for p in &r.params {
             args.push(match &p.ty {
-                Some(t) if !loose(Some(t)) => Some(arrow_of(t).await.with_context(|| format!("{name}: {t}"))?),
+                Some(t) if !loose(Some(t)) => Some(crate::routines::arrow_of(t).await.with_context(|| format!("{name}: {t}"))?),
                 _ => None, // (any value)
             });
         }
@@ -87,12 +60,12 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
             Kind::Table => {
                 let mut fields = vec![];
                 for (c, t) in crate::expander::columns_of(r.returns.as_deref().unwrap_or_default())? {
-                    fields.push(Field::new(c, arrow_of(&t).await?, true));
+                    fields.push(Field::new(c, crate::routines::arrow_of(&t).await?, true));
                 }
                 ctx.register_udtf(name, Arc::new(TableFn { name: name.clone(), routine, args, schema: Arc::new(Schema::new(fields)), answers: answers.clone(), workers: workers.clone() }));
             }
             _ => {
-                let returns = arrow_of(r.returns.as_deref().context("RETURNS")?).await?;
+                let returns = crate::routines::arrow_of(r.returns.as_deref().context("RETURNS")?).await?;
                 let signature = match args.iter().all(Option::is_some) {
                     true => Signature::exact(args.iter().flatten().cloned().collect(), Volatility::Volatile),
                     false => Signature::new(TypeSignature::Any(args.len()), Volatility::Volatile),

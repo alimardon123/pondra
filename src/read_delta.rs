@@ -31,7 +31,7 @@ pub static DELTA: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::outside::Views>().add(&crate::delta::VIEW);
         r.section_mut::<crate::store::Published>().add("delta logs", crate::delta::delta_log); // (written, never read: `store::published`)
         r.section_mut::<crate::lake_state::Registered>().add::<Logs>();
-        r.section_mut::<crate::lake_state::Registered>().add::<crate::delta::Publishing>(); // (its publishing's turn, and what it last published)
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::delta::Heads>(); // (each table's Delta log as this node last wrote it)
         #[cfg(feature = "doors")] // (how the sharing door reads a shared table: `objects::shared_version`)
         r.section_mut::<crate::objects::SharedReader>().set(shared_version);
     },
@@ -144,7 +144,8 @@ impl Logs {
 /// replayed (`Logs`) until the record changes, and a file's deletion vector is made again only once more of its rows
 /// are deleted. None: a table Delta can't carry (a keyed table's files before they are merged, a type Delta has none of).
 pub async fn served(lake: &crate::store::Lake, table: &str, meta: &crate::store::TableMeta, at: Option<u64>) -> anyhow::Result<Option<Arc<Log>>> {
-    use crate::delta::{add, columns, load, metadata, name, protocol, publishable, table_schema, vector};
+    use crate::delta::{add, columns, load, metadata, name, protocol, table_schema, vector};
+    use crate::outside::publishable;
     use crate::stamps::{files_at, held_at, newest, rewound};
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
     let Some(schema) = table_schema(meta, meta.mapped()) else { return Ok(None) };

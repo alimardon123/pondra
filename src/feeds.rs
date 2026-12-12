@@ -10,20 +10,13 @@
 use crate::app::App;
 use crate::store::{json, producer_key, table_key, Lake, TableMeta};
 use anyhow::{ensure, Context, Result};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use crate::views::{feed_key, Feed}; // (the record is the views': `ddl` keeps it with its view)
 use std::time::Duration;
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
-pub struct Feed {
-    pub topic: String, // the topic's table (an `ext:` name)
-    pub sql: String,   // the view's query, over that table
-    #[serde(default)]
-    pub latest: bool, // start from the records written after the view was made (else the earliest kept)
-}
-
-pub fn feed_key(view: &str) -> String { format!("fd/{view}") } // (`f/` is the functions')
+/// What makes a topic's view, in the registry (`views::Feeders`): `create`.
+pub(crate) const FEEDER: crate::views::Feeder = crate::views::Feeder { create: |lake, name, sql, topic, options| Box::pin(create(lake, name, sql, topic, options)) };
 
 /// The feeds' records in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "fd/", owner: "feeds", holds: "a view's feed: where its consumers read from (feed_key)" }];

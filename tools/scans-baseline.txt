@@ -8,7 +8,6 @@ scans src/column_lineage.rs 1
 scans src/constraints.rs 1
 scans src/copy.rs 4
 scans src/ddl.rs 17
-scans src/delta.rs 1
 scans src/ext.rs 2
 scans src/extension.rs 2
 scans src/feeds.rs 1
@@ -18,7 +17,9 @@ scans src/iceberg.rs 1
 scans src/iceberg_rest.rs 1
 scans src/index.rs 2
 scans src/kafka.rs 2
+scans src/monitors.rs 1
 scans src/objects.rs 17
+scans src/outside.rs 1
 scans src/pg_catalog.rs 7
 scans src/prometheus.rs 1
 scans src/rejects.rs 1
@@ -27,11 +28,11 @@ scans src/routines.rs 1
 scans src/seq.rs 4
 scans src/server.rs 1
 scans src/shares.rs 3
-scans src/sso.rs 1
 scans src/store.rs 2
 scans src/tier.rs 4
 scans src/txn.rs 1
 scans src/types.rs 1
 scans src/udf.rs 1
 scans src/undrop.rs 5
+scans src/users.rs 1
 scans src/views.rs 1
