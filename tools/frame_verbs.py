@@ -188,9 +188,10 @@ def js_chunk(entry):
 
 
 def block(chunks, mark, end, indent):
+    """The marker lines around the chunks: Python's defs are separated by a blank line, JavaScript's one-liners are not."""
     out = [indent + mark]
     for i, chunk in enumerate(chunks):
-        if i:
+        if i and indent == "    ":
             out.append("")
         out += chunk
     return out + [indent + end]
