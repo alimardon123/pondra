@@ -305,6 +305,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::users::SignIns>();
             states.add::<crate::users::Turns>();
             states.add::<crate::users::Memory>();
+            states.add::<crate::users::Providers>();
             states.add::<crate::temp::Sessions>();
             states.add::<crate::follow::Reads>();
             states.add::<crate::follow::Watched>();

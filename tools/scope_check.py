@@ -88,9 +88,9 @@ def counts():
     return out
 
 
-def load():
+def load(path=BASELINE):
     base = Counter()
-    for line in open(BASELINE):
+    for line in open(path):
         line = line.split("#", 1)[0].strip()
         if line:
             kind, rel, n = line.split()
@@ -98,11 +98,11 @@ def load():
     return base
 
 
-def notes():
+def notes(path=BASELINE):
     """The baseline's own words, which --write-baseline keeps: its comment lines after the first, and each count's note
     (`reads python.rs 1  # why it stays`)."""
     head, of = [], {}
-    for i, line in enumerate(open(BASELINE) if os.path.exists(BASELINE) else []):
+    for i, line in enumerate(open(path) if os.path.exists(path) else []):
         body, _, note = line.rstrip("\n").partition("#")
         if body.strip() and note.strip():
             kind, rel, _ = body.split()

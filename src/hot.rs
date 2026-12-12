@@ -78,7 +78,7 @@ struct State {
 
 struct Col {
     arrays: Arc<Vec<ArrayRef>>,
-    ranges: Option<Ranges>,
+    ranges: Option<crate::scan::Bounds>,
     bytes: usize,
     sizes: Arc<Sizes>,
     read: Instant,
@@ -128,10 +128,6 @@ fn buffers(d: &ArrayData, f: &mut dyn FnMut(&datafusion::arrow::buffer::Buffer))
     d.child_data().iter().for_each(|c| buffers(c, f));
 }
 
-/// A column's least and greatest value in each batch of a file (null: none known), and each
-/// batch's nulls and rows, as Parquet's statistics give them for a row group.
-type Ranges = Arc<[ArrayRef; 4]>;
-
 /// A file's hot columns as one scan takes them: each column's arrays (a batch each), each batch's rows, and the
 /// ranges of the columns that have them. A batch is put together only when the scan reads it (`HotSource::open`),
 /// so planning costs a few steps a file, not a step a batch.
@@ -140,7 +136,7 @@ struct Held {
     columns: Vec<Arc<Vec<ArrayRef>>>,
     sizes: Vec<Arc<Sizes>>, // (each column's)
     rows: Arc<Vec<usize>>,
-    ranges: Arc<HashMap<String, Ranges>>,
+    ranges: Arc<HashMap<String, crate::scan::Bounds>>,
 }
 
 impl Held {
@@ -451,10 +447,10 @@ impl Hot {
         if cut.iter().any(|c| lens(c) != rows) {
             return;
         }
-        let held: Vec<(Vec<ArrayRef>, Option<Ranges>, Sizes)> = cut
+        let held: Vec<(Vec<ArrayRef>, Option<crate::scan::Bounds>, Sizes)> = cut
             .into_iter()
             .map(|c| {
-                let ranges = ranges(&c);
+                let ranges = crate::scan::bounds(&c);
                 let arrays = whole(c);
                 let sizes = Sizes::of(&arrays);
                 (arrays, ranges, sizes)
@@ -646,7 +642,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
         if rows.get_or_insert_with(|| n.clone()) != &n {
             anyhow::bail!("{}: its columns read in batches of other sizes", f.name());
         }
-        ranged[i] = ranges(&a);
+        ranged[i] = crate::scan::bounds(&a);
         out[i] = whole(a);
     }
     // The batches' rows (a file none of whose fields are read: from a read of no column), and the fields made, not read.
@@ -657,7 +653,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
     for (i, f) in fields.iter().enumerate().filter(|(i, _)| roots[*i].is_none()) {
         let mut batches = rows.iter().map(|&n| Ok(RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?));
         let a = arrays(f, &mut batches, &mut vec![])?;
-        ranged[i] = ranges(&a);
+        ranged[i] = crate::scan::bounds(&a);
         out[i] = whole(a);
     }
     let mut at = 0u64;
@@ -673,7 +669,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
 }
 
 /// What `decode` gives: each batch's rows, each column's arrays (a batch each), and each column's ranges.
-type Decoded = (Vec<usize>, Vec<Vec<ArrayRef>>, Vec<Option<Ranges>>);
+type Decoded = (Vec<usize>, Vec<Vec<ArrayRef>>, Vec<Option<crate::scan::Bounds>>);
 
 /// A file's batches of one column copied into one allocation of their own (invariant 212), each buffer a piece of
 /// it that says its own size. Kept in the decoder's buffers, the columns sat among its short-lived
@@ -770,47 +766,6 @@ fn numbers(a: &ArrayRef) -> Option<datafusion::arrow::array::Float64Array> {
         _ => a.clone(),
     };
     Some(cast(&wide, &DataType::Float64).ok()?.as_primitive::<datafusion::arrow::datatypes::Float64Type>().clone())
-}
-
-/// Each batch's least and greatest value, for a column whose order can rule a batch out: not
-/// floats (a NaN sorts apart, invariant 65) or strings (rarely in order, and costly to keep).
-fn ranges(arrays: &[ArrayRef]) -> Option<Ranges> {
-    use datafusion::arrow::array::AsArray;
-    use datafusion::arrow::compute::{max, min};
-    use datafusion::arrow::datatypes::*;
-    use datafusion::common::ScalarValue;
-    fn ends<T: ArrowPrimitiveType>(a: &ArrayRef) -> Option<(ScalarValue, ScalarValue)>
-    where
-        T::Native: datafusion::arrow::datatypes::ArrowNativeTypeOp,
-    {
-        let p = a.as_primitive::<T>();
-        Some((ScalarValue::new_primitive::<T>(min(p), a.data_type()).ok()?, ScalarValue::new_primitive::<T>(max(p), a.data_type()).ok()?))
-    }
-    let one = |a: &ArrayRef| match a.data_type() {
-        DataType::Int8 => ends::<Int8Type>(a),
-        DataType::Int16 => ends::<Int16Type>(a),
-        DataType::Int32 => ends::<Int32Type>(a),
-        DataType::Int64 => ends::<Int64Type>(a),
-        DataType::UInt8 => ends::<UInt8Type>(a),
-        DataType::UInt16 => ends::<UInt16Type>(a),
-        DataType::UInt32 => ends::<UInt32Type>(a),
-        DataType::UInt64 => ends::<UInt64Type>(a),
-        DataType::Date32 => ends::<Date32Type>(a),
-        DataType::Date64 => ends::<Date64Type>(a),
-        DataType::Timestamp(TimeUnit::Second, _) => ends::<TimestampSecondType>(a),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => ends::<TimestampMillisecondType>(a),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => ends::<TimestampMicrosecondType>(a),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => ends::<TimestampNanosecondType>(a),
-        DataType::Time32(TimeUnit::Second) => ends::<Time32SecondType>(a),
-        DataType::Time32(TimeUnit::Millisecond) => ends::<Time32MillisecondType>(a),
-        DataType::Time64(TimeUnit::Microsecond) => ends::<Time64MicrosecondType>(a),
-        DataType::Time64(TimeUnit::Nanosecond) => ends::<Time64NanosecondType>(a),
-        DataType::Decimal128(..) => ends::<Decimal128Type>(a),
-        _ => None,
-    };
-    let (lo, hi): (Vec<_>, Vec<_>) = arrays.iter().map(one).collect::<Option<Vec<_>>>()?.into_iter().unzip();
-    let count = |n: fn(&ArrayRef) -> usize| Arc::new(datafusion::arrow::array::UInt64Array::from_iter_values(arrays.iter().map(|a| n(a) as u64))) as ArrayRef;
-    Some(Arc::new([ScalarValue::iter_to_array(lo).ok()?, ScalarValue::iter_to_array(hi).ok()?, count(|a| a.null_count()), count(|a| a.len())]))
 }
 
 /// A field of `batch`, whose first row is the file's `at`-th: a system column from the file's
@@ -1374,7 +1329,7 @@ impl DataSource for HotSource {
     fn try_pushdown_filters(&self, filters: Vec<Arc<dyn PhysicalExpr>>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<FilterPushdownPropagation<Arc<dyn DataSource>>> {
         let below = vec![PushedDown::No; filters.len()];
         let schema = self.schema.clone();
-        let skips = |f: &Arc<dyn PhysicalExpr>| DynamicFilterTracking::classify(f).contains_dynamic_filter() || datafusion::physical_expr::utils::collect_columns(f).iter().any(|c| schema.field_with_name(c.name()).is_ok_and(|f| ranges(&[new_null_array(f.data_type(), 0)]).is_some()));
+        let skips = |f: &Arc<dyn PhysicalExpr>| DynamicFilterTracking::classify(f).contains_dynamic_filter() || datafusion::physical_expr::utils::collect_columns(f).iter().any(|c| schema.field_with_name(c.name()).is_ok_and(|f| crate::scan::has_bounds(f.data_type())));
         let useful: Vec<_> = filters.into_iter().filter(skips).collect();
         if useful.is_empty() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(below));
@@ -1478,7 +1433,7 @@ struct Skip {
     keep: Option<Vec<bool>>,
     next: usize, // (the batch from which a moved filter is looked at again)
     gap: usize,
-    stats: Mutex<HashMap<String, Option<Ranges>>>, // (the partition's ranges of a column, made when first asked)
+    stats: Mutex<HashMap<String, Option<crate::scan::Bounds>>>, // (the partition's ranges of a column, made when first asked)
     metrics: Arc<crate::metrics::Metrics>, // (its node's: the batches skipped are counted there)
 }
 
@@ -1510,13 +1465,13 @@ impl Skip {
     }
 
     /// The partition's batches' ranges of `column` (one per batch), if it has them.
-    fn ranges(&self, column: &str) -> Option<Ranges> {
+    fn ranges(&self, column: &str) -> Option<crate::scan::Bounds> {
         let mut stats = self.stats.lock().unwrap();
         stats
             .entry(column.to_string())
             .or_insert_with(|| {
                 // (a run of one file's batches in order is one slice: a partition holds hundreds)
-                let mut runs: Vec<(&Ranges, usize, usize)> = Vec::new();
+                let mut runs: Vec<(&crate::scan::Bounds, usize, usize)> = Vec::new();
                 for &(file, batch) in &self.list {
                     let r = self.files[file as usize].ranges.get(column)?;
                     let batch = batch as usize;
@@ -2040,7 +1995,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)]));
         let file = |from: i64| {
             let arrays: Vec<ArrayRef> = (0..2i64).map(|b| Arc::new(Int64Array::from_iter_values(from + 4 * b..from + 4 * b + 4)) as ArrayRef).collect();
-            let ranges_of = HashMap::from([("i".to_string(), ranges(&arrays).expect("a range for i"))]);
+            let ranges_of = HashMap::from([("i".to_string(), crate::scan::bounds(&arrays).expect("a range for i"))]);
             Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![4, 4]), ranges: Arc::new(ranges_of) }
         };
         let files = vec![file(0), file(8)];
@@ -2093,7 +2048,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let held = |key: &dyn Fn(i64) -> i64| {
             let arrays: Vec<ArrayRef> = (0..64i64).map(|b| Arc::new(Int64Array::from_iter_values((b * 1000..b * 1000 + 1000).map(key))) as ArrayRef).collect();
-            let ranges_of = HashMap::from([("k".to_string(), ranges(&arrays).expect("a range for k"))]);
+            let ranges_of = HashMap::from([("k".to_string(), crate::scan::bounds(&arrays).expect("a range for k"))]);
             vec![Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
         };
         let small = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(5000..5010))])?;

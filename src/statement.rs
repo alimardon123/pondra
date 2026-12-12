@@ -295,7 +295,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         // (a `dyn` future, as `routines::one_boxed` is: its locking read's and plan's drop glue made once, here)
         let read: futures::future::BoxFuture<'_, Result<Option<crate::answer::Answer>>> = Box::pin(async {
             match crate::txn::locked_read(app, &one.text, &who.scope).await? {
-                Some(rows) => Ok(Some(written(rows, takes, &app.lake)?.1)),
+                Some(rows) => Ok(Some(written(crate::app::cut(rows, who.scope.max_rows())?.0, takes, &app.lake)?.1)), // (`MAX_ROWS`: a door's answer, cut as a query's is)
                 None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
         });
@@ -1430,7 +1430,7 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     let applying = crate::protect::APPLYING.try_with(|_| ()).is_ok();
     let applied = async move { if applying { crate::protect::APPLYING.scope((), go).await } else { go.await } };
     // (a lent token's code holds a slot: what it calls takes none; traced with PONDRA_TRACE_QUERY; boxed where it is made: `query::told`)
-    let statement = Box::pin(crate::query::traced(crate::python::holder(vars.is_some(), applied)));
+    let statement = Box::pin(crate::query::traced(crate::routines::holder(vars.is_some(), applied)));
     // (what it said before its first piece is in the header; what it says later goes with its answer's End)
     match crate::query::told(&node, statement, true, ended).await {
         (crate::query::Told::Done(out), heard) => Said { reply: settled(out).await, heard, session },
