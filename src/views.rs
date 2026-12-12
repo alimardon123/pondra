@@ -1018,6 +1018,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // (a table's columns are the types the query runs with, not the planner's: it types `1e15` as a negative scale)
     let typed = |p: &LogicalPlan| -> Result<Vec<(String, String)>> { Ok(crate::query::run_schema(&ctx, p)?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect()) };
     let shown = typed(&plan)?; // (the view's columns, as it is read)
+    crate::friendly::planned_twice(shown.iter().map(|(n, _)| n.as_str()))?; // (one of each name, 42701)
     let written = sql;
     // Its query run again (ADR-056, ADR-059) when the rows alone can't keep it, or when it moves at ticks: by
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
@@ -1078,7 +1079,12 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         }
         let (rule, why) = match by_key {
             true => (Rule::ByKey, format!("{words}: the groups the commits since its last tick touched are worked out again")),
-            false => (Rule::Whole, format!("{words}: the whole query is run again at each tick")),
+            false => {
+                // (12-11 audit L4: no key to work out by, so each tick reruns the whole query and compares its rows: said at
+                // CREATE, not only in EXPLAIN and pondra.flows)
+                crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                (Rule::Whole, format!("{words}: the whole query is run again at each tick"))
+            }
         };
         return rerun(rule, Some(why), said).await;
     }
@@ -2441,13 +2447,13 @@ pub(crate) fn alone(p: &LogicalPlan, grouped: bool) -> bool {
 /// `runs` names each batch of `new` (same table, same place): its producer, whose job it names (`rejects::run`).
 /// A view that drops rows works out each run's rows on their own, so each reject names its own; any
 /// other view takes a table's new rows at once, as it did, and its rows name the runs it had.
-async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>) -> Result<Vec<(String, RecordBatch)>> {
+/// `views`: the lake's, `in_order` (`derive_hook` reads them).
+async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>, views: Vec<(String, View)>) -> Result<Vec<(String, RecordBatch)>> {
     let (mut out, mut made) = (vec![], BTreeMap::<String, Vec<(RecordBatch, String)>>::new());
     let fed = |t: &str| -> Option<Vec<(RecordBatch, String)>> {
         let named = runs.get(t);
         new.get(t).map(|b| b.iter().enumerate().map(|(i, b)| (b.clone(), named.and_then(|r| r.get(i)).map_or(String::new(), |p| crate::rejects::run(p).to_string()))).collect())
     };
-    let views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
     let followed: std::collections::HashSet<String> = views.iter().map(|(_, v)| v.source.clone()).collect();
     for (target, v) in views {
         if !v.inline() {
@@ -2824,8 +2830,17 @@ pub fn hook() -> crate::log::CommitHook {
     crate::log::CommitHook { name: "views", derive: derive_hook, refused, commit: commit_hook, led: forget }
 }
 
+/// Every flush's: `derive`'s future, big and moved into its box whole, is made only for a flush whose rows feed an inline view,
+/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`).
 fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
-    Box::pin(derive(lake, new, by))
+    Box::pin(async move {
+        let views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
+        let fed = |t: &String| new.contains_key(t) || new.contains_key(&crate::sys::deleted(t));
+        if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
+            return Ok(vec![]);
+        }
+        Box::pin(derive(lake, new, by, views)).await
+    })
 }
 
 fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>)>> {
@@ -2951,7 +2966,7 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
         let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}),
             crate::runs::Started { by: Some(format!("commit {upto}")), ..crate::runs::Started::of("view.fill") });
-        match fill_one(lake, log, name, &v, upto, producer).await {
+        match Box::pin(fill_one(lake, log, name, &v, upto, producer)).await { // (boxed: every commit wakes `fill_all`; only a view still filling gets here)
             // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
             // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
             Ok(Filling::Streams(filling)) => {
@@ -3416,23 +3431,14 @@ fn null_sums(plan: &LogicalPlan) -> bool {
 /// own commit, so a change from then on works the groups it touches out again (`subtracts`), never taking a sum to 0 where
 /// SQL gives NULL (12-10 audit H1). Not asked which column it sums: one summing another column of `table` works its groups
 /// out again too after this rare ALTER, slower on a change of old rows, never wrong. A view of a materialized view reads its
-/// table's columns as nullable already (`not_null_read`), so it is not followed.
+/// table's columns as nullable already (`not_null_read`), so the walk follows plain views alone (`ddl::readers_through`).
 pub(crate) async fn sums_nullable(lake: &Lake, table: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let (mut puts, mut asked, mut follow) = (vec![], std::collections::BTreeSet::new(), vec![table.to_string()]);
-    while let Some(read) = follow.pop() {
-        for key in crate::ddl::reader_keys(lake, &read).await? {
-            if !asked.insert(key.clone()) {
-                continue;
-            }
-            if let Some(view) = key.strip_prefix("q/") {
-                follow.push(view.to_string()); // (a view of it: what reads that reads it too)
-            } else if let Some(view) = key.strip_prefix("v/") {
-                let at = table_key(view);
-                if let Some(mut m) = lake.cat.get::<TableMeta>(&at).await?.filter(|m| !m.null_sums && m.merge.values().any(|f| f == "sum")) {
-                    m.null_sums = true;
-                    puts.push((at, json(&m)));
-                }
-            }
+    let mut puts = vec![];
+    for view in crate::ddl::readers_through(lake, table, &["q/"]).await?.iter().filter_map(|k| k.strip_prefix("v/")) {
+        let at = table_key(view);
+        if let Some(mut m) = lake.cat.get::<TableMeta>(&at).await?.filter(|m| !m.null_sums && m.merge.values().any(|f| f == "sum")) {
+            m.null_sums = true;
+            puts.push((at, json(&m)));
         }
     }
     Ok(puts)
@@ -3693,11 +3699,12 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         ("kind", s(&|i, _| Some(kinds[i].to_string()))),
         ("refresh", s(&|_, (_, v)| Some(v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string()))),
         ("reason", s(&|_, (_, v)| v.rerun.as_ref().map(|b| b.reason.clone()))),
-        ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none)
+        ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none, and for a reader who can't see its code: the plan's shape is its code's, 12-11 audit L7)
             let mut how = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
             for (_, v) in &views {
-                v.how.iter().for_each(|n| how.values().append_value(n));
-                how.append(!v.how.is_empty());
+                let shown = code_for_caller(scope, || &v.how).filter(|h| !h.is_empty());
+                shown.into_iter().flatten().for_each(|n| how.values().append_value(n));
+                how.append(shown.is_some());
             }
             std::sync::Arc::new(how.finish()) as datafusion::arrow::array::ArrayRef
         }),
