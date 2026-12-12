@@ -537,7 +537,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 return;
             }
             let _lock = a.lock.lock().await; // (the lock tiering publishes under: `app::App::tier_step`)
-            if let Err(e) = crate::delta::publish_all(&l).await {
+            if let Err(e) = crate::outside::publish_all(&l).await {
                 eprintln!("publishing at start: {e:#}");
             }
         });
@@ -8914,7 +8914,7 @@ mod tests {
                 async move {
                     crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     app.tier_all(0).await.unwrap();
-                    crate::delta::publish_all(&app.lake).await.unwrap();
+                    crate::outside::publish_all(&app.lake).await.unwrap();
                 }
             };
             let id = |v: Option<i64>| {
@@ -9282,7 +9282,7 @@ mod tests {
             // (I3-d: the published table lists every spec, ours k as Iceberg's k + 1 and one with no partitions as 0, a field
             // again keeping its id; each file in a manifest of its own spec's)
             app.tier_all(0).await.unwrap();
-            crate::delta::publish_all(&lake).await.unwrap();
+            crate::outside::publish_all(&lake).await.unwrap();
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("p")).await.unwrap().unwrap();
             let dir = format!("data/{}/metadata", meta.folder("p"));
             let v = String::from_utf8(lake.object(&format!("{dir}/version-hint.text")).await.unwrap().to_vec()).unwrap();
@@ -9306,7 +9306,7 @@ mod tests {
                 crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                 app.tier_all(0).await.unwrap();
             }
-            crate::delta::publish_all(&lake).await.unwrap();
+            crate::outside::publish_all(&lake).await.unwrap();
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c")).await.unwrap().unwrap();
             let dir = format!("data/{}/metadata", meta.folder("c"));
             let v = String::from_utf8(lake.object(&format!("{dir}/version-hint.text")).await.unwrap().to_vec()).unwrap();

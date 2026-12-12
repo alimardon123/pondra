@@ -13,7 +13,7 @@
 //!
 //! Other lakes are attached with `--attach name=dir` when a node starts, or in SQL with
 //! `ATTACH 'dir' AS name` (kept in the catalog, so every node attaches it) and `DETACH name`.
-use crate::delta::Copies;
+use crate::outside::Copies;
 use crate::store::{json, table_key, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1938,7 +1938,7 @@ pub async fn folder_used(lake: &Lake, folder: &str) -> Result<Vec<(String, Use)>
 
 /// A table's entries set aside as a drop sets them (leader, under the lock): kept to be undropped when `kept`, as `dt/` with
 /// its changed rows' old versions; taken out of every share (`shares::tables_moved`). The caller's commit deletes the table's own
-/// entries and its published states (`delta::Copies`), and deletes their objects after it: until then other engines still
+/// entries and its published states (`outside::Copies`), and deletes their objects after it: until then other engines still
 /// find the table's copies, so nothing is unpublished here. Returns the puts, and the shares it left.
 pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Option<String>)> {
     let mut puts = vec![];
@@ -2017,7 +2017,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     };
     names_kept(lake).await?;
     let at = lake.visible();
-    crate::delta::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
+    crate::outside::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
     let mut notes = vec![];
     for c in d.meta.links() {
         let Some((parent, _)) = c.references.as_ref() else { continue };
@@ -2033,7 +2033,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
         }
     }
     lake.cat.commit(puts, &[key]).await?;
-    crate::delta::publish_all(lake).await?; // (other engines see it again, if it published)
+    crate::outside::publish_all(lake).await?; // (other engines see it again, if it published)
     Ok(match notes.is_empty() {
         true => j!({"table": name, "undropped": true}),
         false => j!({"table": name, "undropped": true, "notice": notes.join("; ")}),
@@ -3044,7 +3044,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     puts.extend(deleted_follows(lake, &name, &m).await?);
     lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
     if !m.publish.is_empty() {
-        crate::delta::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
+        crate::outside::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
     Ok(j!({"table": name, "altered": what}))
 }
@@ -3606,7 +3606,7 @@ pub(crate) async fn column_placed(lake: &Lake, name: &str, m: &mut TableMeta, co
 /// Once columns moved: other engines list them in SQL's order too, the table's and its readers' that list them anew.
 async fn published_after_move(lake: &Lake, m: &TableMeta, readers: &[String]) -> Result<()> {
     if !m.publish.is_empty() || readers.iter().any(|r| r.contains("new order")) {
-        crate::delta::publish_all(lake).await?;
+        crate::outside::publish_all(lake).await?;
     }
     Ok(())
 }
@@ -3669,7 +3669,7 @@ async fn place_view_column(lake: &Lake, name: &str, column: &str, place: &Place)
     let (puts, readers) = keep_readers(lake, name, column, typed(&was), typed(&now)).await?;
     if !puts.is_empty() {
         lake.cat.commit(puts, &[]).await?;
-        crate::delta::publish_all(lake).await?;
+        crate::outside::publish_all(lake).await?;
     }
     let mut out = j!({"view": name, "altered": {"column": column, "place": place.sql()}});
     if let Some(n) = notice {

@@ -367,7 +367,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
 
 /// Is `m` to publish as Iceberg with a struct column, its files not yet checked for the struct's field ids
 /// (`TableMeta::struct_ids`)? Then `maintain` takes it in the next round (`Brief::untidy`) and rewrites those without
-/// them, and it publishes as Iceberg after that, not before (`delta::publish_named`). A table with no files has none to
+/// them, and it publishes as Iceberg after that, not before (`outside::publish_named`). A table with no files has none to
 /// check: it publishes at once, empty (ADR-028).
 pub fn unchecked(m: &TableMeta) -> bool {
     !m.struct_ids && (!m.files.is_empty() || m.sealed.is_some()) && m.publish.iter().any(|f| f == "iceberg") && m.live().any(|(_, _, t)| crate::column::struct_fields_of(t).is_some())
@@ -428,7 +428,7 @@ async fn struct_ids(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: D
 /// A file a tenth or more of whose rows were deleted by position: `maintain` rewrites it.
 /// An upsert table that others read, each round (ADR-029 §4): the rows its new files shadow in
 /// older ones — older versions of their keys — and the new files' delete markers become positions,
-/// so other engines read one row per key between compactions (`delta::publishable`). Pondra's own
+/// so other engines read one row per key between compactions (`outside::publishable`). Pondra's own
 /// reads pass over them: the newest row per key is theirs anyway (`query::files_once`). `older`:
 /// look for the new keys in the older files (a squash's output shadows nothing new).
 async fn shadow(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[String], older: bool) -> Result<()> {
@@ -1346,7 +1346,7 @@ pub fn metric_lines(tables: &Tables, per_table: bool) -> [Vec<(String, f64)>; 5]
     samples
 }
 
-/// How often a leader's rounds read every table again (`refresh`, `delta::publish_named`): between sweeps they read only
+/// How often a leader's rounds read every table again (`refresh`, `outside::publish_named`): between sweeps they read only
 /// the tables committed since their last round, so a table a round missed waits at most this. Every commit names its
 /// tables to them (`Catalog::written`), and a gap or a new snapshot reads every table at once: the sweep is only the net
 /// under that. Once a minute it read 1,700 entries a second on an idle leader of 100,000 tables.
@@ -2509,7 +2509,7 @@ mod tests {
     /// A table about to publish as Iceberg with a struct column (5-TY-c3e): a file whose struct's fields have no field ids,
     /// as Pondra wrote them before, is rewritten with them first (DuckDB's `iceberg_scan` read its fields as NULLs), its
     /// rows as they were; a file with them stays. Until that is done the table is `unchecked`, which Iceberg's publishing
-    /// waits for (`delta::publish_named`).
+    /// waits for (`outside::publish_named`).
     #[tokio::test]
     async fn a_structs_older_file_is_rewritten_with_its_fields_ids_before_it_publishes_as_iceberg() -> Result<()> {
         use datafusion::arrow::array::StructArray;
