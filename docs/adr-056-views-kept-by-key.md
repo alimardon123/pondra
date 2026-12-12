@@ -58,4 +58,6 @@ touches.
 - A run reads its touched groups' rows whole; a group of millions of rows that changes every second
   is better served incrementally (`approx_distinct`) or refreshed with a `lag`.
 - Next: refreshed views for what can't be kept by key (`ORDER BY … LIMIT` across groups, joins
-  whose other table changes, `now()`), then joins kept by key on their join key.
+  whose other table changes, `now()`), then joins kept by key on their join key. (Windows over tables
+  joined on their key are; so is a `GROUP BY` over tables joined on equal columns that moves at ticks,
+  from format 28: J8 piece 2, `rerun::by_steps`.)

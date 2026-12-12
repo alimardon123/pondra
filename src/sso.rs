@@ -9,7 +9,7 @@ use crate::store::{json, Lake};
 use crate::words::{Words, W};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64U, Engine};
-use serde::{Deserialize, Serialize};
+use crate::users::{provider_key, providers, shaped, Claimed, Provider};
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -20,52 +20,10 @@ use std::time::Duration;
 /// and, on a lake with no other user, the lake for one nobody signs in to (invariant 412).
 pub const FORMAT: u32 = 5;
 
-pub fn key(name: &str) -> String { format!("ip/{name}") }
-
-/// An identity provider, as `CREATE IDENTITY PROVIDER` made it.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Provider {
-    pub issuer: String,
-    pub client_id: String, // (the console's app at the provider: its ID tokens' audience)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub audience: Vec<String>, // (other audiences its tokens may carry: drivers', services')
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>, // (a secret's name: the client's secret the console's sign-in sends, ADR-074 §5)
-    pub user_claim: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roles_claim: Option<String>,
-    #[serde(default)]
-    pub any: bool, // (USERS 'any': anyone it vouches for; else only users made here)
-    pub scopes: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub postgres_oauth: bool, // (POSTGRES 'oauth': the Postgres port asks its users for OAUTHBEARER, psql 18's, not a password)
-}
-
-impl Provider {
-    /// The statement that makes it: what `pondra.objects` and `SHOW CREATE` show.
-    pub fn sql(&self, name: &str) -> String {
-        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
-        let mut o = vec![format!("ISSUER {}", q(&self.issuer)), format!("CLIENT_ID {}", q(&self.client_id))];
-        if !self.audience.is_empty() {
-            o.push(format!("AUDIENCE ({})", self.audience.iter().map(|a| q(a)).collect::<Vec<_>>().join(", ")));
-        }
-        o.extend(self.secret.as_deref().map(|s| format!("SECRET {}", q(s))));
-        o.push(format!("USER_CLAIM {}", q(&self.user_claim)));
-        o.extend(self.roles_claim.as_deref().map(|r| format!("ROLES_CLAIM {}", q(r))));
-        o.push(format!("USERS {}", q(if self.any { "any" } else { "listed" })));
-        o.push(format!("SCOPES {}", q(&self.scopes)));
-        o.extend(self.label.as_deref().map(|l| format!("LABEL {}", q(l))));
-        o.extend(self.postgres_oauth.then(|| "POSTGRES 'oauth'".to_string()));
-        format!("CREATE IDENTITY PROVIDER {name} ({})", o.join(", "))
-    }
-}
-
 // ---------------------------------------------------------------- statements
 
 /// The identity providers' extension (ADR-074): its statements in the registry's statements section, by their words
-/// (step 8, PR 8b), and the lake's providers as a state of the lake (`Providers`, step 2 PR 10a). The core carries the
+/// (step 8, PR 8b), and the engine's single sign-on, `users::Ssos` (`HOOK`). The core carries the
 /// statements out (`Ddl::Users`), so they stand in for their run and right until it has its own.
 pub static SSO: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "sso",
@@ -74,7 +32,7 @@ pub static SSO: crate::registry::BuiltIn = crate::registry::BuiltIn {
         let s = r.section_mut::<crate::statements::Statements>();
         ENTRIES.iter().for_each(|e| s.add(e));
         r.section_mut::<crate::refusals::Refusals>().add(&ALTER);
-        r.section_mut::<crate::lake_state::Registered>().add::<Providers>();
+        r.section_mut::<crate::users::Ssos>().set(&HOOK);
     },
 };
 
@@ -217,10 +175,16 @@ pub(crate) fn reachable(url: &str) -> bool {
 
 // ---------------------------------------------------------------- the leader carries them out
 
+/// What the engine asks of single sign-on (`users::Sso`), added by `SSO`.
+const HOOK: crate::users::Sso = crate::users::Sso {
+    create: |lake, name, p, replace, if_not_exists| Box::pin(create(lake, name, p, replace, if_not_exists)),
+    check: |lake, token| Box::pin(check(lake, token)),
+};
+
 /// Leader: make (or replace) a provider. Its issuer is asked for its keys first, so a mistyped one is
 /// refused here, not at everyone's sign-in; with it the lake is marked as signed (invariant 412).
 pub async fn create(lake: &Lake, name: String, p: Provider, replace: bool, if_not_exists: bool) -> Result<Value> {
-    if lake.cat.get::<Value>(&key(&name)).await?.is_some() {
+    if lake.cat.get::<Value>(&provider_key(&name)).await?.is_some() {
         ensure!(replace || if_not_exists, "identity provider {name} already exists (CREATE OR REPLACE IDENTITY PROVIDER changes it)");
         if !replace {
             return Ok(j!({"identity_provider": name, "unchanged": true}));
@@ -233,10 +197,10 @@ pub async fn create(lake: &Lake, name: String, p: Provider, replace: bool, if_no
     let found = fetch(&p.issuer).await.with_context(|| format!("identity provider {name}: its issuer {} was asked for its keys", p.issuer))?;
     let keys = found.1.len();
     let open = !crate::users::signed(lake).await && !crate::users::any(lake).await; // (a lake served with tokens is marked: invariant 379)
-    let mut puts = vec![(key(&name), json(&p))];
+    let mut puts = vec![(provider_key(&name), json(&p))];
     puts.extend(crate::users::signed_mark(lake).await?);
     lake.cat.commit(puts, &[]).await?;
-    forget(lake);
+    crate::users::forget_providers(lake);
     remember(&p.issuer, Ok(found));
     let mut out = j!({"identity_provider": name, "issuer": p.issuer, "keys": keys});
     if open {
@@ -246,53 +210,15 @@ pub async fn create(lake: &Lake, name: String, p: Provider, replace: bool, if_no
     Ok(out)
 }
 
-pub async fn drop(lake: &Lake, name: &str, if_exists: bool) -> Result<Value> {
-    if lake.cat.get::<Value>(&key(name)).await?.is_none() {
-        ensure!(if_exists, "no identity provider {name}");
-        return Ok(j!({"identity_provider": name, "dropped": false}));
-    }
-    lake.cat.commit(vec![], &[key(name)]).await?;
-    forget(lake);
-    Ok(j!({"identity_provider": name, "dropped": true}))
-}
-
-/// What this node worked out from the providers goes at once (elsewhere, within `users::fresh`'s second).
-fn forget(lake: &Lake) {
-    if let Ok(p) = lake.state::<Providers>() {
-        *p.0.lock().unwrap() = None;
-    }
-    crate::users::forget(lake);
-}
-
-/// The lake's identity providers as of a catalog version (`users::fresh`): every sign-in by token reads them.
-#[derive(Default)]
-pub struct Providers(Mutex<Option<(crate::users::Stamp, Instant, Arc<Vec<(String, Provider)>>)>>);
-impl crate::lake_state::LakeState for Providers { const NAME: &'static str = "sso"; const ABOUT: &'static str = "its identity providers, as of a catalog version"; fn make() -> Self { Providers::default() } }
-
-/// The lake's providers, by name.
-pub async fn all(lake: &Lake) -> Result<Arc<Vec<(String, Provider)>>> {
-    let version = crate::users::stamp(lake);
-    let providers = lake.state::<Providers>().ok(); // (none: no cache, the providers are read each time)
-    if let Some(c) = providers.as_ref().and_then(|p| p.0.lock().unwrap().clone()).filter(|c| crate::users::fresh(lake, version, c.0, c.1)) {
-        return Ok(c.2);
-    }
-    let found: Vec<(String, Provider)> = lake.cat.scan::<Provider>("ip/", "ip0").await?.into_iter().map(|(k, p)| (k[3..].to_string(), p)).collect();
-    let found = Arc::new(found);
-    if let Some(p) = &providers {
-        *p.0.lock().unwrap() = Some((version, Instant::now(), found.clone()));
-    }
-    Ok(found)
-}
-
 /// `GET /sso`: each provider's name, label and issuer, for a sign-in page's buttons (nothing secret).
 pub async fn listed(lake: &Lake) -> Value {
-    let all = all(lake).await.unwrap_or_default();
+    let all = providers(lake).await.unwrap_or_default();
     j!({"providers": all.iter().map(|(n, p)| j!({"name": n, "label": p.label.clone().unwrap_or_else(|| n.clone()), "issuer": p.issuer})).collect::<Vec<_>>()})
 }
 
 /// RFC 9728's metadata for `resource` (this node's MCP): the providers' issuers as its authorization servers.
 pub async fn resource(lake: &Lake, resource: &str) -> Option<Value> {
-    let all = all(lake).await.ok().filter(|a| !a.is_empty())?;
+    let all = providers(lake).await.ok().filter(|a| !a.is_empty())?;
     let mut issuers: Vec<&str> = all.iter().map(|(_, p)| p.issuer.as_str()).collect();
     issuers.dedup();
     let mut scopes: Vec<&str> = all.iter().flat_map(|(_, p)| p.scopes.split_whitespace()).collect();
@@ -303,7 +229,7 @@ pub async fn resource(lake: &Lake, resource: &str) -> Option<Value> {
 
 /// Does a provider sign in people with no user here (`USERS 'any'`)? The Postgres port then asks anyone
 /// for a password, which may be such a token.
-pub async fn anyone(lake: &Lake) -> bool { all(lake).await.is_ok_and(|a| a.iter().any(|(_, p)| p.any)) }
+pub async fn anyone(lake: &Lake) -> bool { providers(lake).await.is_ok_and(|a| a.iter().any(|(_, p)| p.any)) }
 
 /// The provider the Postgres port asks a name with no password to sign in through with OAUTHBEARER: the
 /// first, by name, that says `POSTGRES 'oauth'`; for a name no user has, one that takes `USERS 'any'` first,
@@ -311,7 +237,7 @@ pub async fn anyone(lake: &Lake) -> bool { all(lake).await.is_ok_and(|a| a.iter(
 /// what the port offers never says whether a user of that name is here (its token is refused after).
 /// Its issuer and scopes, as psql 18 is told them (RFC 7628's error).
 pub async fn oauth_for(lake: &Lake, listed: bool) -> Option<(String, String)> {
-    let all = all(lake).await.ok()?;
+    let all = providers(lake).await.ok()?;
     let oauth = || all.iter().filter(|(_, p)| p.postgres_oauth);
     let (_, p) = oauth().find(|(_, p)| listed || p.any).or_else(|| oauth().next())?;
     Some((p.issuer.trim_end_matches('/').to_string(), p.scopes.clone()))
@@ -338,29 +264,11 @@ pub fn sasl_pair<'a>(message: &'a [u8], key: &str) -> Option<&'a str> {
 
 // ---------------------------------------------------------------- a token checked
 
-/// The longest token taken: an ID token with many groups is a few KB.
-const MAX: usize = 16 << 10;
 /// The clocks' leeway for `exp` and `nbf`.
 const LEEWAY: f64 = 60.0;
 /// The only algorithms taken: never `none`, nor an HMAC (a public key taken for its secret is the
 /// classic forgery).
 const ALGORITHMS: [&str; 6] = ["RS256", "RS384", "RS512", "PS256", "ES256", "ES384"];
-
-/// Is `s` shaped like a JWT (three base64url parts, the first a JSON object's)? Only those go to the
-/// providers: a password or a Pondra token never does.
-pub fn shaped(s: &str) -> bool {
-    s.len() <= MAX && s.starts_with("eyJ") && s.bytes().filter(|&b| b == b'.').count() == 2 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-/// Whom a provider's token names.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Claimed {
-    pub user: String,       // (its user claim, lowercased: a user's name here)
-    pub roles: Vec<String>, // (its roles claim's values)
-    pub provider: String,
-    pub any: bool, // (its provider signs in anyone, not only users made here)
-    pub expires_ms: u64, // (when it stops signing in: its `exp` and the clocks' leeway; 0: never asked)
-}
 
 /// None: not a token for the providers (not shaped like one, or the lake has none). Some(Err): one
 /// refused, saying why.
@@ -368,7 +276,7 @@ pub async fn check(lake: &Lake, token: &str) -> Option<Result<Claimed>> {
     if !shaped(token) {
         return None;
     }
-    let providers = match all(lake).await {
+    let providers = match providers(lake).await {
         Ok(p) if p.is_empty() => return None,
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
@@ -647,6 +555,7 @@ fn verify(key: &Jwk, alg: &str, signed: &[u8], sig: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
     use aws_lc_rs::{rand::SystemRandom, signature::{EcdsaKeyPair, KeyPair, RsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_SHA256}};
 
     fn provider(any: bool) -> Provider {

@@ -18,6 +18,19 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+/// Writes other engines' tables (`table_formats::Writer`), for the engine's INSERT and COPY … TO.
+pub static OUTSIDE_WRITES: crate::registry::BuiltIn = crate::registry::BuiltIn {
+    name: "outside_writes",
+    requires: &[],
+    register: |r| r.section_mut::<crate::table_formats::Writers>().set(&WRITER),
+};
+
+const WRITER: crate::table_formats::Writer = crate::table_formats::Writer {
+    insert: |lake, table, name, names, query, job, scope| Box::pin(insert(lake, table, name, names, query, job, scope)),
+    columns: |lake, target, scope| Box::pin(columns(lake, target, scope)),
+    copy_table: |lake, ctx, df, to, format, append, overwrite, job, scope| Box::pin(copy_table(lake, ctx, df, to, format, append, overwrite, job, scope)),
+};
+
 const FILE_BYTES: usize = 128 << 20; // (a file this big is closed, and another started)
 
 /// INSERT INTO `table` (a table of files: `ext_names::attached_table`; SQL names it `name`) the rows of `query`, into the

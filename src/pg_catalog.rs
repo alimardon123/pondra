@@ -2232,7 +2232,7 @@ fn column_name(e: &ast::Expr) -> Option<String> {
 /// (`1 2`). SQLAlchemy splits that text to read an index's keys, which a list can't give it. Only a
 /// column projected alone changes; inside an expression it stays a list.
 fn vector_as_text(item: &mut ast::SelectItem) {
-    let text = |e: &ast::Expr| expr(&format!("array_to_string({e}, ' ')"));
+    let text = |e: &ast::Expr| expr(&format!("array_to_string({}, ' ')", crate::text::print(e)));
     let new = match item {
         ast::SelectItem::UnnamedExpr(e) if vector(e) => match (text(e), column_name(e)) {
             (Some(t), Some(n)) => ast::SelectItem::ExprWithAlias { expr: t, alias: ast::Ident::new(n) },
@@ -2295,15 +2295,15 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     if outer.is_empty() {
         return None;
     }
-    let when = outer.iter().map(|c| format!("({c})")).collect::<Vec<_>>().join(" AND ");
+    let when = outer.iter().map(|c| format!("({})", crate::text::print(c))).collect::<Vec<_>>().join(" AND ");
     if let ast::SetExpr::Select(sel) = q.body.as_mut() {
         if let (1, Some(ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. })) = (sel.projection.len(), sel.projection.first_mut()) {
             if !aggregated(item) {
-                *item = expr(&format!("max({item})"))?;
+                *item = expr(&format!("max({})", crate::text::print(&*item)))?;
             }
         }
     }
-    expr(&format!("CASE WHEN {when} THEN ({q}) END"))
+    expr(&format!("CASE WHEN {when} THEN ({}) END", crate::text::print(&*q)))
 }
 
 /// SQLAlchemy's identity query for a column: a scalar subquery of `pg_sequence` correlated through
@@ -2432,14 +2432,14 @@ fn array_of_rows(q: &ast::Query) -> Option<ast::Expr> {
     if !plain || q.limit_clause.is_some() || q.fetch.is_some() {
         return None;
     }
-    let order = q.order_by.as_ref().map(|o| format!(" {o}")).unwrap_or_default();
-    let agg = expr(&format!("array_agg({item}{order})"))?;
+    let order = q.order_by.as_ref().map(|o| format!(" {}", crate::text::print(o))).unwrap_or_default();
+    let agg = expr(&format!("array_agg({}{order})", crate::text::print(item)))?;
     let mut out = q.clone();
     out.order_by = None;
     if let ast::SetExpr::Select(s) = out.body.as_mut() {
         s.projection = vec![ast::SelectItem::UnnamedExpr(agg)];
     }
-    expr(&format!("COALESCE(({out}), make_array())"))
+    expr(&format!("COALESCE(({}), make_array())", crate::text::print(&out)))
 }
 
 impl VisitorMut for Rewriter<'_> {
@@ -2471,7 +2471,7 @@ impl VisitorMut for Rewriter<'_> {
                 n if SCALAR_IN_FROM.contains(&n) => {
                     let named = alias.as_ref().map_or_else(|| ast::Ident::new(n), |a| a.name.clone());
                     let column = alias.as_ref().and_then(|a| a.columns.first()).map_or_else(|| named.clone(), |c| c.name.clone());
-                    let given = args.args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+                    let given = args.args.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
                     factor(&format!("(SELECT {name}({given}) AS {column}) AS {named}"))
                 }
                 "aclexplode" => factor(&format!("({NO_ACL}) AS {}", alias.as_ref().map_or("aclexplode".into(), |a| a.name.to_string()))),
@@ -2544,7 +2544,7 @@ impl VisitorMut for Rewriter<'_> {
         let replaced = match inner {
             ast::Expr::Function(f) if f.name.to_string().to_lowercase().ends_with("_pg_expandarray") => {
                 let arg = match &f.args {
-                    ast::FunctionArguments::List(l) => l.args.first().map(|a| a.to_string()),
+                    ast::FunctionArguments::List(l) => l.args.first().map(crate::text::print),
                     _ => None,
                 };
                 match (field.as_str(), arg) {
@@ -2579,7 +2579,7 @@ impl VisitorMut for Rewriter<'_> {
             ast::Expr::Case { conditions, .. } => {
                 for w in conditions.iter_mut() {
                     if let ast::Expr::InSubquery { expr: x, subquery, negated: false } = &w.condition {
-                        if let Some(held) = expr(&format!("array_has((SELECT array_agg(pondra_in) FROM ({subquery}) AS pondra_in_q (pondra_in)), {x})")) {
+                        if let Some(held) = expr(&format!("array_has((SELECT array_agg(pondra_in) FROM ({}) AS pondra_in_q (pondra_in)), {})", crate::text::print(subquery.as_ref()), crate::text::print(x.as_ref()))) {
                             w.condition = held;
                         }
                     }
@@ -2658,18 +2658,20 @@ impl VisitorMut for Rewriter<'_> {
             ast::Expr::Cast { expr: inner, data_type, .. } => {
                 let t = data_type.to_string().to_lowercase();
                 let t = t.trim_start_matches("pg_catalog.").trim_matches('"');
+                // (the operand as the front reads it back, a literal holding `''` kept: `text::print`)
+                let cast = |to: &str| expr(&format!("CAST({} AS {to})", crate::text::print(inner.as_ref())));
                 match t {
-                    "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" => expr(&format!("pondra_{}({inner})", if t == "regprocedure" { "regproc" } else { t })),
-                    "oid" | "regrole" | "xid" | "cid" => expr(&format!("CAST({inner} AS INT UNSIGNED)")),
-                    "name" | "char" | "bpchar" | "int2vector" | "oidvector" | "aclitem[]" | "pg_node_tree" | "text" | "varchar" => expr(&format!("CAST({inner} AS TEXT)")),
-                    "int2" => expr(&format!("CAST({inner} AS SMALLINT)")),
-                    "int4" | "int" => expr(&format!("CAST({inner} AS INT)")),
-                    "int8" => expr(&format!("CAST({inner} AS BIGINT)")),
-                    "bool" => expr(&format!("CAST({inner} AS BOOLEAN)")),
-                    "float4" => expr(&format!("CAST({inner} AS REAL)")),
-                    "float8" => expr(&format!("CAST({inner} AS DOUBLE)")),
-                    "text[]" | "name[]" | "_text" => expr(&format!("CAST({inner} AS VARCHAR[])")),
-                    "oid[]" | "_oid" | "regtype[]" => expr(&format!("CAST({inner} AS INT UNSIGNED[])")), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
+                    "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" => expr(&format!("pondra_{}({})", if t == "regprocedure" { "regproc" } else { t }, crate::text::print(inner.as_ref()))),
+                    "oid" | "regrole" | "xid" | "cid" => cast("INT UNSIGNED"),
+                    "name" | "char" | "bpchar" | "int2vector" | "oidvector" | "aclitem[]" | "pg_node_tree" | "text" | "varchar" => cast("TEXT"),
+                    "int2" => cast("SMALLINT"),
+                    "int4" | "int" => cast("INT"),
+                    "int8" => cast("BIGINT"),
+                    "bool" => cast("BOOLEAN"),
+                    "float4" => cast("REAL"),
+                    "float8" => cast("DOUBLE"),
+                    "text[]" | "name[]" | "_text" => cast("VARCHAR[]"),
+                    "oid[]" | "_oid" | "regtype[]" => cast("INT UNSIGNED[]"), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
                     _ => None,
                 }
             }
@@ -2687,7 +2689,7 @@ impl VisitorMut for Rewriter<'_> {
             // (`current_role`, which sqlparser reads as a name, not a call: who signed in, as `current_user` is)
             ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_role") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
             ast::Expr::Function(f) if f.name.to_string().to_lowercase().ends_with("_pg_expandarray") => match &f.args {
-                ast::FunctionArguments::List(l) => l.args.first().and_then(|a| expr(&format!("unnest({a})"))),
+                ast::FunctionArguments::List(l) => l.args.first().and_then(|a| expr(&format!("unnest({})", crate::text::print(a)))),
                 _ => None,
             },
             ast::Expr::Function(f) => {
@@ -2696,14 +2698,14 @@ impl VisitorMut for Rewriter<'_> {
                     f.name = ast::ObjectName::from(vec![ast::Ident::new(parts[1].clone())]);
                 }
                 let bare = matches!(f.args, ast::FunctionArguments::None);
-                let args = match &f.args {
-                    ast::FunctionArguments::List(l) => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-                    _ => vec![],
+                let first = match &f.args {
+                    ast::FunctionArguments::List(l) => l.args.first(),
+                    _ => None,
                 };
                 match parts.last().map(String::as_str) {
                     Some("current_user" | "session_user" | "current_role" | "user") if bare => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
                     // (beside `unnest(a)` in a select list, each element's place: zipped, as Postgres does)
-                    Some("generate_subscripts") if !args.is_empty() => expr(&format!("unnest(generate_series(1, cardinality({})))", args[0])),
+                    Some("generate_subscripts") => first.and_then(|a| expr(&format!("unnest(generate_series(1, cardinality({})))", crate::text::print(a)))),
                     Some("current_schema") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.schema.to_string()).into())),
                     Some("current_database" | "current_catalog") => None,
                     _ => None,
@@ -2721,7 +2723,7 @@ impl VisitorMut for Rewriter<'_> {
                     if sel.projection.len() == 1 && !grouped && q.limit_clause.is_none() {
                         if let ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. } = &mut sel.projection[0] {
                             if !aggregated(item) {
-                                if let Some(m) = expr(&format!("max({item})")) {
+                                if let Some(m) = expr(&format!("max({})", crate::text::print(&*item))) {
                                     *item = m;
                                 }
                             }
@@ -2796,6 +2798,26 @@ mod tests {
         assert!(c.contains("WHEN array_has((SELECT array_agg(pondra_in) FROM (SELECT 'public') AS pondra_in_q (pondra_in)), table_schema)"), "{c}");
         let e = r("SELECT (aclexplode(relacl)).grantee AS g FROM pg_class");
         assert!(e.contains("CAST(NULL AS INT UNSIGNED) AS g") && !e.contains("aclexplode"), "{e}");
+    }
+
+    /// A form the rewrite builds again from text keeps a literal holding `''` as it was written: what goes into that text is
+    /// printed as the front reads it back (`text::print`), not as sqlparser prints it (`'a''''b'`, the value `a''b`, would
+    /// come back `'a''b'`, the value `a'b`).
+    #[test]
+    fn a_rewritten_forms_literal_keeps_its_value() {
+        for (sql, form) in [
+            ("SELECT 'a''''b'::text", "CAST("),
+            ("SELECT 'a''''b'::regclass", "pondra_regclass("),
+            ("SELECT CASE WHEN x IN (SELECT 'a''''b') THEN 0 END FROM t", "array_has("),
+            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "array_agg("),
+            ("SELECT (SELECT 'a''''b' || relname FROM pg_class)", "max("),
+            ("SELECT generate_subscripts(ARRAY['a''''b'], 1)", "generate_series("),
+            ("SELECT (pg_catalog._pg_expandarray(ARRAY['a''''b'])).x", "unnest("),
+            ("SELECT * FROM string_to_array('a''''b', ',') s", "AS s) AS s"),
+        ] {
+            let r = rewrite(sql, "ann", "public");
+            assert!(r.contains(form) && r.contains("'a''''b'"), "{sql}: {r}");
+        }
     }
 
     /// A relation of the sample lake, as `lakes()` makes one from the catalog.
