@@ -30,7 +30,6 @@ scans src/runs.rs 3
 scans src/seq.rs 4
 scans src/server.rs 1
 scans src/shares.rs 3
-scans src/sso.rs 1
 scans src/store.rs 2
 scans src/tasks.rs 2
 scans src/tier.rs 4

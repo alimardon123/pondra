@@ -308,7 +308,7 @@ pub async fn providers(lake: &Lake) -> Result<Arc<Vec<(String, Provider)>>> {
     if let Some(c) = providers.as_ref().and_then(|p| p.0.lock().unwrap().clone()).filter(|c| fresh(lake, version, c.0, c.1)) {
         return Ok(c.2);
     }
-    let found: Vec<(String, Provider)> = lake.cat.scan::<Provider>("ip/", "ip0").await?.into_iter().map(|(k, p)| (k[3..].to_string(), p)).collect();
+    let found: Vec<(String, Provider)> = crate::records::Of::<Provider>::new("ip/").all(&lake.cat).await?;
     let found = Arc::new(found);
     if let Some(p) = &providers {
         *p.0.lock().unwrap() = Some((version, crate::clock::Instant::now(), found.clone()));
