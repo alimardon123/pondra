@@ -206,35 +206,39 @@ static AGGREGATES: &[AggregateRule] = &[
 ];
 
 /// Each node of `plan`, top down, subqueries included (`visit_with_subqueries`, as `across` walks), with its rule; `of`
-/// is the view's source, which `Node::reads` marks. A node under an alias naming `of` reads it too: a table read through
-/// `query::named` (a column renamed, dropped, moved or read as another type) is its plan inlined under its name, over a scan
-/// of no name (`?table?`) that is still its source's, not another table's.
+/// is the view's source, which `Node::reads` marks. A scan of no name (`?table?`) whose nearest alias names `of` reads it
+/// too: a table read through `query::named` (a column renamed, dropped, moved or read as another type) is its plan inlined
+/// under its name, over such a scan, which is its source's, not another table's. Only the scan: the other nodes of a plan
+/// inlined under `of`'s name (a written table's rows then and now, `rerun::after_writes`) keep their own reads, which
+/// `across` and `topped` choose a view's way by.
 fn walk(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
     struct Walk<'a> {
         rules: &'a ChangeRules,
         of: &'a TableReference,
         nodes: Vec<Node>,
-        /// The aliases naming `of` the walk is under.
-        under: usize,
-    }
-    impl Walk<'_> {
-        fn names(&self, n: &LogicalPlan) -> usize { (matches!(n, LogicalPlan::SubqueryAlias(_)) && crate::rerun::names(n, self.of)) as usize }
+        /// The aliases the walk is under, innermost last: whether each names `of`.
+        aliases: Vec<bool>,
     }
     impl<'n> TreeNodeVisitor<'n> for Walk<'_> {
         type Node = LogicalPlan;
         fn f_down(&mut self, n: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
             let mut node = ruled(n, self.rules, self.of);
-            node.reads |= self.under > 0;
+            match n {
+                LogicalPlan::TableScan(s) if s.table_name.table() == datafusion::logical_expr::UNNAMED_TABLE => node.reads |= self.aliases.last() == Some(&true),
+                LogicalPlan::SubqueryAlias(_) => self.aliases.push(crate::rerun::names(n, self.of)),
+                _ => {}
+            }
             self.nodes.push(node);
-            self.under += self.names(n);
             Ok(TreeNodeRecursion::Continue)
         }
         fn f_up(&mut self, n: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
-            self.under -= self.names(n);
+            if let LogicalPlan::SubqueryAlias(_) = n {
+                self.aliases.pop();
+            }
             Ok(TreeNodeRecursion::Continue)
         }
     }
-    let mut w = Walk { rules, of, nodes: vec![], under: 0 };
+    let mut w = Walk { rules, of, nodes: vec![], aliases: vec![] };
     let _ = plan.visit_with_subqueries(&mut w);
     w.nodes
 }
@@ -250,7 +254,7 @@ pub struct Node {
     pub why: Option<String>,
     /// How a reason names it: its entry's `words`, or its kind when it has none.
     pub words: String,
-    /// It reads the view's source: a scan of it, itself or under it, or it is under an alias naming it (`walk`).
+    /// It reads the view's source: a scan of it, itself or under it, or a scan of no name its nearest alias names (`walk`).
     pub reads: bool,
 }
 
