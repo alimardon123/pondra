@@ -952,7 +952,9 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
-    /// Not the lake's: files outside it a query reads as a table (`ext.rs`), never in the catalog.
+    /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
+    /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
+    /// has no files and no log rows of its own (`kept_by`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<crate::table_record::Spec>,
     /// Another engine's table (`scan.rs`): what matches its files' columns to its own.
@@ -1058,6 +1060,11 @@ pub struct TableMeta {
 
 
 impl TableMeta {
+    /// The table format that keeps this table's versions, for an entry read from the catalog (I9): `iceberg` for a table made
+    /// `USING iceberg`, whose files and versions only its format's metadata lists. None: Pondra's own. What reads a table's
+    /// files or follows its log asks this first, and refuses or goes to the format's entry (`table_formats`).
+    pub fn kept_by(&self) -> Option<&str> { self.ext.as_ref().map(|s| s.format.as_str()) }
+
     /// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks this table has: the ones that fail a write by
     /// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
     /// the ones that keep or leave out a row by condition and what they do.
