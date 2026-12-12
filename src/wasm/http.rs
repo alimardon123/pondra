@@ -1,7 +1,7 @@
 //! An extension's requests (`pondra:http/http@1.0.0`, step 15-4): HTTPS to the hosts its grants name (`INSTALL … WITH
 //! (network = 'host, …')`, kept in its record), at public addresses only, each name checked as it resolves
 //! (`net::Policy::Granted`), each redirect followed only to a granted host, within its call's time and memory. A call runs
-//! on a thread of its own (`extension::calling`) and waits here while its request runs on `RUNTIME`, whichever runtime its
+//! on a thread of its own (`ext_host::calling`) and waits here while its request runs on `RUNTIME`, whichever runtime its
 //! thread is in, or none.
 use super::pondra::http::http::{Error, Request, Response};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
