@@ -1607,7 +1607,9 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     }
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
     let gone = listed.common_prefixes.iter().map(|p| p.to_string()).filter(|p| !folders.contains_key(p));
-    let parts: Vec<String> = std::iter::once("log".to_string()).chain(folders.keys().cloned()).chain(gone).collect();
+    // (a folder of a table another format keeps is that format's: never swept, its objects listed by that format (I9))
+    let ours = folders.iter().filter(|(_, all)| !all.iter().any(|(_, m)| m.kept_by().is_some())).map(|(p, _)| p.clone());
+    let parts: Vec<String> = std::iter::once("log".to_string()).chain(ours).chain(gone).collect();
     let due: Vec<String> = {
         let swept = &rounds.swept.lock().unwrap().1;
         let mut due: Vec<(u64, String)> = parts.iter().map(|p| (swept.get(p).copied().unwrap_or(0), p.clone())).filter(|(at, _)| now - at >= DAY).collect();

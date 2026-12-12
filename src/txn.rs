@@ -1282,6 +1282,9 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     }
     writable("ALTER TABLE")?;
     let Some((base, read)) = read_kept(lake, &name).await? else { return Ok(None) };
+    if base.kept_by().is_some() {
+        return Ok(None); // (one another format keeps runs at once, and is refused there: `ddl::alter_column`)
+    }
     let mut m = (*base).clone();
     let column = alter.column().to_string();
     let gone_column = m.stored(&column).map(str::to_string).filter(|_| matches!(alter, Alter::Drop { .. })); // (its stored name: a DROP takes the indexes on it)

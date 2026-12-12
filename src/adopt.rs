@@ -254,6 +254,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
                 Some(m) => m,
                 None => c.new.clone().with_context(|| format!("no table {}", c.table))?,
             };
+            if let Some(f) = meta.kept_by().filter(|_| !c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty()) {
+                return Err(TableMeta::kept_elsewhere(&c.table, f, "a file added, removed or deleted here isn't in its versions"));
+            }
             if !c.added.is_empty() {
                 crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
             }
@@ -332,6 +335,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
 pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows: RecordBatch, job: &str) -> Result<bool> {
     use crate::log::{Append, Outcome, Src};
     if let Some(m) = lake.cat.meta(&table_key(table)).await? {
+        if let Some(f) = m.kept_by() {
+            return Err(TableMeta::kept_elsewhere(table, f, "another engine's change to it doesn't come in through Pondra's log"));
+        }
         // (a looked-up table's rows packed by another engine's change would come back stale, `log::commit`, and be dropped)
         if m.looked_up {
             return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));

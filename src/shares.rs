@@ -441,6 +441,9 @@ async fn shareable(lake: &Lake, table: &str) -> Result<(String, TableMeta)> {
     let Some(meta) = lake.cat.meta(&table_key(&t)).await? else {
         bail!("no table {table} (a share hands out files: a view is shared as a materialized view of it, CREATE MATERIALIZED VIEW … AS …)");
     };
+    if let Some(f) = meta.kept_by() {
+        return Err(TableMeta::kept_elsewhere(table, f, "Delta Sharing shares Pondra's own tables"));
+    }
     ensure!(meta.ext.is_none() && meta.shares.is_empty(), "{table} is a clone, whose files are partly another table's: share the table it was cloned from, or a copy (CREATE TABLE … AS SELECT * FROM {table})");
     if let Some(why) = crate::outside::refused(&meta, "delta") {
         bail!("{table} can't be shared: a share hands it out as Delta, and {why}"); // (one check: `outside::refused`)

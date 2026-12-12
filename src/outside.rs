@@ -285,6 +285,9 @@ pub fn names() -> String {
 /// `--publish` leaves such a table out with a notice. A table refused is never published
 /// (`outside::publish_named`): another engine would read rows that aren't the table's.
 pub fn refused(meta: &TableMeta, format: &str) -> Option<String> {
+    if let Some(kept) = meta.kept_by() {
+        return Some(format!("its versions are kept by {kept}: other engines read its own metadata")); // (its files are none of ours to derive from: I9)
+    }
     if !meta.file_format.is_empty() {
         return Some(format!("its files are written in {} (file_format), and other engines read a published table's as Parquet", meta.file_format));
     }
