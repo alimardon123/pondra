@@ -1,0 +1,72 @@
+[package]
+name = "pondra-platform"
+version.workspace = true
+edition = "2021"
+description = "Pondra's platform floor: the native machine's store, network, crypto, TLS and memory, behind base's traits (redesign §4, step 16)"
+license = "MIT OR Apache-2.0"
+publish = false # (not on crates.io: the root crate, pondra, carries the platform floor)
+
+[lib]
+name = "pondra_platform"
+doctest = false # (the modules' docs are prose and SQL, not Rust examples)
+
+[features]
+# (the default is the lake, as base's: the floor's modules are the lake's; a page builds `lake` alone)
+default = ["lake"]
+# What a node's platform floor needs beyond base's lake: the bucket clients, the browser's fetch on a page, the crypto
+# bodies (`crypto.rs`: aws-lc-rs natively, RustCrypto on a page) and the HTTP client the calls go by.
+lake = ["pondra-base/lake", "dep:object_store", "dep:reqwest", "dep:http", "dep:aws-lc-rs", "dep:sha1", "dep:sha2", "dep:hmac", "dep:subtle", "dep:getrandom"]
+# The doors' deps the platform floor uses (the root's `doors`): the TLS listener and client, the server's store, the native
+# machine's memory and its allocator's statistics.
+doors = ["lake", "pondra-base/doors", "dep:axum", "dep:tokio-rustls", "dep:tonic", "dep:sysinfo", "dep:libc", "dep:tikv-jemalloc-sys"]
+
+[dependencies]
+pondra-base = { path = "../base" }
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+axum = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true } # (secrets sealed with AES-256-GCM: already built for object_store's TLS)
+sysinfo = { workspace = true, optional = true } # (RAM and resident memory where there is no /proc: Windows, macOS; already built for SlateDB)
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# (asof.rs's OnceCell and clock.rs's `Instant` in every build; `server` adds the rest: "tokio/full". `test-util` lets a test
+# pause time, which the core's clock follows (`clock.rs`): in every build, so a node and its tests share one tokio and one
+# build of what depends on it.)
+tokio.workspace = true
+object_store = { workspace = true, optional = true }
+
+# (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+pondra-tokio-web.workspace = true
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "azure-base", "http-base", "reqwest"], optional = true } # (the bucket clients over the browser's fetch, without the TLS and aws-lc-rs a page can't build: their crypto is crypto.rs's)
+# (a page's crypto: crypto.rs's page bodies, RustCrypto and getrandom in a browser; a node's are aws-lc-rs)
+sha1 = { version = "0.11", optional = true }
+sha2 = { workspace = true, optional = true }
+hmac = { version = "0.13", optional = true }
+subtle = { version = "2.6", optional = true }
+getrandom = { version = "0.3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true } # (free disk space: statvfs)
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tikv-jemalloc-sys = { version = "0.7", optional = true } # (jemalloc's own calls: its statistics on `/metrics`, `metrics::allocator`, and the request meter's thread counters, `oom.rs`; already built for tikv-jemallocator)
+
+# (the native tests build a page's crypto bodies, `crypto.rs`, to compare them with the node's: the same crates a page has)
+[dev-dependencies]
+chrono.workspace = true
+sha1 = "0.11"
+sha2.workspace = true
+hmac = "0.13"
+subtle = "2.6"
+getrandom = "0.3"
