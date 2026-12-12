@@ -734,7 +734,7 @@ pub fn asks(stmt: &Stmt) -> (String, Vec<Action>) {
         // (a `$` table is Pondra's: a superuser's CREATE or definition of one is refused as a row write to it is. A replace's
         // staged table is defined by the leader's own steps, which no door checks: `write::create_as`)
         Stmt::Create(c) => (catalog_name(&crate::text::object(&c.name)), vec![Action::Define]),
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) => (catalog_name(t), vec![Action::Define]),
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => (catalog_name(t), vec![Action::Define]),
         // (an extension's statement: the right its entry names, `statements::role`, an admin's for each today)
         // (UNDROP of a kind one of them drops: that DROP's right)
         Stmt::Ddl(ds) if ds.iter().any(|d| matches!(d, crate::ddl::Ddl::Entry { .. }) || crate::statements::undrops_entry(d)) => (String::new(), Action::of_role(crate::statements::role(ds)).into_iter().collect()),

@@ -36,7 +36,7 @@ pub static ICEBERG_REST: crate::registry::BuiltIn = crate::registry::BuiltIn {
 /// as elsewhere (`Authorization: Bearer …`; a commit needs a writer's).
 fn rest(_: &crate::statement::App) -> axum::Router<crate::statement::App> {
     use axum::routing::{get, post};
-    let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}",
+    let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}", "POST /v1/{prefix}/namespaces/{namespace}/properties",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
         "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
         "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks"];
@@ -44,10 +44,12 @@ fn rest(_: &crate::statement::App) -> axum::Router<crate::statement::App> {
         .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {"scan-planning-mode": "server"}, "overrides": {}, "endpoints": endpoints})) }))
         .route("/v1/namespaces", get(namespaces).post(create_namespace))
         .route("/v1/namespaces/{ns}", get(namespace).head(namespace).delete(drop_namespace))
+        .route("/v1/namespaces/{ns}/properties", post(namespace_properties))
         .route("/v1/namespaces/{ns}/tables", get(tables).post(create))
         .route("/v1/namespaces/{ns}/tables/{table}", get(load).head(exists).post(update).delete(drop_table))
         .route("/v1/namespaces/{ns}/tables/{table}/plan", post(plan))
         .route("/v1/namespaces/{ns}/tables/{table}/tasks", post(tasks))
+        .route("/v1/namespaces/{ns}/tables/{table}/sign", post(sign))
         .route("/v1/tables/rename", post(rename))
         .route("/v1/transactions/commit", post(transaction))
 }
@@ -123,19 +125,49 @@ async fn namespaces(axum::extract::State(app): axum::extract::State<crate::state
 }
 
 async fn namespace(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>) -> Reply {
-    let (parts, _, _) = space(&app, &ns, &who.scope).await?;
-    Ok(axum::Json(json!({"namespace": parts, "properties": {}})))
+    let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
+    let comment = comment_of(&lake, &schema).await.map_err(|e| refused(500, "ServiceFailureException", crate::codes::said(&e)))?;
+    Ok(axum::Json(json!({"namespace": parts, "properties": props(comment)})))
+}
+
+/// A schema's comment, as COMMENT ON SCHEMA keeps it (`objects::comment_key`); none for public, which has none.
+async fn comment_of(lake: &Lake, schema: &str) -> Result<Option<String>> {
+    lake.cat.get::<String>(&crate::objects::comment_key("schema", schema)).await
+}
+
+/// A namespace's properties as the catalog answers them: its comment, when it has one.
+fn props(comment: Option<String>) -> Value {
+    match comment {
+        Some(c) => json!({"comment": c}),
+        None => json!({}),
+    }
+}
+
+/// `COMMENT ON SCHEMA s IS 'text'` (`None`: `IS NULL`, which takes the comment off), the names quoted and the text's quotes doubled.
+fn schema_comment(schema: &str, text: Option<&str>) -> String {
+    let is = match text {
+        Some(t) => format!("'{}'", t.replace('\'', "''")),
+        None => "NULL".into(),
+    };
+    format!("COMMENT ON SCHEMA {} IS {is}", quoted(schema))
+}
+
+/// A namespace property the schemas keep: `comment` (its text), as `create_namespace` and `namespace_properties` take it.
+fn comment_text(v: &Value) -> Result<String, Refusal> {
+    v.as_str().map(String::from).ok_or_else(|| bad("the namespace property comment: its text".into()))
 }
 
 /// `POST /v1/namespaces`: `CREATE SCHEMA`, run as the caller (DDL: an admin's), in this lake: an
 /// attached lake's schemas are made by its own nodes, as in SQL. Its properties are none but
-/// `owner` (Spark's, the caller as in SQL); another is refused by name, since a schema keeps none.
+/// `owner` (Spark's, the caller as in SQL) and `comment`, which is COMMENT ON SCHEMA; another is refused by name, since
+/// a schema keeps none but a comment.
 async fn create_namespace(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Reply {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the namespace: {e}")))?;
     let parts: Vec<String> = asked["namespace"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-    if let Some(p) = asked["properties"].as_object().and_then(|p| p.keys().find(|k| *k != "owner")) {
-        return Err(bad(format!("the namespace property {p}: Pondra's schemas keep no properties")));
+    if let Some(p) = asked["properties"].as_object().and_then(|p| p.keys().find(|k| !["owner", "comment"].contains(&k.as_str()))) {
+        return Err(bad(format!("the namespace property {p}: Pondra's schemas keep none but a comment (COMMENT ON SCHEMA); GRANT … ON SCHEMA says who may use one")));
     }
+    let comment = asked["properties"].get("comment").map(comment_text).transpose()?;
     if spaces(&app).await.iter().any(|(p, _, _)| *p == parts) {
         return Err(refused(409, "AlreadyExistsException", format!("namespace {} already exists", parts.join("."))));
     }
@@ -143,7 +175,46 @@ async fn create_namespace(axum::extract::State(app): axum::extract::State<crate:
         return Err(bad(format!("namespace {}: a schema of this database is one part; an attached database's schemas are made by its own nodes", parts.join("."))));
     };
     as_caller(&app, &who, &format!("CREATE SCHEMA {}", quoted(s)), Doing::Other).await?;
-    Ok(axum::Json(json!({"namespace": parts, "properties": {}})))
+    if let Some(text) = &comment {
+        as_caller(&app, &who, &schema_comment(s, Some(text.as_str())), Doing::Other).await?;
+    }
+    Ok(axum::Json(json!({"namespace": parts, "properties": props(comment)})))
+}
+
+/// `POST /v1/namespaces/{ns}/properties`: the namespace's properties updated and removed (the REST spec's body:
+/// `removals` and `updates`). A schema keeps none but its comment (COMMENT ON SCHEMA, as `create_namespace` sets it), so
+/// any other key is refused by name, as is one both removed and updated. Answers the keys `updated` and `removed`, and
+/// `missing`: those removed that the namespace didn't have.
+async fn namespace_properties(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>, body: bytes::Bytes) -> Reply {
+    let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the properties: {e}")))?;
+    let removals: Vec<String> = asked["removals"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+    let updates = asked["updates"].as_object().cloned().unwrap_or_default();
+    if let Some(k) = removals.iter().find(|k| updates.contains_key(*k)) {
+        return Err(refused(422, "UnprocessableEntityException", format!("the namespace property {k} is both removed and updated")));
+    }
+    if let Some(k) = removals.iter().chain(updates.keys()).find(|k| k.as_str() != "comment") {
+        return Err(bad(format!("the namespace property {k}: Pondra's schemas keep none but a comment (COMMENT ON SCHEMA); GRANT … ON SCHEMA says who may use one")));
+    }
+    let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
+    if !std::sync::Arc::ptr_eq(&lake, &app.lake) {
+        return Err(bad(format!("namespace {} is {}'s, an attached database: its schemas are changed by its own nodes", parts.join("."), parts[0])));
+    }
+    let (mut updated, mut removed, mut missing) = (vec![], vec![], vec![]);
+    if let Some(v) = updates.get("comment") {
+        let text = comment_text(v)?;
+        as_caller(&app, &who, &schema_comment(&schema, Some(&text)), Doing::Other).await?;
+        updated.push("comment");
+    }
+    if removals.iter().any(|k| k == "comment") {
+        match comment_of(&lake, &schema).await.map_err(|e| refused(500, "ServiceFailureException", crate::codes::said(&e)))? {
+            Some(_) => {
+                as_caller(&app, &who, &schema_comment(&schema, None), Doing::Other).await?;
+                removed.push("comment");
+            }
+            None => missing.push("comment"),
+        }
+    }
+    Ok(axum::Json(json!({"updated": updated, "removed": removed, "missing": missing})))
 }
 
 /// `DELETE /v1/namespaces/{ns}`: `DROP SCHEMA`, as the caller. One that holds anything is `409
@@ -261,11 +332,15 @@ async fn create(axum::extract::State(app): axum::extract::State<crate::statement
             return Err(refused(409, "AlreadyExistsException", format!("table {}.{table} exists", ns.replace('\u{1f}', "."))));
         }
         let folder = crate::statement::table_folder(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?; // (as CREATE TABLE picks it)
-        return Ok(axum::Json(json!({"metadata": staged(&lake.full(&format!("data/{folder}")), &asked), "config": {}})));
+        crate::iceberg::staged_folder(&lake, &folder).map_err(|e| bad(crate::codes::said(&e)))?;
+        let mut out = json!({"metadata": staged(&lake.full(&format!("data/{folder}")), &asked), "config": {}});
+        signing(&mut out, &lake, &ns, table);
+        return Ok(axum::Json(out));
     }
     as_caller(&app, &who, &sql, Doing::Other).await?;
     for _ in 0..600 {
-        if let Ok(v) = loaded(&lake, &name).await {
+        if let Ok(mut v) = loaded(&lake, &name).await {
+            signing(&mut v, &lake, &ns, table);
             return Ok(axum::Json(v)); // (its first version: published by the leader's next round)
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -544,20 +619,67 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
 }
 
 /// A commit's table properties (`set-properties`, `remove-properties`: Spark's `ALTER TABLE … SET
-/// TBLPROPERTIES`, say) as the `ALTER TABLE … SET` that keeps them for other engines, '' taking one
-/// out; the ones Pondra writes itself (its name mapping) are its own.
-fn properties_sql(name: &str, updates: &[Value]) -> Option<String> {
+/// TBLPROPERTIES`, say) as the statements that keep them: a `comment` is the table's comment (COMMENT ON TABLE, taken
+/// off by a removal), and the other keys go into one `ALTER TABLE … SET TBLPROPERTIES` that keeps them for other engines,
+/// '' taking one out. The ones Pondra writes itself (its name mapping) are its own.
+fn properties_sql(name: &str, updates: &[Value]) -> Vec<String> {
     let own = |k: &str| ["schema.name-mapping.default", "written-by"].contains(&k);
     let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
-    let mut set = vec![];
+    let (mut set, mut out) = (vec![], vec![]);
     for u in updates {
         match u["action"].as_str().unwrap_or_default() {
-            "set-properties" => set.extend(u["updates"].as_object().into_iter().flatten().filter(|(k, _)| !own(k)).map(|(k, v)| format!("{} = {}", q(k), q(v.as_str().unwrap_or_default())))),
-            "remove-properties" => set.extend(u["removals"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|k| !own(k)).map(|k| format!("{} = ''", q(k)))),
+            "set-properties" => {
+                for (k, v) in u["updates"].as_object().into_iter().flatten() {
+                    match k.as_str() {
+                        "comment" => out.push(format!("COMMENT ON TABLE {name} IS {}", q(v.as_str().unwrap_or_default()))),
+                        k if !own(k) => set.push(format!("{} = {}", q(k), q(v.as_str().unwrap_or_default()))),
+                        _ => {}
+                    }
+                }
+            }
+            "remove-properties" => {
+                for k in u["removals"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    match k {
+                        "comment" => out.push(format!("COMMENT ON TABLE {name} IS NULL")),
+                        k if !own(k) => set.push(format!("{} = ''", q(k))),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
-    (!set.is_empty()).then(|| format!("ALTER TABLE {name} SET TBLPROPERTIES ({})", set.join(", ")))
+    if !set.is_empty() {
+        out.push(format!("ALTER TABLE {name} SET TBLPROPERTIES ({})", set.join(", ")));
+    }
+    out
+}
+
+/// A commit's sort order made the default (`set-default-sort-order`: -1 the one it adds, else an id the table has) as the
+/// `ALTER TABLE … SET (cluster_by = …)` that keeps it, the write order `create_sql` maps: its fields' columns by name, in
+/// the table's current schema, each identity and ascending (else refused in `create_sql`'s words). An order with no fields
+/// is `cluster_by = ''`. None: no order made default.
+fn order_sql(name: &str, meta: &Value, updates: &[Value]) -> Result<Option<String>> {
+    use anyhow::bail;
+    let Some(id) = updates.iter().rev().find(|u| u["action"] == "set-default-sort-order").map(|u| u["sort-order-id"].clone()) else {
+        return Ok(None);
+    };
+    let added: Vec<&Value> = updates.iter().filter(|u| u["action"] == "add-sort-order").map(|u| &u["sort-order"]).collect();
+    let order = match id.as_i64() {
+        Some(-1) => added.last().cloned().cloned(),
+        _ => added.into_iter().chain(meta["sort-orders"].as_array().into_iter().flatten()).find(|o| o["order-id"] == id).cloned(),
+    };
+    let Some(order) = order else {
+        bail!("a sort order {id} the table doesn't have");
+    };
+    let current = meta["schemas"].as_array().into_iter().flatten().find(|s| s["schema-id"] == meta["current-schema-id"]).context("the table's current schema")?;
+    let mut cols = vec![];
+    for f in order["fields"].as_array().into_iter().flatten() {
+        anyhow::ensure!(f["transform"].as_str().unwrap_or("identity") == "identity" && f["direction"].as_str().unwrap_or("asc") == "asc", "a write order by {} {}: Pondra's tables sort by columns, ascending (cluster_by)", f["transform"], f["direction"]);
+        let col = current["fields"].as_array().into_iter().flatten().find(|c| c["id"] == f["source-id"]).and_then(|c| c["name"].as_str()).with_context(|| format!("no field {} in the schema", f["source-id"]))?;
+        cols.push(col.replace('\'', ""));
+    }
+    Ok(Some(format!("ALTER TABLE {name} SET (cluster_by = '{}')", cols.join(","))))
 }
 
 /// A commit that changes the schema (`add-schema` and `set-current-schema`, no snapshot: PyIceberg's
@@ -575,6 +697,7 @@ fn schema_sql(name: &str, meta: &Value, asked: &Value) -> Result<Vec<String>> {
             "add-schema" if new.is_none() => new = Some(&u["schema"]),
             "set-current-schema" => {}
             "set-properties" | "remove-properties" => {} // (`properties_sql`)
+            "add-sort-order" | "set-default-sort-order" => {} // (`order_sql`)
             a => anyhow::bail!("{a} with a schema change: a commit changes the schema alone"),
         }
     }
@@ -653,7 +776,30 @@ async fn load(axum::extract::State(app): axum::extract::State<crate::statement::
     let history = q.get("snapshots").is_none_or(|s| s != "refs");
     let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms, history).await;
     // (a table it doesn't serve from its record, refused saying why: `iceberg::unserved`)
-    Ok(axum::Json(served.map_err(|e| e.downcast_ref::<crate::iceberg::Unserved>().map_or_else(no_table, |u| bad(u.0.clone())))?))
+    let mut out = served.map_err(|e| e.downcast_ref::<crate::iceberg::Unserved>().map_or_else(no_table, |u| bad(u.0.clone())))?;
+    signing(&mut out, &lake, &ns, &table);
+    Ok(axum::Json(out))
+}
+
+/// A table's load answer with what its engine signs its requests to the lake's bucket through (`iceberg_sign::config`):
+/// for a lake in a bucket, the table's `…/sign` route, so the engine holds none of the bucket's keys.
+fn signing(out: &mut Value, lake: &Lake, ns: &str, table: &str) {
+    let signs = crate::iceberg_sign::config(lake, ns, table);
+    if let (false, Some(answer)) = (signs.is_empty(), out.as_object_mut()) {
+        if let Some(config) = answer.entry("config").or_insert_with(|| json!({})).as_object_mut() {
+            config.extend(signs);
+        }
+    }
+}
+
+/// `POST …/tables/{table}/sign`: a request an engine would make of the table's objects in the lake's bucket, signed with
+/// the lake's credentials once the caller may make it (`iceberg_sign::sign`): the remote signing a load answer turns on
+/// (`signing`). A table a staged create hasn't made yet is signed for too: its engine writes its files first.
+async fn sign(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+    let (_, lake, schema) = space(&app, &ns, &who.scope).await?;
+    let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the request to sign: {e}")))?;
+    let signed = crate::iceberg_sign::sign(&lake, &crate::text::join(&schema, &table), &asked).await;
+    Ok(axum::Json(signed.map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Other))?))
 }
 
 /// `HEAD …/tables/{table}`: is there such a table, one the catalog serves? It writes nothing, as a load of a table served
@@ -730,6 +876,13 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         return replaced(&app, &who, &sql_name(&app, &parts, &lake, &schema, &table), &lake, &name, &table, &current, &asked).await;
     }
     instead(&name, &asked).map_err(door)?;
+    let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
+    if asked["updates"].as_array().is_none_or(|u| u.iter().all(nothing)) {
+        // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
+        // removes none. Checked, and answered as the table is)
+        requirements(&current["metadata"], &asked).map_err(door)?;
+        return Ok(axum::Json(current));
+    }
     if let Some(to) = rollback(&current["metadata"], &asked) {
         let (id, back) = to.map_err(door)?;
         requirements(&current["metadata"], &asked).map_err(door)?;
@@ -744,7 +897,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         return published(&lake, &name, &current, true).await;
     }
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
-    let alters = |a: &str| ["add-schema", "set-properties", "remove-properties"].contains(&a);
+    let alters = |a: &str| ["add-schema", "set-properties", "remove-properties", "add-sort-order", "set-default-sort-order"].contains(&a);
     if updates.iter().any(|u| alters(u["action"].as_str().unwrap_or_default())) && !updates.iter().any(|u| u["action"] == "add-snapshot") {
         requirements(&current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
@@ -753,10 +906,13 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
             false => vec![],
         };
         sql.extend(properties_sql(&target, &updates));
+        sql.extend(order_sql(&target, &current["metadata"], &updates).map_err(|e| bad(crate::codes::said(&e)))?);
+        // (a comment changes no table's version: only another statement does, which `published` waits for)
+        let changed = sql.iter().any(|s| !s.starts_with("COMMENT ON "));
         for s in &sql {
             as_caller(&app, &who, s, Doing::Commit).await?;
         }
-        return published(&lake, &name, &current, !sql.is_empty()).await;
+        return published(&lake, &name, &current, changed).await;
     }
     match prepare(&lake, &name, &current, &asked).await.map_err(door)? {
         Some(c) => commit(&app, &lake, vec![c]).await.map(axum::Json),
@@ -852,5 +1008,50 @@ mod tests {
         assert_eq!(said("XX000", Doing::Other), (500, "ServiceFailureException".into()));
         assert_eq!(said("42P07", Doing::Other), (409, "AlreadyExistsException".into()));
         assert_eq!(said("2BP01", Doing::DropNamespace), (409, "NamespaceNotEmptyException".into()));
+    }
+
+    /// A commit's `comment` is the table's comment (COMMENT ON TABLE, a removal taking it off, the quotes in it doubled); the
+    /// other keys go into one TBLPROPERTIES statement, kept for other engines, an undotted one too, and Pondra's own are skipped.
+    #[test]
+    fn a_comment_is_the_tables_and_other_properties_are_kept() {
+        let updates = serde_json::json!([
+            {"action": "set-properties", "updates": {"comment": "it's events", "owner_team": "fin", "written-by": "x"}},
+            {"action": "remove-properties", "removals": ["comment", "old.key", "schema.name-mapping.default"]}
+        ]);
+        let sql = super::properties_sql("t", updates.as_array().unwrap());
+        assert_eq!(sql, ["COMMENT ON TABLE t IS 'it''s events'", "COMMENT ON TABLE t IS NULL", "ALTER TABLE t SET TBLPROPERTIES ('owner_team' = 'fin', 'old.key' = '')"]);
+        let only_own = serde_json::json!([{"action": "set-properties", "updates": {"written-by": "x"}}]);
+        assert!(super::properties_sql("t", only_own.as_array().unwrap()).is_empty(), "nothing to keep");
+    }
+
+    /// A sort order made default is the table's `cluster_by`: its columns by name, one field or two, none (''), -1 the one
+    /// the commit adds, an id the table has; a descending field is refused as `create_sql` refuses it, and an id it doesn't have.
+    #[test]
+    fn a_sort_order_made_default_is_the_cluster_by() {
+        let meta = serde_json::json!({
+            "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "fields": [{"id": 1, "name": "id"}, {"id": 2, "name": "ts"}, {"id": 3, "name": "b"}]}],
+            "sort-orders": [{"order-id": 0, "fields": []}, {"order-id": 1, "fields": [{"transform": "identity", "source-id": 2, "direction": "asc", "null-order": "nulls-first"}]}],
+        });
+        let field = |id: i64, direction: &str| serde_json::json!({"transform": "identity", "source-id": id, "direction": direction, "null-order": "nulls-first"});
+        let add = |order_id: i64, fields: Vec<serde_json::Value>| serde_json::json!({"action": "add-sort-order", "sort-order": {"order-id": order_id, "fields": fields}});
+        let set = |id: i64| serde_json::json!({"action": "set-default-sort-order", "sort-order-id": id});
+        let order = |updates: Vec<serde_json::Value>| super::order_sql("t", &meta, &updates);
+        assert_eq!(order(vec![add(2, vec![field(1, "asc")]), set(-1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'id')"));
+        assert_eq!(order(vec![add(2, vec![field(1, "asc"), field(3, "asc")]), set(-1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'id,b')"));
+        assert_eq!(order(vec![add(2, vec![]), set(-1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = '')"));
+        assert_eq!(order(vec![set(1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'ts')"));
+        assert_eq!(order(vec![add(2, vec![field(1, "asc")])]).unwrap(), None, "none made default: no statement");
+        assert!(order(vec![add(2, vec![field(1, "desc")]), set(-1)]).is_err(), "a descending order");
+        assert!(order(vec![set(7)]).is_err(), "an order the table doesn't have");
+    }
+
+    /// `assert-default-sort-order-id` holds while the table's default order is the one the commit was written against.
+    #[test]
+    fn a_default_sort_order_requirement_is_checked() {
+        let meta = serde_json::json!({"default-sort-order-id": 1});
+        let asked = |id: i64| serde_json::json!({"requirements": [{"type": "assert-default-sort-order-id", "default-sort-order-id": id}]});
+        assert!(crate::iceberg::requirements(&meta, &asked(1)).is_ok());
+        assert!(crate::iceberg::requirements(&meta, &asked(0)).is_err());
     }
 }
