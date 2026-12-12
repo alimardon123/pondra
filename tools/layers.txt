@@ -244,6 +244,7 @@ place engine
 skew engine
 spill engine
 node_metrics engine
+telemetry engine
 each_node engine
 spmd engine
 statement engine

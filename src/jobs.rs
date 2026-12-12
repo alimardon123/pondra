@@ -171,6 +171,8 @@ pub(crate) enum On {
     Writers,
     /// The leader, where the node tiers by itself (`Paces::round`).
     Rounds,
+    /// Every node, readers too (the telemetry push: each node sends its own metrics).
+    Every,
 }
 
 /// The node's paces for its kinds: `quiet` (how long a `Commits` kind waits for a commit at most: the node's `task_ms`),
@@ -277,7 +279,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
         }
     };
     let kinds: Vec<&'static Kind> = crate::registry::get().section::<Kinds>().all().iter().copied()
-        .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader, On::Rounds => leader && paces.round.is_some() }).collect();
+        .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader, On::Rounds => leader && paces.round.is_some(), On::Every => true }).collect();
     if kinds.is_empty() {
         return;
     }

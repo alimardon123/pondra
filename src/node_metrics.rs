@@ -156,7 +156,7 @@ static CORE: &[Metric] = &[
         let m = &l.node.metrics;
         by("outcome", [("swapped", get(&m.merges_swapped)), ("let_go", get(&m.merges_let_go)), ("under_lock", get(&m.merges_under_lock))])
     }),
-    counter("background_failures_total", 6, "background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep) that failed; a rising count is a stall to look at", |l| {
+    counter("background_failures_total", crate::metrics::JOBS.len() as u16, "background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes) that failed; a rising count is a stall to look at", |l| {
         by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
     }),
     counter("shuffle_spilled_bytes_total", 1, "shuffle rows written to this node's disk", |l| one(get(&l.node.metrics.spilled))),
