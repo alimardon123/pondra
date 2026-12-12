@@ -460,6 +460,16 @@ fn empty(ctx: &SessionContext, meta: &TableMeta) -> Result<DataFrame> {
 /// that is one compacted file reads as that file.
 async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     let (tail, files) = sources(lake, ctx, name, meta, upto, scope).await?;
+    match newest_rows(lake, meta, tail, files).await? {
+        Some(rows) => Ok(rows.into_view()),
+        None => Ok(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?)),
+    }
+}
+
+/// Each key's newest row, deleted ones left out (`live`), of an upsert table's `tail` (the log's rows, above every part:
+/// deduplicated itself, its delete markers still shadowing) and its `parts`, each holding one row per key, the newest
+/// first (`newest_of`): `upsert_view`'s read, and a keyed table's as of a commit (`past::keyed`). None with neither.
+pub(crate) async fn newest_rows(lake: &Lake, meta: &TableMeta, tail: Option<DataFrame>, parts: Vec<DataFrame>) -> Result<Option<DataFrame>> {
     let (mut names, aux) = (vec![], lake.session()); // (the parts live in their own context: SHOW TABLES lists only tables)
     if let Some(t) = tail {
         aux.register_table("__tail", t.into_view())?;
@@ -467,14 +477,14 @@ async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Table
         aux.register_table("__s0", aux.sql(&newest).await?.into_view())?;
         names.push("__s0".to_string());
     }
-    for (i, f) in files.into_iter().enumerate() {
+    for (i, f) in parts.into_iter().enumerate() {
         aux.register_table(format!("__f{i}").as_str(), f.into_view())?;
         names.push(format!("__f{i}"));
     }
     if names.is_empty() {
-        return Ok(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?));
+        return Ok(None);
     }
-    Ok(aux.sql(&newest_of(meta, &names)).await?.into_view())
+    Ok(Some(aux.sql(&newest_of(meta, &names)).await?))
 }
 
 /// The query `upsert_view` reads its parts with (`parts`: the newest first): each part's rows tagged with its place, less

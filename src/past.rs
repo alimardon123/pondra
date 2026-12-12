@@ -168,13 +168,16 @@ async fn rows_then(lake: &Lake, ctx: &SessionContext, local: &str, meta: &Arc<Ta
 /// then, unless that was a delete. Its files and its log hold each key's versions from its last fold or merge on, and
 /// its history (`TableMeta::versions`) the ones those let go, each with the commit and time its next one came in
 /// (`_dead_in`, `_dead_at`). As of commit `n`: the versions made by `n` from the files and the log (`_version <= n`),
-/// and those from the history that were still the newest at `n` (`_dead_in > n` too); of each key, the newest of them,
-/// by `_version` and then `_ord`. As of a time, the same by `_updated_at` and `_dead_at`. A history version is the newest
-/// of its key while it is there, so the newest of these is the one the table held, whichever file holds an older one.
+/// and those from the history that were still the newest at `n` (`_dead_in > n` too); of each key, the newest of them.
+/// As of a time, the same by `_updated_at` and `_dead_at`. Read as today's rows are (`query::newest_rows`), not by ranking
+/// every version (a sort of the whole table: 1.06 s for 2M keys where today's read takes 0.06 s): each generation of its
+/// files holds one row per key, newer ones newer versions, and the log's rows are newer than every file's; a history
+/// version still the newest at `n` is newer than any file's version of its key made by then, and older than any of the
+/// log's (the log's rows came after every fold), so it goes as a part between the log and the files. Each key's newest
+/// part is worked out from the keys of every part but the oldest, so a table of one file and a short past reads its file
+/// once, less the keys the past or the log hold.
 async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
-    use datafusion::functions_window::expr_fn::row_number;
-    use datafusion::logical_expr::ExprFunctionExt;
     let meta = crate::sys::with_sys(table);
     let ts = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
     let columns: Vec<Expr> = meta.columns().map(|(c, _)| ident(c)).chain([col("_ord")]).collect();
@@ -182,22 +185,24 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
         At::Version(n) => col(VERSION).lt_eq(lit(*n)),
         At::Time(us) => col(UPDATED).lt_eq(ts(*us)),
     };
-    let mut rows = crate::query::raw(lake, ctx, name, &meta, upto, scope).await?.filter(made.clone())?.select(columns.clone())?;
+    let (tail, files) = crate::query::sources(lake, ctx, name, &meta, upto, scope).await?;
+    let tail = tail.map(|t| t.filter(made.clone())).transpose()?;
+    let mut parts = vec![];
     if !meta.versions.is_empty() {
         let history = crate::query::files_once(lake, ctx, &meta.versions.iter().collect::<Vec<_>>(), &meta, &crate::tier::history_schema(&meta)?).await?;
         let newest = match at {
             At::Version(n) => col("_dead_in").gt(lit(*n)),
             At::Time(us) => col("_dead_at").gt(ts(*us)),
         };
-        rows = rows.union(history.filter(made.and(newest))?.select(columns)?)?;
+        parts.push(history.filter(made.clone().and(newest))?.select(columns.clone())?);
     }
-    let key: Vec<Expr> = meta.key.iter().map(|k| ident(k)).collect();
-    let order = vec![col(VERSION).sort(false, false), col("_ord").sort(false, false)];
-    let rank = row_number().partition_by(key).order_by(order).build()?.alias("__newest");
-    let mut rows = rows.window(vec![rank])?.filter(col("__newest").eq(lit(1u64)))?;
-    if meta.columns().any(|(c, _)| c == "_deleted") {
-        rows = rows.filter(col("_deleted").is_not_true())?;
+    for f in files {
+        parts.push(f.filter(made.clone())?.select(columns.clone())?);
     }
+    let rows = match crate::query::newest_rows(lake, &meta, tail, parts).await? {
+        Some(rows) => ctx.read_table(rows.into_view())?,
+        None => ctx.read_table(Arc::new(datafusion::datasource::MemTable::try_new(meta.read_schema()?, vec![vec![]])?))?,
+    };
     let system = if sys { [ROW_ID, VERSION, CREATED, UPDATED].map(col).to_vec() } else { vec![] };
     Ok(rows.select(table.columns().map(|(c, _)| ident(c)).chain(system).collect::<Vec<Expr>>())?) // (the columns a plain read of it has)
 }
