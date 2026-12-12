@@ -6428,6 +6428,16 @@ def guard():
             if learned[-1] is False:
                 print(f"guard: {s[:40]!r} took {here:.3f}s here, {spread:.3f}s spread, and went {'spread' if went else 'here'}; its node said:",
                       *[l.rstrip() for l in open(third.log) if l.startswith("spread: ")][-4:], sep="\n  ")
+    # E1: a plain EXPLAIN says where its query would run, and why, as a run decides it: the query runs once first (its time
+    # is learned here), then EXPLAIN says it spreads over the three (over the fast link, PONDRA_LINK given), and running it again spreads.
+    e1 = "SELECT count(*) AS n, sum(v) AS s FROM f WHERE p < 3"
+    q(e1, fast.port)
+    explained = json.loads(q("EXPLAIN " + e1, fast.port))
+    where = [r["plan"] for r in explained if r["plan_type"] == "where"]
+    guard_rows = [r["plan"] for r in explained if r["plan_type"] == "guard"]
+    before = spreads(fast.port)
+    q(e1, fast.port)
+    explain_said = (bool(where) and where[0].startswith("spread over 3 nodes: it pays"), bool(guard_rows) and "given by PONDRA_LINK" in guard_rows[0], spreads(fast.port) > before)
     [n.kill() for n in (slow, fast, third)]
     checks = {"the same answers every way": all(r["slow"][0] and r["fast"][0] and r["forced"][0] for r in out.values()),
               "a query nothing is known about stays on one node": all(r["slow"][2] and r["fast"][2] for r in out.values()),
@@ -6437,7 +6447,8 @@ def guard():
               "?spread=1 spreads anyway": all(r["forced"][1] for r in out.values()),
               "one spread run slower than here doesn't decide alone: the query spreads again": again[1] or not again[0],
               "a query that ran both ways goes the faster way": all(learned),
-              "an aggregate of a few groups is known to move little (under 1 MB)": few_mb is not None and few_mb < 1}
+              "an aggregate of a few groups is known to move little (under 1 MB)": few_mb is not None and few_mb < 1,
+              "a plain EXPLAIN says where its query would run, and its run agrees": all(explain_said)}
     ok = all(checks.values())
     print(json.dumps({"guard": checks, "ok": ok, "learned": learned, "again": again, "few_groups_mb": few_mb}, indent=1))
     if not ok:
