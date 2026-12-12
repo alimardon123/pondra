@@ -1,0 +1,121 @@
+{
+ "bin": "/tmp/claude-0/wf/pondra-tl",
+ "lake": "folder",
+ "steps": [
+  {
+   "tables": 1000,
+   "tables_made_per_s": 271.6,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 12.0,
+   "leader_idle_writes_per_s": 0.4,
+   "commit_insert": {
+    "reads": 10,
+    "writes": 5,
+    "p50_ms": 3.52
+   },
+   "select": {
+    "reads": 7,
+    "writes": 0,
+    "p50_ms": 4.05
+   },
+   "commit_create": {
+    "reads": 8,
+    "writes": 2,
+    "p50_ms": 5.06
+   },
+   "leader_rss_mb": 191.5,
+   "leader_lookup": {
+    "p50_ms": 0.144,
+    "p99_ms": 0.531
+   },
+   "follower_start_s": 0.10008785299942247,
+   "follower_first_query_ms": 8.7,
+   "follower_rss_mb": 130.8,
+   "follower_lookup": {
+    "p50_ms": 0.125,
+    "p99_ms": 0.286
+   },
+   "leader_idle_later_reads_per_s": 16.0,
+   "leader_idle_later_writes_per_s": 0.4,
+   "leader_start_s": 0.07782871999916097,
+   "leader_restarted_rss_mb": 153.2
+  },
+  {
+   "tables": 10000,
+   "tables_made_per_s": 320.9,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 4.0,
+   "leader_idle_writes_per_s": 0.0,
+   "commit_insert": {
+    "reads": 10,
+    "writes": 5,
+    "p50_ms": 4.03
+   },
+   "select": {
+    "reads": 4,
+    "writes": 0,
+    "p50_ms": 3.41
+   },
+   "commit_create": {
+    "reads": 10,
+    "writes": 2,
+    "p50_ms": 5.67
+   },
+   "leader_rss_mb": 294.6,
+   "leader_lookup": {
+    "p50_ms": 0.131,
+    "p99_ms": 0.461
+   },
+   "follower_start_s": 0.20389053899998544,
+   "follower_first_query_ms": 29.1,
+   "follower_rss_mb": 182.4,
+   "follower_lookup": {
+    "p50_ms": 0.162,
+    "p99_ms": 0.436
+   },
+   "leader_idle_later_reads_per_s": 1.0,
+   "leader_idle_later_writes_per_s": 0.0,
+   "leader_start_s": 0.22487174600064463,
+   "leader_restarted_rss_mb": 319.1
+  },
+  {
+   "tables": 100000,
+   "tables_made_per_s": 291.7,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 901.0,
+   "leader_idle_writes_per_s": 1766.8,
+   "commit_insert": {
+    "reads": 10,
+    "writes": 5,
+    "p50_ms": 5.45
+   },
+   "select": {
+    "reads": 4,
+    "writes": 0,
+    "p50_ms": 4.12
+   },
+   "commit_create": {
+    "reads": 10,
+    "writes": 2,
+    "p50_ms": 5.06
+   },
+   "leader_rss_mb": 742.2,
+   "leader_lookup": {
+    "p50_ms": 0.135,
+    "p99_ms": 0.529
+   },
+   "follower_start_s": 0.7417517400008364,
+   "follower_first_query_ms": 96.5,
+   "follower_rss_mb": 360.1,
+   "follower_lookup": {
+    "p50_ms": 0.104,
+    "p99_ms": 0.329
+   },
+   "leader_idle_later_reads_per_s": 323.6,
+   "leader_idle_later_writes_per_s": 644.2,
+   "leader_start_s": 1.063938891998987,
+   "leader_restarted_rss_mb": 457.9
+  }
+ ],
+ "version": "pondra 0.34.0"
+}
