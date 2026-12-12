@@ -142,6 +142,18 @@ tokio::task_local! {
 /// write, a script's loop, a variable or a procedure reads, runs whole, wherever it runs (11-20 audit H1).
 pub async fn answering<F: std::future::Future>(f: F) -> F::Output { ANSWERING.scope((), f).await }
 
+/// A door's answer under `MAX_ROWS n` (`cap`): its first n rows, and when it had more, its batches saying so and the cut
+/// said at every door (`answer::cut`, `answer::cut_said`), and true. The one cut: a query's (`App::run_query`), a write's
+/// RETURNING's and a writing WITH's (`routines::one_of`).
+pub fn cut(batches: Vec<RecordBatch>, cap: Option<u64>) -> anyhow::Result<(Vec<RecordBatch>, bool)> {
+    let Some(n) = cap else { return Ok((batches, false)) };
+    let (batches, cut) = crate::answer::cut(batches, n)?;
+    if cut {
+        crate::routines::heard(crate::answer::cut_said(n));
+    }
+    Ok((batches, cut))
+}
+
 /// The node's turns for queries: `PONDRA_QUERIES` run at once (4 a core, 16 at least), in the order
 /// they asked, and a query that waits `PONDRA_QUEUE_SECS` (60) for one is refused (53300). Without
 /// them a burst of clients ran at once, and the memory they used was DataFusion's to count only in
@@ -387,16 +399,7 @@ impl App {
                 // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
                 // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
                 debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
-                let batches = match cap {
-                    Some(n) => match crate::answer::cut(batches, n)? {
-                        (batches, true) => {
-                            crate::routines::heard(crate::answer::cut_said(n)); // (said at every door: `answer::cut`)
-                            batches
-                        }
-                        (batches, false) => batches,
-                    },
-                    None => batches,
-                };
+                let (batches, _) = cut(batches, cap)?;
                 Ok(batches.into_iter().map(crate::answer::compact).collect()) // (an answer kept or sent holds only its own strings)
             }
             Err(e) => {
