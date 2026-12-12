@@ -8905,8 +8905,11 @@ def ids():
     q("INSERT INTO t VALUES (300)")
     q("INSERT INTO t SELECT value FROM generate_series(1000, 1999)")  # (a bulk INSERT: files, a block of its own)
     after = q("SELECT (SELECT _row_id >> 32 FROM t WHERE i = 300) AS restarted, (SELECT min(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_lo, (SELECT max(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_hi")
-    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart the next, a bulk INSERT the one after"] = hwm >= 300 and first == [{"lo": b0, "hi": b0, "n": 300}] \
-        and after == [{"restarted": b0 + 1, "bulk_lo": b0 + 2, "bulk_hi": b0 + 2}]
+    # (later, not next: a node that starts to lead sweeps the monitors at once, through a producer of its own, whose block
+    # may come first: monitors.rs, #1489)
+    a = after[0]
+    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart a later one, a bulk INSERT one of its own after that"] = hwm >= 300 \
+        and first == [{"lo": b0, "hi": b0, "n": 300}] and b0 < a["restarted"] < a["bulk_lo"] == a["bulk_hi"]
     if not A.s3:
         big = (1 << 24) + 10
         q("CREATE TABLE wide (i BIGINT)")
