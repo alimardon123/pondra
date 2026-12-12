@@ -261,6 +261,11 @@ pub async fn create(lake: &Lake, name: &str, task: &Task, scope: &crate::rights:
     if task.shards > 1 && task.shard_by.is_none() {
         bail!("shard_by is required with shards > 1");
     }
+    if let Some(m) = lake.cat.get::<TableMeta>(&table_key(&task.source)).await? {
+        if let Some(f) = m.kept_by() {
+            return Err(TableMeta::kept_elsewhere(&task.source, f, "a task over it reads Pondra's log, which doesn't hold its rows"));
+        }
+    }
     let ctx = session_for(lake, &task.sql, "", None, scope).await?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(&task.sql)?).await?;
     let out = crate::query::run_schema(&ctx, df.logical_plan())?.as_arrow().clone(); // (the types as the query runs, not as the planner first typed them: the table takes them)

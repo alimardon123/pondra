@@ -219,6 +219,9 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
 /// Whether `meta`, `t`'s entry, is one read as it was: an append table, or a keyed one that keeps its past
 /// (`tier::keeps_past`), and not a history view.
 fn readable(t: &str, meta: &TableMeta) -> Result<()> {
+    if let Some(f) = meta.kept_by() {
+        return Err(TableMeta::kept_elsewhere(t, f, "AT comes in a later piece: its past is kept by that format, not Pondra's log"));
+    }
     if !meta.key.is_empty() && meta.ttl.is_some() {
         // (its rows past the ttl leave the past when it is next tiered, not when they expired: as of a time between, a
         // row would be there that its ttl had taken out. So it keeps no past either, `tier::keeps_past`)
