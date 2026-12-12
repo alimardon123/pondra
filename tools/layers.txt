@@ -238,6 +238,7 @@ serve engine
 served engine
 set engine
 set_all engine
+shares engine # (a share's and a recipient's records, their statements and their upkeep: the lake's, as users' providers; the door and the client are the sharing extension's)
 join_filters engine
 place engine
 skew engine
@@ -334,7 +335,6 @@ pyfn extensions:python
 python extensions:python
 sharing extensions:sharing door
 sharing_client extensions:sharing
-shares extensions:sharing
 vend extensions:sharing
 sparksql extensions:spark
 sso extensions:sso

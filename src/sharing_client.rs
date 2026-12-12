@@ -13,7 +13,7 @@ pub static SHARING: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         r.section_mut::<crate::connections::ConnectionTypes>().add(&TABLES);
         r.section_mut::<crate::ext::Sources>().add(&SOURCE); // (a share's tables, read as files: their links are the provider's)
-        r.section_mut::<crate::lake_state::Registered>().add::<Endpoint>(); // (and what a lake keeps for its own door)
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::shares::Endpoint>(); // (and what a lake keeps for its own door)
         #[cfg(feature = "doors")]
         r.section_mut::<crate::lake_state::Registered>().add::<crate::sharing::Used>();
         let s = r.section_mut::<crate::statements::Statements>();
@@ -43,27 +43,6 @@ const TABLES: crate::connections::ConnectionType = {
         open: None,
     }
 };
-
-/// Where recipients reach a lake's door, as its node said (invariant 301): `sharing::set_endpoint`.
-#[derive(Default)]
-pub struct Endpoint(pub(crate) std::sync::OnceLock<String>);
-
-impl crate::lake_state::LakeState for Endpoint {
-    const NAME: &'static str = "sharing_endpoint";
-    const ABOUT: &'static str = "where recipients reach its Delta Sharing door, as its node said";
-    fn make() -> Self {
-        Endpoint::default()
-    }
-}
-
-/// Where recipients reach the lake's door (a profile's `endpoint`): `PONDRA_SHARING_URL` (a cluster's
-/// address that outlives its nodes), or its node's (`sharing::set_endpoint`).
-pub fn endpoint(lake: &crate::store::Lake) -> String {
-    match crate::env::get("PONDRA_SHARING_URL") {
-        Some(u) => u.trim_end_matches('/').to_string(),
-        None => lake.state::<Endpoint>().ok().and_then(|at| at.0.get().cloned()).unwrap_or_else(|| "http://127.0.0.1:8080/delta-sharing".into()),
-    }
-}
 
 // ---------------------------------------------------------------- reading another's shares
 
