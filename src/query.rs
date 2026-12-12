@@ -1469,13 +1469,14 @@ pub const LIGHT_ROWS: usize = 100_000;
 pub const LIGHT_BYTES: usize = 8 << 20;
 
 /// The functions whose work their scans' counts don't bound: an answer that grows with an argument's value (`repeat('x',
-/// n)`, `range(n)`, a pad's width, Spark's `sequence`, a width in Spark's format text: `format_string('%100000000s', s)`;
+/// n)`, `range(n)`, a pad's width, Spark's `sequence`, a width in Spark's format text: `format_string('%100000000s', s)`, or
+/// Postgres's `format('%*s', 1048576, v)`, a width given as an argument;
 /// `duck_lists::fits` holds what one builds to 1 GB, still seconds of a poll), or work that grows with the product of
 /// two texts' lengths (`levenshtein`, Spark's too, `damerau_levenshtein` and the Jaro measures): a plan that calls one is
 /// never light. By the names its plan holds: a function's own, never an alias (`printf` is `format_string`), and
 /// Spark's own where DataFusion has the name (`spark_lpad`).
 const UNBOUNDED: &[&str] = &[
-    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string",
+    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string", "format",
     "levenshtein", "damerau_levenshtein", "jaro_similarity", "jaro_winkler_similarity",
 ];
 
@@ -2721,13 +2722,14 @@ fn same_pool(a: &Pool, b: &Pool) -> bool { std::ptr::addr_eq(Arc::as_ptr(a), Arc
 pub fn exhausted(e: &anyhow::Error) -> bool { format!("{e:#}").contains("Resources exhausted") && crate::codes::of(e) != "53100" }
 
 /// A session made to run frugally: hash joins as sort-merge joins (hash joins can't spill), sorts
-/// keeping 1 MB aside to merge, and the rewrites in `frugal.rs` (a window over whole partitions as a GROUP BY).
+/// keeping 1 MB aside to merge, a ranking's top K by a sort, and the rewrites in `frugal.rs` (a window over whole partitions as a GROUP BY).
 /// Over one partition, where DataFusion plans every join as a hash join, `frugal::SpillingJoins` makes them sort-merge joins.
 pub fn frugal(ctx: &SessionContext) {
     let state = ctx.state_ref();
     let mut state = state.write();
     let o = state.config_mut().options_mut();
     (o.optimizer.prefer_hash_join, o.execution.sort_spill_reservation_bytes) = (false, 1 << 20);
+    o.optimizer.enable_window_topn = false; // (a ranking's top K by a sort, which spills: `PartitionedTopKExec`'s heaps don't)
     crate::frugal::mark(o);
 }
 
@@ -3089,6 +3091,10 @@ mod tests {
                 assert!(!super::light(&plan(sql).await?), "{sql}");
             }
         }
+        // (Postgres's `format`, a width given as an argument: a stand-in by its name, which is what the plan holds; the
+        // engine's own is `pg_functions`', above this floor)
+        ctx.register_udf(create_udf("format", vec![DataType::Utf8, DataType::Int64, DataType::Utf8], DataType::Utf8, Volatility::Immutable, Arc::new(|args: &[ColumnarValue]| Ok(args[2].clone()))));
+        assert!(!super::light(&plan("SELECT length(format('%*s', v, 'x')) FROM t").await?));
         Ok(())
     }
 

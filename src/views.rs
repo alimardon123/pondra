@@ -878,6 +878,43 @@ pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
     Ok(source)
 }
 
+/// A view's feed (ADR-026): the record a materialized view over another Kafka cluster's topic keeps beside its table
+/// (`fd/{view}`). The statements keep it with its view (made, replaced, dropped, detached: `ddl`); the kafka extension
+/// makes it (`Feeder`) and runs it (`feeds.rs`).
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Feed {
+    pub topic: String, // the topic's table (an `ext:` name)
+    pub sql: String,   // the view's query, over that table
+    #[serde(default)]
+    pub latest: bool, // start from the records written after the view was made (else the earliest kept)
+}
+
+pub fn feed_key(view: &str) -> String { format!("fd/{view}") } // (`f/` is the functions')
+
+/// What makes a topic's view: its table and its feed (`CREATE MATERIALIZED VIEW` over a topic, and a replace's trial).
+/// Its extension adds it (`Feeders`); a build without it refuses such a view by name.
+pub struct Feeder {
+    #[allow(clippy::type_complexity)]
+    pub create: for<'a> fn(&'a Lake, &'a str, &'a str, &'a str, &'a BTreeMap<String, String>) -> futures::future::BoxFuture<'a, Result<()>>,
+}
+
+/// The registry's maker of topics' views: one, or none.
+#[derive(Default)]
+pub struct Feeders(Option<&'static Feeder>);
+
+impl crate::registry::Section for Feeders {
+    const NAME: &'static str = "topics' views";
+}
+
+impl Feeders {
+    pub fn set(&mut self, f: &'static Feeder) { self.0 = Some(f) }
+}
+
+/// The maker of topics' views, or why there is none.
+pub fn feeder() -> Result<&'static Feeder> {
+    crate::registry::get().find::<Feeders>().and_then(|f| f.0).ok_or_else(|| anyhow::anyhow!("this build reads no Kafka topic, so it makes no view of one"))
+}
+
 /// The Kafka topic a materialized view's query reads, when the view is that topic's feed (`feeds::create`): its one
 /// name outside the lake.
 pub(crate) fn topic(sql: &str) -> Option<String> {
