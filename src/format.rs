@@ -27,7 +27,7 @@ use std::time::Duration;
 /// 3: the lake's own keys sealed by its master key (`users::Kept`, ADR-058).
 /// 4: a grant on another database (`users::On::Database`, `GRANT CLONE ON DATABASE`), which a node
 /// from before can't read: it took the lake for one nobody signs in to.
-/// 5: an identity provider (`sso::Provider`, ADR-074), which a node from before ignores: it takes the
+/// 5: an identity provider (`users::Provider`, ADR-074), which a node from before ignores: it takes the
 /// provider's tokens for nobody's and, with no other user, the lake for one nobody signs in to.
 /// 6: a table's columns kept as one list, each column with its facts (`store::Stored`, redesign 1b,
 /// piece 6b), which a node from before can't read (`LISTS`).
