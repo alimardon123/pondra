@@ -850,6 +850,19 @@ pub fn pick(c: &Change) -> (Pick, String) {
     }
 }
 
+/// Whether a GROUP BY over joins reads its change to weigh a run from it further (`rerun::by_steps`, J8 piece 2), once
+/// `pick` from the records alone keeps it (`c.others`: a keyed table's change, counted whole as it was and as it is): that
+/// read, the rows written and taken out and `others`, is lost when the weighing then sends the run whole, so it is read
+/// only where it is at most a tenth of a whole run's, and a tick that weighs and runs whole reads at most a tenth more than
+/// a whole run (P8: the read alone was 147 ms of a 187 ms tick whose whole run took 40). A tie stays with the change.
+pub fn weighable(c: &Change) -> (Pick, String) {
+    let (read, whole) = ([c.took, c.others].into_iter().fold(c.wrote, u64::saturating_add), c.whole());
+    match read > whole / 10 {
+        true => (Pick::Whole, format!("{} rows written and {} taken out since its last run: reading its change to weigh its joins would read {read} rows, more than a tenth of a whole run's ({whole}): run whole", c.wrote, c.took)),
+        false => (Pick::Change, String::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1282,17 @@ mod tests {
         let (p, why) = pick(&Change { others: 10, at_keys: 30, ..c });
         assert!(p == Pick::Change && why.contains("at least 45 rows read; whole, at most 1100"), "{why}");
         assert_eq!(Change { others: u64::MAX, at_keys: 1, ..c }.from_change(), u64::MAX, "saturates, never wraps");
+    }
+
+    /// J8 piece 2 (P8's finding): a GROUP BY over joins reads its change to weigh it only where that read, a keyed table's
+    /// change whole in `others`, is at most a tenth of a whole run's; a tie stays with the change.
+    #[test]
+    fn a_joins_change_is_read_to_weigh_only_below_a_tenth_of_whole() {
+        let c = Change { wrote: 60, took: 40, tables: 900, view: 100, cut: true, ..Default::default() };
+        assert_eq!(weighable(&c).0, Pick::Change, "100 against a tenth of 1,000");
+        assert_eq!(weighable(&Change { others: 1, ..c }).0, Pick::Whole, "101 against 100");
+        let (p, why) = weighable(&Change { others: 600, ..c });
+        assert_eq!((p, why.as_str()), (Pick::Whole, "60 rows written and 40 taken out since its last run: reading its change to weigh its joins would read 700 rows, more than a tenth of a whole run's (1000): run whole"), "a keyed table's change counted whole");
+        assert_eq!(weighable(&Change { others: u64::MAX, ..c }).0, Pick::Whole, "saturates, never wraps");
     }
 }

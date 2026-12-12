@@ -1979,7 +1979,13 @@ async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out:
         }
     }
     let first = Change { others: keyed, cut: true, ..change };
-    if let (Pick::Whole, why) = crate::rules_of_change::pick(&first) {
+    // (and the change read to weigh it further only where that read is at most a tenth of a whole run's: lost when the
+    // weighing sends it whole, P8)
+    let (pick, why) = match crate::rules_of_change::pick(&first) {
+        (Pick::Change, _) => crate::rules_of_change::weighable(&first),
+        whole => whole,
+    };
+    if pick == Pick::Whole {
         return Ok((Work::Every, why));
     }
     let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
