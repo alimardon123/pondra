@@ -934,15 +934,20 @@ fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
     u32::from(here) + p.inputs().into_iter().map(|i| nulled(i, leaf)).sum::<u32>()
 }
 
+/// Is `p` table `of`'s own read: the lowest node that names it (`names`), its scan or the alias of the view `query::named`
+/// reads it through?
+fn lowest(p: &LogicalPlan, of: &TableReference) -> bool {
+    names(p, of) && !p.inputs().iter().any(|i| i.exists(|x| Ok(names(x, of))).unwrap_or(true))
+}
+
 /// `plan` with its read of table `of` replaced by `f` of it, the nodes over it as they are: the lowest node that names the
 /// table (`names`), its scan or, where its columns were renamed, dropped, moved or relabeled, the alias of the view
 /// `query::named` reads it through, whose columns are SQL's (the scan under it holds the stored ones). What takes its
 /// place in SQL's columns (a change's rows, `in_place_of`) takes the alias's.
 fn cut_read(plan: &LogicalPlan, of: &TableReference, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>) -> Result<LogicalPlan> {
-    let lowest = || names(plan, of) && !plan.inputs().iter().any(|i| i.exists(|p| Ok(names(p, of))).unwrap_or(true));
     match plan {
         LogicalPlan::TableScan(_) => f(plan),
-        _ if lowest() => f(plan),
+        _ if lowest(plan, of) => f(plan),
         _ => Ok(plan.with_new_exprs(plan.expressions(), vec![cut_read(plan.inputs()[0], of, f)?])?),
     }
 }
@@ -1028,6 +1033,127 @@ fn first_changing(plan: &LogicalPlan, skip: impl Fn(&LogicalPlan) -> bool) -> Op
         Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
+}
+
+/// Does `e` call no function that may answer otherwise with nothing else changing (`changing`'s kind: `now()`, `random()`)?
+fn steady(e: &Expr) -> bool {
+    !e.exists(|x| Ok(matches!(x, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable))).unwrap_or(true)
+}
+
+/// Does bound `e` only rise as time passes, its only time `now()` or `current_date` (`ages_out` folds it at a run's
+/// start, before the run's own now())? The time, a cast of it to a time type, `date_trunc` of it, or it plus or minus
+/// what is fixed (no column, no function but an immutable one). Anything else (a CASE, `current_time`, `date_part`, a
+/// stable function that reads anything but the time) is not.
+fn rising(e: &Expr) -> bool {
+    let fixed = |x: &Expr| steady(x) && !x.any_column_refs();
+    match e {
+        Expr::ScalarFunction(f) => match f.func.name() {
+            "now" | "current_date" => true,
+            "date_trunc" => matches!(&f.args[..], [unit, t] if fixed(unit) && rising(t)),
+            _ => false,
+        },
+        Expr::Cast(c) => matches!(c.field.data_type(), DataType::Timestamp(..) | DataType::Date32 | DataType::Date64) && rising(&c.expr),
+        Expr::BinaryExpr(b) => match b.op {
+            Operator::Plus => rising(&b.left) && fixed(&b.right) || fixed(&b.left) && rising(&b.right),
+            Operator::Minus => rising(&b.left) && fixed(&b.right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Is conjunct `c` of a filter over `input` a time bound (`time_bounds`): `col < e` (`<=`, `>`, `>=`, either way round) or
+/// `col BETWEEN e1 AND e2`, `col` a column of a time type of `source`'s own read (`lowest`, under the filter through
+/// filters and aliases alone, so it holds the table's values under its names) and each `e` `rising`? Its bounds go to
+/// `out` (a BETWEEN gives two).
+fn bound_of(c: &Expr, input: &LogicalPlan, source: &TableReference, out: &mut Vec<(String, Expr)>) -> bool {
+    let (col, es): (&Column, Vec<&Expr>) = match c {
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq) => match (b.left.as_ref(), b.right.as_ref()) {
+            (Expr::Column(col), e) | (e, Expr::Column(col)) => (col, vec![e]),
+            _ => return false,
+        },
+        Expr::Between(b) if !b.negated => match b.expr.as_ref() {
+            Expr::Column(col) => (col, vec![b.low.as_ref(), b.high.as_ref()]),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let time = input.schema().qualified_field_from_column(col).is_ok_and(|(_, f)| matches!(f.data_type(), DataType::Timestamp(..) | DataType::Date32 | DataType::Date64));
+    let mut under = input;
+    while !lowest(under, source) {
+        match under {
+            LogicalPlan::Filter(f) => under = &f.input,
+            LogicalPlan::SubqueryAlias(a) => under = &a.input,
+            _ => return false,
+        }
+    }
+    if !time || !es.iter().all(|e| rising(e)) {
+        return false;
+    }
+    out.extend(es.into_iter().map(|e| (col.name.clone(), e.clone())));
+    true
+}
+
+/// The bounds a view's answer turns on as time passes, when that is all it turns on (12-10 audit M5): each time bound of
+/// its filters (`bound_of`), as (its column's name, the bound). None where `plan` (its subqueries too) holds a function
+/// that isn't immutable anywhere else, an extension node, or no time bound.
+fn time_bounds(plan: &LogicalPlan, source: &TableReference) -> Option<Vec<(String, Expr)>> {
+    let (mut bounds, mut whole) = (vec![], true);
+    let _ = plan.apply_with_subqueries(|node| {
+        whole = match node {
+            LogicalPlan::Extension(_) => false,
+            LogicalPlan::Filter(f) => datafusion::logical_expr::utils::split_conjunction(&f.predicate).into_iter().all(|c| steady(c) || bound_of(c, &f.input, source, &mut bounds)),
+            _ => node.expressions().iter().all(steady),
+        };
+        Ok(if whole { TreeNodeRecursion::Continue } else { TreeNodeRecursion::Stop })
+    });
+    (whole && !bounds.is_empty()).then_some(bounds)
+}
+
+/// Bound `e` (no column) as a query that began at `ms` (wall ms) folds it, in a session of `options`: a non-null value of
+/// a time type, else None.
+fn bound_at(e: &Expr, ms: u64, options: &Arc<datafusion::config::ConfigOptions>) -> Option<ScalarValue> {
+    use datafusion::logical_expr::simplify::SimplifyContext;
+    use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+    let start = chrono::DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)?;
+    let context = SimplifyContext::builder().with_config_options(Arc::clone(options)).with_query_execution_start_time(Some(start)).build();
+    match ExprSimplifier::new(context).simplify(e.clone()).ok()? {
+        Expr::Literal(v, _) if !v.is_null() && matches!(v.data_type(), DataType::Timestamp(..) | DataType::Date32 | DataType::Date64) => Some(v),
+        _ => None,
+    }
+}
+
+/// Whether view `v`'s answer may have moved between its run that began at `ran_ms` and `now_ms` (wall ms) with nothing it
+/// reads written since (12-10 audit M5): false (skip) only where its query reads its source alone, a plain table of this
+/// lake, in UTC, and turns on time only through `time_bounds`, its source's log holds no row past its files' mark, and
+/// for each bound no file whose bounds meet the span from the bound then to the bound now holds a row. `upto`: the
+/// commit the run is as of. True (run) at every doubt.
+pub(crate) async fn ages_out(lake: &Lake, v: &View, upto: u64, ran_ms: u64, now_ms: u64) -> Result<bool> {
+    let alone = read_through(lake, &v.sql).await?.is_some_and(|r| !r.unread && !r.views && matches!(&r.objects[..], [(None, t)] if *t == v.source));
+    let plain = lake.cat.meta(&table_key(&v.source)).await?.is_some_and(|m| unfollow(&m).is_none());
+    if now_ms <= ran_ms || !alone || !plain {
+        return Ok(true); // (a clock that stepped back; another table, a file, a stored view; rows worked out as it is read)
+    }
+    let (ctx, plan) = work_plan(lake, v, upto, None).await?; // (the plan its whole run runs)
+    let options = Arc::new(datafusion::config::ConfigOptions::clone(ctx.state_ref().read().config_options()));
+    if !crate::zones::is_utc(options.execution.time_zone.as_deref()) {
+        return Ok(true); // (a zone's wall clock reads a plain TIMESTAMP otherwise than its files' bounds hold it)
+    }
+    let Some(bounds) = time_bounds(&plan, &table_ref(&v.source)) else { return Ok(true) };
+    let held = held(lake, &[v.source.as_str()], upto).await?[0];
+    if held.logged > 0 {
+        return Ok(true); // (log rows: no bound rules them out)
+    }
+    let filed = Held { rest: 0, ..held }; // (its files alone: `{t}$deleted`'s rows only take rows out of a read)
+    for (column, e) in &bounds {
+        let (Some(a), Some(b)) = (bound_at(e, ran_ms, &options), bound_at(e, now_ms, &options)) else { return Ok(true) };
+        let Some(order) = a.partial_cmp(&b) else { return Ok(true) };
+        let (lo, hi) = if order.is_le() { (a, b) } else { (b, a) };
+        if overlapping(lake, &v.source, &filed, &[Near { column: column.clone(), lo, hi }]).await? > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Why a view can't follow its source's rows as they come, or by key: the table is a GROUP BY view's table, keyed, or a
@@ -1252,6 +1378,12 @@ struct Pace {
     started: Option<Instant>,
     /// When a timed view last ran whatever changed.
     timed: Option<Instant>,
+    /// The mark (`done`) its last run here that read its query left its table at, and when (wall ms, `log::now_ms`) that run
+    /// began, before it planned its now(): a timed run with nothing it reads written since, its table still at that mark, is
+    /// skipped while no row aged across a bound (`ages_out`). None before such a run here (a new leader's first runs). It is
+    /// set only where a run's answer is in the table (f below), never at a run's start: a run that fails, is cut off or loses
+    /// its commit leaves the older answer.
+    ran: Option<(u64, u64)>,
     /// The commit its last run that worked was as of, whether that run came early (its tables still
     /// before its wait was over), and when it ended (ms).
     upto: u64,
@@ -1720,13 +1852,14 @@ pub(crate) async fn moved_since(lake: &Lake, after: u64, upto: u64, tables: &[St
 /// What table `t` holds as of a commit, in rows, from the lake's records (`held`): in its files, sealed ones too, as
 /// `tier::Brief` counts them (`filed`); the rest a read of it reads, which no file's bounds rule out (`rest`: its log rows
 /// past its files' mark, and, changed, its old versions, `{t}$deleted`, in their files and log); and, keyed, its past
-/// (`past`: `TableMeta::versions`, which a read as of an earlier commit reads).
+/// (`past`: `TableMeta::versions`, which a read as of an earlier commit reads). `logged`: the part of `rest` in its own log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Held {
     pub(crate) filed: u64,
     pub(crate) rest: u64,
     pub(crate) past: u64,
     pub(crate) keyed: bool,
+    pub(crate) logged: u64,
 }
 
 /// `Held` of each of `tables`, in their order, as of commit `upto`: no data file read.
@@ -1754,7 +1887,10 @@ pub(crate) async fn held(lake: &Lake, tables: &[&str], upto: u64) -> Result<Vec<
     for (name, i, own, _, filed) in &each {
         let log = logged.get(name).copied().unwrap_or(0);
         match own {
-            true => (out[*i].filed, out[*i].rest) = (out[*i].filed + filed, out[*i].rest + log),
+            true => {
+                (out[*i].filed, out[*i].rest) = (out[*i].filed + filed, out[*i].rest + log);
+                out[*i].logged += log;
+            }
             false => out[*i].rest += filed + log,
         }
     }
@@ -2398,6 +2534,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     let r = v.rerun.as_ref().context("not run again")?;
     // (each step's time since the run began, to stderr: where a slow view's runs go)
     let t0 = Instant::now();
+    let began_ms = crate::log::now_ms();
     let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view}: {w} {:.3} s", t0.elapsed().as_secs_f64()) };
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(crate::views::job_id(view, v)))).await?;
     let mut now = lake.visible();
@@ -2421,6 +2558,17 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
             }
         }
         return Ok((did, None));
+    }
+    // (12-10 audit M5: a timed run of a view that decides by now(), nothing it reads written since its last run here, no
+    // REFRESH waiting, and its table still at the mark that run left: skipped while no row's compared column lies between
+    // its bound then and now, `ages_out`; an error there runs it)
+    let asked = !turn.asked.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let ran = turn.job.with(|runs| runs.own.ran).flatten();
+    if let (true, false, Some(d), Some(f), Some((mark, ran_ms))) = (due, asked, done, &r.full, ran) {
+        if mark == d && f.timed && !ran_before(r, done) && (fresh || !moved_since(lake, d, now, &f.reads).await?) && matches!(ages_out(lake, v, now, ran_ms, began_ms).await, Ok(false)) {
+            tr("a timed run: no row crossed its now() bound since its last run, skipped");
+            return Ok((crate::runs::Did::Nothing, None));
+        }
     }
     let Some((work, why)) = to_run(lake, view, v, r, done, now, fresh, due).await? else { return Ok((crate::runs::Did::Nothing, None)) };
     *turn.why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone()); // (a failure from here on keeps it in its row)
@@ -2461,6 +2609,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         };
         if fresh {
             if old.num_rows() == 0 && new.num_rows() == 0 {
+                turn.job.with(|runs| runs.own.ran = done.map(|d| (d, began_ms))); // (the table holds this run's answer, at its mark)
                 return Ok((crate::runs::Did::Nothing, Some(why.clone()))); // (a timed run, nothing new here, and the same answer: nothing to say)
             }
             // (its answer moved with time alone: a commit of its own to be as of, and again)
@@ -2472,6 +2621,9 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         tr("appends");
         let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, old, new, done, now, waited).await?;
         tr("committed");
+        if did != crate::runs::Did::Nothing {
+            turn.job.with(|runs| runs.own.ran = Some((now, began_ms))); // (its commit landed: the table holds this run's answer, at mark `now`)
+        }
         return Ok((did, Some(why)));
     }
 }
@@ -4459,6 +4611,30 @@ mod tests {
         ] {
             assert!(frame(&sql).await.is_none(), "{why}: {sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn time_bounds_takes_only_a_plain_columns_rising_bound() -> Result<()> {
+        let source = table_ref("trips");
+        for (sql, want) in [
+            ("SELECT rider, median(fare) FROM trips WHERE ts > now() - INTERVAL '1 day' GROUP BY rider", Some(vec!["ts"])),
+            ("SELECT count(*) FROM trips WHERE ts BETWEEN now() - INTERVAL '2 days' AND now()", Some(vec!["ts", "ts"])),
+            ("SELECT count(*) FROM trips t WHERE now() - INTERVAL '1 day' < t.ts AND rider = 'a'", Some(vec!["ts"])),
+            ("SELECT count(*) FROM trips WHERE d >= current_date - INTERVAL '7 days' AND ts >= date_trunc('month', now())", Some(vec!["d", "ts"])),
+            ("SELECT count(*) FROM trips WHERE date_trunc('day', ts) > now()", None),
+            ("SELECT count(*) FROM trips WHERE ts > now() - INTERVAL '1 day' OR rider = 'a'", None),
+            ("SELECT count(*) FROM trips WHERE random() < 0.5", None),
+            ("SELECT count(*) FROM trips WHERE rider > now() - INTERVAL '1 day'", None),
+            ("SELECT count(*) FROM trips WHERE ts > CASE WHEN date_part('hour', now()) < 12 THEN now() ELSE now() - INTERVAL '1 day' END", None),
+            ("SELECT rider, now() AS seen FROM trips WHERE ts > now() - INTERVAL '1 day'", None),
+            ("SELECT count(*) FROM trips JOIN other ON trips.rider = other.symbol WHERE trips.ts > now() - INTERVAL '1 day'", None),
+            ("SELECT rider FROM trips GROUP BY rider HAVING max(ts) > now() - INTERVAL '1 day'", None),
+            ("SELECT count(*) FROM (SELECT ts + INTERVAL '30 days' AS ts FROM trips) AS trips WHERE ts > now() - INTERVAL '1 day'", None),
+        ] {
+            let got = time_bounds(&planned(sql).await?, &source).map(|b| b.into_iter().map(|(c, _)| c).collect::<Vec<String>>());
+            assert_eq!(got, want.map(|w| w.iter().map(|s| s.to_string()).collect::<Vec<String>>()), "{sql}");
+        }
+        Ok(())
     }
 
     #[test]
