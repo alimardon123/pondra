@@ -173,11 +173,13 @@ async fn rows_then(lake: &Lake, ctx: &SessionContext, local: &str, meta: &Arc<Ta
 /// every version (a sort of the whole table: 1.06 s for 2M keys where today's read takes 0.06 s): each generation of its
 /// files holds one row per key, newer ones newer versions, and the log's rows are newer than every file's; a history
 /// version still the newest at `n` is newer than any file's version of its key made by then, and older than any of the
-/// log's (the log's rows came after every fold), so it goes as a part between the log and the files. Each key's newest
+/// log's (the log's rows came after every fold), so it goes as a part between the log and the files: of each key, the
+/// newest of those (a merge marks a version it lets go dead in the next one it read, maybe past a version in the history). Each key's newest
 /// part is worked out from the keys of every part but the oldest, so a table of one file and a short past reads its file
 /// once, less the keys the past or the log hold.
 async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
+    use datafusion::functions_aggregate::expr_fn::first_value;
     let meta = crate::sys::with_sys(table);
     let ts = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
     let columns: Vec<Expr> = meta.columns().map(|(c, _)| ident(c)).chain([col("_ord")]).collect();
@@ -194,7 +196,14 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
             At::Version(n) => col("_dead_in").gt(lit(*n)),
             At::Time(us) => col("_dead_at").gt(ts(*us)),
         };
-        parts.push(history.filter(made.clone().and(newest))?.select(columns.clone())?);
+        // (a merge marks a version it lets go dead in the next one of its key that it read, which may be past one a fold
+        // let go into the history before: so the history can hold more than one version of a key still the newest at `n`
+        // by its mark, and the newest of them is the key's)
+        let order = || vec![col(VERSION).sort(false, false), col("_ord").sort(false, false)];
+        let key: Vec<Expr> = meta.key.iter().map(|k| ident(k)).collect();
+        let rest = meta.columns().map(|(c, _)| c).filter(|c| !meta.key.iter().any(|k| k == c)).chain(["_ord"]);
+        let newest_each: Vec<Expr> = rest.map(|c| first_value(ident(c), order()).alias(c)).collect();
+        parts.push(history.filter(made.clone().and(newest))?.aggregate(key, newest_each)?.select(columns.clone())?);
     }
     for f in files {
         parts.push(f.filter(made.clone())?.select(columns.clone())?);
