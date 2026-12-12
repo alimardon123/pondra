@@ -4075,14 +4075,16 @@ fn point_key(name: &str, stored: &TableMeta, set_to: &[(String, String)], cond: 
 }
 
 /// A key's values named as the locks and the commit's check name them: each value cast to its column's type, then to text
-/// as `keys_of` casts a table's rows, so a literal and a row name one key alike (a timestamp's `T`, a decimal's scale).
+/// as `keys_of` casts a table's rows, so a literal and a row name one key alike (a timestamp's `T`, a decimal's scale). An
+/// error for a value its column's type can't hold (`2147483648` for an INT key): SQL answers that, not a key's lock or row.
 fn key_text(meta: &TableMeta, key: &[String]) -> Result<Vec<String>> {
+    let strict = datafusion::arrow::compute::CastOptions { safe: false, ..Default::default() }; // (not NULL, as a plain cast makes it)
     meta.key
         .iter()
         .zip(key)
         .map(|(c, v)| {
             let (_, ty) = meta.columns().find(|(n, _)| n == c).with_context(|| format!("no key column {c}"))?;
-            let typed = datafusion::arrow::compute::cast(&datafusion::arrow::array::StringArray::from(vec![v.as_str()]), &crate::answer::dtype(ty)?)?;
+            let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_str()]), &crate::answer::dtype(ty)?, &strict)?;
             let text = datafusion::arrow::compute::cast(&typed, &DataType::Utf8)?;
             Ok(text.as_string::<i32>().value(0).to_string())
         })
@@ -4265,6 +4267,18 @@ mod tests {
         let mut added = m.clone();
         added.add_column("z", "Int64", None, None);
         assert!(names_as(&added, &named), "a column added meanwhile: NULL in them, as after the ALTER waited for COMMIT");
+    }
+
+    /// A key's value is named as its column's type holds it; one the type can't hold names no key (SQL answers it), not the
+    /// empty text a NULL cast would give.
+    #[test]
+    fn a_key_its_type_cant_hold_names_no_key() {
+        let m = { let mut m = TableMeta::with_columns(vec![("id".into(), "Int32".into()), ("v".into(), "Utf8".into())]); m.key = vec!["id".into()]; m };
+        assert_eq!(key_text(&m, &["86415".into()]).expect("an INT's"), vec!["86415".to_string()]);
+        assert_eq!(key_text(&m, &["-5".into()]).expect("a negative INT's"), vec!["-5".to_string()]);
+        for past in ["2147483648", "-2147483649", "9223372036854775808", "x"] {
+            assert!(key_text(&m, &[past.into()]).is_err(), "{past}: no INT key");
+        }
     }
 
     #[test]
