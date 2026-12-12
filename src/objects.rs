@@ -204,7 +204,7 @@ pub(crate) async fn listing(lake: &Lake, scope: &Scope, form: Form) -> Result<Ve
 pub(crate) async fn lakes_for(lake: &Lake, scope: &Scope, form: Form) -> Vec<(String, Arc<Lake>)> {
     match form {
         Form::Made => vec![(crate::naming::lake_name(lake), lake.arc())],
-        _ => lakes_for(lake, scope, form).await,
+        _ => lakes(lake, scope).await,
     }
 }
 
