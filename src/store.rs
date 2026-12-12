@@ -4439,7 +4439,7 @@ impl Catalog {
     /// The tables (their `t/` names) committed since `who` last asked (`apply`: this leader's commits, or those a
     /// follower was streamed), or None when `who` is to read every table instead: the first time it asks, once `sweep`
     /// has passed since it last did (a table this missed waits at most that), and after a gap in a follower's stream. A
-    /// round that follows them (`tier::refresh`, `delta::publish_named`) reads only these between sweeps: a commit's work
+    /// round that follows them (`tier::refresh`, `outside::publish_named`) reads only these between sweeps: a commit's work
     /// follows its write set, not the number of tables (designs/redesign/redesign.md §4).
     pub fn written(&self, who: &'static str, sweep: std::time::Duration) -> Option<std::collections::HashSet<String>> {
         let mut written = self.written.lock().unwrap();
