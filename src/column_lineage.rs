@@ -266,8 +266,7 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
     let mut own: HashMap<(String, String), Vec<(String, Option<String>)>> = HashMap::new();
     let mut edges: Vec<((String, String), Sources)> = vec![];
     let mut queries: Vec<(String, String)> = vec![]; // (views' and materialized views' names and queries)
-    for (k, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = k[2..].to_string();
+    for (name, meta) in crate::store::TABLES.all(&lake.cat).await? {
         for c in meta.list().columns.iter().filter(|c| !c.dropped) {
             if let Some(about) = &c.about {
                 own.insert((name.clone(), c.name.clone()), crate::store::tags(about).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect());
@@ -277,15 +276,14 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
             }
         }
     }
-    for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
-        let name = k[2..].to_string();
+    for (name, v) in crate::ddl::QUERIES.all(&lake.cat).await? {
         for (column, about) in &v.about {
             own.insert((name.clone(), column.clone()), crate::store::tags(about).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect());
         }
         queries.push((name, v.sql));
     }
-    for (k, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        queries.push((k[2..].to_string(), v.sql));
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        queries.push((name, v.sql));
     }
     own.retain(|_, tags| !tags.is_empty());
     // (a view's query is planned only once it may read a column that has a tag, set or taken: most read none)

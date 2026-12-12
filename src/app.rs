@@ -651,19 +651,19 @@ impl App {
         let (mut purged, mut skipped, nodes) = (vec![], vec![], self.workers());
         {
             let _guard = self.lock.lock().await;
-            for (k, m) in self.lake.cat.scan::<TableMeta>("t/", "t0").await? {
+            for (name, m) in crate::store::TABLES.all(&self.lake.cat).await? {
                 // (changed rows out of the files; keyed tables that publish, compacted)
                 let done = match m.key.is_empty() {
                     true if !m.changed => Ok(false),
-                    true => crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await,
-                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true, None).await, // (under the lock held here)
+                    true => crate::tier::purge(&self.lake, &name, &nodes, self.members.me(), self.retain_ms, true).await,
+                    false => crate::tier::maintain(&self.lake, &name, &nodes, self.members.me(), true, None).await, // (under the lock held here)
                 };
                 // (a table this build can't rewrite, one in a file format it wasn't built with, is named and left as it
                 // is: it stops no other table's round)
                 match done {
-                    Ok(true) => purged.push(k[2..].to_string()),
+                    Ok(true) => purged.push(name.clone()),
                     Ok(false) => {}
-                    Err(e) if crate::codes::of(&e) == "0A000" => skipped.push(j!({"table": &k[2..], "error": format!("{e:#}")})),
+                    Err(e) if crate::codes::of(&e) == "0A000" => skipped.push(j!({"table": &name, "error": format!("{e:#}")})),
                     Err(e) => return Err(e),
                 }
             }
@@ -697,8 +697,8 @@ impl App {
             self.lake.cat.tidy(8, Duration::from_secs(60), true).await?;
         }
         let hwm = *self.lake.hwm.borrow();
-        let tables = self.lake.cat.scan::<TableMeta>("t/", "t0").await?;
-        let marks: std::collections::BTreeMap<&str, u64> = tables.iter().map(|(k, m)| (&k[2..], m.tiered)).collect();
+        let tables = crate::store::TABLES.all(&self.lake.cat).await?;
+        let marks: std::collections::BTreeMap<&str, u64> = tables.iter().map(|(t, m)| (t.as_str(), m.tiered)).collect();
         let waiting = crate::tier::waiting(&self.lake, marks.values().copied().min().unwrap_or(hwm), None, |t| marks.get(t).copied()).await?;
         // (the log a reader replays: from the least mark of the tables with rows still to tier, as `tier::expire` holds it)
         let from = marks.iter().filter(|(t, _)| waiting.contains_key(**t)).map(|(_, m)| *m).min().unwrap_or(hwm);
