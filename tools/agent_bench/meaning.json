@@ -1,0 +1,37 @@
+{
+ "about": "Set D's semantic layer, for the pondra+meaning lane: the shop's keys and links, measure views in schema shop (every revenue number defined once), what each thing means and its other names, the fiscal year, verified questions, and an old copy of orders tagged deprecated. Each question of set_d.json is asked there without its evidence: the meaning is in the database. `slips`: queries that count wrong, each with the words S3's check says (MEASURE_CHECKS), and the question it slips on.",
+ "layer": [
+  "ALTER TABLE customers ADD CONSTRAINT customers_pkey PRIMARY KEY (customer_id) NOT ENFORCED",
+  "ALTER TABLE products ADD CONSTRAINT products_pkey PRIMARY KEY (product_id) NOT ENFORCED",
+  "ALTER TABLE stores ADD CONSTRAINT stores_pkey PRIMARY KEY (store_id) NOT ENFORCED",
+  "ALTER TABLE orders ADD CONSTRAINT orders_pkey PRIMARY KEY (order_id) NOT ENFORCED",
+  "ALTER TABLE order_items ADD CONSTRAINT order_items_pkey PRIMARY KEY (order_id, line) NOT ENFORCED",
+  "ALTER TABLE returns ADD CONSTRAINT returns_pkey PRIMARY KEY (order_id, line) NOT ENFORCED",
+  "ALTER TABLE orders ADD CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES customers (customer_id) NOT ENFORCED",
+  "ALTER TABLE orders ADD CONSTRAINT orders_store_id_fkey FOREIGN KEY (store_id) REFERENCES stores (store_id) NOT ENFORCED",
+  "ALTER TABLE order_items ADD CONSTRAINT order_items_order_id_fkey FOREIGN KEY (order_id) REFERENCES orders (order_id) NOT ENFORCED",
+  "ALTER TABLE order_items ADD CONSTRAINT order_items_product_id_fkey FOREIGN KEY (product_id) REFERENCES products (product_id) NOT ENFORCED",
+  "ALTER TABLE returns ADD CONSTRAINT returns_line_fkey FOREIGN KEY (order_id, line) REFERENCES order_items (order_id, line) NOT ENFORCED",
+  "CREATE SCHEMA shop",
+  "ALTER SCHEMA shop SET (instructions = 'The fiscal year starts on 1 April: fiscal year 2025 runs from 2025-04-01 to 2026-03-31, and its Q1 is April to June.')",
+  "COMMENT ON SCHEMA shop IS 'The shop''s numbers: sales, returns, the catalog and the newsletter''s subscribers, each defined once.'",
+  "CREATE VIEW shop.sales AS SELECT o.order_id, o.customer_id, o.status, CAST(o.ordered_at AS DATE) AS day, CAST(date_trunc('month', o.ordered_at) AS DATE) AS month, EXTRACT(YEAR FROM o.ordered_at - INTERVAL '3 months') AS fiscal_year WITH (comment = 'from 1 April'), EXTRACT(QUARTER FROM o.ordered_at - INTERVAL '3 months') AS fiscal_quarter WITH (comment = 'Q1 is April to June'), CASE WHEN o.store_id IS NULL THEN 'web' ELSE 'store' END AS channel WITH (synonyms = ['online or in store']), c.name AS customer, c.country AS country WITH (comment = 'the customer''s country'), c.segment, c.signed_up, p.name AS product, p.category, s.city AS city WITH (comment = 'the store''s city; none for a web order'), sum(i.quantity * i.unit_price * (1 - i.discount)) FILTER (WHERE r.order_id IS NULL) AS MEASURE net_revenue WITH (label = 'Net revenue', synonyms = ['revenue', 'sales', 'turnover'], comment = 'after discounts, returned lines left out'), sum(i.quantity * i.unit_price) AS MEASURE gross_sales WITH (label = 'Gross sales', comment = 'before discounts, returns kept'), sum(i.quantity) FILTER (WHERE r.order_id IS NULL) AS MEASURE units WITH (label = 'Units sold', comment = 'returned lines left out'), count(DISTINCT o.order_id) AS MEASURE orders WITH (label = 'Orders'), net_revenue / orders AS MEASURE aov WITH (label = 'Average order value', synonyms = ['AOV', 'basket size']), sum(i.quantity * i.unit_price * i.discount) AS MEASURE discount_given WITH (label = 'Discount given') FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN customers c ON c.customer_id = o.customer_id JOIN products p ON p.product_id = i.product_id LEFT JOIN stores s ON s.store_id = o.store_id LEFT JOIN returns r ON r.order_id = i.order_id AND r.line = i.line WHERE o.status <> 'cancelled'",
+  "COMMENT ON VIEW shop.sales IS 'One row a line of an order that isn''t cancelled. Every revenue number of the shop is a measure here.'",
+  "CREATE VIEW shop.delivered AS SELECT p.category, r.reason, CAST(count(r.order_id) AS DOUBLE) / count(*) AS MEASURE return_rate WITH (label = 'Return rate', comment = 'returned lines over lines') FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN products p ON p.product_id = i.product_id LEFT JOIN returns r ON r.order_id = i.order_id AND r.line = i.line WHERE o.status = 'delivered'",
+  "COMMENT ON VIEW shop.delivered IS 'One row a line of a delivered order: what was returned of them.'",
+  "CREATE VIEW shop.catalog AS SELECT category, name, discontinued, sum(list_price) AS MEASURE catalog_value WITH (label = 'Catalog value'), count(*) AS MEASURE products FROM products",
+  "CREATE VIEW shop.subscribers AS SELECT n.customer_id, n.plan FROM newsletter_changes n WHERE n.seq = (SELECT max(m.seq) FROM newsletter_changes m WHERE m.customer_id = n.customer_id) AND n.change <> 'delete'",
+  "COMMENT ON VIEW shop.subscribers IS 'The customers subscribed to the newsletter now, with their plan: each one''s latest change, if it isn''t a delete.'",
+  "CREATE TABLE orders_v1 AS SELECT * FROM orders WHERE ordered_at < TIMESTAMP '2025-12-01 00:00:00'",
+  "COMMENT ON TABLE orders_v1 IS 'Orders as the old shop system exported them.'",
+  "ALTER TABLE orders_v1 SET TAG deprecated = 'use orders'",
+  "ALTER VIEW shop.sales ADD QUESTION revenue_by_channel 'What was net revenue by channel?' AS SELECT channel, MEASURE(net_revenue) AS net_revenue FROM shop.sales GROUP BY channel",
+  "ALTER VIEW shop.sales ADD QUESTION category_share 'What share of net revenue did each category bring?' AS SELECT category, MEASURE(net_revenue) / MEASURE(net_revenue) AT (ALL category) AS share FROM shop.sales GROUP BY category",
+  "ALTER VIEW shop.sales ADD QUESTION revenue_by_fiscal_quarter 'What was net revenue in each fiscal quarter?' AS SELECT fiscal_year, fiscal_quarter, MEASURE(net_revenue) AS net_revenue FROM shop.sales GROUP BY fiscal_year, fiscal_quarter ORDER BY fiscal_year, fiscal_quarter"
+ ],
+ "slips": [
+  {"q": "d32", "sql": "SELECT category, sum(list_price) FROM products GROUP BY category", "says": "is the measure catalog_value of shop.catalog"},
+  {"q": "d39", "sql": "SELECT sum(p.list_price) FROM products p JOIN order_items i ON i.product_id = p.product_id", "says": "counts each products row once per order_items row"},
+  {"q": "d38", "sql": "SELECT count(*) FROM orders_v1 WHERE ordered_at >= TIMESTAMP '2025-12-01 00:00:00'", "says": "orders_v1 is tagged deprecated: use orders"}
+ ]
+}
