@@ -508,7 +508,7 @@ impl VisitorMut for Turn<'_> {
         if crate::text::object(name) != "range" || args.args.is_empty() || args.args.len() > 4 {
             return ControlFlow::Continue(());
         }
-        let given = args.args.iter().take(3).map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+        let given = args.args.iter().take(3).map(|a| crate::text::print(a)).collect::<Vec<_>>().join(", ");
         let named = alias.clone(); // (its own alias, else `range`, as Spark names it)
         match Parser::new(&GenericDialect {}).try_with_sql(&format!("(SELECT value AS id FROM range({given})) AS range")).and_then(|mut p| p.parse_table_factor()) {
             Ok(mut rows) => {
@@ -705,7 +705,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
         Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } if matches!(bare(&**left), Expr::Interval(_)) || matches!(bare(&**right), Expr::Interval(_)) => {
             Some(crate::text::function("spark_interval_div", vec![bare(left), bare(right)]))
         }
-        Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({left}) / ({right})) AS BIGINT)"))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
+        Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({}) / ({})) AS BIGINT)", crate::text::print(&**left), crate::text::print(&**right)))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
         // (Spark's cast to an integer cuts a fraction toward zero; Pondra's would round it, so the cut goes in first)
         // (a whole number written out needs no cut: `CAST(10 AS INT)` stays as it is)
         Expr::Cast { kind, expr: x, data_type, array: false, format: None } if whole_number(data_type) && !(self::kind(x) == Kind::Whole && x.to_string().parse::<i64>().is_ok()) => {
@@ -713,7 +713,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
                 CastKind::TryCast | CastKind::SafeCast => "TRY_CAST",
                 _ => "CAST",
             };
-            Some(expr(&format!("{cast}(pondra_truncate({x}) AS {data_type})"))?)
+            Some(expr(&format!("{cast}(pondra_truncate({}) AS {data_type})", crate::text::print(&**x)))?)
         }
         // (Spark's cast to text writes a struct, an array or a map as its values, `csv::SparkCastText` inside the cast; anything
         // else passes through it to the cast as it was, TRY_ kept. A CHAR(n) or VARCHAR(n) is a STRING in Spark's cast: no
@@ -725,7 +725,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
                 CastKind::TryCast | CastKind::SafeCast => "TRY_CAST",
                 _ => "CAST",
             };
-            Some(expr(&format!("{cast}(spark_cast_text({x}) AS STRING)"))?)
+            Some(expr(&format!("{cast}(spark_cast_text({}) AS STRING)", crate::text::print(&**x)))?)
         }
         // (Spark's LIKE and ILIKE: a literal pattern's escape must come before `_`, `%` or `\`, else Spark raises, `esc_in_middle`)
         Expr::Like { pattern, escape_char: None, .. } | Expr::ILike { pattern, escape_char: None, .. } => {
@@ -733,12 +733,17 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
             None
         }
         // (Spark's `/` is always fractional, and two DECIMALs have Spark's places: `spark_divide`, `divide.rs`)
-        Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({left}, {right})", crate::divide::SPARK_NAME))?),
-        Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({left}) IS NOT DISTINCT FROM ({right})"))?),
+        Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({}, {})", crate::divide::SPARK_NAME, crate::text::print(&**left), crate::text::print(&**right)))?),
+        Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({}) IS NOT DISTINCT FROM ({})", crate::text::print(&**left), crate::text::print(&**right)))?),
         // (Spark's `^` is a bitwise XOR, Pondra's a power as in Postgres and DuckDB: the XOR as | and &, exactly, the two
         // never overflowing apart)
-        Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => Some(expr(&format!("((({left}) | ({right})) - (({left}) & ({right})))"))?),
-        Expr::RLike { negated, expr: x, pattern, .. } => Some(expr(&format!("{}regexp_like({x}, {pattern})", if *negated { "NOT " } else { "" }))?),
+        Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => {
+            let (l, r) = (crate::text::print(&**left), crate::text::print(&**right));
+            Some(expr(&format!("((({l}) | ({r})) - (({l}) & ({r})))"))?)
+        }
+        Expr::RLike { negated, expr: x, pattern, .. } => {
+            Some(expr(&format!("{}regexp_like({}, {})", if *negated { "NOT " } else { "" }, crate::text::print(&**x), crate::text::print(&**pattern)))?)
+        }
         // (Spark's `a[i]`: an array's element from 0, an error past its end, or a map's value at the key: `spark_subscript`;
         // a struct's field by its name in quotes, `s['f']`, stays as it is)
         Expr::CompoundFieldAccess { root, access_chain } if access_chain.iter().any(indexed) => {
@@ -758,8 +763,8 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
         }
         Expr::Substring { expr: x, substring_from, substring_for, .. } => match spark("substring") {
             Some(f) => {
-                let from = substring_from.as_ref().map_or("1".to_string(), |f| f.to_string());
-                Some(expr(&format!("{f}({x}, {from}{})", substring_for.as_ref().map_or(String::new(), |n| format!(", {n}"))))?)
+                let from = substring_from.as_ref().map_or("1".to_string(), |f| crate::text::print(&**f));
+                Some(expr(&format!("{f}({}, {from}{})", crate::text::print(&**x), substring_for.as_ref().map_or(String::new(), |n| format!(", {}", crate::text::print(&**n)))))?)
             }
             None => None,
         },
@@ -767,19 +772,20 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
         Expr::Struct { values, fields } if fields.is_empty() && !values.is_empty() => Some(rules::struct_of(values)),
         // (`overlay(x PLACING r FROM p [FOR n])`: Spark's, of text or bytes, `rules.rs`)
         Expr::Overlay { expr: x, overlay_what, overlay_from, overlay_for } => {
-            Some(expr(&format!("spark_overlay({x}, {overlay_what}, {overlay_from}{})", overlay_for.as_ref().map_or(String::new(), |n| format!(", {n}"))))?)
+            let (x, what, from) = (crate::text::print(&**x), crate::text::print(&**overlay_what), crate::text::print(&**overlay_from));
+            Some(expr(&format!("spark_overlay({x}, {what}, {from}{})", overlay_for.as_ref().map_or(String::new(), |n| format!(", {}", crate::text::print(&**n)))))?)
         }
-        Expr::Extract { field, expr: x, .. } => spark("date_part").map(|f| expr(&format!("{f}('{field}', {x})"))).transpose()?,
+        Expr::Extract { field, expr: x, .. } => spark("date_part").map(|f| expr(&format!("{f}('{field}', {})", crate::text::print(&**x)))).transpose()?,
         // (the parser reads `floor(x)` and `ceil(x)` as expressions of their own, not calls)
-        Expr::Floor { expr: x, field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) } => spark("floor").map(|f| expr(&format!("{f}({x})"))).transpose()?,
-        Expr::Ceil { expr: x, field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) } => spark("ceil").map(|f| expr(&format!("{f}({x})"))).transpose()?,
+        Expr::Floor { expr: x, field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) } => spark("floor").map(|f| expr(&format!("{f}({})", crate::text::print(&**x)))).transpose()?,
+        Expr::Ceil { expr: x, field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) } => spark("ceil").map(|f| expr(&format!("{f}({})", crate::text::print(&**x)))).transpose()?,
         // (and with a scale, `ceil(3.1411, 3)`: Spark's function of two arguments, `round::CeilFloor`)
-        Expr::Floor { expr: x, field: ast::CeilFloorKind::Scale(n) } => spark("floor").map(|f| expr(&format!("{f}({x}, {n})"))).transpose()?,
-        Expr::Ceil { expr: x, field: ast::CeilFloorKind::Scale(n) } => spark("ceil").map(|f| expr(&format!("{f}({x}, {n})"))).transpose()?,
+        Expr::Floor { expr: x, field: ast::CeilFloorKind::Scale(n) } => spark("floor").map(|f| expr(&format!("{f}({}, {n})", crate::text::print(&**x)))).transpose()?,
+        Expr::Ceil { expr: x, field: ast::CeilFloorKind::Scale(n) } => spark("ceil").map(|f| expr(&format!("{f}({}, {n})", crate::text::print(&**x)))).transpose()?,
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = crate::text::object(&f.name);
             let args = match &f.args {
-                FunctionArguments::List(l) => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                FunctionArguments::List(l) => l.args.iter().map(|a| crate::text::print(a)).collect::<Vec<_>>(),
                 _ => vec![],
             };
             // (a plain call of a type's name, one argument, is a cast: Spark's built-ins come before a user's function of the
@@ -992,7 +998,7 @@ fn int_literal(e: &Expr) -> bool {
 fn int_literals(values: Vec<&mut Expr>) {
     for e in values {
         if int_literal(e) {
-            if let Ok(to) = expr(&format!("CAST({e} AS INT)")) {
+            if let Ok(to) = expr(&format!("CAST({} AS INT)", crate::text::print(&*e))) {
                 *e = to;
             }
         }
@@ -1246,7 +1252,7 @@ fn tuple_columns(item: &SelectItem) -> Result<Option<Vec<SelectItem>>> {
     if f.name.0.len() != 1 || crate::text::object(&f.name) != "json_tuple" {
         return Ok(None);
     }
-    let texts: Vec<String> = l.args.iter().map(|a| a.to_string()).collect();
+    let texts: Vec<String> = l.args.iter().map(|a| crate::text::print(a)).collect();
     let [json, fields @ ..] = &texts[..] else { bail!("json_tuple(json, 'f1', …): a JSON text and its fields") };
     if fields.is_empty() {
         bail!("json_tuple(json, 'f1', …): at least one field, as a text literal");
@@ -1341,8 +1347,8 @@ fn generators(s: &mut ast::Select) -> Result<()> {
 /// their one argument, as the positional form is.
 fn source_text(a: &FunctionArg) -> String {
     match a {
-        FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } if matches!(name.value.to_lowercase().as_str(), "collection" | "input") => e.to_string(),
-        a => a.to_string(),
+        FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } if matches!(name.value.to_lowercase().as_str(), "collection" | "input") => crate::text::print(e),
+        a => crate::text::print(a),
     }
 }
 
@@ -1380,14 +1386,14 @@ fn time_windows(s: &mut ast::Select, windowed: &mut Vec<String>) -> Result<()> {
     let name = kind(&call).expect("a time window");
     let Expr::Function(f) = &call else { unreachable!("a call") };
     let FunctionArguments::List(l) = &f.args else { unreachable!("a call's list") };
-    let args = l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+    let args = l.args.iter().map(|a| crate::text::print(a)).collect::<Vec<_>>().join(", ");
     ensure!(s.from.len() == 1 && s.from[0].joins.is_empty(), "{name}(…) over a join or none: join in a subquery, then {name} over it");
     let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(by, _) if by.contains(&call));
     let made = match name.as_str() {
         "window" => format!("unnest(spark_windows({args}))"),
         _ if grouped => {
             let ast::GroupByExpr::Expressions(by, _) = &s.group_by else { unreachable!("grouped") };
-            let others = by.iter().filter(|e| **e != call).map(Expr::to_string).collect::<Vec<_>>();
+            let others = by.iter().filter(|e| **e != call).map(|e| crate::text::print(e)).collect::<Vec<_>>();
             let partition = if others.is_empty() { String::new() } else { format!("PARTITION BY {}", others.join(", ")) };
             format!("spark_sessions({args}) OVER ({partition})")
         }
@@ -1515,6 +1521,7 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             Expr::Function(f) if map => {
                 let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: {name} of a map") };
                 let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: {name} of one map") };
+                let a = crate::text::print(a);
                 let kind = format!("{}{}", name.trim_end_matches("_outer"), if v.outer || name.ends_with("_outer") { "_outer" } else { "" });
                 let columns = if posexplode { &[generate::POS, generate::KEY, generate::VALUE][..] } else { &[generate::KEY, generate::VALUE][..] };
                 let rows = format!("unnest({}({a}, '{kind}'))", generate::NAME); // (one unnest: its fields paired row by row)
@@ -1523,7 +1530,8 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             Expr::Function(f) if posexplode => {
                 let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: posexplode of an array") };
                 let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: posexplode of one array") };
-                let parts = if v.outer || name.ends_with("_outer") { posexplode_outer(&a.to_string()) } else { posexplode_of(&a.to_string()) };
+                let a = crate::text::print(a);
+                let parts = if v.outer || name.ends_with("_outer") { posexplode_outer(&a) } else { posexplode_of(&a) };
                 parts.into_iter().zip(&v.lateral_col_alias).map(|((_, e), name)| format!("{e} AS {name}")).collect::<Vec<_>>().join(", ")
             }
             // (an array's element: its `unnest`, as the turn writes explode, so a select's own generator rule, which plans
@@ -1531,13 +1539,14 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             Expr::Function(f) => {
                 let FunctionArguments::List(l) = &f.args else { bail!("LATERAL VIEW {call}: explode of an array") };
                 let [a] = &l.args[..] else { bail!("LATERAL VIEW {call}: explode of one array") };
+                let a = crate::text::print(a);
                 let rows = match crate::text::object(&f.name).as_str() {
                     "explode_outer" => format!("unnest(CASE WHEN cardinality({a}) > 0 THEN {a} ELSE make_array(NULL) END)"),
                     _ => format!("unnest({a})"),
                 };
                 format!("{rows} AS {}", v.lateral_col_alias[0])
             }
-            _ => format!("{call} AS {}", v.lateral_col_alias[0]),
+            _ => format!("{} AS {}", crate::text::print(&call), v.lateral_col_alias[0]),
         };
         let mut inner = *Parser::new(&Spark).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
         if let SetExpr::Select(sel) = inner.body.as_mut() {
@@ -1550,6 +1559,34 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    /// The values of the single-quoted literals a Spark text reads to, in order.
+    fn literals(s: &str) -> Vec<String> {
+        let mut values = vec![];
+        let _ = crate::walk::visit_expressions(&super::statements(s).unwrap(), |e| {
+            if let super::ast::Expr::Value(v) = e {
+                if let super::ast::Value::SingleQuotedString(t) = &v.value {
+                    values.push(t.clone());
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        values
+    }
+
+    #[test]
+    fn a_spark_rewrite_keeps_a_literals_doubled_quotes() {
+        let want = literals("SELECT 'a''''b' AS x");
+        assert_eq!(want.len(), 1);
+        for s in [
+            "SELECT 'a''''b' / 2 AS x FROM t",
+            "SELECT 'a''''b' <=> x AS x FROM t",
+            "SELECT CAST('a''''b' AS STRING) AS x FROM t",
+            "SELECT ifnull(s, 'a''''b') AS x FROM t",
+        ] {
+            assert_eq!(literals(s), want, "{s}");
+        }
+    }
+
     #[test]
     fn spark_becomes_pondra() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();

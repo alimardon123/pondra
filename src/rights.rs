@@ -256,9 +256,9 @@ impl From<Refusal> for anyhow::Error {
 /// READ ONLY, its own option or a role's: it reads, whatever it is granted. The session's temporary tables and its
 /// `$variables` write nothing to the lake and never ask (`may_run`); a CALL asks nothing itself, and its statements ask.
 fn reads_only(who: &Principal, action: Action) -> Result<(), Refusal> {
-    match who.scope.access.as_ref().is_some_and(|a| a.limits.read_only()) && !matches!(action, Action::Select | Action::SelectAll) {
-        true => Err(Refusal::new(format!("permission denied: {} is READ ONLY (an option of its own or of a role it holds), so it may not {}", who.name, action.words()))),
-        false => Ok(()),
+    match matches!(action, Action::Select | Action::SelectAll) {
+        true => Ok(()),
+        false => who.scope.read_only_refusal(&who.name, action.words()).map_or(Ok(()), |words| Err(Refusal::new(words))),
     }
 }
 
@@ -275,6 +275,21 @@ fn outside_branch(who: &Principal, action: Action, object: Object) -> Result<(),
         Object::Lake => action.words().to_string(),
     };
     Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", who.name)))
+}
+
+/// MAX_ROWS (step 6 piece 6b): an answer its member is sent holds n rows at most, and a read of a table's rows whole (a
+/// stream of them: `/watch`, MCP's `changes`, Kafka's fetch, Flight's follow, the Iceberg catalog's files) has no end to
+/// cut at, so it is refused, at every door at once. What asks as SQL (`Via::Sql`) isn't a stream: SQL's own write reading
+/// the rows it wrote (RETURNING, its answer a statement's, cut there), and a key's one row (`/lookup`, which n >= 1 never
+/// cuts).
+fn uncut(who: &Principal, action: Action, via: Via) -> Result<(), Refusal> {
+    match who.scope.max_rows() {
+        Some(n) if action == Action::SelectAll && via != Via::Sql => Err(Refusal::new(format!(
+            "permission denied: MAX_ROWS {n} holds {} (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at: query it, with a LIMIT",
+            who.name
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// May `who` do `action` to `object`?
@@ -311,6 +326,7 @@ fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(
     let superuser = who.superuser();
     reads_only(who, action)?;
     outside_branch(who, action, object)?;
+    uncut(who, action, via)?;
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
     let need = action.role();
     let token = who.scope.whole() || who.role == Role::None;
@@ -487,6 +503,14 @@ impl Scope {
     /// A user's own quota (`users::quota`); None: whole, which has none.
     pub fn limits(&self) -> Option<crate::users::Limits> { self.access.as_ref().map(|a| a.limits) }
 
+    /// When it is READ ONLY (its own option or a role's: it reads, whatever it is granted), the words `name` is refused in at
+    /// every door for what it may not do (`doing`): a statement's (`reads_only`), and a door's that refuses it before one (the
+    /// HTTP role gate). None: it isn't.
+    pub fn read_only_refusal(&self, name: &str, doing: &str) -> Option<String> {
+        self.access.as_ref().is_some_and(|a| a.limits.read_only())
+            .then(|| format!("permission denied: {name} is READ ONLY (an option of its own or of a role it holds), so it may not {doing}"))
+    }
+
     /// The rows an answer sent to it may have (`MAX_ROWS`, the tightest of its own and its roles': step 6 piece 6b). None:
     /// no limit, as for a superuser and the node.
     pub fn max_rows(&self) -> Option<u64> { self.limits().and_then(|l| l.max_rows).filter(|n| *n > 0) }
@@ -658,7 +682,8 @@ impl Scope {
 
     /// Does it read all of `table` (as the catalog names it): every column, and every row (no grant's filter on its rows)?
     /// Whole: always. `may`'s SelectAll asks it (a whole read: a load, COPY TO, a stream), and a listing tells it of each
-    /// table it lists (`ddl::Listed::whole`), so the two never differ.
+    /// table it lists (`ddl::Listed::whole`), so the two differ only under MAX_ROWS, which `may` refuses a stream (`uncut`)
+    /// while this still says the grants read it all.
     pub fn reads_all(&self, table: &str) -> bool { self.columns(table) == Some(None) && self.rows(&Privilege::Select, table).is_none() }
 
     /// The same, for a table of another lake attached here (`l.t`, `l.s.t`): only grants naming it count (`named`).
@@ -874,6 +899,29 @@ mod tests {
         assert!(said(may(&ro, Action::Insert, Object::Table("bot_agent.t"))).contains("is READ ONLY"));
         // (a superuser and the node take no options: no branch)
         assert_eq!((Principal::node().scope.branch(), Principal::token(Role::Admin).scope.branch()), (None, None));
+    }
+
+    /// MAX_ROWS: a stream of a table's rows whole has no end to cut at, so a principal under it may not read one (SelectAll:
+    /// `/watch`, MCP's `changes`, Kafka, Flight's follow, the Iceberg catalog), whatever it is granted; it queries as granted,
+    /// its writes read their own rows (RETURNING) and a key's row is read (`/lookup`), both as SQL, and with MAX_ROWS 0 or
+    /// none it streams as before.
+    #[test]
+    fn a_principal_under_max_rows_streams_no_table_whole() {
+        let capped = |max_rows: Option<u64>| {
+            let mut a = Access::granted(vec![Grant { privilege: Privilege::Select, on: On::Table("t".into()), columns: vec![], rows: None }]);
+            a.limits = crate::users::Limits { max_rows, ..Default::default() };
+            Principal { name: "bot".into(), scope: Scope::granted(Arc::new(a)), ..Principal::of(Role::Read) }.asking()
+        };
+        let bot = capped(Some(5));
+        let refused = "permission denied: MAX_ROWS 5 holds bot (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at: query it, with a LIMIT";
+        assert_eq!(said(may(&bot, Action::SelectAll, Object::Table("t"))), refused);
+        assert_eq!(may(&bot, Action::SelectAll, Object::Table("t")).err().map(|r| r.code), Some("42501"));
+        assert_eq!(said(may(&bot, Action::Select, Object::Table("t"))), "ok", "a query: its answer is cut instead");
+        assert_eq!(may_in(&bot, Action::SelectAll, Object::Table("t"), Via::Sql).map_err(|r| r.text), Ok(()), "RETURNING, a key's row: as SQL");
+        for unlimited in [capped(None), capped(Some(0))] {
+            assert_eq!(said(may(&unlimited, Action::SelectAll, Object::Table("t"))), "ok", "no MAX_ROWS, or MAX_ROWS 0: streams as before");
+        }
+        assert_eq!(said(may(&Principal::token(Role::Read), Action::SelectAll, Object::Table("t"))), "ok", "a token takes no options");
     }
 
     /// Every action, by a token of each role, a superuser and a user with grants: what `may` answers, in its words.

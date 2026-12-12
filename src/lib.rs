@@ -412,6 +412,8 @@ pub(crate) fn built_in() -> &'static registry::Built {
         #[cfg(feature = "lake")]
         &catalogs::ICEBERG,
         #[cfg(feature = "lake")]
+        &write_outside::OUTSIDE_WRITES,
+        #[cfg(feature = "lake")]
         &kafka_client::KAFKA,
         #[cfg(feature = "lake")]
         &sharing_client::SHARING,
