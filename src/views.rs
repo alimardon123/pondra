@@ -875,6 +875,9 @@ pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
     if other.is_some() {
         return Err(coded("0A000", "a view follows a table of this lake"));
     }
+    if let Some(f) = lake.cat.get::<TableMeta>(&table_key(&source)).await?.as_ref().and_then(|m| m.kept_by()) {
+        return Err(TableMeta::kept_elsewhere(&source, f, "a view doesn't follow it: its rows aren't in Pondra's log"));
+    }
     Ok(source)
 }
 

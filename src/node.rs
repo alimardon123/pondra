@@ -11766,4 +11766,66 @@ mod tests {
         })
         .await
     }
+
+    // (I9a, worker B)
+    /// A table another format keeps (`kept_by_iceberg`) is refused where its rows would be written, its columns or constraints
+    /// changed, its changes or past read or it followed, as if it were Pondra's; a COMMENT and a RENAME still change only
+    /// Pondra's record, and nothing is written by the refused statements.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_iceberg_keeps_is_refused_where_it_would_be_written_or_followed_as_ours() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            kept_by_iceberg(&app, "ice", &[]).await;
+            for sql in [
+                "INSERT INTO ice VALUES (1)",
+                "DELETE FROM ice",
+                "TRUNCATE ice",
+                "ALTER TABLE ice ADD COLUMN v BIGINT",
+                "ALTER TABLE ice RENAME COLUMN id TO key",
+                "BEGIN; ALTER TABLE ice ADD COLUMN w BIGINT; COMMIT",
+                "ALTER TABLE ice ADD CONSTRAINT ice_pos CHECK (id > 0)",
+                "CREATE OR REPLACE TABLE ice (id BIGINT)",
+                "CREATE MATERIALIZED VIEW m AS SELECT count(*) AS n FROM ice",
+                "SELECT * FROM changes('ice')",
+                "SELECT * FROM ice AT (TIMESTAMP => now())",
+            ] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains("kept by iceberg"), "{sql}: {e:#}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0", "nothing was written through the log");
+            run_sql(&app, &node, "COMMENT ON TABLE ice IS 'the iceberg one'").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE ice RENAME TO ice2").await.unwrap();
+            let moved = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice2")).await.unwrap().expect("renamed");
+            assert_eq!(moved.kept_by(), Some("iceberg"), "still kept by iceberg");
+            let e = crate::follow::read(&app.lake, "ice2", 0, app.lake.visible(), crate::follow::Kind::Rows).await.expect_err("a follow");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+        })
+        .await
+    }
+
+    /// DROP and UNDROP a table another format keeps, published as Iceberg: the metadata object in its folder stays where it
+    /// is, since DROP takes no copy of the published metadata of a table whose metadata is Iceberg's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_table_iceberg_keeps_leaves_its_metadata_in_place() {
+        async fn listed(app: &crate::app::App, prefix: String) -> Vec<String> {
+            use futures::TryStreamExt;
+            app.lake.store.list(Some(&object_store::path::Path::from(prefix))).map_ok(|o| o.location.to_string()).try_collect().await.unwrap()
+        }
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let folder = kept_by_iceberg(&app, "ice", &["iceberg"]).await;
+            let meta = format!("{folder}/metadata/00001-x.metadata.json");
+            app.lake.put(&meta, b"{}".to_vec()).await.unwrap();
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            assert!(listed(&app, format!("{folder}/metadata")).await.contains(&meta), "after the DROP");
+            run_sql(&app, &node, "UNDROP TABLE ice").await.unwrap();
+            assert!(listed(&app, format!("{folder}/metadata")).await.contains(&meta), "after the UNDROP");
+            let back = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().expect("brought back");
+            assert_eq!(back.kept_by(), Some("iceberg"), "and still kept by iceberg");
+        })
+        .await
+    }
 }

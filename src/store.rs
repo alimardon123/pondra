@@ -1532,6 +1532,10 @@ impl TableMeta {
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
     pub fn rules(self: &Arc<Self>) -> Result<Arc<crate::table_record::Table>> {
+        // (a write's rules: a table another format keeps takes no row through Pondra's log, so none is checked here)
+        if let Some(f) = self.kept_by() {
+            return Err(Self::kept_elsewhere("this table", f, "its rows aren't written through Pondra's log"));
+        }
         self.rules.get_or_try_init(|| self.to_rules())
     }
 

@@ -1299,7 +1299,7 @@ pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<S
     let Some(walked) = read_through(lake, sql).await? else { return Ok((vec![source.to_string()], true)) };
     let (mut here, mut elsewhere) = (vec![], walked.unread);
     for (other, local) in walked.objects {
-        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some() {
+        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some_and(|m| m.kept_by().is_none()) {
             true => here.push(local),
             false => elsewhere = true,
         }
