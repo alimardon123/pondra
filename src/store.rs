@@ -3754,8 +3754,8 @@ impl Touched {
         self.log = None;
     }
 
-    /// Notes the catalog read whole, with every log segment at or below `n` in it (its "n" less one): the ones after it
-    /// are noted as they commit (`log`).
+    /// Notes the catalog read whole, with every log segment at or below `n` in it (`last_segment`): the ones after it are
+    /// noted as they commit (`log`).
     fn log_from(&mut self, n: u64) { self.log = Some((n, n)); }
 
     /// Forgets the staged tables `names` (`staged_gone`): a later read of one counts as never written.
@@ -3906,6 +3906,14 @@ fn segments_put(d: &Delta) -> Option<Vec<(u64, Vec<String>)>> {
         out.push((k[2..].parse().ok()?, s.parts.into_keys().chain(s.files.into_keys()).collect()));
     }
     Some(out)
+}
+
+/// The newest log segment in a catalog read whole (`writer`, `seed`): its last `s/` key's number, or its "n" (the next
+/// segment's number) less one where that is newer: `Touched::log_from`.
+fn last_segment(all: &BTreeMap<String, Bytes>, n: u64) -> u64 {
+    use std::ops::Bound::{Excluded, Included};
+    let last = all.range::<str, _>((Included("s/"), Excluded("s0"))).next_back().and_then(|(k, _)| k[2..].parse().ok());
+    last.unwrap_or(0).max(n.saturating_sub(1))
 }
 
 /// The tables `d` changes, each true where its entry changed (else only its rows: a segment of the log naming it, of
@@ -4090,6 +4098,7 @@ impl Catalog {
         let mut all = cat.kv.scan_whole(b"".to_vec()..b"d/".to_vec()).await.map_err(|e| fatal(e, &*life))?;
         all.extend(cat.kv.scan_whole(b"d0".to_vec()..vec![0xff]).await.map_err(|e| fatal(e, &*life))?);
         trace_since("the catalog in memory", since);
+        let last = last_segment(&all, cat.last_n.load(Relaxed));
         let overlay = cat.overlay.get_mut().unwrap();
         for (k, v) in all {
             overlay.set(k, (c, Some(v)));
@@ -4097,7 +4106,7 @@ impl Catalog {
         cat.streamed.store(c, Relaxed);
         cat.loud.store(c, Relaxed);
         cat.touched.get_mut().unwrap().all(c); // (what changed before it: not told apart)
-        cat.touched.get_mut().unwrap().log_from(cat.last_n.load(Relaxed).saturating_sub(1)); // (every segment is in `all`)
+        cat.touched.get_mut().unwrap().log_from(last); // (every segment is in `all`)
         cat.rights.store(c, Relaxed);
         cat.told_rights();
         cat.mirror.store(true, Relaxed);
@@ -4420,6 +4429,7 @@ impl Catalog {
         all.extend(self.kv.scan_whole(b"d0".to_vec()..vec![0xff]).await?);
         let after = self.view_now().await?;
         let n = all.get("n").map_or(Ok(1), |v| serde_json::from_slice(v))?;
+        let last = last_segment(&all, n);
         let mut o = self.overlay.lock().unwrap();
         // One consistent picture: the scan saw one view, or the streamed commits we hold cover
         // every change it may have picked up after `before` (they win over it, below). A gap
@@ -4442,7 +4452,7 @@ impl Catalog {
         {
             let mut touched = self.touched.lock().unwrap();
             touched.all(c); // (what changed in it isn't told apart)
-            touched.log_from(self.last_n.load(Relaxed).max(n).saturating_sub(1)); // (it, and every streamed one: those after are noted)
+            touched.log_from(last.max(self.last_n.load(Relaxed).saturating_sub(1))); // (it, and every streamed one: those after are noted)
         }
         self.rights.fetch_max(c.max(self.rights_held.swap(0, Relaxed)), Relaxed); // (a whole snapshot: what changed in it isn't told apart)
         self.written.lock().unwrap().clear(); // (…nor which tables: each round's next look reads every table)
@@ -5799,6 +5809,9 @@ pub(crate) mod tests {
         reader.cat.apply(&Delta { id: n, puts: streamed, deletes: vec![] });
         assert_eq!(naming(&reader, "a", 203).await, (vec![], 0), "the streamed one names b, not a");
         assert_eq!(naming(&reader, "b", 203).await.0, vec![204], "and b reads it");
+        let whole = |keys: &[&str]| keys.iter().map(|k| (k.to_string(), Bytes::new())).collect::<BTreeMap<String, Bytes>>();
+        assert_eq!(last_segment(&whole(&["c", &seg_key(7), &seg_key(9), "t/a"]), 1), 9, "a segment past its \"n\" (put without it)");
+        assert_eq!(last_segment(&whole(&["c", &seg_key(7)]), 12), 11, "its \"n\" past its last segment (a commit's numbers)");
         reader.cat.close().await?;
         writer.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
