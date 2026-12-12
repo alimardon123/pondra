@@ -7,6 +7,7 @@
 //! Where SQL comes in, `t AT (…)` is read as `pondra_at(t, version => …)` (`past_names::at`, a hook of the fallback
 //! dialect), then a table of its own, `"at:<base64url JSON>"` (`past_names::table_factor`), which every
 //! session reading it registers (`table`), as files anywhere are (`ext.rs`).
+//! An own table's past (CREATE TABLE … USING iceberg) is its format's snapshots, read from its current metadata (`own_then`, I9f).
 
 use anyhow::{anyhow, bail, ensure, Result};
 use crate::past_names::Spec;
@@ -65,6 +66,16 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
         }
         bail!("no table {t}");
     };
+    if let Some(f) = meta.kept_by() {
+        // (I9f: an own table's past is its format's snapshots, not Pondra's log: `own_then`)
+        let at = when(home, &spec, scope).await?;
+        if spec.moment && matches!(at, At::Version(_)) {
+            // (R1, L1: a database attached AT (VERSION => n) stands at its commit n, which is none of the table's snapshots, and no commit
+            // maps to a time: refused by name, never read as a snapshot id)
+            return Err(crate::codes::coded("0A000", format!("{t} AT (…): {t} is kept by {f}: a database's version isn't one of its snapshots; read it AT (TIMESTAMP => …), or AT (VERSION => one of its snapshot ids)")));
+        }
+        return Ok((named, own_then(lake, ctx, t, &local, &meta, &at, scope).await?, attached));
+    }
     readable(t, &meta)?;
     let at = when(home, &spec, scope).await?;
     let Was { meta, deleted: kept, name: local, upto } = was(lake, t, meta, local, &at, upto, scope).await?;
@@ -76,10 +87,37 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     }
     if let Some((v, ms)) = meta.made.filter(|(v, ms)| before(&at, *v, *ms)) {
         // (strictly before `v`: at `v` itself the table may already be there, as after CREATE TABLE)
-        return Err(crate::codes::coded("22023", format!("{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms))));
+        return Err(unmade(t, v, ms));
     }
     let rows = rows_then(lake, ctx, &local, &meta, &kept, &at, upto, sys, scope).await?;
     Ok((named, crate::query::named(ctx, rows.into_view(), &meta, false)?, attached))
+}
+
+/// An own table's past (I9f, `CREATE TABLE … USING iceberg`): its format's, read from the metadata its entry names now, whose snapshots are its
+/// history (`table_formats::as_of`): `VERSION => n` is the snapshot whose id is n (an Iceberg table's version is its snapshot id), a time
+/// (TIMESTAMP, OFFSET) the snapshot current then. A time before it was made is refused as a Pondra table's is (`made`: one made again under
+/// its name has another folder and other snapshots); a time after, before its first snapshot, reads it empty, as it was (its first metadata
+/// has none, I9c). Read as its current metadata is (`query::table_view_once`: no system columns, no log); the caller guards it.
+async fn own_then(lake: &Lake, ctx: &SessionContext, t: &str, local: &str, meta: &Arc<TableMeta>, at: &At, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    use crate::table_formats::Past;
+    if let (At::Time(_), Some((v, ms))) = (at, meta.made.filter(|(v, ms)| before(at, *v, *ms))) {
+        return Err(unmade(t, v, ms)); // (R3)
+    }
+    let past = match at {
+        At::Version(id) => Past::Snapshot(*id),
+        At::Time(us) => Past::Time(*us),
+    };
+    let entry = match crate::table_formats::as_of(lake, local, meta, past, scope).await {
+        Ok(entry) => entry,
+        // (made by then, written only since: no snapshot that early, so it was empty. A time's only 22023 here is that one)
+        Err(e) if matches!(at, At::Time(_)) && crate::codes::of(&e) == "22023" => {
+            let mut empty = Arc::unwrap_or_clone(crate::table_formats::current(lake, local, meta, scope).await?);
+            empty.files.clear();
+            Arc::new(empty)
+        }
+        Err(e) => return Err(e.context(format!("{t} AT (…)"))),
+    };
+    crate::query::named(ctx, crate::query::table_view_once(lake, ctx, local, entry, None, scope).await?, meta, false)
 }
 
 /// `name` as a REPEATABLE READ transaction's snapshot, commit `n`, reads it once its files have rows of a commit after `n`
@@ -350,6 +388,10 @@ fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): 
                 Ok((Some(_), _)) => {
                     found.insert(name, Inside::Table); // (at the same time: `table` reads it there)
                 }
+                Ok((None, local)) if at == "version" && lake.cat.meta(&table_key(&local)).await?.is_some_and(|m| m.kept_by().is_some()) => {
+                    // (I9f: an own table's versions are its format's snapshots, not this database's commits)
+                    return Err(refused(format!("it reads {name}, whose versions are its format's snapshots, not this database's commits: read it AT (TIMESTAMP => …)")));
+                }
                 Ok((None, local)) if lake.cat.meta(&table_key(&local)).await?.is_some() => {
                     found.insert(name, Inside::Table);
                 }
@@ -382,6 +424,12 @@ fn before(at: &At, v: u64, ms: u64) -> bool {
 /// A time in ms, as an error names it.
 fn stamp(ms: u64) -> String { chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default() }
 
+/// A moment before `t` was made (version `v`, at `ms`): a value out of its range (22023). A Pondra table's (`table`) and an own one's
+/// (`own_then`) in the same words.
+fn unmade(t: &str, v: u64, ms: u64) -> anyhow::Error {
+    crate::codes::coded("22023", format!("{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms)))
+}
+
 /// The version (and time, in ms) before which `meta`'s past is no longer whole: a purge has let
 /// old versions go (`TableMeta::past_from`). A table changed before this was kept (legacy) is whole
 /// from its oldest purge kept on.
@@ -396,7 +444,7 @@ pub(crate) fn kept_since(meta: &TableMeta) -> Option<(u64, u64)> {
 /// (`attach_at.rs`).
 pub(crate) async fn moment(lake: &Lake, what: &str, at: &str, expr: &str, scope: &crate::rights::Scope) -> Result<crate::attach_at::When> {
     use crate::attach_at::When;
-    let spec = Spec { table: what.into(), at: at.into(), expr: expr.into(), within: None, query: None };
+    let spec = Spec { table: what.into(), at: at.into(), expr: expr.into(), within: None, query: None, moment: false };
     Ok(match when(lake, &spec, scope).await? {
         At::Version(n) => When::Version(n),
         At::Time(us) => When::Time(us),
@@ -448,6 +496,9 @@ pub async fn restore(lake: &Lake, sql: &str) -> Result<Option<String>> {
     let name = crate::text::object_of(&c[1]);
     let t = crate::ddl::local(lake, &name).ok_or_else(|| anyhow!("RESTORE {name}: a table of this lake (run it on a node of {name}'s)"))?;
     let meta: TableMeta = lake.cat.get(&table_key(&t)).await?.ok_or_else(|| anyhow!("no table {name}"))?;
+    if let Some(f) = meta.kept_by() {
+        crate::table_formats::may(&name, f, crate::table_formats::Ability::Restore)?; // (I9f: a write of its past, which its format's entry doesn't take yet: by name, not as the MERGE below)
+    }
     let cols: Vec<String> = meta.live().filter(|(_, n, _)| meta.key.is_empty() || *n != "_deleted").map(|(_, n, _)| format!("\"{}\"", n.replace('"', "\"\""))).collect();
     let all = |p: &str| cols.iter().map(|c| format!("{p}{c}")).collect::<Vec<_>>();
     let target = &c[1];

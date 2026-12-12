@@ -301,14 +301,14 @@ fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Result<Option<V
     let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
     if let Some(id) = options.get("snapshot_from_id") {
         let id: i64 = id.parse().with_context(|| format!("snapshot_from_id is a number, not {id}"))?;
-        return Ok(Some(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)).with_context(|| format!("no snapshot {id}"))?));
+        return Ok(Some(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)).ok_or_else(|| crate::codes::coded("22023", format!("no snapshot {id}")))?));
     }
     if let Some(t) = options.get("snapshot_from_timestamp") {
         let ms = match ScalarValue::Utf8(Some(t.clone())).cast_to(&DataType::Timestamp(TimeUnit::Millisecond, None)) {
             Ok(ScalarValue::TimestampMillisecond(Some(ms), _)) => ms,
             _ => bail!("snapshot_from_timestamp: a time, as '2026-09-28 12:00:00', not {t}"),
         };
-        return Ok(Some(snaps.into_iter().filter(|s| s["timestamp-ms"].as_i64().is_some_and(|at| at <= ms)).max_by_key(|s| s["timestamp-ms"].as_i64()).with_context(|| format!("no snapshot as early as {t}"))?));
+        return Ok(Some(snaps.into_iter().filter(|s| s["timestamp-ms"].as_i64().is_some_and(|at| at <= ms)).max_by_key(|s| s["timestamp-ms"].as_i64()).ok_or_else(|| crate::codes::coded("22023", format!("no snapshot as early as {t}")))?));
     }
     let Some(id) = meta["current-snapshot-id"].as_i64().filter(|id| *id >= 0) else { return Ok(None) };
     Ok(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)))
