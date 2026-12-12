@@ -11677,7 +11677,7 @@ mod tests {
                 "CREATE PROCEDURE noop() AS BEGIN SELECT 1; END",
                 "CREATE TASK tk SCHEDULE '1 day' AS SELECT 1",
                 "CREATE ROLE analyst",
-                "CREATE USER ana PASSWORD 'pw-ana'",
+                "CREATE USER ana PASSWORD 'pw-ana-1234'",
                 "GRANT SELECT ON clicks TO analyst",
                 "GRANT SELECT ON clicks TO PUBLIC",
                 "CREATE SECRET k (TYPE s3, KEY_ID 'a', SECRET 'b')",

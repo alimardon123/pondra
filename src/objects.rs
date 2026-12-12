@@ -374,6 +374,9 @@ fn tasks<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Resu
 
 fn secrets<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
+        if form == Form::Made {
+            return Ok(vec![]); // (a secret has no statement a project's files make, and its record is read only where secrets are listed)
+        }
         let mut out = vec![]; // (their names and scopes are an admin's to see: `list` keeps them from a limited user)
         for (name, l) in lakes_for(lake, scope, form).await {
             out.extend(crate::ext::list(&l).await?.into_iter().map(|(n, _)| Object::new("secret", &name, &n, None))); // (values are never shown)
