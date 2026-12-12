@@ -256,10 +256,18 @@ impl From<Refusal> for anyhow::Error {
 /// READ ONLY, its own option or a role's: it reads, whatever it is granted. The session's temporary tables and its
 /// `$variables` write nothing to the lake and never ask (`may_run`); a CALL asks nothing itself, and its statements ask.
 fn reads_only(who: &Principal, action: Action) -> Result<(), Refusal> {
-    match who.scope.access.as_ref().is_some_and(|a| a.limits.read_only()) && !matches!(action, Action::Select | Action::SelectAll) {
-        true => Err(Refusal::new(format!("permission denied: {} is READ ONLY (an option of its own or of a role it holds), so it may not {}", who.name, action.words()))),
+    match read_only(who) && !matches!(action, Action::Select | Action::SelectAll) {
+        true => Err(Refusal::new(read_only_says(who, action.words()))),
         false => Ok(()),
     }
+}
+
+/// Whether `who` is READ ONLY, its own option or a role's (`reads_only`).
+pub fn read_only(who: &Principal) -> bool { who.scope.access.as_ref().is_some_and(|a| a.limits.read_only()) }
+
+/// The words a READ ONLY `who` is refused in, at every door, for what it may not do (`doing`).
+pub fn read_only_says(who: &Principal, doing: &str) -> String {
+    format!("permission denied: {} is READ ONLY (an option of its own or of a role it holds), so it may not {doing}", who.name)
 }
 
 /// WRITES TO BRANCH (step 6 piece 6d): its writes land on its branch alone. A write to anything but its branch's tables

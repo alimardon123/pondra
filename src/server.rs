@@ -294,12 +294,14 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
             crate::auth::Role::None if header.is_none() && !app.auth.on() && crate::signin::signed(&app.lake).await => (StatusCode::UNAUTHORIZED, "this lake has been served with tokens: start the node with them (--admin-token, --write-token, --read-token), or sign in as a user").into_response(),
             crate::auth::Role::None => challenge(&app, req.uri().path(), req.headers(), (StatusCode::UNAUTHORIZED, "sign in: a token, or a user's name and password").into_response()).await,
             _ => {
+                // (insufficient_privilege at every door: 42501 rides along, and a READ ONLY user is told why, as a statement is)
                 let why = match pin {
-                    true => "a pin needs CLONE on this database or a schema of it (GRANT CLONE ON DATABASE … TO …)",
-                    false => "this needs more rights than this token's or user's",
+                    true => "a pin needs CLONE on this database or a schema of it (GRANT CLONE ON DATABASE … TO …)".to_string(),
+                    false if needed == crate::auth::Role::Write && crate::rights::read_only(&who) => crate::rights::read_only_says(&who, "write"),
+                    false => "this needs more rights than this token's or user's".to_string(),
                 };
-                attempt.denied(&who.name, why).await;
-                (StatusCode::FORBIDDEN, why).into_response()
+                attempt.denied(&who.name, &why).await;
+                error_response(Some(StatusCode::FORBIDDEN), &crate::codes::coded("42501", why))
             }
         };
     }
@@ -310,7 +312,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     if req.uri().path().starts_with("/cluster/") && !(who.operator || open) && !crate::auth::Auth::users_reach(req.uri().path()) {
         let why = "this route is the nodes' own: a user's sign-in, a superuser's too, reaches the cluster's routes only for a branch's pin";
         attempt.denied(&who.name, why).await; // (audited, as every refusal is)
-        return (StatusCode::FORBIDDEN, why).into_response();
+        return error_response(Some(StatusCode::FORBIDDEN), &crate::codes::coded("42501", why));
     }
     // (a change a node sends its leader for a user runs as that user: `auth::AS_USER`. Only from the nodes (their key, the
     // admin token, the program that started this one) and only to `/cluster/*`; any other caller is itself, so a token
