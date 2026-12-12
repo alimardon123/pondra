@@ -78,6 +78,9 @@ pub struct TableFormat {
     /// Its tables' files cut into splits of about the bytes given, where the format knows better than its files' own
     /// format does (`splits`). None: by its files' format (every format's today).
     pub splits: Option<fn(&TableMeta, u64) -> Vec<Split>>,
+    /// A new table it keeps (`CREATE TABLE … USING x`, I9c): its first metadata's lake-relative path and bytes, of the entry
+    /// alone (the same entry, the same file). None: this build makes none (Delta's come in 1.1).
+    pub first: Option<fn(&Lake, &str, &TableMeta) -> Result<(String, Vec<u8>)>>,
 }
 
 /// One piece of a table that a member of a spread query reads (step 11.9 deals them): a file, or a range of its bytes,
@@ -396,9 +399,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);

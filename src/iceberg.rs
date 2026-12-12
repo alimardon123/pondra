@@ -880,6 +880,27 @@ pub fn empty(location: &str, columns: &[(String, String)], now: u64) -> Option<V
     }))
 }
 
+/// An own table's first metadata (I9c, CREATE TABLE … USING iceberg): `frame`'s with no snapshot, at
+/// `data/{folder}/metadata/00000-{uuid}.metadata.json`, its table-uuid `table_formats::outside_id`'s of the entry's `made`: the
+/// same entry gives the same path and bytes. Refused (0A000) as publishing it would be (`outside::refused`): a type Iceberg lacks.
+pub fn first(lake: &Lake, table: &str, meta: &TableMeta) -> Result<(String, Vec<u8>)> {
+    if let Some(why) = crate::outside::refused(meta, "iceberg") {
+        return Err(crate::codes::coded("0A000", format!("CREATE TABLE {table} … USING iceberg: {why}")));
+    }
+    if !Layout::followable(meta) {
+        return Err(crate::codes::coded("0A000", format!("CREATE TABLE {table} … USING iceberg: its partition_by {} isn't one Iceberg's metadata can say", meta.partition.as_deref().unwrap_or_default())));
+    }
+    let fields = fields(meta).context("a column Iceberg has no type for")?;
+    let (layout, folder) = (Layout::of(meta), meta.folder(table));
+    let uuid = crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg");
+    let mut m = frame(lake, folder, &uuid, &schema_of(fields, &layout), &layout, meta);
+    let ms = meta.made.map_or(0, |(_, ms)| ms);
+    for (k, v) in [("last-sequence-number", json!(0)), ("last-updated-ms", json!(ms)), ("current-snapshot-id", json!(-1)), ("refs", json!({})), ("snapshots", json!([])), ("snapshot-log", json!([])), ("metadata-log", json!([]))] {
+        m[k] = v;
+    }
+    Ok((format!("{}/00000-{uuid}.metadata.json", metadata_dir(folder)), serde_json::to_vec(&m)?))
+}
+
 /// Does Iceberg have a type for a column of type `t`?
 pub fn carries(t: &str) -> bool {
     fields(&TableMeta::with_columns(vec![("x".into(), t.into())])).is_some()
@@ -3319,6 +3340,32 @@ mod tests {
     /// (a manifest let go of since is listed from `dropped`). Asked (`PONDRA_ICEBERG_FILES=asked`): a round writes no
     /// list, metadata or hint; a plan of an older version reads its manifests with no list written; and a load writes
     /// each list and the metadata, once, the bytes its round would have written (step 14d).
+    #[tokio::test]
+    async fn a_tables_first_metadata_is_its_entrys_alone() {
+        let lake = Lake::open(&format!("memory://first-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let mut m = TableMeta::with_columns(vec![("a".into(), "Int32".into()), ("b".into(), "Utf8".into())]);
+        m.starts_at(7, 1_000);
+        let (path, bytes) = first(&lake, "t", &m).unwrap();
+        assert_eq!(first(&lake, "t", &m).unwrap(), (path.clone(), bytes.clone()), "the same entry gives the same path and bytes");
+        let uuid = crate::table_formats::outside_id(&lake.url, "t", m.made, "iceberg");
+        assert_eq!(path, format!("data/t/metadata/00000-{uuid}.metadata.json"));
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["format-version"], 2);
+        assert_eq!(v["table-uuid"], uuid.as_str());
+        assert_eq!(v["current-snapshot-id"], -1);
+        assert_eq!(v["snapshots"], json!([]));
+        let names: Vec<&str> = v["schemas"][0]["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["a", "b"]);
+        m.starts_at(7, 2_000);
+        assert_ne!(first(&lake, "t", &m).unwrap().0, path, "a new entry, a new file");
+        // (a partition Iceberg's metadata can't say: a DOUBLE column's identity partition is dropped by `Layout::of`)
+        let mut p = TableMeta::with_columns(vec![("x".into(), "Float64".into())]);
+        p.partition = Some("x".into());
+        let e = first(&lake, "t", &p).unwrap_err();
+        assert_eq!(crate::codes::of(&e), "0A000");
+        assert!(format!("{e:#}").contains("partition_by"), "{e:#}");
+    }
+
     #[tokio::test]
     async fn a_versions_list_and_metadata_from_the_state_are_its_rounds() {
         for asked in [false, true] {

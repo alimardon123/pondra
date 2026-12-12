@@ -355,9 +355,9 @@ fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
 }
 
 /// The table formats a new table can be made in, and the file formats its files can be written in: what
-/// `default_table_format` and `default_file_format` take (I11). `iceberg` joins with this lake's own Iceberg tables (I9),
-/// and `delta` in 1.1; until then a table is published in them (`WITH (publish = …)`).
-pub const TABLE_FORMATS: &[&str] = &["pondra"];
+/// `default_table_format` and `default_file_format` take (I11). `iceberg` is this lake's own Iceberg tables (I9c, `CREATE TABLE … USING iceberg`);
+/// `delta` comes in 1.1, until then published with `WITH (publish = 'delta')`.
+pub const TABLE_FORMATS: &[&str] = &["pondra", "iceberg"];
 pub const FILE_FORMATS: &[&str] = &["parquet"];
 
 /// Where a new table's default format came from, nearest first (I11): its session's `SET`, its schema's default
@@ -408,7 +408,6 @@ pub(crate) fn format_default(key: &str, value: &str) -> Result<String> {
 
 /// A new table's format when its CREATE TABLE names none, and where it came from (I11): what CREATE's planning reads
 /// (step 8, L1 and L6), as `SHOW default_table_format` does. `schema` is the table's schema, as CREATE resolves it.
-#[allow(dead_code)] // (until step 8's CREATE reads it)
 pub async fn table_format(lake: &Lake, schema: &str) -> Result<(String, Source)> {
     let (own, database) = stored(lake, schema, &TABLE).await?;
     resolved(&TABLE, shown(TABLE.name), own, database, lake.node.settings.get(TABLE.var))
@@ -455,11 +454,13 @@ fn taken(d: &FormatDefault, value: &str) -> Result<String> {
     }
     let later = |when: &str, publish: &str| crate::codes::coded("0A000", format!("{} = '{value}': this lake's own {publish} tables come {when}; until then a table is published as {publish} with WITH (publish = '{v}')", d.name));
     Err(match (d.name, v.as_str()) {
-        ("default_table_format", "iceberg") => later("in 1.0", "Iceberg"),
         ("default_table_format", "delta") => later("in 1.1", "Delta"),
         _ => crate::codes::coded("22023", format!("invalid value for parameter \"{}\": \"{value}\": a {} here is {}", d.name, d.what, d.takes.join(" or "))),
     })
 }
+
+/// A CREATE TABLE's own format (`USING x`, `WITH (table_format = …)`, I9c): as `default_table_format` takes it.
+pub(crate) fn table_format_named(value: &str) -> Result<String> { taken(&TABLE, value).with_context(|| format!("CREATE TABLE … USING {value}")) }
 
 /// The defaults' values as `SET` keeps them (I11): a format this build has (or `DEFAULT`, which leaves it to the node).
 /// Postgres's `default_table_access_method` is taken for its one value here, `heap`, which is Pondra's own format
@@ -945,9 +946,7 @@ mod tests {
         assert_eq!(kept("default_table_format", "Pondra").unwrap(), ("default_table_format".into(), "pondra".into()));
         assert_eq!(kept("default_file_format", " PARQUET ").unwrap(), ("default_file_format".into(), "parquet".into()));
         assert_eq!(kept("default_table_format", "DEFAULT").unwrap().1, "default");
-        let e = kept("default_table_format", "iceberg").unwrap_err();
-        assert_eq!(crate::codes::of(&e), "0A000");
-        assert!(e.to_string().contains("Iceberg tables come in 1.0") && e.to_string().contains("WITH (publish = 'iceberg')"), "{e}");
+        assert_eq!(kept("default_table_format", "Iceberg").unwrap(), ("default_table_format".into(), "iceberg".into()));
         assert!(kept("default_table_format", "delta").unwrap_err().to_string().contains("Delta tables come in 1.1"));
         let e = kept("default_file_format", "orc").unwrap_err();
         assert_eq!((crate::codes::of(&e), e.to_string()), ("22023", "invalid value for parameter \"default_file_format\": \"orc\": a file format here is parquet".into()));
@@ -982,8 +981,7 @@ mod tests {
         assert_eq!(resolved(&FILE, None, own("parquet"), database("orc"), None).unwrap(), ("parquet".into(), Source::Schema), "the schema's over the database's");
         assert_eq!(resolved(&FILE, None, None, database("parquet"), Some("orc")).unwrap(), ("parquet".into(), Source::Database), "the database's over the node's");
         assert_eq!(resolved(&TABLE, None, None, None, Some("POndra")).unwrap(), ("pondra".into(), Source::Node), "the node's over Pondra's");
-        let e = resolved(&TABLE, None, own("iceberg"), None, None).unwrap_err();
-        assert!(format!("{e:#}").starts_with("schema s's default_table_format") && format!("{e:#}").contains("Iceberg tables come in 1.0"), "{e:#}");
+        assert_eq!(resolved(&TABLE, None, own("iceberg"), None, None).unwrap(), ("iceberg".into(), Source::Schema), "iceberg is a table format now (I9c)");
         let e = resolved(&TABLE, None, None, database("delta"), None).unwrap_err();
         assert!(format!("{e:#}").starts_with("database d's default_table_format") && format!("{e:#}").contains("Delta tables come in 1.1"), "{e:#}");
         assert_eq!(format_default("default_table_format", " Pondra ").unwrap(), "pondra");
