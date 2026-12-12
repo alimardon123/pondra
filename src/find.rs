@@ -877,12 +877,15 @@ mod tests {
         assert!(is_tool("find") && !is_tool("query"));
     }
 
-    /// The catalog's tools are the registry's (`FIND`, `statement::Tools`): a door lists every one and knows each by name.
+    /// The catalog's tools are the registry's (`FIND`, `statement::Tools`), with the monitors' `health` after them
+    /// (`health::HEALTH`): a door lists every one and knows each by name.
     #[cfg(feature = "doors")]
     #[test]
     fn the_catalog_tools_are_the_registrys() {
-        assert_eq!(crate::statement::tools_listed(), mcp_tools());
-        assert!(["find", "questions", "values", "describe", "measures", "rows_behind"].iter().all(|t| crate::statement::is_tool(t)));
+        let (listed, ours) = (crate::statement::tools_listed(), mcp_tools());
+        assert_eq!(listed[..ours.len()], ours[..], "the catalog's first");
+        assert_eq!(listed[ours.len()..].iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>(), ["health"], "then health");
+        assert!(["find", "questions", "values", "describe", "measures", "rows_behind", "health"].iter().all(|t| crate::statement::is_tool(t)));
         assert!(!crate::statement::is_tool("query") && !crate::statement::is_tool("list_tables"));
     }
 
