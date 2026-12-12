@@ -762,6 +762,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             "t" if !totals.contains(k) && (name.starts_with("pondra$") || !wanted(name)) => {} // (the run log, audit, history: the branch's own)
             "t" => {
                 let mut meta: TableMeta = serde_json::from_slice(v).with_context(|| k.clone())?;
+                if let Some(f) = meta.kept_by() {
+                    return Err(TableMeta::kept_elsewhere(name, f, "a branch of its database comes in a later piece")); // (a branch reads no table's files another format keeps)
+                }
                 match m.data {
                     true => listed(&mut meta, &id),
                     false => (meta.files, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], None, end, vec![], false, Default::default(), 0),
@@ -1076,6 +1079,9 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let mut metas = vec![];
     for t in &all {
         let mut meta: TableMeta = serde_json::from_slice(&snap[&table_key(t)]).with_context(|| t.clone())?;
+        if let Some(f) = meta.kept_by() {
+            return Err(TableMeta::kept_elsewhere(t, f, "a branch of its database comes in a later piece"));
+        }
         let tail = match meta.tiered < end {
             true => crate::tier::fold_into(&base, lake, t, &meta, meta.tiered, end, &asker.scope).await?,
             false => vec![],

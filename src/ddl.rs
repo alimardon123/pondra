@@ -1601,7 +1601,8 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
-    let copies = Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
+    let publish: &[String] = if meta.kept_by().is_some() { &[] } else { &meta.publish }; // (a kept table's metadata is its format's, none of ours to delete: I9)
+    let copies = Copies::of(lake, name, meta.folder(name), publish).await?; // (their states go in this commit)
     let mut gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
     if !kept {
         gone.extend(crate::rules::whole::tables_of(&meta.expect)); // (its whole-table rules' totals; kept with it otherwise, `tier::expire`)
@@ -2051,7 +2052,10 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
     let taken = lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
         || lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some();
     ensure!(!taken, "{name} exists already");
-    ensure!(lake.cat.get::<TableMeta>(&table_key(&from)).await?.is_some(), "no table {from}");
+    let source = lake.cat.get::<TableMeta>(&table_key(&from)).await?.ok_or_else(|| anyhow::anyhow!("no table {from}"))?;
+    if let Some(f) = source.kept_by() {
+        return Err(TableMeta::kept_elsewhere(&from, f, "a clone shares its files, which only that format's metadata lists"));
+    }
     ensure!(!crate::sys::hidden(&from), "{from} is a hidden table");
     names_kept(lake).await?;
     let deleted = crate::sys::deleted(&from);

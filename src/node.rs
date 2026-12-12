@@ -11766,4 +11766,87 @@ mod tests {
         })
         .await
     }
+
+    // (I9a, worker A)
+    /// The objects under a folder, by path.
+    async fn under(app: &crate::app::App, folder: &str) -> Vec<String> {
+        let listed: Vec<object_store::ObjectMeta> = futures::TryStreamExt::try_collect(app.lake.store.list(Some(&object_store::path::Path::from(folder)))).await.unwrap();
+        listed.iter().map(|o| o.location.to_string()).collect()
+    }
+
+    /// A kept table's folder is never swept as an orphan, its objects a day old and unlisted by any entry of ours: the
+    /// folder of a table gone (`gone`) is, which shows the sweep ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_tables_folder_survives_the_orphan_sweep() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let folder = kept_by_iceberg(&app, "ice", &[]).await;
+            let (mine, gone) = (format!("{folder}/data/f.parquet"), "data/nobody/g.parquet");
+            for p in [mine.as_str(), gone] {
+                object_store::ObjectStoreExt::put(&app.lake.store, &object_store::path::Path::from(p), bytes::Bytes::from_static(b"x").into()).await.unwrap();
+            }
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert_eq!(under(&app, &folder).await, [mine.clone()], "the kept folder's object survives the sweep");
+            assert!(under(&app, "data/nobody").await.is_empty(), "a folder no table holds is swept: the sweep ran");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Publishing a kept table writes nothing into its folder (its metadata is its format's); DROP and UNDROP keep its metadata
+    /// object, though its publish names the format; the REST door doesn't serve it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_tables_metadata_is_neither_published_nor_dropped() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let folder = kept_by_iceberg(&app, "ice", &["iceberg"]).await;
+            let metadata = format!("{folder}/metadata/00001-x.metadata.json");
+            object_store::ObjectStoreExt::put(&app.lake.store, &object_store::path::Path::from(metadata.as_str()), bytes::Bytes::from_static(b"{}").into()).await.unwrap();
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+            let why = crate::outside::refused(&meta, "iceberg").expect("refused");
+            assert!(why.contains("kept by iceberg"), "{why}");
+            assert!(crate::iceberg::unserved(&meta).is_some_and(|why| why.contains("kept by iceberg")), "the REST door doesn't serve it");
+            let before = under(&app, &format!("{folder}/metadata")).await;
+            crate::outside::publish_all(&app.lake).await.unwrap();
+            assert_eq!(under(&app, &format!("{folder}/metadata")).await, before, "nothing published into its folder");
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            assert_eq!(under(&app, &metadata).await, [metadata.clone()], "its metadata object is kept by the drop");
+            run_sql(&app, &node, "UNDROP TABLE ice").await.unwrap();
+            assert_eq!(under(&app, &metadata).await, [metadata.clone()], "and by the undrop");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A branch of a lake holding a kept table is refused, naming the table; so is CLONE of one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_or_clone_of_a_kept_table_is_refused() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            kept_by_iceberg(&app, "ice", &[]).await;
+            let err = run_sql(&app, &node, "CREATE TABLE c CLONE ice").await.unwrap_err();
+            assert_eq!(crate::codes::of(&err), "0A000");
+            assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
+            // (a branch made of this lake: its base's pin written, as `pin_in` writes it, so the make reads the base)
+            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
+            let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let err = crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap_err();
+            assert_eq!(crate::codes::of(&err), "0A000");
+            assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
 }
