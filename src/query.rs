@@ -2626,7 +2626,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             }
             if anomalies {
                 // (what looks unusual in them now: `seasonal.rs`)
-                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, &ctx, kept.clone(), scope)).await?)?;
+                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, kept.clone(), scope)).await?)?;
             }
             monitored = kept;
         }
@@ -3402,7 +3402,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("pondra-named-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             let node = &crate::auth::Principal::node().scope;
-            apply(&lake, Ddl::CreateSchema { name: "s".into(), if_not_exists: false }, &crate::auth::Principal::node()).await?;
+            apply(&lake, Ddl::CreateSchema { name: "s".into(), if_not_exists: false, defaults: Default::default() }, &crate::auth::Principal::node()).await?;
             for t in ["a", "b", "s.c", "MiXed", "x-y", "unused", "a$new-0123abcd", "s.c$new-0123abcd"] {
                 crate::write::create_table(&lake, t, r#"{"columns": [["x", "Int64"]]}"#).await?;
             }
@@ -3488,7 +3488,7 @@ mod tests {
             };
             let ((lake, here), (other, there)) = (open("here").await?, open("there").await?);
             let (node, me) = (&crate::auth::Principal::node().scope, &crate::auth::Principal::node());
-            apply(&other, Ddl::CreateSchema { name: "s".into(), if_not_exists: false }, me).await?;
+            apply(&other, Ddl::CreateSchema { name: "s".into(), if_not_exists: false, defaults: Default::default() }, me).await?;
             for t in ["t", "s.u", "under", "unused"] {
                 crate::write::create_table(&other, t, r#"{"columns": [["x", "Int64"]]}"#).await?;
             }

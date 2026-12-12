@@ -21,6 +21,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::kv::{self, Kv, Written};
 use crate::lifecycle::Life;
 use crate::node_state::NodeState;
+use crate::records::Of;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
@@ -1723,7 +1724,10 @@ fn is_zero_spec(n: &u32) -> bool { *n == 0 }
 
 fn is_zero_c(n: &u64) -> bool { *n == 0 }
 
-pub fn table_key(t: &str) -> String { format!("t/{t}") }
+/// A table's entry (`TableMeta`). A table's entry read on a query's path stays `cat.meta(…)` (the parsed cache, `Catalog::meta`);
+/// `TABLES.get` parses each time.
+pub const TABLES: Of<TableMeta> = Of::new("t/");
+pub fn table_key(t: &str) -> String { TABLES.key(t) }
 
 /// The folder table `t`'s files are in, under `data/` (its name, unless it was renamed).
 pub async fn folder_of(lake: &Lake, t: &str) -> Result<String> {
@@ -3024,7 +3028,7 @@ impl Lake {
     /// node doesn't wait on the bucket either. One slot at a time: the copies a miss or a commit asks for never queue behind it.
     pub async fn warm(&self) -> Result<()> {
         let Some(disk) = &self.disk else { return Ok(()) };
-        let tables = self.cat.scan::<TableMeta>("t/", "t0").await?;
+        let tables = TABLES.all(&self.cat).await?;
         let tiered = tables.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
         let logs: Vec<String> = self.cat.segments(&seg_key(tiered + 1), "s0").await?.into_iter().map(|(_, seg)| seg.path.clone()).filter(|p| !p.is_empty()).collect();
         let files: Vec<String> = tables.iter().flat_map(|(_, m)| m.files.iter().rev()).map(|f| f.path.clone()).filter(|p| !p.starts_with("_base/")).collect();

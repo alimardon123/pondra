@@ -257,6 +257,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod column_lineage; // (the columns each column's values come from: tags that follow the data, Q3)
 #[cfg(feature = "lake")] mod iceberg;
 #[cfg(feature = "doors")] mod iceberg_rest;
+#[cfg(feature = "doors")] mod iceberg_sign;
 #[cfg(feature = "lake")] mod inbox;
 #[cfg(feature = "lake")] pub mod joined; // (a page's store for the lake it joined: its node's `/store`, read with the page's sign-in)
 #[cfg(feature = "doors")] mod kafka;
