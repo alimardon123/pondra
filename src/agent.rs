@@ -202,9 +202,8 @@ pub async fn reserved(lake: &Lake, name: &str) -> Result<()> {
     if !name.ends_with("_agent") {
         return Ok(());
     }
-    for (key, _) in lake.cat.scan::<crate::users::User>("u/", "u0").await?.into_iter().filter(|(_, u)| u.login) {
-        let user = &key[2..];
-        if branch_name(user) == name {
+    for (user, _) in crate::users::USERS.all(&lake.cat).await?.into_iter().filter(|(_, u)| u.login) {
+        if branch_name(&user) == name {
             return Err(crate::codes::coded("42710", format!("{name} is the name of {user}'s agent branch (WRITES TO BRANCH), which the node makes: choose another name")));
         }
     }

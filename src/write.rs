@@ -1629,7 +1629,7 @@ fn through_log(meta: &TableMeta, stmt: &Stmt) -> bool {
 /// Do views or streaming tasks follow this table?
 pub async fn follows(lake: &Lake, table: &str) -> Result<bool> {
     let views = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().any(|(_, v)| v.follows(table));
-    Ok(views || lake.cat.scan::<crate::tasks::Task>("k/", "k0").await?.into_iter().any(|(_, t)| t.source == table))
+    Ok(views || crate::tasks::STREAMS.all(&lake.cat).await?.into_iter().any(|(_, t)| t.source == table))
 }
 
 /// Run a row query here, its rows shaped once for `t`, the table `name` (`shaped`): in the table's column order and types,

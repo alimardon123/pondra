@@ -60,7 +60,6 @@ impl<T> Of<T> {
     }
 
     /// `key` less the prefix: the record's name, or None for a key under another prefix.
-    #[cfg_attr(not(test), allow(dead_code))] // (2b's call sites take it)
     pub fn name_of<'a>(&self, key: &'a str) -> Option<&'a str> {
         key.strip_prefix(self.prefix)
     }
@@ -74,7 +73,6 @@ impl<T: serde::de::DeserializeOwned> Of<T> {
     }
 
     /// Every record, in key order, as `(name, value)`: each key's NAME (the prefix stripped), where `cat.scan` returns keys.
-    #[cfg_attr(not(test), allow(dead_code))] // (2b's call sites take it)
     pub async fn all(&self, cat: &crate::store::Catalog) -> anyhow::Result<Vec<(String, T)>> {
         let rows = cat.scan::<T>(self.prefix, &end(self.prefix)).await?;
         Ok(rows.into_iter().map(|(k, v)| (self.name_of(&k).expect("a scan's keys are under its prefix").to_string(), v)).collect())
@@ -83,7 +81,6 @@ impl<T: serde::de::DeserializeOwned> Of<T> {
 
 impl<T: serde::Serialize> Of<T> {
     /// The record `name` as a write takes it: its key and its value (`store::json`), for `Catalog::commit`.
-    #[cfg_attr(not(test), allow(dead_code))] // (2b's call sites take it)
     pub fn put(&self, name: &str, v: &T) -> (String, Vec<u8>) {
         (self.key(name), crate::store::json(v))
     }

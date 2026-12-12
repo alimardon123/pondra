@@ -224,9 +224,9 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             let m = Arc::new(m);
             all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
         }
-        for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
-            let (schema, view) = split(&k[2..]);
-            let about = about.get(&k[2..]).cloned();
+        for (name, v) in QUERIES.all(&l.cat).await? {
+            let (schema, view) = split(&name);
+            let about = about.get(&name).cloned();
             all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
         }
     }
@@ -3879,7 +3879,7 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
 /// A plain view that says `*` keeps nothing: it lists the columns in their new order, as it lists a column added, so it
 /// is no reader itself; what reads that view so is one in turn. They keep reading as they did: `keep_readers`.
 async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let (views, plain, tasks) = (lake.cat.scan::<crate::views::View>("v/", "v0").await?, lake.cat.scan::<StoredView>("q/", "q0").await?, lake.cat.scan::<crate::tasks::Task>("k/", "k0").await?);
+    let (views, plain, tasks) = (lake.cat.scan::<crate::views::View>("v/", "v0").await?, QUERIES.all(&lake.cat).await?, crate::tasks::STREAMS.all(&lake.cat).await?);
     let (mut out, mut by, mut asked, mut follow): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (vec![], vec![], vec![], vec![name.to_string()]);
     while let Some(t) = follow.pop() {
         if asked.contains(&t) {
@@ -3890,14 +3890,14 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
                 out.push(k[2..].to_string());
             }
         }
-        for (k, v) in &plain {
+        for (name, v) in &plain {
             if reads(lake, &v.sql, &t) && crate::rules::alter::by_position(&v.sql) {
-                follow.push(k[2..].to_string()); // (it follows the new order: what reads it so is asked too)
+                follow.push(name.clone()); // (it follows the new order: what reads it so is asked too)
             }
         }
-        for (k, task) in &tasks {
-            if (task.target == t || (task.source == t && crate::rules::alter::by_position(&task.sql))) && !by.contains(&k[2..].to_string()) {
-                by.push(k[2..].to_string());
+        for (name, task) in &tasks {
+            if (task.target == t || (task.source == t && crate::rules::alter::by_position(&task.sql))) && !by.contains(name) {
+                by.push(name.clone());
             }
         }
         asked.push(t);

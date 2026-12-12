@@ -1703,9 +1703,9 @@ pub async fn drop(lake: &Lake, name: &str, if_exists: bool, purge: bool) -> Resu
 /// The lake's secrets, and the session's temporary ones (which win, by name).
 pub async fn list(lake: &Lake) -> Result<Vec<(String, Secret)>> {
     let mut all: Vec<(String, Secret)> = crate::temp::secrets();
-    for (k, s) in lake.cat.scan::<Secret>("e/", "e0").await? {
-        if !all.iter().any(|(n, _)| *n == k[2..]) {
-            all.push((k[2..].to_string(), s));
+    for (name, s) in SECRETS.all(&lake.cat).await? {
+        if !all.iter().any(|(n, _)| *n == name) {
+            all.push((name, s));
         }
     }
     Ok(all)
@@ -1855,7 +1855,7 @@ pub fn rewrapped(wrapped: &str) -> Result<Option<String>> {
 /// previous one still set), its values untouched. How many were.
 pub async fn rewrap(lake: &Lake) -> Result<usize> {
     let mut puts = vec![];
-    for (k, mut s) in lake.cat.scan::<Secret>("e/", "e0").await? {
+    for (name, mut s) in SECRETS.all(&lake.cat).await? {
         match s.key.clone() {
             Some(w) => match rewrapped(&w)? {
                 Some(again) => s.key = Some(again),
@@ -1863,11 +1863,11 @@ pub async fn rewrap(lake: &Lake) -> Result<usize> {
             },
             None => {
                 // (sealed by the master key itself, before round 29: sealed again, with a key of its own)
-                let plain = masters()?.iter().find_map(|m| open_with(m, &s.sealed)).with_context(|| format!("secret {}", &k[2..]))?;
+                let plain = masters()?.iter().find_map(|m| open_with(m, &s.sealed)).with_context(|| format!("secret {name}"))?;
                 (s.sealed, s.key) = { let (a, b) = seal_new(&plain)?; (a, Some(b)) };
             }
         }
-        puts.push((k, json(&s)));
+        puts.push(SECRETS.put(&name, &s));
     }
     let n = puts.len();
     if n > 0 {

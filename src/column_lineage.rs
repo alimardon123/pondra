@@ -277,8 +277,7 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
             }
         }
     }
-    for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
-        let name = k[2..].to_string();
+    for (name, v) in crate::ddl::QUERIES.all(&lake.cat).await? {
         for (column, about) in &v.about {
             own.insert((name.clone(), column.clone()), crate::store::tags(about).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect());
         }

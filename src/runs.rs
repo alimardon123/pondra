@@ -1129,7 +1129,7 @@ pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
             return Ok(all.clone());
         }
     }
-    let all = Arc::new(lake.cat.scan::<Task>("j/", "j0").await?.into_iter().map(|(k, t)| (k[2..].to_string(), t)).collect::<Vec<_>>());
+    let all = Arc::new(TASKS.all(&lake.cat).await?);
     if let Some(v) = version {
         *kept.tasks.lock().unwrap() = Some((v, all.clone()));
     }
@@ -1651,9 +1651,9 @@ pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionConte
             views.push(lit(crate::views::job_id(&k[2..], &v).to_string()));
         }
     }
-    for (k, task) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+    for (name, task) in crate::tasks::STREAMS.all(&lake.cat).await? {
         if scope.sees(Object::Table(&task.target)) {
-            tasks.push(lit(k[2..].to_string()));
+            tasks.push(lit(name));
         }
     }
     let mut shown = col("kind").is_null().or(col("kind").in_list(vec![lit("call"), lit("task")], false));

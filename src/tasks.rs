@@ -71,8 +71,8 @@ pub fn readers() -> crate::pins::Pin {
 }
 
 async fn floor(lake: &Lake, mut floor: u64) -> Result<u64> {
-    for (key, task) in lake.cat.scan::<Task>("k/", "k0").await? {
-        for producer in producers(&key[2..], &task) {
+    for (name, task) in STREAMS.all(&lake.cat).await? {
+        for producer in producers(&name, &task) {
             let done = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
             floor = crate::pins::behind(lake, done, floor, |s| s.rows_of(&task.source) > 0).await?;
         }
@@ -142,12 +142,12 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
     let hwm = lake.visible(); // not the watch: what this node's reads actually include
     let kept = lake.state::<Kept>()?;
     let now = crate::clock::now();
-    let all = lake.cat.scan::<Task>("k/", "k0").await?;
-    kept.turns.retain(|p| all.iter().any(|(key, task)| producers(&key[2..], task).iter().any(|q| q == p))); // (a dropped task's go)
+    let all = STREAMS.all(&lake.cat).await?;
+    kept.turns.retain(|p| all.iter().any(|(name, task)| producers(name, task).iter().any(|q| q == p))); // (a dropped task's go)
     let (mut runs, mut unread) = (vec![], None);
-    for (key, task) in &all {
-        let shards = crate::place::Shards::here(members, &format!("task:{}", &key[2..]), task.shards as usize);
-        for (s, producer) in producers(&key[2..], task).into_iter().enumerate() {
+    for (name, task) in &all {
+        let shards = crate::place::Shards::here(members, &format!("task:{name}"), task.shards as usize);
+        for (s, producer) in producers(name, task).into_iter().enumerate() {
             if !shards.runs(s as u32) {
                 continue; // (another node's shard: its progress is that node's to read)
             }
@@ -188,7 +188,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 Ok(None) => continue, // (its turn ends as it drops, with nothing noted)
                 Err(e) => {
                     let out: Result<crate::runs::Did> = Err(e);
-                    crate::runs::ran(app, how, &key[2..], &producer, began, 0, &out, None); // (its row in the run log says why)
+                    crate::runs::ran(app, how, name, &producer, began, 0, &out, None); // (its row in the run log says why)
                     ended(app, turn, &out.map(|_| ()));
                     continue;
                 }
@@ -196,7 +196,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
             kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone() }; // output + progress, if progress is still `done`, into the target it read
             let target = task.target.clone();
-            let (rows_out, name) = (batch.num_rows() as u64, key[2..].to_string());
+            let rows_out = batch.num_rows() as u64;
             runs.push(async move {
                 // (its row in the run log as it ends: the rows it appended, or why it failed; a look with nothing new has none)
                 let job = src.producer.clone();

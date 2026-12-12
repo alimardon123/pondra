@@ -648,10 +648,10 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             }
             // (out of every role it was in, and every member of it out of it)
             let mut puts = vec![];
-            for (k, mut u) in lake.cat.scan::<User>("u/", "u0").await? {
+            for (who, mut u) in USERS.all(&lake.cat).await? {
                 if u.roles.iter().any(|r| *r == name) {
                     u.roles.retain(|r| *r != name);
-                    puts.push((k, json(&u)));
+                    puts.push(USERS.put(&who, &u));
                 }
             }
             lake.cat.commit(puts, &[user_key(&name)]).await?;
@@ -800,18 +800,18 @@ async fn exposed(lake: &Lake) -> bool { any(lake).await && kept(lake).await == "
 /// that replace it (none: it goes), or None to keep it. The puts of the principals whose grants change, by one scan.
 pub(crate) async fn regranted(lake: &Lake, f: impl Fn(&str, &Grant) -> Result<Option<Vec<Grant>>>) -> Result<Vec<(String, Vec<u8>)>> {
     let mut puts = vec![];
-    for (key, mut u) in lake.cat.scan::<User>("u/", "u0").await? {
+    for (name, mut u) in USERS.all(&lake.cat).await? {
         let before = u.grants.clone();
         let mut grants = vec![];
         for g in std::mem::take(&mut u.grants) {
-            match f(&key[2..], &g)? {
+            match f(&name, &g)? {
                 Some(replaced) => grants.extend(replaced),
                 None => grants.push(g),
             }
         }
         u.grants = grants;
         if u.grants != before {
-            puts.push((key, json(&u)));
+            puts.push(USERS.put(&name, &u));
         }
     }
     Ok(puts)
@@ -1843,7 +1843,7 @@ pub async fn any(lake: &Lake) -> bool {
     if let Some(c) = signs.as_ref().and_then(|s| s.any.lock().unwrap().clone()).filter(|c| fresh(lake, version, c.0, c.1)) {
         return c.2;
     }
-    let yes = match lake.cat.scan::<User>("u/", "u0").await {
+    let yes = match USERS.all(&lake.cat).await {
         Ok(all) => all.iter().any(|(_, u)| u.login && (u.verifier.is_some() || !u.tokens.is_empty())) || provided(lake).await.unwrap_or(true),
         Err(_) => return true, // (users that can't be read are taken for ones who sign in, and read again next time: open only when surely so)
     };
@@ -1970,11 +1970,11 @@ async fn signed_in(lake: &Lake, auth: &crate::auth::Auth, user: &str, password: 
 pub async fn tables(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, Arc<dyn datafusion::catalog::TableProvider>)>> {
     use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray, TimestampMicrosecondArray};
     use datafusion::datasource::MemTable;
-    let mut all = lake.cat.scan::<User>("u/", "u0").await?;
+    let mut all = USERS.all(&lake.cat).await?;
     if let Some(names) = scope.names() {
-        all.retain(|(k, _)| names.contains(&k[2..])); // (a user's: itself and its roles)
+        all.retain(|(k, _)| names.contains(k)); // (a user's: itself and its roles)
     }
-    let s = |f: &dyn Fn(&String, &User) -> Option<String>| Arc::new(all.iter().map(|(k, u)| f(&k[2..].to_string(), u)).collect::<StringArray>()) as ArrayRef;
+    let s = |f: &dyn Fn(&String, &User) -> Option<String>| Arc::new(all.iter().map(|(k, u)| f(k, u)).collect::<StringArray>()) as ArrayRef;
     let users = RecordBatch::try_from_iter(vec![
         ("name", s(&|n, _| Some(n.clone()))),
         ("kind", s(&|n, u| Some(if n == "public" { "every user" } else if u.login { "user" } else { "role" }.into()))),
@@ -1992,7 +1992,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<(&'
         ("branch_expiring", s(&|_, u| u.limits.branch_expiring.map(span))),
         ("created", Arc::new(all.iter().map(|(_, u)| (u.created_ms > 0).then_some(u.created_ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef),
     ])?;
-    let rows: Vec<(String, &Grant)> = all.iter().flat_map(|(k, u)| u.grants.iter().map(move |g| (k[2..].to_string(), g))).collect();
+    let rows: Vec<(String, &Grant)> = all.iter().flat_map(|(k, u)| u.grants.iter().map(move |g| (k.clone(), g))).collect();
     let here = crate::ddl::lake_name(lake); // (CLONE ON DATABASE is this database, not every table)
     let g = |f: &dyn Fn(&String, &Grant) -> Option<String>| Arc::new(rows.iter().map(|(n, g)| f(n, g)).collect::<StringArray>()) as ArrayRef;
     let grants = RecordBatch::try_from_iter(vec![

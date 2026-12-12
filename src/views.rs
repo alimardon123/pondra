@@ -2332,9 +2332,9 @@ async fn follows(lake: &Lake, table: &str, append: bool, old: bool, read: &mut V
             }
         }
     }
-    for (k, t) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+    for (task, t) in crate::tasks::STREAMS.all(&lake.cat).await? {
         if t.source == table {
-            not.push(format!("task {} (streaming tasks see new rows only)", &k[2..]));
+            not.push(format!("task {task} (streaming tasks see new rows only)"));
         }
     }
     Ok((not, reworked))
