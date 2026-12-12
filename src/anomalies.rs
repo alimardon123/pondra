@@ -8,19 +8,62 @@ use crate::seasonal::{Column, Version};
 use crate::store::Lake;
 use anyhow::Result;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-use datafusion::arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
-use datafusion::catalog::TableProvider;
+use datafusion::arrow::datatypes::{DataType, Int64Type, SchemaRef, TimeUnit, TimestampMicrosecondType};
+use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
-use datafusion::prelude::SessionContext;
-use std::collections::BTreeMap;
+use datafusion::datasource::MemTable;
+use datafusion::error::DataFusionError;
+use datafusion::execution::SessionState;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::physical_plan::ExecutionPlan;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// Does `sql` name `pondra.anomalies`?
 pub(crate) fn mentioned(sql: &str) -> bool { crate::find::names(sql, "pondra", "anomalies") }
 
-/// `pondra.anomalies` as `scope` may read it, now (`kept`: `pondra$monitors` as `query::table_view` reads it).
-pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
-    let (metrics, shown) = Box::pin(crate::table_metrics::read(lake, &ctx.state(), kept, scope)).await?;
+/// `pondra.anomalies`, worked out when a query reads it, of only the tables its filters name (`table_name = 'x'`, `IN (…)`),
+/// as `pondra.table_metrics` is (audit M1, 12-12: before, every table's findings were worked out for any query, and
+/// `pondra.health` reads them for every one).
+struct Anomalies {
+    lake: Arc<Lake>,
+    scope: Scope,
+    kept: Option<Arc<dyn TableProvider>>, // (`pondra$monitors` as `query::table_view` reads it, when it is there)
+}
+
+impl std::fmt::Debug for Anomalies {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "pondra.anomalies") }
+}
+
+#[async_trait::async_trait]
+impl TableProvider for Anomalies {
+    fn schema(&self) -> SchemaRef { schema() }
+    fn table_type(&self) -> TableType { TableType::Base }
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
+        Ok(filters.iter().map(|f| match crate::table_metrics::named_tables(f) {
+            Some(_) => TableProviderFilterPushDown::Inexact, // (each still applied: the scan works out only the tables named)
+            None => TableProviderFilterPushDown::Unsupported,
+        }).collect())
+    }
+    async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let wanted = filters.iter().filter_map(crate::table_metrics::named_tables).reduce(|a, b| a.intersection(&b).cloned().collect::<HashSet<String>>()); // (None: every table)
+        let failed = |e: anyhow::Error| DataFusionError::External(e.into());
+        let Some(sess) = state.as_any().downcast_ref::<SessionState>() else { return datafusion::common::plan_err!("pondra.anomalies is read in a query's session") };
+        let found = Box::pin(found(&self.lake, sess, self.kept.clone(), &self.scope, wanted.as_ref())).await.map_err(failed)?;
+        let mem = MemTable::try_new(schema(), vec![vec![batch(&found).map_err(failed)?]])?;
+        mem.scan(state, projection, filters, limit).await
+    }
+}
+
+/// `pondra.anomalies` as `scope` may read it: the provider, worked out when a query reads it (`kept`: `pondra$monitors` as
+/// `query::table_view` reads it, when it is there).
+pub(crate) async fn table(lake: &Lake, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
+    Ok(Arc::new(Anomalies { lake: lake.arc(), scope: scope.clone(), kept }))
+}
+
+/// What looks unusual now in the tables `wanted` names (None: every one) that `scope` may read (`kept` as `table`).
+async fn found(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProvider>>, scope: &Scope, wanted: Option<&HashSet<String>>) -> Result<Vec<(String, crate::seasonal::Finding)>> {
+    let (metrics, shown) = Box::pin(crate::table_metrics::read(lake, state, kept, scope, wanted)).await?;
     let mut tables: BTreeMap<String, BTreeMap<i64, Version>> = BTreeMap::new(); // (each table's versions, by version)
     let mut types: BTreeMap<String, BTreeMap<String, DataType>> = BTreeMap::new(); // (each table's columns' types, as read)
     for b in metrics {
@@ -58,7 +101,7 @@ pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dy
         let none = vec![];
         found.extend(crate::seasonal::find(&versions, kept.get(&name).unwrap_or(&none), &current, now).into_iter().map(|f| (name.clone(), f)));
     }
-    batch(&found)
+    Ok(found)
 }
 
 /// A text column of `b`, as plain text (a scan's may come as views).
@@ -107,11 +150,10 @@ fn kept_columns(shown: &[RecordBatch]) -> Result<BTreeMap<String, Vec<(i64, Vec<
     }).collect())
 }
 
-fn batch(found: &[(String, crate::seasonal::Finding)]) -> Result<Arc<dyn TableProvider>> {
-    let text = |f: &dyn Fn(&(String, crate::seasonal::Finding)) -> Option<String>| Arc::new(found.iter().map(f).collect::<StringArray>()) as ArrayRef;
-    let at = TimestampMicrosecondArray::from(found.iter().map(|(_, f)| f.at_ms * 1000).collect::<Vec<_>>()).with_timezone("UTC");
+/// The schema of `pondra.anomalies`: a row per finding.
+fn schema() -> SchemaRef {
     let ts = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+    Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
         datafusion::arrow::datatypes::Field::new("table_name", DataType::Utf8, false),
         datafusion::arrow::datatypes::Field::new("column_name", DataType::Utf8, true),
         datafusion::arrow::datatypes::Field::new("kind", DataType::Utf8, false),
@@ -120,8 +162,14 @@ fn batch(found: &[(String, crate::seasonal::Finding)]) -> Result<Arc<dyn TablePr
         datafusion::arrow::datatypes::Field::new("expected", DataType::Utf8, false),
         datafusion::arrow::datatypes::Field::new("what", DataType::Utf8, false),
         datafusion::arrow::datatypes::Field::new("samples", DataType::Int64, false),
-    ]));
-    let rows = RecordBatch::try_new(schema.clone(), vec![
+    ]))
+}
+
+/// The findings as one batch, in `schema()`.
+fn batch(found: &[(String, crate::seasonal::Finding)]) -> Result<RecordBatch> {
+    let text = |f: &dyn Fn(&(String, crate::seasonal::Finding)) -> Option<String>| Arc::new(found.iter().map(f).collect::<StringArray>()) as ArrayRef;
+    let at = TimestampMicrosecondArray::from(found.iter().map(|(_, f)| f.at_ms * 1000).collect::<Vec<_>>()).with_timezone("UTC");
+    let rows = RecordBatch::try_new(schema(), vec![
         text(&|(t, _)| Some(t.clone())),
         text(&|(_, f)| f.column.clone()),
         text(&|(_, f)| Some(f.kind.to_string())),
@@ -131,5 +179,5 @@ fn batch(found: &[(String, crate::seasonal::Finding)]) -> Result<Arc<dyn TablePr
         text(&|(_, f)| Some(f.what.clone())),
         Arc::new(found.iter().map(|(_, f)| f.samples).collect::<Int64Array>()) as ArrayRef,
     ])?;
-    Ok(Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![rows]])?))
+    Ok(rows)
 }

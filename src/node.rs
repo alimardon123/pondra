@@ -6745,7 +6745,7 @@ mod tests {
                         Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
                         None => None,
                     };
-                    ctx.register_table("anomalies", Box::pin(crate::anomalies::table(&lake, &ctx, kept, &scope)).await.unwrap()).unwrap();
+                    ctx.register_table("anomalies", Box::pin(crate::anomalies::table(&lake, kept, &scope)).await.unwrap()).unwrap();
                     rows_of(&ctx.sql("SELECT table_name, column_name, kind, observed FROM anomalies ORDER BY table_name, column_name").await.unwrap().collect().await.unwrap())
                 })
             };
@@ -11280,6 +11280,43 @@ mod tests {
             assert_eq!(names("SELECT table_name FROM pondra.table_metrics WHERE table_name IN ('ma', 'mb')").await, [ma.clone(), mb.clone()]);
             let all = names("SELECT table_name FROM pondra.table_metrics").await;
             assert!(all.contains(&ma) && all.contains(&mb), "every table with no filter: {all:?}");
+        })
+        .await;
+    }
+
+    /// `pondra.anomalies` and `pondra.health` work out only the tables their filter names (audit M1, 12-12): the metrics
+    /// `table_metrics::read` gives for the wanted tables are those tables' alone, and the anomalies provider pushes a
+    /// `table_name` filter down (`Inexact`, as `pondra.table_metrics`' does).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anomalies_and_health_read_the_tables_their_filter_names() {
+        use datafusion::arrow::array::{Array, AsArray, RecordBatch};
+        use datafusion::logical_expr::TableProviderFilterPushDown;
+        use datafusion::prelude::{col, lit};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE aa (x BIGINT)", "CREATE TABLE ab (x BIGINT)", "INSERT INTO aa VALUES (1)", "INSERT INTO ab VALUES (2)"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let health = run_log_texts(&app, "SELECT DISTINCT table_name FROM pondra.health WHERE table_name = 'aa'").await.unwrap();
+            assert_eq!(health, [Some("aa".to_string())], "health of aa only");
+            let tables = |bs: &[RecordBatch]| {
+                let mut out: Vec<String> = bs.iter().flat_map(|b| {
+                    let c = b.column_by_name("table_name").unwrap().as_string::<i32>().clone();
+                    (0..c.len()).map(|i| c.value(i).to_string()).collect::<Vec<_>>()
+                }).collect();
+                out.sort();
+                out.dedup();
+                out
+            };
+            let state = crate::query::session_for(&app.lake, "", "", None, &node.scope).await.unwrap().state();
+            let wanted = std::collections::HashSet::from(["aa".to_string()]);
+            let (only, _) = crate::table_metrics::read(&app.lake, &state, None, &node.scope, Some(&wanted)).await.unwrap();
+            assert_eq!(tables(&only), vec!["aa"], "the wanted table's rows alone");
+            let (every, _) = crate::table_metrics::read(&app.lake, &state, None, &node.scope, None).await.unwrap();
+            assert!(tables(&every).contains(&"aa".to_string()) && tables(&every).contains(&"ab".to_string()), "every table with no filter: {:?}", tables(&every));
+            let provider = crate::anomalies::table(&app.lake, None, &node.scope).await.unwrap();
+            assert_eq!(provider.supports_filters_pushdown(&[&col("table_name").eq(lit("aa"))]).unwrap(), vec![TableProviderFilterPushDown::Inexact]);
         })
         .await;
     }

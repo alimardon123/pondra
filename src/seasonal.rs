@@ -15,6 +15,8 @@
 //!
 //! Pure: the caller reads the versions (`anomalies.rs`) and gives the time.
 
+use std::collections::HashMap;
+
 pub(crate) const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
@@ -138,9 +140,10 @@ fn columns(versions: &[Version]) -> Vec<Finding> {
         return vec![]; // (less than a week of versions before the last day)
     }
     let n = before.len() as i64;
+    let named: Vec<HashMap<&str, &Column>> = before.iter().map(|v| v.columns.iter().map(|o| (o.name.as_str(), o)).collect()).collect(); // (each version's columns by name)
     let mut out = vec![];
     for c in &newest.columns {
-        let then: Vec<&Column> = before.iter().filter_map(|v| v.columns.iter().find(|o| o.name == c.name)).collect();
+        let then: Vec<&Column> = named.iter().filter_map(|m| m.get(c.name.as_str()).copied()).collect();
         let lo = then.iter().filter_map(|o| o.min.as_ref()).min_by(|a, b| a.0.total_cmp(&b.0));
         let hi = then.iter().filter_map(|o| o.max.as_ref()).max_by(|a, b| a.0.total_cmp(&b.0));
         if let (Some(lo), Some(hi)) = (lo, hi) {

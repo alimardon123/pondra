@@ -2548,7 +2548,7 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             }
             if anomalies {
                 // (what looks unusual in them now: `seasonal.rs`)
-                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, &ctx, kept, scope)).await?)?;
+                system.register_table("anomalies".into(), Box::pin(crate::anomalies::table(lake, kept, scope)).await?)?;
             }
         }
         if crate::find::names(&text, "pondra", "expectations") {

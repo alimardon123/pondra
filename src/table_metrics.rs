@@ -97,7 +97,7 @@ impl TableProvider for Metrics {
 
 /// The table names a filter names: `table_name = 'x'` (either side of the `=`) and `table_name IN ('a', 'b')`. None for any
 /// other filter, and for a NOT IN (every table stays).
-fn named_tables(e: &Expr) -> Option<HashSet<String>> {
+pub(crate) fn named_tables(e: &Expr) -> Option<HashSet<String>> {
     let is_col = |e: &Expr| matches!(e, Expr::Column(c) if c.name == "table_name");
     let text = |e: &Expr| match e {
         Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _) => Some(s.clone()),
@@ -121,16 +121,16 @@ pub(crate) async fn table(lake: &Lake, kept: Option<Arc<dyn TableProvider>>, sco
     Ok(Arc::new(Metrics { lake: lake.arc(), scope: scope.clone(), schema, kept }))
 }
 
-/// Every row `pondra.table_metrics` shows `scope` (the versions each table's record tells, and the older ones the monitors'
-/// sweep kept), and beside them every kept row it may read, the ones the record tells too: `pondra.anomalies` reads the
-/// columns each kept version had.
-pub(crate) async fn read(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let (rows, shown) = Box::pin(rows(lake, scope, None)).await?;
+/// Every row `pondra.table_metrics` shows `scope` of the tables `wanted` names (None: every one): the versions each table's
+/// record tells, and the older ones the monitors' sweep kept, and beside them every kept row it may read, the ones the
+/// record tells too: `pondra.anomalies` reads the columns each kept version had.
+pub(crate) async fn read(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProvider>>, scope: &Scope, wanted: Option<&HashSet<String>>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let (rows, shown) = Box::pin(rows(lake, scope, wanted)).await?;
     let mut metrics = vec![record_batch(&rows)?];
     let Some(kept) = kept else { return Ok((metrics, vec![])) };
     let schema = metrics[0].schema();
     let mut all = vec![];
-    for (b, older) in Box::pin(kept_rows(state, kept, &schema, &shown, None)).await? {
+    for (b, older) in Box::pin(kept_rows(state, kept, &schema, &shown, wanted)).await? {
         metrics.push(datafusion::arrow::compute::filter_record_batch(&b, &older)?);
         all.push(b);
     }
