@@ -3458,6 +3458,14 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    (`__end_at`), a tracked change (`track`, else any column) closes and opens, an untracked one updates in place, no
    change does nothing. Type 0: a new key's first row in, a gone key's out. Never placed on a member; REFRESH or a tick
    with no commit does nothing. `cargo test --lib versions:: a_keyed_view_keeps_a_version`
+494. **A GROUP BY over joins kept by key answers what its query answers at every tick, whatever the pick**
+   (`rerun::by_steps`, `pick`, `slower`; ADR-076): a tick reads each table as of the last tick and as of now, never a
+   state that didn't exist (`session_at`); the keys its tables' changes touched are traced through the joins in one
+   step order, and each other table is cut only on join columns equal through plain `=`; a tick whose tables can't be
+   read as of the last (no kept past, another engine's commit took rows out, a rename since) runs whole. Only a view
+   that moves at ticks is kept so (format 28); one moving with every commit runs whole. `node::tests`:
+   `a_join_views_tick_misses_no_step`, `a_group_by_over_joins_is_kept_by_key_at_ticks`; `harness.py refreshed`: "a
+   GROUP BY over tables joined on equal columns that moves at ticks is kept by key (J8 piece 2) …".
 
 ```bash
 cargo build --release
