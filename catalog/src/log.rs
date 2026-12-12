@@ -86,7 +86,7 @@ impl CommitHooks {
 }
 
 /// This build's commit hooks (none in a build without an extension that adds one).
-fn hooks() -> &'static [CommitHook] {
+pub fn hooks() -> &'static [CommitHook] {
     crate::registry::get().find::<CommitHooks>().map_or(&[], |h| &h.0)
 }
 
@@ -806,7 +806,7 @@ impl Drop for Tiering {
 
 /// The tables whose appends wait while their entries move (`Sequencer::hold`), each with how many
 /// holds name it.
-type Held = Arc<Mutex<HashMap<String, usize>>>;
+pub type Held = Arc<Mutex<HashMap<String, usize>>>;
 
 /// While kept, a flush with rows for these tables goes back to its node, which sends it again.
 pub struct Hold {
@@ -962,7 +962,7 @@ impl Sequencer {
 pub struct Kept {
     /// Producers whose progress left the catalog (a view dropped: `emit:`, `join:`, `fill:`): the lake's sequencer forgets
     /// what it remembered of them, so a view made again under the name starts over (`forget_producers`).
-    forgotten: std::sync::Mutex<Vec<String>>,
+    pub forgotten: std::sync::Mutex<Vec<String>>,
     /// Tables renamed (old, new) and their `$deleted` tables, since the sequencer's last commit: its written marks move with
     /// them (`tables_renamed`).
     renamed: std::sync::Mutex<Vec<(String, String)>>,
@@ -1013,17 +1013,17 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
 ];
 
 /// The old marks' pass (`Producers::settle`): its state, one key.
-const OLD_MARKS: &str = "g/~old";
+pub const OLD_MARKS: &str = "g/~old";
 
 /// Expiry keys and `p/` keys one commit works through, at most.
-const PER_COMMIT: usize = 10_000;
+pub const PER_COMMIT: usize = 10_000;
 
 /// The marks' upkeep (`tend`) commits once a second at most, and looks again once a minute while expiry keys exist,
 /// in case one it keyed wasn't in its last read yet (the leader's copy lags the commits in flight).
 const TEND_EVERY: u64 = 1_000;
-const RECHECK: u64 = 60_000;
+pub const RECHECK: u64 = 60_000;
 
-fn expiry_key(due: u64, producer: &str) -> String { format!("{EXPIRY}{due:020}/{producer}") }
+pub fn expiry_key(due: u64, producer: &str) -> String { format!("{EXPIRY}{due:020}/{producer}") }
 
 /// A job id for a write that names none: `auto-` and 32 hex digits, kept for the retry window (`store::kept_ms`).
 pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) }
@@ -1050,7 +1050,7 @@ pub struct Producers {
 }
 
 impl Producers {
-    async fn start(lake: &Lake, clock: fn() -> u64) -> Result<Producers> {
+    pub async fn start(lake: &Lake, clock: fn() -> u64) -> Result<Producers> {
         let pass = lake.cat.get::<Pass>(OLD_MARKS).await?.unwrap_or(Pass::Cursor("p/".into()));
         Ok(Producers { last: HashMap::new(), started: clock(), pass, clock, next_check: 0, tended: 0, unsaved: false })
     }
@@ -1103,7 +1103,7 @@ impl Producers {
     }
 
     /// How long until the upkeep has work (`due`), as far as this sequencer knows: None, none it knows of.
-    fn wait(&self, now: u64, expiries: bool) -> Option<u64> {
+    pub fn wait(&self, now: u64, expiries: bool) -> Option<u64> {
         let open = self.started + retry_ms(); // (nothing expires before)
         let at = match self.pass {
             Pass::Cursor(_) => Some(now),
@@ -1190,7 +1190,7 @@ impl Producers {
 /// carries only its own marks, where it carried other producers' expiries too, up to PER_COMMIT of them (141 reads and
 /// 267 writes in one INSERT's commit after 100,000 tables were made: step 5, piece 10g).
 /// Returns what fires once its commit is (None: nothing to write); the sequencer doesn't wait for it.
-async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<oneshot::Receiver<()>>> {
+pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<oneshot::Receiver<()>>> {
     if crate::frozen::frozen(lake) {
         producers.rest(); // (a backup takes none of its sequencer's commits: `commit`)
         return Ok(None);
@@ -1208,7 +1208,7 @@ async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<oneshot::
 /// The sequencer's commits, counted: those it wrote (`issued`), and, shared with their acks, the last whose acks went out
 /// and the barriers waiting for one (`Flush::barrier`).
 #[derive(Default)]
-struct Written {
+pub struct Written {
     issued: u64,
     acked: Arc<Mutex<Acked>>,
     /// Each table's last commit with rows or files for it, since `since` (this leader's first): what a flush whose views
@@ -1227,7 +1227,7 @@ struct Acked {
 /// Sequence a batch of flushes and write them as one catalog commit. Without waiting for it to
 /// be committed, the next batch can follow; acks go out once this one is.
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::sequencer::Held, held: &Held, written: &mut Written, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::sequencer::Held, held: &Held, written: &mut Written, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
     let start = Instant::now();
     if crate::frozen::frozen(lake) {
         // (a backup takes no rows, blocks or sequences' values: only its runs write it, ADR-070)
@@ -1518,7 +1518,7 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
 
 /// The numbers a segment takes: one, and one more for each `1 << ORD_BITS` rows of a table in it,
 /// its files' rows after its parts' (its rows' places, `ord`, run on into them).
-fn span(parts: &BTreeMap<String, Vec<(u64, u64, u64)>>, files: &BTreeMap<String, Filed>) -> u64 {
+pub fn span(parts: &BTreeMap<String, Vec<(u64, u64, u64)>>, files: &BTreeMap<String, Filed>) -> u64 {
     let rows = |t: &String| parts.get(t).map_or(0, |p| p.iter().map(|x| x.2).sum::<u64>()) + files.get(t).map_or(0, |f| f.added.iter().map(|d| d.rows).sum());
     1 + parts.keys().chain(files.keys()).map(|t| rows(t).saturating_sub(1) >> ORD_BITS).max().unwrap_or(0)
 }
@@ -1723,19 +1723,6 @@ mod tests {
         assert_eq!(decode(&piece).unwrap(), vec![batch]);
     }
 
-    #[test]
-    fn commits_call_the_hooks_the_registry_has() {
-        assert_eq!(hooks().iter().map(|h| h.name).collect::<Vec<_>>(), ["views"], "the engine adds the views' hook, and nothing else adds one yet");
-        let twice = crate::registry::BuiltIn { name: "twice", requires: &[], register: |r| {
-            let hooks = r.section_mut::<CommitHooks>();
-            hooks.add(super::hooks()[0]); // (the views', as the engine added it)
-            hooks.add(super::hooks()[0]);
-        } };
-        let built = std::panic::catch_unwind(|| crate::registry::Registry::build(&[&twice]));
-        let why = built.err().and_then(|e| e.downcast_ref::<String>().cloned()).unwrap_or_default();
-        assert!(why.contains("commit hooks section: views twice"), "{why}");
-    }
-
     /// A flush a node that doesn't lead refused (421: a leader killed and started again, back as a follower of the term
     /// another took) is refused to its writers as never run, which a client sends again (57P03), not as an answer lost.
     #[test]
@@ -1746,35 +1733,6 @@ mod tests {
         let refused = anyhow::Error::new(Refusal { why: format!("{e:#}"), lost: false }); // (as `send` gives it to each writer)
         assert_eq!((crate::codes::of(&e), crate::codes::of(&refused), unanswered(&refused)), ("57P03", "57P03", false), "{e:#}");
         assert!(led("127.0.0.1:8712", reply(200)).is_ok());
-    }
-
-    /// Two lakes in one process keep their forgets apart: a producer forgotten by one lake's view drop is not the other's.
-    #[tokio::test]
-    async fn a_forget_is_its_lakes_alone() -> Result<()> {
-        let open = || async { crate::store::Lake::open(&format!("memory://forget-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await };
-        let (a, b) = (open().await?, open().await?);
-        forget_producers(&a, ["job:x".to_string()]);
-        assert_eq!(a.log.forgotten.lock().unwrap().as_slice(), ["job:x"]);
-        assert!(b.log.forgotten.lock().unwrap().is_empty());
-        Ok(())
-    }
-
-    /// A RENAME's or a DROP's hold (`Sequencer::hold`) is answered once the flushes before it are committed, and makes no
-    /// commit of its own when nothing else is in its batch: it made one, and dbt sends two RENAMEs and a DROP a model.
-    #[tokio::test]
-    async fn a_hold_alone_writes_no_commit() -> Result<()> {
-        let lake = crate::store::Lake::open(&format!("memory://hold-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let seq = Sequencer::start(lake.clone(), None).await?;
-        seq.number().await?;
-        let (n, at) = (lake.cat.get::<u64>("n").await?, lake.cat.committed());
-        drop(seq.hold(&["t".to_string()]).await?);
-        assert_eq!((lake.cat.get::<u64>("n").await?, lake.cat.committed()), (n, at), "no commit");
-        let before = seq.enqueue(Flush { reserve: 1, ..Default::default() }).await?;
-        let mut before = std::pin::pin!(before);
-        drop(seq.hold(&["t".to_string()]).await?);
-        assert!(futures::poll!(before.as_mut()).is_ready(), "the flush before the hold is answered first");
-        assert!(lake.cat.committed() > at, "and committed");
-        Ok(())
     }
 
     #[test]
@@ -1921,238 +1879,6 @@ mod tests {
         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
-    /// The tests' clock: a commit runs at the time its test set with `at`.
-    fn clock() -> u64 { NOW.with(|n| n.get()) }
-
-    fn at(ms: u64) { NOW.with(|n| n.set(ms)); }
-
-    fn duplicate(o: &Outcome) -> bool { matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.duplicate)) }
-
-    async fn fresh() -> Result<(std::path::PathBuf, Arc<Lake>)> {
-        let dir = std::env::temp_dir().join(format!("pondra-marks-{}", uuid::Uuid::new_v4()));
-        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        Ok((dir, lake))
-    }
-
-    async fn done(lake: Arc<Lake>, dir: std::path::PathBuf) -> Result<()> {
-        lake.cat.close().await?;
-        std::fs::remove_dir_all(&dir)?;
-        Ok(())
-    }
-
-    async fn mark(lake: &Lake, producer: &str) -> Option<u64> { lake.cat.get::<u64>(&producer_key(producer)).await.expect("a read") }
-
-    async fn expiry(lake: &Lake, due: u64, producer: &str) -> Option<u64> { lake.cat.get::<u64>(&expiry_key(due, producer)).await.expect("a read") }
-
-    /// A sequencer on `lake`, started at `now` as a leader starts.
-    struct Seq {
-        lake: Arc<Lake>,
-        next: u64,
-        block: u64,
-        producers: Producers,
-        sequences: crate::sequencer::Held,
-        held: Held,
-        written: Written,
-        ms: Arc<Mutex<Vec<f64>>>,
-    }
-
-    impl Seq {
-        async fn start(lake: &Arc<Lake>, now: u64) -> Result<Seq> {
-            at(now);
-            let producers = Producers::start(lake, clock).await?;
-            Ok(Seq { lake: lake.clone(), next: 1, block: 1, producers, sequences: Default::default(), held: Default::default(), written: Default::default(), ms: Default::default() })
-        }
-
-        /// One commit at `now`: each of `marks` is a producer's batch with no rows, at its seq.
-        async fn send(&mut self, now: u64, marks: &[(&str, u64)]) -> Outcome { self.send_as(now, marks, false).await }
-
-        /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
-        async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
-            at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None }), placed: None, rules: None }).collect();
-            let (reply, answer) = oneshot::channel();
-            let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
-            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
-            answer.await.expect("its answer")
-        }
-
-        /// One commit of `f`, at the clock as it is.
-        async fn commit(&mut self, f: Flush) -> Outcome {
-            let (reply, answer) = oneshot::channel();
-            let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
-            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(f, reply)], &self.ms, slot).await.expect("a commit");
-            answer.await.expect("its answer")
-        }
-
-        /// The marks' upkeep at `now`, as the sequencer runs it between commits (`tend`), and the records it wrote.
-        async fn tend(&mut self, now: u64) -> u64 {
-            at(now);
-            let before = self.lake.node.metrics.catalog_writes.load(std::sync::atomic::Ordering::Relaxed);
-            if let Some(durable) = tend(&self.lake, &mut self.producers).await.expect("an upkeep commit") {
-                durable.await.expect("committed");
-            }
-            self.lake.node.metrics.catalog_writes.load(std::sync::atomic::Ordering::Relaxed) - before
-        }
-    }
-
-    /// A door's producer's sequence is the table's, as it was made (`mark_name`): another table, or one dropped and made
-    /// again under the name, starts it over, where its batches were taken for the old table's retries and lost (12-01 GCP
-    /// benchmark). A table made before keeps the lake's marks, by name alone (a batch sent again across an upgrade is the
-    /// duplicate it was), and the node's own producers keep their names whatever the table.
-    #[tokio::test]
-    async fn a_doors_producer_starts_over_in_a_table_made_again() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let made = |marks: Option<&str>| {
-            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-            m.marks = marks.map(String::from);
-            (table_key("t"), json(&m))
-        };
-        lake.cat.commit(vec![made(Some("one"))], &[]).await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        assert!(!duplicate(&s.send_as(1, &[("bench", 1), ("bench", 2)], true).await));
-        assert!(duplicate(&s.send_as(2, &[("bench", 2)], true).await), "a retry");
-        assert_eq!((mark(&lake, "@one/bench").await, mark(&lake, "bench").await), (Some(2), None));
-        lake.cat.commit(vec![made(Some("two"))], &[]).await?; // (dropped and made again)
-        assert!(!duplicate(&s.send_as(3, &[("bench", 1)], true).await), "the new table's first batch");
-        assert!(duplicate(&s.send_as(4, &[("bench", 1)], true).await));
-        assert_eq!(mark(&lake, "@two/bench").await, Some(1));
-        lake.cat.commit(vec![made(None)], &[]).await?; // (a table made before 12-01)
-        assert!(!duplicate(&s.send_as(5, &[("bench", 1)], true).await));
-        assert!(duplicate(&s.send_as(6, &[("bench", 1)], true).await));
-        assert_eq!(mark(&lake, "bench").await, Some(1), "the lake's, by its name");
-        lake.cat.commit(vec![made(Some("three"))], &[]).await?;
-        assert!(duplicate(&s.send(7, &[("bench", 1)]).await), "the node's own producer: its name, whatever the table");
-        done(lake, dir).await
-    }
-
-    /// Step 9 Q1: an append's derived rows (`Append::also`) are packed after every append's part, so part i is still append
-    /// i (`send` takes a retried append out by its part's index); a flush whose first append is a duplicate goes back naming
-    /// that index alone, and its derived rows leave the flush with it.
-    #[tokio::test]
-    async fn an_appends_derived_rows_follow_every_append_and_go_with_a_duplicate() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
-        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
-        let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
-        let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
-        let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
-        assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
-        let mut s = Seq::start(&lake, 0).await?;
-        assert!(matches!(s.commit(pack(&lake, &[append("a", 1)]).await?).await, Outcome::Acks(_)));
-        match s.commit(pack(&lake, &[append("a", 1), append("b", 2)]).await?).await {
-            Outcome::Retry(r) => assert_eq!(r.iter().map(|(i, a)| (*i, a.duplicate)).collect::<Vec<_>>(), [(0, true)]),
-            _ => panic!("a flush with derived rows and a duplicate goes back to be packed again"),
-        }
-        assert!(matches!(s.commit(pack(&lake, &[append("b", 2)]).await?).await, Outcome::Acks(_)), "the rest, packed again");
-        done(lake, dir).await
-    }
-
-    /// A table with a FOREIGN KEY checked on writes (`on` set), as an ALTER TABLE … ADD CONSTRAINT leaves it, whose rule is `id`.
-    fn linked(id: &str) -> TableMeta {
-        let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
-        m
-    }
-
-    /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
-    fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
-        let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
-    }
-
-    /// A part checked against rules the table has no longer is refused as stale and not committed; a node from before the
-    /// field (`None`), the leader's checked flush, and another table's part in the same flush all commit.
-    #[tokio::test]
-    async fn a_part_checked_against_other_rules_is_stale() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        lake.cat.commit(vec![(table_key("t"), json(&linked("k1")))], &[]).await?;
-        lake.cat.commit(vec![(table_key("u"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        assert!(matches!(s.commit(pack(&lake, &[one_row("t", "fresh", Some(vec!["k1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "checked against the table's rules: committed");
-        assert_eq!(mark(&lake, "fresh").await, Some(1));
-        match s.commit(pack(&lake, &[one_row("t", "old", Some(vec![])), one_row("u", "other", Some(vec![]))]).await?).await {
-            Outcome::Acks(a) => assert_eq!(a.iter().map(|a| (a.stale, a.duplicate)).collect::<Vec<_>>(), [(true, false), (false, false)]),
-            _ => panic!("a flush with a stale part is answered per part"),
-        }
-        assert_eq!(mark(&lake, "old").await, None, "the stale rows are not committed");
-        assert_eq!(mark(&lake, "other").await, Some(1), "another table's part in the same flush commits");
-        assert!(matches!(s.commit(pack(&lake, &[one_row("t", "before", None)]).await?).await, Outcome::Acks(a) if !a[0].stale), "None: a node from before the field, not checked");
-        assert_eq!(mark(&lake, "before").await, Some(1));
-        let mut f = pack(&lake, &[one_row("t", "leader", Some(vec![]))]).await?;
-        f.checked = true;
-        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a leader's checked flush is not checked again here");
-        assert_eq!(mark(&lake, "leader").await, Some(1));
-        let mut derived = one_row("t", "derived", Some(vec![]));
-        derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
-        // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so
-        // the derived rows never commit without their append, whichever step refuses them)
-        assert!(matches!(s.commit(pack(&lake, &[derived]).await?).await, Outcome::Retry(_)), "a flush with a derived part and a stale append goes back to be packed again");
-        assert_eq!(mark(&lake, "derived").await, None);
-        done(lake, dir).await
-    }
-
-    /// Audit 12-09 M3: rows made for one table (`Src::for_table`, its `TableMeta::marks`) go into no other that took its name
-    /// since (`Ack::gone`, not committed, its producer's mark stays); the table they were made for takes them, and so does
-    /// whichever table has the name when they name none (a node from before).
-    #[tokio::test]
-    async fn rows_made_for_a_table_go_into_no_other_under_its_name() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let made = |marks: &str| {
-            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-            m.marks = Some(marks.into());
-            (table_key("t"), json(&m))
-        };
-        lake.cat.commit(vec![made("one")], &[]).await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        let batch = |src: Src| {
-            let mut a = one_row("t", "task:x", None);
-            a.src = src;
-            a
-        };
-        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from) };
-        assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
-        assert_eq!(mark(&lake, "task:x").await, Some(1));
-        lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)
-        match s.commit(pack(&lake, &[batch(src(2, Some(1), Some("one")))]).await?).await {
-            Outcome::Acks(a) => assert!(a[0].gone, "made for the table renamed away: not taken into the new one"),
-            _ => panic!("a flush whose part is gone is answered per part"),
-        }
-        assert_eq!(mark(&lake, "task:x").await, Some(1), "its mark does not move");
-        assert!(matches!(s.commit(pack(&lake, &[batch(src(2, Some(1), Some("two")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for the new table: committed");
-        assert_eq!(mark(&lake, "task:x").await, Some(2));
-        assert!(matches!(s.commit(pack(&lake, &[batch(src(3, Some(2), None))]).await?).await, Outcome::Acks(a) if !a[0].gone), "no table named: whichever has the name");
-        assert_eq!(mark(&lake, "task:x").await, Some(3));
-        done(lake, dir).await
-    }
-
-    /// A part for a table GROUP BY views joined after the node packed it (it was not `looked_up` then), or for a keyed table views
-    /// kept from each change followed meanwhile (`taken_back`: an INSERT's, a loader's or a change's rows alike), is stale in an
-    /// unchecked flush and not committed; the same rows in the leader's checked flush commit.
-    #[tokio::test]
-    async fn a_part_packed_before_a_table_was_joined_is_stale() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        for (t, flag) in [("j", (|m: &mut TableMeta| m.looked_up = true) as fn(&mut TableMeta)), ("k", |m| m.taken_back = true)] {
-            let mut flagged = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-            flag(&mut flagged);
-            lake.cat.commit(vec![(table_key(t), json(&flagged))], &[]).await?;
-        }
-        let mut s = Seq::start(&lake, 0).await?;
-        for t in ["j", "k"] {
-            let early = format!("early-{t}");
-            match s.commit(pack(&lake, &[one_row(t, &early, None)]).await?).await {
-                Outcome::Acks(a) => assert_eq!(a.iter().map(|a| a.stale).collect::<Vec<_>>(), [true], "{t}"),
-                _ => panic!("a flush with a stale part is answered per part"),
-            }
-            assert_eq!(mark(&lake, &early).await, None, "{t}: the rows packed before the flag are not committed");
-            let mut f = pack(&lake, &[one_row(t, &early, None)]).await?;
-            f.checked = true;
-            assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "{t}: the leader's checked flush commits");
-            assert_eq!(mark(&lake, &early).await, Some(1));
-        }
-        done(lake, dir).await
-    }
-
     /// `kept_ms` by kind and by job: the named window for a job a client named (its name not starting `auto-`), the retry
     /// window for an id that starts `auto-` (a client's own, whatever follows it) and for a transaction or a COPY, nothing
     /// for the rest.
@@ -2205,253 +1931,4 @@ mod tests {
         assert_eq!(until(u64::MAX / 2, 0), 24 * 60 * 60 * 1000, "a day at most");
     }
 
-    /// A mark goes at its window's end (its commit plus `kept_ms`), and only then: its key is what says when.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_mark_goes_once_its_window_is_up() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        assert!(!duplicate(&s.send(0, &[("sql:auto-py-a-1", 1)]).await));
-        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-a-1").await, Some(1), "its expiry key, due its window from its commit");
-        s.tend(retry_ms() - 1).await;
-        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, Some(1), "not due yet");
-        s.send(retry_ms(), &[("kafka:k", 2)]).await;
-        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, Some(1), "due, but a commit takes only its own marks");
-        s.tend(retry_ms()).await;
-        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, None, "due: gone, in the upkeep's commit");
-        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-a-1").await, None, "and its key with it");
-        assert!(!duplicate(&s.send(retry_ms() + 1, &[("sql:auto-py-a-1", 1)]).await), "past its window a resend is taken as new");
-        done(lake, dir).await
-    }
-
-    /// A producer committed again keeps its mark until its last commit's window: the earlier key goes at its
-    /// own time, and only the later one takes the mark.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_producer_committed_again_keeps_its_mark_to_the_last_window() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.send(0, &[("sql:auto-py-b-1", 1)]).await;
-        s.send(100_000, &[("sql:auto-py-b-1", 2)]).await;
-        s.tend(retry_ms() + 5_000).await;
-        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-b-1").await, None, "the first key went");
-        assert_eq!(mark(&lake, "sql:auto-py-b-1").await, Some(2), "the mark stays");
-        s.tend(100_000 + retry_ms() - 1).await;
-        assert_eq!(mark(&lake, "sql:auto-py-b-1").await, Some(2), "its last window is not up");
-        s.tend(100_000 + retry_ms()).await;
-        assert_eq!(mark(&lake, "sql:auto-py-b-1").await, None, "its last window is up");
-        done(lake, dir).await
-    }
-
-    /// A commit writes its own marks' records only, however many others are due: those go in the upkeep's commit of its
-    /// own (`tend`), which a user's statement doesn't wait on.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_commit_writes_only_its_own_marks_while_others_are_due() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.tend(0).await; // (the old marks' pass: none here)
-        for i in 0..200 {
-            let producer = format!("sql:auto-py-{i}");
-            s.send(i, &[(producer.as_str(), 1)]).await;
-        }
-        let writes = || lake.node.metrics.catalog_writes.load(std::sync::atomic::Ordering::Relaxed);
-        let before = writes();
-        s.send(retry_ms() + 200, &[("sql:auto-py-x", 1)]).await;
-        let one = writes() - before;
-        assert!(one < 10, "a commit wrote {one} records with 200 marks due");
-        assert_eq!(mark(&lake, "sql:auto-py-0").await, Some(1), "due, and still there");
-        let tended = s.tend(retry_ms() + 200).await;
-        assert!(tended >= 400, "the upkeep took the 200 marks and their keys: {tended} records");
-        assert_eq!((mark(&lake, "sql:auto-py-0").await, mark(&lake, "sql:auto-py-199").await), (None, None));
-        assert_eq!(mark(&lake, "sql:auto-py-x").await, Some(1), "not due yet");
-        done(lake, dir).await
-    }
-
-    /// Inside its window a resend of a committed batch is a duplicate: the mark is still there to say so.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_resend_inside_the_window_is_a_duplicate() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.send(0, &[("sql:auto-py-c-1", 1)]).await;
-        assert!(duplicate(&s.send(retry_ms() / 2, &[("sql:auto-py-c-1", 1)]).await));
-        done(lake, dir).await
-    }
-
-    /// A write whose answer is lost is resent by a client that set `retry_secs` to 300 three minutes on, and it is
-    /// applied once: its id says its last resend time (S, its first send at 1 s plus 300 s), so its mark is kept to S
-    /// plus the window. Past that, a resend is taken as new (no client sends it then). An older client's id, with no
-    /// deadline, keeps the short window only, so the same resend finds no mark.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_resend_three_minutes_on_is_applied_once_with_the_clients_deadline() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        let job = "sql:auto-until301-py-abc-1";
-        assert!(!duplicate(&s.send(1_000, &[(job, 1)]).await), "the first attempt commits; its answer is lost");
-        assert!(duplicate(&s.send(180_000, &[(job, 1)]).await), "resent at 3 minutes: a duplicate, applied once");
-        assert_eq!(mark(&lake, job).await, Some(1), "still kept: the deadline is 301 s");
-        assert!(duplicate(&s.send(301_000 + retry_ms() - 1, &[(job, 1)]).await), "inside the window after the deadline");
-        s.tend(301_000 + retry_ms()).await; // (the upkeep at the mark's due time settles it: then it is gone)
-        assert!(!duplicate(&s.send(301_000 + retry_ms() + 1_000, &[(job, 1)]).await), "past it, no client sends it: taken as new");
-        let older = "sql:auto-py-old-1";
-        assert!(!duplicate(&s.send(400_000, &[(older, 1)]).await));
-        s.tend(400_000 + retry_ms()).await;
-        assert!(!duplicate(&s.send(580_000, &[(older, 1)]).await), "an id with no deadline keeps the short window only");
-        done(lake, dir).await
-    }
-
-    /// A mark whose `kept_ms` is 0 (a Kafka producer, say) is kept for good, as every mark was.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_mark_kept_for_good_stays() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.send(0, &[("kafka:k", 1)]).await;
-        s.send(10_000_000, &[("kafka:z", 1)]).await;
-        s.tend(10_000_000).await;
-        assert_eq!(mark(&lake, "kafka:k").await, Some(1));
-        assert_eq!(expiry(&lake, 0, "kafka:k").await, None, "no expiry key");
-        assert!(duplicate(&s.send(10_000_001, &[("kafka:k", 1)]).await), "still a duplicate, long after");
-        done(lake, dir).await
-    }
-
-    /// A new sequencer expires nothing in its first retry window, though a key an earlier leader wrote is due.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn nothing_expires_in_a_new_sequencers_first_window() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        lake.cat.commit(vec![(producer_key("sql:auto-py-old"), json(&1u64)), (expiry_key(100_000, "sql:auto-py-old"), json(&1u64))], &[]).await?;
-        let mut s = Seq::start(&lake, 50_000).await?;
-        s.tend(100_500).await;
-        assert_eq!(mark(&lake, "sql:auto-py-old").await, Some(1), "due, but inside this sequencer's first window");
-        s.tend(50_000 + retry_ms() - 1).await;
-        assert_eq!(mark(&lake, "sql:auto-py-old").await, Some(1), "still inside it");
-        s.tend(50_000 + retry_ms()).await;
-        assert_eq!(mark(&lake, "sql:auto-py-old").await, None, "past it, the due mark goes");
-        done(lake, dir).await
-    }
-
-    /// A lake nobody writes to gets no commit of its sequencer's: the old marks' pass that found nothing leaves its state
-    /// to the first commit (a backup's first run takes a place that holds only a new lake's keys, `backup::own`).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lake_nobody_writes_to_gets_no_upkeep_commit() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        assert_eq!(s.tend(0).await, 0, "the pass found nothing");
-        assert_eq!(s.tend(retry_ms() + 1).await, 0, "nor is anything due");
-        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, None, "nothing written");
-        s.send(retry_ms() + 2, &[("sql:auto-py-a-1", 1)]).await;
-        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")), "the first commit carries the pass's state");
-        let mut again = Seq::start(&lake, retry_ms() + 3).await?; // (a new leader: the pass is done)
-        assert_eq!(again.tend(retry_ms() + 3).await, 0, "the mark isn't keyed a second time");
-        done(lake, dir).await
-    }
-
-    /// A backup's lake (`frozen`) takes no commit of its sequencer's, so its upkeep writes nothing, its marks due or not,
-    /// and isn't due again for a minute: no write refused over and over, no loop.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_backups_upkeep_writes_nothing() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.tend(0).await;
-        s.send(1, &[("sql:auto-py-a-1", 1)]).await;
-        lake.cat.frozen.store(true, std::sync::atomic::Ordering::Relaxed);
-        let now = retry_ms() + 10;
-        assert_eq!(s.tend(now).await, 0, "nothing written");
-        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, Some(1), "the due mark stays");
-        assert!(s.producers.wait(now, true).is_some_and(|ms| ms >= RECHECK), "a look again in a minute: {:?}", s.producers.wait(now, true));
-        done(lake, dir).await
-    }
-
-    /// The old marks' pass: marks written before this code get expiry keys in the first upkeep commit that runs it,
-    /// once, and then it is done for good.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_old_marks_pass_keys_each_mark_once() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        lake.cat.commit(vec![(producer_key("sql:auto-py-a-1"), json(&1u64)), (producer_key("sql:nightly"), json(&3u64)), (producer_key("kafka:k"), json(&1u64))], &[]).await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.tend(0).await;
-        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-a-1").await, Some(1), "a retry-window mark, due its window from the pass");
-        assert_eq!(expiry(&lake, crate::store::retention_ms(), "sql:nightly").await, Some(3), "a named job's mark, due the named window");
-        assert_eq!(expiry(&lake, retry_ms(), "kafka:k").await, None, "kept for good: no key");
-        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")), "the pass is finished");
-        assert_eq!(s.tend(1).await, 0, "a finished pass writes nothing more");
-        assert_eq!(lake.cat.tallies().map(|t| t.1), Some(2));
-        s.tend(retry_ms()).await;
-        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, None, "its key is due: the mark goes");
-        assert_eq!(mark(&lake, "sql:nightly").await, Some(3), "a named job's mark stays for its window");
-        done(lake, dir).await
-    }
-
-    /// The gauges (`Catalog::tallies`) are the scan's counts after commits, expiries and a restart: the overlay counts its keys
-    /// as they change, so a scrape reads two numbers and no range is scanned under the lock.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_gauges_are_the_scans_counts_after_commits_and_expiries() -> Result<()> {
-        // (marks: `p/` keys, expiries: `g/` keys before the old marks' marker, counted as a scan counts them)
-        async fn scanned(lake: &Lake) -> Result<Option<(usize, usize)>> {
-            let marks = lake.cat.scan_first("p/", "p0", usize::MAX).await?.len();
-            let expiries = lake.cat.scan_first(EXPIRY, "g/~", usize::MAX).await?.len();
-            Ok(Some((marks, expiries)))
-        }
-        let (dir, lake) = fresh().await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.tend(0).await; // (the old marks' pass, as a sequencer's start runs it: none yet)
-        s.send(0, &[("sql:auto-py-a-1", 1), ("kafka:k", 1)]).await;
-        s.send(10, &[("sql:auto-py-b-1", 1)]).await;
-        s.send(20, &[("sql:auto-py-a-1", 2)]).await; // (a's next mark: its first expiry stays until it is due)
-        lake.cat.commit(vec![(producer_key("emit:v"), json(&1u64))], &[]).await?; // (a view's progress: a `p/` key too)
-        assert_eq!(lake.cat.tallies(), Some((4, 3)), "four marks, three expiries");
-        assert_eq!(lake.cat.tallies(), scanned(&lake).await?);
-        s.tend(120_010).await; // (due: a's first expiry, whose seq is gone, and b's, which goes with b's mark)
-        assert_eq!(lake.cat.tallies(), Some((3, 1)));
-        assert_eq!(lake.cat.tallies(), scanned(&lake).await?);
-        s.tend(200_000).await; // (a's last expiry is due: its mark goes)
-        assert_eq!(lake.cat.tallies(), Some((2, 0)));
-        assert_eq!(lake.cat.tallies(), scanned(&lake).await?);
-        drop(s);
-        lake.cat.close().await?;
-        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?; // (a restart as the leader counts what the catalog holds)
-        assert_eq!(lake.cat.tallies(), scanned(&lake).await?, "after a restart");
-        done(lake, dir).await
-    }
-
-    /// The pass takes `PER_COMMIT` keys an upkeep commit, its cursor in the marker, and a new leader resumes from it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_old_marks_pass_takes_ten_thousand_a_commit_and_resumes() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        lake.cat.commit((0..=PER_COMMIT).map(|i| (producer_key(&format!("sql:auto-py-py-{i:05}")), json(&1u64))).collect(), &[]).await?;
-        let mut s = Seq::start(&lake, 0).await?;
-        s.tend(0).await;
-        assert_eq!(lake.cat.tallies().map(|t| t.1), Some(PER_COMMIT), "the first 10 000 keyed by one upkeep commit");
-        assert_ne!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")), "not finished yet");
-        let mut s = Seq::start(&lake, 1).await?; // (a new leader: the cursor is in the catalog)
-        s.tend(1).await;
-        assert_eq!(lake.cat.tallies().map(|t| t.1), Some(PER_COMMIT + 1), "the rest keyed, each once");
-        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")));
-        done(lake, dir).await
-    }
-
-    /// A leader's start counts the rows still to tier (`lake.backlog`, which backpressure waits on): each table's rows in
-    /// the log after its own mark, read from its entry's mark alone. A table with no entry (dropped) counts none.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_leaders_start_counts_each_tables_rows_after_its_mark() -> Result<()> {
-        let (dir, lake) = fresh().await?;
-        let entry = |tiered: u64| {
-            let mut m = TableMeta::default();
-            m.tiered = tiered;
-            json(&m)
-        };
-        let seg = |parts: &[(&str, u64)]| json(&Segment { path: "x".into(), parts: parts.iter().map(|(t, rows)| (t.to_string(), vec![(0, 1, *rows)])).collect(), ts_ms: 1, ..Default::default() });
-        let puts = vec![
-            (table_key("a"), entry(2)), // (its files hold the log to segment 2)
-            (table_key("b"), entry(0)),
-            (seg_key(1), seg(&[("a", 10)])),
-            (seg_key(2), seg(&[("a", 5), ("b", 7), ("gone", 100)])),
-            (seg_key(3), seg(&[("b", 3)])),
-            (seg_key(4), seg(&[("a", 2)])),
-            ("n".to_string(), json(&5u64)),
-        ];
-        lake.cat.commit(puts, &[]).await?;
-        let marks: Vec<u64> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(_, m)| m.tiered).collect();
-        assert_eq!(marks, [2, 0], "the entries' marks, parsed whole");
-        let leads = Sequencer::start(lake.clone(), None).await?;
-        assert_eq!(lake.backlog.load(Ordering::Relaxed), 2 + 7 + 3, "a's after segment 2, all of b's, none of the dropped table's");
-        drop(leads);
-        done(lake, dir).await
-    }
 }

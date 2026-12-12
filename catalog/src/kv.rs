@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod slate;
+pub mod slate;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod page;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod snapshot;
+pub mod snapshot;
 
 pub mod remote;
 
@@ -133,7 +133,7 @@ pub struct Error {
 }
 
 impl Error {
-    pub(crate) fn new(closed: bool, source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+    pub fn new(closed: bool, source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Error { closed, fenced: false, source: source.into() }
     }
 
