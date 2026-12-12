@@ -957,7 +957,7 @@ mod tests {
         crate::auth::as_node(async {
             let (app, _marks) = lake_app().await;
             let seq = app.seq.as_ref().unwrap();
-            let req = || Request::Ddl(Ddl::CreateSchema { name: "s".into(), if_not_exists: true }, Some("j2#ddl0".into()));
+            let req = || Request::Ddl(Ddl::CreateSchema { name: "s".into(), if_not_exists: true, defaults: Default::default() }, Some("j2#ddl0".into()));
             let first = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
             assert!(first.get("unchanged").is_none() && first.get("duplicate").is_none(), "the first makes it: {first}");
             let second = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
