@@ -2487,8 +2487,9 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             ctx.register_catalog(ns.clone(), catalog);
         }
     }
-    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty() || crate::lineage::mentioned(&text) || crate::usage::mentioned(&text) || crate::table_metrics::mentioned(&text) || crate::anomalies::mentioned(&text); // (a system table: its rows are the node's, not the tables' entries)
+    let system_read = crate::runs::mentioned(&text) || !crate::lists::mentioned(&text).is_empty() || crate::lineage::mentioned(&text) || crate::usage::mentioned(&text) || crate::table_metrics::mentioned(&text) || crate::anomalies::mentioned(&text) || crate::health::mentioned(&text); // (a system table: its rows are the node's, not the tables' entries)
     if system_read && default.schema("pondra").is_none() {
+        let text = crate::health::widened(&text); // (`pondra.health` reads the tables that hold its facts: each is there as if named)
         // (`pondra.runs`, `pondra.routines`, `pondra.tasks`, the lists; a lake's own schema called pondra is one made before 0.80, which wins as it did: 0.80 refuses a new one, 42939)
         use datafusion::catalog::SchemaProvider;
         let system = Arc::new(MemorySchemaProvider::new());
@@ -2570,7 +2571,11 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
         if crate::vars::mentioned(&text) {
             system.register_table("variables".into(), crate::vars::table()?)?; // (the session's or the run's: `vars.rs`)
         }
-        default.register_schema("pondra", system)?;
+        default.register_schema("pondra", system.clone())?;
+        if crate::health::mentioned(&text) {
+            // (a view over the tables just registered: planned once they are there)
+            system.register_table("health".into(), Box::pin(crate::health::table(&ctx, &crate::naming::lake_name(lake))).await?)?;
+        }
     }
     if let Ok(sent) = SENT.try_with(|t| t.clone()) {
         for (name, batches) in sent.iter() {

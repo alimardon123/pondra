@@ -193,6 +193,7 @@ read_by engine
 table_metrics engine
 monitors engine
 anomalies engine
+health engine
 seasonal engine
 lifted engine
 type_names base
