@@ -356,7 +356,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             puts.push(put(&name, &s));
             lake.cat.commit(puts, &[]).await?;
             if publish {
-                crate::delta::publish_all(lake).await?; // (there for the recipient at once)
+                crate::outside::publish_all(lake).await?; // (there for the recipient at once)
             }
             j!({"share": name, "table": format!("{schema}.{as_table}"), "of": t})
         }

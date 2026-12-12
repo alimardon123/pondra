@@ -18,7 +18,9 @@ pub static KAFKA: crate::registry::BuiltIn = crate::registry::BuiltIn {
     requires: &[],
     register: |r| {
         r.section_mut::<crate::connections::ConnectionTypes>().add(&TOPICS);
+        r.section_mut::<crate::ext::Sources>().add(&SOURCE); // (a topic read as a table, and COPY … TO one)
         r.section_mut::<crate::records::Prefixes>().add(crate::feeds::PREFIXES);
+        r.section_mut::<crate::views::Feeders>().set(&crate::feeds::FEEDER); // (CREATE MATERIALIZED VIEW over a topic)
         r.section_mut::<crate::objects::KeptViews>().0.push(&crate::feeds::KEPT); // (a view a topic feeds is a materialized view)
         #[cfg(feature = "doors")] // (the lake's own Kafka door: its consumer groups read the log, `pins`)
         r.section_mut::<crate::pins::Pins>().add(crate::kafka::readers());
@@ -30,6 +32,14 @@ pub static KAFKA: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "doors")]
         r.section_mut::<crate::lake_state::Registered>().add::<crate::kafka::Fetched>();
     },
+};
+
+const SOURCE: crate::ext::Source = crate::ext::Source {
+    format: "kafka",
+    resolve: |lake, spec, scope| Box::pin(resolve(lake, &spec.urls[0], scope)),
+    read: Some(|lake, ctx, files, schema, scope| Box::pin(read(lake, ctx, files, schema, scope))),
+    accept: None,
+    copy_to: Some(("kafka://", |lake, df, to, options, scope| Box::pin(copy_to(lake, df, to, options, scope)))),
 };
 
 const TOPICS: crate::connections::ConnectionType = {

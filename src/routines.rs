@@ -26,9 +26,11 @@ use crate::app::App;
 use crate::answer::Answer;
 use crate::store::{json, Lake};
 use crate::write::Stmt;
-use crate::text::{ident, object};
+use crate::text::{ident, is_json_type, object};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use serde::Deserialize;
@@ -336,6 +338,33 @@ fn spelled(mut r: Routine) -> Result<Routine> {
     Ok(r)
 }
 
+/// A SQL type as DataFusion reads it (`VARCHAR` → Utf8, `DOUBLE` → Float64, `INT[]` → a list),
+/// strings as plain Utf8; `VARIANT` and `JSON` are JSON text, and so are the types the lake holds as
+/// checked text (`types::declared`: `UUID`, `JSON`, `JSONB`, `VARCHAR(n)`, whose length a parameter or
+/// a result ignores, as Postgres does). Worked out once per type.
+pub async fn arrow_of(sql_type: &str) -> Result<DataType> {
+    static SEEN: LazyLock<Mutex<HashMap<String, DataType>>> = LazyLock::new(Default::default);
+    if let Some(t) = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sql_type) {
+        return Ok(t.clone());
+    }
+    let t = match is_json_type(Some(sql_type)) || crate::types::declared(sql_type)?.is_some() {
+        true => DataType::Utf8,
+        false => {
+            let df = SessionContext::new().sql(&format!("SELECT CAST(NULL AS {sql_type}) AS v")).await?;
+            plain(df.schema().field(0).data_type())
+        }
+    };
+    SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sql_type.to_string(), t.clone());
+    Ok(t)
+}
+
+fn plain(t: &DataType) -> DataType {
+    match t {
+        DataType::List(f) | DataType::LargeList(f) => DataType::List(Arc::new(Field::new("item", plain(f.data_type()), true))),
+        t => crate::answer::stored(t),
+    }
+}
+
 /// A body that reads, parameters named once, and a function that hides none of SQL's own.
 async fn check(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
     for (i, p) in r.params.iter().enumerate() {
@@ -345,11 +374,11 @@ async fn check(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
     let state = lake.session().state();
     let types = r.params.iter().filter_map(|p| p.ty.as_deref()).chain(r.returns.as_deref().filter(|t| !t.starts_with("TABLE"))).filter(|t| !crate::text::loose(Some(t)) || crate::text::is_json_type(Some(t)));
     for t in types {
-        crate::pyfn::arrow_of(t).await.with_context(|| format!("{name}: the type {t}"))?;
+        arrow_of(t).await.with_context(|| format!("{name}: the type {t}"))?;
     }
     if let Some(t) = r.returns.as_deref().filter(|t| t.starts_with("TABLE")) {
         for (_, t) in columns_of(t)? {
-            crate::pyfn::arrow_of(&t).await.with_context(|| format!("{name}: the type {t}"))?;
+            arrow_of(&t).await.with_context(|| format!("{name}: the type {t}"))?;
         }
     }
     match r.kind {
@@ -392,10 +421,12 @@ async fn check(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
         }
         Kind::Procedure => {}
     }
-    if r.python() && r.with.packages.is_empty() && crate::python::found().await {
-        // (compiled by a worker now, so a mistake is found when it's made, with its line; one
-        // with packages when it is first used: they are installed then, not under the DDL lock)
-        crate::python::ask(lake, &r.with.packages, crate::python::Use::Procedure { nested: true }, j!({"op": "check", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r)}), vec![], Some(std::time::Duration::from_secs(600)), &mut |_| {}).await.with_context(|| name.to_string())?;
+    if let Some(p) = Pythons::get().filter(|_| r.python() && r.with.packages.is_empty()) {
+        if (p.found)().await {
+            // (compiled by a worker now, so a mistake is found when it's made, with its line; one
+            // with packages when it is first used: they are installed then, not under the DDL lock)
+            (p.ask)(lake, &r.with.packages, true, j!({"op": "check", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r)}), vec![], Some(std::time::Duration::from_secs(600)), &mut |_| {}).await.with_context(|| name.to_string())?;
+        }
     }
     Ok(())
 }
@@ -1821,12 +1852,69 @@ pub async fn with_notices<F: std::future::Future>(f: F) -> (F::Output, Vec<crate
     (out, ear.take())
 }
 
+tokio::task_local! {
+    /// Set in what a Python procedure, a session's cell or a file's run calls while it holds one of
+    /// the node's slots for them (its calls back come with its lent token: `statement::sql`): those
+    /// take none, since they would wait for their caller's. Anything else takes one, however deep
+    /// it is called (a SQL procedure calling a Python one took none, so there was no limit).
+    static HELD: ();
+}
+
+/// Does the work under way run for one that holds a procedure's slot?
+pub fn holding() -> bool { HELD.try_with(|_| ()).is_ok() }
+
+/// `f`, run for one that holds a procedure's slot if `yes`.
+pub async fn holder<F: std::future::Future>(yes: bool, f: F) -> F::Output {
+    match yes {
+        true => HELD.scope((), f).await,
+        false => f.await,
+    }
+}
+
+/// Python, as its extension adds it (`pyfn::PYTHON`): what the engine asks of this node's workers (`python.rs`). A build
+/// without it refuses a Python routine by name (`python_for`).
+pub struct Python {
+    /// Does this node run Python, and was one found (`python::found`)?
+    pub found: fn() -> futures::future::BoxFuture<'static, bool>,
+    /// Ready to run `what`, or why not (`python::ready`: no `--python`).
+    pub ready: fn(&str) -> Result<()>,
+    /// A procedure's request on a worker of its packages, `nested` when its caller holds a slot (`python::ask`).
+    #[allow(clippy::type_complexity)]
+    pub ask: for<'a> fn(&'a Lake, &'a str, bool, Value, Vec<Vec<u8>>, Option<std::time::Duration>, &'a mut (dyn FnMut(String) + Send + 'a)) -> futures::future::BoxFuture<'a, Result<(Value, Vec<Vec<u8>>)>>,
+    /// A request on a session's own worker (`python::ask_session`).
+    #[allow(clippy::type_complexity)]
+    pub ask_session: for<'a> fn(&'a Lake, &'a str, Value, Vec<Vec<u8>>, Option<std::time::Duration>, &'a mut (dyn FnMut(String) + Send + 'a)) -> futures::future::BoxFuture<'a, Result<(Value, Vec<Vec<u8>>)>>,
+}
+
+/// The registry's Python: one, or none.
+#[derive(Default)]
+pub struct Pythons(Option<&'static Python>);
+
+impl crate::registry::Section for Pythons {
+    const NAME: &'static str = "Python";
+}
+
+impl Pythons {
+    pub fn set(&mut self, p: &'static Python) { self.0 = Some(p) }
+
+    /// This build's Python, if it has one.
+    pub fn get() -> Option<&'static Python> { crate::registry::get().find::<Pythons>().and_then(|p| p.0) }
+}
+
+/// Python, ready to run `what` (as its refusal names it: `the Python procedure p`), or why not: this build leaves Python
+/// out, or this node was started without `--python`.
+pub fn python_for(what: &str) -> Result<&'static Python> {
+    let p = Pythons::get().ok_or_else(|| crate::codes::coded("0A000", format!("{what} needs Python, which this build leaves out: the full build has it")))?;
+    (p.ready)(what)?;
+    Ok(p)
+}
+
 /// A Python procedure, on a worker of this node's (`python.rs`): handed its body, the arguments
 /// (Arrow) and a connection back here with the caller's rights. Its notices come as it prints;
 /// then the answer: rows, a frame's SQL (run here), or nothing. Secrets it read are blanked out of
 /// what it says (notices, errors).
 async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who, job: Option<String>, heard: &mut Vec<String>) -> Result<Answer> {
-    crate::python::ready(&match name {
+    let py = python_for(&match name {
         "do" => "DO LANGUAGE python (a console's Python cell)".to_string(),
         _ => format!("the Python procedure {name}"),
     })?;
@@ -1835,7 +1923,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
     let json: Vec<bool> = r.params.iter().map(|p| crate::text::is_json_type(p.ty.as_deref())).collect();
     let head = j!({"op": "call", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r), "json": json, "url": url, "token": lease.0, "depth": who.depth, "job": job});
     let limit = r.with.timeout.and_then(|s| std::time::Duration::try_from_secs_f64(s).ok());
-    let kind = crate::python::Use::Procedure { nested: crate::python::holding() }; // (called by a procedure that holds a slot: it takes none)
+    let nested = holding(); // (called by a procedure that holds a slot: it takes none)
     let mut notice = |n: String| {
         let n = lease.redact(&n);
         self::heard(crate::answer::Notice::printed(n.clone()));
@@ -1851,9 +1939,9 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
             let mut head = head;
             head["op"] = j!("cell");
             head["session"] = j!(session);
-            crate::python::ask_session(&app.lake, &session, head, parts, limit, &mut notice).await
+            (py.ask_session)(&app.lake, &session, head, parts, limit, &mut notice).await
         }
-        _ => crate::python::ask(&app.lake, &r.with.packages, kind, head, parts, limit, &mut notice).await,
+        _ => (py.ask)(&app.lake, &r.with.packages, nested, head, parts, limit, &mut notice).await,
     };
     let (answer, parts) = asked.map_err(|e| {
         let said = format!("{whose}{}", lease.redact(&format!("{e:#}")));

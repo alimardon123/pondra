@@ -507,8 +507,11 @@ says why; Postgres sends a WARNING before the rows; an Arrow or Flight SQL strea
 `pondra.cut`; MCP's answer has the notice. Only rows sent back are cut: an `INSERT … SELECT`, a
 `CREATE TABLE … AS` and a refresh run whole. A write's own answer is rows sent back, so its
 `RETURNING` rows and a writing `WITH`'s answer are cut as a query's are, while the write itself runs
-whole (Postgres's tag counts the rows sent, as for any rows; the WARNING says they were cut). A script under such a role sees a short answer, so it
-reads the header.
+whole (Postgres's tag counts the rows sent, as for any rows; the WARNING says they were cut). A script
+under such a role sees a short answer, so it reads the header. A stream of a table's rows has no end to
+cut at, so a member under `MAX_ROWS` is refused one (`42501`) at every door: `/watch`, MCP's `changes`,
+a Kafka fetch, a Flight follow and the Iceberg catalog's files. It queries the table instead, with a
+`LIMIT`. A key's one row (`/lookup`) is never cut, so it is served.
 
 ```python
 admin.sql("ALTER ROLE agent READ WRITE MAX_ROWS 3")

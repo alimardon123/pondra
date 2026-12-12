@@ -5,7 +5,7 @@
 //! In the core, so a page reads with it too.
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::pruning::PruningStatistics;
 use datafusion::common::{Column, ScalarValue};
@@ -445,6 +445,53 @@ pub fn may_match(stats: &dyn PruningStatistics, filters: &[Expr], schema: &Schem
     };
     pruned().unwrap_or(all)
 }
+
+/// A column's least and greatest value in each batch (of a file's hot columns, or of a log tail; null: none known), and
+/// each batch's nulls and rows, as Parquet's statistics give them for a row group.
+pub(crate) type Bounds = Arc<[ArrayRef; 4]>;
+
+/// Each batch's least and greatest value, for a column whose order can rule a batch out: not
+/// floats (a NaN sorts apart, invariant 65) or strings (rarely in order, and costly to keep).
+pub(crate) fn bounds(arrays: &[ArrayRef]) -> Option<Bounds> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::compute::{max, min};
+    use datafusion::arrow::datatypes::*;
+    fn ends<T: ArrowPrimitiveType>(a: &ArrayRef) -> Option<(ScalarValue, ScalarValue)>
+    where
+        T::Native: datafusion::arrow::datatypes::ArrowNativeTypeOp,
+    {
+        let p = a.as_primitive::<T>();
+        Some((ScalarValue::new_primitive::<T>(min(p), a.data_type()).ok()?, ScalarValue::new_primitive::<T>(max(p), a.data_type()).ok()?))
+    }
+    let one = |a: &ArrayRef| match a.data_type() {
+        DataType::Int8 => ends::<Int8Type>(a),
+        DataType::Int16 => ends::<Int16Type>(a),
+        DataType::Int32 => ends::<Int32Type>(a),
+        DataType::Int64 => ends::<Int64Type>(a),
+        DataType::UInt8 => ends::<UInt8Type>(a),
+        DataType::UInt16 => ends::<UInt16Type>(a),
+        DataType::UInt32 => ends::<UInt32Type>(a),
+        DataType::UInt64 => ends::<UInt64Type>(a),
+        DataType::Date32 => ends::<Date32Type>(a),
+        DataType::Date64 => ends::<Date64Type>(a),
+        DataType::Timestamp(TimeUnit::Second, _) => ends::<TimestampSecondType>(a),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => ends::<TimestampMillisecondType>(a),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => ends::<TimestampMicrosecondType>(a),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => ends::<TimestampNanosecondType>(a),
+        DataType::Time32(TimeUnit::Second) => ends::<Time32SecondType>(a),
+        DataType::Time32(TimeUnit::Millisecond) => ends::<Time32MillisecondType>(a),
+        DataType::Time64(TimeUnit::Microsecond) => ends::<Time64MicrosecondType>(a),
+        DataType::Time64(TimeUnit::Nanosecond) => ends::<Time64NanosecondType>(a),
+        DataType::Decimal128(..) => ends::<Decimal128Type>(a),
+        _ => None,
+    };
+    let (lo, hi): (Vec<_>, Vec<_>) = arrays.iter().map(one).collect::<Option<Vec<_>>>()?.into_iter().unzip();
+    let count = |n: fn(&ArrayRef) -> usize| Arc::new(datafusion::arrow::array::UInt64Array::from_iter_values(arrays.iter().map(|a| n(a) as u64))) as ArrayRef;
+    Some(Arc::new([ScalarValue::iter_to_array(lo).ok()?, ScalarValue::iter_to_array(hi).ok()?, count(|a| a.null_count()), count(|a| a.len())]))
+}
+
+/// Whether `bounds` works out a column of type `t` (numbers but floats, dates, times, decimals).
+pub(crate) fn has_bounds(t: &DataType) -> bool { bounds(&[datafusion::arrow::array::new_null_array(t, 0)]).is_some() }
 
 /// What a scan knows of each of its files before opening it: its columns' ranges (`statistics`) and its partition
 /// values. DataFusion's own check of a file reads only exact ranges, and these are bounds (a log's, which a deletion
