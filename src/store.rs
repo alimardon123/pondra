@@ -1065,6 +1065,12 @@ impl TableMeta {
     /// files or follows its log asks this first, and refuses or goes to the format's entry (`table_formats`).
     pub fn kept_by(&self) -> Option<&str> { self.ext.as_ref().map(|s| s.format.as_str()) }
 
+    /// Why a table `kept_by` another format isn't read, written or followed as Pondra's own: `what` says what isn't done.
+    /// One place for the words (0A000), every refusal of such a table.
+    pub fn kept_elsewhere(table: &str, format: &str, what: &str) -> anyhow::Error {
+        crate::codes::coded("0A000", format!("{table}'s versions are kept by {format} (CREATE TABLE … USING {format}): {what}"))
+    }
+
     /// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks this table has: the ones that fail a write by
     /// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
     /// the ones that keep or leave out a row by condition and what they do.
