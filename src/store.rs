@@ -21,6 +21,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::kv::{self, Kv, Written};
 use crate::lifecycle::Life;
 use crate::node_state::NodeState;
+use crate::records::Of;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
@@ -1723,7 +1724,10 @@ fn is_zero_spec(n: &u32) -> bool { *n == 0 }
 
 fn is_zero_c(n: &u64) -> bool { *n == 0 }
 
-pub fn table_key(t: &str) -> String { format!("t/{t}") }
+/// A table's entry (`TableMeta`). A table's entry read on a query's path stays `cat.meta(…)` (the parsed cache, `Catalog::meta`);
+/// `TABLES.get` parses each time.
+pub const TABLES: Of<TableMeta> = Of::new("t/");
+pub fn table_key(t: &str) -> String { TABLES.key(t) }
 
 /// The folder table `t`'s files are in, under `data/` (its name, unless it was renamed).
 pub async fn folder_of(lake: &Lake, t: &str) -> Result<String> {

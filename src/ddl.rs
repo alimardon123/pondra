@@ -15,6 +15,7 @@
 //! `ATTACH 'dir' AS name` (kept in the catalog, so every node attaches it) and `DETACH name`.
 use crate::outside::Copies;
 use crate::store::{json, table_key, Lake, TableMeta};
+use crate::records::Of;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
@@ -43,8 +44,9 @@ pub fn no_schema(s: &str) -> String {
         false => format!("no schema {s} (CREATE SCHEMA {s})"),
     }
 }
-/// A stored view (`CREATE VIEW`): a query with a name, run where it is used.
-pub fn query_key(v: &str) -> String { format!("q/{v}") }
+/// A stored view (`CREATE VIEW`) or an external table (`StoredView`): a query with a name, run where it is used.
+pub const QUERIES: Of<StoredView> = Of::new("q/");
+pub fn query_key(v: &str) -> String { QUERIES.key(v) }
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Schema {
@@ -4672,6 +4674,22 @@ fn reads(lake: &Lake, sql: &str, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_of_kinds_have_their_kinds_prefix() {
+        for (kind, prefix) in [
+            ("table", crate::store::TABLES.prefix),
+            ("view", QUERIES.prefix),
+            ("external table", QUERIES.prefix),
+            ("materialized view", crate::views::VIEWS.prefix),
+            ("user", crate::users::USERS.prefix),
+            ("role", crate::users::USERS.prefix),
+            ("task", crate::runs::TASKS.prefix),
+            ("secret", crate::ext::SECRETS.prefix),
+        ] {
+            assert_eq!(crate::kinds::kind(kind).unwrap().prefix, prefix, "{kind}");
+        }
+    }
 
     /// 12-09 audit L4: a materialized view made a view again is one commit (its drop and the view's entry together, `create_view`).
     #[tokio::test]

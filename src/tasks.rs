@@ -14,6 +14,7 @@ use crate::log::Src;
 use crate::query::{over, session_for};
 use crate::answer::schema;
 use crate::store::*;
+use crate::records::Of;
 use anyhow::{bail, Context, Result};
 use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::compute::filter_record_batch;
@@ -48,10 +49,12 @@ impl Task {
     }
 }
 
-pub fn task_key(name: &str) -> String { format!("k/{name}") }
+/// A streaming task (`Task`), by name: its query and where it has read to.
+pub const STREAMS: Of<Task> = Of::new("k/");
+pub fn task_key(name: &str) -> String { STREAMS.key(name) }
 
 /// The streaming tasks' records in the catalog (`records`).
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "k/", owner: "tasks", holds: "a streaming task: its query and where it has read to (task_key)" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: STREAMS.prefix, owner: "tasks", holds: "a streaming task: its query and where it has read to (task_key)" }];
 
 /// The producer names that carry a task's progress, one per shard.
 pub fn producers(name: &str, task: &Task) -> Vec<String> {
