@@ -74,7 +74,6 @@ pg -> sso  3
 pg -> tls  6
 pg_json_sets -> measures  1
 protect -> apply  4
-python -> node  1
 python -> unsafe  1
 python -> wasm32  13
 query -> matcher  1
@@ -137,7 +136,6 @@ write -> crypto  1
 write -> delta  2
 write -> extension  2
 write -> iceberg  2
-write -> memory  1
 write -> pattern  1
 write -> pg_types  1
 write -> shares  1

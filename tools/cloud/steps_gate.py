@@ -21,6 +21,10 @@ efficiency (the speedup over the nodes), and the suite's, from the sums. The bar
 --bar-suite (2x) on 3 nodes and no query under --bar-query (1.2x) among those big enough to spread: --bar-from (1 s) or
 more on one node. A smaller one is the guard's to keep on one node, so it is held only to not being slower spread than
 on one node beyond --slack (`small_slower`). `steps_gate.py --report gate-tpch.json` prints them for a run already made.
+
+As served (`served_s`): after those runs, the query asked --served more times as a client asks it, with no `?spread=`, from
+node 0, whose guard has by then seen it run both ways and keeps it where it ran faster (`guard.rs`). Its sum is what the
+suite takes as Pondra runs it; `at_once_s`'s, every query spread whether it pays or not, is what spreading costs.
 """
 import argparse, json, os, re, subprocess, sys, time
 
@@ -62,7 +66,8 @@ def timed(node, sql, spread):
     before, (wire0, wait0) = looked(node)
     t0 = time.time()
     try:
-        rows = driver.call(node, "POST", f"/sql?spread={spread}", f"{sql} -- {next(TURN)}".encode(), timeout=A.timeout)
+        path = "/sql" if spread is None else f"/sql?spread={spread}"  # (None: as a client asks it, the guard's to place)
+        rows = driver.call(node, "POST", path, f"{sql} -- {next(TURN)}".encode(), timeout=A.timeout)
     except Exception as e:  # (a refusal or the timeout: said, and the next query goes on)
         return {"error": str(e)[:300], "s": round(time.time() - t0, 3)}
     took = round(time.time() - t0, 3)
@@ -157,25 +162,30 @@ def main():
             again = A.again
             one, a = best(ones), best(at_once)
         s = best(steps)
-        err = next((x["error"] for x in (one, a, s) if "error" in x), None)
-        same = err is None and driver.same(one["rows"], a["rows"]) and driver.same(one["rows"], s["rows"])
+        served = [timed(head, sql, None) for _ in range(A.served)]  # (after both ways ran: the guard has learned them)
+        v = best(served) if served else None
+        err = next((x["error"] for x in (one, a, s, v) if x and "error" in x), None)
+        same = err is None and driver.same(one["rows"], a["rows"]) and driver.same(one["rows"], s["rows"]) and (v is None or driver.same(one["rows"], v["rows"]))
         slower = err is None and a["s"] > s["s"] * (1 + A.slack) + A.slack_s
         r = results[name] = {"one_node_s": one["s"], "at_once_s": a["s"], "stepped_s": s["s"], "how": a.get("how"), "stepped_how": s.get("how"),
                              "same": same, "slower": slower, "at_once_over_stepped": round(a["s"] / max(s["s"], 0.001), 2),
                              "wire_mb": a.get("wire_mb"), "wait_s": a.get("wait_s"), "stepped_wire_mb": s.get("wire_mb"), "stepped_wait_s": s.get("wait_s"),
                              "one_node_runs": [x["s"] for x in ones], "at_once_runs": [x["s"] for x in at_once], "stepped_runs": [x["s"] for x in steps]}
+        if v:
+            r |= {"served_s": v["s"], "served_how": v.get("how"), "served_runs": [x["s"] for x in served]}
         if again:
             r["again"] = again
         if err:
             r["error"] = err
         over = f"  x{one['s'] / a['s']:.2f} over one node" if err is None and a["s"] else ""
         more = f" (+{again} runs)" if again else ""
+        as_served = f"  served {v['s']:.2f}s {v.get('how', '-')}" if v else ""
         print(f"{name:<4} one node {one['s']:>8.2f}s  at once {a['s']:>8.2f}s {a.get('how', '-'):<9} one after another {s['s']:>8.2f}s {s.get('how', '-'):<9} "
-              f"x{r['at_once_over_stepped']:<5} same={same}{over}{more}{'  SLOWER' if slower else ''}{'  ' + err[:120] if err else ''}", flush=True)
+              f"x{r['at_once_over_stepped']:<5} same={same}{over}{as_served}{more}{'  SLOWER' if slower else ''}{'  ' + err[:120] if err else ''}", flush=True)
         json.dump(out | {"queries": results}, open(A.out, "w"), indent=1)  # (as it goes: a run cut short keeps what it had)
     ok = {k: r for k, r in results.items() if "error" not in r}
-    total = lambda key: round(sum(r[key] for r in ok.values()), 2)
-    out |= {"queries": results, "one_node_s": total("one_node_s"), "at_once_s": total("at_once_s"), "stepped_s": total("stepped_s"),
+    total = lambda key: round(sum(r.get(key, 0) for r in ok.values()), 2)
+    out |= {"queries": results, "one_node_s": total("one_node_s"), "at_once_s": total("at_once_s"), "stepped_s": total("stepped_s"), "served_s": total("served_s"),
             "shuffled": sum(r["how"] == "shuffled" for r in ok.values()), "slower": [k for k, r in ok.items() if r["slower"]],
             "not_same": [k for k, r in ok.items() if not r["same"]], "errors": {k: r["error"] for k, r in results.items() if "error" in r},
             "metrics": {n: driver.metrics(n) for n in NODES}}
@@ -198,6 +208,7 @@ if __name__ == "__main__":
     ap.add_argument("--lake", help="the nodes' lake (for --load)")
     ap.add_argument("--bin", default="./pondra", help="a pondra binary (for --load)")
     ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--served", type=int, default=2, help="runs as a client asks it (no ?spread=), after the others: the guard's choice")
     ap.add_argument("--again", type=int, default=2, help="more runs of a query the bar flags (under it, or small and slower spread) before it counts")
     ap.add_argument("--only", default="", help="query numbers, comma-separated")
     ap.add_argument("--timeout", type=int, default=900, help="s a query may take")
