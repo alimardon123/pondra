@@ -5,6 +5,7 @@
   agent_bench.py run    [--set a|b] [--bin PATH | --port N] [--model M] [--effort E] [--runs 3] [--jobs 6] [--out DIR]
   agent_bench.py replay FILE [--bin PATH | --port N]
   agent_bench.py serve  [--set a|b] [--bin PATH] [--model M] [--engines ...] [--out DIR]   # helper agents, no API key
+  agent_bench.py bar    GUIDE_RUNS FULL_RUNS       # the cold guide test: pondra+guide's passes against pondra+mcp's
   agent_bench.py --at PORT begin LANE TASK [RUN]  |  --at PORT tool TRY TOOL [VALUE]  |  --at PORT finish TRY [--tokens N
                         --tool-uses N --seconds S]  |  --at PORT stop      # (options first: Python 3.11's argparse)
 
@@ -36,6 +37,12 @@ tasks, data, model and tools run on Pondra, DuckDB and Postgres, so the numbers 
 - **pondra+mcp** is Pondra a second time, with its own MCP door's tools in place of the plain ones (the ones it lists,
   only the read-only ones for a question, called through POST /mcp, its notes for agents added to the prompt), to
   show what the door adds.
+- **pondra+guide** is the cold guide test (step 12): Pondra with one tool, the plain `sql` (read-only for a question, one
+  that writes for a job), and the agent guide (site/public/llms.txt, or --guide) in the prompt in place of the door's
+  notes. All it knows of Pondra is what the guide says: its catalog, its functions and its forms are found by SQL.
+  It is run with the small model (`--engines pondra+guide --model claude-haiku-5-5`), and `bar` reads that run's
+  runs.jsonl beside the default model's pondra+mcp one: the row's bar is met when the guide lane's pass rate is at
+  least 80% of the full lane's, over the tasks both tried.
 
 `check` is what CI runs, with no key: every question's gold SQL on each engine, scored against DuckDB's rows (the tasks,
 the scorer, and Pondra against two other engines); every job's gold on a copy on each engine, its end state checked;
@@ -76,6 +83,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS = os.path.join(HERE, "agent_bench")
+GUIDE = os.path.join(HERE, "..", "site", "public", "llms.txt")  # (tools/docs_check.py writes it from the node's registry)
+BAR = 0.8  # the cold guide test's: the small model with the guide passes this share of what the full tools pass
 ENGINES = ("duckdb", "postgres", "pondra")
 
 # ---------------------------------------------------------------- the data
@@ -657,7 +666,7 @@ def use(engine, name, args, writes=False):
 
 class Plain:
     """The plain tools, the same on every engine: read-only for a question, and for a job a sql that writes too."""
-    suffix, notes = "", ""
+    suffix, notes, lead = "", "", ""
 
     def __init__(self, engine, writes=False):
         self.engine, self.writes, self.tools = engine, writes, WRITES if writes else PLAIN
@@ -672,7 +681,7 @@ class Plain:
 class Door:
     """Pondra's own MCP door (POST /mcp), as an MCP client sees it: a session, the door's notes for the model, and the
     tools it lists, each called through it. For a question only its read-only ones, as the plain sql is read-only."""
-    suffix = "+mcp"
+    suffix, lead = "+mcp", "The database's own notes for agents"
 
     def __init__(self, url, writes=False):
         self.url, self.sid = url, None
@@ -711,6 +720,27 @@ class Door:
             pass
 
 
+class Guide(Plain):
+    """The cold guide test's kit: the plain sql alone (read-only for a question), with the agent guide in the prompt
+    in place of the door's notes, so all the model knows of Pondra is what the guide says."""
+    suffix, lead = "+guide", "The guide to this database, which is all you are told of it"
+
+    def __init__(self, engine, text, writes=False):
+        super().__init__(engine, writes)
+        self.tools, self.notes = [t for t in self.tools if t["name"] == "sql"], text
+
+
+def guide_text(path=None):
+    """The agent guide the guide lane is given: llms.txt as the docs build serves it."""
+    with open(path or GUIDE, encoding="utf-8") as f:
+        return f.read()
+
+
+def kind(lane):
+    """A lane's kit: "mcp" (the door's tools), "guide" (the sql tool and the guide) or "" (the plain tools)."""
+    return lane.partition("+")[2]
+
+
 def dump(content):
     if isinstance(content, str):
         return content
@@ -721,7 +751,7 @@ def begin(task, engine, kit, model, effort):
     """A try's start, however its model is reached: the system's words, the task as the user puts it, the tools (the
     kit's, and `answer` or `done`), and its empty record."""
     job = "job" in task
-    system = (JOB if job else SYSTEM).format(label=engine.label) + (f"\n\nThe database's own notes for agents: {kit.notes}" if kit.notes else "")
+    system = (JOB if job else SYSTEM).format(label=engine.label) + (f"\n\n{kit.lead}: {kit.notes}" if kit.notes else "")
     prompt = task["job" if job else "question"] + (f"\n\nFacts you may use: {task['evidence']}" if task.get("evidence") else "")
     rec = {"id": task["id"], "engine": engine.name + kit.suffix, "model": model, "effort": effort, "turns": 0, "steps": 0,
            "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "model_s": 0.0, "engine_s": 0.0,
@@ -875,7 +905,9 @@ def num(x):
 def report(out, recs, runs):
     lines = [f"# Agent benchmark, set {out['set'].upper()}: {out['date']}", "",
              f"Model `{out['model']}` at effort {out['effort']}; each engine with the plain tools"
-             + (", and pondra+mcp with Pondra's MCP door's" if "pondra+mcp" in out["engines"] else "") + f". {out['tasks']} tasks, {runs} run{'' if runs == 1 else 's'} of each. "
+             + (", and pondra+mcp with Pondra's MCP door's" if "pondra+mcp" in out["engines"] else "")
+             + (f"; pondra+guide with the sql tool alone and the agent guide ({out['guide']['path']}, {out['guide']['bytes']} bytes)" if out.get("guide") else "")
+             + f". {out['tasks']} tasks, {runs} run{'' if runs == 1 else 's'} of each. "
              f"Commit `{out['commit']}`, {out['pondra']}. Every number is from this run.", "",
              "| Engine | Passed | Spread of runs | Steps | Tokens in | Tokens out | Seconds | Dollars | Spent |",
              "|---|---|---|---|---|---|---|---|---|"]
@@ -924,14 +956,18 @@ def want_of(t, oracle):
     return wanted(t, oracle) if "job" in t else oracle.run(gold_sql(t, "duckdb"))[1]
 
 
-def opened(t, e, door, name):
+def opened(t, e, how, name, guide=None):
     """A try's own database and its kit: for a job a copy of the shop with the job's setup done, for a question a
-    session; the plain tools on it, or Pondra's MCP door's (the copy's own node's, for a job)."""
+    session; the plain tools on it, Pondra's MCP door's (the copy's own node's, for a job), or the guide's (`how`)."""
     s = e.copy(name) if "job" in t else e.session()
     try:
         for st in t.get("setup", []):
             s.run(st)
-        return s, Door((s if "job" in t else e).mcp, writes="job" in t) if door else Plain(s, writes="job" in t)
+        if how == "mcp":
+            return s, Door((s if "job" in t else e).mcp, writes="job" in t)
+        if how == "guide":
+            return s, Guide(s, guide if guide is not None else guide_text(), writes="job" in t)
+        return s, Plain(s, writes="job" in t)
     except BaseException:
         closed(t, e, s, name)
         raise
@@ -952,12 +988,12 @@ def run_agents(client, a, oracle, engines, todo, out):
     """Every task on every engine it runs on, `runs` times, `jobs` at a time; the records, each with its transcript
     saved apart. A try at a job gets a copy of the shop of its own, with the job's setup done."""
     want = {t["id"]: want_of(t, oracle) for t in todo}
-    count = itertools.count()
+    count, guide = itertools.count(), guide_text(a.guide) if any(how == "guide" for _, how in engines) else None
 
     def one(job):
-        k, t, e, door = job
+        k, t, e, how = job
         name = f"try_{next(count)}"
-        s, kit = opened(t, e, door, name)
+        s, kit = opened(t, e, how, name, guide)
         try:
             rec = scored(attempt(client, a.model, a.effort, t, s, kit), t, want[t["id"]], s)
         finally:
@@ -969,7 +1005,7 @@ def run_agents(client, a, oracle, engines, todo, out):
         rec.pop("transcript", None)
         return rec
 
-    jobs = [(k, t, e, door) for k in range(a.runs) for t in todo for e, door in engines if runs_on(t, e.name)]
+    jobs = [(k, t, e, how) for k in range(a.runs) for t in todo for e, how in engines if runs_on(t, e.name)]
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         recs = list(pool.map(one, jobs))
     for name, v in summary(recs, a.runs).items():
@@ -992,9 +1028,12 @@ def run(a):
            "runs": a.runs, "commit": commit(), "pondra": version(a), "engines": notes}
     try:  # (DuckDB is always started: its rows are the gold, whether or not an agent runs on it)
         by = {e.name: e for e in engines}
-        lanes = [(by[n.split("+")[0]], n.endswith("+mcp")) for n in names if n.split("+")[0] in by]
-        if any(door and not e.mcp for e, door in lanes):
+        lanes = [(by[n.split("+")[0]], kind(n)) for n in names if n.split("+")[0] in by]
+        if any(how == "mcp" and not e.mcp for e, how in lanes):
             raise SystemExit("pondra+mcp needs --bin: the door's address is the node's it starts")
+        if any(how == "guide" for _, how in lanes):
+            g = guide_text(a.guide)
+            out["guide"] = {"path": os.path.relpath(os.path.abspath(a.guide or GUIDE), os.path.join(HERE, "..")), "bytes": len(g.encode())}
         recs = run_agents(client, a, engines[0], lanes, todo, out)
     finally:
         down(engines)
@@ -1017,6 +1056,61 @@ def written(to, out, recs):
                 f.write(json.dumps({"set": out["set"], "id": r["id"], "engine": r["engine"], **said}) + "\n")
     with open(os.path.join(to, "report.md"), "w") as f:
         f.write(report(out, recs, out["runs"]))
+
+
+# ---------------------------------------------------------------- the cold guide test's bar
+
+def bar_of(guide, full):
+    """The cold guide test (step 12): the guide lane's records (pondra+guide, the small model) against the full
+    tools' (pondra+mcp, the default model), over the tasks both tried. Each lane's rate is its passed tries over its
+    tries there; the bar is met when the guide's is at least BAR of the full lane's. `never` names the tasks the full
+    tools passed at least once and the guide never did: where the guide falls short."""
+    g = [r for r in guide if r["engine"].endswith("+guide")]
+    f = [r for r in full if r["engine"] == "pondra+mcp"]
+    both = sorted({r["id"] for r in g} & {r["id"] for r in f})
+    lane = {}
+    for name, recs in (("guide", g), ("full", f)):
+        mine = [r for r in recs if r["id"] in both]
+        lane[name] = {"engine": recs[0]["engine"] if recs else None, "models": sorted({r["model"] for r in recs if r.get("model")}),
+                      "tries": len(mine), "passed": sum(bool(r["passed"]) for r in mine),
+                      "rate": round(sum(bool(r["passed"]) for r in mine) / len(mine), 4) if mine else None}
+    g_, f_ = lane["guide"], lane["full"]
+    share = round(g_["passed"] * f_["tries"] / (g_["tries"] * f_["passed"]), 4) if g_["tries"] and f_["passed"] else None
+    never = [i for i in both if any(r["passed"] for r in f if r["id"] == i) and not any(r["passed"] for r in g if r["id"] == i)]
+    return {"tasks": len(both), **lane, "share": share, "bar": BAR, "met": share is not None and share >= BAR, "never": never}
+
+
+def read_runs(path):
+    """A run's records: its runs.jsonl, or a folder that holds one."""
+    with open(os.path.join(path, "runs.jsonl") if os.path.isdir(path) else path) as f:
+        return [json.loads(x) for x in f if x.strip()]
+
+
+def bar(a):
+    if len(a.args) != 2:
+        raise SystemExit("bar GUIDE_RUNS FULL_RUNS: the guide lane's run, then the full tools' (a runs.jsonl or its folder)")
+    out = bar_of(read_runs(a.args[0]), read_runs(a.args[1]))
+    print(json.dumps({"bar": out}, default=str))
+    return 0 if out["met"] else 1
+
+
+def bar_checks():
+    """The bar's own sums on made-up records: rates over the tasks both lanes tried, the share, and the tasks the
+    guide never passed; a full lane that passed nothing never meets it."""
+    def r(i, engine, passed, model="m"):
+        return {"id": i, "engine": engine, "passed": passed, "model": model}
+    g = [r("a01", "pondra+guide", True), r("a01", "pondra+guide", False), r("a02", "pondra+guide", False), r("a02", "pondra+guide", False),
+         r("a03", "pondra+guide", True), r("a03", "pondra+guide", True), r("a09", "pondra+guide", True), r("a01", "pondra", True)]
+    f = [r("a01", "pondra+mcp", True), r("a01", "pondra+mcp", True), r("a02", "pondra+mcp", False), r("a02", "pondra+mcp", True),
+         r("a03", "pondra+mcp", True), r("a03", "pondra+mcp", True), r("a04", "pondra+mcp", True), r("a01", "duckdb", False)]
+    out = bar_of(g, f)
+    want = {"tasks": 3, "guide": {"engine": "pondra+guide", "models": ["m"], "tries": 6, "passed": 3, "rate": 0.5},
+            "full": {"engine": "pondra+mcp", "models": ["m"], "tries": 6, "passed": 5, "rate": 0.8333},
+            "share": 0.6, "bar": BAR, "met": False, "never": ["a02"]}
+    if out != want:
+        raise AssertionError(f"the guide test's bar: {out}")
+    if not bar_of(g[4:6], f[4:6])["met"] or bar_of(g, [r("a01", "pondra+mcp", False)])["met"]:
+        raise AssertionError("the guide test's bar: met")
 
 
 # ---------------------------------------------------------------- on a subscription, with helper agents
@@ -1050,8 +1144,8 @@ class Helpers:
     come from whoever ran it (`finish`). A try ends at its answer or done, at TURNS calls before it, or at `finish`; a
     try whose helper made calls other than its tools' is not passed."""
 
-    def __init__(self, set_, model, engines, lanes, to=None, cmd=None):
-        self.set, self.model, self.to, self.cmd = set_, model, to, cmd
+    def __init__(self, set_, model, engines, lanes, to=None, cmd=None, guide=None):
+        self.set, self.model, self.to, self.cmd, self.guide = set_, model, to, cmd, guide
         self.by, self.lanes, self.oracle = {e.name: e for e in engines}, lanes, engines[0]
         self.todo = {t["id"]: t for t in tasks(set_)}
         self.want, self.tries, self.recs, self.lock, self.count = {}, {}, [], threading.Lock(), itertools.count()
@@ -1059,14 +1153,14 @@ class Helpers:
     def begin(self, lane, task_id, run=0):
         if lane not in self.lanes or task_id not in self.todo:
             raise ValueError(f"no lane {lane} or no task {task_id}")
-        t, e, door = self.todo[task_id], self.by[lane.split("+")[0]], lane.endswith("+mcp")
+        t, e, how = self.todo[task_id], self.by[lane.split("+")[0]], kind(lane)
         if not runs_on(t, e.name):
             raise ValueError(f"{task_id} doesn't run on {e.name}")
         with self.lock:
             if task_id not in self.want:
                 self.want[task_id] = want_of(t, self.oracle)
             name = f"try_{next(self.count)}"
-        s, kit = opened(t, e, door, name)
+        s, kit = opened(t, e, how, name, self.guide)
         system, prompt, tools, rec = begin(t, s, kit, self.model, None)
         rec.update(run=run, turns=None, tokens={}, calls=[], helper=True, dollars=None)
         self.tries[name] = {"t": t, "e": e, "s": s, "kit": kit, "rec": rec, "system": system, "prompt": prompt, "tools": tools,
@@ -1211,7 +1305,8 @@ def serve(a):
     try:
         by = {e.name for e in engines}
         done = threading.Event()
-        h = Helpers(a.set, a.model, engines, [n for n in names if n.split("+")[0] in by], a.out, None)
+        lanes = [n for n in names if n.split("+")[0] in by]
+        h = Helpers(a.set, a.model, engines, lanes, a.out, None, guide_text(a.guide) if any(kind(n) == "guide" for n in lanes) else None)
         server = answering(h, out, done)
         at = server.server_address[1]
         h.cmd = helper_cmd(at)
@@ -1321,8 +1416,9 @@ class Scripted:
 def loop_checks(engines, out):
     """The loop on every engine with a scripted model: two tools in one turn, a failing query whose error goes back as
     text, a turn with no call (asked once more), then the gold SQL as the answer; a model that never answers, which
-    stops at the turn cap; on Pondra, the same through its MCP door's tools; and a job on a copy of the shop of its own:
-    its setup's harm, the gold's statements through the sql tool that writes, then done."""
+    stops at the turn cap; on Pondra, the same through its MCP door's tools, and the guide lane's (`guide_checks`); and a
+    job on a copy of the shop of its own: its setup's harm, the gold's statements through the sql tool that writes, then
+    done."""
     wrong = []
     for e in engines:
         for t in tasks("a")[:2]:
@@ -1369,6 +1465,8 @@ def loop_checks(engines, out):
                 "no write": results["t2_0"].get("is_error") is True,
             }
             wrong += [f"{e.name}+mcp: {k}" for k, v in checks.items() if not v]
+        if e.name == "pondra":
+            wrong += guide_checks(engines[0], e)
         for t in [t for t in tasks("b") if t["id"] in ("b06", "b12") and runs_on(t, e.name)]:
             c = e.copy(f"loop_{t['id']}")
             try:
@@ -1387,12 +1485,41 @@ def loop_checks(engines, out):
     out["loop"] = {"ok": not wrong, "wrong": wrong}
 
 
+def guide_checks(oracle, e):
+    """The guide lane with a scripted model: the plain tools it lacks, an error as text, a write refused, a catalog
+    found by SQL as the guide says, then the gold as its answer; told the guide and not the door's notes."""
+    t, text = tasks("a")[0], guide_text()
+    s = e.session()
+    kit = Guide(s, text)
+    client = Scripted([[("tool_use", "list_tables", {}), ("tool_use", "sql", {"query": "SELEC 1"})],
+                       [("tool_use", "sql", {"query": "DROP TABLE orders"})],
+                       [("tool_use", "sql", {"query": "SELECT name FROM pondra.tables ORDER BY name"})],
+                       [("tool_use", "answer", {"query": gold_sql(t, "pondra")})]])
+    try:
+        rec = scored(attempt(client, "claude-haiku-5-5", "medium", t, s, kit), t, oracle.run(gold_sql(t, "duckdb"))[1], s)
+    finally:
+        s.stop()
+    results = {r["tool_use_id"]: r for m in rec["transcript"]["messages"] if isinstance(m["content"], list) for r in m["content"] if r.get("type") == "tool_result"}
+    system = client.seen[0]["system"]
+    checks = {
+        "passed": rec["passed"], "named": rec["engine"] == "pondra+guide", "steps": rec["steps"] == 5,
+        "its tools": [x["name"] for x in client.seen[0]["tools"]] == ["sql", "answer"],
+        "the guide": f"{Guide.lead}: {text}" in system and "own notes for agents" not in system,
+        "no plain tools": results["t1_0"].get("is_error") is True and "no tool named list_tables" in results["t1_0"]["content"],
+        "error as text": results["t1_1"].get("is_error") is True and len(results["t1_1"]["content"]) > 0,
+        "no write": results["t2_0"].get("is_error") is True,
+        "the catalog by SQL": "is_error" not in results["t3_0"] and "customers" in results["t3_0"]["content"],
+    }
+    return [f"pondra+guide: {k}" for k, v in checks.items() if not v]
+
+
 def helper_checks(engines):
     """The helpers' door on every lane, as a helper agent would use it, with no model: a try told its task and tools,
     a tool called through the command itself, an argument left out, an error as text, the answer that ends it and a call
     after that, its runner's counts; a try with calls outside its tools, not passed; and a job on a copy of its own."""
     wrong, lanes = [], [e.name for e in engines] + ["pondra+mcp" for e in engines if getattr(e, "mcp", None)]
-    h = Helpers("a", "claude-opus-5-5", engines, lanes)
+    lanes += ["pondra+guide" for e in engines if e.name == "pondra"]
+    h = Helpers("a", "claude-opus-5-5", engines, lanes, guide=guide_text())
     jobs = Helpers("b", "claude-opus-5-5", engines, ["duckdb"])
     done, out = threading.Event(), {"set": "a", "engines": {}, "helpers": True}
     server = answering(h, out, done)
@@ -1402,13 +1529,14 @@ def helper_checks(engines):
     try:
         t = tasks("a")[0]
         for lane in lanes:
-            door = lane.endswith("+mcp")
+            how = kind(lane)
             b = asked(at, "/begin", {"lane": lane, "task": t["id"]})
             name = b["try"]
-            ran = subprocess.run(h.cmd.split() + [name, "list_tables"], capture_output=True, text=True, timeout=60)
+            first = ["sql", "SELECT count(*) AS customers FROM customers"] if how == "guide" else ["list_tables"]
+            ran = subprocess.run(h.cmd.split() + [name] + first, capture_output=True, text=True, timeout=60)
             cli = ran.stdout
-            bare = asked(at, "/tool", {"try": name, "tool": "query" if door else "describe"})
-            bad = asked(at, "/tool", {"try": name, "tool": "query" if door else "sql", "value": "SELEC 1"})
+            bare = asked(at, "/tool", {"try": name, "tool": {"mcp": "query", "guide": "sql"}.get(how, "describe")})
+            bad = asked(at, "/tool", {"try": name, "tool": "query" if how == "mcp" else "sql", "value": "SELEC 1"})
             ans = asked(at, "/tool", {"try": name, "tool": "answer", "value": gold_sql(t, lane.split("+")[0])})
             after = asked(at, "/tool", {"try": name, "tool": "list_tables"})
             rec = asked(at, "/finish", {"try": name, "tokens": 1234, "tool_uses": 5, "seconds": 9.5})
@@ -1416,7 +1544,8 @@ def helper_checks(engines):
             asked(at, "/tool", {"try": b2["try"], "tool": "list_tables"})
             rec2 = asked(at, "/finish", {"try": b2["try"], "tokens": 50, "tool_uses": 3})
             checks = {
-                "brief": t["question"] in b["brief"] and f"{h.cmd} {name} TOOL" in b["brief"] and "- answer (query): " in b["brief"],
+                "brief": t["question"] in b["brief"] and f"{h.cmd} {name} TOOL" in b["brief"] and "- answer (query): " in b["brief"]
+                         and (how != "guide" or (f"{Guide.lead}: " in b["brief"] and "- list_tables" not in b["brief"])),
                 "the command": ("customers" in cli) and not cli.startswith("error"),
                 "a missing argument": bare.get("error") is True and "needs" in bare.get("text", ""),
                 "error as text": bad.get("error") is True and "SELEC" in bad.get("text", ""),
@@ -1448,6 +1577,7 @@ def check(a):
     """What CI runs (harness.py agents): the gold of set A's questions and set B's jobs, the loop with a scripted model,
     and the saved answers replayed."""
     scorer_checks()
+    bar_checks()
     questions, jobs = tasks("a", a.only), tasks("b", a.only)
     engines, notes = up(a)
     out = {"tasks": {"a": len(questions), "b": len(jobs)}, "engines": notes, "failed": {}}
@@ -1470,8 +1600,9 @@ def check(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["gold", "check", "run", "replay", "serve", "begin", "tool", "finish", "stop"])
-    p.add_argument("args", nargs="*", help="replay: a runs.jsonl or replay.jsonl; begin: LANE TASK [RUN]; tool: TRY TOOL [VALUE]; finish: TRY")
+    p.add_argument("mode", choices=["gold", "check", "run", "replay", "serve", "begin", "tool", "finish", "stop", "bar"])
+    p.add_argument("args", nargs="*", help="replay: a runs.jsonl or replay.jsonl; begin: LANE TASK [RUN]; tool: TRY TOOL [VALUE]; finish: TRY; "
+                                           "bar: the guide lane's runs.jsonl (or its folder), then the full tools'")
     p.add_argument("--bin", help="a pondra binary to start on a fresh lake")
     p.add_argument("--port", type=int, help="or a running node's Postgres door")
     p.add_argument("--pg-bin", help="Postgres's initdb and pg_ctl folder")
@@ -1481,7 +1612,9 @@ def main():
     p.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--jobs", type=int, default=6, help="tries at once")
-    p.add_argument("--engines", default=",".join(ENGINES + ("pondra+mcp",)), help="pondra+mcp: Pondra with its MCP door's tools")
+    p.add_argument("--engines", default=",".join(ENGINES + ("pondra+mcp",)),
+                   help="pondra+mcp: Pondra with its MCP door's tools; pondra+guide: the sql tool alone and the agent guide")
+    p.add_argument("--guide", help=f"the agent guide pondra+guide is given (default: {os.path.relpath(GUIDE, os.path.join(HERE, '..'))})")
     p.add_argument("--per-hour", type=float, default=0.0, help="the machine's dollars an hour, for the engines' seconds")
     p.add_argument("--out", default="agent-bench-out")
     p.add_argument("--at", type=int, help="begin, tool, finish, stop: the serving run's port")
@@ -1497,6 +1630,8 @@ def main():
         return serve(a)
     if a.mode in ("begin", "tool", "finish", "stop"):
         return client(a)
+    if a.mode == "bar":
+        return bar(a)
     with open(a.args[0]) as f:
         lines = [json.loads(x) for x in f if x.strip()]
     lines = [ln for ln in lines if ln.get("passed", True)]

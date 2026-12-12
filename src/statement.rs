@@ -678,7 +678,7 @@ impl Lookup {
 /// key are combined with a filter and a GROUP BY on one thread. Its columns as `SELECT *` shows them. No rows: no such key.
 #[cfg(feature = "doors")]
 pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name))?; // (a user's: the whole row)
+    crate::rights::may_via(None, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
     let meta = lake.table_meta(name).await?;
     anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
     // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
