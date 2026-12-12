@@ -4883,6 +4883,47 @@ mod tests {
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
     }
 
+    /// A schema's and a database's default table and file format (I11): CREATE SCHEMA's WITH and ALTER's SET and RESET keep the
+    /// two keys and their formats, refuse the rest and a schema's meaning in the same list, and public has none of its own;
+    /// `set::table_format` and `file_format` resolve each to the nearest that is set: the schema's, the database's, else Pondra's.
+    #[tokio::test]
+    async fn a_schemas_and_a_databases_default_format_is_read_checked_and_resolved() {
+        use crate::set::{file_format, table_format, Source};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let here = crate::ddl::lake_name(&app.lake);
+            run_sql(&app, &node, "CREATE SCHEMA s WITH (default_table_format = 'pondra')").await.unwrap();
+            assert_eq!(table_format(&app.lake, "s").await.unwrap(), ("pondra".to_string(), Source::Schema), "the schema's own");
+            let e = run_sql(&app, &node, "CREATE SCHEMA s2 WITH (nope = 1)").await.expect_err("a key it doesn't take");
+            assert_eq!(crate::codes::of(&e), "42601", "{e:#}");
+            let e = run_sql(&app, &node, "ALTER SCHEMA s SET (default_table_format = 'iceberg')").await.expect_err("a format that comes later");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("Iceberg tables come in 1.0"), "{e:#}");
+            let e = run_sql(&app, &node, "ALTER SCHEMA s SET (label = 'x', default_table_format = 'pondra')").await.expect_err("a meaning and a default in one list");
+            assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("two statements"), "{e:#}");
+            run_sql(&app, &node, "ALTER SCHEMA s SET (label = 'Sales')").await.expect("a meaning alone is the schema's own, as before");
+            assert_eq!(table_format(&app.lake, "s").await.unwrap().1, Source::Schema, "and the default stays");
+            let e = run_sql(&app, &node, "ALTER SCHEMA public SET (default_table_format = 'pondra')").await.expect_err("public has no record");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            let e = run_sql(&app, &node, "ALTER SCHEMA nope SET (default_table_format = 'pondra')").await.expect_err("no such schema");
+            assert_eq!(crate::codes::of(&e), "3F000", "{e:#}");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (default_file_format = 'parquet')")).await.unwrap();
+            assert_eq!(file_format(&app.lake, "public").await.unwrap(), ("parquet".to_string(), Source::Database), "public's is the database's");
+            assert_eq!(file_format(&app.lake, "s").await.unwrap().1, Source::Database, "and so is a schema's that sets none");
+            run_sql(&app, &node, "ALTER SCHEMA s RESET (default_table_format)").await.unwrap();
+            assert_eq!(table_format(&app.lake, "s").await.unwrap(), ("pondra".to_string(), Source::Pondra), "RESET falls back to Pondra's own");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (default_table_format = 'pondra')")).await.unwrap();
+            assert_eq!(table_format(&app.lake, "s").await.unwrap().1, Source::Database, "the database's, now the schema has none");
+            let e = run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (default_table_format = 'DEFAULT')")).await.expect_err("DEFAULT is RESET's");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} RESET (default_file_format, default_table_format)")).await.unwrap();
+            assert_eq!(file_format(&app.lake, "public").await.unwrap(), ("parquet".to_string(), Source::Pondra), "RESET of the last key: Pondra's own");
+            marks.abort();
+        })
+        .await
+    }
+
     /// Runs `views::emit_all` until `sql` answers `want`: an EMIT FINAL view's groups come when a node emits, and the test app
     /// starts no loop of its own.
     async fn emit_until(app: &crate::app::App, node: &crate::auth::Principal, sql: &str, want: &str) {

@@ -229,6 +229,9 @@ pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
         true => e,
         false => crate::codes::coded("42601", format!("{e:#}")), // (words it doesn't take: a syntax error, never the server's)
     })?;
+    if c.on == On::Schema && !c.kept.is_empty() {
+        return schema_formats(c);
+    }
     if !c.kept.is_empty() {
         let v = &c.name;
         if let Some(m) = c.set.iter().map(|(k, _)| k).chain(&c.reset).next() {
@@ -338,7 +341,11 @@ fn body(w: &mut Words, keys: &[&Key], mut c: Change) -> Result<Change> {
     } else if w.is("set") {
         for (key, value) in options(w.rest()).map_err(|e| anyhow::anyhow!("{e} ({form})"))? {
             if how_kept(&c, &key) {
-                c.kept.push((key.clone(), Some(time_text(&key, &value)?)));
+                let text = match c.on {
+                    On::Schema => crate::write::option_text(&value), // (a format's name, checked by `schema_formats`)
+                    _ => time_text(&key, &value)?,
+                };
+                c.kept.push((key.clone(), Some(text)));
                 continue;
             }
             let k = key_named(keys, &key, &c)?;
@@ -387,7 +394,27 @@ fn body(w: &mut Words, keys: &[&Key], mut c: Change) -> Result<Change> {
 }
 
 /// How a materialized view is kept (`views::KEPT`), said of the view itself: `ALTER MATERIALIZED VIEW v SET (lateness = …)`.
-fn how_kept(c: &Change, key: &str) -> bool { c.on == On::MaterializedView && c.column.is_none() && crate::views::KEPT.contains(&key) }
+/// A schema's default format (`set::is_format_default`) is kept here too, not what it means: `schema_formats` reads it.
+fn how_kept(c: &Change, key: &str) -> bool { (c.on == On::MaterializedView && c.column.is_none() && crate::views::KEPT.contains(&key)) || (c.on == On::Schema && crate::set::is_format_default(key)) }
+
+/// A schema's default format, as `ALTER SCHEMA s SET (default_table_format = …)` and `RESET (…)` keep it (`how_kept`): one
+/// statement, its values checked as they are kept (`set::format_default`). A list that says what the schema means beside
+/// them is refused, naming the two statements.
+fn schema_formats(c: Change) -> Result<Stmt> {
+    if let Some(m) = c.set.iter().map(|(k, _)| k).chain(&c.reset).next() {
+        let o = &c.kept[0].0;
+        let s = &c.name;
+        return Err(crate::codes::coded("0A000", format!("{m} is what {s} means and {o} its new tables' format: change them in two statements, ALTER SCHEMA {s} SET ({m} = …) and ALTER SCHEMA {s} SET ({o} = …)")));
+    }
+    let mut set = std::collections::BTreeMap::new();
+    for (k, v) in &c.kept {
+        if let Some(v) = v {
+            set.insert(k.clone(), crate::set::format_default(k, v)?);
+        }
+    }
+    let reset = c.kept.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
+    Ok(Stmt::Ddl(vec![crate::ddl::Ddl::SchemaDefaults { name: c.name, set, reset }]))
+}
 
 /// A time a view is kept by, as written: a quoted span (`'30 seconds'`) or a number of seconds.
 fn time_text(key: &str, value: &ast::Expr) -> Result<String> {
@@ -507,7 +534,7 @@ fn table_set_in(keys: &[&Key], name: String, options: &[ast::SqlOption]) -> Resu
 }
 
 /// `(key = value, …)` as sqlparser reads an option list: each key in lower case, its value an expression.
-fn options(rest: &str) -> Result<Vec<(String, ast::Expr)>> {
+pub(crate) fn options(rest: &str) -> Result<Vec<(String, ast::Expr)>> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(rest)?;
     p.expect_token(&Token::LParen)?;
     let mut out = vec![];
@@ -1287,6 +1314,23 @@ mod tests {
 
     fn read(sql: &str) -> Result<Change> { read_in(&mut Words::of(sql).unwrap(), KEYS) }
     fn said(sql: &str) -> String { read(sql).map(|_| String::new()).unwrap_or_else(|e| format!("{e:#}")) }
+
+    /// A schema's default format is kept beside no meaning, with or without the semantic extension (`read_in` with no keys), and
+    /// a list that says what the schema means beside it is refused, naming the two statements (`schema_formats`).
+    #[test]
+    fn a_schemas_format_default_is_its_own_and_not_mixed_with_its_meaning() {
+        let c = read_in(&mut Words::of("ALTER SCHEMA s SET (default_table_format = 'pondra')").unwrap(), &[]).unwrap();
+        assert_eq!((c.on, c.kept.clone(), c.set.is_empty()), (On::Schema, vec![("default_table_format".to_string(), Some("pondra".to_string()))], true));
+        let c = read_in(&mut Words::of("ALTER SCHEMA s RESET (default_table_format, default_file_format)").unwrap(), &[]).unwrap();
+        assert_eq!(c.kept, vec![("default_table_format".to_string(), None), ("default_file_format".to_string(), None)]);
+        let stmt = |sql: &str| super::schema_formats(read(sql).unwrap()).map_err(|e| format!("{e:#}"));
+        assert!(matches!(stmt("ALTER SCHEMA s SET (default_file_format = 'PARQUET')"), Ok(crate::write::Stmt::Ddl(d)) if matches!(&d[0], crate::ddl::Ddl::SchemaDefaults { name, set, reset } if name == "s" && set["default_file_format"] == "parquet" && reset.is_empty())));
+        assert!(matches!(stmt("ALTER SCHEMA s RESET (default_file_format)"), Ok(crate::write::Stmt::Ddl(d)) if matches!(&d[0], crate::ddl::Ddl::SchemaDefaults { set, reset, .. } if set.is_empty() && reset == &["default_file_format".to_string()])));
+        let e = stmt("ALTER SCHEMA s SET (default_table_format = 'iceberg')").err().expect("a refusal");
+        assert!(e.contains("Iceberg tables come in 1.0"), "{e}");
+        let e = stmt("ALTER SCHEMA s SET (label = 'x', default_table_format = 'pondra')").err().expect("a refusal");
+        assert!(e.starts_with("label is what s means and default_table_format its new tables' format: change them in two statements"), "{e}");
+    }
 
     /// How a materialized view is kept (M5): `SET (lateness = …, idle = …)` and `RESET (…)` of the view itself are its,
     /// not what it means; with a key of its meaning in the same list, refused, naming the two statements.

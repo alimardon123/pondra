@@ -360,12 +360,14 @@ fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
 pub const TABLE_FORMATS: &[&str] = &["pondra"];
 pub const FILE_FORMATS: &[&str] = &["parquet"];
 
-/// Where a new table's default format came from, nearest first (I11): its session's `SET`, its node's setting
-/// (`--default-table-format`), else Pondra's own. A schema's and a database's go between the session and the node, with
-/// their records (step 5).
+/// Where a new table's default format came from, nearest first (I11): its session's `SET`, its schema's default
+/// (`CREATE SCHEMA … WITH`, `ALTER SCHEMA … SET`), its database's (`ALTER DATABASE … SET`), its node's setting
+/// (`--default-table-format`), else Pondra's own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
     Session,
+    Schema,
+    Database,
     Node,
     Pondra,
 }
@@ -381,19 +383,63 @@ struct FormatDefault {
 const TABLE: FormatDefault = FormatDefault { name: "default_table_format", var: "PONDRA_DEFAULT_TABLE_FORMAT", takes: TABLE_FORMATS, what: "table format" };
 const FILE: FormatDefault = FormatDefault { name: "default_file_format", var: "PONDRA_DEFAULT_FILE_FORMAT", takes: FILE_FORMATS, what: "file format" };
 
+/// The format default a key names, if it names one.
+fn named(key: &str) -> Option<&'static FormatDefault> { [&TABLE, &FILE].into_iter().find(|d| d.name == key) }
+
+/// The format default a key names, or refused (42601) naming both: what a schema's or a database's `defaults` take.
+fn named_or_refused(key: &str) -> Result<&'static FormatDefault> {
+    named(key).ok_or_else(|| crate::codes::coded("42601", format!("{key}: a schema's or a database's default is default_table_format or default_file_format")))
+}
+
+/// Is `key` one of the two format defaults (`default_table_format`, `default_file_format`)?
+pub(crate) fn is_format_default(key: &str) -> bool { named(key).is_some() }
+
+/// `key` as a schema's or a database's default takes it, or refused (`named_or_refused`).
+pub(crate) fn format_key(key: &str) -> Result<()> { named_or_refused(key).map(|_| ()) }
+
+/// A schema's or a database's default for a new table, as it is set (`CREATE SCHEMA … WITH`, `ALTER SCHEMA … SET`, `ALTER
+/// DATABASE … SET`): its key named (`format_key`), its value a format this build has (`taken`). `DEFAULT` is refused, since
+/// RESET takes a default off.
+pub(crate) fn format_default(key: &str, value: &str) -> Result<String> {
+    let d = named_or_refused(key)?;
+    ensure!(!value.trim().eq_ignore_ascii_case("default"), crate::codes::coded("22023", format!("{key} = 'DEFAULT' is not a value here: RESET ({key}) takes the default off")));
+    taken(d, value)
+}
+
 /// A new table's format when its CREATE TABLE names none, and where it came from (I11): what CREATE's planning reads
-/// (step 8, L1 and L6), as `SHOW default_table_format` does.
+/// (step 8, L1 and L6), as `SHOW default_table_format` does. `schema` is the table's schema, as CREATE resolves it.
 #[allow(dead_code)] // (until step 8's CREATE reads it)
-pub fn table_format(lake: &Lake) -> Result<(String, Source)> { resolved(&TABLE, shown(TABLE.name), lake.node.settings.get(TABLE.var)) }
+pub async fn table_format(lake: &Lake, schema: &str) -> Result<(String, Source)> {
+    let (own, database) = stored(lake, schema, &TABLE).await?;
+    resolved(&TABLE, shown(TABLE.name), own, database, lake.node.settings.get(TABLE.var))
+}
 
 /// A new table's file format when its CREATE TABLE names none (`WITH (file_format = …)`), and where it came from (I11).
 #[allow(dead_code)] // (until step 8's CREATE reads it)
-pub fn file_format(lake: &Lake) -> Result<(String, Source)> { resolved(&FILE, shown(FILE.name), lake.node.settings.get(FILE.var)) }
+pub async fn file_format(lake: &Lake, schema: &str) -> Result<(String, Source)> {
+    let (own, database) = stored(lake, schema, &FILE).await?;
+    resolved(&FILE, shown(FILE.name), own, database, lake.node.settings.get(FILE.var))
+}
 
-/// The session's value (checked as it was set), else the node's (checked here: a setting is read as given), else Pondra's own.
-fn resolved(d: &FormatDefault, session: Option<String>, node: Option<&str>) -> Result<(String, Source)> {
+/// The schema's and the database's stored values of `d`, each with its owner's name for a refusal: the schema's record's
+/// (none for public, which has none, or for a schema that is not there), then the database's (`ddl::FORMAT_DEFAULTS_KEY`).
+async fn stored(lake: &Lake, schema: &str, d: &FormatDefault) -> Result<(Option<(String, String)>, Option<(String, String)>)> {
+    let own = lake.cat.get::<crate::ddl::Schema>(&crate::ddl::schema_key(schema)).await?.and_then(|s| s.defaults.get(d.name).map(|v| (schema.to_string(), v.clone())));
+    let database = lake.cat.get::<std::collections::BTreeMap<String, String>>(crate::ddl::FORMAT_DEFAULTS_KEY).await?.and_then(|m| m.get(d.name).map(|v| (crate::naming::lake_name(lake), v.clone())));
+    Ok((own, database))
+}
+
+/// The session's value (checked as it was set), else the schema's, the database's (each checked here, as stored: a value a
+/// later build stored is refused by name), else the node's (checked here: a setting is read as given), else Pondra's own.
+fn resolved(d: &FormatDefault, session: Option<String>, schema: Option<(String, String)>, database: Option<(String, String)>, node: Option<&str>) -> Result<(String, Source)> {
     if let Some(v) = session.filter(|v| !v.eq_ignore_ascii_case("default")) {
         return Ok((v, Source::Session));
+    }
+    if let Some((owner, v)) = schema {
+        return Ok((taken(d, &v).with_context(|| format!("schema {owner}'s {}", d.name))?, Source::Schema));
+    }
+    if let Some((owner, v)) = database {
+        return Ok((taken(d, &v).with_context(|| format!("database {owner}'s {}", d.name))?, Source::Database));
     }
     match node {
         Some(v) => Ok((taken(d, v).with_context(|| format!("the node's {}", d.var))?, Source::Node)),
@@ -447,8 +493,8 @@ pub fn now(n: &str) -> Option<String> {
     if let Some(v) = crate::txn::shown(&n).or_else(|| shown(&n)) {
         return Some(v);
     }
-    if let Some(d) = [&TABLE, &FILE].into_iter().find(|d| d.name == n) {
-        return resolved(d, None, crate::env::get(d.var).as_deref()).ok().map(|(v, _)| v); // (Pondra's own, for a node's bad one: SHOW isn't CREATE)
+    if let Some(d) = named(&n) {
+        return resolved(d, None, None, None, crate::env::get(d.var).as_deref()).ok().map(|(v, _)| v); // (Pondra's own, for a node's bad one: SHOW isn't CREATE)
     }
     let s = crate::settings::named(&n).filter(|s| s.session)?;
     (s.scope != Scope::Session).then(|| crate::env::get(s.var)).flatten().or_else(|| s.default())
@@ -914,14 +960,39 @@ mod tests {
         assert!(kept("table_format", "pondra").unwrap_err().to_string().contains("named by its CREATE TABLE's USING; SET default_table_format"));
         assert_eq!(kept("search_path", "crm").unwrap(), ("search_path".into(), "crm".into()), "any other setting is kept as given");
 
-        assert_eq!(resolved(&TABLE, Some("pondra".into()), Some("nope")).unwrap(), ("pondra".into(), Source::Session), "the session's first");
-        assert_eq!(resolved(&TABLE, Some("default".into()), Some("POndra")).unwrap(), ("pondra".into(), Source::Node), "DEFAULT: the node's");
-        assert_eq!(resolved(&FILE, None, None).unwrap(), ("parquet".into(), Source::Pondra), "else Pondra's own");
-        let e = resolved(&TABLE, None, Some("hudi")).unwrap_err();
+        assert_eq!(resolved(&TABLE, Some("pondra".into()), None, None, Some("nope")).unwrap(), ("pondra".into(), Source::Session), "the session's first");
+        assert_eq!(resolved(&TABLE, Some("default".into()), None, None, Some("POndra")).unwrap(), ("pondra".into(), Source::Node), "DEFAULT: the node's");
+        assert_eq!(resolved(&FILE, None, None, None, None).unwrap(), ("parquet".into(), Source::Pondra), "else Pondra's own");
+        let e = resolved(&TABLE, None, None, None, Some("hudi")).unwrap_err();
         assert!(format!("{e:#}").starts_with("the node's PONDRA_DEFAULT_TABLE_FORMAT: invalid value"), "{e:#}");
         assert_eq!(now("default_table_format").as_deref(), Some("pondra"), "SHOW with nothing set: Pondra's own");
         let flag = crate::settings::find(TABLE.var).and_then(|s| s.flag.map(|_| s.default()));
         assert_eq!(flag, Some(Some("pondra".into())), "pondra serve --default-table-format");
+    }
+
+    /// The chain a new table's format takes, nearest first: the session's, the schema's, the database's, the node's, Pondra's
+    /// own (`resolved`). A schema's or a database's stored value this build doesn't take is refused by name, and the
+    /// checker a schema's or a database's default is set by takes the two keys and their formats, nothing else.
+    #[test]
+    fn a_schemas_and_a_databases_default_sit_between_the_session_and_the_node() {
+        let own = |v: &str| Some(("s".to_string(), v.to_string()));
+        let database = |v: &str| Some(("d".to_string(), v.to_string()));
+        assert_eq!(resolved(&TABLE, Some("pondra".into()), own("iceberg"), database("iceberg"), None).unwrap(), ("pondra".into(), Source::Session), "the session's first, a stored one not read");
+        assert_eq!(resolved(&TABLE, Some("default".into()), own("pondra"), database("iceberg"), Some("hudi")).unwrap(), ("pondra".into(), Source::Schema), "DEFAULT: the schema's, over the database's");
+        assert_eq!(resolved(&FILE, None, own("parquet"), database("orc"), None).unwrap(), ("parquet".into(), Source::Schema), "the schema's over the database's");
+        assert_eq!(resolved(&FILE, None, None, database("parquet"), Some("orc")).unwrap(), ("parquet".into(), Source::Database), "the database's over the node's");
+        assert_eq!(resolved(&TABLE, None, None, None, Some("POndra")).unwrap(), ("pondra".into(), Source::Node), "the node's over Pondra's");
+        let e = resolved(&TABLE, None, own("iceberg"), None, None).unwrap_err();
+        assert!(format!("{e:#}").starts_with("schema s's default_table_format") && format!("{e:#}").contains("Iceberg tables come in 1.0"), "{e:#}");
+        let e = resolved(&TABLE, None, None, database("delta"), None).unwrap_err();
+        assert!(format!("{e:#}").starts_with("database d's default_table_format") && format!("{e:#}").contains("Delta tables come in 1.1"), "{e:#}");
+        assert_eq!(format_default("default_table_format", " Pondra ").unwrap(), "pondra");
+        let e = format_default("default_table_format", "DEFAULT").unwrap_err();
+        assert!(crate::codes::of(&e) == "22023" && e.to_string().contains("RESET (default_table_format)"), "{e}");
+        let e = format_default("search_path", "crm").unwrap_err();
+        assert_eq!(crate::codes::of(&e), "42601");
+        assert!(e.to_string().contains("default_table_format or default_file_format"), "{e}");
+        assert!(is_format_default("default_file_format") && !is_format_default("search_path"));
     }
 
     /// A session's language is its own (`SET language`, or the dialect's setting that names one), else the node's, else
