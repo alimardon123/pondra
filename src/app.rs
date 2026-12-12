@@ -282,8 +282,94 @@ impl App {
     /// that reads a list read now (`pondra.metrics`), whose rows this node gathers from every member
     /// (`each_node`). `here_only_for`, for a query planned for `scope`.
     pub async fn here_only_for(&self, query: &str, scope: &crate::rights::Scope) -> bool {
-        crate::query::sent() || crate::lists::now(query) || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::finish::reads_parts(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
-            || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await)
+        self.here_only_why(query, scope).await.is_some()
+    }
+
+    /// The reason `here_only_for` holds for `query`, the first check that does (in its order), with its words (`guard::Why`).
+    pub(crate) async fn here_only_why(&self, query: &str, scope: &crate::rights::Scope) -> Option<crate::guard::Why> {
+        use crate::guard::Why;
+        if crate::query::sent() {
+            return Some(Why::Sent);
+        }
+        if crate::lists::now(query) {
+            return Some(Why::ListNow);
+        }
+        if crate::temp::mentioned(query) {
+            return Some(Why::TempTable);
+        }
+        if let Some(name) = crate::temp::called(query) {
+            return Some(Why::TempCall(name));
+        }
+        if crate::temp::holds_secrets() {
+            return Some(Why::Secrets);
+        }
+        if crate::past_names::mentioned(query) {
+            return Some(Why::Past);
+        }
+        if crate::change_feed::read(query) {
+            return Some(Why::Changes);
+        }
+        if crate::finish::reads_parts(query) {
+            return Some(Why::Parts);
+        }
+        if crate::txn::open() {
+            return Some(Why::Txn);
+        }
+        if crate::set::any() {
+            return Some(Why::Settings);
+        }
+        if crate::vars::mentioned(query) {
+            return Some(Why::Variables);
+        }
+        if crate::routines::pinned(&self.lake, query, scope).await {
+            return Some(Why::Pinned);
+        }
+        if !scope.whole() {
+            return Some(Why::Grants);
+        }
+        if crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await {
+            return Some(Why::CurrentPath);
+        }
+        None
+    }
+
+    /// Where `query` runs, decided once (`spmd::Chosen`): the run path's checks in their order (`spread` "0", typed
+    /// parameters, `here_only_why`, one node), then `spmd::ready`'s. `look`: `Run` probes, counts and prints as a run does;
+    /// `Explain` only says. `tree`: its parse, for the parts planned here (`spmd::Slice::tree`).
+    pub(crate) async fn choose(&self, query: &str, tree: Option<&crate::context::Parsed>, params: &crate::engine::Params, spread: Option<&str>, look: crate::guard::Look, scope: &crate::rights::Scope) -> anyhow::Result<crate::spmd::Chosen> {
+        use crate::guard::Why;
+        use crate::spmd::Chosen;
+        if spread == Some("0") {
+            return Ok(Chosen::Here(Why::SpreadOff));
+        }
+        // (typed parameters: here only, as the nodes it would be sent to are sent its text, which doesn't carry them)
+        if !params.is_empty() {
+            return Ok(Chosen::Here(Why::Params));
+        }
+        if let Some(why) = self.here_only_why(query, scope).await {
+            return Ok(Chosen::Here(why));
+        }
+        let over = crate::spmd::Over::of(&*self.members);
+        if over.live < 2 {
+            return Ok(Chosen::Here(Why::OneNode));
+        }
+        // (boxed: a query on one node carries none of its future)
+        match Box::pin(crate::spmd::ready(&self.lake, &over, self.members.me(), query, tree, spread == Some("1"), look, scope)).await? {
+            Ok(ready) => Ok(Chosen::May(over, ready)),
+            Err(why) => Ok(Chosen::Here(why)),
+        }
+    }
+
+    /// Where a plain EXPLAIN's query would run, and why, said without running anything (`choose` as `Look::Explain`, then
+    /// `spmd::would`). It never fails the EXPLAIN: an error is its reason (`Why::Failed`).
+    pub(crate) async fn choice(&self, query: &str, params: &crate::engine::Params, spread: Option<&str>, scope: &crate::rights::Scope) -> crate::guard::Choice {
+        use crate::spmd::Chosen;
+        let said = match self.choose(query, None, params, spread, crate::guard::Look::Explain, scope).await {
+            Ok(Chosen::Here(why)) => return crate::guard::Choice::here(why),
+            Ok(Chosen::May(over, ready)) => Box::pin(crate::spmd::would(&self.lake, &over, ready, self.members.me(), query, scope)).await,
+            Err(e) => Err(e),
+        };
+        said.unwrap_or_else(|e| crate::guard::Choice::here(crate::guard::Why::Failed(format!("{e:#}"))))
     }
 
     /// A query on one of the node's turns (`TURNS`): a query run inside another one this task runs
@@ -318,21 +404,34 @@ impl App {
             // (a plain EXPLAIN ANALYZE spreads as its query would, and answers what each member's steps ran: step 11.2)
             let analyzed = crate::explain::analyzed(query, tree);
             let spread_sql = analyzed.as_deref().unwrap_or(query);
-            // (typed parameters: here only, as the nodes it would be sent to are sent its text, which doesn't carry them)
-            let over = if spread == Some("0") || !params.is_empty() || self.here_only_for(spread_sql, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
-            // (boxed, and only with nodes to spread over: its future is 300 KB, which every query on one node carried)
-            let spread_out = match over.live > 1 {
-                // (the parse goes along for the parts planned here (`spmd::Slice::tree`); an EXPLAIN ANALYZE spreads
-                // its query, another text, parsed where it is planned)
-                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, tree.filter(|_| analyzed.is_none()), spread == Some("1"), analyzed.is_some(), scope)).await,
-                false => Ok(None),
+            // (a plain EXPLAIN on a cluster says where its query would run, and why: `choice`, said and not run (E1))
+            let told: Option<Vec<(String, String)>> = match explained && analyzed.is_none() && self.members.nodes().len() > 1 {
+                true => match crate::explain::plain(query, tree) {
+                    Some(q) => Some(Box::pin(self.choice(&q, params, spread, scope)).await.rows()), // (rows at once: 24 B held, not a Choice)
+                    None => None,
+                },
+                false => None,
+            };
+            let me = self.members.me();
+            // (the parse goes along for the parts planned here (`spmd::Slice::tree`); an EXPLAIN ANALYZE spreads its query,
+            // another text, parsed where it is planned)
+            let spread_tree = tree.filter(|_| analyzed.is_none());
+            // (`choose` keeps it here, or says where it may spread; the spread is boxed, and only with nodes to spread over: its
+            // future is 300 KB, which every query on one node carried)
+            let (over, spread_out) = match self.choose(spread_sql, spread_tree, params, spread, crate::guard::Look::Run, scope).await {
+                Ok(crate::spmd::Chosen::May(over, ready)) => {
+                    let out = Box::pin(crate::spmd::query(&self.lake, &over, me, spread_sql, spread_tree, ready, analyzed.is_some(), scope)).await;
+                    (over, out)
+                }
+                Ok(crate::spmd::Chosen::Here(_)) => (crate::spmd::Over::here(), Ok(None)),
+                Err(e) => (crate::spmd::Over::here(), Err(e)),
             };
             match spread_out {
                 Ok(Some(batches)) => {
                     crate::chosen::note(|| format!("spread over {} nodes", over.nodes.len()));
                     crate::guard::ran_spread(&self.lake, spread_sql, start.elapsed()); // (an EXPLAIN ANALYZE's time is its query's: it ran its spread plan)
                     crate::history::spread(over.nodes.len());
-                    return Ok((batches, true));
+                    return Ok((batches, true, None));
                 }
                 Ok(None) => crate::chosen::note(|| "here".into()),
                 Err(e) => {
@@ -378,7 +477,7 @@ impl App {
                 };
                 crate::guard::ran_here(&self.lake, query, bytes, took);
             }
-            Ok((out, false))
+            Ok((out, false, told))
         });
         let requests = crate::requests::Requests::within_current(); // (its bucket requests, its statement's too: EXPLAIN ANALYZE says them)
         let run = crate::requests::counting(requests.clone(), run);
@@ -386,13 +485,18 @@ impl App {
         add(&m.queries, 1);
         add(&m.query_us, start.elapsed().as_micros() as u64);
         match out {
-            Ok((batches, spread)) => {
+            Ok((batches, spread, told)) => {
                 let handed = crate::query::handed(); // (rows sent in pieces: the batches went to the door, which holds none here)
                 if handed.is_none() {
                     crate::learned::ran(&self.lake, query, planned, start.elapsed()); // (never worse: facts that made it slower twice are set aside)
                 }
                 add(&m.spread, spread as u64);
                 crate::history::rows(handed.unwrap_or_else(|| batches.iter().map(|b| b.num_rows() as u64).sum()));
+                // (a plain EXPLAIN's rows where its query would run, after DataFusion's: before `answered`, so its files' names read)
+                let batches = match &told {
+                    Some(rows) => crate::explain::with_rows(batches, rows)?,
+                    None => batches,
+                };
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
                 // (a spread one's members made theirs, which aren't known here: none said, not a part)
                 let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts())? } else { batches };

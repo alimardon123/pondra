@@ -329,7 +329,10 @@ node signs it with the lake's credentials once the caller may make it:
 - a file's size (`HEAD`), or a listing of the table's folder: the right to read or write it;
 - a file written (a `PUT`, or a multipart upload): `INSERT`, `UPDATE` or `DELETE` on it.
 
-The file must be the table's: in its folder, or for a read, one its version names. A whole `PUT`
+The file must be the table's. A write goes in its folder. A read is of its metadata, or of a data
+file a version the reader may still read names: the current one, or one before it whose file a change
+replaced, until the retention lets that file go. A stray file in the folder, which no commit made the
+table's, isn't signed for its bytes. A whole `PUT`
 and a multipart upload's end are signed with `If-None-Match: *`, so a write never replaces a file:
 an engine that may only `INSERT` can't rewrite rows already committed. The catalog never signs a
 delete (a table's files go when its upkeep finds no version naming them), a copy, or another of

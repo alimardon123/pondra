@@ -13,6 +13,8 @@ pub static SHARING: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         r.section_mut::<crate::connections::ConnectionTypes>().add(&TABLES);
         r.section_mut::<crate::ext::Sources>().add(&SOURCE); // (a share's tables, read as files: their links are the provider's)
+        r.section_mut::<crate::objects::Listers>().add(&crate::shares::SHARES); // (the shares and their recipients, listed by their kinds)
+        r.section_mut::<crate::objects::Listers>().add(&crate::shares::RECIPIENTS);
         r.section_mut::<crate::lake_state::Registered>().add::<Endpoint>(); // (and what a lake keeps for its own door)
         #[cfg(feature = "doors")]
         r.section_mut::<crate::lake_state::Registered>().add::<crate::sharing::Used>();
