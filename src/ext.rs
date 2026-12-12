@@ -487,12 +487,58 @@ async fn retyped_meta(spec: &Spec) -> Result<Option<TableMeta>> {
     Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(spec.clone()); entry }))
 }
 
+/// What an `ext:` table reads that is neither files nor another engine's table, under its connection type's name: a Kafka
+/// topic, a Delta Sharing share. Its extension adds it (`Sources`).
+pub struct Source {
+    pub format: &'static str,
+    /// The table as it is now: its files (a topic's partitions, a share's links: the provider's, ADR-046) and columns.
+    pub resolve: for<'a> fn(&'a Lake, &'a Spec, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<TableMeta>>,
+    /// Its rows, read its own way (a topic's records); None: as another engine's table's files are (`scan::read`).
+    #[allow(clippy::type_complexity)]
+    pub read: Option<for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, &'a [&'a DataFile], &'a datafusion::arrow::datatypes::SchemaRef, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<datafusion::prelude::DataFrame>>>,
+    /// The options ATTACH keeps, from those it was given (a share's token kept as a secret).
+    #[allow(clippy::type_complexity)]
+    pub accept: Option<for<'a> fn(&'a Lake, &'a str, &'a str, BTreeMap<String, String>, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<BTreeMap<String, String>>>>,
+    /// COPY … TO a URL that starts with this (`kafka://`): the rows written there.
+    #[allow(clippy::type_complexity)]
+    pub copy_to: Option<(&'static str, for<'a> fn(&'a Lake, datafusion::prelude::DataFrame, &'a str, &'a BTreeMap<String, String>, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<serde_json::Value>>)>,
+}
+
+/// The registry's sources (`Source`).
+#[derive(Default)]
+pub struct Sources(Vec<&'static Source>);
+
+impl crate::registry::Section for Sources {
+    const NAME: &'static str = "sources";
+
+    fn check(&self, _: &crate::registry::Registry) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        match self.0.iter().find(|s| !seen.insert(s.format)) {
+            Some(s) => Err(format!("{}: two sources of one name", s.format)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Sources {
+    pub fn add(&mut self, s: &'static Source) { self.0.push(s) }
+}
+
+/// The source of `format`, if an extension adds one.
+pub fn source(format: &str) -> Option<&'static Source> { crate::registry::get().find::<Sources>()?.0.iter().copied().find(|s| s.format == format) }
+
+/// The writer of COPY … TO `to`, when a source's URL starts it (`kafka://`).
+#[allow(clippy::type_complexity)]
+pub fn sink(to: &str) -> Option<for<'a> fn(&'a Lake, datafusion::prelude::DataFrame, &'a str, &'a BTreeMap<String, String>, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<serde_json::Value>>> {
+    crate::registry::get().find::<Sources>()?.0.iter().find_map(|s| s.copy_to.filter(|(at, _)| to.starts_with(at)).map(|(_, f)| f))
+}
+
 /// The files, their schema, and (Parquet) each file's rows and column ranges from its footer.
 async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Result<TableMeta> {
-    match spec.format.as_str() {
-        "kafka" => return Ok({ let mut entry = crate::kafka_client::resolve(lake, &spec.urls[0], scope).await?; entry.ext = Some(spec.clone()); entry }),
-        "share" => return Ok({ let mut entry = crate::sharing_client::read(lake, spec, scope).await?; entry.ext = Some(spec.clone()); entry }), // (its files' links are the provider's: ADR-046)
-        _ => {}
+    if let Some(s) = source(&spec.format) {
+        let mut entry = (s.resolve)(lake, spec, scope).await?;
+        entry.ext = Some(spec.clone());
+        return Ok(entry);
     }
     if let Some(f) = crate::table_formats::named(&spec.format) {
         if f.past.iter().any(|o| spec.options.contains_key(*o)) {
@@ -552,11 +598,12 @@ pub fn ranged(spec: &Spec) -> bool { crate::table_formats::is(&spec.format) || m
 /// columns (outside the lake, a file may change under the same name). Parquet and the other files
 /// are read by `ext_names::read`, the reader a page shares.
 pub async fn read(lake: &Lake, ctx: &datafusion::prelude::SessionContext, files: &[&DataFile], schema: &datafusion::arrow::datatypes::SchemaRef, spec: &Spec, table: Option<&crate::scan::Table>, scope: &crate::rights::Scope) -> Result<datafusion::prelude::DataFrame> {
-    if crate::table_formats::is(&spec.format) || spec.format == "share" {
-        return crate::scan::read(ctx, files, schema, table).await; // (another engine's table, or a share: its partition values, its deletes)
+    let source = source(&spec.format);
+    if let Some(read) = source.and_then(|s| s.read) {
+        return read(lake, ctx, files, schema, scope).await; // (a topic)
     }
-    if spec.format == "kafka" {
-        return crate::kafka_client::read(lake, ctx, files, schema, scope).await; // (a topic)
+    if crate::table_formats::is(&spec.format) || source.is_some() {
+        return crate::scan::read(ctx, files, schema, table).await; // (another engine's table, or a share: its partition values, its deletes)
     }
     crate::ext_names::formats_into(lake, ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
     crate::ext_names::read(ctx, files, schema, spec).await
@@ -953,8 +1000,8 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
         false => format!("ATTACH … (TYPE {kind}) takes a {}:// URL: {}", t.schemes.join(":// or "), t.about),
     }));
     let mut options = options;
-    if kind == "share" {
-        options = crate::sharing_client::accept(lake, name, url, options, scope).await?; // (its token kept as a secret)
+    if let Some(accept) = source(kind).and_then(|s| s.accept) {
+        options = accept(lake, name, url, options, scope).await?; // (a share's token kept as a secret)
     }
     if let Some(k) = options.keys().find(|k| !t.options.iter().any(|o| o.name != "url" && o.name == k.as_str())) {
         let known: Vec<&str> = t.option_names().into_iter().filter(|o| *o != "url").collect();

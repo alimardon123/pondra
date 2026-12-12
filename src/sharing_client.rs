@@ -12,6 +12,7 @@ pub static SHARING: crate::registry::BuiltIn = crate::registry::BuiltIn {
     requires: &[],
     register: |r| {
         r.section_mut::<crate::connections::ConnectionTypes>().add(&TABLES);
+        r.section_mut::<crate::ext::Sources>().add(&SOURCE); // (a share's tables, read as files: their links are the provider's)
         r.section_mut::<crate::lake_state::Registered>().add::<Endpoint>(); // (and what a lake keeps for its own door)
         #[cfg(feature = "doors")]
         r.section_mut::<crate::lake_state::Registered>().add::<crate::sharing::Used>();
@@ -20,6 +21,14 @@ pub static SHARING: crate::registry::BuiltIn = crate::registry::BuiltIn {
         let refused = r.section_mut::<crate::refusals::Refusals>();
         crate::shares::REFUSED.iter().for_each(|e| refused.add(e));
     },
+};
+
+const SOURCE: crate::ext::Source = crate::ext::Source {
+    format: "share",
+    resolve: |lake, spec, scope| Box::pin(read(lake, spec, scope)),
+    read: None,
+    accept: Some(|lake, name, url, options, scope| Box::pin(accept(lake, name, url, options, scope))),
+    copy_to: None,
 };
 
 const TABLES: crate::connections::ConnectionType = {
