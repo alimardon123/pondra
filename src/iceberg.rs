@@ -1075,13 +1075,37 @@ pub fn list_schema() -> String {
     json!({"type": "record", "name": "manifest_file", "fields": fields}).to_string()
 }
 
+/// A staged create's metadata folder (`iceberg_rest::create`), made now on a lake on disk: DuckDB writes the table's
+/// manifest there itself before it commits, and makes no folder for it. A bucket has none to make.
+pub(crate) fn staged_folder(lake: &Lake, folder: &str) -> Result<()> {
+    let metadata = lake.full(&format!("data/{folder}/metadata"));
+    if crate::ext::on_disk(&metadata) {
+        let dir = metadata.strip_prefix("file://").unwrap_or(&metadata);
+        std::fs::create_dir_all(dir).with_context(|| format!("{dir}: the folder a staged table's metadata goes in"))?;
+    }
+    Ok(())
+}
+
 /// A table's current version, as the catalog answers it (`metadata-location`, `metadata`).
 pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
-    if let Some(meta) = lake.table_meta_if(table).await?.filter(|m| told(m)) {
-        anyhow::ensure!(meta.publish.iter().any(|f| f == "iceberg"), "not published"); // (another engine commits to a published table)
-        return Ok(derive(lake, table, &meta, true, true).await?.context("not published")?.1);
+    let mut out = match lake.table_meta_if(table).await?.filter(|m| told(m)) {
+        Some(meta) => {
+            anyhow::ensure!(meta.publish.iter().any(|f| f == "iceberg"), "not published"); // (another engine commits to a published table)
+            derive(lake, table, &meta, true, true).await?.context("not published")?.1
+        }
+        None => current(lake, table).await?.1,
+    };
+    commented(lake, table, &mut out).await?;
+    Ok(out)
+}
+
+/// The table's comment (COMMENT ON TABLE) in a load's answer, as Iceberg's properties say one: `comment`, which the
+/// catalog's engines read (Spark's DESCRIBE, PyIceberg's `properties`).
+async fn commented(lake: &Lake, table: &str, out: &mut Value) -> Result<()> {
+    if let Some(comment) = lake.cat.get::<String>(&crate::objects::comment_key("relation", table)).await? {
+        out["metadata"]["properties"]["comment"] = comment.into();
     }
-    Ok(current(lake, table).await?.1)
+    Ok(())
 }
 
 /// A table's published state and its current version (`loaded`): its metadata built from the catalog's record
@@ -1129,7 +1153,9 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
 /// versions before its current one only when the client loads them all (`history`: not `snapshots=refs`).
 pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64, history: bool) -> Result<Value> {
     if !is_published(lake, table).await? || lake.table_meta_if(table).await?.is_some_and(|m| told(&m)) {
-        return Ok(derived(lake, table, true, history).await?.context("no such table")?.1);
+        let mut out = derived(lake, table, true, history).await?.context("no such table")?.1;
+        commented(lake, table, &mut out).await?;
+        return Ok(out);
     }
     let (st, mut out) = current(lake, table).await?;
     let listed = reaching_back(&st.snapshots, st.listed_from, crate::log::now_ms(), retain_ms);
@@ -1138,6 +1164,7 @@ pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64, history: bo
         out["metadata"]["snapshots"] = json!(listed.iter().map(|(s, _)| s).collect::<Vec<_>>());
         out["metadata"]["snapshot-log"] = json!(listed.iter().map(|(s, _)| json!({"snapshot-id": s["snapshot-id"], "timestamp-ms": s["timestamp-ms"]})).collect::<Vec<_>>());
     }
+    commented(lake, table, &mut out).await?; // (the answer's alone: the objects written above are the version's)
     Ok(out)
 }
 
@@ -2300,7 +2327,7 @@ pub(crate) fn instead(table: &str, asked: &Value) -> Result<(), Refusal> {
     if updates.iter().any(|u| u["action"] == "remove-snapshot-ref" && u["ref-name"] == "main") {
         return Err(bad(format!("a replace of {table} in a transaction of several tables: commit it on its own, which Pondra takes as its CREATE OR REPLACE TABLE {table}"))); // (on its own: `iceberg_rest::replaced`)
     }
-    if asks(&["remove-snapshots"]).is_some() {
+    if updates.iter().any(|u| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_some_and(|ids| !ids.is_empty())) { // (none named: nothing asked, `iceberg_rest::update`)
         return Err(bad(format!("an expiry of {table}'s snapshots (Spark's expire_snapshots): Pondra lets a table's past go itself, once the lake's retention passes (pondra serve --retain-secs), and its Iceberg metadata lists only the snapshots still kept")));
     }
     if let Some(u) = asks(&["add-spec", "set-default-spec", "remove-partition-specs"]) {
@@ -2552,13 +2579,14 @@ fn inside(lake: &Lake, uri: &str) -> Option<String> {
     (!rest.split('/').any(|p| p == ".." || p == "." || p.is_empty())).then_some(rest)
 }
 
-/// A schema change's requirements, checked against the table as published: its uuid, its schema
+/// A schema change's requirements, checked against the table as published: its uuid, its schema, its sort order
 /// and its main snapshot (409 when it changed since the writer read it).
 pub(crate) fn requirements(meta: &Value, asked: &Value) -> Result<(), Refusal> {
     for r in asked["requirements"].as_array().into_iter().flatten() {
         let ok = match r["type"].as_str().unwrap_or_default() {
             "assert-table-uuid" => r["uuid"] == meta["table-uuid"],
             "assert-current-schema-id" => r["current-schema-id"] == meta["current-schema-id"],
+            "assert-default-sort-order-id" => r["default-sort-order-id"] == meta["default-sort-order-id"],
             "assert-last-assigned-field-id" => r["last-assigned-field-id"] == meta["last-column-id"],
             "assert-ref-snapshot-id" => r["snapshot-id"] == meta["current-snapshot-id"],
             k => return Err(bad(format!("requirement {k}: not one Pondra checks with this change"))),

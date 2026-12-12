@@ -467,7 +467,7 @@ pub enum Stmt {
     Delete(String, Option<String>),                      // table, WHERE
     Truncate(Vec<String>),                               // TRUNCATE a, b, …: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
-    SetOptions(String, Vec<(String, String)>),           // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600')
+    SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
     AddKey(String, Vec<String>),                          // table, ALTER TABLE … ADD PRIMARY KEY (its columns): made again as a keyed table (`replace::add_key`)
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
     Merge(Box<crate::change::Merge>),                     // MERGE INTO … (`change.rs`)
@@ -527,7 +527,7 @@ impl Stmt {
     pub fn table(&self) -> String {
         match self {
             Stmt::Create(c) => object(&c.name),
-            Stmt::Define(t, _) | Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) | Stmt::CopyInto(t, ..) => t.clone(),
+            Stmt::Define(t, _) | Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) | Stmt::CopyInto(t, ..) => t.clone(),
             Stmt::Ddl(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) => String::new(),
             Stmt::TempView(v, ..) | Stmt::TempSecret(v, ..) | Stmt::TempRoutine(v, ..) => v.clone(),
             Stmt::Merge(m) => m.target.clone(),
@@ -570,7 +570,7 @@ impl Stmt {
             Stmt::Update(_, set, w) => Stmt::Update(table, set, w),
             Stmt::Delete(_, w) => Stmt::Delete(table, w),
             Stmt::AddColumn(_, c, ty, i, place) => Stmt::AddColumn(table, c, ty, i, place),
-            Stmt::SetOptions(_, o) => Stmt::SetOptions(table, o),
+            Stmt::SetOptions(_, o, tblprops) => Stmt::SetOptions(table, o, tblprops),
             Stmt::Define(_, spec) => Stmt::Define(table, spec),
             Stmt::Merge(mut m) => {
                 m.target = table;
@@ -958,7 +958,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
-            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), exprs.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))]),
+            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), exprs.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))], false),
             // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
             [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
@@ -973,10 +973,15 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             },
             // (a list that says what the table means: its label, synonyms, … (`about.rs`), beside its options)
             [ast::AlterTableOperation::SetOptionsParens { options }] if crate::about::says_meaning(options) => crate::about::table_set(object(&a.name), options),
-            [ast::AlterTableOperation::SetOptionsParens { options } | ast::AlterTableOperation::SetTblProperties { table_properties: options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
+            [ast::AlterTableOperation::SetOptionsParens { options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
                 ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
                 _ => None,
-            }).collect::<Option<_>>()?),
+            }).collect::<Option<_>>()?, false),
+            // (Spark's and Hive's TBLPROPERTIES: a bag of properties, so another engine's key is kept whether it is dotted or not)
+            [ast::AlterTableOperation::SetTblProperties { table_properties: options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
+                ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
+                _ => None,
+            }).collect::<Option<_>>()?, true),
             _ => return None,
         },
         Statement::Delete(d) => {
@@ -1315,7 +1320,7 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
             }
         }
         // (files written from now on follow them; the ones before keep their order until merged)
-        Stmt::SetOptions(_, options) => {
+        Stmt::SetOptions(_, options, tblprops) => {
             let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
             let mut taken = vec![];
             let mut off: Vec<String> = vec![];
@@ -1334,6 +1339,11 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
                     // for them (Iceberg's table properties); '' takes one out.
                     p if p.contains('.') && v.is_empty() => drop(spec["properties"].as_object_mut().map(|o| o.remove(p))),
                     p if p.contains('.') => spec["properties"][p] = j!(v),
+                    // (a TBLPROPERTIES list's comment is the table's, COMMENT ON TABLE: not a property)
+                    "comment" if *tblprops => return Err(crate::codes::coded("42601", "comment: a table's comment is COMMENT ON TABLE t IS '…'")),
+                    // (TBLPROPERTIES: any other key is another engine's property, kept as a dotted one is; '' takes it out)
+                    other if *tblprops && v.is_empty() => drop(spec["properties"].as_object_mut().map(|o| o.remove(other))),
+                    other if *tblprops => spec["properties"][other] = j!(v),
                     other => return Err(crate::codes::coded("42601", format!("{other}: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by, retention and file_format, other engines' properties (write.delete.mode = 'merge-on-read'){}", crate::about::table_keys_said()))),
                 }
             }
@@ -2949,7 +2959,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             return raced(c.if_not_exists, &object(&c.name), Box::pin(define(app, &table, &spec)).await);
         }
         Stmt::Define(_, spec) => return Box::pin(define(app, &table, spec)).await,
-        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) => {
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) => {
             return match alter_spec(lake, &table, &stmt).await? {
                 Some(spec) => Box::pin(define(app, t, &spec)).await,
                 None => Ok(j!({"table": t, "unchanged": true})),
@@ -3958,7 +3968,7 @@ mod section {
             Some(Stmt::Delete(t, w)) => format!("delete {t} {w:?}"),
             Some(Stmt::Truncate(ts)) => format!("truncate {ts:?}"),
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
-            Some(Stmt::SetOptions(t, o)) => format!("set options {t} {o:?}"),
+            Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
             Some(Stmt::AddKey(t, key)) => format!("add key {t} {key:?}"),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
             Some(Stmt::Merge(m)) => format!("merge {}", m.sql),
@@ -4162,7 +4172,7 @@ mod tests {
         let lake = Lake::open(&format!("memory://options-off-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         crate::auth::as_node(async {
             create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["ts", "Timestamp(Microsecond, None)"]], "key": ["id"], "ttl": "ts:3600", "order_by": "ts", "retention": "30 days"}"#).await.unwrap();
-            let set = |o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+            let set = |o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), false);
             let spec = alter_spec(&lake, "t", &set(&[("ttl", ""), ("order_by", ""), ("retention", "")])).await.unwrap().expect("a change");
             assert_eq!(serde_json::from_str::<Value>(&spec).unwrap()["off"], j!(["ttl", "order_by", "retention"]));
             create_table(&lake, "t", &spec).await.unwrap();
@@ -4170,6 +4180,31 @@ mod tests {
             assert_eq!((m.ttl, m.order, m.retention_secs), (None, None, None));
             let again = alter_spec(&lake, "t", &set(&[("ttl", "")])).await.unwrap().expect("a change");
             assert_eq!(create_table(&lake, "t", &again).await.unwrap(), j!({"table": "t", "publish": m.publish}), "nothing to take off");
+        })
+        .await;
+    }
+
+    /// Spark's TBLPROPERTIES is a bag of properties: another engine's key is kept whether it is dotted or not (`owner_team`),
+    /// and '' takes it out; its `comment` is the table's, COMMENT ON TABLE. `SET (…)` still refuses an undotted key it doesn't
+    /// know (a typo there must fail).
+    #[tokio::test]
+    async fn tblproperties_keeps_another_engines_key() {
+        let lake = Lake::open(&format!("memory://tblprops-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        crate::auth::as_node(async {
+            create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.unwrap();
+            let set = |tblprops: bool, o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), tblprops);
+            let spec = alter_spec(&lake, "t", &set(true, &[("owner_team", "fin")])).await.unwrap().expect("a change");
+            create_table(&lake, "t", &spec).await.unwrap();
+            let m = lake.cat.get::<TableMeta>(&table_key("t")).await.unwrap().expect("made");
+            assert_eq!(m.properties.get("owner_team").map(String::as_str), Some("fin"), "kept for other engines");
+            let unset = alter_spec(&lake, "t", &set(true, &[("owner_team", "")])).await.unwrap().expect("a change");
+            create_table(&lake, "t", &unset).await.unwrap();
+            assert!(lake.cat.get::<TableMeta>(&table_key("t")).await.unwrap().expect("made").properties.get("owner_team").is_none(), "'' takes it out");
+            let refused = alter_spec(&lake, "t", &set(false, &[("owner_team", "fin")])).await.err().expect("refused");
+            assert_eq!(crate::codes::of(&refused), "42601", "{refused:#}");
+            let comment = alter_spec(&lake, "t", &set(true, &[("comment", "x")])).await.err().expect("refused");
+            assert_eq!(crate::codes::of(&comment), "42601", "{comment:#}");
+            assert!(format!("{comment:#}").contains("COMMENT ON TABLE"), "{comment:#}");
         })
         .await;
     }
@@ -4215,7 +4250,7 @@ mod tests {
             let some = crate::query::raw(&lake, &ctx, "t", &meta, None, &scope).await?.filter(datafusion::prelude::col("i").gt_eq(datafusion::prelude::lit(2990i64)))?;
             assert_eq!(count(some).await?, 10, "a filter on Vortex's files");
             // Its file_format taken off (`RESET (file_format)`): new files are Parquet, and these read as the Vortex they are.
-            let spec = alter_spec(&lake, "t", &Stmt::SetOptions("t".into(), vec![("file_format".into(), String::new())])).await?.expect("a change");
+            let spec = alter_spec(&lake, "t", &Stmt::SetOptions("t".into(), vec![("file_format".into(), String::new())], false)).await?.expect("a change");
             create_table(&lake, "t", &spec).await?;
             let meta = lake.cat.get::<TableMeta>(&table_key("t")).await?.expect("made");
             assert!(meta.file_format.is_empty() && meta.files.iter().all(|f| f.format == "vortex"), "{:?}", meta.file_format);

@@ -68,14 +68,16 @@ version for up to `--tier-secs`. `POST /tier` (with the admin token) writes the 
 |---|---|
 | `GET /v1/config` | the catalog's settings and the list of endpoints it serves. Clients read it to know what to ask for |
 | `GET /v1/namespaces` | every namespace |
-| `POST /v1/namespaces` | make one, as `CREATE SCHEMA` does, in this database (an attached one's are made by its own nodes). A property other than `owner` is refused, since a schema keeps none. `409 AlreadyExistsException` if it is there |
-| `GET`, `HEAD /v1/namespaces/{ns}` | one namespace. `404 NoSuchNamespaceException` if there is none |
+| `POST /v1/namespaces` | make one, as `CREATE SCHEMA` does, in this database (an attached one's are made by its own nodes). Its `comment` property is the schema's comment (`COMMENT ON SCHEMA`); a property other than `owner` and `comment` is refused, since a schema keeps none but a comment. `409 AlreadyExistsException` if it is there |
+| `GET`, `HEAD /v1/namespaces/{ns}` | one namespace, with its `comment` property when it has one. `404 NoSuchNamespaceException` if there is none |
+| `POST /v1/namespaces/{ns}/properties` | update and remove a namespace's properties. Only `comment` is one (`COMMENT ON SCHEMA`, set or taken off by `IS NULL`): another key is refused, and so is a key both removed and updated (`422`). Answers `updated`, `removed` and `missing` (a removal the namespace didn't have). `200` |
 | `DELETE /v1/namespaces/{ns}` | `DROP SCHEMA`. `204`; `409 NamespaceNotEmptyException` while it holds anything |
 | `GET /v1/namespaces/{ns}/tables` | the tables of a namespace (not a keyed one that publishes no Iceberg) |
 | `GET`, `HEAD /v1/namespaces/{ns}/tables/{table}` | load a table: `metadata-location`, the current metadata, and `config`. `404 NoSuchTableException` if there is none |
 | `POST /v1/namespaces/{ns}/tables/{table}` | commit an append or a change of rows. See [appending](#appending) |
 | `POST /v1/namespaces/{ns}/tables/{table}/plan` | plan a scan: the files to read and their delete files. See [planning on the server](#planning-on-the-server) |
 | `POST /v1/namespaces/{ns}/tables/{table}/tasks` | a later page of a big plan, by the token the plan gave for it |
+| `POST /v1/namespaces/{ns}/tables/{table}/sign` | sign a request an engine makes of the table's files in a bucket, with the lake's credentials. See [engines without the bucket's keys](#engines-without-the-buckets-keys) |
 | `POST /v1/transactions/commit` | commit changes to several tables of a database at once: all or none. `204` |
 | `POST /v1/namespaces/{ns}/tables` | make a table, as `CREATE TABLE … WITH (publish = 'iceberg')` does. See [making tables](#making-tables) |
 | `DELETE /v1/namespaces/{ns}/tables/{table}` | `DROP TABLE`, its files with it. `204` |
@@ -148,10 +150,16 @@ the snapshot and filter, and the node answers with the files to read. The client
   and its pages read them once, and each plan prunes them by its own filter in memory. They count against the
   node's memory, which takes them back when queries need it.
 - **An incremental scan (`start-snapshot-id`) is refused.** Plan each snapshot's scan instead.
+- **PyIceberg 0.12 can't read a planned file whose partition value is NULL.** The node writes a NULL partition
+  value as `null`, as the specification and Iceberg's Java do, and PyIceberg's model takes no `null` there. For a
+  table partitioned by a column that holds NULLs, set PyIceberg's `scan-planning-mode` to `client` (below) until it
+  does: it then reads the table's manifests itself, and gets every row.
 - **With `PONDRA_ICEBERG_FILES=asked`, a commit writes nothing to the table's Iceberg folder.** The node writes a
   version's manifests, list and metadata when a client first loads that version, so clients that plan on the server
   never cause them (a keyed table's commit still writes its manifests). Every node writes the same bytes, so two loads at once write one object. Leave it at `round` when
-  an engine reads the table's folder itself (Snowflake, Athena, DuckDB's `iceberg_scan`).
+  an engine reads the table's folder itself (Snowflake, Athena, DuckDB's `iceberg_scan`), or when the table must stand
+  alone: with `round`, a published table's folder always holds its current version whole, so it is read with every node
+  stopped, or registered in another catalog; with `asked`, only the versions a client has loaded.
 
 To plan on the client, as before, set the client's own `scan-planning-mode` to `client`. It reads the
 same rows:
@@ -222,8 +230,10 @@ What a commit may contain:
 | data files | Parquet, under the table's `data/` folder: the ones the snapshots add, and the table's files they remove (copy-on-write) |
 | position-delete files | Parquet, under the table's `data/` folder (merge-on-read): each file they name must be the table's; reads skip those rows |
 | equality-delete files | on a keyed table, by its key's fields: delete markers for those keys |
-| properties | `set-properties` and `remove-properties` alone: `ALTER TABLE … SET TBLPROPERTIES`, run as the caller (`write.delete.mode` and the like) |
+| properties | `set-properties` and `remove-properties` alone: a `comment` is the table's comment (`COMMENT ON TABLE`, a removal takes it off), and every other key is kept for other engines in `ALTER TABLE … SET TBLPROPERTIES`, run as the caller (`write.delete.mode` and the like, dotted or not) |
 | a schema change | `add-schema` and `set-current-schema` alone (with the name mapping's `set-properties`): each field added, renamed, widened or dropped is that `ALTER TABLE`, run as the caller |
+| a sort order | `add-sort-order` and `set-default-sort-order` alone, as `ALTER TABLE … SET (cluster_by = …)`: the fields are columns, identity and ascending (`-1` is the order just added); a descending or transformed field is refused |
+| nothing to change | a commit with no update, or one that removes no snapshot, is answered with the table as it is once its requirements hold: what Spark's and PyIceberg's expiries send when no snapshot is old enough |
 
 Everything else is refused with a `400 BadRequestException` that says why: a snapshot that does
 `replace` (another engine's compaction), a schema change Pondra's `ALTER TABLE` can't make (a
@@ -306,8 +316,29 @@ spark-sql \
   -e "INSERT INTO pondra.default.events VALUES (4, 'view', 0.0)"
 ```
 
-A lake on object storage needs the engine to reach the bucket too: for PyIceberg on R2 or S3, add
-`py-io-impl` set to `pyiceberg.io.fsspec.FsspecFileIO` and the `s3.*` properties.
+## Engines without the bucket's keys
+
+A lake in a bucket (S3, R2, MinIO) hands no engine its keys. A table's load answer turns on remote
+signing in its `config`: `s3.remote-signing-enabled` for Iceberg's Java clients, `s3.signer` for
+PyIceberg (on its fsspec files, `py-io-impl`: PyArrow's don't sign), the table's own signing route as
+`s3.signer.endpoint`, and the bucket's `s3.endpoint` and region. The engine sends each request it
+would make of the bucket to `POST /v1/namespaces/{ns}/tables/{table}/sign` with its token, and the
+node signs it with the lake's credentials once the caller may make it:
+
+- a file's bytes: the right to read the whole table, as a load asks;
+- a file's size (`HEAD`), or a listing of the table's folder: the right to read or write it;
+- a file written (a `PUT`, or a multipart upload): `INSERT`, `UPDATE` or `DELETE` on it.
+
+The file must be the table's: in its folder, or for a read, one its version names. A whole `PUT` is
+signed with `If-None-Match: *`, so a write never replaces a file. The catalog never signs a delete
+(a table's files go when its upkeep finds no version naming them), a copy, or another of S3's
+requests (ACLs, tags, a bucket's settings), so a grant decides what an engine reads and writes, and
+a revoked one stops its next request. An engine needs nothing but the catalog's URI and its token.
+
+Iceberg signs S3's requests alone: a lake on GCS, Azure or a disk answers no signing `config`, and
+an engine reaches those files with its own credentials (for PyIceberg on GCS or Azure, the `gcs.*`
+or `adls.*` properties). PyIceberg reads and appends through signing in the harness; Spark's signing
+client has not been run against it here.
 
 ## Tokens
 

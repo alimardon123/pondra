@@ -1165,6 +1165,7 @@ def outside():
     with psycopg.connect(f"host=127.0.0.1 port={pgp} user=admin password=a dbname=lake", autocommit=True) as c:
         c.execute("COPY (SELECT 2 AS b) TO 's3://ext/out/pg.parquet'")
     checks["…from the Postgres port too"] = pq.read_table(io.BytesIO(got("out/pg.parquet"))).to_pylist() == [{"b": 2}]
+    checks.update(remote_signed(s3p, s3))
     [n.kill() for n in nodes]
     sim.kill()
     server.shutdown()
@@ -1174,6 +1175,73 @@ def outside():
     if not all(checks.values()):
         sys.exit(1)
     return f"files outside the lake (S3, a web server, this machine), secrets: all {len(checks)} checks pass"
+
+
+def remote_signed(s3p, s3):
+    """Remote signing (the catalog review's C3): a lake in a bucket, whose node holds the bucket's key, and engines that
+    hold none. PyIceberg reads and appends to a table through the catalog's signer, as its load answer says; a reader's
+    token reads and its append is refused; a user with no SELECT on the table has its files' signing refused (403). The
+    node signs as botocore would with the bucket's key, a whole PUT never overwrites, and a delete, a copy, another
+    table's file and another bucket's are refused."""
+    import datetime, urllib.request, pyarrow as pa, botocore.auth as ba
+    from botocore.awsrequest import AWSRequest
+    from botocore.config import Config
+    from botocore.credentials import Credentials
+    from pyiceberg.catalog import load_catalog
+    s3.create_bucket(Bucket="signed")
+    port, lake_at = A.port + 53, f"signed/lake-{uuid.uuid4().hex[:8]}"
+    env = {"PONDRA_OWNER_KEY": uuid.uuid4().hex, "AWS_ENDPOINT": f"http://127.0.0.1:{s3p}", "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s",
+           "AWS_REGION": "us-east-1", "AWS_ALLOW_HTTP": "true"}
+    node = Node(f"s3://{lake_at}", port, env=env, admin_token="a", write_token="w", read_token="r").start()
+    q = lambda s, t="a": call(port, "POST", "/sql", s.encode(), headers={"authorization": f"Bearer {t}"})
+    q("CREATE TABLE sig (id BIGINT, name VARCHAR) WITH (publish = 'iceberg')")
+    q("CREATE TABLE other (id BIGINT) WITH (publish = 'iceberg')")
+    q("INSERT INTO sig VALUES (1, 'a'), (2, 'b')")
+    call(port, "POST", "/tier", headers={"authorization": "Bearer a"}, timeout=600)  # (its rows in its files, which engines read)
+    q("CREATE USER ann PASSWORD 'ann-password-1'")
+    ann = call(port, "POST", "/login", json.dumps({"user": "ann", "password": "ann-password-1"}).encode())["token"]
+    rest = lambda t: {"authorization": f"Bearer {t}", "content-type": "application/json"}
+    config = call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest("w"))["config"]
+    checks = {"C3. a table in a bucket: its load answer has the engine sign through the catalog, at the table's own route":
+              config.get("s3.remote-signing-enabled") == "true" and config.get("s3.signer.endpoint") == "v1/namespaces/default/tables/sig/sign"
+              and config.get("s3.endpoint") == f"http://127.0.0.1:{s3p}" and config.get("s3.path-style-access") == "true"}
+    # (no s3.access-key-id: PyIceberg's files are signed by the catalog, with the token it signs in with)
+    writer = load_catalog("signer_w", type="rest", uri=f"http://127.0.0.1:{port}", token="w").load_table("default.sig")
+    checks["C3. PyIceberg with none of the bucket's keys reads the table's rows"] = sorted(writer.scan().to_arrow().column("id").to_pylist()) == [1, 2]
+    writer.append(pa.table({"id": pa.array([3, 4], pa.int64()), "name": ["c", "d"]}))
+    checks["C3. …and appends to it (its files written through signed requests)"] = until(lambda: q("SELECT count(*) AS n, sum(id) AS s FROM sig"), [{"n": 4, "s": 10}], 30) == [{"n": 4, "s": 10}]
+    reader = load_catalog("signer_r", type="rest", uri=f"http://127.0.0.1:{port}", token="r").load_table("default.sig")
+    said = _raises_text(lambda: reader.append(pa.table({"id": pa.array([5], pa.int64()), "name": ["e"]})))
+    checks["C3. a reader's token reads the rows, and its append's files aren't signed (403)"] = len(reader.scan().to_arrow()) == 4 and "403" in said and q("SELECT count(*) AS n FROM sig") == [{"n": 4}]
+    data = next(t.file.file_path for t in writer.refresh().scan().plan_files())
+    base = f"http://127.0.0.1:{s3p}/{lake_at}"
+    url = data.replace(f"s3://{lake_at}", base)
+    sign = lambda t, method, u=url, headers=None, table="sig": call(port, "POST", f"/v1/namespaces/default/tables/{table}/sign", json.dumps(
+        {"region": "us-east-1", "method": method, "uri": u, "headers": {k: [v] for k, v in (headers or {}).items()}}).encode(), headers=rest(t))
+    got = sign("w", "GET", headers={"Range": "bytes=0-3"})
+    h = {k: ", ".join(v) for k, v in got["headers"].items()}
+    redo = AWSRequest(method="GET", url=url, headers={"Range": "bytes=0-3"})
+    redo.context["client_config"] = Config(s3={"payload_signing_enabled": False})
+    was = ba.get_current_datetime
+    ba.get_current_datetime = lambda *a, **k: datetime.datetime.strptime(h["x-amz-date"], "%Y%m%dT%H%M%SZ")
+    try:
+        ba.S3SigV4Auth(Credentials("k", "s"), "s3", "us-east-1").add_auth(redo)
+    finally:
+        ba.get_current_datetime = was
+    fetched = urllib.request.urlopen(urllib.request.Request(got["uri"], headers=h), timeout=10).read()
+    checks["C3. the node signs a read as botocore does with the bucket's key, and the bucket answers it"] = \
+        h["Authorization"].split("Signature=")[1] == redo.headers["Authorization"].split("Signature=")[1] and fetched == b"PAR1"
+    put = sign("w", "PUT", url.rsplit("/", 1)[0] + "/new.parquet")
+    refused = lambda f: _raises_text(f).startswith("403")
+    checks["C3. a whole PUT never overwrites (If-None-Match), and a delete, a copy, a reader's PUT are refused"] = put["headers"].get("If-None-Match") == ["*"] \
+        and refused(lambda: sign("w", "DELETE")) and refused(lambda: sign("w", "PUT", headers={"x-amz-copy-source": f"/{lake_at}/x"})) and refused(lambda: sign("r", "PUT"))
+    unknown = lambda f: (lambda e: e.startswith("404") and "no table sig" in e)(_raises_text(f))
+    checks["C3. a user without SELECT: the table's files aren't signed for it (no such table, as its load answers)"] = \
+        unknown(lambda: sign(ann, "GET")) and unknown(lambda: sign(ann, "HEAD")) and unknown(lambda: call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest(ann)))
+    checks["C3. another table's file, the lake's records and another bucket's object: refused"] = refused(lambda: sign("w", "GET", table="other")) \
+        and refused(lambda: sign("w", "GET", f"{base}/z/signed")) and refused(lambda: sign("w", "GET", f"http://127.0.0.1:{s3p}/ext/drop/orders.csv"))
+    node.kill()
+    return checks
 
 
 def _unchunk(rfile):
@@ -7122,7 +7190,16 @@ def columns():
     diff = [] if ok else sorted(set(want) ^ set(got(A.port)))[:8]
     for n in nodes:
         n.kill()
-    print(json.dumps({"columns": checks, "rows": len(model), "outside_readers": theirs, "expected": [len(model), total, notes], "ok": ok}, indent=1))
+    # (cat1212 C7: a published table stands alone: its folder read again with every node stopped, by DuckDB's Iceberg and
+    # Delta scans and PyIceberg's static table, so leaving Pondra or registering it elsewhere always works)
+    alone = {}
+    for name, scan in (("duckdb/delta", f"delta_scan('{lake}/data/events')"), ("duckdb/iceberg", f"iceberg_scan('{open_check.iceberg_metadata(lake, 'events')}')")):
+        alone[name] = _try(lambda: list(open_check.duck(lake).execute(f"SELECT count(*), sum(total), count(note) FROM {scan}").fetchone()))
+    alone["pyiceberg"] = _try(lambda: (lambda t: [t.num_rows, pa.compute.sum(t["total"]).as_py(), t.num_rows - t["note"].null_count])(
+        StaticTable.from_metadata(open_check.iceberg_metadata(lake, "events"), properties=open_check.iceberg_props(lake) if A.s3 else {}).scan().to_arrow()))
+    checks["published as Iceberg and Delta, the table stands alone: its folder read with every node stopped"] = all(v == [len(model), total, notes] for v in alone.values())
+    ok = all(checks.values())
+    print(json.dumps({"columns": checks, "rows": len(model), "outside_readers": theirs, "stopped": alone, "expected": [len(model), total, notes], "ok": ok}, indent=1))
     if not ok:
         print(diff)
         sys.exit(1)
@@ -8501,6 +8578,35 @@ def writes():
     checks["a keyed table replaced with rows through the catalog: the new rows"] = q("SELECT k, v FROM kswap ORDER BY k") == [{"k": 1, "v": "x"}, {"k": 2, "v": "y"}]
     checks["refused by name: " + (", ".join(refused) or "(on R2, nothing to try)")] = all(said[k] in v for k, v in refused.items()) \
         and (outside is None or os.path.exists(outside)) and q("SELECT count(*) AS n FROM events WHERE id < 10") == [{"n": 2}]
+    # (the catalog's comments and properties, and a sort order made default: a namespace's comment made, updated and refused
+    # for another key; a table's comment and another engine's property kept; the table's sort order; an expiry with none old enough)
+    import datetime as dt
+    from pyiceberg.exceptions import BadRequestError
+    def refused_as(f, kind):
+        try:
+            f()
+        except Exception as e:
+            return isinstance(e, kind)
+        return False
+    cat.create_namespace("c1ns", {"comment": "x"})
+    checks["a namespace made with a comment: the catalog reads the comment back"] = cat.load_namespace_properties("c1ns").get("comment") == "x"
+    cat.update_namespace_properties("c1ns", updates={"comment": "y"})
+    checks["a namespace's comment updated through the catalog: read back as the new one"] = cat.load_namespace_properties("c1ns").get("comment") == "y"
+    checks["a namespace property that isn't its comment is refused by the catalog (400)"] = refused_as(lambda: cat.update_namespace_properties("c1ns", updates={"team": "a"}), BadRequestError)
+    with cat.load_table("default.events").transaction() as tx:
+        tx.set_properties({"owner_team": "fin", "comment": "events"})
+    reloaded = cat.load_table("default.events")
+    checks["a table's properties through the catalog: another engine's key kept, and its comment is the table's comment"] = \
+        reloaded.properties.get("owner_team") == "fin" and reloaded.properties.get("comment") == "events"
+    from pyiceberg.transforms import IdentityTransform
+    with cat.load_table("default.events").update_sort_order() as u:
+        u.asc("id", IdentityTransform())
+    sorted_t = cat.load_table("default.events")
+    checks["a sort order made default through the catalog: the table's sort order is that column"] = \
+        [f.source_id for f in sorted_t.sort_order().fields] == [sorted_t.schema().find_field("id").field_id]
+    made_before = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)  # (before the table was made: no snapshot old enough)
+    checks["an expiry of no snapshot (none old enough) is answered as an empty commit, not refused"] = \
+        _raises_text(lambda: cat.load_table("default.events").maintenance.expire_snapshots().older_than(made_before).commit()) == ""
     [x.kill() for x in (a, b, o, c)]
     ok = all(checks.values())
     print(json.dumps({"writes": checks, "ok": ok}, indent=1))
@@ -8577,6 +8683,15 @@ def planned():
         and len(either) == len(plan["file-scan-tasks"])
     checks["a date's partition is named as a date, a day of a time as a date, a tag as itself"] = plan["status"] == "completed" and parts >= {("2024-01-30",), ("2024-02-09",)} \
         and all(len(h) == 2 and h[0] in ("x", "y") and _re.fullmatch(r"\d{4}-\d{2}-\d{2}", h[1]) for h in hours)
+    # (a NULL partition value, cat1212 C4: planned as null, as the specification and Iceberg's Java write it; PyIceberg 0.12's
+    # model takes no null there, so the docs tell its users to plan on the client, which reads every row)
+    q("CREATE TABLE pn (id BIGINT, tag VARCHAR) WITH (partition_by = 'tag', publish = 'iceberg')")
+    q("INSERT INTO pn VALUES (1, 'a'), (2, NULL), (3, NULL)")
+    q("CHECKPOINT")
+    until(lambda: _try(lambda: own.load_table("default.pn").scan().to_arrow().num_rows), 3, 30)
+    nulls = [t["data-file"]["partition"] for t in call(A.port + 1, "POST", "/v1/namespaces/default/tables/pn/plan", b"{}")["file-scan-tasks"]]
+    checks["a NULL partition value is planned as null (as Iceberg's Java writes it), and PyIceberg planning on its own reads every row"] = \
+        [None] in nulls and ["a"] in nulls and by_id(own.load_table("default.pn").scan().to_arrow()) == [{"id": 1, "tag": "a"}, {"id": 2, "tag": None}, {"id": 3, "tag": None}]
     if not A.s3:  # (the manifests of a table on disk, taken away: only the plan from the catalog's record still reads it)
         avro = g.glob(f"{lake}/data/p/metadata/*.avro")
         for f in avro:
@@ -8729,6 +8844,10 @@ def every_table():
     con.execute(f"ATTACH 'pondra' AS rest (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{A.port}', AUTHORIZATION_TYPE 'none')")
     duck_n = con.execute("SELECT count(*) FROM rest.default.s").fetchone()[0]
     checks["DuckDB through the catalog (the leader's load, of the same objects) reads Pondra's rows"] = duck_n == want
+    if not A.s3:  # (cat1212 C4: DuckDB writes a staged table's manifest into its metadata folder itself, which the node makes on a lake on disk)
+        made = _raises_text(lambda: con.execute("CREATE TABLE rest.default.duck_ctas AS SELECT * FROM range(5) t(i)"))
+        checks["DuckDB's CREATE TABLE … AS SELECT through the catalog, on a lake on disk: the table made with its rows"] = \
+            made == "" and until(lambda: _try(lambda: q("SELECT count(*) AS n, sum(i) AS s FROM duck_ctas")), [{"n": 5, "s": 10}], 30) == [{"n": 5, "s": 10}]
     if not A.s3:
         names = meta("s")
         listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)

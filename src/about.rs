@@ -240,7 +240,7 @@ pub(crate) fn read(w: &mut Words) -> Result<Stmt> {
         return Ok(Stmt::Ddl(vec![crate::ddl::Ddl::KeepView { name: c.name, set, reset }]));
     }
     if c.on == On::Table && c.column.is_none() && !c.reset.is_empty() && c.reset.iter().all(|k| option(k)) {
-        return Ok(Stmt::SetOptions(c.name, c.reset.into_iter().map(|k| (k, String::new())).collect())); // (`ALTER TABLE t RESET (ttl)`: `SET (ttl = '')`, `write::alter_spec`)
+        return Ok(Stmt::SetOptions(c.name, c.reset.into_iter().map(|k| (k, String::new())).collect(), false)); // (`ALTER TABLE t RESET (ttl)`: `SET (ttl = '')`, `write::alter_spec`)
     }
     Ok(Stmt::Ddl(vec![crate::ddl::Ddl::About(c)]))
 }

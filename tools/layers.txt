@@ -287,6 +287,7 @@ delta extensions:delta
 read_delta extensions:delta
 iceberg extensions:iceberg
 iceberg_rest extensions:iceberg door
+iceberg_sign extensions:iceberg
 read_iceberg extensions:iceberg
 avro extensions:iceberg
 catalogs extensions:iceberg
