@@ -24,6 +24,7 @@ use crate::query::{session_parsed, table_ref, Pruned};
 use crate::node_state::NodeState;
 use crate::spill::{Fill, Spill};
 use crate::store::*;
+use crate::guard::{Look, Why};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -76,6 +77,13 @@ impl Over {
         out > 0
     }
 }
+
+/// What a query spread over `Over`'s members needs, found before it runs (`ready`): its tables sliced (`Main`), the link
+/// it is weighed by with what it reads (`guard`), and whether it is to spread anyway (`forced`).
+pub struct Ready { main: Main, guard: Option<(crate::guard::Link, u64)>, forced: bool }
+
+/// Where a query runs (`App::choose`): here, for why; or over `Over`'s members, once `ready` has found what it needs.
+pub enum Chosen { Here(Why), May(Over, Ready) }
 
 /// One table's share on one node: manifests and files, and maybe the log tail (after..=upto).
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -240,7 +248,7 @@ async fn shuffled(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Opti
     match shuffle(lake, nodes, me, sql, tree, analyze, tables, main, guard, None, None, scope).await? {
         Some(Out::Rows(rows)) => Ok(Some(rows)),
         Some(Out::Written(..)) => bail!("a query's shuffle wrote files"),
-        None => Ok(refused("no split of its plan is correct, or pays")),
+        None => Ok(refused(Why::NoSplit)),
     }
 }
 
@@ -257,59 +265,33 @@ pub enum How {
 /// planned here (`Slice::tree`). `analyze`: its EXPLAIN ANALYZE, answered as DataFusion's is, with what each member's
 /// part of each step ran (`explained`, step 11.2).
 #[allow(clippy::too_many_arguments)]
-pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, analyze: bool, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
-    if over.live < 2 {
-        return Ok(None);
-    }
-    if stays_here(lake, sql, force) {
-        return Ok(refused("it ran both ways, and runs faster here"));
-    }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, tree, force, scope).await? else { return Ok(None) };
+pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&crate::context::Parsed>, ready: Ready, analyze: bool, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+    let Ready { main: m, guard, .. } = ready; // (what `ready` checked and found: its checks are made before this)
     let nodes = &over.nodes[..];
-    if over.fewer(lake) && nodes.len() < 2 {
-        return Ok(refused("every other member runs another release"));
-    }
-    // Whether it pays (`guard.rs`), unless it is to spread anyway: the slowest link, what it reads.
-    let guard = match force {
-        true => None,
-        false => match crate::guard::slowest(lake, nodes, me).await {
-            Some(link) => Some((link, reads(lake, &tables, scope).await?)),
-            None => return Ok(refused("a node's link can't be measured")),
-        },
-    };
     // (a query that shuffled before shuffles again: the plan here that looks for a gather is made no more, 17 to 40 ms of
     // a TPC-DS shuffle's start on one local node, before its own plan; on GCP's 2 cores, its first step began 82 to 182 ms
     // after its statement, 12-06)
     if crate::guard::shuffles(lake, sql) {
-        return shuffled(lake, nodes, me, sql, tree, analyze, &tables, &main, guard, scope).await;
+        return shuffled(lake, nodes, me, sql, tree, analyze, &m.tables, &m.main, guard, scope).await;
     }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
-    let parts = deal(lake, &meta, &main, nodes.len()).await?;
-    let id = uuid::Uuid::new_v4().to_string(); // (the folder every node spills this query's results into)
-    let learned = crate::learned::of(&tables); // (the facts this plan uses, sent to every node: `learned.rs`)
-    let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, lake.visible());
-    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze, tree: tree.cloned() };
-    let slices: Vec<Slice> = parts.into_iter().map(|p| slice(vec![p])).collect();
+    let slices = shares(lake, nodes, sql, tree, analyze, &m, scope).await?;
+    let (id, upto) = (slices[mine].id.clone(), slices[mine].upto);
     let (ctx, plan) = timed("a gather's plan", me, plan(lake, &slices[mine], scope)).await?;
     // Gather when everything below the plan's first gather splits over the nodes as it is (each
     // node's share of the main table, the others whole); shuffle when it takes exchanges.
-    let cut = find_cut(&plan).filter(|c| {
-        let mut exchanges = vec![]; // (a gather has none: they take a shuffle)
-        !hashed(c) && spread(&c.children()[0], &mut exchanges) == Some(Spread::Split) && exchanges.is_empty()
-    });
-    let Some(cut) = cut else {
+    let Some(cut) = gather_cut(&plan) else {
         crate::guard::took_shuffle(lake, sql);
-        return shuffled(lake, nodes, me, sql, tree, analyze, &tables, &main, guard, scope).await;
+        return shuffled(lake, nodes, me, sql, tree, analyze, &m.tables, &m.main, guard, scope).await;
     };
     if let Some((link, read)) = guard {
-        let moved = crate::guard::bytes_out(&cut.children()[0]).unwrap_or(3 * read) * (nodes.len() as u64 - 1) / nodes.len() as u64;
-        if !crate::guard::pays(lake, sql, link, moved, 0, read, nodes.len()) {
-            return Ok(refused("it wouldn't pay"));
+        if !crate::guard::pays(lake, sql, link, gather_moved(&cut, read, nodes.len()), 0, read, nodes.len()) {
+            return Ok(refused(Why::WouldntPay));
         }
     }
     // Gather: every node computes its partial result at the same time (this one: its files and,
     // as one more slice, the log tail).
-    let tail = slice(vec![Part { table: main, tail: Some((meta.tiered, upto)), purged: meta.purged(), ..Default::default() }]);
+    let tail = Slice { parts: vec![Part { table: m.main.clone(), tail: Some((m.meta.tiered, upto)), purged: m.meta.purged(), ..Default::default() }], ..slices[mine].clone() };
     let runs = nodes.iter().zip(&slices).map(|(node, s)| async move {
         match node == me {
             true => Ok((String::new(), vec![])), // below
@@ -340,6 +322,143 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&
     out.map(Some)
 }
 
+/// What `query` and `would` deal a query to the members in: each member's slice of its biggest append table, the others whole
+/// (`Main`), with one id and the log's upto as the coordinator sees them.
+async fn shares(lake: &Lake, nodes: &[String], sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, m: &Main, scope: &crate::rights::Scope) -> Result<Vec<Slice>> {
+    let parts = deal(lake, &m.meta, &m.main, nodes.len()).await?;
+    let id = uuid::Uuid::new_v4().to_string(); // (the folder every node spills this query's results into)
+    let learned = crate::learned::of(&m.tables); // (the facts this plan uses, sent to every node: `learned.rs`)
+    let (whole, upto) = (whole(lake, &m.tables, &[&m.main], scope).await?, lake.visible());
+    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: m.ext.clone(), learned: learned.clone(), analyze, tree: tree.cloned() };
+    Ok(parts.into_iter().map(|p| slice(vec![p])).collect())
+}
+
+/// The exchange a plan gathers at, if everything below it splits over the nodes as it is (the cut `query` gathers at).
+fn gather_cut(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    find_cut(plan).filter(|c| {
+        let mut exchanges = vec![]; // (a gather has none: they take a shuffle)
+        !hashed(c) && spread(&c.children()[0], &mut exchanges) == Some(Spread::Split) && exchanges.is_empty()
+    })
+}
+
+/// The bytes a gather's members send to the coordinator, weighed as `query` weighs them: what the cut's input is estimated
+/// to be (or three times what the tables read, if DataFusion doesn't know), less this member's own share of it.
+fn gather_moved(cut: &Arc<dyn ExecutionPlan>, read: u64, n: usize) -> u64 {
+    crate::guard::bytes_out(&cut.children()[0]).unwrap_or(3 * read) * (n as u64 - 1) / n as u64
+}
+
+/// A plan's operator as one line, cut at 160 characters, for EXPLAIN's stages.
+fn one_line(p: &Arc<dyn ExecutionPlan>) -> String {
+    let line = displayable(p.as_ref()).one_line().to_string();
+    let line = line.trim();
+    match line.char_indices().nth(160) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_string(),
+    }
+}
+
+/// What a gather's two stages say for EXPLAIN (`Choice::rows`): each member's share, then the coordinator's finish.
+fn gather_stages(cut: &Arc<dyn ExecutionPlan>, n: usize, main: &str) -> Vec<crate::guard::Stage> {
+    vec![
+        crate::guard::Stage { runs: format!("each of {n} members, on its share of {main} (this one with the log tail)"), does: one_line(&cut.children()[0]), to: "the coordinator (here)".into() },
+        crate::guard::Stage { runs: "here, the coordinator".into(), does: format!("{}, then the plan above it", one_line(cut)), to: "the answer".into() },
+    ]
+}
+
+/// What a query needs to spread over `over`'s members, found before it runs (`Look::Run`) or only said (`Look::Explain`, for
+/// EXPLAIN): the checks `query` made, in their order. Why it stays here is `Err`, printed as it is decided on `Look::Run`
+/// (`refused`; not `OneNode`, which was never printed).
+#[allow(clippy::too_many_arguments)]
+pub async fn ready(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, look: Look, scope: &crate::rights::Scope) -> Result<Result<Ready, Why>> {
+    let out = check(lake, over, me, sql, tree, force, look, scope).await?;
+    if let (Err(why), Look::Run) = (&out, look) {
+        if *why != Why::OneNode {
+            refused::<()>(why);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, look: Look, scope: &crate::rights::Scope) -> Result<Result<Ready, Why>> {
+    if over.live < 2 {
+        return Ok(Err(Why::OneNode));
+    }
+    if stays_here(lake, sql, force) {
+        return Ok(Err(Why::FasterHere));
+    }
+    let m = match sliced(lake, over.live, sql, tree, force, scope).await? {
+        Ok(m) => m,
+        Err(why) => return Ok(Err(why)),
+    };
+    let nodes = &over.nodes[..];
+    let left_out = match look {
+        Look::Run => over.fewer(lake) && nodes.len() < 2, // (counted and traced whatever is left)
+        Look::Explain => over.live > nodes.len() && nodes.len() < 2,
+    };
+    if left_out {
+        return Ok(Err(Why::OtherRelease));
+    }
+    // Whether it pays (`guard.rs`), unless it is to spread anyway: the slowest link, what it reads. Said, not measured,
+    // for EXPLAIN: a link not measured recently is no link.
+    let guard = match force {
+        true => None,
+        false => match look {
+            Look::Run => match crate::guard::slowest(lake, nodes, me).await {
+                Some(link) => Some((link, reads(lake, &m.tables, scope).await?)),
+                None => return Ok(Err(Why::LinkUnmeasured)),
+            },
+            Look::Explain => match crate::guard::known_slowest(lake, nodes, me) {
+                Some(link) => Some((link, reads(lake, &m.tables, scope).await?)),
+                None => None,
+            },
+        },
+    };
+    Ok(Ok(Ready { main: m, guard, forced: force }))
+}
+
+/// Where a query that `ready` found could spread would run, said for EXPLAIN (`App::choice`) without running anything: no
+/// member is asked, no job opened, nothing counted or learned. A gather's two stages and its numbers are said; a shuffle's
+/// are not (its run plans it each way).
+pub async fn would(lake: &Lake, over: &Over, ready: Ready, me: &str, sql: &str, scope: &crate::rights::Scope) -> Result<crate::guard::Choice> {
+    use crate::guard::{Choice, Place};
+    let (nodes, n) = (&over.nodes[..], over.nodes.len());
+    let Ready { main: m, guard, forced } = ready;
+    let cut = match crate::guard::shuffles(lake, sql) {
+        true => None,
+        false => {
+            let mine = nodes.iter().position(|x| x == me).context("not a member")?;
+            let slices = shares(lake, nodes, sql, None, false, &m, scope).await?;
+            let (_, plan) = plan(lake, &slices[mine], scope).await?;
+            gather_cut(&plan)
+        }
+    };
+    let Some(cut) = cut else {
+        let (place, why) = match (forced, crate::guard::settled(lake, sql), guard.is_some()) {
+            (true, _, _) => (Place::Spread(n), Why::Forced),
+            (false, Some(true), _) => (Place::Spread(n), Why::FasterSpread),
+            (false, _, false) => (Place::Maybe(n), Why::NotMeasuredYet),
+            (false, _, true) => (Place::Maybe(n), Why::Shuffle),
+        };
+        return Ok(Choice { place, why, weighed: None, stages: vec![] });
+    };
+    let stages = gather_stages(&cut, n, &m.main);
+    if forced {
+        return Ok(Choice { place: Place::Spread(n), why: Why::Forced, weighed: None, stages });
+    }
+    let Some((link, read)) = guard else {
+        return Ok(Choice { place: Place::Maybe(n), why: Why::NotMeasuredYet, weighed: None, stages });
+    };
+    let w = crate::guard::weigh(lake, sql, link, gather_moved(&cut, read, n), 0, read, n);
+    let (place, why) = match (w.pays, w.both.is_some(), w.here.is_some()) {
+        (true, true, _) => (Place::Spread(n), Why::FasterSpread),
+        (true, false, _) => (Place::Spread(n), Why::Pays),
+        (false, _, false) => (Place::Here, Why::NotLearned),
+        (false, _, true) => (Place::Here, Why::WouldntPay),
+    };
+    Ok(Choice { place, why, weighed: Some(w), stages })
+}
+
 /// What a query spread over the nodes reads: its tables, those of files outside the lake, and the
 /// one sliced — the biggest append table. Keyed tables (and history views) are read whole: a key's versions are spread
 /// over the files, so a share of the files isn't a share of the rows. None: it runs on one node.
@@ -354,10 +473,10 @@ struct Main {
 /// them) nor a history view's (each version's `__end_at` is the next version's, in any file).
 fn sliceable(m: &TableMeta) -> bool { m.key.is_empty() && m.history.is_none() }
 
-async fn sliced(lake: &Lake, nodes: usize, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, scope: &crate::rights::Scope) -> Result<Option<Main>> {
-    let Some(tables) = read(lake, sql, tree).await? else { return Ok(refused("not a single query")) };
+async fn sliced(lake: &Lake, nodes: usize, sql: &str, tree: Option<&crate::context::Parsed>, force: bool, scope: &crate::rights::Scope) -> Result<Result<Main, Why>> {
+    let Some(tables) = read(lake, sql, tree).await? else { return Ok(Err(Why::NotOneQuery)) };
     if tables.iter().any(|t| crate::ext::local(lake, t)) {
-        return Ok(refused("it reads files on this machine"));
+        return Ok(Err(Why::LocalFiles));
     }
     let ext = crate::ext::of(lake, &tables, scope).await?; // (tables of files outside the lake, listed once: every node reads these)
     let mut main: Option<(String, TableMeta, u64)> = None;
@@ -368,12 +487,12 @@ async fn sliced(lake: &Lake, nodes: usize, sql: &str, tree: Option<&crate::conte
             main = Some((t.clone(), meta, bytes));
         }
     }
-    let Some((main, meta, bytes)) = main else { return Ok(refused("no append table to slice")) };
+    let Some((main, meta, bytes)) = main else { return Ok(Err(Why::NoAppendTable)) };
     let files = size(&meta).0;
     if files == 0 || (!force && (files < nodes || bytes < spread_bytes())) {
-        return Ok(refused(format!("{main} is too small ({files} files, {bytes} bytes)"))); // (`force`: spread anyway, for tests)
+        return Ok(Err(Why::TooSmall { table: main, files, bytes })); // (`force`: spread anyway, for tests)
     }
-    Ok(Some(Main { tables, ext, main, meta }))
+    Ok(Ok(Main { tables, ext, main, meta }))
 }
 
 /// The shares a statement's rows are written in by every node at once (`copy`, `insert`), when
@@ -383,12 +502,15 @@ async fn sliced(lake: &Lake, nodes: usize, sql: &str, tree: Option<&crate::conte
 /// them. None: it is written from here.
 async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Vec<(&'a str, Slice)>>> {
     if over.live < 2 {
-        return Ok(refused("one node"));
+        return Ok(refused(Why::OneNode));
     }
-    let Some(Main { tables, ext, main, meta }) = sliced(lake, over.live, sql, None, forced(), scope).await? else { return Ok(None) };
+    let Main { tables, ext, main, meta } = match sliced(lake, over.live, sql, None, forced(), scope).await? {
+        Ok(m) => m,
+        Err(why) => return Ok(refused(why)),
+    };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
-        return Ok(refused("every other member runs another release"));
+        return Ok(refused(Why::OtherRelease));
     }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -399,7 +521,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     let (_, plan) = plan(lake, &shares[mine].1, scope).await?;
     let mut exchanges = vec![];
     if plan.name().starts_with("Sort") || plan.name() == "LeanExec" || spread(&plan, &mut exchanges) != Some(Spread::Split) || !exchanges.is_empty() {
-        return Ok(refused("its rows don't split over the nodes as they are"));
+        return Ok(refused(Why::RowsDontSplit));
     }
     if meta.ext.is_none() && upto > meta.tiered {
         shares.push((&nodes[mine], slice(vec![Part { table: main, tail: Some((meta.tiered, upto)), purged: meta.purged(), ..Default::default() }])));
@@ -525,16 +647,19 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
         return Ok(None);
     }
     let forced = forced();
-    let Some(Main { tables, main, .. }) = sliced(lake, over.live, sql, None, forced, scope).await? else { return Ok(None) };
+    let Main { tables, main, .. } = match sliced(lake, over.live, sql, None, forced, scope).await? {
+        Ok(m) => m,
+        Err(why) => return Ok(refused(why)),
+    };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
-        return Ok(refused("every other member runs another release"));
+        return Ok(refused(Why::OtherRelease));
     }
     let guard = match forced {
         true => None,
         false => match crate::guard::slowest(lake, nodes, me).await {
             Some(link) => Some((link, reads(lake, &tables, scope).await?)),
-            None => return Ok(refused("a node's link can't be measured")),
+            None => return Ok(refused(Why::LinkUnmeasured)),
         },
     };
     match shuffle(lake, nodes, me, sql, None, false, &tables, &main, guard, Some((table, stamp)), as_of, scope).await? {
@@ -4168,6 +4293,51 @@ mod tests {
         assert!(held(&lake, |h| h.jobs.get(&gone.key()).is_none())?, "and isn't opened");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// `ready` says why a query stays here before anything is planned, as EXPLAIN asks it (`Look::Explain`): the checks the
+    /// run makes, in the run's order, and a query that may spread is `Ok`.
+    #[tokio::test]
+    async fn ready_says_why_a_query_stays_here_before_it_is_planned() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-e1-ready-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
+        async fn ask(lake: &Lake, over: &Over, sql: &str) -> Result<Result<Ready, Why>> {
+            let scope = crate::rights::Scope::everything();
+            crate::context::scope(ready(lake, over, "a:1", sql, None, false, Look::Explain, &scope)).await
+        }
+        let two = Over { nodes: vec!["a:1".into(), "b:1".into()], live: 2 };
+        let sql = "SELECT count(*) FROM t";
+        assert!(matches!(ask(&lake, &two, "EXPLAIN SELECT 1").await?, Err(Why::NotOneQuery)));
+        match ask(&lake, &two, sql).await? {
+            Err(Why::TooSmall { table, files, bytes }) => assert_eq!((table.as_str(), files, bytes), ("t", 0, 0)),
+            _ => panic!("an empty table is too small"),
+        }
+        assert!(matches!(ask(&lake, &Over { nodes: vec!["a:1".into()], live: 1 }, sql).await?, Err(Why::OneNode)));
+        crate::guard::ran_here(&lake, sql, 0, std::time::Duration::from_millis(100));
+        crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(300));
+        crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(250));
+        assert!(matches!(ask(&lake, &two, sql).await?, Err(Why::FasterHere)), "slower spread, twice: it stays here");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A gather's two stages say where each stage runs and where its rows go (EXPLAIN's `stage 1` and `stage 2`).
+    #[test]
+    fn a_gather_says_where_each_stage_runs_and_where_its_rows_go() {
+        use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, empty::EmptyExec, ExecutionPlan};
+        let cut: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::new(EmptyExec::new(Arc::new(datafusion::arrow::datatypes::Schema::empty())))));
+        let stages = gather_stages(&cut, 3, "orders");
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].runs, "each of 3 members, on its share of orders (this one with the log tail)");
+        assert!(stages[0].does.starts_with("EmptyExec"), "{}", stages[0].does);
+        assert_eq!(stages[0].to, "the coordinator (here)");
+        assert_eq!(stages[1].runs, "here, the coordinator");
+        assert!(stages[1].does.starts_with("CoalescePartitionsExec"), "{}", stages[1].does);
+        assert!(stages[1].does.ends_with(", then the plan above it"), "{}", stages[1].does);
+        assert_eq!(stages[1].to, "the answer");
     }
 
     /// A forced spread's members open their parts early even where the guard keeps its query on one node (`opens_early`); a

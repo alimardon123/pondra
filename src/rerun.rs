@@ -1299,7 +1299,7 @@ pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<S
     let Some(walked) = read_through(lake, sql).await? else { return Ok((vec![source.to_string()], true)) };
     let (mut here, mut elsewhere) = (vec![], walked.unread);
     for (other, local) in walked.objects {
-        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some() {
+        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some_and(|m| m.kept_by().is_none()) {
             true => here.push(local),
             false => elsewhere = true,
         }
@@ -1522,6 +1522,15 @@ pub(crate) fn timing(lake: &Lake, view: &str, r: &Rerun, work: &Work, took: Dura
         return;
     }
     timings(lake, view, r, |t| t.ran(work, took));
+}
+
+/// Forgets view `view`'s `Timings` here, as a node that has run it none: a test's pick is then decided by its rules alone, not
+/// by a busy runner's clock (the weighing gate, `Timings::unweighed`, answers before the rules otherwise).
+#[cfg(test)]
+pub(crate) fn forget_timings(lake: &Lake, view: &str) {
+    if let Ok(kept) = lake.state::<Kept>() {
+        kept.timings.lock().unwrap_or_else(|e| e.into_inner()).remove(view);
+    }
 }
 
 /// Why a GROUP BY over joins kept by key runs whole though its pick would read its change (`to_run`, F5 item 4b, Q10):
