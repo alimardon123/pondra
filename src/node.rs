@@ -8619,6 +8619,7 @@ mod tests {
             assert_eq!(way_of(&lake, "jb").await.0, "keys", "150 ms over 2 s: under a tenth");
             crate::rerun::timing(&lake, "jb", &r, &keys, ms(2250));
             assert_eq!(way_of(&lake, "jb").await.0, "every", "250 ms over 2 s: past a tenth");
+            crate::rerun::forget_timings(&lake, "jbl"); // (its rules decide, not a busy runner's clock: the weighing gate would answer first)
             let (kind, why) = way_of(&lake, "jbl").await;
             assert!(kind == "every" && why.contains("from the change, at least 2456"), "jbl, its o padded: {kind} ({why})");
             for (name, cols, by) in VIEWS {
@@ -8715,6 +8716,7 @@ mod tests {
                 let _held = app.lock.lock().await; // (a file commit is the leader's, under the lake's lock, as `App::record_files` takes it)
                 crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[out]).await.unwrap();
             }
+            crate::rerun::forget_timings(&lake, "jv"); // (its rules decide, not a busy runner's clock: the weighing gate would answer first)
             let (kind, why) = way_of(&lake, "jv").await;
             // (or P8's early gate, timing's: its weighing would cost more than half a whole run, so whole either way)
             assert!(kind == "every" && (why.contains("another engine's commit") || why.contains("its last weighing")), "jv: {kind} ({why})");
@@ -8732,6 +8734,7 @@ mod tests {
             // out (`ran_before`); it follows c2 from then on, by key)
             run("INSERT INTO c VALUES (5, 'c', NULL)").await;
             run("ALTER TABLE c RENAME TO c2").await;
+            crate::rerun::forget_timings(&lake, "jv"); // (its rules decide, not a busy runner's clock: the weighing gate would answer first)
             let (kind, why) = way_of(&lake, "jv").await;
             assert!(kind == "every" && why.contains("rename"), "jv: {kind} ({why})");
             assert_eq!(crate::rerun::follows(&view("jv").await), ["o", "c2"]);
