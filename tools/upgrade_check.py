@@ -1588,6 +1588,9 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     restarted = load.longest(restarting)
     result = load.finish(live[0])
     leader = next(y for y in live if role(y) == "leader")
+    # (the leader lists a node's release from its beats within the lease, `cluster::releases`: the node restarted last, or one
+    # whose beat the load held up, is listed at its next beat, so wait for it rather than read the list once)
+    until(lambda: len(leader.get("/stats")["releases"]) == len(live), 30)
     info.update({"steps": steps, "then restarted from this build, longest wait for an ack, s": restarted, "releases": leader.get("/stats")["releases"], **result})
     same = lambda sql: all(y.q(sql) == live[0].q(sql) for y in live)
     checks["every acknowledged batch once, no torn read, through every step"] = not result["lost or twice"] and not result["torn reads"]

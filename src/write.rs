@@ -400,7 +400,7 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
                 let dropped: Vec<String> = m.publish.iter().filter(|f| !publish.contains(f)).cloned().collect();
                 m.publish = publish;
                 for format in dropped {
-                    crate::delta::unpublish(lake, name, &format).await?; // (no stale copy left for other engines)
+                    crate::outside::unpublish(lake, name, &format).await?; // (no stale copy left for other engines)
                 }
             }
             m
@@ -449,7 +449,7 @@ fn publishable(name: &str, meta: &TableMeta) -> Result<()> {
 /// position changed with it (`readers`). At once (`table_def_as`) and at a transaction's COMMIT (`txn::write_changes`).
 pub(crate) async fn published(lake: &Lake, meta: &TableMeta, readers: &[String]) -> Result<()> {
     if !meta.publish.is_empty() || !readers.is_empty() {
-        crate::delta::publish_all(lake).await?;
+        crate::outside::publish_all(lake).await?;
     }
     Ok(())
 }
