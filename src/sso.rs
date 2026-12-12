@@ -75,6 +75,7 @@ pub static SSO: crate::registry::BuiltIn = crate::registry::BuiltIn {
         ENTRIES.iter().for_each(|e| s.add(e));
         r.section_mut::<crate::refusals::Refusals>().add(&ALTER);
         r.section_mut::<crate::lake_state::Registered>().add::<Providers>();
+        r.section_mut::<crate::objects::Listers>().add(&PROVIDERS);
     },
 };
 
@@ -770,4 +771,17 @@ mod tests {
         assert_eq!(sasl_pair(b"n,,\x01auth=x\x01\x01", "database"), None);
         assert_eq!(sasl_pair(b"\0ana\0database=x", "database"), None); // (PLAIN's: not an RFC 7628 message)
     }
+}
+
+/// The identity providers of this lake, each with the statement that makes it: registered by `SSO`.
+pub(crate) const PROVIDERS: crate::objects::Lister = crate::objects::Lister { family: "identity provider", list: list_providers };
+
+fn list_providers<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, _form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
+    Box::pin(async move {
+        if !scope.sees(crate::rights::Object::Lake) {
+            return Ok(vec![]); // (an admin's to list, as users are)
+        }
+        let here = crate::naming::lake_name(lake);
+        Ok(all(lake).await?.iter().map(|(n, p)| crate::objects::Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
+    })
 }

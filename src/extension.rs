@@ -1610,6 +1610,20 @@ fn file_of(from: &str) -> String {
     from.split(['?', '#']).next().unwrap_or(from).rsplit('/').next().unwrap_or(from).to_string()
 }
 
+/// Installed extensions of this lake and those attached (`extension.rs`): by name, their records are read with `SHOW EXTENSIONS`.
+/// Registered by `EXT_HOST`.
+pub(crate) const EXTENSIONS: crate::objects::Lister = crate::objects::Lister { family: "extension", list: list_extensions };
+
+fn list_extensions<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
+    Box::pin(async move {
+        let mut out = vec![];
+        for (name, l) in crate::objects::lakes_for(lake, scope, form).await {
+            out.extend(listed(&l).await?.into_iter().map(|(n, _)| crate::objects::Object::new("extension", &name, &n, None)));
+        }
+        Ok(out)
+    })
+}
+
 /// The host of installed extensions (`ext_host`), as an extension: it gives the session each lake keeps `extensions()`, and
 /// each statement's the functions of the installed extensions it names; the lake keeps what `listed` read (`Listed`).
 #[cfg(feature = "lake")]
@@ -1622,6 +1636,7 @@ pub static EXT_HOST: crate::registry::BuiltIn = crate::registry::BuiltIn {
         // (only those it calls, even where it asks for every function: loading a part is not free, `functions`)
         sets.mentioned("installed", |lake, ctx, calls| Box::pin(async move { functions(lake, ctx, &|n| calls.names(ctx, n)).await }));
         r.section_mut::<crate::lake_state::Registered>().add::<Listed>();
+        r.section_mut::<crate::objects::Listers>().add(&EXTENSIONS);
         let lists = r.section_mut::<crate::lists::Mores>();
         lists.add(crate::lists::More { list: "kinds", rows: kind_rows });
         lists.add(crate::lists::More { list: "statements", rows: statement_rows });

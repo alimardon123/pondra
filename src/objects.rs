@@ -401,27 +401,6 @@ async fn defined(lake: &Lake, scope: &Scope, form: Form) -> Result<Vec<Object>> 
     Ok(out)
 }
 
-/// Installed extensions of this lake and those attached (`extension.rs`): by name, their records are read with `SHOW EXTENSIONS`.
-fn extensions<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
-    Box::pin(async move {
-        let mut out = vec![];
-        for (name, l) in lakes_for(lake, scope, form).await {
-            out.extend(crate::extension::listed(&l).await?.into_iter().map(|(n, _)| Object::new("extension", &name, &n, None)));
-        }
-        Ok(out)
-    })
-}
-
-fn providers<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
-    Box::pin(async move {
-        if !scope.sees(crate::rights::Object::Lake) {
-            return Ok(vec![]); // (an admin's to list, as users are)
-        }
-        let here = crate::naming::lake_name(lake);
-        Ok(crate::sso::all(lake).await?.iter().map(|(n, p)| Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
-    })
-}
-
 fn users<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
@@ -505,35 +484,11 @@ fn branched(lake: &Lake, name: &str, dir: &str, branch: Bases) -> Option<String>
     Some(format!("CREATE DATABASE {}{location} CLONE {}{schemas}{data}", ident(name), ident(&base)))
 }
 
-fn shares<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
-    Box::pin(async move {
-        if !scope.sees(crate::rights::Object::Lake) {
-            return Ok(vec![]); // (an admin's, as pondra.shares is)
-        }
-        let here = crate::naming::lake_name(lake);
-        let mut all = vec![];
-        for (n, s) in crate::shares::shares(lake).await? {
-            all.push(Object::new("share", &here, &n, Some(share_sql(lake, &n, &s).await?)));
-        }
-        Ok(all)
-    })
-}
-
-fn recipients<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
-    Box::pin(async move {
-        if !scope.sees(crate::rights::Object::Lake) {
-            return Ok(vec![]);
-        }
-        let here = crate::naming::lake_name(lake);
-        Ok(crate::shares::recipients(lake).await?.into_iter().map(|(n, _)| Object::new("recipient", &here, &n, None)).collect()) // (its token was shown once)
-    })
-}
-
 // ---------------------------------------------------------------- definitions
 
 
 /// A string literal.
-fn literal(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+pub(crate) fn literal(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 
 /// A body between dollar quotes that it doesn't hold itself.
 fn dollar(body: &str) -> String {
@@ -727,30 +682,6 @@ pub(crate) fn routine_sql(name: &str, r: &crate::expander::Routine) -> String {
         true => format!("{s} RETURN {}", r.body),
         false => format!("{s} LANGUAGE {} AS {}", r.language, dollar(&r.body)),
     }
-}
-
-/// `CREATE SHARE`, the tables it hands out (their partitions, the names they are shared as, their
-/// history) and the recipients it is granted to.
-async fn share_sql(lake: &Lake, name: &str, s: &crate::shares::Share) -> Result<String> {
-    let mut script = vec![format!("CREATE SHARE {}", ident(name))];
-    for t in &s.tables {
-        let mut add = format!("ALTER SHARE {} ADD TABLE {}", ident(name), name_sql(&t.table));
-        if !t.partitions.is_empty() {
-            let column = lake.cat.meta(&table_key(&t.table)).await?.and_then(|m| m.sql_partition()).unwrap_or_default();
-            add += &format!(" PARTITION {}", t.partitions.iter().map(|v| format!("({} = {})", ident(&column), literal(v))).collect::<Vec<_>>().join(", "));
-        }
-        if (t.schema.as_str(), t.name.as_str()) != split(&t.table) {
-            add += &format!(" AS {}.{}", ident(&t.schema), ident(&t.name));
-        }
-        if t.history {
-            add += " WITH HISTORY";
-        }
-        script.push(add);
-    }
-    if !s.recipients.is_empty() {
-        script.push(format!("GRANT SELECT ON SHARE {} TO RECIPIENT {}", ident(name), list_sql(&s.recipients)));
-    }
-    Ok(script.join(";\n"))
 }
 
 /// `CREATE TASK`: when, after what, on what condition and with what options it runs.
@@ -1502,7 +1433,7 @@ pub(crate) fn register(r: &mut crate::registry::Registry) {
     r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "kinds", columns: COLUMNS, rows: crate::lists::Rows::Built(rows) });
     // (the engine's floor, in the families' order: each lister of a kind an extension adds is its extension's to register)
     let listers = r.section_mut::<Listers>();
-    for l in [&SCHEMAS, &RELATIONS, &SEQUENCES, &INDEXES, &TYPES, &ROUTINES, &TASKS, &SECRETS, &USERS, &DATABASES, &SHARES, &RECIPIENTS, &PROVIDERS, &EXTENSIONS] {
+    for l in [&SCHEMAS, &RELATIONS, &SEQUENCES, &INDEXES, &TYPES, &ROUTINES, &TASKS, &SECRETS, &USERS, &DATABASES] {
         listers.add(l);
     }
 }
@@ -1518,10 +1449,6 @@ const TASKS: Lister = Lister { family: "task", list: tasks };
 const SECRETS: Lister = Lister { family: "secret", list: secrets };
 const USERS: Lister = Lister { family: "user", list: users };
 const DATABASES: Lister = Lister { family: "database", list: databases };
-const SHARES: Lister = Lister { family: "share", list: shares };
-const RECIPIENTS: Lister = Lister { family: "recipient", list: recipients };
-const PROVIDERS: Lister = Lister { family: "identity provider", list: providers };
-const EXTENSIONS: Lister = Lister { family: "extension", list: extensions };
 
 /// `GET /objects`'s answer, at every door (the HTTP door, a page): what the console's catalog and its details panel show of
 /// each table and view of this lake and the lakes attached to it — its kind, key, layout, formats and size, and a view's

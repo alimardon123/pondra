@@ -617,3 +617,60 @@ mod tests {
         }
     }
 }
+
+// ---------------------------------------------------------------- listing
+
+/// The shares of this lake, each with the statements that make it (`share_sql`): registered by `SHARING`.
+pub(crate) const SHARES: crate::objects::Lister = crate::objects::Lister { family: "share", list: list_shares };
+
+/// The recipients of this lake: registered by `SHARING`.
+pub(crate) const RECIPIENTS: crate::objects::Lister = crate::objects::Lister { family: "recipient", list: list_recipients };
+
+fn list_shares<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, _form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
+    Box::pin(async move {
+        if !scope.sees(crate::rights::Object::Lake) {
+            return Ok(vec![]); // (an admin's, as pondra.shares is)
+        }
+        let here = crate::naming::lake_name(lake);
+        let mut all = vec![];
+        for (n, s) in shares(lake).await? {
+            all.push(crate::objects::Object::new("share", &here, &n, Some(share_sql(lake, &n, &s).await?)));
+        }
+        Ok(all)
+    })
+}
+
+fn list_recipients<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, _form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
+    Box::pin(async move {
+        if !scope.sees(crate::rights::Object::Lake) {
+            return Ok(vec![]);
+        }
+        let here = crate::naming::lake_name(lake);
+        Ok(recipients(lake).await?.into_iter().map(|(n, _)| crate::objects::Object::new("recipient", &here, &n, None)).collect()) // (its token was shown once)
+    })
+}
+
+/// `CREATE SHARE`, the tables it hands out (their partitions, the names they are shared as, their
+/// history) and the recipients it is granted to.
+async fn share_sql(lake: &Lake, name: &str, s: &crate::shares::Share) -> Result<String> {
+    let mut script = vec![format!("CREATE SHARE {}", crate::objects::ident(name))];
+    for t in &s.tables {
+        let mut add = format!("ALTER SHARE {} ADD TABLE {}", crate::objects::ident(name), crate::objects::name_sql(&t.table));
+        if !t.partitions.is_empty() {
+            let column = lake.cat.meta(&crate::store::table_key(&t.table)).await?.and_then(|m| m.sql_partition()).unwrap_or_default();
+            add += &format!(" PARTITION {}", t.partitions.iter().map(|v| format!("({} = {})", crate::objects::ident(&column), crate::objects::literal(v))).collect::<Vec<_>>().join(", "));
+        }
+        if (t.schema.as_str(), t.name.as_str()) != crate::text::split(&t.table) {
+            add += &format!(" AS {}.{}", crate::objects::ident(&t.schema), crate::objects::ident(&t.name));
+        }
+        if t.history {
+            add += " WITH HISTORY";
+        }
+        script.push(add);
+    }
+    if !s.recipients.is_empty() {
+        script.push(format!("GRANT SELECT ON SHARE {} TO RECIPIENT {}", crate::objects::ident(name), crate::objects::list_sql(&s.recipients)));
+    }
+    Ok(script.join(";\n"))
+}
+
