@@ -2,9 +2,9 @@
 """The agent benchmark: can an agent rely on Pondra? (redesign-wip/agent-benchmark-plan.md; the 1.0 scorecard's agent row)
 
   agent_bench.py check  [--bin PATH | --port N] [--pg-bin DIR] [--only a01,a02]    # CI's, with no model (harness.py agents)
-  agent_bench.py run    [--set a|b] [--bin PATH | --port N] [--model M] [--effort E] [--runs 3] [--jobs 6] [--out DIR]
+  agent_bench.py run    [--set a|b|d] [--bin PATH | --port N] [--model M] [--effort E] [--runs 3] [--jobs 6] [--out DIR]
   agent_bench.py replay FILE [--bin PATH | --port N]
-  agent_bench.py serve  [--set a|b] [--bin PATH] [--model M] [--engines ...] [--out DIR]   # helper agents, no API key
+  agent_bench.py serve  [--set a|b|d] [--bin PATH] [--model M] [--engines ...] [--out DIR]   # helper agents, no API key
   agent_bench.py bar    GUIDE_RUNS FULL_RUNS       # the cold guide test: pondra+guide's passes against pondra+mcp's
   agent_bench.py --at PORT begin LANE TASK [RUN]  |  --at PORT tool TRY TOOL [VALUE]  |  --at PORT finish TRY [--tokens N
                         --tool-uses N --seconds S]  |  --at PORT stop      # (options first: Python 3.11's argparse)
@@ -43,10 +43,19 @@ tasks, data, model and tools run on Pondra, DuckDB and Postgres, so the numbers 
   It is run with the small model (`--engines pondra+guide --model claude-haiku-5-5`), and `bar` reads that run's
   runs.jsonl beside the default model's pondra+mcp one: the row's bar is met when the guide lane's pass rate is at
   least 80% of the full lane's, over the tasks both tried.
+- **Set D, "meaning"** (tools/agent_bench/set_d.json) asks business questions in business words ("net revenue", "fiscal
+  quarter", "AOV", "subscribed now"): each with its evidence (the glossary a raw lane is given), its raw gold `sql`, and
+  its `meaning` query over the shop's semantic layer. **pondra+meaning** asks them of a second Pondra node with that
+  layer on it (tools/agent_bench/meaning.json: keys and links, measure views in schema `shop`, what each thing means and
+  its other names, the fiscal year's start, verified questions, and an old copy of orders tagged deprecated), through
+  the door's tools and with no evidence: what the words mean is in the database. Its `slips` are queries that count
+  wrong (a sum fanned out by a join, a measure written by hand, the deprecated table), each refused by S3's check
+  (MEASURE_CHECKS ERROR, 42000) in the words it says.
 
 `check` is what CI runs, with no key: every question's gold SQL on each engine, scored against DuckDB's rows (the tasks,
 the scorer, and Pondra against two other engines); every job's gold on a copy on each engine, its end state checked;
-the loop itself with a scripted model; and the answers (a job's: its statements) saved in
+the loop itself with a scripted model; with --bin, set D's layer (each `meaning` query answers its
+raw gold, each slip is refused in its words, and the meaning lane's loop passes told no evidence); and the answers (a job's: its statements) saved in
 tools/agent_bench/replay_*.jsonl run again, so an engine change that breaks an answer an agent once gave shows. `run`
 spends API dollars (ANTHROPIC_API_KEY; .github/workflows/agent-bench.yml): it writes runs.jsonl, every try's
 transcript, report.md and replay.jsonl (the passed answers, to keep as a replay file) to --out. `replay` runs a saved
@@ -83,6 +92,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS = os.path.join(HERE, "agent_bench")
+MEANING = os.path.join(TASKS, "meaning.json")  # (set D's semantic layer and the slips S3 tells)
 GUIDE = os.path.join(HERE, "..", "site", "public", "llms.txt")  # (tools/docs_check.py writes it from the node's registry)
 BAR = 0.8  # the cold guide test's: the small model with the guide passes this share of what the full tools pass
 ENGINES = ("duckdb", "postgres", "pondra")
@@ -515,8 +525,9 @@ def gold_jobs(engines, todo, out):
                 out["failed"].setdefault(t["id"], {})[e.name] = why
 
 
-def up(a, names=ENGINES):
-    """DuckDB, and those of `names` that are here, each loaded with the shop; and a note for each one that isn't."""
+def up(a, names=ENGINES, meaning=False):
+    """DuckDB, and those of `names` that are here, each loaded with the shop; and a note for each one that isn't. With
+    `meaning`, a second Pondra node too, with set D's semantic layer on the shop (the pondra+meaning lane's)."""
     engines, notes = [DuckDB()], {}
     try:
         if "postgres" in names:
@@ -537,6 +548,12 @@ def up(a, names=ENGINES):
             for s in statements(data):
                 e.run(s)
             notes[e.name] = {"loaded_s": round(time.perf_counter() - t0, 2)}
+        if meaning and a.bin:
+            t0 = time.perf_counter()
+            engines.append(layered(a.bin, data))
+            notes["pondra+meaning"] = {"loaded_s": round(time.perf_counter() - t0, 2)}
+        elif meaning:
+            notes["pondra+meaning"] = "not here (give --bin: the layered shop is a node of its own)"
     except BaseException:
         down(engines)
         raise
@@ -666,7 +683,7 @@ def use(engine, name, args, writes=False):
 
 class Plain:
     """The plain tools, the same on every engine: read-only for a question, and for a job a sql that writes too."""
-    suffix, notes, lead = "", "", ""
+    suffix, notes, lead, facts = "", "", "", True
 
     def __init__(self, engine, writes=False):
         self.engine, self.writes, self.tools = engine, writes, WRITES if writes else PLAIN
@@ -681,7 +698,7 @@ class Plain:
 class Door:
     """Pondra's own MCP door (POST /mcp), as an MCP client sees it: a session, the door's notes for the model, and the
     tools it lists, each called through it. For a question only its read-only ones, as the plain sql is read-only."""
-    suffix, lead = "+mcp", "The database's own notes for agents"
+    suffix, lead, facts = "+mcp", "The database's own notes for agents", True
 
     def __init__(self, url, writes=False):
         self.url, self.sid = url, None
@@ -720,6 +737,13 @@ class Door:
             pass
 
 
+class Meaning(Door):
+    """Set D's meaning lane: Pondra's MCP door on a node with the shop's semantic layer (`meaning.json`): keys, measure
+    views, what each thing means, the fiscal year, verified questions, a deprecated table. The question comes without its
+    evidence: what its words mean is in the database, for the door's tools (`find`, `describe`, `questions`) to find."""
+    suffix, facts = "+meaning", False
+
+
 class Guide(Plain):
     """The cold guide test's kit: the plain sql alone (read-only for a question), with the agent guide in the prompt
     in place of the door's notes, so all the model knows of Pondra is what the guide says."""
@@ -737,8 +761,33 @@ def guide_text(path=None):
 
 
 def kind(lane):
-    """A lane's kit: "mcp" (the door's tools), "guide" (the sql tool and the guide) or "" (the plain tools)."""
+    """A lane's kit: "mcp" (the door's tools), "meaning" (the door's tools on the layered shop), "guide" (the sql tool and
+    the guide) or "" (the plain tools)."""
     return lane.partition("+")[2]
+
+
+def engine_for(engines, lane):
+    """The engine a lane runs on: its engine's, the layered Pondra for the meaning lane (`up`'s `meaning`)."""
+    name, layered = lane.split("+")[0], kind(lane) == "meaning"
+    return next((e for e in engines if e.name == name and getattr(e, "layered", False) == layered), None)
+
+
+def meaning_spec():
+    with open(MEANING) as f:
+        return json.load(f)
+
+
+def layered(bin_path, data):
+    """A Pondra node with the shop and set D's semantic layer on it (`meaning.json`'s `layer`)."""
+    m = Pondra(bin_path)
+    try:
+        m.rows, m.lock, m.layered = data, threading.Lock(), True
+        for st in list(statements(data)) + meaning_spec()["layer"]:
+            m.run(st)
+    except BaseException:
+        m.stop()
+        raise
+    return m
 
 
 def dump(content):
@@ -752,7 +801,7 @@ def begin(task, engine, kit, model, effort):
     kit's, and `answer` or `done`), and its empty record."""
     job = "job" in task
     system = (JOB if job else SYSTEM).format(label=engine.label) + (f"\n\n{kit.lead}: {kit.notes}" if kit.notes else "")
-    prompt = task["job" if job else "question"] + (f"\n\nFacts you may use: {task['evidence']}" if task.get("evidence") else "")
+    prompt = task["job" if job else "question"] + (f"\n\nFacts you may use: {task['evidence']}" if task.get("evidence") and kit.facts else "")
     rec = {"id": task["id"], "engine": engine.name + kit.suffix, "model": model, "effort": effort, "turns": 0, "steps": 0,
            "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "model_s": 0.0, "engine_s": 0.0,
            "sql": None, "ran": [], "end": None, "only": bool(task.get("only"))}
@@ -963,8 +1012,8 @@ def opened(t, e, how, name, guide=None):
     try:
         for st in t.get("setup", []):
             s.run(st)
-        if how == "mcp":
-            return s, Door((s if "job" in t else e).mcp, writes="job" in t)
+        if how in ("mcp", "meaning"):
+            return s, (Meaning if how == "meaning" else Door)((s if "job" in t else e).mcp, writes="job" in t)
         if how == "guide":
             return s, Guide(s, guide if guide is not None else guide_text(), writes="job" in t)
         return s, Plain(s, writes="job" in t)
@@ -1023,13 +1072,12 @@ def run(a):
     names = a.engines.split(",")
     if a.out:
         os.makedirs(os.path.join(a.out, "transcripts"), exist_ok=True)
-    engines, notes = up(a, {n.split("+")[0] for n in names})
+    engines, notes = up(a, {n.split("+")[0] for n in names}, any(kind(n) == "meaning" for n in names))
     out = {"set": a.set, "date": datetime.date.today().isoformat(), "model": a.model, "effort": a.effort, "tasks": len(todo),
            "runs": a.runs, "commit": commit(), "pondra": version(a), "engines": notes}
     try:  # (DuckDB is always started: its rows are the gold, whether or not an agent runs on it)
-        by = {e.name: e for e in engines}
-        lanes = [(by[n.split("+")[0]], kind(n)) for n in names if n.split("+")[0] in by]
-        if any(how == "mcp" and not e.mcp for e, how in lanes):
+        lanes = [(engine_for(engines, n), kind(n)) for n in names if engine_for(engines, n)]
+        if any(how in ("mcp", "meaning") and not e.mcp for e, how in lanes):
             raise SystemExit("pondra+mcp needs --bin: the door's address is the node's it starts")
         if any(how == "guide" for _, how in lanes):
             g = guide_text(a.guide)
@@ -1146,14 +1194,14 @@ class Helpers:
 
     def __init__(self, set_, model, engines, lanes, to=None, cmd=None, guide=None):
         self.set, self.model, self.to, self.cmd, self.guide = set_, model, to, cmd, guide
-        self.by, self.lanes, self.oracle = {e.name: e for e in engines}, lanes, engines[0]
+        self.engines, self.lanes, self.oracle = engines, lanes, engines[0]
         self.todo = {t["id"]: t for t in tasks(set_)}
         self.want, self.tries, self.recs, self.lock, self.count = {}, {}, [], threading.Lock(), itertools.count()
 
     def begin(self, lane, task_id, run=0):
         if lane not in self.lanes or task_id not in self.todo:
             raise ValueError(f"no lane {lane} or no task {task_id}")
-        t, e, how = self.todo[task_id], self.by[lane.split("+")[0]], kind(lane)
+        t, e, how = self.todo[task_id], engine_for(self.engines, lane), kind(lane)
         if not runs_on(t, e.name):
             raise ValueError(f"{task_id} doesn't run on {e.name}")
         with self.lock:
@@ -1299,13 +1347,12 @@ def serve(a):
     scorer_checks()
     names = a.engines.split(",")
     os.makedirs(os.path.join(a.out, "transcripts"), exist_ok=True)
-    engines, notes = up(a, {n.split("+")[0] for n in names})
+    engines, notes = up(a, {n.split("+")[0] for n in names}, any(kind(n) == "meaning" for n in names))
     out = {"set": a.set, "date": datetime.date.today().isoformat(), "model": f"{a.model} on a subscription", "effort": "its default",
            "commit": commit(), "pondra": version(a), "engines": notes, "helpers": True}
     try:
-        by = {e.name for e in engines}
         done = threading.Event()
-        lanes = [n for n in names if n.split("+")[0] in by]
+        lanes = [n for n in names if engine_for(engines, n)]
         h = Helpers(a.set, a.model, engines, lanes, a.out, None, guide_text(a.guide) if any(kind(n) == "guide" for n in lanes) else None)
         server = answering(h, out, done)
         at = server.server_address[1]
@@ -1513,6 +1560,63 @@ def guide_checks(oracle, e):
     return [f"pondra+guide: {k}" for k, v in checks.items() if not v]
 
 
+def meaning_checks(a, oracle, todo, out):
+    """Set D with no model, on a node with the semantic layer (`meaning.json`): each question's `meaning` query answers
+    its raw gold (DuckDB's rows), so the layer computes what the evidence says; each slip S3 tells is refused 42000 in
+    its words under MEASURE_CHECKS ERROR, as an agent role's is; and the meaning lane's loop, with a scripted model, finds
+    the measure through the door and passes, told no evidence. `out["meaning"]`."""
+    import psycopg
+    m = layered(a.bin, shop())
+    res = {"tasks": len(todo), "passed": 0, "failed": {}, "slips": {}, "loop": []}
+    try:
+        for t in todo:
+            want = oracle.run(t["sql"])[1]
+            try:
+                got = m.run(t["meaning"])[1]
+                ok = same(want, got, t.get("ordered", False), t.get("places"), extra=False)
+            except Exception as err:
+                got, ok = str(err)[:300], False
+            if ok:
+                res["passed"] += 1
+            else:
+                res["failed"][t["id"]] = {"want": [list(map(str, r)) for r in want[:3]], "got": got if isinstance(got, str) else [list(map(str, r)) for r in got[:3]]}
+        ids = {t["id"] for t in todo}
+        for slip in meaning_spec()["slips"]:
+            if slip["q"] not in ids:
+                continue
+            s = m.session()
+            try:
+                s.run("SET measure_checks = 'error'")
+                try:
+                    s.run(slip["sql"])
+                    said = (None, "it ran")
+                except psycopg.Error as err:
+                    said = (err.diag.sqlstate, str(err))
+            finally:
+                s.stop()
+            if not (said[0] == "42000" and slip["says"] in said[1]):
+                res["slips"][slip["q"]] = {"state": said[0], "said": said[1][:300]}
+        t = next((t for t in todo if t["id"] == "d02"), None)
+        if t:
+            s, kit = opened(t, m, "meaning", "loop")
+            client = Scripted([[("tool_use", "find", {"text": "turnover"})], [("tool_use", "describe", {"name": "shop.sales"})],
+                               [("tool_use", "answer", {"query": t["meaning"]})]])
+            try:
+                rec = scored(attempt(client, "claude-opus-5-5", "medium", t, s, kit), t, oracle.run(t["sql"])[1], s)
+            finally:
+                closed(t, m, s, "loop", kit)
+            results = [r["content"] for x in rec["transcript"]["messages"] if isinstance(x["content"], list) for r in x["content"] if r.get("type") == "tool_result"]
+            checks = {"passed": rec["passed"], "named": rec["engine"] == "pondra+meaning",
+                      "no evidence": "Facts you may use" not in client.seen[0]["messages"][0]["content"],
+                      "the door's tools": {"find", "describe", "questions"} <= {x["name"] for x in client.seen[0]["tools"]},
+                      "found by its synonym": len(results) > 0 and "net_revenue" in results[0],
+                      "the instructions": "1 April" in results[1] if len(results) > 1 else False}
+            res["loop"] = [f"pondra+meaning: {k}" for k, v in checks.items() if not v]
+    finally:
+        m.stop()
+    out["meaning"] = res
+
+
 def helper_checks(engines):
     """The helpers' door on every lane, as a helper agent would use it, with no model: a try told its task and tools,
     a tool called through the command itself, an argument left out, an error as text, the answer that ends it and a call
@@ -1574,18 +1678,22 @@ def helper_checks(engines):
 
 
 def check(a):
-    """What CI runs (harness.py agents): the gold of set A's questions and set B's jobs, the loop with a scripted model,
-    and the saved answers replayed."""
+    """What CI runs (harness.py agents): the gold of set A's and set D's questions and set B's jobs, the loop with a
+    scripted model, set D's layer against its gold, and the saved answers replayed."""
     scorer_checks()
     bar_checks()
-    questions, jobs = tasks("a", a.only), tasks("b", a.only)
+    questions, jobs, meanings = tasks("a", a.only), tasks("b", a.only), tasks("d", a.only)
     engines, notes = up(a)
-    out = {"tasks": {"a": len(questions), "b": len(jobs)}, "engines": notes, "failed": {}}
+    out = {"tasks": {"a": len(questions), "b": len(jobs), "d": len(meanings)}, "engines": notes, "failed": {}}
     try:
-        gold(engines, questions, out)
+        gold(engines, questions + meanings, out)
         gold_jobs(engines, jobs, out)
         if a.mode == "check":
             loop_checks(engines, out)
+            if a.bin and meanings:
+                meaning_checks(a, engines[0], meanings, out)
+            elif meanings:
+                out["meaning"] = "not here (give --bin: set D's layered shop is a node of its own)"
             lines = []
             for f in sorted(glob.glob(os.path.join(TASKS, "replay_*.jsonl"))):
                 with open(f) as fh:
@@ -1593,7 +1701,8 @@ def check(a):
             replay(engines, lines, out)
     finally:
         down(engines)
-    out["ok"] = not out["failed"] and out.get("loop", {}).get("ok", True) and not out.get("replay", {}).get("broke")
+    out["ok"] = (not out["failed"] and out.get("loop", {}).get("ok", True) and not out.get("replay", {}).get("broke")
+                 and not (isinstance(out.get("meaning"), dict) and (out["meaning"]["failed"] or out["meaning"]["slips"] or out["meaning"]["loop"])))
     print(json.dumps(out, default=str))
     return 0 if out["ok"] else 1
 
