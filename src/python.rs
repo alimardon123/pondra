@@ -7,6 +7,7 @@
 //! time or grow past their memory. Python never runs inside the node: a crashing library can't
 //! take it down, and the binary stays one file for glibc 2.17.
 use anyhow::{bail, ensure, Context, Result};
+use crate::routines::holding;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -247,25 +248,6 @@ static PYTHON: OnceLock<Value> = OnceLock::new();
 pub enum Use {
     Function,
     Procedure { nested: bool },
-}
-
-tokio::task_local! {
-    /// Set in what a Python procedure, a session's cell or a file's run calls while it holds one of
-    /// the node's slots for them (its calls back come with its lent token: `statement::sql`): those
-    /// take none, since they would wait for their caller's. Anything else takes one, however deep
-    /// it is called (a SQL procedure calling a Python one took none, so there was no limit).
-    static HELD: ();
-}
-
-/// Does the work under way run for one that holds a procedure's slot?
-pub fn holding() -> bool { HELD.try_with(|_| ()).is_ok() }
-
-/// `f`, run for one that holds a procedure's slot if `yes`.
-pub async fn holder<F: std::future::Future>(yes: bool, f: F) -> F::Output {
-    match yes {
-        true => HELD.scope((), f).await,
-        false => f.await,
-    }
 }
 
 /// The workers of one set of packages (`WITH (packages = …)`; most routines: none).
@@ -668,6 +650,14 @@ fn interrupt_in(w: &Workers, session: &str) -> &'static str {
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Kernel>>>;
+
+/// What the engine asks of Python (`routines::Python`), added by `pyfn::PYTHON`.
+pub(crate) const HOOK: crate::routines::Python = crate::routines::Python {
+    found: || Box::pin(found()),
+    ready,
+    ask: |lake, packages, nested, head, parts, limit, notice| Box::pin(ask(lake, packages, Use::Procedure { nested }, head, parts, limit, notice)),
+    ask_session: |lake, session, head, parts, limit, notice| Box::pin(ask_session(lake, session, head, parts, limit, notice)),
+};
 
 /// A cell of `session`'s, on its worker (made now if it has none), and its answer.
 pub async fn ask_session(lake: &crate::store::Lake, session: &str, head: Value, parts: Vec<Vec<u8>>, limit: Option<Duration>, notice: &mut (dyn FnMut(String) + Send)) -> Result<(Value, Vec<Vec<u8>>)> {
