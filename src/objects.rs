@@ -158,6 +158,8 @@ pub(crate) async fn listing(lake: &Lake, scope: &Scope, form: Form) -> Result<Ve
         }
     }
     listers.sort_by_key(|l| families.iter().position(|f| *f == l.family).unwrap_or(usize::MAX));
+    // (`Made` reads only the families a project declares a kind of: no database's, share's or provider's record is read for it)
+    listers.retain(|l| form != Form::Made || declared(l.family));
     let mut all = vec![];
     for l in listers {
         all.extend((l.list)(lake, scope, form).await?);
@@ -199,6 +201,9 @@ pub(crate) async fn listing(lake: &Lake, scope: &Scope, form: Form) -> Result<Ve
     }
     Ok(all)
 }
+
+/// Does a project declare a kind of `family` (`Kind::project`)?
+fn declared(family: &str) -> bool { all_kinds().any(|k| k.family == family && k.project.is_none()) }
 
 /// The lakes a listing reads: for `Form::Made` this lake alone, otherwise `lakes`.
 pub(crate) async fn lakes_for(lake: &Lake, scope: &Scope, form: Form) -> Vec<(String, Arc<Lake>)> {
@@ -390,7 +395,7 @@ fn secrets<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Re
 async fn defined(lake: &Lake, scope: &Scope, form: Form) -> Result<Vec<Object>> {
     let all = lakes_for(lake, scope, form).await; // (this lake first)
     let mut out = vec![];
-    for k in all_kinds().filter(|k| k.shown.is_some()) {
+    for k in all_kinds().filter(|k| k.shown.is_some() && (form != Form::Made || k.project.is_none())) {
         let end = format!("{}0", k.prefix.trim_end_matches('/')); // (`cn/` to `cn0`: every key under the prefix)
         for (i, (name, l)) in all.iter().enumerate() {
             let here = i == 0;

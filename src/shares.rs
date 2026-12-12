@@ -573,51 +573,6 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<(&'
     Ok(vec![("shares", mem(shares)?), ("recipients", mem(recipients)?)])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `sql`'s change, read as the front reads it (`write::parse`): CREATE, ALTER and DROP by the section's entries, GRANT
-    /// and REVOKE on SHARE by `statement`.
-    fn change(sql: &str) -> Change {
-        match crate::write::parse(sql) {
-            Some(crate::write::Stmt::Ddl(mut d)) => match d.remove(0) {
-                crate::ddl::Ddl::Shares(c) => c,
-                _ => panic!("not a share's"),
-            },
-            Some(crate::write::Stmt::Invalid(e)) => panic!("{sql}: {e}"),
-            _ => panic!("{sql}: not taken"),
-        }
-    }
-
-    #[test]
-    fn statements() {
-        assert!(matches!(change("CREATE SHARE acme COMMENT 'Orders for Acme'"), Change::CreateShare { name, comment: Some(_), if_not_exists: false } if name == "acme"));
-        match change("ALTER SHARE acme ADD TABLE sales.orders PARTITION (region = 'EU'), (region = 'UK') AS sales.orders_eu WITH HISTORY") {
-            Change::AddTable { share, table, as_name, partitions, history } => {
-                assert_eq!((share.as_str(), table.as_str(), as_name.as_deref(), history), ("acme", "sales.orders", Some("sales.orders_eu"), true));
-                assert_eq!(partitions, vec![("region".to_string(), "EU".to_string()), ("region".to_string(), "UK".to_string())]);
-            }
-            _ => panic!(),
-        }
-        assert!(matches!(change("alter share acme remove table sales.orders_eu"), Change::RemoveTable { .. }));
-        assert!(matches!(change("CREATE RECIPIENT acme_corp EXPIRES IN '90 days'"), Change::CreateRecipient { expires_secs: Some(7_776_000), .. }));
-        assert!(matches!(change("GRANT SELECT ON SHARE acme TO RECIPIENT acme_corp, other"), Change::Grant { recipients, .. } if recipients.len() == 2));
-        assert!(matches!(change("REVOKE SELECT ON SHARE acme FROM RECIPIENT acme_corp"), Change::Revoke { .. }));
-        assert!(matches!(change("GRANT SELECT ON TABLE t TO SHARE acme"), Change::AddTable { table, .. } if table == "t"));
-        assert!(matches!(change("ALTER RECIPIENT acme_corp ROTATE TOKEN"), Change::RotateToken { .. }));
-        assert!(matches!(change("DROP RECIPIENT IF EXISTS acme_corp"), Change::DropRecipient { if_exists: true, .. }));
-        // (users' grants stay users')
-        assert!(statement("GRANT SELECT ON sales.orders TO bob").is_none());
-        assert!(statement("GRANT SELECT ON share_log TO bob").is_none());
-        assert!(matches!(statement("GRANT INSERT ON SHARE acme TO RECIPIENT r"), Some(crate::write::Stmt::Invalid(_))));
-        // (OR REPLACE would drop a share's tables and grants, or end a recipient's token: refused, invariant 192)
-        for sql in ["CREATE OR REPLACE SHARE acme", "create or replace recipient acme_corp"] {
-            assert!(matches!(crate::write::parse(sql), Some(crate::write::Stmt::Refused("0A000", e)) if e.contains("replacing one would drop")), "{sql}");
-        }
-    }
-}
-
 // ---------------------------------------------------------------- listing
 
 /// The shares of this lake, each with the statements that make it (`share_sql`): registered by `SHARING`.
@@ -674,3 +629,47 @@ async fn share_sql(lake: &Lake, name: &str, s: &crate::shares::Share) -> Result<
     Ok(script.join(";\n"))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sql`'s change, read as the front reads it (`write::parse`): CREATE, ALTER and DROP by the section's entries, GRANT
+    /// and REVOKE on SHARE by `statement`.
+    fn change(sql: &str) -> Change {
+        match crate::write::parse(sql) {
+            Some(crate::write::Stmt::Ddl(mut d)) => match d.remove(0) {
+                crate::ddl::Ddl::Shares(c) => c,
+                _ => panic!("not a share's"),
+            },
+            Some(crate::write::Stmt::Invalid(e)) => panic!("{sql}: {e}"),
+            _ => panic!("{sql}: not taken"),
+        }
+    }
+
+    #[test]
+    fn statements() {
+        assert!(matches!(change("CREATE SHARE acme COMMENT 'Orders for Acme'"), Change::CreateShare { name, comment: Some(_), if_not_exists: false } if name == "acme"));
+        match change("ALTER SHARE acme ADD TABLE sales.orders PARTITION (region = 'EU'), (region = 'UK') AS sales.orders_eu WITH HISTORY") {
+            Change::AddTable { share, table, as_name, partitions, history } => {
+                assert_eq!((share.as_str(), table.as_str(), as_name.as_deref(), history), ("acme", "sales.orders", Some("sales.orders_eu"), true));
+                assert_eq!(partitions, vec![("region".to_string(), "EU".to_string()), ("region".to_string(), "UK".to_string())]);
+            }
+            _ => panic!(),
+        }
+        assert!(matches!(change("alter share acme remove table sales.orders_eu"), Change::RemoveTable { .. }));
+        assert!(matches!(change("CREATE RECIPIENT acme_corp EXPIRES IN '90 days'"), Change::CreateRecipient { expires_secs: Some(7_776_000), .. }));
+        assert!(matches!(change("GRANT SELECT ON SHARE acme TO RECIPIENT acme_corp, other"), Change::Grant { recipients, .. } if recipients.len() == 2));
+        assert!(matches!(change("REVOKE SELECT ON SHARE acme FROM RECIPIENT acme_corp"), Change::Revoke { .. }));
+        assert!(matches!(change("GRANT SELECT ON TABLE t TO SHARE acme"), Change::AddTable { table, .. } if table == "t"));
+        assert!(matches!(change("ALTER RECIPIENT acme_corp ROTATE TOKEN"), Change::RotateToken { .. }));
+        assert!(matches!(change("DROP RECIPIENT IF EXISTS acme_corp"), Change::DropRecipient { if_exists: true, .. }));
+        // (users' grants stay users')
+        assert!(statement("GRANT SELECT ON sales.orders TO bob").is_none());
+        assert!(statement("GRANT SELECT ON share_log TO bob").is_none());
+        assert!(matches!(statement("GRANT INSERT ON SHARE acme TO RECIPIENT r"), Some(crate::write::Stmt::Invalid(_))));
+        // (OR REPLACE would drop a share's tables and grants, or end a recipient's token: refused, invariant 192)
+        for sql in ["CREATE OR REPLACE SHARE acme", "create or replace recipient acme_corp"] {
+            assert!(matches!(crate::write::parse(sql), Some(crate::write::Stmt::Refused("0A000", e)) if e.contains("replacing one would drop")), "{sql}");
+        }
+    }
+}

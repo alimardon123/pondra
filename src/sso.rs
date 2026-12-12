@@ -645,6 +645,19 @@ fn verify(key: &Jwk, alg: &str, signed: &[u8], sig: &[u8]) -> Result<()> {
 
 // ---------------------------------------------------------------- tests
 
+/// The identity providers of this lake, each with the statement that makes it: registered by `SSO`.
+pub(crate) const PROVIDERS: crate::objects::Lister = crate::objects::Lister { family: "identity provider", list: list_providers };
+
+fn list_providers<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, _form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
+    Box::pin(async move {
+        if !scope.sees(crate::rights::Object::Lake) {
+            return Ok(vec![]); // (an admin's to list, as users are)
+        }
+        let here = crate::naming::lake_name(lake);
+        Ok(all(lake).await?.iter().map(|(n, p)| crate::objects::Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,17 +784,4 @@ mod tests {
         assert_eq!(sasl_pair(b"n,,\x01auth=x\x01\x01", "database"), None);
         assert_eq!(sasl_pair(b"\0ana\0database=x", "database"), None); // (PLAIN's: not an RFC 7628 message)
     }
-}
-
-/// The identity providers of this lake, each with the statement that makes it: registered by `SSO`.
-pub(crate) const PROVIDERS: crate::objects::Lister = crate::objects::Lister { family: "identity provider", list: list_providers };
-
-fn list_providers<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, _form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
-    Box::pin(async move {
-        if !scope.sees(crate::rights::Object::Lake) {
-            return Ok(vec![]); // (an admin's to list, as users are)
-        }
-        let here = crate::naming::lake_name(lake);
-        Ok(all(lake).await?.iter().map(|(n, p)| crate::objects::Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
-    })
 }

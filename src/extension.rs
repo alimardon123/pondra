@@ -1612,8 +1612,10 @@ fn file_of(from: &str) -> String {
 
 /// Installed extensions of this lake and those attached (`extension.rs`): by name, their records are read with `SHOW EXTENSIONS`.
 /// Registered by `EXT_HOST`.
+#[cfg(feature = "lake")]
 pub(crate) const EXTENSIONS: crate::objects::Lister = crate::objects::Lister { family: "extension", list: list_extensions };
 
+#[cfg(feature = "lake")]
 fn list_extensions<'a>(lake: &'a Lake, scope: &'a crate::rights::Scope, form: crate::objects::Form) -> futures::future::BoxFuture<'a, Result<Vec<crate::objects::Object>>> {
     Box::pin(async move {
         let mut out = vec![];
