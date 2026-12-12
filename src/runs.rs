@@ -1646,9 +1646,9 @@ pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionConte
     }
     use datafusion::functions::unicode::expr_fn::{strpos, substr};
     let (mut views, mut tasks): (Vec<datafusion::prelude::Expr>, Vec<datafusion::prelude::Expr>) = (vec![], vec![]);
-    for (k, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        if scope.sees(Object::Table(&k[2..])) {
-            views.push(lit(crate::views::job_id(&k[2..], &v).to_string()));
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        if scope.sees(Object::Table(&name)) {
+            views.push(lit(crate::views::job_id(&name, &v).to_string()));
         }
     }
     for (name, task) in crate::tasks::STREAMS.all(&lake.cat).await? {

@@ -1628,7 +1628,7 @@ fn through_log(meta: &TableMeta, stmt: &Stmt) -> bool {
 
 /// Do views or streaming tasks follow this table?
 pub async fn follows(lake: &Lake, table: &str) -> Result<bool> {
-    let views = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().any(|(_, v)| v.follows(table));
+    let views = crate::views::VIEWS.all(&lake.cat).await?.into_iter().any(|(_, v)| v.follows(table));
     Ok(views || crate::tasks::STREAMS.all(&lake.cat).await?.into_iter().any(|(_, t)| t.source == table))
 }
 

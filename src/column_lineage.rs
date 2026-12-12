@@ -283,8 +283,8 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
         }
         queries.push((name, v.sql));
     }
-    for (k, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        queries.push((k[2..].to_string(), v.sql));
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        queries.push((name, v.sql));
     }
     own.retain(|_, tags| !tags.is_empty());
     // (a view's query is planned only once it may read a column that has a tag, set or taken: most read none)

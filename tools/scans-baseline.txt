@@ -3,11 +3,11 @@
 scans src/app.rs 2
 scans src/apply.rs 12
 scans src/attach_at.rs 1
-scans src/branch.rs 6
-scans src/column_lineage.rs 2
+scans src/branch.rs 5
+scans src/column_lineage.rs 1
 scans src/constraints.rs 1
 scans src/copy.rs 4
-scans src/ddl.rs 18
+scans src/ddl.rs 17
 scans src/delta.rs 1
 scans src/ext.rs 2
 scans src/extension.rs 2
@@ -21,10 +21,9 @@ scans src/kafka.rs 2
 scans src/objects.rs 17
 scans src/pg_catalog.rs 7
 scans src/prometheus.rs 1
-scans src/rejects.rs 2
+scans src/rejects.rs 1
 scans src/rerun.rs 2
 scans src/routines.rs 1
-scans src/runs.rs 1
 scans src/seq.rs 4
 scans src/server.rs 1
 scans src/shares.rs 3
@@ -35,5 +34,4 @@ scans src/txn.rs 1
 scans src/types.rs 1
 scans src/udf.rs 1
 scans src/undrop.rs 5
-scans src/views.rs 15
-scans src/write.rs 1
+scans src/views.rs 1

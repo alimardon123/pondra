@@ -115,13 +115,12 @@ pub async fn shown(lake: &Lake, ctx: &SessionContext, upto: Option<u64>, scope: 
     let rows = crate::query::named(ctx, crate::query::table_view(lake, ctx, TABLE, &meta, false, upto, scope).await?, &meta, false)?;
     let now = crate::log::now_us() as i64;
     let (mut objects, mut ids, mut since) = (vec![], vec![], vec![]);
-    for (key, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        let name = &key[2..];
-        let object = v.shown(name);
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        let object = v.shown(&name);
         if !(scope.whole() || scope.reads_all(object)) {
             continue; // (every column and no row filter: a row kept as text can't be filtered or cut to granted columns)
         }
-        let secs = held(lake.cat.meta(&table_key(name)).await?.as_deref());
+        let secs = held(lake.cat.meta(&table_key(&name)).await?.as_deref());
         objects.push(object.to_string());
         ids.push(v.fill.as_ref().map_or(String::new(), |f| f.id.clone())); // (a view made before fills had ids: its rows by its name, as they are kept)
         since.push(now.saturating_sub(i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1_000_000)));

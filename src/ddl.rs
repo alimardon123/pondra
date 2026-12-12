@@ -3879,15 +3879,15 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
 /// A plain view that says `*` keeps nothing: it lists the columns in their new order, as it lists a column added, so it
 /// is no reader itself; what reads that view so is one in turn. They keep reading as they did: `keep_readers`.
 async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let (views, plain, tasks) = (lake.cat.scan::<crate::views::View>("v/", "v0").await?, QUERIES.all(&lake.cat).await?, crate::tasks::STREAMS.all(&lake.cat).await?);
+    let (views, plain, tasks) = (crate::views::VIEWS.all(&lake.cat).await?, QUERIES.all(&lake.cat).await?, crate::tasks::STREAMS.all(&lake.cat).await?);
     let (mut out, mut by, mut asked, mut follow): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (vec![], vec![], vec![], vec![name.to_string()]);
     while let Some(t) = follow.pop() {
         if asked.contains(&t) {
             continue;
         }
-        for (k, v) in &views {
-            if (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && crate::rules::alter::by_position(&v.sql) && !out.contains(&k[2..].to_string()) {
-                out.push(k[2..].to_string());
+        for (view, v) in &views {
+            if (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && crate::rules::alter::by_position(&v.sql) && !out.contains(view) {
+                out.push(view.clone());
             }
         }
         for (name, v) in &plain {

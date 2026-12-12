@@ -291,7 +291,7 @@ fn dkey(view: &str, m: &Matches) -> String { format!("{view}|{}", m.id) }
 /// The state of the matches views `views` (`emit_all`'s scan) no longer has: their dues and cut points.
 pub(crate) fn forget(lake: &Lake, views: &[(String, View)]) {
     let Ok(memo) = lake.state::<Kept>() else { return };
-    let live: std::collections::HashSet<String> = views.iter().filter_map(|(k, v)| v.matches.as_ref().map(|m| dkey(&k[2..], m))).collect();
+    let live: std::collections::HashSet<String> = views.iter().filter_map(|(name, v)| v.matches.as_ref().map(|m| dkey(name, m))).collect();
     memo.dues.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| live.contains(k));
     memo.cuts.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| live.contains(k));
 }
@@ -1045,7 +1045,7 @@ mod tests {
                 memo.dues.lock().unwrap().insert(k.clone(), Dues::default());
                 memo.cuts.lock().unwrap().insert(k.clone(), vec![(1, true)]);
             }
-            forget(&lake, &lake.cat.scan::<View>("v/", "v0").await?);
+            forget(&lake, &crate::views::VIEWS.all(&lake.cat).await?);
             {
                 let dues = memo.dues.lock().unwrap();
                 assert!(dues.contains_key(&live_key) && !dues.contains_key(&gone_key), "dues");

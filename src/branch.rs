@@ -1019,7 +1019,7 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     // The tables named, then whatever follows them, there or here: views, views of those, …
     let mut theirs: BTreeMap<String, View> = snap.range("v/".to_string().."v0".to_string()).map(|(k, v)| Ok((k[2..].to_string(), serde_json::from_slice(v)?))).collect::<Result<_>>()?;
     theirs.retain(|n, _| took(&me.schemas, n)); // (the base's views outside the schemas taken are never brought)
-    let ours: BTreeMap<String, View> = lake.cat.scan::<View>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), v)).collect();
+    let ours: BTreeMap<String, View> = crate::views::VIEWS.all(&lake.cat).await?.into_iter().collect();
     let view = |n: &str| theirs.get(n).or_else(|| ours.get(n));
     let mut set: Vec<String> = vec![];
     if tables.is_empty() {
