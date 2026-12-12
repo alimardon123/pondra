@@ -2361,6 +2361,29 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     })
 }
 
+/// Leader, under the lake's lock: an own table's pointer moved to the metadata its writer wrote (I9d, `adopt::Pointer`), in one
+/// commit with its job's mark (`adopt::file`). `{"moved": p}` when its entry names another file than `from` by now (the writer
+/// commits again on top of `p`), `{"duplicate": true, "at": p}` when the job's move is in already, else `{"committed": true}`.
+pub async fn record_pointer(lake: &Lake, seq: &Sequencer, p: crate::adopt::Pointer) -> Result<Value> {
+    let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
+    let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()) else {
+        return Err(crate::codes::coded("0A000", format!("{}: not a table this lake keeps in Iceberg", p.table)));
+    };
+    if recorded(lake, &p.job).await? {
+        return Ok(j!({"duplicate": true, "at": now})); // (the job's move is in: its snapshot is on the chain `at` heads)
+    }
+    if *now != p.from {
+        return Ok(j!({"moved": now}));
+    }
+    let folder = format!("data/{}/metadata/", meta.folder(&p.table));
+    ensure!(p.to.starts_with(&folder) && p.to.ends_with(".metadata.json") && !crate::lake_files::leaves(&p.to), "{}: {} isn't a metadata file in its folder", p.table, p.to);
+    let commit = crate::adopt::FileCommit { table: p.table.clone(), job: p.job.clone(), pointer: Some((p.from, p.to)), ..Default::default() };
+    Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
+        Some(_) => j!({"committed": true}),
+        None => j!({"duplicate": true, "at": now}),
+    })
+}
+
 /// What `record` says of rows whose columns (`given`, as their node typed them) aren't the table's. 40001, as a move's, when
 /// the table can have changed under them: a column added, dropped or retyped while they were written, so they are written
 /// again (the words say so too, since a node that sent them reads the code from them). But a type this node doesn't read
@@ -3441,6 +3464,7 @@ pub enum Request {
     Ddl(crate::ddl::Ddl),
     Change(String, String, crate::change::Sent), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't
     Iceberg(Vec<crate::iceberg::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
+    Pointer(crate::adopt::Pointer), // an own table's metadata pointer moved (I9d): checked and committed by the leader
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
 }
 
@@ -3454,6 +3478,7 @@ impl Request {
             Request::Ddl(d) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
             Request::Change(sql, job, sent) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
+            Request::Pointer(p) => ("/cluster/pointer".into(), serde_json::to_vec(p)?),
             Request::Txn(c) => {
                 let sent = serde_json::to_value(c)?;
                 (if crate::txn::Commit::kept(&sent) { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(&sent)?)
@@ -3469,6 +3494,7 @@ impl Request {
             Request::Ddl(_) => ("ddl".into(), self.http()?.1),
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
+            Request::Pointer(_) => ("pointer".into(), self.http()?.1),
             Request::Txn(_) => {
                 let (route, body) = self.http()?;
                 (if route.ends_with("/kept") { "txn-kept" } else { "txn" }.into(), body)
@@ -3481,6 +3507,7 @@ impl Request {
             "files" => Request::Files(serde_json::from_slice(&body)?),
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
+            "pointer" => Request::Pointer(serde_json::from_slice(&body)?),
             "ddl" => Request::Ddl(serde_json::from_slice(&body)?),
             "txn" | "txn-kept" => Request::Txn(serde_json::from_slice(&body)?),
             "change" => {
@@ -3522,6 +3549,10 @@ pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeL
         Request::Iceberg(c) => {
             let _guard = lock.lock().await;
             crate::iceberg::record(lake, seq, c, &[String::new()], "", 60_000).await // (a leader answering through the bucket: --retain-secs' default)
+        }
+        Request::Pointer(p) => {
+            let _guard = lock.lock().await;
+            record_pointer(lake, seq, p).await
         }
     }
 }
@@ -3996,6 +4027,7 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
         Outcome::Retry(r) => r.into_iter().map(|(_, a)| a).collect(),
         Outcome::Refused(why) => bail!(why),
     };
+    ensure!(!acks.iter().any(|a| a.kept), "{}", crate::log::kept("its table"));
     ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
     ensure!(!acks.iter().any(|a| a.gone), "the table isn't there any more (renamed or dropped as this was sent)");
     ensure!(!acks.iter().any(|a| a.moved), crate::log::moved("its table")); // (`log::placed_for`)
