@@ -853,12 +853,13 @@ pub fn pick(c: &Change) -> (Pick, String) {
 /// Whether a GROUP BY over joins reads its change to weigh a run from it further (`rerun::by_steps`, J8 piece 2), once
 /// `pick` from the records alone keeps it (`c.others`: a keyed table's change, counted whole as it was and as it is): that
 /// read, the rows written and taken out and `others`, is lost when the weighing then sends the run whole, so it is read
-/// only where it is at most a tenth of a whole run's, and a tick that weighs and runs whole reads at most a tenth more than
-/// a whole run (P8: the read alone was 147 ms of a 187 ms tick whose whole run took 40). A tie stays with the change.
+/// only where it is at most a fifth of a whole run's (P8: the read alone was 147 ms of a 187 ms tick whose whole run took
+/// 40; a change of 0.11-0.17 of whole still ran faster from its keys), and a weighing that runs whole holds the next ones
+/// off (`rerun::Timings::weighed`). A tie stays with the change.
 pub fn weighable(c: &Change) -> (Pick, String) {
     let (read, whole) = ([c.took, c.others].into_iter().fold(c.wrote, u64::saturating_add), c.whole());
-    match read > whole / 10 {
-        true => (Pick::Whole, format!("{} rows written and {} taken out since its last run: reading its change to weigh its joins would read {read} rows, more than a tenth of a whole run's ({whole}): run whole", c.wrote, c.took)),
+    match read > whole / 5 {
+        true => (Pick::Whole, format!("{} rows written and {} taken out since its last run: reading its change to weigh its joins would read {read} rows, more than a fifth of a whole run's ({whole}): run whole", c.wrote, c.took)),
         false => (Pick::Change, String::new()),
     }
 }
@@ -1285,14 +1286,14 @@ mod tests {
     }
 
     /// J8 piece 2 (P8's finding): a GROUP BY over joins reads its change to weigh it only where that read, a keyed table's
-    /// change whole in `others`, is at most a tenth of a whole run's; a tie stays with the change.
+    /// change whole in `others`, is at most a fifth of a whole run's; a tie stays with the change.
     #[test]
-    fn a_joins_change_is_read_to_weigh_only_below_a_tenth_of_whole() {
+    fn a_joins_change_is_read_to_weigh_only_below_a_fifth_of_whole() {
         let c = Change { wrote: 60, took: 40, tables: 900, view: 100, cut: true, ..Default::default() };
-        assert_eq!(weighable(&c).0, Pick::Change, "100 against a tenth of 1,000");
-        assert_eq!(weighable(&Change { others: 1, ..c }).0, Pick::Whole, "101 against 100");
+        assert_eq!(weighable(&Change { others: 100, ..c }).0, Pick::Change, "200 against a fifth of 1,000");
+        assert_eq!(weighable(&Change { others: 101, ..c }).0, Pick::Whole, "201 against 200");
         let (p, why) = weighable(&Change { others: 600, ..c });
-        assert_eq!((p, why.as_str()), (Pick::Whole, "60 rows written and 40 taken out since its last run: reading its change to weigh its joins would read 700 rows, more than a tenth of a whole run's (1000): run whole"), "a keyed table's change counted whole");
+        assert_eq!((p, why.as_str()), (Pick::Whole, "60 rows written and 40 taken out since its last run: reading its change to weigh its joins would read 700 rows, more than a fifth of a whole run's (1000): run whole"), "a keyed table's change counted whole");
         assert_eq!(weighable(&Change { others: u64::MAX, ..c }).0, Pick::Whole, "saturates, never wraps");
     }
 }

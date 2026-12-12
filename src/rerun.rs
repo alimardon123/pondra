@@ -1288,23 +1288,23 @@ struct Timings {
     keys: Option<Duration>,
     whole: Option<Duration>,
     since: u32,
-    /// Runs left that run whole without reading the change to weigh it (`skips`), and how many the next weighing that
-    /// reads it and still runs whole sets (`weighed`).
+    /// Runs left that run whole without weighing their change (`skips`), and how many the next weighing that still runs
+    /// whole sets (`weighed`).
     unweighed: u32,
     backoff: u32,
 }
 
 impl Timings {
-    /// Whether this run skips planning and reading its change to weigh it (`to_run`): one of the runs left after a weighing that read it
-    /// and still ran whole (`weighed`), counted down.
+    /// Whether this run skips planning and weighing its change (`to_run`): one of the runs left after a weighing that ran
+    /// whole (`weighed`), counted down.
     fn skips(&mut self) -> bool {
         let skip = self.unweighed > 0;
         self.unweighed = self.unweighed.saturating_sub(1);
         skip
     }
 
-    /// Notes how a weighing that read the change ended: whole, the next 1, 2, 4 … up to `AGAIN` runs skip that read, each
-    /// such weighing in a row doubling it (its read is lost each time: P8); from its keys, none do.
+    /// Notes how a weighing ended: whole, the next 1, 2, 4 … up to `AGAIN` runs skip it, each such weighing in a row doubling
+    /// it (its planning and reads are lost each time: P8); from its keys, none do.
     fn weighed(&mut self, whole: bool) {
         self.backoff = if whole { (self.backoff * 2).clamp(1, AGAIN) } else { 0 };
         self.unweighed = self.backoff;
@@ -1931,10 +1931,10 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                     };
                     match crate::rules_of_change::pick(&change) {
                         (Pick::Whole, why) => (Work::Every, why),
-                        // (a GROUP BY over joins whose last weighing read its change and still ran whole: whole, its query
-                        // not planned nor its change read, for the runs `Timings::skips` counts down, P8)
+                        // (a GROUP BY over joins whose last weighing ran whole: whole, its query not planned nor its change
+                        // weighed, for the runs `Timings::skips` counts down, P8)
                         (Pick::Change, _) if !r.joins.is_empty() && timings(lake, view, r, Timings::skips).unwrap_or(false) => {
-                            (Work::Every, format!("its last weighing read its change and still ran whole: run whole without reading it (read again within {AGAIN} runs)"))
+                            (Work::Every, format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)"))
                         }
                         (Pick::Change, why) => {
                             let ctx = run_session(lake, v, now).await?;
@@ -2010,13 +2010,15 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
         }
     }
     let first = Change { others: keyed, cut: true, ..change };
-    // (and the change read to weigh it further only where that read is at most a tenth of a whole run's: lost when the
-    // weighing sends it whole, P8)
+    // (and the change read to weigh it further only where that read is at most a fifth of a whole run's: lost when the
+    // weighing sends it whole, P8; a pick of whole here holds the next weighings off too, as their planning and records
+    // cost each tick what main's whole tick doesn't)
     let (pick, why) = match crate::rules_of_change::pick(&first) {
         (Pick::Change, _) => crate::rules_of_change::weighable(&first),
         whole => whole,
     };
     if pick == Pick::Whole {
+        timings(lake, view, r, |t| t.weighed(true));
         return Ok((Work::Every, why));
     }
     let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
@@ -4501,8 +4503,8 @@ mod tests {
         assert_eq!(back, ids);
     }
 
-    /// J8 piece 2 (P8): a weighing that read the change and still ran whole skips that read for the next 1, 2, 4 … up to
-    /// `AGAIN` runs, each such weighing in a row doubling it; one from its keys starts it over.
+    /// J8 piece 2 (P8): a weighing that ran whole skips the next 1, 2, 4 … up to `AGAIN` runs' weighing, each such weighing in
+    /// a row doubling it; one from its keys starts it over.
     #[test]
     fn a_weighing_run_whole_skips_the_next_reads_doubling() {
         let mut t = Timings::default();
