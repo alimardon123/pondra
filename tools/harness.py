@@ -14384,13 +14384,24 @@ def max_rows():
     except Exception as e:
         pg_returned["error"] = str(e)[:300]
     pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
-    info["returned"] = {"http": returned, "pg": pg_returned}
+    locked = {}  # (L3's review: SELECT … FOR UPDATE in a transaction is answered by txn::locked_read, not run_query)
+    try:
+        pc = pg(autocommit=False)
+        pc.add_notice_handler(lambda d: locked.setdefault("notices", []).append((d.severity, d.message_primary)))
+        locked["rows"] = pc.execute("SELECT id FROM t FOR UPDATE").fetchall()
+        pc.rollback()
+        pc.close()
+    except Exception as e:
+        locked["error"] = str(e)[:300]
+    info["returned"] = {"http": returned, "pg": pg_returned, "locked": locked}
     checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
         all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
             and r["count"] == [{"n": 10}] for r in returned.values())
     checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows sent (INSERT 0 3, as pgwire counts any rows), all 10 inserted"] = \
         len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 3" and pg_returned["count"] == [{"n": 10}] \
         and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
+    checks["...and a SELECT … FOR UPDATE in a transaction sends 3 rows after the WARNING"] = \
+        len(locked.get("rows") or []) == 3 and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in locked.get("notices", []))
     # (11-22 audit M1: a live query's answer is a door's answer too, cut as the others are, and its line says so)
     c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
     try:
