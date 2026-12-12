@@ -3699,16 +3699,37 @@ pub struct Catalog {
 /// is the part that would otherwise grow without end. A user's table is never forgotten: a missing name reads as 0 (the
 /// number of a table not written since the node started), so forgetting `t` could make a kept `SELECT … FROM t` hold again
 /// after `t` is dropped and made anew, where now its later commit makes the answer stale.
+/// Also where each table's rows lie in the log (`log`, `Catalog::segments_naming`): the last segment naming it, of those this node
+/// saw commit by commit.
 #[derive(Default)]
 struct Touched {
     rest: u64,
-    tables: HashMap<String, (u64, u64)>, // (entry, rows)
+    tables: HashMap<String, (u64, u64, u64)>, // (entry, rows, the last log segment naming it)
+    /// Every log segment after `.0` up to `.1` was noted with the tables it names (`note`), and none after `.0` before:
+    /// its number is a table's third only where it names that table. None where some weren't (before the node read its
+    /// catalog whole, after commits that never arrived, a segment's entry it couldn't read).
+    log: Option<(u64, u64)>,
 }
 
 impl Touched {
     /// Notes commit `id`: `t` as `tables_changed` says it (None: anything else changed). A quiet commit (`quiet`: no read sees
     /// it, a round's marks moved and segments let go) changes the entries it puts and nothing a read sees: no rows, no `rest`.
-    fn note(&mut self, id: u64, t: Option<BTreeMap<String, bool>>, quiet: bool) {
+    /// `segs`: the log segments it puts and the tables each names (`segments_put`; None: one couldn't be read).
+    fn note(&mut self, id: u64, t: Option<BTreeMap<String, bool>>, quiet: bool, segs: Option<&[(u64, Vec<String>)]>) {
+        match segs {
+            None => self.log = None,
+            Some(segs) => {
+                for (n, names) in segs {
+                    for name in names {
+                        let e = self.tables.entry(name.clone()).or_default();
+                        e.2 = e.2.max(*n);
+                    }
+                    if let Some((_, noted)) = &mut self.log {
+                        *noted = (*noted).max(*n);
+                    }
+                }
+            }
+        }
         match t {
             None if quiet => {}
             None => self.rest = self.rest.max(id),
@@ -3727,7 +3748,15 @@ impl Touched {
     }
 
     /// Notes commits up to `id` as ones that may have changed anything (ones that never arrived, a snapshot read whole).
-    fn all(&mut self, id: u64) { self.rest = self.rest.max(id); }
+    /// Their segments weren't noted either: `log` is unknown until `log_from`.
+    fn all(&mut self, id: u64) {
+        self.rest = self.rest.max(id);
+        self.log = None;
+    }
+
+    /// Notes the catalog read whole, with every log segment at or below `n` in it (its "n" less one): the ones after it
+    /// are noted as they commit (`log`).
+    fn log_from(&mut self, n: u64) { self.log = Some((n, n)); }
 
     /// Forgets the staged tables `names` (`staged_gone`): a later read of one counts as never written.
     fn forget(&mut self, names: Vec<String>) {
@@ -3861,10 +3890,9 @@ fn quiet(d: &Delta) -> bool {
         })
 }
 
-/// The tables `d` changes, each true where its entry changed (else only its rows: a segment of the log naming it); None
-/// where it changes anything else a read may see (a view, a grant, a function, a setting…): `Touched`. A table kept under
-/// another's name (`x$deleted`, the rows a DELETE took from `x`) changes that one's rows too.
-fn tables_changed(d: &Delta) -> Option<BTreeMap<String, bool>> {
+/// The log segments `d` puts, by number, each with the tables it names (its rows', its files'); None where an entry
+/// isn't one. Read once a commit, for `tables_changed` and `Touched::note`.
+fn segments_put(d: &Delta) -> Option<Vec<(u64, Vec<String>)>> {
     #[derive(Deserialize)]
     struct Names {
         #[serde(default)]
@@ -3872,6 +3900,19 @@ fn tables_changed(d: &Delta) -> Option<BTreeMap<String, bool>> {
         #[serde(default)]
         files: BTreeMap<String, serde::de::IgnoredAny>,
     }
+    let mut out = vec![];
+    for (k, v) in d.puts.iter().filter(|(k, _)| k.starts_with("s/")) {
+        let s: Names = serde_json::from_slice(v).ok()?;
+        out.push((k[2..].parse().ok()?, s.parts.into_keys().chain(s.files.into_keys()).collect()));
+    }
+    Some(out)
+}
+
+/// The tables `d` changes, each true where its entry changed (else only its rows: a segment of the log naming it, of
+/// `segs`, `segments_put`'s); None where it changes anything else a read may see (a view, a grant, a function, a
+/// setting…): `Touched`. A table kept under another's name (`x$deleted`, the rows a DELETE took from `x`) changes that
+/// one's rows too.
+fn tables_changed(d: &Delta, segs: Option<&[(u64, Vec<String>)]>) -> Option<BTreeMap<String, bool>> {
     let hooks = catalog_hooks();
     // (what no read sees, or what its own key says: the numbers taken, a producer's progress, a sequence's state (only
     // `nextval`, never remembered, and the system lists), retention's expiries, a catalog hook's records, and COPY INTO's
@@ -3880,20 +3921,18 @@ fn tables_changed(d: &Delta) -> Option<BTreeMap<String, bool>> {
         matches!(k, "c" | "n" | "b" | QUIET) || ["d/", "p/", "sq/", "ld/"].iter().any(|p| k.starts_with(p)) || k.starts_with(crate::log::EXPIRY) || hooks.iter().any(|h| k.starts_with(h.records))
     };
     let mut out: BTreeMap<String, bool> = BTreeMap::new();
-    for (k, v) in &d.puts {
+    for (k, _) in &d.puts {
         if neutral(k) {
             continue;
         }
         if let Some(t) = k.strip_prefix("t/") {
             out.insert(t.to_string(), true);
-        } else if k.starts_with("s/") {
-            let s: Names = serde_json::from_slice(v).ok()?;
-            for n in s.parts.keys().chain(s.files.keys()) {
-                out.entry(n.clone()).or_insert(false); // (its rows; an entry already true stays so)
-            }
-        } else {
+        } else if !k.starts_with("s/") {
             return None;
         }
+    }
+    for n in segs?.iter().flat_map(|(_, names)| names) {
+        out.entry(n.clone()).or_insert(false); // (its rows; an entry already true stays so)
     }
     for k in &d.deletes {
         if neutral(k) || k.starts_with("s/") {
@@ -4058,6 +4097,7 @@ impl Catalog {
         cat.streamed.store(c, Relaxed);
         cat.loud.store(c, Relaxed);
         cat.touched.get_mut().unwrap().all(c); // (what changed before it: not told apart)
+        cat.touched.get_mut().unwrap().log_from(cat.last_n.load(Relaxed).saturating_sub(1)); // (every segment is in `all`)
         cat.rights.store(c, Relaxed);
         cat.told_rights();
         cat.mirror.store(true, Relaxed);
@@ -4219,7 +4259,8 @@ impl Catalog {
     }
 
     fn apply(&self, d: &Delta) {
-        let tables = tables_changed(d); // (before the overlay's lock: a segment's names are read, which no reader waits on)
+        let segs = segments_put(d); // (before the overlay's lock: a segment's names are read, which no reader waits on)
+        let tables = tables_changed(d, segs.as_deref());
         let mut o = self.overlay.lock().unwrap();
         if d.id <= self.pruned.load(Relaxed) {
             return; // our own view has it, and newer changes to its keys may already be dropped
@@ -4262,7 +4303,7 @@ impl Catalog {
         let quiet = quiet(d);
         {
             let mut touched = self.touched.lock().unwrap(); // (`tables` is None for a commit with other keys too: a replace's; the staged names go either way)
-            touched.note(d.id, tables, quiet);
+            touched.note(d.id, tables, quiet, segs.as_deref());
             touched.forget(staged_gone(d));
         }
         if !quiet {
@@ -4398,7 +4439,11 @@ impl Catalog {
         self.pruned.fetch_max(c, Relaxed); // older streamed commits are in the snapshot
         self.streamed.fetch_max(c, Relaxed);
         self.loud.fetch_max(c, Relaxed);
-        self.touched.lock().unwrap().all(c); // (what changed in it isn't told apart)
+        {
+            let mut touched = self.touched.lock().unwrap();
+            touched.all(c); // (what changed in it isn't told apart)
+            touched.log_from(self.last_n.load(Relaxed).max(n).saturating_sub(1)); // (it, and every streamed one: those after are noted)
+        }
         self.rights.fetch_max(c.max(self.rights_held.swap(0, Relaxed)), Relaxed); // (a whole snapshot: what changed in it isn't told apart)
         self.written.lock().unwrap().clear(); // (…nor which tables: each round's next look reads every table)
         self.last_n.fetch_max(n, Relaxed);
@@ -4487,7 +4532,7 @@ impl Catalog {
         if t.rest > at {
             return None;
         }
-        let number = |e: &(u64, u64)| match part {
+        let number = |e: &(u64, u64, u64)| match part {
             Part::Rows => e.1,
             Part::Entries => e.0,
         };
@@ -4495,10 +4540,33 @@ impl Catalog {
         tables.iter().all(|(_, c)| *c <= at).then_some(Seen { rest: t.rest, part, tables })
     }
 
+    /// The log's segments after `after` with keys before `to` (`segments`' bound) that may name `table`: all of them but
+    /// those after the last one naming it up to the last this node noted (`Touched::log`), which name it not. A table idle
+    /// while 10,000 others were written reads its own segments at its first read, not the 10,000 since its mark (step 5,
+    /// piece 10). Others' segments come too: the caller keeps the table's.
+    pub async fn segments_naming(&self, table: &str, after: u64, to: &str) -> Result<Vec<(String, Arc<Segment>)>> {
+        let known = {
+            let t = self.touched.lock().unwrap();
+            t.log.map(|(from, noted)| (t.tables.get(table).map_or(0, |e| e.2).max(from).max(after), noted))
+        };
+        let ranges = match known {
+            Some((last, noted)) if last < noted => vec![(after, seg_key(last + 1)), (noted, to.to_string())],
+            _ => vec![(after, to.to_string())],
+        };
+        let mut out = vec![];
+        for (from, upto) in ranges {
+            let (from, upto) = (seg_key(from + 1), upto.min(to.to_string()));
+            if from < upto {
+                out.extend(self.segments(&from, &upto).await?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether nothing `s` names has changed since.
     pub fn still(&self, s: &Seen) -> bool {
         let t = self.touched.lock().unwrap();
-        let number = |e: &(u64, u64)| match s.part {
+        let number = |e: &(u64, u64, u64)| match s.part {
             Part::Rows => e.1,
             Part::Entries => e.0,
         };
@@ -5650,7 +5718,7 @@ pub(crate) mod tests {
     fn a_deleted_staged_table_is_forgotten() {
         let d = |puts: &[&str], deletes: &[&str]| Delta { id: 9, puts: puts.iter().map(|k| (k.to_string(), Bytes::from("{}"))).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
         let mut t = Touched::default();
-        t.note(1, Some(BTreeMap::from([("a".to_string(), true), ("b".to_string(), true), ("c$new-0123abcd".to_string(), true), ("e$new-0123abcd".to_string(), true)])), false);
+        t.note(1, Some(BTreeMap::from([("a".to_string(), true), ("b".to_string(), true), ("c$new-0123abcd".to_string(), true), ("e$new-0123abcd".to_string(), true)])), false, Some(&[]));
         assert_eq!(staged_gone(&d(&["t/c$new-0123abcd"], &["t/c$new-0123abcd"])), Vec::<String>::new(), "put back: kept");
         assert_eq!(staged_gone(&d(&["t/a"], &["t/e$new-0123abcd"])), vec!["e$new-0123abcd".to_string()], "a staged table renamed in: its old name goes");
         assert_eq!(staged_gone(&d(&[], &["t/a", "t/b"])), Vec::<String>::new(), "a user's dropped table is not forgotten");
@@ -5658,8 +5726,8 @@ pub(crate) mod tests {
         assert!(!t.tables.contains_key("c$new-0123abcd"), "the staged table is forgotten");
         assert!(t.tables.contains_key("a") && t.tables.contains_key("b"), "the user's tables stay");
         assert!(t.tables.contains_key("e$new-0123abcd"), "a staged name no commit deleted stays");
-        t.note(10, Some(BTreeMap::from([("c$new-0123abcd".to_string(), true)])), false);
-        assert_eq!(t.tables.get("c$new-0123abcd"), Some(&(10, 10)), "a name made again is noted from its new commit");
+        t.note(10, Some(BTreeMap::from([("c$new-0123abcd".to_string(), true)])), false, Some(&[]));
+        assert_eq!(t.tables.get("c$new-0123abcd"), Some(&(10, 10, 0)), "a name made again is noted from its new commit");
     }
 
     /// Which tables a commit changed, and whether their entries (`tables_changed`): a segment names its tables' rows, a `t/`
@@ -5667,7 +5735,10 @@ pub(crate) mod tests {
     #[test]
     fn a_commit_says_which_tables_it_changed() {
         let seg = |table: &str| serde_json::json!({"path": "", "parts": {table: [[0, 10, 1]]}, "ts_ms": 1}).to_string();
-        let changed = |puts: &[(&str, &str)], deletes: &[&str]| tables_changed(&Delta { id: 9, puts: puts.iter().map(|(k, v)| (k.to_string(), Bytes::from(v.to_string()))).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() });
+        let changed = |puts: &[(&str, &str)], deletes: &[&str]| {
+            let d = Delta { id: 9, puts: puts.iter().map(|(k, v)| (k.to_string(), Bytes::from(v.to_string()))).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
+            tables_changed(&d, segments_put(&d).as_deref())
+        };
         let says = |t: &[(&str, bool)]| Some(t.iter().map(|(n, e)| (n.to_string(), *e)).collect::<BTreeMap<String, bool>>());
         assert_eq!(changed(&[("s/3", &seg("a")), ("c", "9")], &[]), says(&[("a", false)]), "a plain insert: a's rows");
         assert_eq!(changed(&[("t/a", "{}"), ("c", "9")], &[]), says(&[("a", true)]), "a table's entry");
@@ -5686,6 +5757,52 @@ pub(crate) mod tests {
             let record = format!("{}x/pondra$audit", h.records);
             assert_eq!(changed(&[("t/a", "{}"), (&record, "own"), ("c", "9")], &[]), says(&[("a", true)]), "a table's entry, with its {} records", h.name);
         }
+    }
+
+    /// The segments a table's read looks at (`segments_naming`, step 5 piece 10): among 200 of another table's since its
+    /// mark, its own one alone, at one record read; its new one once written again; every one where none are known (commits
+    /// that never arrived); on a follower, every one before its seed, and none of the streamed ones naming another table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tables_read_skips_the_segments_naming_it_not() -> Result<()> {
+        // (the segments read, by number, and the catalog records it took)
+        async fn naming(lake: &Lake, table: &str, after: u64) -> (Vec<u64>, u64) {
+            let reads = || lake.node.metrics.catalog_reads.load(Relaxed);
+            let before = reads();
+            let got = lake.cat.segments_naming(table, after, "s0").await.unwrap();
+            (got.iter().map(|(k, _)| k[2..].parse().unwrap()).collect(), reads() - before)
+        }
+        let put = |n: u64, table: &str| {
+            let seg = Segment { parts: BTreeMap::from([(table.to_string(), vec![(0, 0, 1)])]), ..Default::default() };
+            vec![(seg_key(n), json(&seg)), ("n".to_string(), json(&(n + 1)))]
+        };
+        let dir = std::env::temp_dir().join(format!("pondra-naming-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(put(1, "a"), &[]).await?;
+        for n in 2..=201 {
+            writer.cat.commit(put(n, "b"), &[]).await?;
+        }
+        assert_eq!(naming(&writer, "a", 0).await, (vec![1], 1), "a's one segment, not b's 200 after it");
+        assert_eq!(naming(&writer, "a", 1).await, (vec![], 0), "none after a's last");
+        assert_eq!(naming(&writer, "b", 0).await.0, (1..=201).collect::<Vec<u64>>(), "b's last is the log's newest: every one");
+        assert_eq!(naming(&writer, "c", 0).await, (vec![], 0), "a table no segment names");
+        writer.cat.commit(put(202, "a"), &[]).await?;
+        writer.cat.commit(put(203, "b"), &[]).await?;
+        assert_eq!(naming(&writer, "a", 201).await, (vec![202], 1), "a written again: its new one");
+        writer.cat.touched.lock().unwrap().all(writer.cat.committed()); // (as after commits that never arrived)
+        assert_eq!(naming(&writer, "a", 0).await.0.len(), 203, "none known: every one");
+
+        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(naming(&reader, "a", 0).await.0.len(), 203, "a follower knows none before its seed: every one");
+        let n = writer.cat.committed() + 1;
+        let streamed = put(204, "b").into_iter().map(|(k, v)| (k, Bytes::from(v))).chain([("c".to_string(), Bytes::from(json(&n)))]).collect();
+        reader.cat.apply(&Delta { id: n, puts: streamed, deletes: vec![] });
+        assert_eq!(naming(&reader, "a", 203).await, (vec![], 0), "the streamed one names b, not a");
+        assert_eq!(naming(&reader, "b", 203).await.0, vec![204], "and b reads it");
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// A kept answer's stamp (`seen`, `still`) holds until what it read changes: a commit to another table, a table's rows

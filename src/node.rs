@@ -4346,6 +4346,38 @@ mod tests {
         .unwrap();
     }
 
+    /// A table's first read reads its own segments of the log, not every one since its mark (step 5, piece 10): t0 written
+    /// once, then 1,000 commits to nine other tables, and its first SELECT reads under 20 catalog records. Its row, one
+    /// written after that read, and another table's rows, written before and after its own mark, are all read.
+    #[test]
+    fn a_tables_first_read_reads_its_own_segments() {
+        let rt = crate::spawns::runtime().build().unwrap();
+        rt.block_on(rt.spawn(crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, counts) = (crate::auth::Principal::node(), app.lake.node.metrics.clone());
+            for i in 0..10 {
+                run_sql(&app, &node, &format!("CREATE TABLE t{i} (x BIGINT)")).await.unwrap();
+            }
+            run_sql(&app, &node, "INSERT INTO t0 VALUES (1)").await.unwrap();
+            for i in 0..1000 {
+                run_sql(&app, &node, &format!("INSERT INTO t{} VALUES ({i})", 1 + i % 9)).await.unwrap();
+            }
+            let reads = || counts.catalog_reads.load(std::sync::atomic::Ordering::Relaxed);
+            let before = reads();
+            assert_eq!(run_sql(&app, &node, "SELECT x FROM t0").await.unwrap(), "1");
+            let read = reads() - before;
+            eprintln!("t0's first SELECT: read {read}"); // (the number, with --nocapture)
+            assert!(read < 20, "t0's first SELECT read {read} catalog records, after 1,000 commits to other tables; under 20");
+            run_sql(&app, &node, "INSERT INTO t0 VALUES (2)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t5 VALUES (-1)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT x FROM t0 ORDER BY x").await.unwrap(), "1\n2", "t0's rows, one written after its read");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*), min(x), max(x) FROM t5").await.unwrap(), "112 -1 994", "t5's rows");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })))
+        .unwrap();
+    }
+
     /// The records of who reads what (`ddl::depends_hook`) say what a scan of every view, stored view and task says
     /// (`ddl::readers_scanned`), after each statement that makes, moves, replaces or drops a reader; and every `dep/` record,
     /// `dep/%task/` and `dep/%fn/` and `writes` too, is what a scan of the entries derives (`ddl::records_under`). (Here, with
