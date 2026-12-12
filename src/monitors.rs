@@ -2,7 +2,8 @@
 //! each table changed since, as `pondra.table_metrics` tells it (its rows, files and bytes, its columns' least and
 //! greatest values and NULLs), kept in `pondra$monitors` for `PONDRA_MONITOR_DAYS`. A table's record tells only its newest
 //! `stamps::MOMENTS` versions: these are the ones before, which `pondra.table_metrics` reads with them, and from which the
-//! anomaly checks learn a table's usual hour of the week.
+//! anomaly checks learn a table's usual hour of the week. Each column's row names it by its stored name too, so a renamed
+//! column keeps its history and one dropped and added again starts anew.
 //!
 //! A job kind (`jobs.rs`), run every hour and once as its node starts to lead (an `Every` kind that never ran is due at
 //! once). Its upkeep follows the commits, not the tables: a sweep looks only at the tables committed since the last one
@@ -122,14 +123,18 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
     let keys = Box::pin(count_keys(lake, &kept, &holders, &mut counted)).await?;
     let mut batches = vec![];
     if !rows.is_empty() {
-        batches.push(kept_batch(crate::table_metrics::record_batch(&rows)?, None)?);
+        batches.push(kept_batch(&rows, None)?);
     }
     if !keys.is_empty() {
         batches.push(key_batch(&keys)?);
     }
     if let Some(first) = batches.first() {
         let batch = datafusion::arrow::compute::concat_batches(&first.schema(), &batches)?;
-        if lake.cat.meta(&table_key(TABLE)).await?.is_none() {
+        let grow = match lake.cat.get::<TableMeta>(&table_key(TABLE)).await? {
+            None => true,
+            Some(mut meta) => crate::history::grown(&mut meta, &columns()), // (a table from before a column was added to `columns()`: it grows)
+        };
+        if grow {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
         let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false, for_table: None }; // (its own table: no other takes its name)
@@ -272,26 +277,38 @@ async fn marks(lake: &Lake) -> Result<Marks> {
 
 /// `pondra$monitors`' columns: `pondra.table_metrics`' (a version's row and its columns'), then `fact`, null on those:
 /// on a row of its own, the key fact of `table_name` (a NOT ENFORCED UNIQUE, PRIMARY KEY or a view's FOREIGN KEY) its
-/// `rows` break, counted at `version` and `at`.
-fn columns() -> Vec<(String, String)> {
+/// `rows` break, counted at `version` and `at`. Then `stored`: a column's stored name, null on a version's row.
+pub(crate) fn columns() -> Vec<(String, String)> {
     let mut all = crate::table_metrics::columns();
     all.push(("fact".into(), "Utf8".into()));
+    all.push(("stored".into(), "Utf8".into()));
     all
 }
 
-/// Rows of `pondra.table_metrics`' shape as the monitors keep them: each with `fact` (None: a version's or a column's).
-fn kept_batch(rows: datafusion::arrow::array::RecordBatch, fact: Option<&str>) -> Result<datafusion::arrow::array::RecordBatch> {
-    let facts = std::sync::Arc::new(std::iter::repeat_n(fact, rows.num_rows()).collect::<datafusion::arrow::array::StringArray>());
-    Ok(datafusion::arrow::array::RecordBatch::try_new(crate::answer::schema(&columns())?, [rows.columns(), &[facts]].concat())?)
+/// Rows of `pondra.table_metrics`' shape as the monitors keep them: each with `fact` (None: a version's or a column's) and
+/// its column's `stored` name (`rows`' `stored`).
+fn kept_batch(rows: &[crate::table_metrics::Row], fact: Option<&str>) -> Result<datafusion::arrow::array::RecordBatch> {
+    use datafusion::arrow::array::{RecordBatch, StringArray};
+    let facts = std::sync::Arc::new(std::iter::repeat_n(fact, rows.len()).collect::<StringArray>());
+    let stored = std::sync::Arc::new(rows.iter().map(|r| r.stored.as_deref()).collect::<StringArray>());
+    Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, [crate::table_metrics::record_batch(rows)?.columns(), &[facts, stored]].concat())?)
 }
 
-/// Leader: the table, made the first time the sweep has rows for it (`Ddl::MonitorsLog`).
+/// Leader: the table, made the first time the sweep has rows for it (`Ddl::MonitorsLog`), and given the columns it lacks
+/// since (a table made before a column was added to `columns()`), as `runs::create_log` gives its own.
 pub async fn create_log(lake: &Lake) -> Result<serde_json::Value> {
-    if lake.cat.get::<TableMeta>(&table_key(TABLE)).await?.is_none() {
-        let days: u64 = crate::env::value("PONDRA_MONITOR_DAYS");
-        let mut meta = TableMeta::with_columns(columns());
-        (meta.ttl, meta.tiered) = (Some(("at".into(), days * 86400)), lake.visible());
-        lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+    match lake.cat.get::<TableMeta>(&table_key(TABLE)).await? {
+        None => {
+            let days: u64 = crate::env::value("PONDRA_MONITOR_DAYS");
+            let mut meta = TableMeta::with_columns(columns());
+            (meta.ttl, meta.tiered) = (Some(("at".into(), days * 86400)), lake.visible());
+            lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+        }
+        Some(mut meta) => {
+            if crate::history::grown(&mut meta, &columns()) {
+                lake.cat.commit(vec![(table_key(TABLE), json(&meta))], &[]).await?;
+            }
+        }
     }
     Ok(serde_json::json!({"table": TABLE}))
 }
