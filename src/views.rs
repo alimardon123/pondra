@@ -3417,23 +3417,14 @@ fn null_sums(plan: &LogicalPlan) -> bool {
 /// own commit, so a change from then on works the groups it touches out again (`subtracts`), never taking a sum to 0 where
 /// SQL gives NULL (12-10 audit H1). Not asked which column it sums: one summing another column of `table` works its groups
 /// out again too after this rare ALTER, slower on a change of old rows, never wrong. A view of a materialized view reads its
-/// table's columns as nullable already (`not_null_read`), so it is not followed.
+/// table's columns as nullable already (`not_null_read`), so the walk follows plain views alone (`ddl::readers_through`).
 pub(crate) async fn sums_nullable(lake: &Lake, table: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let (mut puts, mut asked, mut follow) = (vec![], std::collections::BTreeSet::new(), vec![table.to_string()]);
-    while let Some(read) = follow.pop() {
-        for key in crate::ddl::reader_keys(lake, &read).await? {
-            if !asked.insert(key.clone()) {
-                continue;
-            }
-            if let Some(view) = key.strip_prefix("q/") {
-                follow.push(view.to_string()); // (a view of it: what reads that reads it too)
-            } else if let Some(view) = key.strip_prefix("v/") {
-                let at = table_key(view);
-                if let Some(mut m) = lake.cat.get::<TableMeta>(&at).await?.filter(|m| !m.null_sums && m.merge.values().any(|f| f == "sum")) {
-                    m.null_sums = true;
-                    puts.push((at, json(&m)));
-                }
-            }
+    let mut puts = vec![];
+    for view in crate::ddl::readers_through(lake, table, &["q/"]).await?.iter().filter_map(|k| k.strip_prefix("v/")) {
+        let at = table_key(view);
+        if let Some(mut m) = lake.cat.get::<TableMeta>(&at).await?.filter(|m| !m.null_sums && m.merge.values().any(|f| f == "sum")) {
+            m.null_sums = true;
+            puts.push((at, json(&m)));
         }
     }
     Ok(puts)
