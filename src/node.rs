@@ -924,6 +924,112 @@ mod tests {
         (app, marks)
     }
 
+    /// A statement's DDL sent again with its job is carried out once (`write::apply_once`): the second answer is a duplicate,
+    /// both as a request over HTTP's route and as one through the inbox, and the table is renamed once.
+    #[tokio::test]
+    async fn a_ddl_sent_again_with_its_job_is_carried_out_once() {
+        use crate::ddl::Ddl;
+        use crate::write::{handle, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
+            let seq = app.seq.as_ref().unwrap();
+            let req = || Request::Ddl(Ddl::RenameTable { name: "t".into(), to: "u".into(), stays: false, binding: None }, Some("j1#ddl0".into()));
+            handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            let again = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_eq!(again, serde_json::json!({"duplicate": true}));
+            let (kind, body) = req().inbox().unwrap();
+            assert_eq!(kind, "ddl-once");
+            let through_inbox = Request::from_inbox(&kind, bytes::Bytes::from(body)).unwrap();
+            assert_eq!(handle(&app.lake, seq, &app.lock, through_inbox).await.unwrap(), serde_json::json!({"duplicate": true}));
+            assert!(run_sql(&app, &node, "SELECT id FROM u").await.is_ok());
+            assert!(run_sql(&app, &node, "SELECT id FROM t").await.is_err());
+        })
+        .await
+    }
+
+    /// `CREATE SCHEMA … IF NOT EXISTS` sent again with its job answers as a duplicate, not as `unchanged`.
+    #[tokio::test]
+    async fn an_if_not_exists_sent_again_answers_as_a_duplicate() {
+        use crate::ddl::Ddl;
+        use crate::write::{handle, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let seq = app.seq.as_ref().unwrap();
+            let req = || Request::Ddl(Ddl::CreateSchema { name: "s".into(), if_not_exists: true, defaults: Default::default() }, Some("j2#ddl0".into()));
+            let first = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert!(first.get("unchanged").is_none() && first.get("duplicate").is_none(), "the first makes it: {first}");
+            let second = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_eq!(second, serde_json::json!({"duplicate": true}));
+        })
+        .await
+    }
+
+    /// A DDL sent without a job goes to the routes and bodies it always had, and applies as before: no mark, so a second
+    /// one of it finds nothing to rename. Only a DDL with a job has a mark (`once_mark`).
+    #[tokio::test]
+    async fn a_ddl_without_a_job_goes_and_applies_as_before() {
+        use crate::ddl::{Ddl, Step};
+        use crate::write::{handle, once_mark, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
+            let seq = app.seq.as_ref().unwrap();
+            let rename = Ddl::RenameTable { name: "t".into(), to: "v".into(), stays: false, binding: None };
+            let plain = Request::Ddl(rename.clone(), None);
+            let body = serde_json::to_vec(&rename).unwrap();
+            assert_eq!(plain.http().unwrap(), ("/cluster/ddl".to_string(), body.clone()));
+            assert_eq!(plain.inbox().unwrap().0, "ddl");
+            let sent = Request::Ddl(rename.clone(), Some("j3#ddl0".into()));
+            assert_eq!(sent.http().unwrap().0, "/cluster/ddl/once");
+            assert_eq!(sent.inbox().unwrap().0, "ddl-once");
+            assert_eq!(sent.older().unwrap().http().unwrap(), ("/cluster/ddl".to_string(), body.clone()));
+            assert!(plain.older().is_none());
+            let (kind, bytes) = plain.inbox().unwrap();
+            let back = Request::from_inbox(&kind, bytes::Bytes::from(bytes)).unwrap();
+            assert!(matches!(back, Request::Ddl(_, None)));
+            handle(&app.lake, seq, &app.lock, back).await.unwrap();
+            assert!(run_sql(&app, &node, "SELECT id FROM v").await.is_ok());
+            assert!(handle(&app.lake, seq, &app.lock, Request::Ddl(rename.clone(), None)).await.is_err(), "no mark: it runs again, and finds no t");
+            assert_eq!(once_mark(None, &rename), None);
+            assert_eq!(once_mark(Some(""), &rename), None);
+            assert_eq!(once_mark(Some("j3"), &rename).as_deref(), Some("ddl:j3:rename_table"));
+            assert_eq!(once_mark(Some("j3"), &Ddl::RefreshView { name: "x".into() }), None);
+            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }), None);
+            assert_eq!(once_mark(Some("j3"), &Ddl::Staged { name: "x".into(), job: "j3".into(), step: Step::Swap }), None);
+        })
+        .await
+    }
+
+    /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
+    /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
+    #[tokio::test]
+    async fn each_ddl_of_a_statement_has_its_own_mark() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let drop_both = || crate::write::parse("DROP TABLE a, b").unwrap();
+            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
+            assert!(run_sql(&app, &node, "SELECT id FROM a").await.is_err());
+            assert!(run_sql(&app, &node, "SELECT id FROM b").await.is_err());
+            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
+            for i in 0..2 {
+                let key = crate::store::producer_key(&format!("ddl:j-drop#ddl{i}:drop_table"));
+                assert_eq!(app.lake.cat.get::<u64>(&key).await.unwrap(), Some(1), "{key}");
+            }
+            // (no job named, on its leader: the job made here is never sent again, so its DDL commits no mark)
+            crate::write::on_node(&app, crate::write::parse("CREATE TABLE c (id BIGINT)").unwrap(), None, &node).await.unwrap();
+            let marks = app.lake.cat.scan::<u64>("p/ddl:", "p/ddl;").await.unwrap();
+            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-drop#ddl0:drop_table", "p/ddl:j-drop#ddl1:drop_table"]);
+        })
+        .await
+    }
+
     /// J6: a job's input is read from the commits that wrote it, each row once over two runs: what the first two commits
     /// added; then an UPDATE's new version and the old one it replaced, and a DELETE's row. None of the other rows the
     /// table's tiered file holds is read beside them, and the rows a streaming task takes have no system columns.
@@ -8619,6 +8725,7 @@ mod tests {
             assert_eq!(way_of(&lake, "jb").await.0, "keys", "150 ms over 2 s: under a tenth");
             crate::rerun::timing(&lake, "jb", &r, &keys, ms(2250));
             assert_eq!(way_of(&lake, "jb").await.0, "every", "250 ms over 2 s: past a tenth");
+            crate::rerun::forget_timings(&lake, "jbl"); // (its rules decide, not a busy runner's clock: the weighing gate would answer first)
             let (kind, why) = way_of(&lake, "jbl").await;
             assert!(kind == "every" && why.contains("from the change, at least 2456"), "jbl, its o padded: {kind} ({why})");
             for (name, cols, by) in VIEWS {
@@ -8715,6 +8822,7 @@ mod tests {
                 let _held = app.lock.lock().await; // (a file commit is the leader's, under the lake's lock, as `App::record_files` takes it)
                 crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[out]).await.unwrap();
             }
+            crate::rerun::forget_timings(&lake, "jv"); // (its rules decide, not a busy runner's clock: the weighing gate would answer first)
             let (kind, why) = way_of(&lake, "jv").await;
             // (or P8's early gate, timing's: its weighing would cost more than half a whole run, so whole either way)
             assert!(kind == "every" && (why.contains("another engine's commit") || why.contains("its last weighing")), "jv: {kind} ({why})");
@@ -8732,6 +8840,7 @@ mod tests {
             // out (`ran_before`); it follows c2 from then on, by key)
             run("INSERT INTO c VALUES (5, 'c', NULL)").await;
             run("ALTER TABLE c RENAME TO c2").await;
+            crate::rerun::forget_timings(&lake, "jv"); // (its rules decide, not a busy runner's clock: the weighing gate would answer first)
             let (kind, why) = way_of(&lake, "jv").await;
             assert!(kind == "every" && why.contains("rename"), "jv: {kind} ({why})");
             assert_eq!(crate::rerun::follows(&view("jv").await), ["o", "c2"]);
@@ -10426,6 +10535,56 @@ mod tests {
     async fn fed_of_t(app: &crate::app::App) -> Vec<(String, String)> {
         let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
         meta.fed.values().flatten().cloned().collect()
+    }
+
+    /// `App::choose` keeps a query here by the first check that holds, in the run's order: `?spread=0`, typed parameters, a
+    /// session's temporary table, its temporary secrets; and on one node, that it is one node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_is_kept_here_by_the_first_check_that_holds() {
+        use crate::guard::{Look, Why};
+        use crate::spmd::Chosen;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let scope = &node.scope;
+            let none: &crate::engine::Params = &[];
+            let typed = [("p".to_string(), datafusion::scalar::ScalarValue::Int64(Some(1)))];
+            assert!(matches!(app.choose("SELECT 1", None, none, Some("0"), Look::Explain, scope).await.unwrap(), Chosen::Here(Why::SpreadOff)));
+            assert!(matches!(app.choose("SELECT 1", None, &typed, None, Look::Explain, scope).await.unwrap(), Chosen::Here(Why::Params)));
+            in_session(&app, "s1", "CREATE TEMP TABLE tmp (a INT)").await.unwrap();
+            let s1 = crate::temp::named(&app.lake, Some("s1".into()));
+            let kept = crate::temp::SESSION.scope(s1, app.choose("SELECT a FROM tmp", None, none, None, Look::Explain, scope)).await.unwrap();
+            assert!(matches!(kept, Chosen::Here(Why::TempTable)), "a session's temporary table");
+            in_session(&app, "s2", "CREATE TEMPORARY SECRET s (TYPE http, BEARER_TOKEN 'x')").await.unwrap();
+            let s2 = crate::temp::named(&app.lake, Some("s2".into()));
+            let kept = crate::temp::SESSION.scope(s2, app.choose("SELECT 1", None, none, None, Look::Explain, scope)).await.unwrap();
+            assert!(matches!(kept, Chosen::Here(Why::Secrets)), "a session's temporary secrets");
+            let alone = app.choose("SELECT 1", None, none, None, Look::Explain, scope).await.unwrap();
+            assert!(matches!(alone, Chosen::Here(Why::OneNode)), "one node: one node");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A plain EXPLAIN on one node answers what it always has: DataFusion's two plans, and no row of where its query would run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_explain_on_one_node_answers_as_before() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let batches = app.query("EXPLAIN SELECT 1", None, &node.scope).await.unwrap();
+            let types: Vec<String> = batches
+                .iter()
+                .flat_map(|b| {
+                    let c = b.column(0).as_string::<i32>();
+                    (0..c.len()).map(|i| c.value(i).to_string()).collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(types, ["logical_plan", "physical_plan"]);
+            marks.abort();
+        })
+        .await
     }
 
     async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
