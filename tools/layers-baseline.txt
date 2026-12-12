@@ -1,7 +1,6 @@
 # Uses that break the floors, as main has them (tools/layers.py --write-baseline): each edge and how many
 # `crate::` uses it has. Each redesign step removes some; nothing may add an edge or a use along one.
 adopt -> iceberg  5
-app -> delta  2
 app -> iceberg  2
 app -> pg_catalog  3
 auth -> crypto  2
@@ -16,7 +15,6 @@ copy -> crypto  1
 crypto -> wasm32  4
 cursors -> pg_types  2
 ddl -> apply  1
-ddl -> delta  6
 ddl -> extension  3
 ddl -> feeds  7
 ddl -> matches  2
@@ -46,7 +44,7 @@ host -> git  1
 host -> measures  1
 host -> pg_trace  1
 hot -> unsafe  3
-iceberg -> delta  9
+iceberg -> delta  2
 iceberg -> write_outside  1
 jemalloc -> unsafe  4
 kafka -> sso  1
@@ -82,7 +80,6 @@ query -> matcher  1
 query -> pattern  1
 read_iceberg -> write_outside  1
 registry -> unsafe  2
-replace -> delta  6
 replace -> iceberg  1
 rerun -> matcher  1
 rerun -> pattern  1
@@ -110,7 +107,6 @@ server -> udf  4
 service -> unsafe  2
 set -> extension  2
 shares -> crypto  1
-shares -> delta  1
 sharing -> tls  2
 sharing_client -> read_delta  1
 spawns -> wasm32  8
@@ -135,7 +131,6 @@ wasm -> unsafe  1
 with_writes -> pg_types  2
 workspace -> python  4
 write -> crypto  1
-write -> delta  2
 write -> extension  2
 write -> iceberg  2
 write -> memory  1
