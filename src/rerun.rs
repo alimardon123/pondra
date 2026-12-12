@@ -1353,6 +1353,7 @@ struct Turn {
     upto: std::sync::atomic::AtomicU64, // the commit the run is as of
     took: Duration, // what its last run took (`views::run_bound`)
     asked: Mutex<Vec<Asked>>, // (the REFRESHes it answers: told when it ends; dropped, by a panic too, they hear it stopped)
+    why: Mutex<Option<String>>, // (its pick's why, noted by `here` once `to_run` answers: a run that fails after keeps it in its row)
 }
 
 impl Drop for Turn {
@@ -1433,7 +1434,7 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: O
         (took, asks) = (runs.took, std::mem::take(&mut p.asked));
         true
     })?;
-    Some(Turn { job, due, waited: Default::default(), upto: Default::default(), took, asked: Mutex::new(asks) })
+    Some(Turn { job, due, waited: Default::default(), upto: Default::default(), took, asked: Mutex::new(asks), why: Mutex::new(None) })
 }
 
 /// Why a view's runs keep failing on this node (two in a row), if they do: making it says so
@@ -1507,10 +1508,16 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
             let ran = async {
                 let out = crate::views::bounded(run(&app, &seq, &name, &v, &turn)).await;
-                if let Ok((_, Some(why))) = &out {
-                    turn.job.with(|runs| runs.own.why = Some(why.clone())); // (`pondra.flows.why`: `why`)
+                match out {
+                    Ok((did, why)) => {
+                        if let Some(why) = &why {
+                            turn.job.with(|runs| runs.own.why = Some(why.clone())); // (`pondra.flows.why`: `why`)
+                        }
+                        (Ok(did), why)
+                    }
+                    // (a run that failed after its pick: its row says the pick it failed on, 12-11 audit L5)
+                    Err(e) => (Err(e), turn.why.lock().unwrap_or_else(|e| e.into_inner()).take()),
                 }
-                out
             };
             let r = crate::runs::recorded_why(&app, how, &name, &producer(&job), ran).await;
             turn.ended(&r);
@@ -2416,6 +2423,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         return Ok((did, None));
     }
     let Some((work, why)) = to_run(lake, view, v, r, done, now, fresh, due).await? else { return Ok((crate::runs::Did::Nothing, None)) };
+    *turn.why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone()); // (a failure from here on keeps it in its row)
     let rows = |bs: &[RecordBatch]| bs.iter().map(|b| b.num_rows()).sum::<usize>();
     let what = match &work {
         Work::Every => "every group".to_string(),

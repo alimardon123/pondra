@@ -1079,7 +1079,12 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         }
         let (rule, why) = match by_key {
             true => (Rule::ByKey, format!("{words}: the groups the commits since its last tick touched are worked out again")),
-            false => (Rule::Whole, format!("{words}: the whole query is run again at each tick")),
+            false => {
+                // (12-11 audit L4: no key to work out by, so each tick reruns the whole query and compares its rows: said at
+                // CREATE, not only in EXPLAIN and pondra.flows)
+                crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                (Rule::Whole, format!("{words}: the whole query is run again at each tick"))
+            }
         };
         return rerun(rule, Some(why), said).await;
     }
