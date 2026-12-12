@@ -295,7 +295,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         // (a `dyn` future, as `routines::one_boxed` is: its locking read's and plan's drop glue made once, here)
         let read: futures::future::BoxFuture<'_, Result<Option<crate::answer::Answer>>> = Box::pin(async {
             match crate::txn::locked_read(app, &one.text, &who.scope).await? {
-                Some(rows) => Ok(Some(written(rows, takes, &app.lake)?.1)),
+                Some(rows) => Ok(Some(written(crate::app::cut(rows, who.scope.max_rows())?.0, takes, &app.lake)?.1)), // (`MAX_ROWS`: a door's answer, cut as a query's is)
                 None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
         });
