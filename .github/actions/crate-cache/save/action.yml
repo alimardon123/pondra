@@ -1,0 +1,28 @@
+name: crate cache, kept
+description: >-
+  What the job's compiles took from the crate cache (./.github/actions/crate-cache) and what they built, in its summary,
+  and the cache kept for the runs after it: main's only, as rust-cache's (every branch reads main's; a branch's own would
+  push them out of the repository's 10 GB), and only under a key not kept yet.
+inputs:
+  key:
+    description: "The key ./.github/actions/crate-cache gave"
+    required: true
+  hit:
+    description: "Its `hit`: the key was kept already"
+    default: "false"
+  keep:
+    description: "'true' to keep it (main's runs)"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        stats=$(sccache --show-stats 2>/dev/null | grep -E '^(Compile requests executed|Cache hits|Cache misses) ' || true)
+        if [ -n "$stats" ]; then printf 'The crates below the program (%s), from the crate cache:\n```\n%s\n```\n' "$PONDRA_CACHED_CRATES" "$stats" >> "$GITHUB_STEP_SUMMARY"; fi
+        sccache --stop-server > /dev/null 2>&1 || true
+    - if: inputs.keep == 'true' && inputs.hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ~/.cache/sccache
+        key: ${{ inputs.key }}
