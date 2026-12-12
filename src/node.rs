@@ -11814,9 +11814,9 @@ mod tests {
             crate::outside::publish_all(&app.lake).await.unwrap();
             assert_eq!(under(&app, &format!("{folder}/metadata")).await, before, "nothing published into its folder");
             run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
-            assert_eq!(under(&app, &metadata).await, [metadata.clone()], "its metadata object is kept by the drop");
+            assert_eq!(under(&app, &format!("{folder}/metadata")).await, [metadata.clone()], "its metadata object is kept by the drop"); // (a listing of a file's own path lists nothing)
             run_sql(&app, &node, "UNDROP TABLE ice").await.unwrap();
-            assert_eq!(under(&app, &metadata).await, [metadata.clone()], "and by the undrop");
+            assert_eq!(under(&app, &format!("{folder}/metadata")).await, [metadata.clone()], "and by the undrop"); // (a listing of a file's own path lists nothing)
             marks.abort();
             Ok::<(), anyhow::Error>(())
         })
@@ -11848,6 +11848,7 @@ mod tests {
         })
         .await
         .unwrap();
+    }
 
     // (I9a, worker B)
     /// A table another format keeps (`kept_by_iceberg`) is refused where its rows would be written, its columns or constraints
