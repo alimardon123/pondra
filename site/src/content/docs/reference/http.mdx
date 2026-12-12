@@ -285,7 +285,7 @@ connection open. Its parameters: `after=N` (replay from this position; the defau
 and a replay goes as far back as the log is kept), `marks=true` (after each batch of rows, a line
 `{"_after": N}`: resume with `?after=N`) and `changes=true` (the change feed: UPDATE's and DELETE's
 rows too, each with `_change_type`, `_row_id`, `_version`, `_created_at` and `_updated_at`). A user
-whose grants don't cover the whole table's rows gets `403`.
+whose grants don't cover the whole table's rows, or who is held by `MAX_ROWS`, gets `403`.
 
 `/live` answers a query now, and again each time a commit changes a table it reads, as lines of
 `{"at": COMMIT, "rows": […]}`. `GET /live?sql=…` takes the query in the URL, and `POST /live`

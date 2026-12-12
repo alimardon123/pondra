@@ -409,6 +409,17 @@ async fn defined(lake: &Lake, scope: &Scope, form: Form) -> Result<Vec<Object>> 
     Ok(out)
 }
 
+/// The identity providers of this lake, each with the statement that makes it (their records are the users': `users::providers`).
+fn providers<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
+    Box::pin(async move {
+        if !scope.sees(crate::rights::Object::Lake) {
+            return Ok(vec![]); // (an admin's to list, as users are)
+        }
+        let here = crate::naming::lake_name(lake);
+        Ok(crate::users::providers(lake).await?.iter().map(|(n, p)| Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
+    })
+}
+
 fn users<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
@@ -1441,7 +1452,7 @@ pub(crate) fn register(r: &mut crate::registry::Registry) {
     r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "kinds", columns: COLUMNS, rows: crate::lists::Rows::Built(rows) });
     // (the engine's floor, in the families' order: each lister of a kind an extension adds is its extension's to register)
     let listers = r.section_mut::<Listers>();
-    for l in [&SCHEMAS, &RELATIONS, &SEQUENCES, &INDEXES, &TYPES, &ROUTINES, &TASKS, &SECRETS, &USERS, &DATABASES] {
+    for l in [&SCHEMAS, &RELATIONS, &SEQUENCES, &INDEXES, &TYPES, &ROUTINES, &TASKS, &SECRETS, &USERS, &DATABASES, &PROVIDERS] {
         listers.add(l);
     }
 }
@@ -1457,6 +1468,7 @@ const TASKS: Lister = Lister { family: "task", list: tasks };
 const SECRETS: Lister = Lister { family: "secret", list: secrets };
 const USERS: Lister = Lister { family: "user", list: users };
 const DATABASES: Lister = Lister { family: "database", list: databases };
+const PROVIDERS: Lister = Lister { family: "identity provider", list: providers };
 
 /// `GET /objects`'s answer, at every door (the HTTP door, a page): what the console's catalog and its details panel show of
 /// each table and view of this lake and the lakes attached to it — its kind, key, layout, formats and size, and a view's
