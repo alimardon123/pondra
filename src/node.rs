@@ -6940,8 +6940,10 @@ mod tests {
     #[tokio::test]
     async fn a_join_views_tick_misses_no_step() {
         // (each view: its name, its columns, its query, its order)
-        const VIEWS: [(&str, &str, &str, &str); 6] = [
+        const VIEWS: [(&str, &str, &str, &str); 7] = [
             ("vi", "seg, n, s", "SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg", "seg"),
+            // (through a plain view: written in, its table is the view's own, cut like c, Q8)
+            ("vs", "c_id, seg, n, s", "SELECT cs.c_id, cs.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN cs ON o.c_id = cs.c_id GROUP BY cs.c_id, cs.seg", "c_id, seg"),
             ("vi2", "c_id, seg, n, s", "SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg", "c_id, seg"),
             ("vk", "tier, n, s", "SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier", "tier"),
             ("vk2", "c_id, tier, n, s", "SELECT k.c_id, k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.c_id, k.tier", "c_id, tier"),
@@ -6949,7 +6951,7 @@ mod tests {
             ("vl2", "c_id, n", "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) >= 2", "c_id"),
         ];
         // (keys that cut every table the view reads: kept by key; the others may go whole by what each run reads)
-        const BY_KEY: [&str; 2] = ["vi2", "vk2"];
+        const BY_KEY: [&str; 3] = ["vi2", "vs", "vk2"];
         // (each view REFRESHed, then its rows against its query run now)
         async fn check(app: &crate::app::App, node: &crate::auth::Principal, after: &str) {
             for (name, cols, query, by) in VIEWS {
@@ -6979,21 +6981,19 @@ mod tests {
                 "CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)",
                 "CREATE TABLE c (c_id BIGINT, seg VARCHAR)",
                 "CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)",
+                "CREATE VIEW cs AS SELECT c_id, seg FROM c",
                 // (their tiers: c2 'silver')
                 "INSERT INTO k SELECT value AS c_id, CASE value % 3 WHEN 0 THEN 'bronze' WHEN 1 THEN 'gold' ELSE 'silver' END AS tier FROM range(1, 201)",
             ] {
                 run(sql.into()).await;
             }
             // (200 customers in five segments, c3 in 'b' with c8, c13, …, and 2,000 orders, ten a customer: c4's and c5's go
-            // to c6, so c4 has none and c5 only the two below. In five bands of 40 customers, a file of c and one of o each: a
-            // tick's change near c3 meets band 1 alone, which is what its pick counts there, P6)
+            // to c6, so c4 has none and c5 only orders 2001 and 2002. In five bands of 40 customers, a file of c and one of o
+            // each, one INSERT a band: a tick's change near c3 meets band 1 alone, which is what its pick counts there, P6)
             for lo in [1, 41, 81, 121, 161] {
                 let hi = lo + 39;
                 run(format!("INSERT INTO c SELECT value AS c_id, CASE value % 5 WHEN 0 THEN 'a' WHEN 1 THEN 'c' WHEN 2 THEN 'd' WHEN 3 THEN 'b' ELSE 'e' END AS seg FROM range({lo}, {})", hi + 1)).await;
-                run(format!("INSERT INTO o SELECT o_id, c_id, amt FROM (SELECT value AS o_id, CASE WHEN value % 200 + 1 IN (4, 5) THEN 6 ELSE value % 200 + 1 END AS c_id, value % 97 + 1 AS amt FROM range(1, 2001)) WHERE c_id BETWEEN {lo} AND {hi}")).await;
-                if lo == 1 {
-                    run("INSERT INTO o VALUES (2001, 5, 10), (2002, 5, 20)".into()).await; // (c5: two orders)
-                }
+                run(format!("INSERT INTO o SELECT o_id, c_id, amt FROM (SELECT value AS o_id, CASE WHEN value > 2000 THEN 5 WHEN value % 200 + 1 IN (4, 5) THEN 6 ELSE value % 200 + 1 END AS c_id, CASE value WHEN 2001 THEN 10 WHEN 2002 THEN 20 ELSE value % 97 + 1 END AS amt FROM range(1, 2003)) WHERE c_id BETWEEN {lo} AND {hi}")).await;
                 app.tier_all(0).await.unwrap();
             }
             for t in ["c", "o"] {

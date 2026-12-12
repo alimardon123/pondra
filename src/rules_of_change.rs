@@ -1232,14 +1232,15 @@ mod tests {
     }
 
     /// J8 piece 2 (P7, Q6): a GROUP BY over joins that needs every row of a group is kept by key when it moves at ticks
-    /// (`Source::ticks`); one that moves with every commit runs whole, in its words of before; one joining a stored view
-    /// runs whole (Q8), in `rerun::joins`' words.
+    /// (`Source::ticks`); one that moves with every commit runs whole, in its words of before; one joining a plain view
+    /// too (Q8): written in (`views::written_in`, as `views::made` reads it), the view's table is the query's own, cut like
+    /// any (`rerun::joins` refuses only a stored view it still reads through, planned as its session opens).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_group_by_over_joins_is_kept_by_key_at_ticks() -> Result<()> {
         let lake = Lake::open(&format!("memory://joined-ticks-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         crate::write::create_table(&lake, "o", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["amount", "Int64"]]}"#).await?;
         crate::write::create_table(&lake, "m", r#"{"columns": [["g", "Utf8"], ["who", "Utf8"]]}"#).await?;
-        let Some(Stmt::Ddl(ds)) = crate::write::parse("CREATE VIEW sm AS SELECT g, who FROM m") else { panic!("a stored view") };
+        let Some(Stmt::Ddl(ds)) = crate::write::parse("CREATE VIEW sm AS SELECT g, who FROM m") else { panic!("a plain view") };
         crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
         let said = |w: Way| (w.refresh().to_string(), w.reason);
         let need = "median() needs every row of a group";
@@ -1249,8 +1250,7 @@ mod tests {
         assert_eq!(said(way(&plan, &source)), ("by key".to_string(), Some(format!("{need}: the groups a change touches are worked out again"))), "at ticks");
         let (plan, mut source, _) = seen(&lake, "SELECT sm.who, median(o.amount) AS med FROM o JOIN sm ON o.g = sm.g GROUP BY sm.who").await?;
         source.ticks = true;
-        let (refresh, reason) = said(way(&plan, &source));
-        assert!(refresh == "full" && reason.as_deref().is_some_and(|r| r.contains("it joins a stored view")), "{refresh}: {reason:?}");
+        assert_eq!(said(way(&plan, &source)), ("by key".to_string(), Some(format!("{need}: the groups a change touches are worked out again"))), "through a plain view");
         Ok(())
     }
 
