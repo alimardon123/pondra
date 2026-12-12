@@ -100,6 +100,9 @@ const fn gauge(name: &'static str, most: u16, help: &'static str, read: fn(&Lake
 pub fn samples(m: &Metric, lake: &Lake) -> Vec<Sample> {
     let mut all = (m.read)(lake);
     let dropped = all.len().saturating_sub(m.most as usize) as u64;
+    if dropped > 0 {
+        all.sort_by(|a, b| a.0.cmp(&b.0)); // (the same series kept at every read: a read's order may not be stable, a map's)
+    }
     all.truncate(m.most as usize);
     let mut cut = lake.node.metrics.cut.lock().unwrap_or_else(|e| e.into_inner());
     match dropped {
@@ -149,7 +152,7 @@ static CORE: &[Metric] = &[
             by("op", [("write", get(&m.object_writes)), ("list", get(&m.object_lists)), ("delete", get(&m.object_deletes)), ("read", get(&m.object_reads))])
         },
     ),
-    counter("background_seconds_total", 10, "time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
+    counter("background_seconds_total", (crate::pace::KINDS.len() * 2) as u16, "time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
         l.node.pacer.times().into_iter().flat_map(|(kind, ran, rested)| [(vec![("kind", kind.to_string()), ("spent", "ran".to_string())], ran), (vec![("kind", kind.to_string()), ("spent", "rested".to_string())], rested)]).collect()
     }),
     counter("merges_total", 3, "merges and compactions by how they met the lake's writes: run outside its lock and `swapped` in, or `let_go` because a file they read changed meanwhile (a purge's deletes, another merge) and done again by a later round; or run `under_lock`, writers waiting (a table with struct ids to check, a CHECKPOINT's). A `let_go` that keeps rising is a table whose upkeep never lands", |l| {
@@ -200,7 +203,7 @@ static CORE: &[Metric] = &[
     ),
     // (one line a cache the node's line counts, by its name: `Ledger::charge`)
     gauge(
-        "cache_bytes", 64,
+        "cache_bytes", 64, // (one series per cache the node's memory ledger names, `Ledger::held_by_name`: those charged to it, not a list in code)
         "what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index, a shuffle's buckets kept in memory for a step run again",
         |l| by("cache", l.cached_bytes().into_iter().map(|(c, b)| (c, b as f64))),
     ),
@@ -351,11 +354,12 @@ mod tests {
             kind: Kind::Gauge,
             most: 2,
             help: "a test",
-            read: |l| (0..l.node.metrics.rows_in.load(Relaxed)).map(|i| (vec![("i", i.to_string())], 1.0)).collect(),
+            read: |l| (0..l.node.metrics.rows_in.load(Relaxed)).rev().map(|i| (vec![("i", i.to_string())], 1.0)).collect(), // (last first: the cut sorts)
             process: false,
         }));
         lake.node.metrics.rows_in.store(3, Relaxed);
-        assert_eq!(samples(m, &lake).len(), 2);
+        let kept: Vec<String> = samples(m, &lake).into_iter().map(|(labels, _)| labels[0].1.clone()).collect();
+        assert_eq!(kept, ["0", "1"], "a cut keeps the same series at every read: the first by their labels");
         assert_eq!(lake.node.metrics.cut.lock().unwrap().get("test_cut"), Some(&1));
         lake.node.metrics.rows_in.store(1, Relaxed);
         assert_eq!(samples(m, &lake).len(), 1);
@@ -365,10 +369,17 @@ mod tests {
     /// On a test lake every core entry's samples are within its cap, and none is cut.
     #[tokio::test]
     async fn the_core_entries_are_within_their_caps() {
+        // (an entry whose labels are a fixed list gives every one of them at every read, a fresh lake's too: its cap is that
+        // list's length, so a label added to the list without its cap fails here; the two whose labels aren't a list in
+        // code are held to their cap alone)
+        const NOT_A_LIST: &[&str] = &["cache_bytes", "series_cut"];
         let lake = lake().await;
         for m in CORE {
-            let n = samples(m, &lake).len();
-            assert!(n <= m.most as usize, "{}: {n} samples, {} the most", m.name, m.most);
+            let n = samples(m, &lake).len().max((m.read)(&lake).len());
+            match NOT_A_LIST.contains(&m.name) {
+                true => assert!(n <= m.most as usize, "{}: {n} samples, {} the most", m.name, m.most),
+                false => assert_eq!(n, m.most as usize, "{}: its labels are a fixed list, and its cap is that list's length", m.name),
+            }
         }
         let cut = lake.node.metrics.cut.lock().unwrap().clone();
         assert!(cut.is_empty(), "{cut:?}");
