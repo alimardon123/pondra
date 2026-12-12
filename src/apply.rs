@@ -534,7 +534,8 @@ pub(crate) struct Current {
     pub(crate) shape: Option<Shape>, // (a table's only)
 }
 
-/// Every object of the lake a project could declare, by its key, as the statement that makes it.
+/// Every object of the lake a project could declare, by its key, as the statement that makes it. An own table (CREATE TABLE … USING iceberg,
+/// I9e) is the project's too, as SHOW CREATE writes it (`USING iceberg`): nothing here reads its files.
 pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
     let mut out = BTreeMap::new();
     let mut put = |kind: Kind, name: &str, sql: String, meta: Option<TableMeta>, shape: Option<Shape>| {
@@ -550,7 +551,7 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
         let name = &k[2..];
         // (a window view's _final is made with it, views::kept_table: a table named so beside any other view is the project's own)
         let made = |n: &str| materialized.contains_key(n) || kept.contains_key(n) || n.strip_suffix("_final").is_some_and(|v| materialized.get(v).and_then(|w| crate::views::kept_table(v, w)).as_deref() == Some(n));
-        if crate::sys::hidden(name) || made(name) || meta.ext.is_some() || meta.outside.is_some() {
+        if crate::sys::hidden(name) || made(name) || meta.outside.is_some() {
             continue;
         }
         let m = meta.logical();
@@ -1164,7 +1165,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
         set.push(format!("partition_by = {}", text(partition.as_deref().unwrap_or(""))));
     }
     let publish = opts.get("publish").filter(|v| !v.is_null()).map(list).unwrap_or_else(crate::store::default_publish);
-    if publish != m.publish {
+    if m.kept_by().is_none() && publish != m.publish {
         set.push(format!("publish = {}", text(&publish.join(","))));
     }
     let cluster = list(&opts["cluster_by"]);
@@ -1186,6 +1187,10 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     }
     if !set.is_empty() {
         sql.push(format!("ALTER TABLE {} SET ({})", quoted(&d.name), set.join(", ")));
+    }
+    if let (Some(f), false) = (m.kept_by(), sql.is_empty()) {
+        // (an own table's definition is its format's: ALTER and SET refuse it (`write::table_def_as`), so the plan says so first, I9e)
+        return Err(TableMeta::kept_elsewhere(&d.name, f, &format!("an apply would change its definition ({}): change it in a migration once ALTER is taken on it", sql.join("; "))));
     }
     Ok(sql)
 }
