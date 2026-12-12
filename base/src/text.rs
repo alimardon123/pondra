@@ -212,45 +212,54 @@ pub fn print<N: ast::VisitMut + Clone + Display>(node: &N) -> String {
     if !kept_as_is(&text) {
         return text;
     }
+    // (a marker's character is one the print doesn't hold, so no text of the user's is ever taken for one)
+    let Some(mark) = ('\u{E000}'..='\u{F8FF}').find(|c| !text.contains(*c)) else { return text };
     let mut marked = node.clone();
-    let mut literals = Literals(vec![]);
+    let mut literals = Literals { mark, values: vec![] };
     let _ = crate::walk::visit_mut(&mut marked, &mut literals);
-    if literals.0.is_empty() {
+    if literals.values.is_empty() {
         return text;
     }
-    // (each literal printed as a marker that is itself, then the marker's quotes made the literal as the front reads it)
-    let mut out = marked.to_string();
-    for (i, value) in literals.0.iter().enumerate() {
-        out = out.replace(&format!("'{MARK}{i}{MARK}'"), &format!("'{}'", value.replace('\'', "''")));
+    // (each held literal printed as `'<mark>i<mark>'`; then, in one pass from left to right, each marker's number becomes its
+    // value with every quote doubled: neither the print's other text nor a value put in is read again)
+    let marked = marked.to_string();
+    let mut out = String::with_capacity(marked.len() + literals.values.iter().map(|v| v.len() + 8).sum::<usize>());
+    for (k, piece) in marked.split(mark).enumerate() {
+        if k % 2 == 0 {
+            out.push_str(piece);
+        } else if let Some(v) = piece.parse::<usize>().ok().and_then(|i| literals.values.get(i)) {
+            out.push_str(&v.replace('\'', "''"));
+        } else {
+            return text; // (not a marker of this print's: sqlparser's own print, as before)
+        }
     }
     out
 }
-
-/// The control characters around a marker's number, which `print` puts in a literal's place: SQL text never has one, so a
-/// marker is never a string a user wrote.
-const MARK: char = '\u{1}';
 
 /// Whether a string's `''` or `\'` sqlparser would keep as they are (`print` writes such a literal its own way).
 fn kept_as_is(s: &str) -> bool { s.contains("''") || s.contains("\\'") }
 
 /// The literals `print` writes its own way: each one's value is put in its place as a marker (the literal's kind kept, so
-/// `N'…'` stays national), and the values kept in order, the marker's number their index.
-struct Literals(Vec<String>);
+/// `N'…'` stays national), and the values kept in order, the marker's number their index. Every value of the tree is visited,
+/// a typed literal's too (`VARCHAR '…'`), not only an expression's.
+struct Literals {
+    mark: char,
+    values: Vec<String>,
+}
 
 impl ast::VisitorMut for Literals {
     type Break = ();
 
-    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        let Expr::Value(v) = e else { return ControlFlow::Continue(()) };
-        let marker = format!("{MARK}{}{MARK}", self.0.len());
+    fn post_visit_value(&mut self, v: &mut ast::ValueWithSpan) -> ControlFlow<()> {
+        let marker = format!("{0}{1}{0}", self.mark, self.values.len());
         match std::mem::replace(&mut v.value, Value::Null) {
             Value::SingleQuotedString(s) if kept_as_is(&s) => {
                 v.value = Value::SingleQuotedString(marker);
-                self.0.push(s);
+                self.values.push(s);
             }
             Value::NationalStringLiteral(s) if kept_as_is(&s) => {
                 v.value = Value::NationalStringLiteral(marker);
-                self.0.push(s);
+                self.values.push(s);
             }
             other => v.value = other,
         }
@@ -1126,6 +1135,46 @@ mod tests {
         let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
         assert_eq!(back, vec![stmt.clone()]);
         assert_eq!(sql(&stmt), written);
+    }
+
+    #[test]
+    fn print_writes_typed_literals_as_they_read_back() {
+        for written in [
+            r"SELECT VARCHAR 'a''''b' AS x, DATE '2020-01-01' AS d, TEXT 'it\''s' AS y",
+            r"CREATE VIEW v AS SELECT VARCHAR 'a''''b' AS x",
+        ] {
+            let stmt = one(written).unwrap();
+            let text = print(&stmt);
+            assert_eq!(text, written);
+            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            assert_eq!(back, vec![stmt]);
+        }
+    }
+
+    #[test]
+    fn print_never_takes_a_users_text_for_a_marker() {
+        let m = '\u{E000}';
+        for written in [format!("SELECT '{m}0{m}' AS x, 'a''''b' AS y"), format!("SELECT 'a''''b{m}1{m}' AS x, 'c''''d' AS y")] {
+            let stmt = one(&written).unwrap();
+            let text = print(&stmt);
+            assert_eq!(text, written);
+            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            assert_eq!(back, vec![stmt]);
+        }
+    }
+
+    #[test]
+    fn print_of_many_held_literals_reads_back() {
+        let mut sql = String::from("INSERT INTO t VALUES ");
+        for i in 0..2000 {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!("('a''''b{i}')"));
+        }
+        let stmt = one(&sql).unwrap();
+        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &print(&stmt)).unwrap());
+        assert_eq!(back, vec![stmt]);
     }
 
     #[test]

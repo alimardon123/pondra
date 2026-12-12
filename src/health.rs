@@ -6,13 +6,22 @@
 //! - `newest`: a table's newest version that changed rows, when it was made and its rows (`pondra.table_metrics`);
 //! - `check`: each rule, the rows that broke it, or whether a whole-table rule holds (`pondra.checks`);
 //! - `anomaly`: what looks unusual about it now (`pondra.anomalies`);
-//! - `tag`: its tags, and its columns' (`pondra.tags`).
+//! - `tag`: its tags, and its columns' (`pondra.tags`);
+//! - `key`: each key fact said NOT ENFORCED (a UNIQUE, a PRIMARY KEY, a view's FOREIGN KEY) and the rows that break it,
+//!   as the monitors' sweep last counted them (`monitors::count_keys`, K1).
 //!
 //! MCP's `health` tool gives one table's rows: its own first, then what is wrong, then what holds.
+use crate::constraints::{Constraint, Kind};
+use crate::rights::Scope;
+use crate::store::Lake;
 use anyhow::{Context, Result};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, TimeUnit, TimestampMicrosecondType};
 use datafusion::catalog::TableProvider;
+use datafusion::prelude::SessionContext;
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Does `sql` name `pondra.health`?
@@ -30,10 +39,127 @@ pub(crate) fn widened(sql: &str) -> Cow<'_, str> {
     }
 }
 
-/// `pondra.health`, planned in `ctx` once its `pondra` schema holds the tables it reads; `me`, this lake's name
-/// (`pondra.tables` and `pondra.tags` list the attached lakes' objects too, which keep their own facts).
-pub(crate) async fn table(ctx: &datafusion::prelude::SessionContext, me: &str) -> Result<Arc<dyn TableProvider>> {
-    Ok(crate::engine::sql(ctx, &sql(me)).await?.into_view())
+/// `pondra.health` as `scope` reads it, planned once `ctx`'s `pondra` schema holds the tables it reads; `kept`, the
+/// monitors' rows as this query reads them (None: none kept yet). Only this lake's objects: an attached lake keeps its own
+/// facts.
+pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
+    let keys = Box::pin(keys(lake, ctx, kept, scope)).await?;
+    let aux = SessionContext::new_with_state(ctx.state());
+    aux.register_table("__health_keys", Arc::new(datafusion::datasource::MemTable::try_new(keys.schema(), vec![vec![keys]])?))?;
+    Ok(crate::engine::sql(&aux, &sql(&crate::naming::lake_name(lake))).await?.into_view())
+}
+
+/// `pondra.health`'s `key` rows: each NOT ENFORCED key fact (`monitors::countable`) of the tables and views `scope` sees,
+/// with what the monitors last counted of it. A count is shown to who may read every row it counts (the object's, and a
+/// FOREIGN KEY's parent's), as `pondra.checks` shows a view's.
+async fn keys(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<RecordBatch> {
+    // (each fact's newest row, and its newest that counted: (version, at, rows))
+    type Count = (i64, i64, Option<i64>);
+    let mut newest: HashMap<(String, String), (Count, Option<Count>)> = HashMap::new();
+    if let Some(kept) = kept {
+        let rows = ctx.read_table(kept)?.filter(datafusion::prelude::col("fact").is_not_null())?.select_columns(&["table_name", "fact", "version", "at", "rows"])?;
+        for b in rows.collect().await? {
+            let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8); // (text is read as views)
+            let (names, facts) = (text(0)?, text(1)?);
+            let (names, facts) = (names.as_string::<i32>(), facts.as_string::<i32>());
+            let (version, at, rows) = (b.column(2).as_primitive::<Int64Type>(), b.column(3).as_primitive::<TimestampMicrosecondType>(), b.column(4).as_primitive::<Int64Type>());
+            for i in (0..b.num_rows()).filter(|&i| !names.is_null(i) && !facts.is_null(i)) {
+                let count: Count = (version.value(i), at.value(i), rows.is_valid(i).then(|| rows.value(i)));
+                let e = newest.entry((names.value(i).to_string(), facts.value(i).to_string())).or_insert((count, None));
+                if count.0 >= e.0 .0 {
+                    e.0 = count;
+                }
+                if count.2.is_some() && e.1.is_none_or(|c| count.0 >= c.0) {
+                    e.1 = Some(count);
+                }
+            }
+        }
+    }
+    let me = crate::naming::lake_name(lake);
+    let mut out: Vec<Key> = vec![];
+    for o in Box::pin(crate::ddl::listed_for(lake, scope)).await? {
+        if o.lake != me || !matches!(o.kind, "table" | "view" | "materialized view") {
+            continue;
+        }
+        let name = crate::text::join(&o.schema, &o.name);
+        for c in crate::facts::key_facts_in(lake, &name).await?.unwrap_or_default().into_iter().filter(crate::monitors::countable) {
+            let reads = |t: &str| scope.whole() || scope.reads_all(t);
+            let counts = reads(&name) && c.references.as_ref().is_none_or(|(p, _)| reads(p));
+            let (last, count) = newest.get(&(name.clone(), c.name.clone())).copied().map_or((None, None), |(last, counted)| (Some(last), counted));
+            let mut detail = c.def(&crate::objects::ident);
+            match last {
+                None => detail.push_str(": not counted yet (the monitors count it within the hour)"),
+                Some((v, ..)) if count.is_none_or(|n| n.0 < v) => detail.push_str(&format!(": not counted at version {v}, its count ran past {} seconds{}", crate::monitors::KEY_CAP.as_secs(),
+                    count.map(|n| format!("; the rows are version {}'s", n.0)).unwrap_or_default())),
+                _ => {}
+            }
+            let fresh = last.zip(count).is_some_and(|(l, c)| c.0 >= l.0);
+            let rows = count.and_then(|c| c.2).filter(|_| counts);
+            out.push(Key {
+                table: name.clone(),
+                name: c.name.clone(),
+                detail,
+                rows,
+                at: count.map(|c| c.1).filter(|_| counts),
+                ok: rows.filter(|_| fresh).map(|n| n == 0),
+                next: rows.filter(|&n| n > 0).map(|_| next(&name, &c)),
+            });
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(vec![
+        Field::new("table_name", DataType::Utf8, true),
+        Field::new("column_name", DataType::Utf8, true),
+        Field::new("fact", DataType::Utf8, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("detail", DataType::Utf8, true),
+        Field::new("rows", DataType::Int64, true),
+        Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
+        Field::new("ok", DataType::Boolean, true),
+        Field::new("next_action", DataType::Utf8, true),
+    ])), vec![
+        Arc::new(out.iter().map(|k| Some(k.table.as_str())).collect::<StringArray>()) as ArrayRef,
+        Arc::new(StringArray::new_null(out.len())),
+        Arc::new(out.iter().map(|_| Some("key")).collect::<StringArray>()),
+        Arc::new(out.iter().map(|k| Some(k.name.as_str())).collect::<StringArray>()),
+        Arc::new(out.iter().map(|k| Some(k.detail.as_str())).collect::<StringArray>()),
+        Arc::new(out.iter().map(|k| k.rows).collect::<Int64Array>()),
+        Arc::new(out.iter().map(|k| k.at).collect::<TimestampMicrosecondArray>().with_timezone("UTC")),
+        Arc::new(out.iter().map(|k| k.ok).collect::<BooleanArray>()),
+        Arc::new(out.iter().map(|k| k.next.as_deref()).collect::<StringArray>()),
+    ])?)
+}
+
+/// A `key` row of `pondra.health`.
+struct Key {
+    table: String,
+    name: String,
+    detail: String,
+    rows: Option<i64>,
+    at: Option<i64>,
+    ok: Option<bool>,
+    next: Option<String>,
+}
+
+/// The query that shows the rows breaking the key fact `c` of `object`: a UNIQUE's keys held more than once (a
+/// PRIMARY KEY's, and its keys with a NULL), a FOREIGN KEY's rows whose key no parent row holds (as `violations` counts).
+fn next(object: &str, c: &Constraint) -> String {
+    let t = crate::objects::name_sql(object);
+    let list = |of: &str, cols: &[String]| cols.iter().map(|k| format!("{of}{}", crate::objects::ident(k))).collect::<Vec<_>>();
+    match (&c.kind, &c.references) {
+        (Kind::ForeignKey, Some((parent, keys))) => {
+            let given = list("c.", &c.columns).iter().map(|k| format!("{k} IS NOT NULL")).collect::<Vec<_>>().join(if c.full { " OR " } else { " AND " });
+            let same = list("p.", keys).iter().zip(list("c.", &c.columns)).map(|(p, k)| format!("{p} = {k}")).collect::<Vec<_>>().join(" AND ");
+            format!("SELECT c.* FROM {t} AS c WHERE ({given}) AND NOT EXISTS (SELECT 1 FROM {} AS p WHERE {same}) LIMIT 100", crate::objects::name_sql(parent))
+        }
+        (kind, _) => {
+            let cols = list("", &c.columns).join(", ");
+            let given = list("", &c.columns).iter().map(|k| format!("{k} IS NOT NULL")).collect::<Vec<_>>().join(" AND ");
+            match kind {
+                Kind::PrimaryKey => format!("SELECT {cols}, count(*) AS n FROM {t} GROUP BY {cols} HAVING count(*) > 1 OR NOT ({given}) ORDER BY n DESC LIMIT 100"),
+                _ => format!("SELECT {cols}, count(*) AS n FROM {t} WHERE {given} GROUP BY {cols} HAVING count(*) > 1 ORDER BY n DESC LIMIT 100"),
+            }
+        }
+    }
 }
 
 /// `pondra.health`'s query.
@@ -73,7 +199,9 @@ fn sql(me: &str) -> String {
            FROM pondra.anomalies \
          UNION ALL \
          SELECT {}, column_name, 'tag', tag, value, NULL, NULL, NULL, NULL FROM pondra.tags \
-          WHERE lake = {me} AND kind IN ('table', 'view', 'materialized view', 'external table')",
+          WHERE lake = {me} AND kind IN ('table', 'view', 'materialized view', 'external table') \
+         UNION ALL \
+         SELECT * FROM __health_keys",
         named("schema", "name"),
         named("schema", "object"),
     )
@@ -93,8 +221,9 @@ fn tools() -> Vec<Value> {
         "inputSchema": {"type": "object", "properties": {"table": {"type": "string", "description": "the table or view, as SQL names it (orders, crm.orders)"}}, "required": ["table"]},
         "description": "What is known of a table or view now, before you trust its numbers: a row per fact, its own first, then what is wrong, then what holds. \
             fact: object (its kind and rows), newest (its newest version that changed rows: when, and its rows), check (a rule, \
-            the rows that broke it in `rows`), anomaly (what looks unusual now: volume, freshness, out_of_range, nulls, schema) \
-            or tag (certified, deprecated, pii, …). ok: false where the data breaks a rule or looks unusual, true where a \
+            the rows that broke it in `rows`), key (a UNIQUE, PRIMARY KEY or FOREIGN KEY said NOT ENFORCED, and the rows that break \
+            it, as counted at `at`: one that is broken doesn't hold, so don't join on it as a key), anomaly (what looks unusual \
+            now: volume, freshness, out_of_range, nulls, schema) or tag (certified, deprecated, pii, …). ok: false where the data breaks a rule or looks unusual, true where a \
             check holds. next_action: a query to run with query to look closer. No rows: no table or view of that name you may \
             read. The answer has `sql`, the query it ran on pondra.health."})]
 }

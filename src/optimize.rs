@@ -40,6 +40,7 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
         datafusion.execution.perfect_hash_join_small_build_threshold=262144,\
         datafusion.execution.skip_physical_aggregate_schema_check=true,\
         datafusion.execution.spill_compression=lz4_frame,\
+        datafusion.optimizer.enable_window_topn=true,\
         datafusion.execution.skip_partial_aggregation_probe_ratio_threshold={SKIP_PARTIAL}");
     // (collect_spans: the planner keeps each column's place in the text it planned, so its error for an unknown column, an
     // ambiguous name or an unknown function says where the name stood (`engine::spot`), as its error for an unknown table
@@ -56,6 +57,14 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // none ran slower (join building 60 M rows 15.1 s to 10.9 s, the median 25.8 s to 22.4 s), and the full sort of 60 M
     // rows by a string reached its merge instead of its 8 GB spill limit; zstd spilled less again but sorted 43% slower.
     // `datafusion.execution.spill_compression=uncompressed` in PONDRA_SQL_OPTIONS turns it off)
+    // (enable_window_topn: a filter that keeps the first K of a ranking, `rank() OVER (PARTITION BY a ORDER BY b) <= K` or
+    // ROW_NUMBER's, keeps each partition's top K in a heap as the rows come (`PartitionedTopKExec`), not a sort of them all.
+    // TPC-DS q67 (the top 100 of each of ~11 categories over a ROLLUP of store_sales), SF1 on 3 local nodes: spread 0.74 to
+    // 0.33 s, one node 0.45 to 0.25 s; q44, q49 and q70, the other rank filters, within noise. DataFusion leaves it off for
+    // fear of many partitions: a rank by 100,000 customers, a ROW_NUMBER() <= 1 by 240,000 tickets and a rank by item and
+    // day (millions) ran 0.96, 0.91 and 0.91 times as long, best of 10 each way, the same answers; 23 M partitions under
+    // --memory-gb 1, 9.9 s against 10.7. Its heaps don't spill: a frugal retry sorts instead (`query::frugal`). Only where
+    // no window step computes another function beside the ranking: `LoneRanking`. 12-12, L7)
     // (`SKIP_PARTIAL`: a partial GROUP BY whose first 100,000 rows of a partition hold more than 30% as many groups, not 80%, hands its
     // rows on as they are, for the final one to group: grouping them twice cost more than it saved. ClickBench from
     // memory: GROUP BY URL 602 to 522 ms, (UserID, minute, SearchPhrase) 492 to 355, (SearchEngineID, ClientIP) 99 to 74, all 43
@@ -1806,6 +1815,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         match r.name() {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),
             "HashJoinBuffering" => *r = Arc::new(EarlyProbes),
+            "WindowTopN" => *r = Arc::new(LoneRanking(r.clone())),
             _ => {}
         }
     }
@@ -1861,6 +1871,31 @@ impl PhysicalOptimizerRule for GuardedPushdown {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let over = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<ProjectionExec>().and_then(|p| p.input().downcast_ref::<FilterExec>()).is_some_and(|f| f.projection().is_some());
         match plan.exists(|p| Ok(over(p)))? {
+            true => Ok(plan),
+            false => self.0.optimize(plan, config),
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
+}
+
+/// DataFusion's `WindowTopN` (`enable_window_topn`, on in `config`) only where no window step computes more than one
+/// window function. It cuts a window step's input to each partition's top K and checks only the ranking the filter reads,
+/// so another function of that step (`lead(v) OVER w`, `count(*) OVER w` beside `row_number() OVER w`) was computed over
+/// the cut rows: the K-th row's `lead` came out NULL (L1's review of #1648). A plan with such a step is left as it was.
+#[derive(Debug)]
+struct LoneRanking(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl PhysicalOptimizerRule for LoneRanking {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::physical_plan::windows::BoundedWindowAggExec;
+        match plan.exists(|p| Ok(p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)))? {
             true => Ok(plan),
             false => self.0.optimize(plan, config),
         }
@@ -2166,6 +2201,13 @@ fn bounds_whole(a: &AggregateExec) -> bool {
 ///   own, and each thread groups its own keys (TPC-H q13 counts 150,000 customers' orders). With fewer
 ///   keys, grouping first leaves little to move;
 /// - a semi or anti join that only looks its keys up in a big table, many times over (`probed`).
+///
+/// An inner join that would be hashed for its side to build, where its other side is small enough to share, is turned
+/// instead: it builds one table of the other side (`turns`). DataFusion builds on the side of fewer bytes, so a narrow
+/// side of many rows is built over a wide side of fewer, then hashed for its rows: TPC-DS q38 at SF10 built a year of
+/// web sales, 1.44 million rows of a key and a date, and shuffled them and 500,000 customers with their names. Built
+/// on the customers, every thread probes one table, and neither side moves.
+///
 /// Never a HAVING's few groups (`HavingBuilds`: their estimate is the whole table's), a NOT IN
 /// (null-aware: one table sees every NULL), or a spread query's slices, whose exchanges are the spread
 /// analysis's (a broadcast side hashed would cross the network).
@@ -2180,6 +2222,16 @@ impl SharedBuilds {
     /// regardless of the other side, q97 and q75 ran 10-20% slower.
     fn splits(build: usize, probe: Option<usize>, most: usize) -> bool {
         build >= most || (build >= most / 4 && !probe.is_some_and(|probe| probe >= 8 * build))
+    }
+
+    /// Whether an inner join hashed for its side to build of `build` rows builds on its other side instead, one table that
+    /// every thread probes: when that side of `probe` rows is one `splits` would share, built on, and DataFusion would
+    /// collect it (under its bytes, `bytes`, or with none known, its rows: `config`'s thresholds).
+    fn turns(j: &HashJoinExec, build: usize, probe: Option<usize>, bytes: Option<usize>, config: &ConfigOptions) -> bool {
+        let (most, most_bytes) = (config.optimizer.hash_join_single_partition_threshold_rows, config.optimizer.hash_join_single_partition_threshold);
+        *j.join_type() == JoinType::Inner
+            && !j.null_aware
+            && probe.is_some_and(|probe| !Self::splits(probe, Some(build), most) && bytes.map_or(probe < most, |bytes| bytes < most_bytes))
     }
 }
 
@@ -2206,9 +2258,13 @@ impl PhysicalOptimizerRule for SharedBuilds {
                     None => Ok(Transformed::no(p)),
                 };
             }
-            match p.downcast_ref::<HashJoinExec>() {
-                Some(j) if hashable(j) && (rows(j.left()).is_some_and(|n| Self::splits(n, rows(j.right()), most)) || probed(j)) => Ok(Transformed::yes(partitioned(j)?)),
-                _ => Ok(Transformed::no(p)),
+            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| hashable(j)) else { return Ok(Transformed::no(p)) };
+            let (build, probe) = (rows(j.left()), rows(j.right()));
+            match build.filter(|&n| Self::splits(n, probe, most)) {
+                Some(n) if Self::turns(j, n, probe, bytes(j.right()), config) => Ok(Transformed::yes(j.swap_inputs(datafusion::physical_plan::joins::PartitionMode::CollectLeft)?)),
+                Some(_) => Ok(Transformed::yes(partitioned(j)?)),
+                None if probed(j) => Ok(Transformed::yes(partitioned(j)?)),
+                None => Ok(Transformed::no(p)),
             }
         })
         .data()
@@ -2293,6 +2349,12 @@ fn partitioned(j: &HashJoinExec) -> Result<Arc<dyn ExecutionPlan>> {
 fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied())
+}
+
+/// The bytes DataFusion expects of `p`.
+fn bytes(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.total_byte_size.get_value().copied())
 }
 
 /// A recursive query runs its recursive term again on every iteration, and a hash join in that term
@@ -3500,6 +3562,51 @@ mod tests {
         assert!(!SharedBuilds::splits(900_000, None, most), "under a million: shared");
     }
 
+    /// TPC-DS q38's slip, in small (`most` = 4,000 rows): 2,000 sales of a customer and a day, narrow, joined to
+    /// customers with their names, wide. DataFusion builds on the sales, the fewer bytes, and their 2,000 rows are then
+    /// hashed (`splits`). Of 600 customers, a side to share, the join builds one table of them instead
+    /// (`SharedBuilds::turns`); of 1,200, which would be hashed too, it is hashed as it was. The answer is the same as
+    /// without the rule.
+    #[tokio::test]
+    async fn a_join_hashed_for_a_narrow_side_of_many_rows_builds_on_its_other_side_when_that_is_shared() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use datafusion::arrow::datatypes::Schema;
+        let int = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let sales = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("s_cust", DataType::Int64, false), Field::new("s_day", DataType::Int64, false)])),
+            vec![int((0..2_000).map(|i| i % 600).collect()), int((0..2_000).map(|i| i % 365).collect())],
+        )
+        .unwrap();
+        let name = |i: i64, part: &str| format!("{part} name of customer {i:04} {}", "x".repeat(40));
+        let customers = |n: i64| {
+            let names = |part: &str| Arc::new(StringArray::from_iter_values((0..n).map(|i| name(i, part)))) as ArrayRef;
+            let schema = Schema::new(vec![Field::new("c_id", DataType::Int64, false), Field::new("c_first", DataType::Utf8, false), Field::new("c_last", DataType::Utf8, false)]);
+            RecordBatch::try_new(Arc::new(schema), vec![int((0..n).collect()), names("first"), names("last")]).unwrap()
+        };
+        let sql = "SELECT s_day, c_first, c_last FROM sales JOIN customers ON s_cust = c_id";
+        for (n, turned) in [(600, true), (1_200, false)] {
+            let (ctx, plain) = (physical_session(None), physical_session(Some("shared_builds")));
+            for c in [&ctx, &plain] {
+                c.register_batch("sales", sales.clone()).unwrap();
+                c.register_batch("customers", customers(n)).unwrap();
+                for set in ["SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 4000", "SET datafusion.execution.target_partitions = 4"] {
+                    c.sql(set).await.unwrap().collect().await.unwrap();
+                }
+            }
+            let join = |text: &str| text.lines().find(|l| l.contains("HashJoinExec")).unwrap_or_default().trim().to_string();
+            let plain_text = plan_text(&plain, sql).await;
+            assert!(join(&plain_text).contains("mode=CollectLeft, join_type=Inner, on=[(s_cust@0, c_id@0)]"), "{n} customers: DataFusion builds on the sales, the fewer bytes:\n{plain_text}");
+            let text = plan_text(&ctx, sql).await;
+            let want = if turned { "mode=CollectLeft, join_type=Inner, on=[(c_id@0, s_cust@0)]" } else { "mode=Partitioned, join_type=Inner, on=[(s_cust@0, c_id@0)]" };
+            assert!(join(&text).contains(want), "{n} customers: {want}\n{text}");
+            let (mut got, mut was) = (answer(&ctx, sql).await, answer(&plain, sql).await);
+            got.1.sort();
+            was.1.sort();
+            assert_eq!(got.1.len(), 2_000, "{n} customers: each sale with its customer");
+            assert_eq!(got, was, "{n} customers: the answer without the rule");
+        }
+    }
+
     /// A table's size: its rows, and each column's (name, distinct values, least, greatest).
     fn table(rows: u64, columns: &[(&str, u64, f64, f64)]) -> Size {
         let distinct = columns.iter().map(|c| (c.0.to_string(), c.1)).collect();
@@ -4021,6 +4128,28 @@ mod tests {
             Some(j) => Some(Arc::clone(j.left())),
             None => plan.children().into_iter().find_map(build_side_of),
         }
+    }
+
+    /// A filter that keeps a ranking's first K keeps each partition's top K as its rows come (`PartitionedTopKExec`, the
+    /// `enable_window_topn` of `config`), not a sort of them all, and answers as that sort does.
+    #[tokio::test]
+    async fn a_rank_filter_keeps_each_partitions_top_k_as_the_rows_come() {
+        let ctx = crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        ctx.sql("CREATE TABLE s (c INT, v INT) AS SELECT x % 3, (x * 7) % 11 FROM generate_series(1, 300) AS t(x)").await.unwrap().collect().await.unwrap();
+        let sql = "SELECT c, v, rk FROM (SELECT c, v, rank() OVER (PARTITION BY c ORDER BY v DESC) AS rk FROM s) WHERE rk <= 2 ORDER BY c, v, rk";
+        let text = plan_text(&ctx, sql).await;
+        assert!(text.contains("PartitionedTopKExec"), "{text}");
+        let sorting = crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        sorting.sql("SET datafusion.optimizer.enable_window_topn = false").await.unwrap().collect().await.unwrap(); // (DataFusion's own default)
+        sorting.register_table("s", ctx.table_provider("s").await.unwrap()).unwrap();
+        assert!(!plan_text(&sorting, sql).await.contains("PartitionedTopKExec"));
+        let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(sql).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
+        assert_eq!(rows(&ctx).await, rows(&sorting).await);
+        // (a step with another function beside the ranking keeps its sort: each function over every row)
+        let beside = "SELECT c, v, rn, nx, n FROM (SELECT c, v, row_number() OVER w AS rn, lead(v) OVER w AS nx, count(*) OVER w AS n FROM s WINDOW w AS (PARTITION BY c ORDER BY v DESC)) WHERE rn <= 2 ORDER BY c, rn";
+        assert!(!plan_text(&ctx, beside).await.contains("PartitionedTopKExec"));
+        let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(beside).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
+        assert_eq!(rows(&ctx).await, rows(&sorting).await);
     }
 
     /// A query's physical plan as `displayable` shows it (inputs indented).

@@ -224,21 +224,10 @@ impl Moves {
         match (&self.cron, &self.after[..], lag_secs) {
             (Some(c), _, _) => Some(format!("SCHEDULE {}", crate::text::literal(c))),
             (None, [_, ..], _) => Some(format!("AFTER {}", self.after.iter().map(|a| crate::objects::ident(a)).collect::<Vec<_>>().join(", "))),
-            (None, [], Some(s)) => Some(format!("SCHEDULE '{}'", every_words(s))),
+            (None, [], Some(s)) => Some(format!("SCHEDULE '{}'", crate::objects::span(s))), // (a lag as a schedule says it)
             (None, [], None) => None,
         }
     }
-}
-
-/// A lag as a schedule says it: `1 minute`, `90 seconds`, `2 hours`.
-fn every_words(secs: u64) -> String {
-    let (n, unit) = match secs {
-        s if s % 86_400 == 0 => (s / 86_400, "day"),
-        s if s % 3600 == 0 => (s / 3600, "hour"),
-        s if s % 60 == 0 => (s / 60, "minute"),
-        s => (s, "second"),
-    };
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// What a full run reads.
@@ -262,23 +251,20 @@ pub fn producer(job: &str) -> String { format!("rerun:{job}") }
 const TOUCHED: &str = "__touched";
 
 /// What a view needs to be kept by key: a stack of windows and `GROUP BY`s over one table of this lake
-/// read alone (the module doc's rule: each node keeps a key's rows apart, and nothing in it answers
+/// read alone, or `GROUP BY`s over a join of its tables (J8 piece 2, `over_joins`: what `rerun::joins` and
+/// `rules_of_change::fits_by_key` take further) (the module doc's rule: each node keeps a key's rows apart, and nothing in it answers
 /// otherwise as time passes). Its key columns by the view's names, or why not (a clause that reads
 /// after "can't be kept by key: ").
 pub fn keys(plan: &LogicalPlan) -> Result<Vec<String>> {
     if joined_windows(plan).is_some() {
         return window_keys(plan);
     }
-    // (a GROUP BY over joins: kept by key from J8 piece 2's P7 on; until then it runs whole, for the reason it had)
-    if over_joins(plan) {
-        bail!("it reads more than one table");
-    }
     stack_keys(plan)
 }
 
 /// `keys` of a stack of windows and GROUP BYs (`keyed`): over one table, or, under GROUP BYs, over the rows of their
-/// first join (J8 piece 2, which `keys` takes from P7 on; a test keeps one by key so before then).
-pub(crate) fn stack_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
+/// first join (J8 piece 2).
+fn stack_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
     let top = peeled(plan);
     let k = keyed(plan)?;
     let names = k.by.iter().map(|key| {
@@ -293,7 +279,7 @@ pub(crate) fn stack_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
 }
 
 /// Is `plan` a GROUP BY over joins (J8 piece 2): a stack whose GROUP BYs stand over a join, where `stacked` stops?
-fn over_joins(plan: &LogicalPlan) -> bool {
+pub(crate) fn over_joins(plan: &LogicalPlan) -> bool {
     matches!(stacked(peeled(plan), &mut vec![]), Ok(LogicalPlan::Join(_)))
 }
 
@@ -1236,6 +1222,10 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
                 return Err(coded("0A000", format!("{source} cuts sessions as they close: make {name} from {source}'s own source")));
             }
             let joins = joins(lake, plan, sql, source, scope).await.map_err(|e| anyhow::anyhow!("{name} can't be kept by key: {e:#}"))?;
+            if over_joins(plan) {
+                // (a node from before runs its ticks as windows over a join, and refuses each: J8 piece 2)
+                crate::format::require(lake, crate::format::JOINED_KEYS, "a GROUP BY over joins kept by key at its ticks (SCHEDULE, AFTER)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+            }
             (keys, joins, None, why)
         }
         Rule::Whole => {
@@ -1430,7 +1420,92 @@ struct Timings {
     keys: Option<Duration>,
     whole: Option<Duration>,
     since: u32,
+    /// Runs left that run whole without weighing their change (`skips`), and how many the next weighing that still runs
+    /// whole sets (`weighed`).
+    unweighed: u32,
+    backoff: u32,
+    /// The last weighing that read: its time and the rows it read (`Change::to_weigh`), so its cost a row (`costly`); and
+    /// this run's where it sent the run whole, till `timing` takes it out of that whole run's time (that run's own work is
+    /// what a weighing is held to).
+    weighing: Option<(Duration, u64)>,
+    this_run: Option<Duration>,
 }
+
+impl Timings {
+    /// Whether this run skips planning and weighing its change (`to_run`): one of the runs left after a weighing that ran
+    /// whole (`weighed`), counted down.
+    fn skips(&mut self) -> bool {
+        let skip = self.unweighed > 0;
+        self.unweighed = self.unweighed.saturating_sub(1);
+        skip
+    }
+
+    /// Why this run runs whole without planning its query or weighing its change (`to_run`, before either): one of the runs
+    /// a weighing that ran whole holds off (`skips`), or one whose change alone, `rows` written and taken out, would cost
+    /// more to weigh than it may (`costly`: its records and planning, 5 ms a tick on q5's 40 ms run, aren't spent), which
+    /// holds the next off as a weighing that ran whole does.
+    fn unweighed(&mut self, rows: u64) -> Option<String> {
+        if self.skips() {
+            return Some(format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)"));
+        }
+        let why = self.costly(rows)?;
+        self.weighed(true, None);
+        Some(why)
+    }
+
+    /// Notes how a weighing ended: whole, the next 1, 2, 4 … up to `AGAIN` runs skip it, each such weighing in a row doubling
+    /// it (its planning and reads are lost each time: P8); from its keys, none do. `read`: the time and rows of the read
+    /// that weighed it, where it read.
+    fn weighed(&mut self, whole: bool, read: Option<(Duration, u64)>) {
+        self.backoff = if whole { (self.backoff * 2).clamp(1, AGAIN) } else { 0 };
+        self.unweighed = self.backoff;
+        if read.is_some() {
+            (self.weighing, self.this_run) = (read, read.filter(|_| whole).map(|(took, _)| took));
+        }
+    }
+
+    /// Notes what a run took (`timing`): from its keys, or whole (its weighing that sent it whole taken out), counted once a
+    /// run from its keys was noted; at `AGAIN` of those that run is let go.
+    fn ran(&mut self, work: &Work, took: Duration) {
+        match work {
+            Work::Keys(_) => (self.keys, self.since, self.this_run) = (Some(took), 0, None),
+            Work::Every => {
+                self.whole = Some(took.saturating_sub(self.this_run.take().unwrap_or_default()));
+                self.since += self.keys.is_some() as u32;
+                if self.since >= AGAIN {
+                    (self.keys, self.since) = (None, 0);
+                }
+            }
+            Work::Span(..) | Work::Top(..) => {}
+        }
+    }
+
+    /// Why a weighing of `rows` isn't read: at the last one's cost a row it would take more than half the last whole run's
+    /// time, or, after one that ran whole (`backoff`), more than a fifth (P8: dims' weighings read at 13 times a whole run's
+    /// cost a row, so a fifth of its rows took 3.75 times its run; order's ran whole at 1.55 times), and at least `WEIGHED`.
+    /// With none here, read.
+    fn costly(&self, rows: u64) -> Option<String> {
+        let ((took, read), whole) = (self.weighing?, self.whole?);
+        let would = Duration::try_from_secs_f64(took.as_secs_f64() * rows as f64 / read.max(1) as f64).unwrap_or(Duration::MAX);
+        let (part, said) = if self.backoff > 0 { (5, "a fifth of") } else { (2, "half") };
+        (would > (whole / part).max(WEIGHED)).then(|| format!("its last weighing read {read} rows in {} ms: this one's {rows} would take about {} ms, more than {said} its last whole run's {} ms: run whole", took.as_millis(), would.as_millis(), whole.as_millis()))
+    }
+}
+
+/// `f` over view `view`'s `Timings` here; a view made again (another run id) starts afresh. None without the lake's state.
+fn timings<T>(lake: &Lake, view: &str, r: &Rerun, f: impl FnOnce(&mut Timings) -> T) -> Option<T> {
+    let kept = lake.state::<Kept>().ok()?;
+    let mut all = kept.timings.lock().unwrap_or_else(|e| e.into_inner());
+    let (id, t) = all.entry(view.to_string()).or_default();
+    if *id != r.id {
+        (*id, *t) = (r.id.clone(), Timings::default());
+    }
+    Some(f(t))
+}
+
+/// The least time `Timings::costly` holds a weighing to: one that would take less is read (a small view's weighings and
+/// runs, milliseconds either way, never turn on the clock).
+const WEIGHED: Duration = Duration::from_millis(10);
 
 /// Whole runs after which a view `slower` sent whole takes its keys again (Q10).
 const AGAIN: u32 = 8;
@@ -1446,23 +1521,7 @@ pub(crate) fn timing(lake: &Lake, view: &str, r: &Rerun, work: &Work, took: Dura
     if r.full.is_some() || r.joins.is_empty() {
         return;
     }
-    let Ok(kept) = lake.state::<Kept>() else { return };
-    let mut all = kept.timings.lock().unwrap_or_else(|e| e.into_inner());
-    let (id, t) = all.entry(view.to_string()).or_default();
-    if *id != r.id {
-        (*id, *t) = (r.id.clone(), Timings::default());
-    }
-    match work {
-        Work::Keys(_) => (t.keys, t.since) = (Some(took), 0),
-        Work::Every => {
-            t.whole = Some(took);
-            t.since += t.keys.is_some() as u32;
-            if t.since >= AGAIN {
-                (t.keys, t.since) = (None, 0);
-            }
-        }
-        Work::Span(..) | Work::Top(..) => {}
-    }
+    timings(lake, view, r, |t| t.ran(work, took));
 }
 
 /// Why a GROUP BY over joins kept by key runs whole though its pick would read its change (`to_run`, F5 item 4b, Q10):
@@ -2056,9 +2115,17 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                         Pick::Whole => Change { cut: cuts_keys(lake, v, now).await?, ..change },
                         Pick::Change => change,
                     };
-                    match crate::rules_of_change::pick(&change) {
-                        (Pick::Whole, why) => (Work::Every, why),
-                        (Pick::Change, why) => {
+                    // (a GROUP BY over joins whose weighing is held off, or whose change alone would cost more to weigh than it
+                    // may: whole, its query not planned nor its change weighed, P8: `Timings::unweighed`)
+                    let picked = crate::rules_of_change::pick(&change);
+                    let held = match picked.0 {
+                        Pick::Change if !r.joins.is_empty() => timings(lake, view, r, |t| t.unweighed(change.to_weigh())).flatten(),
+                        _ => None,
+                    };
+                    match (picked, held) {
+                        ((Pick::Whole, why), _) => (Work::Every, why),
+                        (_, Some(held)) => (Work::Every, held),
+                        ((Pick::Change, why), None) => {
                             let ctx = run_session(lake, v, now).await?;
                             let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
                             if over_joins(&plan) {
@@ -2069,7 +2136,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                                 // `AGAIN` whole runs since, F5 item 4b)
                                 match slower(lake, view, r) {
                                     Some(why) => (Work::Every, why),
-                                    None => Box::pin(by_steps(lake, v, r, d, now, filed_out, change, &scope)).await?,
+                                    None => Box::pin(by_steps(lake, view, v, r, d, now, filed_out, change, &scope)).await?,
                                 }
                             } else {
                                 match or_whole(touched_in(lake, v, &ctx, &plan, d, now, true).await)? {
@@ -2102,7 +2169,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
 /// and as it is (`moved_rows`), weighed before the change is read; then what its steps read beside it and its work-out
 /// (`joined_reads`, from the change's spans). The change is read once.
 #[allow(clippy::too_many_arguments)]
-async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, change: Change, scope: &crate::rights::Scope) -> Result<(Work, String)> {
+async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, change: Change, scope: &crate::rights::Scope) -> Result<(Work, String)> {
     let every = |w: &str| (Work::Every, format!("{w}: every key worked out again"));
     if r.joins.is_empty() {
         return Ok(every("its query reads a join of tables it wasn't made to follow"));
@@ -2132,9 +2199,21 @@ async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out:
         }
     }
     let first = Change { others: keyed, cut: true, ..change };
-    if let (Pick::Whole, why) = crate::rules_of_change::pick(&first) {
+    // (and the change read to weigh it further only where that read is at most a fifth of a whole run's: lost when the
+    // weighing sends it whole, P8; a pick of whole here holds the next weighings off too, as their planning and records
+    // cost each tick what main's whole tick doesn't)
+    let (pick, why) = match crate::rules_of_change::pick(&first) {
+        (Pick::Change, _) => match timings(lake, view, r, |t| t.costly(first.to_weigh())).flatten() {
+            Some(why) => (Pick::Whole, why),
+            None => crate::rules_of_change::weighable(&first),
+        },
+        whole => whole,
+    };
+    if pick == Pick::Whole {
+        timings(lake, view, r, |t| t.weighed(true, None));
         return Ok((Work::Every, why));
     }
+    let read = Instant::now();
     let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
         return Ok(every("a table it reads could not be read as of its last run (it moved meanwhile)"));
     };
@@ -2142,6 +2221,7 @@ async fn by_steps(lake: &Lake, v: &View, r: &Rerun, d: u64, now: u64, filed_out:
     let of_leaf: Vec<Vec<RecordBatch>> = names.iter().map(|n| steps.order.iter().position(|t| t == n).map_or_else(Vec::new, |i| moved[i].clone())).collect();
     let (others, at_keys) = joined_reads(lake, &c, &names, &counts, &of_leaf).await?;
     let (pick, why) = crate::rules_of_change::pick(&Change { others: keyed.saturating_add(others), at_keys, ..first });
+    timings(lake, view, r, |t| t.weighed(pick == Pick::Whole, Some((read.elapsed(), first.to_weigh()))));
     if pick == Pick::Whole {
         return Ok((Work::Every, why));
     }
@@ -4124,25 +4204,25 @@ mod tests {
             assert!(super::names(&j.right, &TableReference::bare("k")), "{view}");
             assert_eq!(k.by, [Expr::Column(Column::new(Some("k"), "tier"))], "{view}");
             assert!(k.low.schema().has_column(&Column::new(Some("o"), "amt")), "the lowest GROUP BY reads the join's rows: {view}");
-            assert_eq!(keys(&plan).err().expect("not by key yet").to_string(), "it reads more than one table", "{view}");
+            assert_eq!(keys(&plan)?, ["tier"], "{view}: k's query is one table under the join");
         }
         assert_eq!(cut_said(&cuts(&joined_plan(SQL, &[]).await?)?), ["k:0:k.tier"], "on the shape, k is a table");
         Ok(())
     }
 
-    /// J8 piece 2, until P7: a GROUP BY over joins isn't kept by key yet. `keys`, which `create` and
-    /// `rules_of_change::fits_by_key` read, refuses it word for word as before, though its cuts are worked out; a GROUP BY
-    /// of one table is kept by key as before.
+    /// J8 piece 2 (P7): a GROUP BY over joins is kept by key: `keys`, which `create` and
+    /// `rules_of_change::fits_by_key` read, gives its keys by the view's names, as for a GROUP BY of one table (`fits_by_key` then asks that it move at
+    /// ticks, Q6).
     #[tokio::test]
-    async fn a_group_by_over_joins_is_not_kept_by_key_yet() -> Result<()> {
-        for sql in [
-            "SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg",
-            "SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg",
-            "SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier",
-            "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5",
+    async fn a_group_by_over_joins_is_kept_by_key() -> Result<()> {
+        for (sql, want) in [
+            ("SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg", vec!["seg"]),
+            ("SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg", vec!["c_id", "seg"]),
+            ("SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier", vec!["tier"]),
+            ("SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5", vec!["c_id"]),
         ] {
             let plan = joined_plan(sql, &[]).await?;
-            assert_eq!(keys(&plan).err().expect("refused").to_string(), "it reads more than one table", "{sql}");
+            assert_eq!(keys(&plan)?, want, "{sql}");
             assert!(cuts(&plan).is_ok(), "{sql}");
         }
         assert_eq!(keys(&joined_plan("SELECT c_id, sum(amt) AS s FROM o GROUP BY c_id", &[]).await?)?, ["c_id"]);
@@ -4655,5 +4735,56 @@ mod tests {
         let mut back: Vec<i64> = all.column(0).as_primitive::<Int64Type>().values().to_vec();
         back.sort_unstable();
         assert_eq!(back, ids);
+    }
+
+    /// J8 piece 2 (P8): a weighing that ran whole skips the next 1, 2, 4 … up to `AGAIN` runs' weighing, each such weighing in
+    /// a row doubling it; one from its keys starts it over.
+    #[test]
+    fn a_weighing_run_whole_skips_the_next_reads_doubling() {
+        let mut t = Timings::default();
+        let skipped = |t: &mut Timings| std::iter::from_fn(|| Some(t.skips())).take_while(|s| *s).count();
+        assert_eq!(skipped(&mut t), 0, "none noted");
+        for want in [1, 2, 4, 8, 8] {
+            t.weighed(true, None);
+            assert_eq!(skipped(&mut t), want);
+        }
+        t.weighed(false, None);
+        assert_eq!(skipped(&mut t), 0, "from its keys: none skipped");
+        t.weighed(true, None);
+        assert_eq!(skipped(&mut t), 1, "and the next starts over");
+    }
+
+    /// J8 piece 2 (P8, dims, order): a weighing is read only where, at the last one's cost a row, it takes at most half the
+    /// last whole run's time (which doesn't count the weighing that sent it whole), a fifth after one that ran whole.
+    #[test]
+    fn a_weighing_dearer_than_a_fifth_of_a_whole_run_is_not_read() {
+        let ms = Duration::from_millis;
+        let mut t = Timings::default();
+        assert_eq!(t.costly(1_000_000), None, "no weighing noted: read");
+        assert_eq!(t.unweighed(1_000_000), None, "nor held off");
+        t.ran(&Work::Every, ms(36));
+        t.weighed(true, Some((ms(99), 340_000)));
+        t.ran(&Work::Every, ms(135));
+        assert_eq!(t.whole, Some(ms(36)), "the whole run's time, its weighing taken out");
+        let why = t.costly(340_000).expect("99 ms against a fifth of 36");
+        let held = format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)");
+        let mut early = t;
+        assert_eq!(early.unweighed(0).as_deref(), Some(held.as_str()), "the run after a weighing that ran whole is held off");
+        assert_eq!(early.unweighed(340_000), Some(why.clone()), "to_run's check before planning gives costly's words");
+        assert_eq!((early.unweighed(0).as_deref(), early.unweighed(0).as_deref(), early.unweighed(0)), (Some(held.as_str()), Some(held.as_str()), None), "and holds the next two off, as a second weighing in a row that ran whole does");
+        assert!(why.contains("read 340000 rows in 99 ms: this one's 340000 would take about 99 ms, more than a fifth of its last whole run's 36 ms"), "{why}");
+        assert_eq!(t.costly(20_000), None, "20,000 rows: about 6 ms, within 7");
+        t.weighed(false, Some((ms(5), 20_000)));
+        assert_eq!(t.costly(60_000), None, "after one from its keys: 15 ms, within half of 36");
+        let why = t.costly(200_000).expect("50 ms against half of 36");
+        assert!(why.ends_with("this one's 200000 would take about 50 ms, more than half its last whole run's 36 ms: run whole"), "{why}");
+        let mut small = Timings::default();
+        small.ran(&Work::Every, ms(10));
+        small.weighed(true, Some((ms(8), 1_000)));
+        small.ran(&Work::Every, ms(18));
+        assert_eq!((small.whole, small.costly(1_000)), (Some(ms(10)), None), "8 ms: under `WEIGHED`, read");
+        small.weighed(false, Some((ms(3), 1_000)));
+        small.ran(&Work::Every, ms(12));
+        assert_eq!(small.whole, Some(ms(12)), "a weighing that ran from its keys isn't taken out of a whole run after it");
     }
 }
