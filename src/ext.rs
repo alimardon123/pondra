@@ -364,8 +364,8 @@ pub async fn check(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Re
     if reads_any_url() || spec.urls.iter().all(|u| own_file(lake, u) || own_stage(lake, u, scope)) {
         return Ok(()); // (the lake's own files, or the caller's own staged rows: whoever reads the lake reads them, as GET /files/… does)
     }
-    if let (Some(name), [url]) = (spec.options.get("catalog"), &spec.urls[..]) {
-        if crate::catalogs::signed(lake, name, url, scope).await? {
+    if let (Some(c), Some(name), [url]) = (Catalogs::get(), spec.options.get("catalog"), &spec.urls[..]) {
+        if (c.signed)(lake, name, url, scope).await? {
             return Ok(()); // (an AWS catalog: whoever may use its attachment's secret)
         }
     }
@@ -410,7 +410,7 @@ pub async fn check_urls(lake: &Lake, urls: &[&str], scope: &crate::rights::Scope
     if reads_any_url() {
         return Ok(());
     }
-    let asked: Vec<&str> = urls.iter().copied().filter(|u| !own_file(lake, u) && !kept_file(lake, u) && crate::catalogs::scoped(u).is_none()).collect();
+    let asked: Vec<&str> = urls.iter().copied().filter(|u| !own_file(lake, u) && !kept_file(lake, u) && delegated(u).is_none()).collect();
     if asked.is_empty() {
         return Ok(());
     }
@@ -750,13 +750,41 @@ pub async fn store(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Resu
     store_following(lake, url, scope, true).await
 }
 
+/// What the Iceberg part's catalogs do for the lake's reads (`catalogs.rs`): one, or none. Without it no catalog is attached.
+pub struct Catalog {
+    /// The delegated store for `url`, while a catalog's table under it is read or written (`catalogs::scoped`).
+    pub scoped: fn(&str) -> Option<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)>,
+    /// Is `url` the endpoint of the AWS catalog attached as `name`, signed with a secret this caller may use (`catalogs::signed`)?
+    pub signed: for<'a> fn(&'a Lake, &'a str, &'a str, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<bool>>,
+    /// ATTACH of an AWS catalog (its ENDPOINT_TYPE): its service checked, its secret's keys read and its endpoint added to
+    /// `options` when none is given (`catalogs::aws_attach`).
+    pub aws_attach: for<'a> fn(&'a Lake, &'a mut BTreeMap<String, String>, &'a str, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<()>>,
+}
+
+/// The registry's catalogs part: one, or none.
+#[derive(Default)]
+pub struct Catalogs(Option<&'static Catalog>);
+
+impl crate::registry::Section for Catalogs {
+    const NAME: &'static str = "catalogs";
+}
+
+impl Catalogs {
+    pub fn set(&mut self, c: &'static Catalog) { self.0 = Some(c) }
+    /// This build's catalogs part, if it has one.
+    pub fn get() -> Option<&'static Catalog> { crate::registry::get().find::<Catalogs>().and_then(|c| c.0) }
+}
+
+/// The delegated store for `url`, if a catalog's table under it is being read or written (`Catalog::scoped`). Named `delegated`: ext.rs has a `fn scoped` already (~1811).
+fn delegated(url: &str) -> Option<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> { Catalogs::get().and_then(|c| (c.scoped)(url)) }
+
 /// `store`, a web address's redirects followed or not. An extension's read of a web address (`pondra:files`, `ext_host::call::Caller`)
 /// follows none (audit 12-08 M3): its grant names the place it reads, and a redirect could lead anywhere, with the secret
 /// covering the URL. Its web address's store is made for the read alone, with that secret as `register` chooses it, and
 /// never registered: SQL's own reads keep theirs.
 /// (A bucket's store signs each request for its own host and path, so a redirect carries nothing: it is made as `store` makes it.)
 pub async fn store_following(lake: &Lake, url: &str, scope: &crate::rights::Scope, follow: bool) -> Result<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> {
-    if let Some(found) = crate::catalogs::scoped(url) { return Ok(found); } // (a catalog's table's location, while it is read or written: its delegated store)
+    if let Some(found) = delegated(url) { return Ok(found); } // (a catalog's table's location, while it is read or written: its delegated store)
     if !follow && url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
         let secrets = list(lake).await?;
         let secret = covering(&secrets, url, scope);
@@ -1053,12 +1081,8 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
     }
     // An AWS catalog (Glue, S3 Tables) is signed with a TYPE s3 secret's keys, and its endpoint is AWS's
     // for its region unless one is given (which also checks the type).
-    if let Some(t) = options.get("endpoint_type").cloned() {
-        crate::catalogs::service(&t)?; // (one it doesn't know: refused by name, before its secret is asked for)
-        let secret = options.get("secret").cloned().with_context(|| format!("ATTACH … (TYPE iceberg, ENDPOINT_TYPE {t}) needs SECRET name: a TYPE s3 secret with the AWS keys"))?;
-        let keys = crate::catalogs::aws_keys(lake, &secret, scope).await?;
-        let at = crate::catalogs::aws_endpoint(&t, &crate::catalogs::region(url, &keys)?)?;
-        options.entry("endpoint".to_string()).or_insert(at);
+    if let Some(c) = Catalogs::get() {
+        (c.aws_attach)(lake, &mut options, url, scope).await?;
     }
     ensure!(!lake.attached.read().unwrap().iter().any(|(n, _)| n == name) && name != crate::ddl::lake_name(lake), "{name} is a lake's name here: attach under another name");
     // A REST catalog is reached with the secret whose scope covers it (never one named anywhere else).

@@ -27,6 +27,8 @@ pub static ICEBERG: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::table_formats::TableFormats>().add(&crate::read_iceberg::FORMAT);
         r.section_mut::<crate::records::Prefixes>().add(crate::iceberg::PREFIXES);
         r.section_mut::<crate::outside::Views>().add(&crate::iceberg::VIEW);
+        r.section_mut::<crate::adopt::Recordings>().set(&crate::iceberg::RECORDING);
+        r.section_mut::<crate::ext::Catalogs>().set(&CATALOGS);
         r.section_mut::<crate::store::Published>().add("iceberg metadata", crate::iceberg::metadata_file); // (written, never read: `store::published`)
         r.section_mut::<crate::lake_state::Registered>().add::<crate::read_iceberg::Manifests>();
         r.section_mut::<crate::lake_state::Registered>().add::<crate::iceberg::Versions>(); // (the files of the versions its door planned lately)
@@ -120,7 +122,7 @@ async fn attachment(lake: &Lake, name: &str, url: &str) -> Result<Attached> {
 /// Is `url` the endpoint of the AWS catalog attached as `name`, signed with a secret this caller may
 /// use? Its secret covers its buckets, not its endpoint, so using that secret is the right to read
 /// through it (`ext::check`); one the caller may not use is refused by name.
-pub async fn signed(lake: &Lake, name: &str, url: &str, scope: &crate::rights::Scope) -> Result<bool> {
+async fn signed(lake: &Lake, name: &str, url: &str, scope: &crate::rights::Scope) -> Result<bool> {
     let a = attachment(lake, name, url).await?;
     let Some(secret) = a.options.get("secret").filter(|_| a.options.contains_key("endpoint_type")) else { return Ok(false) };
     aws_keys(lake, secret, scope).await?;
@@ -259,7 +261,7 @@ pub async fn within<F: std::future::Future>(d: Option<Delegated>, f: F) -> F::Ou
 }
 
 /// The delegated store for `url`, while `within` its table and under its location.
-pub fn scoped(url: &str) -> Option<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> {
+fn scoped(url: &str) -> Option<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> {
     let url = url.replacen("s3a://", "s3://", 1);
     WITHIN.try_with(|d| {
         let key = url.strip_prefix(&d.prefix).map(|rest| format!("{}{rest}", &d.prefix[d.bucket.len() + 1..]))?;
@@ -302,7 +304,7 @@ pub async fn prime(lake: &Lake, spec: &Spec, m: &TableMeta, scope: &crate::right
 // ---------------------------------------------------------------- AWS
 
 /// The service an AWS catalog signs as.
-pub fn service(endpoint_type: &str) -> Result<&'static str> {
+fn service(endpoint_type: &str) -> Result<&'static str> {
     Ok(match endpoint_type {
         "glue" => "glue",
         "s3_tables" => "s3tables",
@@ -311,13 +313,13 @@ pub fn service(endpoint_type: &str) -> Result<&'static str> {
 }
 
 /// An AWS catalog's endpoint, from its region: the one given, else AWS's.
-pub fn aws_endpoint(endpoint_type: &str, region: &str) -> Result<String> {
+fn aws_endpoint(endpoint_type: &str, region: &str) -> Result<String> {
     Ok(format!("https://{}.{region}.amazonaws.com/iceberg", service(endpoint_type)?))
 }
 
 /// An AWS catalog's region: an S3 Tables bucket's ARN says it; else its secret's, else the
 /// environment's.
-pub fn region(warehouse: &str, keys: &BTreeMap<String, String>) -> Result<String> {
+fn region(warehouse: &str, keys: &BTreeMap<String, String>) -> Result<String> {
     if let Some(r) = warehouse.strip_prefix("arn:").and_then(|a| a.split(':').nth(2)).filter(|r| !r.is_empty()) {
         return Ok(r.to_string());
     }
@@ -326,12 +328,31 @@ pub fn region(warehouse: &str, keys: &BTreeMap<String, String>) -> Result<String
 }
 
 /// The settings of the TYPE s3 secret an AWS catalog was attached with, if this caller may use it.
-pub async fn aws_keys(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
+async fn aws_keys(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
     let (n, s) = crate::ext::list(lake).await?.into_iter().find(|(n, _)| n == name).with_context(|| format!("no secret {name}"))?;
     ensure!(crate::ext::usable(&n, &s, scope), "secret {name} isn't yours to use (an admin grants it: GRANT USAGE ON SECRET {name} TO …)");
     ensure!(matches!(s.kind.as_str(), "s3" | "r2"), "secret {name} is TYPE {}: an AWS catalog is reached with a TYPE s3 secret", s.kind);
     crate::ext::reveal_secret(&n, &s)
 }
+
+/// ATTACH of an AWS catalog (`ext::Catalog::aws_attach`): its service checked, its secret's keys read and its endpoint added to
+/// `options` when none is given. Without an ENDPOINT_TYPE nothing is checked or added.
+async fn aws_attach(lake: &Lake, options: &mut BTreeMap<String, String>, warehouse: &str, scope: &crate::rights::Scope) -> Result<()> {
+    let Some(t) = options.get("endpoint_type").cloned() else { return Ok(()) };
+    service(&t)?; // (one it doesn't know: refused by name, before its secret is asked for)
+    let secret = options.get("secret").cloned().with_context(|| format!("ATTACH … (TYPE iceberg, ENDPOINT_TYPE {t}) needs SECRET name: a TYPE s3 secret with the AWS keys"))?;
+    let keys = aws_keys(lake, &secret, scope).await?;
+    let at = aws_endpoint(&t, &region(warehouse, &keys)?)?;
+    options.entry("endpoint".to_string()).or_insert(at);
+    Ok(())
+}
+
+/// The catalogs part this build's Iceberg part fills (`ext::Catalogs`).
+pub(crate) const CATALOGS: crate::ext::Catalog = crate::ext::Catalog {
+    scoped,
+    signed: |lake, name, url, scope| Box::pin(signed(lake, name, url, scope)),
+    aws_attach: |lake, options, warehouse, scope| Box::pin(aws_attach(lake, options, warehouse, scope)),
+};
 
 /// The keys to sign with: the secret's, or (PROVIDER credential_chain) the environment's or the
 /// machine's role, as the bucket's store finds them.
