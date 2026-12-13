@@ -37,6 +37,8 @@ pub const SETTINGS: &[Setting] = &[
     standard("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", Shape::Url, Unset::No),
     // How many finished spans may wait to be sent; one more is dropped and counted (`pondra_spans_dropped_total`).
     standard("OTEL_BSP_MAX_QUEUE_SIZE", Shape::Int, Unset::Is("2048")),
+    // How many queued spans make a batch: once that many wait, the push runs at once, not at its next 10 s.
+    standard("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", Shape::Int, Unset::Is("512")),
     // Which traces are kept: `always_on`, `always_off`, `traceidratio`, or one of these `parentbased_` ones, which follow the
     // caller's sampling flag where there is a caller (`Sampler::of`). Anything else is `parentbased_always_on`.
     standard("OTEL_TRACES_SAMPLER", Shape::Text, Unset::Is("parentbased_always_on")),
@@ -83,7 +85,7 @@ impl LakeState for Pushed {
     const ABOUT: &'static str = "when this node last pushed its metrics to an OpenTelemetry collector (OTEL_METRIC_EXPORT_INTERVAL), and when its counters began; the spans it has not yet sent";
     fn make() -> Self {
         let traces = traces_url_of(env::get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), env::get("OTEL_EXPORTER_OTLP_ENDPOINT")).map(|url| {
-            Tracing::new(url, env::value::<usize>("OTEL_BSP_MAX_QUEUE_SIZE"), Sampler::of(&env::text("OTEL_TRACES_SAMPLER"), env::value::<f64>("OTEL_TRACES_SAMPLER_ARG")))
+            Tracing::new(url, env::value::<usize>("OTEL_BSP_MAX_QUEUE_SIZE"), env::value::<usize>("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"), Sampler::of(&env::text("OTEL_TRACES_SAMPLER"), env::value::<f64>("OTEL_TRACES_SAMPLER_ARG")))
         });
         Pushed { last: Mutex::new(None), began: OnceLock::new(), traces }
     }
@@ -94,23 +96,29 @@ impl LakeState for Pushed {
 pub(crate) struct Tracing {
     queue: Mutex<VecDeque<Value>>,
     most: usize,
+    batch: usize, // (that many waiting: the push is asked to run now, `queue`)
     dropped: AtomicU64,
     sampler: Sampler,
     url: String, // (where the spans are sent: `traces_url_of`)
 }
 
 impl Tracing {
-    fn new(url: String, most: usize, sampler: Sampler) -> Tracing {
-        Tracing { queue: Mutex::new(VecDeque::new()), most, dropped: AtomicU64::new(0), sampler, url }
+    fn new(url: String, most: usize, batch: usize, sampler: Sampler) -> Tracing {
+        Tracing { queue: Mutex::new(VecDeque::new()), most, batch: batch.max(1), dropped: AtomicU64::new(0), sampler, url }
     }
 
-    /// Queues a finished span. Past `most` it is dropped and counted; this never waits.
-    fn queued(&self, span: Value) {
+    /// Queues a finished span. Past `most` it is dropped and counted; this never waits. True when it made the queue a batch
+    /// long (`batch`): then the push is asked to run now (`queue`), so a burst is sent as it comes, not dropped.
+    fn queued(&self, span: Value) -> bool {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         match queue.len() < self.most {
-            true => queue.push_back(span),
+            true => {
+                queue.push_back(span);
+                queue.len() == self.batch
+            }
             false => {
                 self.dropped.fetch_add(1, Relaxed);
+                false
             }
         }
     }
@@ -408,7 +416,12 @@ pub(crate) fn statement_ended(lake: &Lake, begun: Begun, sql: &str, ended: Ended
 }
 
 /// A job run's span, finished and queued: an INTERNAL span named `pondra.job <kind>`, its status an error when it failed.
+/// Only a run that failed or took `JOB_SPAN_LEAST` or more: a job's run that finds nothing to do takes well under a
+/// millisecond, and an idle node runs ten of them a second, which would bury the runs that did work.
 pub(crate) fn job_ended(lake: &Lake, begun: Begun, kind: &str, failed: bool, took: Duration) {
+    if !failed && took < JOB_SPAN_LEAST {
+        return;
+    }
     let attributes = vec![kv("pondra.job", kind.to_string())];
     queue(lake, span(&begun, &format!("pondra.job {kind}"), 1, took, attributes, failed));
 }
@@ -416,8 +429,8 @@ pub(crate) fn job_ended(lake: &Lake, begun: Begun, kind: &str, failed: bool, too
 /// `span` queued on the lake's traces (`Tracing::queued`); nothing when the lake has none.
 fn queue(lake: &Lake, span: Value) {
     let Ok(pushed) = lake.state::<Pushed>() else { return };
-    if let Some(tracing) = pushed.traces.as_ref() {
-        tracing.queued(span);
+    if pushed.traces.as_ref().is_some_and(|t| t.queued(span)) {
+        jobs::ask(lake, KIND.name); // (a batch waits: the push runs at the runner's next look, its backoff still holding)
     }
 }
 
@@ -447,12 +460,15 @@ fn kv_int(key: &str, value: u64) -> Value {
     json!({"key": key, "value": {"intValue": value.to_string()}})
 }
 
-/// `spans_dropped_total`: spans not sent because the queue was full (`OTEL_BSP_MAX_QUEUE_SIZE`); 0 when tracing is off.
+/// The shortest job run that has a span of its own when it did not fail (`job_ended`).
+const JOB_SPAN_LEAST: Duration = Duration::from_millis(10);
+
+/// `spans_dropped_total`: spans not sent, the queue full (`OTEL_BSP_MAX_QUEUE_SIZE`) or a send failed; 0 when tracing is off.
 const SPANS_DROPPED: Metric = Metric {
     name: "spans_dropped_total",
     kind: node_metrics::Kind::Counter,
     most: 1,
-    help: "spans not sent because the queue was full (OTEL_BSP_MAX_QUEUE_SIZE)",
+    help: "spans not sent: the queue was full (OTEL_BSP_MAX_QUEUE_SIZE), or the collector refused or could not be reached",
     read: |l| {
         let dropped = l.state::<Pushed>().ok().and_then(|p| p.traces.as_ref().map(|t| t.dropped.load(Relaxed))).unwrap_or(0);
         vec![(vec![], dropped as f64)]
@@ -584,10 +600,9 @@ mod tests {
     /// The queue keeps `most` spans, drops the rest and counts them; a sent batch leaves the queue empty.
     #[test]
     fn the_queue_drops_past_its_most_and_counts_them() {
-        let tracing = Tracing::new("http://c.example/v1/traces".into(), 2, Sampler::AlwaysOn);
-        for i in 0..5 {
-            tracing.queued(json!({"n": i}));
-        }
+        let tracing = Tracing::new("http://c.example/v1/traces".into(), 2, 512, Sampler::AlwaysOn);
+        let full: Vec<bool> = (0..5).map(|i| tracing.queued(json!({"n": i}))).collect();
+        assert!(full.iter().all(|f| !f), "no batch of 512 in a queue of 2");
         assert_eq!(tracing.queue.lock().unwrap().len(), 2);
         assert_eq!(tracing.dropped.load(Relaxed), 3);
         let begun = begin_with(&tracing, None).expect("an always-on sampler begins a root span");
@@ -595,8 +610,11 @@ mod tests {
         let caller = Traceparent::parse("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
         let joined = begin_with(&tracing, caller).expect("a caller's trace is joined");
         assert_eq!((joined.trace, joined.parent), (caller.unwrap().trace, Some(caller.unwrap().span)));
-        let off = Tracing::new("http://c.example/v1/traces".into(), 2, Sampler::ParentOn);
+        let off = Tracing::new("http://c.example/v1/traces".into(), 2, 512, Sampler::ParentOn);
         let unsampled = Traceparent::parse("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00");
         assert!(begin_with(&off, unsampled).is_none(), "a dropped trace has no span");
+        let batched = Tracing::new("http://c.example/v1/traces".into(), 10, 3, Sampler::AlwaysOn);
+        let asks: Vec<bool> = (0..5).map(|i| batched.queued(json!({"n": i}))).collect();
+        assert_eq!(asks, [false, false, true, false, false], "the push is asked for once, as the queue becomes a batch");
     }
 }
