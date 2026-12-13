@@ -22,7 +22,8 @@ use datafusion::sql::sqlparser::{
 };
 use std::ops::ControlFlow;
 
-use crate::measures::{self, Definition, Uses};
+use crate::measure_views::Definition;
+use crate::measures::{self, Uses};
 use crate::text;
 
 /// The call a measure at a changed context is kept as, and its modifiers' calls.
