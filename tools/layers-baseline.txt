@@ -19,7 +19,6 @@ engine -> pg_json_make  1
 env -> wasm32  1
 ext -> catalogs  7
 ext -> crypto  8
-ext -> read_delta  1
 ext -> wasm32  6
 extension -> wasm32  1
 fetch -> unsafe  5
