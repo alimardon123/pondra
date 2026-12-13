@@ -449,6 +449,9 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
+    if fresh && meta.kept_by().is_some() {
+        crate::table_formats::hint_own(lake, name); // (its first metadata is named now: `kept_first`)
+    }
     published(lake, &meta, &readers).await?; // (an empty table is there for other engines at once: they may append to it, ADR-028)
     if !readers.is_empty() {
         out["readers"] = j!(readers);
@@ -1308,6 +1311,7 @@ pub(crate) struct Takes<'a> {
     pub not_null: bool,
     pub ttl: bool,
     pub order_by: bool,
+    pub cluster: bool,
     pub file_format: Option<&'a str>,
     pub publish: bool,
 }
@@ -1327,6 +1331,7 @@ impl<'a> Takes<'a> {
             not_null: live().any(|c| c.not_null),
             ttl: m.ttl.is_some(),
             order_by: m.order.is_some(),
+            cluster: !m.cluster.is_empty(),
             file_format: (!m.file_format.is_empty()).then_some(m.file_format.as_str()),
             publish: !m.publish.is_empty(),
         }
@@ -1337,7 +1342,7 @@ impl<'a> Takes<'a> {
         let text = |o: &Option<String>| o.as_deref().is_some_and(|v| !v.trim().is_empty());
         match spec {
             TableSpec::Columns(_) => Takes::default(),
-            TableSpec::Full { key, merge, checks, expect, constraints, defaults, identity, not_null, ttl, order_by, file_format, publish, .. } => Takes {
+            TableSpec::Full { key, merge, checks, expect, constraints, defaults, identity, not_null, ttl, order_by, cluster_by, file_format, publish, .. } => Takes {
                 key: !key.is_empty(),
                 merge: !merge.is_empty(),
                 checks: !checks.is_empty(),
@@ -1348,6 +1353,7 @@ impl<'a> Takes<'a> {
                 not_null: !not_null.is_empty(),
                 ttl: text(ttl),
                 order_by: text(order_by),
+                cluster: cluster_by.as_ref().is_some_and(|c| !c.is_empty()),
                 file_format: file_format.as_deref(),
                 publish: publish.as_deref().is_some_and(|p| !p.is_empty()),
             },
@@ -1369,6 +1375,7 @@ pub(crate) fn not_taken(t: &Takes<'_>) -> Option<&'static str> {
         (t.not_null, "NOT NULL isn't taken on it yet"),
         (t.ttl, "TTL isn't taken on it yet"),
         (t.order_by, "SEQUENCE BY isn't taken on it yet"),
+        (t.cluster, "CLUSTER BY isn't taken on it yet: its files are written as each INSERT sends them"),
         (t.file_format.is_some_and(|f| !f.trim().eq_ignore_ascii_case("parquet")), "its files are Parquet: file_format isn't taken on it"),
         (t.publish, "other engines read its own metadata: publish isn't taken on it"),
     ];
@@ -2538,6 +2545,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
 pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::Pointer>) -> Result<Value> {
     let mut commits = vec![];
     let (n, mut done, mut first) = (ps.len(), 0, None);
+    let names: Vec<String> = ps.iter().map(|p| p.table.clone()).collect(); // (for each table's hint, below)
     for p in ps {
         let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
         let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()).cloned() else {
@@ -2560,7 +2568,11 @@ pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::
         d if d == n => return Ok(j!({"duplicate": true, "at": first})),
         _ => return Err(crate::codes::coded("40001", "could not serialize the commit: some of its tables' moves are in already and others aren't, so it isn't the one that went in. Run it again")),
     }
-    Ok(match crate::adopt::file(lake, seq, &commits).await? {
+    let out = crate::adopt::file(lake, seq, &commits).await?;
+    for name in &names {
+        crate::table_formats::hint_own(lake, name); // (the moves are in, or were: a duplicate heals a hint a crash lost)
+    }
+    Ok(match out {
         Some(_) => j!({"committed": true}),
         None => j!({"duplicate": true, "at": first}),
     })

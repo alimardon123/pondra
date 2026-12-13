@@ -73,6 +73,29 @@ pub fn calls_made(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<cr
     }
 }
 
+/// The members of `nodes` that offer every fact the functions `sql` (or `tree`, its parse) calls need (`engine::needs`), in
+/// their order, and those needs: this member by its own facts as it runs (`NodeState::reported`), every other by what its
+/// leader keeps of it (`Members::offers`). All of `nodes`, and no needs, where it calls no such function (its calls parsed only
+/// where the lake has one and asks for it by name). A statement spreads over these (`Over::of`); a view's run is handed
+/// whole (`views::placed`) or split by key (`rerun::split`) only to these. And the first need some member of `nodes` lacks
+/// (None: each offers every one), which `Over::fewer` names.
+pub async fn offering(members: &dyn crate::members::Members, lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>, mut nodes: Vec<String>) -> Result<(Vec<String>, Vec<(String, Need)>, Option<Need>)> {
+    let calls = std::sync::OnceLock::new();
+    let named = |f: &str| calls.get_or_init(|| calls_made(sql, tree)).as_ref().is_some_and(|m: &crate::mentioned::Mentioned| m.functions.contains(&f.to_lowercase()));
+    let needs = crate::engine::needs(lake, &named).await?;
+    let mut lacked = None;
+    if !needs.is_empty() {
+        let (offers, me, mine) = (members.offers(), members.me(), lake.node.reported());
+        let offered = |n: &String, want: &Need| match n == me {
+            true => mine.contains(want),
+            false => offers.get(n).is_some_and(|o| o.contains(want)),
+        };
+        lacked = needs.iter().map(|(_, w)| *w).find(|w| nodes.iter().any(|n| !offered(n, w)));
+        nodes.retain(|n| needs.iter().all(|(_, want)| offered(n, want)));
+    }
+    Ok((nodes, needs, lacked))
+}
+
 impl Over {
     /// The members a statement over `lake`'s members spreads over (`sql`, or `tree`, its parse). Of two or more live members, a
     /// statement that calls a function which needs a fact (`engine::needs`) spreads only over the members that offer it: where
@@ -80,28 +103,22 @@ impl Over {
     pub async fn of(members: &dyn crate::members::Members, lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>) -> Result<Over> {
         let live = members.nodes(); // (one look: the members alike are some of these)
         let count = live.len();
-        let mut nodes = members.alike(live);
-        let (mut for_needs, mut need) = (0, None);
-        if count >= 2 {
-            // (its calls, parsed only where the lake has a function that needs a fact and asks for one by its name)
-            let calls = std::sync::OnceLock::new();
-            let named = |f: &str| calls.get_or_init(|| calls_made(sql, tree)).as_ref().is_some_and(|m: &crate::mentioned::Mentioned| m.functions.contains(&f.to_lowercase()));
-            let needs = crate::engine::needs(lake, &named).await?;
-            if !needs.is_empty() {
-                // (this member's facts are its own as it runs, `NodeState::reported`; the others', as its leader keeps them)
-                let (offers, me, mine) = (members.offers(), members.me(), lake.node.reported());
-                if let Some((what, want)) = needs.iter().find(|(_, want)| !mine.contains(want)) {
-                    let elsewhere = offers.iter().any(|(a, o)| a != me && o.contains(want));
-                    return Err(if elsewhere { lacking(what, *want) } else { lacking_on_every(what, *want) });
-                }
-                let lacks = |n: &String, want: &Need| n != me && !offers.get(n).is_some_and(|o| o.contains(want));
-                need = needs.iter().map(|(_, want)| *want).find(|want| nodes.iter().any(|n| lacks(n, want)));
-                let alike = nodes.len();
-                nodes.retain(|n| needs.iter().all(|(_, want)| !lacks(n, want)));
-                for_needs = alike - nodes.len();
+        let alike = members.alike(live);
+        if count < 2 {
+            return Ok(Over { live: count, nodes: alike, for_needs: 0, need: None });
+        }
+        let all = alike.len();
+        let (nodes, needs, need) = offering(members, lake, sql, tree, alike).await?;
+        if !needs.is_empty() {
+            // (where this member lacks a need its statement calls, refused by name before any work starts)
+            let mine = lake.node.reported();
+            if let Some((what, want)) = needs.iter().find(|(_, w)| !mine.contains(w)) {
+                let (offers, me) = (members.offers(), members.me());
+                let elsewhere = offers.iter().any(|(a, o)| a != me && o.contains(want));
+                return Err(if elsewhere { lacking(what, *want) } else { lacking_on_every(what, *want) });
             }
         }
-        Ok(Over { live: count, nodes, for_needs, need })
+        Ok(Over { live: count, for_needs: all - nodes.len(), nodes, need })
     }
 
     /// Here alone: a statement that isn't spread.

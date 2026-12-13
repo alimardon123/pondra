@@ -924,6 +924,61 @@ mod tests {
         (app, marks)
     }
 
+    /// A view's runs and a statement's spread go only to the members that offer what its functions need (`spmd::offering`,
+    /// `Over::of`): a member without Python is passed by, a statement calling a Python function is refused where this member
+    /// lacks it, and a statement that calls none spreads over every live member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_or_statement_goes_only_to_the_members_that_offer_what_its_functions_need() {
+        use crate::needs::Need;
+        struct Three { me: String, term: crate::terms::Term, offers: std::collections::BTreeMap<String, Vec<Need>> }
+        impl crate::members::Members for Three {
+            fn me(&self) -> &str { &self.me }
+            fn leader(&self) -> &crate::terms::Term { &self.term }
+            fn reader(&self) -> bool { false }
+            fn nodes(&self) -> Vec<String> { vec!["a".into(), "b".into(), "c".into()] }
+            fn offers(&self) -> std::collections::BTreeMap<String, Vec<Need>> { self.offers.clone() }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        fn names(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
+        let term = || crate::terms::Term { n: 1, addr: "a".into(), lock: String::new(), bell: false };
+        let python_on_b = std::collections::BTreeMap::from([("b".to_string(), vec![Need::Python])]);
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (k BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE python AS 'return x'").await.unwrap();
+            let m = Three { me: "a".into(), term: term(), offers: python_on_b.clone() };
+            let python_f = "SELECT f(k) FROM t";
+            // (a statement calling f needs Python: only b offers it, and c lacks it)
+            let (nodes, needs, lacked) = crate::spmd::offering(&m, &app.lake, python_f, None, names(&["b", "c"])).await.unwrap();
+            assert_eq!(nodes, names(&["b"]));
+            assert_eq!(needs.len(), 1);
+            assert_eq!(needs[0].1, Need::Python);
+            assert_eq!(lacked, Some(Need::Python));
+            // (a statement calling no function that needs a fact goes to every member given)
+            let (nodes, needs, lacked) = crate::spmd::offering(&m, &app.lake, "SELECT k FROM t", None, names(&["b", "c"])).await.unwrap();
+            assert_eq!((nodes, needs.len(), lacked), (names(&["b", "c"]), 0, None));
+            // (this member's own facts: this test's process has no Python, so a is passed by, and its statement is refused here)
+            assert!(!app.lake.node.reported().contains(&Need::Python));
+            let (nodes, ..) = crate::spmd::offering(&m, &app.lake, python_f, None, names(&["a", "b"])).await.unwrap();
+            assert_eq!(nodes, names(&["b"]));
+            let refused = crate::spmd::Over::of(&m, &app.lake, python_f, None).await.err().expect("refused");
+            assert!(format!("{refused:#}").contains("which this node doesn't have"), "{refused:#}");
+            // (no live member offers Python: refused by name too, and no member is left to run it)
+            let none = Three { me: "a".into(), term: term(), offers: Default::default() };
+            let refused = crate::spmd::Over::of(&none, &app.lake, python_f, None).await.err().expect("refused");
+            assert!(format!("{refused:#}").contains("which none of this lake's live members has"), "{refused:#}");
+            let (nodes, ..) = crate::spmd::offering(&none, &app.lake, python_f, None, names(&["b", "c"])).await.unwrap();
+            assert!(nodes.is_empty());
+            // (a statement calling no such function spreads over every live member)
+            let over = crate::spmd::Over::of(&m, &app.lake, "SELECT k FROM t", None).await.unwrap();
+            assert_eq!((over.nodes, over.for_needs, over.need), (names(&["a", "b", "c"]), 0, None));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await;
+    }
+
     /// A table made here, then turned by hand into one whose versions Iceberg keeps (I9: what `CREATE TABLE … USING iceberg`
     /// will make): its entry points at a metadata file in its folder, with no files of its own and `publish` as given. The
     /// folder (`data/{folder}`) is returned, for objects a test puts there.
@@ -1001,6 +1056,21 @@ mod tests {
         let mut m = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().expect("its entry");
         m.ext.as_mut().expect("kept by another format").urls = vec![metadata.to_string()];
         app.lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.unwrap();
+    }
+
+    /// The version hint of own table `name`, once it names the metadata its entry names (`table_formats::hint_own` writes it in a task,
+    /// so it is waited for: 50 × 100 ms). What it says then, or at the end.
+    async fn hint_settles(app: &crate::app::App, name: &str) -> String {
+        let (pointer, _) = own_metadata(app, name).await;
+        let (dir, file) = pointer.rsplit_once('/').unwrap();
+        let (stem, hint) = (file.trim_end_matches(".metadata.json"), format!("{dir}/version-hint.text"));
+        for _ in 0..50 {
+            if app.lake.object(&hint).await.is_ok_and(|b| &b[..] == stem.as_bytes()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        String::from_utf8(app.lake.object(&hint).await.unwrap().to_vec()).unwrap()
     }
 
     /// A statement's DDL sent again with its job is carried out once (`write::apply_once`): the second answer is a duplicate,
@@ -8924,6 +8994,14 @@ mod tests {
             let long = |a: i64, b: i64| Some((datafusion::common::ScalarValue::Int64(Some(a)), datafusion::common::ScalarValue::Int64(Some(b))));
             let at = |w: &crate::rerun::Weighed, t: &str| w.tables.iter().position(|n| n == t).unwrap();
             let c_id = |w: &crate::rerun::Weighed, t: &str, stage: usize| w.spans[stage][at(w, t)].as_ref().and_then(|s| s.get("c_id"));
+            // (its rules decide, not a busy runner's clock: `slower` and the weighing gate would answer first)
+            let way = |name: &'static str| {
+                let lake = &lake;
+                async move {
+                    crate::rerun::forget_timings(lake, name);
+                    way_of(lake, name).await
+                }
+            };
             // (1: an order for c8, in the log alone: stage 1 says nothing of it, stage 2 spans it as its rows do, from the
             // tail this node keeps of o, read through it first)
             run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
@@ -8939,7 +9017,8 @@ mod tests {
             assert!(kept().is_none());
             let unkept = weighed_bound(&lake, "jb", "an order in the log, its tail not kept").await;
             assert_eq!((&unkept.spans, unkept.reads, unkept.logged), (&w.spans, w.reads, w.logged));
-            assert_eq!(way_of(&lake, "jb").await.0, "keys", "jb: its log's one row read");
+            let (kind, why) = way("jb").await;
+            assert_eq!(kind, "keys", "jb: its log's one row read ({why})");
             refresh("an order in the log").await;
             app.tier_all(0).await.unwrap();
             // (2: an order for c20 in a file of its own: stage 1 is tight, the log unread)
@@ -8948,7 +9027,8 @@ mod tests {
             let w = weighed_bound(&lake, "jb", "an order in a file of its own").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 2), w.logged), (long(20, 20), long(20, 20), 0));
             assert_eq!(w.reads[0], w.reads[2], "stage 1: tight");
-            assert_eq!(way_of(&lake, "jb").await.0, "keys");
+            let (kind, why) = way("jb").await;
+            assert_eq!(kind, "keys", "jb: its own file's one row read ({why})");
             refresh("an order in a file of its own").await;
             // (3: an order for c1,000,000 before jb's last run, one for c9 after, filed together by one tier round: the
             // file's span is much wider than the change's, and meets every band of c. Stage 2 spans the change's share of it
@@ -8961,7 +9041,7 @@ mod tests {
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (long(9, 1_000_000), long(9, 9), long(9, 9), 1));
             assert_eq!(w.reads[1], w.reads[2], "stage 2: tight");
             assert!(w.reads[0].0 > w.reads[2].0, "stage 1: wide, {:?}", w.reads);
-            let (kind, why) = way_of(&lake, "jb").await;
+            let (kind, why) = way("jb").await;
             assert_eq!(kind, "keys", "jb: the filed segment's one row read ({why})");
             refresh("a wide file").await;
             // (4: an order with no customer: its rows give c_id no span, nor do the records)
@@ -12899,6 +12979,7 @@ mod tests {
                 "CREATE TABLE r (a INT NOT NULL) USING iceberg",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (cluster_by = 'a')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
                 "CREATE OR REPLACE TABLE r (a INT) USING iceberg",
@@ -13041,6 +13122,7 @@ mod tests {
                 "CREATE TABLE r (a INT NOT NULL) USING iceberg",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (cluster_by = 'a')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
             ] {
@@ -13403,6 +13485,8 @@ mod tests {
             let dir = p0.rsplit_once('/').unwrap().0.to_string();
             run_sql(&app, &node, "INSERT INTO ice VALUES (1), (2)").await.unwrap();
             app.lake.put(&format!("{dir}/00099-rogue.metadata.json"), serde_json::to_vec(&m0).unwrap()).await.unwrap();
+            hint_settles(&app, "ice").await; // (its own hint, written after the INSERT, then put over)
+            app.lake.delete(&format!("{dir}/version-hint.text")).await;
             app.lake.put(&format!("{dir}/version-hint.text"), "99").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
             run_sql(&app, &node, "INSERT INTO ice VALUES (3)").await.unwrap();
@@ -13631,6 +13715,99 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// An own table's `metadata/version-hint.text` names the metadata file its entry names, after each move (`table_formats::hint_own`):
+    /// a folder read takes it, as DuckDB does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_tables_version_hint_names_the_metadata_its_entry_names() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let hint = hint_settles(&app, "ice").await;
+            let (pointer, _) = own_metadata(&app, "ice").await;
+            assert_eq!(hint, pointer.rsplit('/').next().unwrap().trim_end_matches(".metadata.json"), "{pointer}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A folder read of an own table answers its commits, not a metadata file a lost move left numbered above them: the hint names
+    /// the current one, and `read_iceberg::metadata` reads the hint's file before it picks the highest-numbered one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_read_of_an_own_table_answers_its_commits_not_an_orphan_above_them() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            hint_settles(&app, "ice").await;
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            // (an orphan: an empty table's metadata, numbered above the one the table names)
+            let body = r#"{"format-version":2,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"a","required":false,"type":"int"}]}],"current-snapshot-id":-1,"snapshots":[]}"#;
+            app.lake.put(&format!("{folder}/metadata/00099-orphan.metadata.json"), body).await.unwrap();
+            let read = crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT count(*) FROM iceberg_scan('{}')", app.lake.full(&folder)))).await.unwrap();
+            assert_eq!(read, "1", "the row it committed, not the orphan's empty table");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// `ALTER TABLE … SET USING iceberg` of a table whose folder holds the `version-hint.text` a publish as Iceberg left (a published
+    /// table is refused it: `kept_refusal`): its hint, put over that one, names its own metadata, not the published `v{n}`
+    /// (`ddl::give_out` writes it after its commit).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_given_out_to_iceberg_hints_its_own_metadata_not_its_published_version() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().expect("its entry");
+            let published = format!("data/{}/metadata/version-hint.text", m.folder("t"));
+            app.lake.put(&published, "1").await.unwrap(); // (as a publish's v1 left it)
+            run_sql(&app, &node, "ALTER TABLE t SET USING iceberg").await.unwrap();
+            let hint = hint_settles(&app, "t").await;
+            let (pointer, _) = own_metadata(&app, "t").await;
+            let stem = pointer.rsplit('/').next().unwrap().trim_end_matches(".metadata.json");
+            assert_eq!(hint, stem, "{pointer}");
+            assert_eq!(&app.lake.object(&published).await.unwrap()[..], stem.as_bytes(), "the published version's hint is the one put over: {pointer}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A DROP … PURGE of an own table leaves no version hint in its folder: a hint written after the drop's sweep is deleted by
+    /// `table_formats::put_hint`'s re-read, which finds the entry gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_tables_version_hint_goes_with_it_when_purged() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            hint_settles(&app, "ice").await;
+            run_sql(&app, &node, "DROP TABLE ice PURGE").await.unwrap();
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            for _ in 0..50 {
+                if !under(&app, &folder).await.iter().any(|f| f.ends_with("version-hint.text")) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let left = under(&app, &folder).await;
+            assert!(!left.iter().any(|f| f.ends_with("version-hint.text")), "{left:?}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
     }
 
     /// PURGE of an own table isn't undropped, and its folder goes at the next round (`set_aside` keeps it for none).
@@ -14542,6 +14719,7 @@ mod tests {
                 ("CREATE TABLE r (a INT DEFAULT 1)", "DEFAULT"),
                 ("CREATE TABLE r (id BIGINT GENERATED ALWAYS AS IDENTITY)", "identity"),
                 ("CREATE TABLE r (a INT NOT NULL)", "NOT NULL"),
+                ("CREATE TABLE r (a INT) WITH (cluster_by = 'a')", "CLUSTER BY"),
                 ("CREATE TABLE r (a INT) WITH (publish = 'delta')", "publish"),
             ] {
                 run_sql(&app, &node, made).await.unwrap_or_else(|e| panic!("{made}: {e:#}"));

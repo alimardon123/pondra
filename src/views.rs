@@ -2048,7 +2048,7 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
             let Some((upto, done)) = due(lake, &name, &v).await? else { return Ok(crate::runs::Did::Nothing) };
             // (as of a commit after the one its watermark read: the rows of every window it ends are there)
             let away = Away { view: name.clone(), of: identity(&v).to_string(), at: lake.cat.committed(), run: Run::Emit { upto, done } };
-            let ran = match placed(&app, &away, lake.state::<Kept>()?.bound(&name)).await? {
+            let ran = match placed(&app, &away, &v.sql, lake.state::<Kept>()?.bound(&name)).await? {
                 Some(ran) => ran,
                 None => {
                     let _slot = slot(lake).await;
@@ -2068,18 +2068,23 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
     });
 }
 
-/// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else None
-/// and the caller runs it here once a slot of its own is free (the leader also takes every write and commit, so its
-/// members go first). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
+/// Where the leader's run `a` of a view whose text is `sql` goes: the next live member of its release that offers what its
+/// functions need (`spmd::offering`) in turn (`Kept::next`) that takes it, else None and the caller runs it here once a slot
+/// of its own is free (the leader also takes every write and commit, so its members go first; with no member offering what
+/// a function needs, its run here refuses it by name). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
 /// passed by, and so is one past `bound` (`Kept::bound`) that no longer beats (it left the live members); one that
 /// still beats is waited for, up to `WAITS` bounds, since a run started over elsewhere does its work again (L7's
 /// Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was started over on another, and ended last). Any
 /// other failure is the run's, tried again at its next turn. A run passed by after it began is safe to do again: its
 /// rows go in once (its producer's seq and prev), so of two that both finish, one fails.
-pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Duration) -> Result<Option<Ran>> {
+pub(crate) async fn placed(app: &crate::app::App, a: &Away, sql: &str, bound: std::time::Duration) -> Result<Option<Ran>> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
-    let others: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
+    let alike: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
+    if alike.is_empty() {
+        return Ok(None); // (alone: nothing to hand it to, and no function's needs read)
+    }
+    let (others, ..) = crate::spmd::offering(&*app.members, lake, sql, None, alike).await?;
     let kept = lake.state::<Kept>()?;
     let first = kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for i in 0..others.len() {

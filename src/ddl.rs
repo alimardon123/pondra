@@ -2188,6 +2188,7 @@ pub(crate) async fn give_out(lake: &Lake, name: &str, format: &str) -> Result<Va
     own.in_place_of = aside;
     puts.push((key, json(&own)));
     lake.cat.commit(puts, &[table_key(&deleted)]).await?;
+    crate::table_formats::hint_own(lake, name); // (its published hint names `v{n}`: this names its own metadata now)
     Ok(j!({"table": name, "kept_by": format, "version": made.0}))
 }
 
@@ -2273,6 +2274,7 @@ async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<
     let _held = still(lake, &[name.clone(), crate::sys::deleted(&name)]).await?;
     let (puts, gone, readers, producers) = moved(lake, &renames, &[], &said, &staying).await?;
     lake.cat.commit(puts, &gone).await?;
+    crate::table_formats::hint_own(lake, &to);
     after_moved(lake, &renames, &producers);
     let mut out = j!({"table": name, "renamed": to});
     if !readers.is_empty() {
@@ -2635,7 +2637,10 @@ async fn exchange(lake: &Lake, a: &str, b: &str) -> Result<()> {
             None => gone.push(table_key(to)), // (the other had no changed rows: none is left under this name)
         }
     }
-    lake.cat.commit(puts, &gone).await
+    lake.cat.commit(puts, &gone).await?;
+    crate::table_formats::hint_own(lake, a);
+    crate::table_formats::hint_own(lake, b);
+    Ok(())
 }
 
 /// A folder under `data/` for a new table: its name's, unless another table has that one (a
