@@ -531,6 +531,8 @@ mod tests {
         assert!(pipelines["example"].is_null(), "{pipelines}");
         assert_eq!(row("PRAGMA")["refused"], "PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders");
         assert_eq!(row("PRAGMA")["example"], "PRAGMA table_info('orders')");
+        assert_eq!(row("CREATE SEQUENCE")["example"], "CREATE SEQUENCE s_{n} START 5 INCREMENT 2;\nSELECT nextval('s_{n}');\nSELECT nextval('s_{n}') AS v", "a taken entry's script, its statements joined");
+        assert!(row("CREATE TABLE … CLONE")["example"].as_str().is_some_and(|e| e.contains("CLONE src_{n}")), "{}", row("CREATE TABLE … CLONE"));
         assert!(row("PREPARE … FROM")["refused"].as_str().is_some_and(|w| w.starts_with("PREPARE … FROM is MySQL's")));
         let mut words: Vec<&str> = rows.iter().filter_map(|r| r["statement"].as_str()).collect();
         let all = words.len();
@@ -597,6 +599,26 @@ mod tests {
             assert!(std::panic::catch_unwind(|| Statements::default().add(bad)).is_err(), "{}", bad.words.join(" "));
         }
         Statements::default().add(&MOVED);
+    }
+
+    /// Each taken entry the core or a built-in extension has, with an example or without: a new statement without one is
+    /// no test every door runs (`doors_generated` runs each example), so the count of those without may only fall.
+    #[test]
+    fn entries_without_an_example_only_fall() {
+        const WITHOUT_EXAMPLE: usize = 104;
+        let without: Vec<String> = crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()).filter(|s| s.example.is_empty()).map(|s| s.words.join(" ")).collect();
+        assert!(without.len() <= WITHOUT_EXAMPLE, "a new statement needs an example (`.example(&[…])`), and a piece that adds examples lowers WITHOUT_EXAMPLE: {} taken entries have none, {}", without.len(), without.join(", "));
+    }
+
+    /// An example's object is named with `{n}`: the first statement of its script that begins CREATE has `{n}` in it, so
+    /// a door's run makes an object of its own name part (`doors_generated`).
+    #[test]
+    fn an_example_names_what_it_makes_with_n() {
+        for s in crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()) {
+            if let Some(create) = s.example.iter().find(|st| st.to_ascii_uppercase().starts_with("CREATE")) {
+                assert!(create.contains("{n}"), "{}: its example makes an object without {{n}} in its name: {create}", s.words.join(" "));
+            }
+        }
     }
 
     #[test]
