@@ -88,6 +88,21 @@ pub struct TableFormat {
     /// A table it keeps kept up (I9g, `tier::own_upkeep`, hourly): its snapshots past what `Keep` keeps let go, as its next metadata
     /// file, and what only they named. None: it keeps none of the lake's tables (Delta's come in 1.1).
     pub upkeep: Option<for<'a> fn(&'a Lake, &'a str, &'a TableMeta, Keep) -> BoxFuture<'a, Result<Upkept>>>,
+    /// A table it keeps made on a metadata file another engine wrote in the lake (C2: `CREATE TABLE t USING x FROM '…'`, the REST
+    /// door's register), of the table's name and the file as given (a URL, or lake-relative): the file checked, and what the entry
+    /// takes of it (`Registered`). None: this build registers none (Delta's come in 1.1).
+    pub registered: Option<for<'a> fn(&'a Lake, &'a str, &'a str) -> BoxFuture<'a, Result<Registered>>>,
+}
+
+/// What an own table registered on another engine's metadata file takes of it (C2, `TableFormat::registered`).
+#[derive(Debug, PartialEq)]
+pub struct Registered {
+    /// The metadata file its entry points at, lake-relative: the one given, or a copy of it named as Pondra's writers name theirs.
+    pub pointer: String,
+    /// Its folder under `data/` (one part, as every table's), which no other table may have.
+    pub folder: String,
+    /// Its columns, as its record keeps them (a name and the type a read of the metadata gives it).
+    pub columns: Vec<(String, String)>,
 }
 
 /// What an own table's upkeep keeps (I9g, `TableFormat::upkeep`), in ms: its snapshots current at or after `snapshots_from`, and its
@@ -494,9 +509,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, registered: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, registered: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, registered: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);

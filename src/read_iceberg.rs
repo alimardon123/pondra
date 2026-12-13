@@ -60,6 +60,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     first: Some(crate::iceberg::first),
     given: Some(|lake, name, meta, made| Box::pin(crate::iceberg::given(lake, name, meta, made))),
     upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
+    registered: Some(|lake, name, given| Box::pin(registered(lake, name, given))),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {
@@ -463,6 +464,97 @@ async fn snapshot_objects(lake: &Lake, folder: &str, s: &Value) -> Result<Vec<St
     }
     out.push(list);
     Ok(out)
+}
+
+/// A table registered on a metadata file another engine wrote in the lake (C2, `TableFormat::registered`: `CREATE TABLE t USING iceberg FROM
+/// '…'`, the REST door's register), `given` as its URL or lake-relative: a metadata file of a folder under `data/`, the folder one part as
+/// every table's is (the orphan pass lists `data/` a part deep), the file's `location` that folder, Iceberg's format v2 (an own table's, in
+/// 1.0), its columns of types a read takes, and every snapshot it has (each one a read `AT` may ask) naming its manifest list and manifests
+/// in the folder's `metadata/` and files in the folder that an own table takes (`file_taken`), each manifest read once. A file not named as
+/// Pondra's writers name the next (`00003-….metadata.json`, as `commit_file` and the upkeep count them: a Hadoop catalog's `v3.metadata.json`)
+/// is copied to one so named, of its number, and the entry points at the copy. Refused by name (0A000; a file that isn't there, 58P01). Another
+/// table of the folder is the caller's to refuse (`write::kept_registered`), under the lake's lock.
+async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table_formats::Registered> {
+    use std::collections::HashSet;
+    let said = |why: String| crate::codes::coded("0A000", format!("CREATE TABLE {name} USING iceberg FROM '{given}': {why}"));
+    let path = match given.contains("://") || given.starts_with('/') || given.starts_with("file:") {
+        true => lake.inside(given),
+        false => Some(given.to_string()).filter(|p| !p.split('/').any(|part| part.is_empty() || part == "." || part == "..") && !crate::lake_files::leaves(p)),
+    };
+    let path = path.ok_or_else(|| said("the file isn't in the lake: a table elsewhere is ATTACH 'url' AS name (TYPE iceberg), or its rows copied in with CREATE TABLE … AS SELECT * FROM iceberg_scan('…')".into()))?;
+    let file = path.rsplit('/').next().unwrap_or_default().to_string();
+    let folder = path.strip_prefix("data/").and_then(|p| p.strip_suffix(&format!("/metadata/{file}"))).filter(|f| !f.contains('/') && file.ends_with(".metadata.json"));
+    let folder = folder.ok_or_else(|| said(format!("{path} isn't the metadata file of a table's folder in the lake: data/<folder>/metadata/<file>.metadata.json, its folder one name")))?.to_string();
+    let bytes = match lake.object(&path).await {
+        Err(e) if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })) => {
+            return Err(crate::codes::coded("58P01", format!("CREATE TABLE {name} USING iceberg FROM '{given}': there is no file {path} in the lake")));
+        }
+        r => r?,
+    };
+    let meta: Value = serde_json::from_slice(&bytes).map_err(|e| said(format!("{path} isn't Iceberg metadata: {e}")))?;
+    let version = meta["format-version"].as_i64().unwrap_or(1);
+    if version != 2 {
+        return Err(said(format!("its table is Iceberg format v{version}: an own table is v2 in 1.0 (its engine upgrades a v1 table: format-version = 2)")));
+    }
+    let root = format!("data/{folder}/");
+    let location = meta["location"].as_str().unwrap_or_default();
+    if lake.inside(location.trim_end_matches('/')).as_deref() != Some(&root[..root.len() - 1]) {
+        return Err(said(format!("its metadata's location {location} isn't its folder {}", lake.full(&root[..root.len() - 1]))));
+    }
+    let (_, columns) = schema_of(&meta).map_err(|e| said(format!("{e:#}")))?;
+    let columns = columns.into_iter().map(|(c, _, t)| (c, crate::answer::type_name(&t))).collect();
+    let ours = |uri: &Value, under: &str, what: &str| -> Result<String> {
+        let uri = uri.as_str().unwrap_or_default();
+        lake.inside(uri).filter(|p| p.starts_with(under)).ok_or_else(|| said(format!("it names {uri}, {what}")))
+    };
+    let metadata = format!("{root}metadata/");
+    let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
+    let ids: HashSet<i64> = snaps.iter().map(snapshot_id).collect();
+    if meta["current-snapshot-id"].as_i64().is_some_and(|i| i >= 0 && !ids.contains(&i)) {
+        return Err(said("its current snapshot isn't one it has".into()));
+    }
+    if let Some((r, _)) = meta["refs"].as_object().into_iter().flatten().find(|(_, v)| v["snapshot-id"].as_i64().is_none_or(|i| !ids.contains(&i))) {
+        return Err(said(format!("its ref {r} names a snapshot it doesn't have")));
+    }
+    let mut read: HashSet<String> = HashSet::new();
+    for s in &snaps {
+        let list = ours(&s["manifest-list"], &metadata, "a manifest list outside its folder's metadata/")?;
+        for m in crate::avro::records(&lake.object(&list).await?)? {
+            let at = ours(&m["manifest_path"], &metadata, "a manifest outside its folder's metadata/")?;
+            if !read.insert(at.clone()) {
+                continue;
+            }
+            for e in own_manifest(lake, &at).await?.iter() {
+                let d = &e["data_file"];
+                ours(&d["file_path"], &root, "a file outside its folder: an own table's files are in it")?;
+                file_taken(name, d).map_err(said)?;
+            }
+        }
+    }
+    let numbered = file.split_once('-').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let pointer = match numbered {
+        true => path,
+        false => {
+            let n: u64 = file.strip_prefix('v').and_then(|f| f.strip_suffix(".metadata.json")).and_then(|n| n.parse().ok()).unwrap_or(0);
+            let copy = format!("{metadata}{n:05}-{}.metadata.json", uuid::Uuid::new_v4());
+            lake.put(&copy, bytes).await?;
+            copy
+        }
+    };
+    Ok(crate::table_formats::Registered { pointer, folder, columns })
+}
+
+/// Whether an own table takes a file a manifest names (its `data_file`), as an engine wrote it: Parquet data files and deletes by position.
+/// Equality deletes and deletion vectors are refused by name (an own table is v2 in 1.0), and every other format. One rule for a commit's
+/// snapshots (`iceberg_own::verified`) and a registered table's (`registered`).
+pub(crate) fn file_taken(name: &str, d: &Value) -> std::result::Result<(), String> {
+    let format = d["file_format"].as_str().unwrap_or_default().to_ascii_uppercase();
+    match (d["content"].as_i64().unwrap_or(0), format.as_str()) {
+        (0 | 1, "PARQUET") => Ok(()),
+        (1, "PUFFIN") => Err(format!("{name}: {}: a deletion vector, which Iceberg's format v3 has: an own table is v2 in 1.0, and takes deletes by position in Parquet", d["file_path"])),
+        (2, _) => Err(format!("{name}: {}: an equality-delete file: an own table takes deletes by position (Spark writes those: write.delete.mode = merge-on-read), or its files rewritten (copy-on-write)", d["file_path"])),
+        (_, f) => Err(format!("{name}: {}: a {f} file: an own table's are Parquet", d["file_path"])),
+    }
 }
 
 /// An own table's manifest (lake-relative), read with the lake's own client and kept as `manifest` keeps one, by its full URL (I9g).
