@@ -2432,7 +2432,7 @@ pub(crate) async fn prepare_as(lake: &Lake, name: &str, current: &Value, asked: 
     // staged table, which no user may write, is asked as the table it replaces: `iceberg_rest::replaced`)
     let (replaces, deletes) = (!meta.key.is_empty() && !c.incoming.is_empty(), !c.removed.is_empty() || !c.deletes.is_empty() || !c.equality.is_empty());
     let asked_of = crate::sys::staged_for(name).unwrap_or(name);
-    crate::rights::changing(replaces, deletes).try_for_each(|action| crate::rights::may_here(action, crate::rights::Object::Table(asked_of))).map_err(|e| refused(403, "ForbiddenException", crate::ext::said(&e)))?;
+    crate::writer::may_commit_changes(None, asked_of, crate::writer::Changes { replaces, deletes, defines: false }).map_err(|e| refused(403, "ForbiddenException", crate::ext::said(&e)))?;
     if done(lake, &c.job()).await.map_err(|e| bad(crate::ext::said(&e)))? {
         return Ok(None);
     }
@@ -2532,7 +2532,7 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
         match r["type"].as_str().unwrap_or_default() {
             "assert-table-uuid" => uuid = r["uuid"].as_str().map(String::from),
             "assert-ref-snapshot-id" if r["ref"] == "main" => parent = Some(r["snapshot-id"].as_i64()),
-            _ => requirements(table, meta, &json!({"requirements": [r]}))?,
+            _ => requirement(table, meta, r)?,
         }
     }
     let mut snapshots = vec![];
@@ -2645,21 +2645,29 @@ async fn deleted(lake: &Lake, deletes: &[DataFile]) -> Result<Vec<(String, crate
 /// kind Iceberg has: `assert-create` fails (the table is there), and a ref other than main is refused by name, a table of
 /// Pondra's having main alone (`parse`'s too).
 pub(crate) fn requirements(name: &str, meta: &Value, asked: &Value) -> Result<(), Refusal> {
-    for r in asked["requirements"].as_array().into_iter().flatten() {
-        let kind = r["type"].as_str().unwrap_or_default();
-        let holds = match kind {
-            "assert-create" => return Err(conflict(format!("{name} exists"))),
-            "assert-table-uuid" => r["uuid"] == meta["table-uuid"],
-            "assert-ref-snapshot-id" if r["ref"] == "main" => r["snapshot-id"].as_i64() == main_of(meta),
-            "assert-ref-snapshot-id" => return Err(bad(main_alone(name, &r["ref"]))),
-            k => field_holds(meta, r).ok_or_else(|| bad(format!("{name}: requirement {k}: not one Pondra checks")))?,
-        };
-        if !holds {
-            return Err(conflict(format!("{kind}: {CONFLICT}")));
-        }
-    }
-    Ok(())
+    asked["requirements"].as_array().into_iter().flatten().try_for_each(|r| requirement(name, meta, r))
 }
+
+/// One of a commit's requirements (`r`) checked against the table's metadata `meta` (`requirements`; `parse` asks those the
+/// leader doesn't check as it commits).
+fn requirement(name: &str, meta: &Value, r: &Value) -> Result<(), Refusal> {
+    let kind = r["type"].as_str().unwrap_or_default();
+    let holds = match kind {
+        "assert-create" => return Err(conflict(format!("{name} exists"))),
+        "assert-table-uuid" => r["uuid"] == meta["table-uuid"],
+        "assert-ref-snapshot-id" if r["ref"] == "main" => r["snapshot-id"].as_i64() == main_of(meta),
+        "assert-ref-snapshot-id" => return Err(bad(main_alone(name, &r["ref"]))),
+        k => field_holds(meta, r).ok_or_else(|| bad(format!("{name}: requirement {k}: not one Pondra checks")))?,
+    };
+    match holds {
+        true => Ok(()),
+        false => Err(conflict(format!("{kind}: {CONFLICT}"))),
+    }
+}
+
+/// An update that changes nothing, as an expiry sends when no snapshot is old enough: Spark's commit has no update,
+/// PyIceberg's removes none (`iceberg_rest::update`, `iceberg_own::prepare`: checked, and answered as the table is).
+pub(crate) fn changes_nothing(u: &Value) -> bool { u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty()) }
 
 /// Does requirement `r` hold on the table's metadata `meta`, for the kinds that name one of its fields (its current schema,
 /// partitioning and sort order, its last field and partition ids)? None: another kind.
@@ -2742,8 +2750,9 @@ pub(crate) async fn defining(app: &crate::app::App, lake: &Lake, table: &str, wa
 
 #[cfg(feature = "doors")]
 impl Defining {
-    /// Its lease renewed (`locks::renew_places`): a change of several statements renews it before each, so the lock lasts
-    /// while the change runs, however long, and lapses only once its node stops renewing it.
+    /// Its lease renewed (`locks::renew_places`): a change of several statements renews it before each, so a change of many
+    /// short statements keeps it. Renewed only between statements: one statement longer than a lease, or the wait for the
+    /// table as published after the last, isn't covered, and the lock may lapse meanwhile.
     pub(crate) fn renewed(&self) {
         if let Some(place) = &self.0 {
             crate::locks::renew_places(vec![place.clone()]);

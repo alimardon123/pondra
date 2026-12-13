@@ -59,7 +59,7 @@ const DEFINES: &[&str] = &["add-schema", "set-current-schema", "set-properties",
 /// `job`: the commit's own, once (`add_columns`'); None, the request's (`job_of`). `who` asks it: its rights are asked.
 pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &Value, job: Option<&str>, who: &crate::auth::Principal) -> Result<Prepared, Refusal> {
     let (pointer, folder) = crate::table_formats::own_pointer(name, meta).map_err(|e| bad(crate::codes::said(&e)))?;
-    let (at, current) = self::current(lake, name, meta).await.map_err(failed)?;
+    let (at, current) = crate::table_formats::own_metadata(lake, name, pointer).await.map_err(failed)?;
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
     let job = job_of(&current, &at, asked, &updates, job);
     if crate::write::recorded(lake, &job).await.map_err(failed)? {
@@ -69,8 +69,7 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
     crate::iceberg::requirements(name, &current, asked)?;
     // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
     // removes none. Checked, and answered as the table is, nothing written: as the published path does, `iceberg_rest::update`)
-    let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
-    if updates.iter().all(nothing) {
+    if updates.iter().all(crate::iceberg::changes_nothing) {
         return Ok(Prepared::Unchanged(answer(&at, current)));
     }
     taken(name, &updates)?;
@@ -91,10 +90,10 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
         }
         None => vec![],
     };
-    let changes = verified(lake, name, &folder, &current, &snapshots, &schemas, &who.scope).await?;
+    let changes = verified(lake, name, &folder, &current, &snapshots, &schemas).await?;
     // (INSERT the door asked of every commit first: `writer::may_commit`; rows taken out, or deleted, DELETE; the definition, DEFINE)
     let defines = updates.iter().any(|u| DEFINES.iter().any(|a| u["action"] == *a));
-    crate::writer::may_commit_changes(who, name, changes, defines).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
+    crate::writer::may_commit_changes(Some(who), name, crate::writer::Changes { deletes: changes, defines, ..Default::default() }).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
     let next = crate::read_iceberg::next_metadata(&current, &at, &updates, crate::log::now_ms() as i64).map_err(|e| bad(format!("{name}: {e}")))?;
     let written = crate::ext::in_kept_folder(folder, crate::read_iceberg::commit_file(lake, name, &at, &next, &who.scope)).await.map_err(failed)?;
     let to = written.ok_or_else(|| conflict(format!("{name}: another writer's metadata came first: {CONFLICT}")))?;
@@ -322,8 +321,7 @@ fn lowest_id(f: &Value) -> i64 { crate::read_iceberg::field_ids(&json!([f])).int
 /// Whether any of them changes the rows already there (a file taken out, a delete file added or taken out, a manifest of
 /// the one before let go of without its files carried): DELETE then, beside the INSERT every commit asks. Its summary's
 /// `operation` isn't read for that.
-#[allow(clippy::too_many_arguments)] // (the table, the commit's snapshots, and whose reads)
-async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots: &[&Value], schemas: &HashSet<i64>, scope: &crate::rights::Scope) -> Result<bool, Refusal> {
+async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots: &[&Value], schemas: &HashSet<i64>) -> Result<bool, Refusal> {
     let known: HashSet<i64> = meta["snapshots"].as_array().into_iter().flatten().filter_map(|s| s["snapshot-id"].as_i64()).collect();
     let (mut parent, mut seq) = (main_of(meta), meta["last-sequence-number"].as_i64().unwrap_or(0));
     let mut parent_list = match parent {
@@ -359,30 +357,34 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
             return Err(bad(format!("{name}: snapshot {id}'s summary names {k}, which is Pondra's own")));
         }
         let list = inside(lake, name, &s["manifest-list"], &metadata)?;
-        // (the snapshot before's list, its records by manifest: a manifest kept from it is listed as it lists it)
-        let before: HashMap<String, Value> = match &parent_list {
-            Some(l) => records_at(lake, inside(lake, name, l, &metadata)?).await?.into_iter().filter_map(|m| Some((m["manifest_path"].as_str()?.to_string(), m))).collect(),
-            None => HashMap::new(),
-        };
+        // (the snapshot before's list, its records by manifest: a manifest kept from it is listed as it lists it. Manifests
+        // and files are keyed by their path in the lake, as `Lake::inside` reads a URI: `file:/…` and `file:///…`, `s3a://`
+        // and `s3://` name one object, L1 S1)
+        let mut before: HashMap<String, Value> = HashMap::new();
+        if let Some(l) = &parent_list {
+            for m in records_at(lake, inside(lake, name, l, &metadata)?).await? {
+                before.insert(inside(lake, name, &m["manifest_path"], &metadata)?, m);
+            }
+        }
         // (the live entries of the snapshot before, by file, and the manifest each is in: read once a snapshot, when a file
-        // it adds, carries or lets go of asks, its manifests from the lake's cache, `read_iceberg::manifest`. A file a
+        // it adds, carries or lets go of asks, its manifests from the lake's cache, `read_iceberg::own_manifest`. A file a
         // copy-on-write delete took out earlier isn't in it, so adding that one again is taken: an INSERT of rows that were in
         // the table, which a user who may INSERT may do anyway, where catching it would read every snapshot's manifests on each
         // commit. Past 1.0, if ever)
         let mut live: Option<HashMap<String, (Value, String)>> = None;
         let manifests = records_at(lake, list).await?;
         let (mut kept, mut carried, mut listed) = (HashSet::new(), HashSet::new(), HashSet::new());
-        let keeps: HashSet<&str> = manifests.iter().filter(|m| m["added_snapshot_id"].as_i64() != Some(id)).filter_map(|m| m["manifest_path"].as_str()).collect();
+        let keeps: HashSet<String> = manifests.iter().filter(|m| m["added_snapshot_id"].as_i64() != Some(id)).filter_map(|m| lake.inside(m["manifest_path"].as_str()?)).collect();
         for m in &manifests {
             let uri = m["manifest_path"].as_str().unwrap_or_default();
             let path = inside(lake, name, &m["manifest_path"], &metadata)?;
-            if !kept.insert(uri.to_string()) {
+            if !kept.insert(path.clone()) {
                 return Err(bad(format!("{name}: snapshot {id} lists {uri} twice")));
             }
             if m["added_snapshot_id"].as_i64() != Some(id) {
                 // (a reader takes a manifest's spec, and an entry's sequence numbers left out, from its list's record: a kept
                 // manifest listed otherwise than main lists it would change what its files are, a delete's reach above all)
-                match before.get(uri) {
+                match before.get(&path) {
                     None => return Err(bad(format!("{name}: snapshot {id} lists {uri}, a manifest neither it nor the snapshot before it adds"))),
                     Some(was) if LISTED.iter().any(|k| m[*k] != was[*k]) => {
                         return Err(bad(format!("{name}: snapshot {id} lists {uri} otherwise than the snapshot before it does (its sequence numbers, spec, counts or partitions)")));
@@ -392,7 +394,7 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
             }
             // (a manifest the snapshot adds: a new one, at its sequence number, in the table's spec, its content and counts
             // its entries')
-            if before.contains_key(uri) {
+            if before.contains_key(&path) {
                 return Err(bad(format!("{name}: snapshot {id} lists {uri} as its own, a manifest the snapshot before it has")));
             }
             if m["sequence_number"].as_i64() != Some(seq) {
@@ -421,7 +423,7 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
             for e in entries {
                 let d = &e["data_file"];
                 let (content, status) = (d["content"].as_i64().unwrap_or(0), e["status"].as_i64().unwrap_or(-1));
-                inside(lake, name, &d["file_path"], folder)?;
+                let file_at = inside(lake, name, &d["file_path"], folder)?;
                 let format = d["file_format"].as_str().unwrap_or_default().to_ascii_uppercase();
                 match (content, format.as_str()) {
                     (0 | 1, "PARQUET") => {}
@@ -431,13 +433,13 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
                 }
                 let file = d["file_path"].as_str().unwrap_or_default();
                 // (each file once among what the snapshot lists live: twice, its rows would be read twice)
-                if status != 2 && !listed.insert(file.to_string()) {
+                if status != 2 && !listed.insert(file_at.clone()) {
                     return Err(bad(format!("{name}: snapshot {id} lists {file} twice")));
                 }
                 if live.is_none() && status != 2 {
-                    live = Some(live_entries(lake, name, &metadata, parent_list.as_ref(), scope).await?);
+                    live = Some(live_entries(lake, &before).await?);
                 }
-                let was = live.as_ref().and_then(|l| l.get(file));
+                let was = live.as_ref().and_then(|l| l.get(&file_at));
                 match status {
                     // (a file it adds is a new one: one the table has would be read twice)
                     1 if was.is_some() => return Err(bad(format!("{name}: snapshot {id} adds {file}, a file the table has already"))),
@@ -447,11 +449,11 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
                         // out of a manifest the snapshot doesn't keep, else it is listed twice)
                         match was {
                             Some((entry, _)) if *entry != entry_of(&e, m) => None,
-                            Some((_, from)) if keeps.contains(from.as_str()) => return Err(bad(format!("{name}: snapshot {id} lists {file} as existing in a manifest of its own, and keeps main's manifest that lists it: twice"))),
+                            Some((_, from)) if keeps.contains(from) => return Err(bad(format!("{name}: snapshot {id} lists {file} as existing in a manifest of its own, and keeps main's manifest that lists it: twice"))),
                             other => other,
                         }
                         .ok_or_else(|| bad(format!("{name}: snapshot {id} lists {file} as existing, which isn't a file of the table's as its main has it")))?;
-                        carried.insert(file.to_string());
+                        carried.insert(file_at);
                     }
                     1 | 2 => changes = true, // (a delete file added, or a file taken out)
                     s => return Err(bad(format!("{name}: a manifest entry of status {s}: Iceberg's are 0 (existing), 1 (added) and 2 (deleted)"))),
@@ -468,7 +470,7 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
         // go. A carried file is the snapshot before's own entry, field for field, so its path names it)
         if !changes && before.keys().any(|m| !kept.contains(m)) {
             if live.is_none() {
-                live = Some(live_entries(lake, name, &metadata, parent_list.as_ref(), scope).await?);
+                live = Some(live_entries(lake, &before).await?);
             }
             changes = live.as_ref().is_some_and(|l| l.iter().any(|(file, (_, from))| !kept.contains(from) && !carried.contains(file)));
         }
@@ -498,28 +500,28 @@ fn inside(lake: &Lake, name: &str, uri: &Value, under: &str) -> Result<String, R
 
 /// The records of the Avro file at `path` (a manifest list, a manifest), MANIFEST_MAX bytes at most.
 async fn records_at(lake: &Lake, path: String) -> Result<Vec<Value>, Refusal> {
-    // (its size first, from the bucket: one over the cap is refused before a byte of it is read)
+    // (one GET, its size checked before its body is read: one over the cap is refused before a byte of it is, and no other
+    // object put between a HEAD and the read is read in its place, L1 S3)
     use object_store::ObjectStoreExt as _;
     let (store, at) = lake.reader(&path).map_err(failed)?;
-    let size = store.head(&at).await.map_err(|e| bad(format!("{path}: {e}")))?.size;
-    if size > MANIFEST_MAX {
-        return Err(bad(format!("{path}: {size} bytes, over the {} MB a manifest of an own table's commit may be", MANIFEST_MAX >> 20)));
+    let got = store.get(&at).await.map_err(|e| bad(format!("{path}: {e}")))?;
+    if got.meta.size > MANIFEST_MAX {
+        return Err(bad(format!("{path}: {} bytes, over the {} MB a manifest of an own table's commit may be", got.meta.size, MANIFEST_MAX >> 20)));
     }
-    let bytes = lake.object(&path).await.map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))?;
+    let bytes = got.bytes().await.map_err(|e| bad(format!("{path}: {e}")))?;
     crate::avro::records(&bytes).map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))
 }
 
-/// The live entries (not deleted) of the manifests in the manifest list `list` (none: a table with no snapshot), by file
-/// path, each as `entry_of` says it, with the manifest it is in.
-async fn live_entries(lake: &Lake, name: &str, metadata: &str, list: Option<&Value>, scope: &crate::rights::Scope) -> Result<HashMap<String, (Value, String)>, Refusal> {
+/// The live entries (not deleted) of the manifests the snapshot before lists (`before`, its list's records by manifest path,
+/// checked in the table's `metadata/` as they were read), by file path in the lake, each as `entry_of` says it, with the
+/// manifest it is in. Read with the lake's own client, from its cache (`read_iceberg::own_manifest`).
+async fn live_entries(lake: &Lake, before: &HashMap<String, Value>) -> Result<HashMap<String, (Value, String)>, Refusal> {
     let mut out = HashMap::new();
-    let Some(list) = list else { return Ok(out) };
-    for m in records_at(lake, inside(lake, name, list, metadata)?).await? {
-        let uri = m["manifest_path"].as_str().unwrap_or_default();
-        inside(lake, name, &m["manifest_path"], metadata)?;
-        for e in crate::read_iceberg::manifest(lake, uri.to_string(), scope).await.map_err(failed)?.iter() {
+    for (path, m) in before {
+        for e in crate::read_iceberg::own_manifest(lake, path).await.map_err(failed)?.iter() {
+            let file = e["data_file"]["file_path"].as_str().unwrap_or_default();
             if e["status"].as_i64() != Some(2) {
-                out.insert(e["data_file"]["file_path"].as_str().unwrap_or_default().to_string(), (entry_of(e, &m), uri.to_string()));
+                out.insert(lake.inside(file).unwrap_or_else(|| file.to_string()), (entry_of(e, m), path.clone()));
             }
         }
     }

@@ -1669,6 +1669,7 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
     let key = table_key(name);
     let _guard = lock.lock().await;
     let Some(mut entry) = lake.cat.get::<TableMeta>(&key).await? else { return Ok(false) };
+    crate::table_formats::own_folder(name, &entry, to)?; // (a metadata file in its folder, as every move is: `write::record_pointer`)
     match entry.ext.as_mut().and_then(|s| s.urls.first_mut()) {
         Some(at) if at.as_str() == from => *at = to.clone(),
         _ => return Ok(false),

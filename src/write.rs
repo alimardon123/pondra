@@ -2433,7 +2433,8 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
 /// Leader, under the lake's lock: own tables' pointers moved to the metadata their writers wrote (I9d, `adopt::Pointer`; several
 /// at once: a REST transaction's, I9 piece 10), in one commit with their jobs' marks (`adopt::file`), all or none, each with the
 /// columns its metadata adds. `{"moved": p}` when an entry names another file than its `from` by now (the writer commits again
-/// on top of `p`), `{"duplicate": true, "at": p}` when a job's move is in already, else `{"committed": true}`.
+/// on top of `p`), `{"duplicate": true, "at": p}` when every job's move is in already (some in and others not: 40001, another
+/// commit's), else `{"committed": true}`.
 pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::Pointer>) -> Result<Value> {
     let mut commits = vec![];
     let (n, mut done, mut first) = (ps.len(), 0, None);

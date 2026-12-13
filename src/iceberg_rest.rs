@@ -907,8 +907,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         return replaced(&app, &who, &sql_name(&app, &parts, &lake, &schema, &table), &lake, &name, &table, &current, &asked).await;
     }
     instead(&name, &asked).map_err(door)?;
-    let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
-    if asked["updates"].as_array().is_none_or(|u| u.iter().all(nothing)) {
+    if asked["updates"].as_array().is_none_or(|u| u.iter().all(crate::iceberg::changes_nothing)) {
         // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
         // removes none. Checked, and answered as the table is)
         requirements(&name, &current["metadata"], &asked).map_err(door)?;
@@ -986,7 +985,7 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
 async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
-    let (mut ready, mut kinds, mut done) = (vec![], std::collections::BTreeSet::new(), 0);
+    let (mut ready, mut kinds, mut done, mut adds) = (vec![], std::collections::BTreeSet::new(), 0, false);
     for change in asked["table-changes"].as_array().into_iter().flatten() {
         let ns: Vec<&str> = change["identifier"]["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
         let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
@@ -1007,7 +1006,10 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
         if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
             match crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
-                crate::iceberg_own::Prepared::Ready(r) => ready.push(r),
+                crate::iceberg_own::Prepared::Ready(r) => {
+                    adds |= change["updates"].as_array().is_some_and(|us| us.iter().any(|u| u["action"] == "add-snapshot"));
+                    ready.push(r)
+                }
                 crate::iceberg_own::Prepared::Done(_) => done += 1,
                 crate::iceberg_own::Prepared::Unchanged(_) => {}
             }
@@ -1024,9 +1026,11 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         }
         at = Some(lake);
     }
-    // (a transaction's tables move together: some of its changes in already and others not is another commit's, as the
-    // leader says of such a batch, `write::record_pointer`)
-    if done > 0 && !ready.is_empty() {
+    // (a transaction's tables move together: some of its snapshots in already and others not is another commit's, as the
+    // leader says of such a batch, `write::record_pointer`. A change with no snapshot beside snapshots in already is the
+    // same transaction sent again, its answer lost: its job hashes the pointer its own move changed, so it reads as new,
+    // and goes in again as it did, 12-13 L1 M1)
+    if done > 0 && adds {
         return Err(conflict(format!("some of the transaction's tables have its changes in already and others don't, so it isn't the one that went in: {CONFLICT}")));
     }
     if !ready.is_empty() {

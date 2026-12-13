@@ -351,7 +351,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
 }
 
 /// A manifest's entries (read once: a manifest never changes).
-pub(crate) async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Result<Arc<Vec<Value>>> {
+async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Result<Arc<Vec<Value>>> {
     let kept = lake.state::<Manifests>()?;
     if let Some(e) = kept.0.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned() {
         return Ok(e);
@@ -378,10 +378,8 @@ fn snapshot_id(s: &Value) -> i64 { s["snapshot-id"].as_i64().unwrap_or(-1) }
 /// neither deleted nor counted. The caller points the entry at `to` (`tier::own_point`, under the lake's lock; this runs outside it).
 async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_formats::Keep) -> Result<crate::table_formats::Upkept> {
     use std::collections::HashSet;
-    let folder = format!("data/{}/", meta.folder(name));
-    let pointer = meta.ext.as_ref().and_then(|s| s.urls.first()).with_context(|| format!("{name}: no metadata pointer"))?;
-    ensure!(pointer.starts_with(&format!("{folder}metadata/")) && pointer.ends_with(".metadata.json") && !crate::lake_files::leaves(pointer), "{name}: its metadata {pointer} isn't a metadata file in its folder");
-    let current: Value = serde_json::from_slice(&lake.object(pointer).await.with_context(|| format!("{name}: reading its metadata {pointer}"))?)?;
+    let (pointer, folder) = crate::table_formats::own_pointer(name, meta)?;
+    let (_, current) = crate::table_formats::own_metadata(lake, name, pointer).await?;
     let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(&folder));
     let snaps: Vec<Value> = current["snapshots"].as_array().cloned().unwrap_or_default();
     // (its main line, newest first)
@@ -467,7 +465,7 @@ async fn snapshot_objects(lake: &Lake, folder: &str, s: &Value) -> Result<Vec<St
 }
 
 /// An own table's manifest (lake-relative), read with the lake's own client and kept as `manifest` keeps one, by its full URL (I9g).
-async fn own_manifest(lake: &Lake, path: &str) -> Result<Arc<Vec<Value>>> {
+pub(crate) async fn own_manifest(lake: &Lake, path: &str) -> Result<Arc<Vec<Value>>> {
     let kept = lake.state::<Manifests>()?;
     let key = lake.full(path);
     if let Some(e) = kept.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {

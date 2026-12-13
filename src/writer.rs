@@ -63,14 +63,26 @@ pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, delet
 #[cfg(feature = "doors")]
 pub fn may_commit(who: Option<&Principal>, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
 
-/// May `who` commit what another engine's commit does to `table` (an own table's, `iceberg_own::prepare`), once it is read:
-/// DELETE where rows go (`deletes`: a file taken out, a delete file in or out), DEFINE where its definition changes
-/// (`defines`), as a door asks them (`Via::Door`, which refuses DELETE under a row filter). The door asked INSERT first
-/// (`may_commit`), before it read the commit; SQL's ALTER TABLE … ADD COLUMN (`iceberg_own::add_columns`) asks DEFINE alone.
-pub fn may_commit_changes(who: &Principal, table: &str, deletes: bool, defines: bool) -> Result<()> {
-    for (asks, action) in [(deletes, crate::rights::Action::Delete), (defines, crate::rights::Action::Define)] {
+/// What another engine's commit does to a table beyond the rows it adds, once it is read (`may_commit_changes`).
+#[derive(Clone, Copy, Default)]
+pub struct Changes {
+    /// A keyed table's rows replace their keys' (the published path's, `iceberg::prepare_as`): UPDATE.
+    pub replaces: bool,
+    /// Rows go: a file taken out, a delete file in or out: DELETE.
+    pub deletes: bool,
+    /// Its definition changes (an own table's schema or properties): DEFINE.
+    pub defines: bool,
+}
+
+/// May `who` (None: the request being served's) commit what another engine's commit does to `table` (`changes`), as a door
+/// asks it (`Via::Door`, which refuses DELETE under a row filter): a published table's (`iceberg::prepare_as`) and an own
+/// table's (`iceberg_own::prepare`) alike. The door asked INSERT first (`may_commit`), before it read the commit; SQL's
+/// ALTER TABLE … ADD COLUMN (`iceberg_own::add_columns`) asks DEFINE alone.
+pub fn may_commit_changes(who: Option<&Principal>, table: &str, changes: Changes) -> Result<()> {
+    use crate::rights::Action;
+    for (asks, action) in [(changes.replaces, Action::Update), (changes.deletes, Action::Delete), (changes.defines, Action::Define)] {
         if asks {
-            crate::rights::may_via(Some(who), action, crate::rights::Object::Table(table), crate::rights::Via::Door)?;
+            crate::rights::may_via(who, action, crate::rights::Object::Table(table), crate::rights::Via::Door)?;
         }
     }
     Ok(())

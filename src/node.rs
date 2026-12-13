@@ -12493,6 +12493,8 @@ mod tests {
             point_at(&app, "ice", &other_versions[0]).await;
             let e = run_sql(&app, &node, "SELECT count(*) FROM ice").await.expect_err("another table's metadata");
             assert!(format!("{e:#}").contains("isn't a metadata file in its folder"), "{e:#}");
+            let e = run_sql(&app, &node, "INSERT INTO ice VALUES (2, 'b')").await.expect_err("an INSERT on top of another table's metadata");
+            assert!(format!("{e:#}").contains("isn't a metadata file in its folder"), "{e:#}");
             let copy = format!("{ice}/metadata/00009-copy.metadata.json");
             let bytes = app.lake.object(&other_versions[0]).await.unwrap();
             app.lake.put(&copy, bytes).await.unwrap();
@@ -14350,11 +14352,16 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
             // (each file once among what a snapshot lists: a file the table has added again, one carried as existing beside
             // main's manifest that lists it, or a new file listed twice, would be read twice; re-review R1)
+            // (a URI spelled another way names the same object, `Lake::inside`: counted once, L1 S1)
             let (e5, r5, b5) = engine_parquet(&app, "ice", "e5.parquet", vec![("a", 1, longs(vec![9])), ("b", 2, texts_of(vec!["z"]))]).await;
+            let respelled = |u: &str| match u.strip_prefix("file://") { Some(rest) => format!("file:{rest}"), None => format!("file:{u}") };
+            assert_eq!(app.lake.inside(&respelled(&e1)), app.lake.inside(&e1), "one object");
             for (entries, words, why) in [
                 (vec![manifest_entry(1, 0, &e1, r1, b1, "PARQUET", None)], "has already", "a file the table has, added again"),
-                (vec![manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1))], "twice", "a file carried as existing beside main's manifest that lists it"),
+                (vec![manifest_entry(1, 0, &respelled(&e1), r1, b1, "PARQUET", None)], "has already", "a file the table has, added again under another spelling"),
+                (vec![manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1))], "keeps main's manifest", "a file carried as existing beside main's manifest that lists it"),
                 (vec![manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None), manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None)], "twice", "a new file listed twice"),
+                (vec![manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None), manifest_entry(1, 0, &respelled(&e5), r5, b5, "PARQUET", None)], "twice", "a new file listed twice, spelled two ways"),
             ] {
                 let asked = engine_commit_of(&app, "ice", entries, true, "append").await;
                 let (status, said) = door_commit(&app, &ann, "ice", &asked).await.expect_err(why);
@@ -14556,6 +14563,19 @@ mod tests {
             let nothing = serde_json::json!({"requirements": [], "updates": []});
             crate::iceberg_rest::transaction_as(&app, &node, &serde_json::json!({"table-changes": [change("one", &nothing), change("two", &c2)]})).await.unwrap_or_else(|e| panic!("{:?}", e.1));
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "3");
+            // (the same transaction sent twice, its first answer lost: one's properties, no snapshot, and two's snapshot. The
+            // second finds two's snapshot in and one's change new, its job hashing the pointer its own move changed: 204 both
+            // times, two's snapshot in once, one's properties as asked; L1 M1)
+            let (f5, r5, b5) = engine_parquet(&app, "two", "f5.parquet", vec![("a", 1, longs(vec![6])), ("b", 2, texts_of(vec!["u"]))]).await;
+            let c2 = engine_commit(&app, "two", &[(0, &f5, r5, b5, "PARQUET")], "append").await;
+            let owner = serde_json::json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {"owner": "data-team"}}]});
+            let tx = serde_json::json!({"table-changes": [change("one", &owner), change("two", &c2)]});
+            for sent in 1..=2 {
+                let status = crate::iceberg_rest::transaction_as(&app, &node, &tx).await.unwrap_or_else(|e| panic!("sent {sent}: {:?}", e.1));
+                assert_eq!(status.as_u16(), 204, "sent {sent}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "4", "two's snapshot once");
+            assert_eq!(own_metadata(&app, "one").await.1["properties"]["owner"], "data-team");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
