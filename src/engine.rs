@@ -48,11 +48,11 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 }
 
 /// DataFusion's state with Pondra's config (`optimize::config`: TIMESTAMPTZ in UTC, …) and its column types
-/// (`column_types::sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
+/// (`column_sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
 /// (`session`) and the one a CREATE TABLE's declared columns are read in (`write::declared`).
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
-    let types = Arc::new(crate::column_types::sql::Named(config.options().clone()));
+    let types = Arc::new(crate::column_sql::Named(config.options().clone()));
     SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
 }
 
@@ -62,7 +62,7 @@ pub fn typed(config: SessionConfig) -> SessionStateBuilder {
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     let state = typed(config.with_information_schema(true)).with_runtime_env(rt);
     let mut state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
-    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_types::sql::Compared)); // (ip = '10.0.0.1')
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_sql::Compared)); // (ip = '10.0.0.1')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
@@ -419,7 +419,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
-    crate::column_types::sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
+    crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
     crate::dialect_fns::register(&ctx); // safe_divide(a, b): BigQuery's, typed by its arguments
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
     crate::fvar::register_parts(&ctx); // pondra_mean_parts(x), pondra_var_parts(x): what a view keeps for an average and a variance

@@ -1,0 +1,70 @@
+[package]
+name = "pondra-catalog"
+version.workspace = true
+edition = "2021"
+description = "Pondra's catalog floor: the store and its log, tables' records, files and manifests, kinds, names and the key-value catalog (redesign §4, step 16)"
+license = "MIT OR Apache-2.0"
+publish = false # (not on crates.io: the root crate, pondra, carries the catalog floor)
+
+[lib]
+name = "pondra_catalog"
+doctest = false # (the modules' docs are prose and SQL, not Rust examples)
+
+[features]
+# (the default is the lake, as base's: the floor's modules are the lake's; a page builds `lake` alone)
+default = ["lake"]
+# What a node's catalog floor needs beyond base's lake: the bucket clients, SlateDB and its block caches, the HTTP client,
+# and zstd for the files a catalog keeps compressed.
+lake = ["pondra-base/lake", "dep:http", "dep:object_store", "dep:object_store_df", "dep:reqwest", "dep:slatedb", "dep:slatedb-common", "dep:moka", "dep:zstd"]
+# The doors' deps the catalog floor uses (the root's `doors`): the lake's doors, as base's.
+doors = ["lake", "pondra-base/doors"]
+# The sim (redesign step 3): the root's `sim` gates the catalog's `any(test, feature = "sim")` items.
+sim = []
+# Vortex's file format, an entry beside Parquet's (`file_formats/vortex.rs`): the root's `vortex`.
+vortex = ["lake", "dep:vortex-datafusion", "dep:vortex"]
+# On in the root crate's tests, the cfg(test) a single crate had: the catalog is built as a dependency there, so `cfg(test)`
+# items outside `mod tests` are `any(test, feature = "testing")`.
+testing = ["pondra-base/testing"]
+
+[dependencies]
+pondra-base = { path = "../base", default-features = false }
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+lru.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+http = { workspace = true, optional = true }
+object_store_df = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# (asof.rs's OnceCell and clock.rs's `Instant` in every build; `server` adds the rest: "tokio/full". `test-util` lets a test
+# pause time, which the core's clock follows (`clock.rs`): in every build, so a node and its tests share one tokio and one
+# build of what depends on it.)
+tokio.workspace = true
+object_store = { workspace = true, optional = true }
+# Vortex (designs/redesign/table-file-formats.md): a table's data files in Vortex's format, an entry beside Parquet's
+# (`file_formats/vortex.rs`). Only with the `vortex` feature.
+vortex-datafusion = { version = "0.93", optional = true }
+vortex = { version = "0.93", optional = true }
+slatedb = { version = "0.16", default-features = false, features = ["aws", "moka"], optional = true } # moka: in-memory block cache (foyer adds a disk tier we don't need)
+slatedb-common = { version = "0.16", default-features = false, optional = true } # (slatedb's own: its clock's trait, `kv::slate::Clock`)
+moka = { version = "0.12.8", features = ["future"], optional = true } # (the catalog's block caches, as slatedb's own over the same moka, saying what they hold: `store::blocks`)
+
+# (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`: Cargo
+# refuses one name with two sources across targets)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+pondra-tokio-web.workspace = true
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "azure-base", "http-base", "reqwest"], optional = true } # (the bucket clients over the browser's fetch, without the TLS and aws-lc-rs a page can't build: their crypto is crypto.rs's)
+
+[dev-dependencies]
+pondra-base = { path = "../base", features = ["testing"] }
