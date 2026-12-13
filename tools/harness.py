@@ -8815,12 +8815,13 @@ def own_iceberg():
     t = server.load_table("default.ice")
     refused["an expiry of snapshots"] = _raises_text(lambda: t.maintenance.expire_snapshots().by_id(t.metadata.snapshots[0].snapshot_id).commit())
     refused["a change of partitioning"] = _raises_text(lambda: server.load_table("default.ice").update_spec().add_identity("name").commit())
-    refused["a required column"] = _raises_text(lambda: server.load_table("default.ice").update_schema().add_column("must", StringType(), required=True).commit())
+    # (PyIceberg refuses a required column itself unless told it may: then Pondra's words, not its)
+    refused["a required column"] = _raises_text(lambda: server.load_table("default.ice").update_schema(allow_incompatible_changes=True).add_column("must", StringType(), required=True).commit())
     if not A.s3:  # (in the lake, not in the table's folder)
         outside = f"{lake}/stray.parquet"
         pq.write_table(pa.table({"id": pa.array([1], pa.int64()), "name": ["zz"]}), outside)
         refused["a file outside the table's folder"] = _raises_text(lambda: server.load_table("default.ice").add_files([outside]))
-    said = {"an expiry of snapshots": "expiry", "a change of partitioning": "partitioning", "a required column": "required", "a file outside the table's folder": "folder"}
+    said = {"an expiry of snapshots": "expiry", "a change of partitioning": "partitioning", "a required column": "added required", "a file outside the table's folder": "folder"}
     checks["refused by name: " + ", ".join(refused)] = all(said[k] in v for k, v in refused.items()) and counted()["n"] == before + 20
     [x.kill() for x in (a, b)]
     ok = all(checks.values())

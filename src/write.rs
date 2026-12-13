@@ -2376,22 +2376,29 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
 /// on top of `p`), `{"duplicate": true, "at": p}` when a job's move is in already, else `{"committed": true}`.
 pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::Pointer>) -> Result<Value> {
     let mut commits = vec![];
-    let mut first = None;
+    let (n, mut done, mut first) = (ps.len(), 0, None);
     for p in ps {
         let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
         let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()).cloned() else {
             return Err(crate::codes::coded("0A000", format!("{}: not a table this lake keeps in Iceberg", p.table)));
         };
+        first.get_or_insert(now.clone());
         if recorded(lake, &p.job).await? {
-            return Ok(j!({"duplicate": true, "at": now})); // (the job's move is in: its snapshot is on the chain `at` heads)
+            done += 1; // (this job's move is in: its snapshot is on the chain `now` heads)
+            continue;
         }
         if now != p.from {
             return Ok(j!({"moved": now}));
         }
         let folder = format!("data/{}/metadata/", meta.folder(&p.table));
         ensure!(p.to.starts_with(&folder) && p.to.ends_with(".metadata.json") && !crate::lake_files::leaves(&p.to), "{}: {} isn't a metadata file in its folder", p.table, p.to);
-        first.get_or_insert(now);
         commits.push(crate::adopt::FileCommit { table: p.table, job: p.job, pointer: Some((p.from, p.to)), columns: p.columns, ..Default::default() });
+    }
+    // (a batch is one commit: all of its moves in, or none; some in and others not is another commit's)
+    match done {
+        0 => {}
+        d if d == n => return Ok(j!({"duplicate": true, "at": first})),
+        _ => return Err(crate::codes::coded("40001", "could not serialize the commit: some of its tables' moves are in already and others aren't, so it isn't the one that went in. Run it again")),
     }
     Ok(match crate::adopt::file(lake, seq, &commits).await? {
         Some(_) => j!({"committed": true}),

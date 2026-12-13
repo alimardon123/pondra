@@ -148,7 +148,9 @@ pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Res
             }
             "add-schema" => {
                 let mut schema = u["schema"].clone();
+                let had = |id: i64| next["schemas"].as_array().into_iter().flatten().any(|s| s["schema-id"].as_i64() == Some(id));
                 let id = match schema["schema-id"].as_i64().filter(|id| *id >= 0) {
+                    Some(id) if had(id) => return Err(format!("add-schema {id}: the table has a schema {id} already")), // (one id, one schema: readers index them by it)
                     Some(id) => id,
                     None => next["schemas"].as_array().into_iter().flatten().filter_map(|s| s["schema-id"].as_i64()).max().map_or(0, |m| m + 1),
                 };
@@ -184,21 +186,36 @@ pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Res
         }
     }
     push(&mut next, "metadata-log", json!({"metadata-file": at, "timestamp-ms": meta["last-updated-ms"]}));
-    next["last-updated-ms"] = json!(now);
+    // (never before a snapshot it adds, as Iceberg's builder keeps it: a reader refuses a table updated before its snapshot)
+    let latest = updates.iter().filter(|u| u["action"] == "add-snapshot").filter_map(|u| u["snapshot"]["timestamp-ms"].as_i64()).max().unwrap_or(i64::MIN);
+    next["last-updated-ms"] = json!(now.max(latest));
     Ok(next)
 }
 
-/// The highest field id in `fields`, nested ones (a struct's, a list's element, a map's key and value) too.
-pub fn highest_id(fields: &Value) -> i64 {
-    fn of_type(t: &Value) -> i64 {
+/// The highest field id in `fields`, nested ones too (`field_ids`).
+pub fn highest_id(fields: &Value) -> i64 { field_ids(fields).into_iter().max().unwrap_or(0) }
+
+/// Every field id in `fields`, in order, nested ones too: a struct's fields', a list's element's, a map's key's and value's.
+pub fn field_ids(fields: &Value) -> Vec<i64> {
+    fn of_type(t: &Value, out: &mut Vec<i64>) {
         if !t.is_object() {
-            return 0; // (a primitive's name, or no type: nothing nested)
+            return; // (a primitive's name, or no type: nothing nested)
         }
-        let own = [&t["element-id"], &t["key-id"], &t["value-id"]].into_iter().filter_map(Value::as_i64).max().unwrap_or(0);
-        let inner = [&t["element"], &t["key"], &t["value"]].into_iter().map(of_type).max().unwrap_or(0);
-        own.max(inner).max(highest_id(&t["fields"]))
+        out.extend([&t["element-id"], &t["key-id"], &t["value-id"]].into_iter().filter_map(Value::as_i64));
+        for inner in [&t["element"], &t["key"], &t["value"]] {
+            of_type(inner, out);
+        }
+        of_fields(&t["fields"], out);
     }
-    fields.as_array().into_iter().flatten().map(|f| f["id"].as_i64().unwrap_or(0).max(of_type(&f["type"]))).max().unwrap_or(0)
+    fn of_fields(fields: &Value, out: &mut Vec<i64>) {
+        for f in fields.as_array().into_iter().flatten() {
+            out.extend(f["id"].as_i64());
+            of_type(&f["type"], out);
+        }
+    }
+    let mut out = vec![];
+    of_fields(fields, &mut out);
+    out
 }
 
 fn push(v: &mut Value, key: &str, item: Value) {

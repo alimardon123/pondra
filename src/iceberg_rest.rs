@@ -640,7 +640,7 @@ pub(crate) async fn create_as(app: &crate::statement::App, who: &crate::auth::Pr
 /// off by a removal), and the other keys go into one `ALTER TABLE … SET TBLPROPERTIES` that keeps them for other engines,
 /// '' taking one out. The ones Pondra writes itself (its name mapping) are its own.
 fn properties_sql(name: &str, updates: &[Value]) -> Vec<String> {
-    let own = |k: &str| ["schema.name-mapping.default", "written-by"].contains(&k);
+    let own = |k: &str| crate::iceberg::pondras_property(k) || k == "schema.name-mapping.default"; // (its name mapping is Pondra's too here: it writes one)
     let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
     let (mut set, mut out) = (vec![], vec![]);
     for u in updates {
@@ -794,7 +794,11 @@ async fn load(axum::extract::State(app): axum::extract::State<crate::statement::
     let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms, history).await;
     // (a table it doesn't serve from its record, refused saying why: `iceberg::unserved`)
     let mut out = served.map_err(|e| e.downcast_ref::<crate::iceberg::Unserved>().map_or_else(no_table, |u| bad(u.0.clone())))?;
-    signing(&mut out, &lake, &ns, &table);
+    // (an own table's files aren't signed for yet: its engines read them with their own keys until the signer reads its
+    // snapshots' files, I9 piece 10's fold-in 4)
+    if crate::iceberg_own::own(&lake, &crate::text::join(&schema, &table)).await.is_none() {
+        signing(&mut out, &lake, &ns, &table);
+    }
     Ok(axum::Json(out))
 }
 
@@ -877,7 +881,7 @@ async fn scanned(app: &crate::statement::App, who: &crate::auth::Principal, ns: 
 async fn update(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let name = crate::text::join(&schema, &table);
-    crate::writer::may_commit(None, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+    crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the commit: {e}")))?;
     if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
         // (a table this lake keeps in Iceberg: its own metadata, committed as it asks, I9 piece 10)
@@ -993,7 +997,7 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         }
         let table = id["name"].as_str().unwrap_or_default();
         let name = crate::text::join(&schema, table);
-        crate::writer::may_commit(None, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+        crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
         if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
             if let crate::iceberg_own::Prepared::Ready(r) = crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
                 ready.push(r);

@@ -12599,7 +12599,8 @@ mod tests {
     }
 
     /// An own table's pointer moves (I9d, `App::record_pointer`): only from the metadata its entry names, once per job, and only
-    /// to a metadata file in its own folder; a plain table has none to move.
+    /// to a metadata file in its own folder; a plain table has none to move. A batch of moves is one commit: some of its jobs in
+    /// and others not is 40001, nothing moved.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_tables_pointer_moves_only_from_where_it_is_and_once_a_job() {
         crate::auth::as_node(async {
@@ -12628,6 +12629,21 @@ mod tests {
             assert!(format!("{e:#}").contains("isn't a metadata file in its folder"), "{e:#}");
             let e = app.record_pointer(p("plain", "move-4", "x", "y")).await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            // (a batch is one commit: one of its jobs in and another not is 40001, and neither table moves; both in, duplicate)
+            run_sql(&app, &node, "CREATE TABLE ice2 (a INT) USING iceberg").await.unwrap();
+            let (first2, body2) = own_metadata(&app, "ice2").await;
+            let next2 = format!("{}/00001-moved.metadata.json", first2.rsplit_once('/').unwrap().0);
+            app.lake.put(&next2, serde_json::to_vec(&body2).unwrap()).await.unwrap();
+            let batch = || vec![p("ice", "move-1", &first, &next), p("ice2", "move-5", &first2, &next2)];
+            let e = app.record_pointers(batch()).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(format!("{e:#}").contains("some of its tables' moves are in already"), "{e:#}");
+            assert_eq!((own_metadata(&app, "ice").await.0, own_metadata(&app, "ice2").await.0), (next.clone(), first2.clone()), "neither moved");
+            let out = app.record_pointer(p("ice2", "move-5", &first2, &next2)).await.unwrap();
+            assert_eq!(out["committed"], true, "{out}");
+            let out = app.record_pointers(batch()).await.unwrap();
+            assert_eq!(out["duplicate"], true, "{out}");
+            assert_eq!(out["at"], next.as_str(), "{out}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
@@ -13058,6 +13074,20 @@ mod tests {
     /// An engine's commit of a snapshot on top of own table `name`'s main, as the door gets it: a manifest of `files` (content 0
     /// data, 1 position deletes, 2 equality deletes; each its path, rows, bytes and format) added beside main's manifests.
     async fn engine_commit(app: &crate::app::App, name: &str, files: &[(i64, &str, u64, u64, &str)], operation: &str) -> serde_json::Value {
+        let entries = files.iter().map(|(content, path, rows, bytes, format)| manifest_entry(1, *content, path, *rows, *bytes, format, None)).collect();
+        engine_commit_of(app, name, entries, true, operation).await
+    }
+
+    /// A manifest entry: its status (0 existing, 1 added, 2 deleted), its file (content 0 data, 1 position deletes), and its
+    /// sequence numbers (None: its manifest's, as an added entry leaves them).
+    fn manifest_entry(status: i64, content: i64, path: &str, rows: u64, bytes: u64, format: &str, seq: Option<i64>) -> serde_json::Value {
+        serde_json::json!({"status": status, "snapshot_id": null, "sequence_number": seq, "file_sequence_number": seq, "data_file": {
+            "content": content, "file_path": path, "file_format": format, "partition": {}, "record_count": rows, "file_size_in_bytes": bytes}})
+    }
+
+    /// An engine's commit of one snapshot on own table `name`'s main: a manifest of `entries` (each one's snapshot id the new
+    /// snapshot's where it has none), listed after main's manifests (`keep`), or alone (a merge, or a rewrite).
+    async fn engine_commit_of(app: &crate::app::App, name: &str, mut entries: Vec<serde_json::Value>, keep: bool, operation: &str) -> serde_json::Value {
         use serde_json::json;
         let (_, meta) = own_metadata(app, name).await;
         let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().expect("its entry");
@@ -13065,9 +13095,12 @@ mod tests {
         let id = (uuid::Uuid::new_v4().as_u64_pair().0 >> 1) as i64;
         let seq = meta["last-sequence-number"].as_i64().unwrap_or(0) + 1;
         let current = meta["current-snapshot-id"].as_i64().filter(|c| *c >= 0);
-        let entries: Vec<serde_json::Value> = files.iter().map(|(content, path, rows, bytes, format)| json!({"status": 1, "snapshot_id": id, "sequence_number": null, "file_sequence_number": null, "data_file": {
-            "content": content, "file_path": path, "file_format": format, "partition": {}, "record_count": rows, "file_size_in_bytes": bytes}})).collect();
-        let content = files.first().map_or(0, |f| f.0.min(1));
+        for e in &mut entries {
+            if e["snapshot_id"].is_null() {
+                e["snapshot_id"] = json!(id);
+            }
+        }
+        let content = entries.first().map_or(0, |e| e["data_file"]["content"].as_i64().unwrap_or(0).min(1));
         let (schema, _) = crate::read_iceberg::schema_of(&meta).unwrap();
         let avro_meta = [("schema", schema.to_string()), ("schema-id", meta["current-schema-id"].to_string()), ("partition-spec", "[]".into()), ("partition-spec-id", "0".into()), ("format-version", "2".into()), ("content", if content == 0 { "data" } else { "deletes" }.into())];
         let manifest = crate::avro::write(&crate::iceberg::entry_schema_with(vec![]), &avro_meta, &entries).unwrap();
@@ -13075,12 +13108,12 @@ mod tests {
         let len = manifest.len();
         app.lake.put(&manifest_path, manifest).await.unwrap();
         let mut list = match current.and_then(|c| meta["snapshots"].as_array().unwrap().iter().find(|s| s["snapshot-id"] == c).cloned()) {
-            Some(s) => crate::avro::records(&app.lake.object(&app.lake.inside(s["manifest-list"].as_str().unwrap()).unwrap()).await.unwrap()).unwrap(),
-            None => vec![],
+            Some(s) if keep => crate::avro::records(&app.lake.object(&app.lake.inside(s["manifest-list"].as_str().unwrap()).unwrap()).await.unwrap()).unwrap(),
+            _ => vec![],
         };
-        let rows: u64 = files.iter().map(|f| f.2).sum();
+        let rows: u64 = entries.iter().filter_map(|e| e["data_file"]["record_count"].as_u64()).sum();
         list.push(json!({"manifest_path": app.lake.full(&manifest_path), "manifest_length": len, "partition_spec_id": 0, "content": content, "sequence_number": seq, "min_sequence_number": seq,
-            "added_snapshot_id": id, "added_files_count": files.len(), "existing_files_count": 0, "deleted_files_count": 0, "added_rows_count": rows, "existing_rows_count": 0,
+            "added_snapshot_id": id, "added_files_count": entries.len(), "existing_files_count": 0, "deleted_files_count": 0, "added_rows_count": rows, "existing_rows_count": 0,
             "deleted_rows_count": 0, "partitions": null, "key_metadata": null}));
         let list_schema: serde_json::Value = serde_json::from_str(&crate::iceberg::list_schema()).unwrap();
         let body = crate::avro::write(&list_schema, &[("snapshot-id", id.to_string()), ("format-version", "2".into())], &list).unwrap();
@@ -13218,7 +13251,8 @@ mod tests {
                 (with(c.clone(), &|f| drop(f.remove(1))), "adds columns at the end"),
                 (with(c.clone(), &|f| f[0]["required"] = json!(true)), "adds columns at the end"),
                 (with(json!({"id": last + 1, "name": "c", "required": true, "type": "long"}), &|_| {}), "added required"),
-                (with(json!({"id": last, "name": "c", "required": false, "type": "long"}), &|_| {}), "above the table's last"),
+                (with(json!({"id": 0, "name": "c", "required": false, "type": "long"}), &|_| {}), "above the table's last"),
+                (with(json!({"id": last, "name": "c", "required": false, "type": "long"}), &|_| {}), "given twice"),
             ] {
                 let (status, said) = door_commit(&app, &node, "ice", &asked).await.expect_err(words);
                 assert_eq!(status, 400, "{said}");
@@ -13260,7 +13294,15 @@ mod tests {
             }
             let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
             let (e1, r1, b1) = engine_parquet(&app, "ice", "e1.parquet", vec![("a", 1, longs(vec![1, 2, 3])), ("b", 2, texts_of(vec!["p", "q", "r"]))]).await;
-            door_commit(&app, &ann, "ice", &engine_commit(&app, "ice", &[(0, &e1, r1, b1, "PARQUET")], "append").await).await.unwrap_or_else(|e| panic!("{e:?}"));
+            // (through the route: INSERT, which the door asks of every commit, missing is a 403, and nothing goes in)
+            for sql in ["CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT ON ice TO bob"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            let append = engine_commit(&app, "ice", &[(0, &e1, r1, b1, "PARQUET")], "append").await;
+            let refused = crate::iceberg_rest::update_as(&app, &bob, "default", "ice", &append).await.expect_err("bob may not insert");
+            assert_eq!(refused.0.as_u16(), 403, "{}", refused.1 .0);
+            crate::iceberg_rest::update_as(&app, &ann, "default", "ice", &append).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
             let (d1, dr, db) = engine_parquet(&app, "ice", "d1.parquet", vec![("file_path", 2147483546, texts_of(vec![&e1])), ("pos", 2147483545, longs(vec![0]))]).await;
             let delete = engine_commit(&app, "ice", &[(1, &d1, dr, db, "PARQUET")], "append").await;
             let (status, said) = door_commit(&app, &ann, "ice", &delete).await.expect_err("ann may not delete");
@@ -13275,6 +13317,123 @@ mod tests {
             let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
             door_commit(&app, &ann, "ice", &delete).await.unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An EXISTING entry of a manifest an engine's snapshot adds must be a file of the table's as main has it, field for
+    /// field (L1's review of piece 10, M1): a delete file listed as existing, or a data file listed again as a delete file, is
+    /// refused, whatever the user may do; a manifest merged that carries every file as it is takes INSERT alone; a snapshot
+    /// that lets main's files go without carrying them deletes rows, which INSERT alone doesn't take (403).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engines_existing_entry_is_a_file_of_the_tables_as_main_has_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
+            for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT, INSERT ON ice TO ann"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            let (e1, r1, b1) = engine_parquet(&app, "ice", "e1.parquet", vec![("a", 1, longs(vec![1, 2, 3])), ("b", 2, texts_of(vec!["p", "q", "r"]))]).await;
+            door_commit(&app, &ann, "ice", &engine_commit(&app, "ice", &[(0, &e1, r1, b1, "PARQUET")], "append").await).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let s1 = own_metadata(&app, "ice").await.1["last-sequence-number"].as_i64().unwrap();
+            let (d1, dr, db) = engine_parquet(&app, "ice", "d1.parquet", vec![("file_path", 2147483546, texts_of(vec![&e1])), ("pos", 2147483545, longs(vec![0]))]).await;
+            for (entry, why) in [(manifest_entry(0, 1, &d1, dr, db, "PARQUET", Some(s1)), "a delete file listed as existing"), (manifest_entry(0, 1, &e1, r1, b1, "PARQUET", Some(s1)), "a data file listed again as a delete file"),
+                                 (manifest_entry(0, 0, &e1, r1, b1 + 1, "PARQUET", Some(s1)), "a data file of another size"), (manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1 + 1)), "a data file of another sequence number")] {
+                let asked = engine_commit_of(&app, "ice", vec![entry], true, "append").await;
+                let (status, said) = door_commit(&app, &ann, "ice", &asked).await.expect_err(why);
+                assert_eq!(status, 400, "{why}: {said}");
+                assert!(said.contains("as existing"), "{why}: {said}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
+            // (a manifest merged: e1 carried as it is, e2 added, main's own manifest let go of)
+            let (e2, r2, b2) = engine_parquet(&app, "ice", "e2.parquet", vec![("a", 1, longs(vec![4])), ("b", 2, texts_of(vec!["s"]))]).await;
+            let merged = engine_commit_of(&app, "ice", vec![manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1)), manifest_entry(1, 0, &e2, r2, b2, "PARQUET", None)], false, "append").await;
+            door_commit(&app, &ann, "ice", &merged).await.unwrap_or_else(|e| panic!("a merge carrying every file takes INSERT alone: {e:?}"));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
+            // (a rewrite: main's files let go of, e3 alone listed)
+            let (e3, r3, b3) = engine_parquet(&app, "ice", "e3.parquet", vec![("a", 1, longs(vec![5])), ("b", 2, texts_of(vec!["t"]))]).await;
+            let rewrite = engine_commit_of(&app, "ice", vec![manifest_entry(1, 0, &e3, r3, b3, "PARQUET", None)], false, "overwrite").await;
+            assert_eq!(door_commit(&app, &ann, "ice", &rewrite).await.expect_err("rows go: DELETE").0, 403);
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A schema an engine adds (L1's review of piece 10, M2 and S6): a schema id the table has, a field id given twice, a
+    /// column under a system column's name, and a column added twice are refused (400); one with -1 takes the next id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engines_schema_is_a_new_one_with_each_field_id_once() {
+        use serde_json::json;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
+            let (_, m) = own_metadata(&app, "ice").await;
+            let last = m["last-column-id"].as_i64().unwrap();
+            let fields = crate::read_iceberg::schema_of(&m).unwrap().0["fields"].as_array().unwrap().clone();
+            let with = |id: i64, added: Vec<serde_json::Value>| {
+                let mut all = fields.clone();
+                all.extend(added);
+                json!({"requirements": [], "updates": [{"action": "add-schema", "schema": {"type": "struct", "schema-id": id, "fields": all}}, {"action": "set-current-schema", "schema-id": -1}]})
+            };
+            let col = |id: i64, name: &str| json!({"id": id, "name": name, "required": false, "type": "long"});
+            for (asked, words) in [(with(0, vec![col(last + 1, "c")]), "has a schema 0 already"), (with(-1, vec![col(last + 1, "c"), col(last + 1, "d")]), "given twice"),
+                                   (with(-1, vec![col(last + 1, "_row_id")]), "system columns"), (with(-1, vec![col(last + 1, "c"), col(last + 2, "c")]), "added twice")] {
+                let (status, said) = door_commit(&app, &node, "ice", &asked).await.expect_err(words);
+                assert_eq!(status, 400, "{words}: {said}");
+                assert!(said.contains(words), "{words}: {said}");
+            }
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            door_commit(&app, &node, "ice", &with(-1, vec![col(last + 1, "c")])).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let (_, now) = own_metadata(&app, "ice").await;
+            let ids: Vec<i64> = now["schemas"].as_array().unwrap().iter().filter_map(|s| s["schema-id"].as_i64()).collect();
+            assert_eq!(ids, [0, 1], "a new id: {now}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(c) FROM ice").await.unwrap(), "0");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An engine's commit without a snapshot (L1's review of piece 10, M3, S4, S7, S3): a property change sent again once the
+    /// table moved on is applied again, not answered as done; a commit that changes nothing writes nothing; a property that
+    /// moves where files go, format-version, and the name mapping taken out are refused by name; a snapshot timed more than a
+    /// minute ahead of the catalog's clock is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engines_commit_without_a_snapshot_is_applied_each_time_and_refused_by_name() {
+        use serde_json::json;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
+            let mode = |m: &str| json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {"write.delete.mode": m}}]});
+            for m in ["copy-on-write", "merge-on-read", "copy-on-write"] {
+                door_commit(&app, &node, "ice", &mode(m)).await.unwrap_or_else(|e| panic!("{m}: {e:?}"));
+                assert_eq!(own_metadata(&app, "ice").await.1["properties"]["write.delete.mode"], m, "sent again, applied again");
+            }
+            let (at, _) = own_metadata(&app, "ice").await;
+            for nothing in [json!({"requirements": [], "updates": []}), json!({"requirements": [], "updates": [{"action": "remove-snapshots", "snapshot-ids": []}]})] {
+                door_commit(&app, &node, "ice", &nothing).await.unwrap_or_else(|e| panic!("{nothing}: {e:?}"));
+                assert_eq!(own_metadata(&app, "ice").await.0, at, "nothing written: {nothing}");
+            }
+            for (update, words) in [(json!({"action": "set-properties", "updates": {"write.data.path": "s3://elsewhere/"}}), "in its folder"),
+                                    (json!({"action": "set-properties", "updates": {"format-version": "3"}}), "format version"),
+                                    (json!({"action": "remove-properties", "removals": ["schema.name-mapping.default"]}), "name-mapping")] {
+                let (status, said) = door_commit(&app, &node, "ice", &json!({"requirements": [], "updates": [update]})).await.expect_err(words);
+                assert_eq!(status, 400, "{said}");
+                assert!(said.contains(words), "{words}: {said}");
+            }
+            let (e1, r1, b1) = engine_parquet(&app, "ice", "e1.parquet", vec![("a", 1, longs(vec![1])), ("b", 2, texts_of(vec!["p"]))]).await;
+            let mut ahead = engine_commit(&app, "ice", &[(0, &e1, r1, b1, "PARQUET")], "append").await;
+            ahead["updates"][0]["snapshot"]["timestamp-ms"] = json!(crate::log::now_ms() + 600_000);
+            let (status, said) = door_commit(&app, &node, "ice", &ahead).await.expect_err("ten minutes ahead");
+            assert!(status == 400 && said.contains("a minute off"), "{status}: {said}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

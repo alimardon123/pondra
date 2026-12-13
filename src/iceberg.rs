@@ -2712,6 +2712,10 @@ async fn incoming(lake: &Lake, meta: &TableMeta, files: &[DataFile]) -> Result<(
     Ok((ctx, format!("SELECT {} FROM __incoming", columns.join(", "))))
 }
 
+/// Is `key` a table property Pondra writes itself (`written-by`, and `pondra.*`)? An engine's commit doesn't set it: refused
+/// by name on an own table (`iceberg_own::taken`), passed over on a published one (`iceberg_rest::properties_sql`).
+pub(crate) fn pondras_property(key: &str) -> bool { key == "written-by" || key.starts_with("pondra.") }
+
 /// The lock an engine's change of `table`'s definition through the REST door holds on the leader, the cluster over
 /// (`iceberg_rest::update`, audit 12-13 L8): its requirements are checked against the table as it is once this is held.
 /// Let go however the change ends; its lease ends it if the node goes. A wait past `wait` is 55P03.
