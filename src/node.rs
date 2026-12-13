@@ -13493,7 +13493,9 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let give = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
-            for sql in ["CREATE TABLE t (a INT, b TEXT)", "ALTER TABLE t SET (label = 'kept')", "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')"] {
+            run_sql(&app, &node, "CREATE TABLE t (a INT, b TEXT)").await.unwrap();
+            crate::format::require(&app.lake, crate::format::LISTS, "a table's columns").await.unwrap(); // (a table's meaning needs format 6 first)
+            for sql in ["ALTER TABLE t SET (label = 'kept')", "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')"] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
             app.tier_all(0).await.unwrap();
