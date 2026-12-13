@@ -95,8 +95,8 @@ pub fn schema_of(meta: &Value) -> Result<(Value, Vec<(String, i64, DataType)>)> 
 }
 
 /// Commit a folder's table's next metadata: the file after `at` (put if absent), then its
-/// version hint. False: another writer's is there.
-pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: &crate::rights::Scope) -> Result<bool> {
+/// version hint. None: another writer's is there. Some: the full URL of the file it put (I9d: an own table's pointer moves to it).
+pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: &crate::rights::Scope) -> Result<Option<String>> {
     let name = at.rsplit('/').next().unwrap_or_default();
     let (hinted, number) = match name.strip_prefix('v') {
         Some(rest) => (true, rest.split('.').next().and_then(|n| n.parse::<i64>().ok())),
@@ -106,13 +106,13 @@ pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: 
     let file = if hinted { format!("v{n}.metadata.json") } else { format!("{n:05}-{}.metadata.json", uuid::Uuid::new_v4()) };
     let dir = &at[..at.len() - name.len()];
     if !crate::write_outside::put_new(lake, &format!("{dir}{file}"), serde_json::to_vec_pretty(next)?, scope).await? {
-        return Ok(false);
+        return Ok(None);
     }
     if hinted {
         let (store, path) = crate::ext::store(lake, &format!("{dir}version-hint.text"), scope).await?;
         object_store_df::ObjectStoreExt::put(&store, &path, n.to_string().into_bytes().into()).await.with_context(|| format!("writing {url}'s version hint"))?;
     }
-    Ok(true)
+    Ok(Some(format!("{dir}{file}")))
 }
 
 /// Commit a snapshot through a REST catalog, asserting the one it follows. False: another

@@ -764,7 +764,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     }
     // CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL: each group once, when it's over.
     if let Some(rest) = crate::once::emit_final(sql) {
-        let matched = crate::pattern::under_emit_final(&rest);
+        let matched = crate::views::Matchings::get().and_then(|m| (m.under_emit_final)(&rest));
         let wrong = || match matched {
             Some(_) => Stmt::Invalid("EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name, CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL".into()),
             None => Stmt::Invalid("EMIT FINAL ends a materialized view's query: CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL".into()),
@@ -1288,7 +1288,6 @@ async fn kept_format(c: &ast::CreateTable, d: &crate::rules::create::Declared, f
 async fn kept_refused(c: &ast::CreateTable, d: &crate::rules::create::Declared, format: &str, target: &Lake) -> Result<()> {
     let opt = |k: &str| d.options.get(k).is_some_and(|v| !v.trim().is_empty());
     let why = [
-        (c.query.is_some(), "CREATE TABLE … AS isn't taken on it yet (I9d): CREATE it, then INSERT … SELECT"),
         (c.or_replace, "CREATE OR REPLACE isn't taken on it yet"),
         (crate::txn::open(), "it isn't made in a transaction yet: CREATE it outside BEGIN … COMMIT"),
         (!d.key.is_empty(), "a PRIMARY KEY, and the upserts it keeps, isn't taken on it yet"),
@@ -2371,6 +2370,29 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     })
 }
 
+/// Leader, under the lake's lock: an own table's pointer moved to the metadata its writer wrote (I9d, `adopt::Pointer`), in one
+/// commit with its job's mark (`adopt::file`). `{"moved": p}` when its entry names another file than `from` by now (the writer
+/// commits again on top of `p`), `{"duplicate": true, "at": p}` when the job's move is in already, else `{"committed": true}`.
+pub async fn record_pointer(lake: &Lake, seq: &Sequencer, p: crate::adopt::Pointer) -> Result<Value> {
+    let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
+    let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()) else {
+        return Err(crate::codes::coded("0A000", format!("{}: not a table this lake keeps in Iceberg", p.table)));
+    };
+    if recorded(lake, &p.job).await? {
+        return Ok(j!({"duplicate": true, "at": now})); // (the job's move is in: its snapshot is on the chain `at` heads)
+    }
+    if *now != p.from {
+        return Ok(j!({"moved": now}));
+    }
+    let folder = format!("data/{}/metadata/", meta.folder(&p.table));
+    ensure!(p.to.starts_with(&folder) && p.to.ends_with(".metadata.json") && !crate::lake_files::leaves(&p.to), "{}: {} isn't a metadata file in its folder", p.table, p.to);
+    let commit = crate::adopt::FileCommit { table: p.table.clone(), job: p.job.clone(), pointer: Some((p.from, p.to)), ..Default::default() };
+    Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
+        Some(_) => j!({"committed": true}),
+        None => j!({"duplicate": true, "at": now}),
+    })
+}
+
 /// What `record` says of rows whose columns (`given`, as their node typed them) aren't the table's. 40001, as a move's, when
 /// the table can have changed under them: a column added, dropped or retyped while they were written, so they are written
 /// again (the words say so too, since a node that sent them reads the code from them). But a type this node doesn't read
@@ -2716,6 +2738,35 @@ pub(crate) async fn holds(lake: &Lake, c: u64, cap: std::time::Duration) -> bool
     }
 }
 
+/// An own table's INSERT or TRUNCATE (`own_target`): the table, its format, the INSERT's column list and its query (None: no
+/// rows, a TRUNCATE).
+struct OwnWrite {
+    table: String,
+    format: String,
+    names: Option<Vec<String>>,
+    query: Option<String>,
+}
+
+/// An INSERT into a table this lake keeps in another format (I9d: `CREATE TABLE … USING iceberg`), or its TRUNCATE: a DELETE with
+/// no WHERE, which a one-table TRUNCATE is parsed to (`Stmt::Delete(t, None)`). None for any other statement or table: an UPDATE,
+/// a DELETE with a WHERE and a MERGE of an own table go on to `TableMeta::rules`' refusal.
+async fn own_target(app: &crate::app::App, stmt: &Stmt) -> Result<Option<OwnWrite>> {
+    let (t, names, query) = match stmt {
+        Stmt::Insert(t, q) => (t, None, Some(q)),
+        Stmt::InsertInto(t, names, q) => (t, Some(names), Some(q)),
+        Stmt::Delete(t, None) => (t, None, None),
+        _ => return Ok(None),
+    };
+    let Ok((None, table)) = crate::ddl::resolve(&app.lake, t).await else { return Ok(None) }; // (another lake's table: its own leader's)
+    let mut entry = app.lake.cat.meta(&table_key(&table)).await?;
+    if entry.is_none() {
+        seen_here(app).await; // (a table made through another node: this node's catalog may not hold it yet, R4)
+        entry = app.lake.cat.meta(&table_key(&table)).await?;
+    }
+    let Some(format) = entry.and_then(|m| m.kept_by().map(str::to_string)) else { return Ok(None) };
+    Ok(Some(OwnWrite { table, format, names: names.cloned(), query: query.cloned() }))
+}
+
 /// Is there a table for SQL's INSERT into `table` to write? A file, another engine's table
 /// attached, and a name this lake can't resolve answer yes: their own paths take them (or refuse
 /// them by name).
@@ -2973,6 +3024,28 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         if let Some((table, names, query)) = staging(&stmt) {
             return stage_insert(app, table, names, query, &job, files, &by.scope).await;
         }
+    }
+    // An own table's INSERT or TRUNCATE (I9d): its next snapshot, written from here, its pointer moved by the leader
+    // (`table_formats::Writer::own`). What it doesn't take yet is refused in `TableMeta::kept_elsewhere`'s words.
+    if let Some(o) = own_target(app, &stmt).await? {
+        use crate::rights::Privilege;
+        let filtered = match o.query.is_some() {
+            true => by.scope.rows(&Privilege::Insert, &o.table).is_some(),
+            false => [Privilege::Delete, Privilege::Select].iter().any(|p| by.scope.rows(p, &o.table).is_some()),
+        };
+        let refused = if inbox {
+            Some("a write to it needs the lake's leader, which is alive but doesn't answer from here")
+        } else if crate::returning::asked() {
+            Some("RETURNING isn't taken on it yet")
+        } else if filtered {
+            Some("a grant that filters the rows this user may write isn't checked on it yet")
+        } else {
+            None
+        };
+        if let Some(what) = refused {
+            return Err(TableMeta::kept_elsewhere(&o.table, &o.format, what));
+        }
+        return (crate::table_formats::writer()?.own)(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope).await;
     }
     let stmt = match stmt {
         Stmt::InsertInto(t, names, query) => match crate::ext::outside_target(&app.lake, &t).await? {
@@ -3451,6 +3524,7 @@ pub enum Request {
     Ddl(crate::ddl::Ddl, Option<String>), // (the job it was sent with, if any: `once_mark`; None: sent without one)
     Change(String, String, crate::change::Sent), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't
     Iceberg(Vec<crate::iceberg::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
+    Pointer(crate::adopt::Pointer), // an own table's metadata pointer moved (I9d): checked and committed by the leader
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
 }
 
@@ -3465,6 +3539,7 @@ impl Request {
             Request::Ddl(d, Some(job)) => ("/cluster/ddl/once".into(), serde_json::to_vec(&(job, d))?),
             Request::Change(sql, job, sent) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
+            Request::Pointer(p) => ("/cluster/pointer".into(), serde_json::to_vec(p)?),
             Request::Txn(c) => {
                 let sent = serde_json::to_value(c)?;
                 (if crate::txn::Commit::kept(&sent) { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(&sent)?)
@@ -3481,6 +3556,7 @@ impl Request {
             Request::Ddl(_, Some(_)) => ("ddl-once".into(), self.http()?.1),
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
+            Request::Pointer(_) => ("pointer".into(), self.http()?.1),
             Request::Txn(_) => {
                 let (route, body) = self.http()?;
                 (if route.ends_with("/kept") { "txn-kept" } else { "txn" }.into(), body)
@@ -3493,6 +3569,7 @@ impl Request {
             "files" => Request::Files(serde_json::from_slice(&body)?),
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
+            "pointer" => Request::Pointer(serde_json::from_slice(&body)?),
             "ddl" => Request::Ddl(serde_json::from_slice(&body)?, None),
             "ddl-once" => {
                 let (job, d): (String, crate::ddl::Ddl) = serde_json::from_slice(&body)?;
@@ -3549,6 +3626,10 @@ pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeL
         Request::Iceberg(c) => {
             let _guard = lock.lock().await;
             crate::iceberg::record(lake, seq, c, &[String::new()], "", 60_000).await // (a leader answering through the bucket: --retain-secs' default)
+        }
+        Request::Pointer(p) => {
+            let _guard = lock.lock().await;
+            record_pointer(lake, seq, p).await
         }
     }
 }
@@ -4066,6 +4147,7 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
         Outcome::Retry(r) => r.into_iter().map(|(_, a)| a).collect(),
         Outcome::Refused(why) => bail!(why),
     };
+    ensure!(!acks.iter().any(|a| a.kept), "{}", crate::log::kept("its table"));
     ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
     ensure!(!acks.iter().any(|a| a.gone), "the table isn't there any more (renamed or dropped as this was sent)");
     ensure!(!acks.iter().any(|a| a.moved), crate::log::moved("its table")); // (`log::placed_for`)
