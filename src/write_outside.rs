@@ -505,8 +505,13 @@ fn delta_not_null(metadata: &Value) -> Result<std::collections::HashSet<String>>
 /// Write an object only if nothing is there: false if something is (another writer won).
 pub async fn put_new(lake: &Lake, url: &str, body: Vec<u8>, scope: &crate::rights::Scope) -> Result<bool> {
     if let Some(path) = crate::ext::kept_path(lake, url) {
-        lake.put(&path, body).await?; // (an own table's file, I9d: the lake's own client writes the lake; each a new name)
-        return Ok(true);
+        // (an own table's file, I9d: the lake's own client writes the lake, create-only as `Lake::put` is: a name another writer
+        // took first answers false, as the bucket's below does, and the writer redoes on top of it; L3's #1683 review)
+        return match lake.put(&path, body).await {
+            Ok(()) => Ok(true),
+            Err(e) if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. })) => Ok(false),
+            Err(e) => Err(e.context(format!("writing {url}"))),
+        };
     }
     let (store, path) = crate::ext::store(lake, url, scope).await?;
     let opts = object_store_df::PutOptions { mode: object_store_df::PutMode::Create, ..Default::default() };

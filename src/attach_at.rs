@@ -52,7 +52,7 @@ impl Moment {
             When::Version(n) => ("version", n.to_string()),
             When::Time(us) => ("timestamp", format!("'{}'", time(us))),
         };
-        Spec { table, at: at.into(), expr, within: None, query: None }.name()
+        Spec { table, at: at.into(), expr, within: None, query: None, moment: true }.name()
     }
 }
 

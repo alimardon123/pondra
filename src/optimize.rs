@@ -1889,15 +1889,22 @@ impl PhysicalOptimizerRule for GuardedPushdown {
 /// window function. It cuts a window step's input to each partition's top K and checks only the ranking the filter reads,
 /// so another function of that step (`lead(v) OVER w`, `count(*) OVER w` beside `row_number() OVER w`) was computed over
 /// the cut rows: the K-th row's `lead` came out NULL (L1's review of #1648). A plan with such a step is left as it was.
+/// So is one the rule would give a top 0 (`rn < 1`: K = 0, which its heaps refuse with an internal error), since the plan
+/// as it was answers no rows (the 12-13 audit's M5).
 #[derive(Debug)]
 struct LoneRanking(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
 impl PhysicalOptimizerRule for LoneRanking {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
         use datafusion::physical_plan::windows::BoundedWindowAggExec;
-        match plan.exists(|p| Ok(p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)))? {
+        if plan.exists(|p| Ok(p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)))? {
+            return Ok(plan);
+        }
+        let cut = self.0.optimize(plan.clone(), config)?;
+        match cut.exists(|p| Ok(p.downcast_ref::<PartitionedTopKExec>().is_some_and(|t| t.fetch() == 0)))? {
             true => Ok(plan),
-            false => self.0.optimize(plan, config),
+            false => Ok(cut),
         }
     }
 
@@ -4150,6 +4157,12 @@ mod tests {
         assert!(!plan_text(&ctx, beside).await.contains("PartitionedTopKExec"));
         let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(beside).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
         assert_eq!(rows(&ctx).await, rows(&sorting).await);
+        // (a top 0 keeps its sort, and answers no rows: the rule's heaps refuse a K of 0 with an internal error; every
+        // column of the step is kept, as a filter that drops one holds a projection the rule leaves alone)
+        for none in ["SELECT * FROM (SELECT c, v, row_number() OVER (PARTITION BY c ORDER BY v) AS rn FROM s) WHERE rn < 1", "SELECT * FROM (SELECT c, v, row_number() OVER (PARTITION BY c ORDER BY v) AS rn FROM s) WHERE 1 > rn", "SELECT * FROM (SELECT c, v, rank() OVER (PARTITION BY c ORDER BY v) AS rk FROM s) WHERE rk < 1"] {
+            assert!(!plan_text(&ctx, none).await.contains("PartitionedTopKExec"), "{none}");
+            assert_eq!(ctx.sql(none).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 0, "{none}");
+        }
     }
 
     /// A query's physical plan as `displayable` shows it (inputs indented).
