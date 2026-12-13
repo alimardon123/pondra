@@ -60,6 +60,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     first: Some(crate::iceberg::first),
     given: Some(|lake, name, meta, made| Box::pin(crate::iceberg::given(lake, name, meta, made))),
     upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
+    hint: Some(crate::iceberg::version_hint),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {
@@ -479,6 +480,15 @@ pub(crate) async fn own_manifest(lake: &Lake, path: &str) -> Result<Arc<Vec<Valu
     Ok(e)
 }
 
+/// The metadata file a version hint names: a file name as it is (`.metadata.json`, `.gz`), else a stem (`00001-{uuid}`, as own
+/// tables' hints name theirs), with `.metadata.json` added.
+fn hinted_file(hint: &str) -> String {
+    match hint.ends_with(".metadata.json") || hint.ends_with(".metadata.json.gz") {
+        true => hint.to_string(),
+        false => format!("{hint}.metadata.json"),
+    }
+}
+
 /// The metadata file: the one named, the one `version` names, the one `version-hint.text` names,
 /// or the newest in `metadata/`.
 pub async fn metadata(lake: &Lake, url: &str, version: Option<&str>, scope: &crate::rights::Scope) -> Result<(String, Value)> {
@@ -501,7 +511,7 @@ pub async fn metadata(lake: &Lake, url: &str, version: Option<&str>, scope: &cra
             match hint.trim().parse::<i64>() {
                 Ok(v) => Some(v),
                 Err(_) => {
-                    let at = format!("{url}/metadata/{}", hint.trim());
+                    let at = format!("{url}/metadata/{}", hinted_file(hint.trim()));
                     crate::ext::check_url(lake, &at, scope).await?; // (the hint names a file, which may be anywhere: `..`, or a whole URL in it)
                     return read(at).await;
                 }
@@ -627,5 +637,17 @@ fn in_bounds(delete: &Value, path: &str) -> bool {
     match (text(&delete["lower_bounds"]), text(&delete["upper_bounds"])) {
         (Some(lo), Some(hi)) => lo.as_str() <= path && path <= hi.as_str(),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hinted_file;
+
+    #[test]
+    fn a_hint_holding_a_stem_reads_that_metadata_file() {
+        assert_eq!(hinted_file("00001-6f1c"), "00001-6f1c.metadata.json");
+        assert_eq!(hinted_file("00002-6f1c.metadata.json"), "00002-6f1c.metadata.json");
+        assert_eq!(hinted_file("00002-6f1c.metadata.json.gz"), "00002-6f1c.metadata.json.gz");
     }
 }

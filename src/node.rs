@@ -1003,6 +1003,21 @@ mod tests {
         app.lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.unwrap();
     }
 
+    /// The version hint of own table `name`, once it names the metadata its entry names (`table_formats::hint_own` writes it in a task,
+    /// so it is waited for: 50 × 100 ms). What it says then, or at the end.
+    async fn hint_settles(app: &crate::app::App, name: &str) -> String {
+        let (pointer, _) = own_metadata(app, name).await;
+        let (dir, file) = pointer.rsplit_once('/').unwrap();
+        let (stem, hint) = (file.trim_end_matches(".metadata.json"), format!("{dir}/version-hint.text"));
+        for _ in 0..50 {
+            if app.lake.object(&hint).await.is_ok_and(|b| &b[..] == stem.as_bytes()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        String::from_utf8(app.lake.object(&hint).await.unwrap().to_vec()).unwrap()
+    }
+
     /// A statement's DDL sent again with its job is carried out once (`write::apply_once`): the second answer is a duplicate,
     /// both as a request over HTTP's route and as one through the inbox, and the table is renamed once.
     #[tokio::test]
@@ -12899,6 +12914,7 @@ mod tests {
                 "CREATE TABLE r (a INT NOT NULL) USING iceberg",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (cluster_by = 'a')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
                 "CREATE OR REPLACE TABLE r (a INT) USING iceberg",
@@ -13041,6 +13057,7 @@ mod tests {
                 "CREATE TABLE r (a INT NOT NULL) USING iceberg",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (cluster_by = 'a')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
             ] {
@@ -13403,6 +13420,8 @@ mod tests {
             let dir = p0.rsplit_once('/').unwrap().0.to_string();
             run_sql(&app, &node, "INSERT INTO ice VALUES (1), (2)").await.unwrap();
             app.lake.put(&format!("{dir}/00099-rogue.metadata.json"), serde_json::to_vec(&m0).unwrap()).await.unwrap();
+            hint_settles(&app, "ice").await; // (its own hint, written after the INSERT, then put over)
+            app.lake.delete(&format!("{dir}/version-hint.text")).await;
             app.lake.put(&format!("{dir}/version-hint.text"), "99").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
             run_sql(&app, &node, "INSERT INTO ice VALUES (3)").await.unwrap();
@@ -13631,6 +13650,99 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// An own table's `metadata/version-hint.text` names the metadata file its entry names, after each move (`table_formats::hint_own`):
+    /// a folder read takes it, as DuckDB does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_tables_version_hint_names_the_metadata_its_entry_names() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let hint = hint_settles(&app, "ice").await;
+            let (pointer, _) = own_metadata(&app, "ice").await;
+            assert_eq!(hint, pointer.rsplit('/').next().unwrap().trim_end_matches(".metadata.json"), "{pointer}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A folder read of an own table answers its commits, not a metadata file a lost move left numbered above them: the hint names
+    /// the current one, and `read_iceberg::metadata` reads the hint's file before it picks the highest-numbered one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_read_of_an_own_table_answers_its_commits_not_an_orphan_above_them() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            hint_settles(&app, "ice").await;
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            // (an orphan: an empty table's metadata, numbered above the one the table names)
+            let body = r#"{"format-version":2,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"a","required":false,"type":"int"}]}],"current-snapshot-id":-1,"snapshots":[]}"#;
+            app.lake.put(&format!("{folder}/metadata/00099-orphan.metadata.json"), body).await.unwrap();
+            let read = crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT count(*) FROM iceberg_scan('{}')", app.lake.full(&folder)))).await.unwrap();
+            assert_eq!(read, "1", "the row it committed, not the orphan's empty table");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// `ALTER TABLE … SET USING iceberg` of a table whose folder holds the `version-hint.text` a publish as Iceberg left (a published
+    /// table is refused it: `kept_refusal`): its hint, put over that one, names its own metadata, not the published `v{n}`
+    /// (`ddl::give_out` writes it after its commit).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_given_out_to_iceberg_hints_its_own_metadata_not_its_published_version() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().expect("its entry");
+            let published = format!("data/{}/metadata/version-hint.text", m.folder("t"));
+            app.lake.put(&published, "1").await.unwrap(); // (as a publish's v1 left it)
+            run_sql(&app, &node, "ALTER TABLE t SET USING iceberg").await.unwrap();
+            let hint = hint_settles(&app, "t").await;
+            let (pointer, _) = own_metadata(&app, "t").await;
+            let stem = pointer.rsplit('/').next().unwrap().trim_end_matches(".metadata.json");
+            assert_eq!(hint, stem, "{pointer}");
+            assert_eq!(&app.lake.object(&published).await.unwrap()[..], stem.as_bytes(), "the published version's hint is the one put over: {pointer}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A DROP … PURGE of an own table leaves no version hint in its folder: a hint written after the drop's sweep is deleted by
+    /// `table_formats::put_hint`'s re-read, which finds the entry gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_tables_version_hint_goes_with_it_when_purged() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            hint_settles(&app, "ice").await;
+            run_sql(&app, &node, "DROP TABLE ice PURGE").await.unwrap();
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            for _ in 0..50 {
+                if !under(&app, &folder).await.iter().any(|f| f.ends_with("version-hint.text")) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let left = under(&app, &folder).await;
+            assert!(!left.iter().any(|f| f.ends_with("version-hint.text")), "{left:?}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
     }
 
     /// PURGE of an own table isn't undropped, and its folder goes at the next round (`set_aside` keeps it for none).
@@ -14542,6 +14654,7 @@ mod tests {
                 ("CREATE TABLE r (a INT DEFAULT 1)", "DEFAULT"),
                 ("CREATE TABLE r (id BIGINT GENERATED ALWAYS AS IDENTITY)", "identity"),
                 ("CREATE TABLE r (a INT NOT NULL)", "NOT NULL"),
+                ("CREATE TABLE r (a INT) WITH (cluster_by = 'a')", "CLUSTER BY"),
                 ("CREATE TABLE r (a INT) WITH (publish = 'delta')", "publish"),
             ] {
                 run_sql(&app, &node, made).await.unwrap_or_else(|e| panic!("{made}: {e:#}"));
