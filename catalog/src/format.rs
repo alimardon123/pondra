@@ -15,6 +15,7 @@
 //! nothing that needs the new format is written until the last older node has gone; asked for
 //! before that, it is refused by name.
 use crate::members::Members;
+use crate::needs::Need;
 use crate::store::{Catalog, Lake};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -232,7 +233,7 @@ pub fn known() -> u32 {
 /// This build's release (`node_state::BUILD`).
 pub const VERSION: &str = crate::node_state::BUILD;
 /// The catalog key that holds it.
-const KEY: &str = "format";
+pub const KEY: &str = "format";
 
 /// The format's record in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: KEY, owner: "format", holds: "the lake's format: what a node must read to open it" }];
@@ -292,7 +293,7 @@ pub fn made(lake: &Lake) -> bool { lake.format.made }
 
 impl Held {
     /// The oldest format a node streaming the lake's commits knows (`Streamed`), if one streams them now.
-    fn streamed(&self) -> Option<u32> { self.streams.lock().unwrap().keys().next().copied() }
+    pub fn streamed(&self) -> Option<u32> { self.streams.lock().unwrap().keys().next().copied() }
 }
 
 /// Refuse a lake newer than this build; what this process holds of its format otherwise, made here or not.
@@ -305,7 +306,7 @@ pub async fn check(cat: &Catalog, url: &str, writer: bool) -> Result<Held> {
 
 /// Commit the lake's format, one at a time and never back: a lake this process made gets the mark
 /// (`raise`) while its keys may already have moved it on (`require`).
-async fn set(lake: &Lake, to: u32) -> Result<()> {
+pub async fn set(lake: &Lake, to: u32) -> Result<()> {
     let _one = lake.format.one.lock().await;
     if of(&lake.cat).await?.format >= to {
         return Ok(());
@@ -397,6 +398,33 @@ async fn look(lake: &Lake, n: u32, wait: Duration) -> Result<Look> {
 /// A heartbeat's answer: each live member's release, as JSON (`Cluster::releases`), which a follower spreads its queries by
 /// (`Members::alike`). A header, so a follower of an older release reads the answer's body as it always did.
 pub const RELEASES_HEADER: &str = "x-pondra-releases";
+
+/// A beat says what its member offers that its members may lack (`needs::reported`): its words, joined by `,` (`offers_header`).
+pub const OFFERS_HEADER: &str = "x-pondra-offers";
+
+/// A heartbeat's answer: each live member's offers, as JSON of their words (`Cluster::offers`), which a follower reads
+/// beside its releases (`offers_of`). A header, as `RELEASES_HEADER` is.
+pub const OFFERS_OF_HEADER: &str = "x-pondra-offers-of";
+
+/// A member's reported facts as a beat's header value (`OFFERS_HEADER`).
+pub fn offers_header(reported: &[Need]) -> String { reported.iter().map(|n| n.word()).collect::<Vec<_>>().join(",") }
+
+/// The facts a beat says (`OFFERS_HEADER`); a word this build doesn't know is skipped. None or empty: none.
+pub fn offers_said(headers: &http::HeaderMap) -> Vec<Need> {
+    headers.get(OFFERS_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().split(',').filter_map(Need::named).collect()
+}
+
+/// Each live member's offers as JSON of their words (`OFFERS_OF_HEADER`, and `/stats`' `offers`).
+pub fn offers_json(offers: &std::collections::BTreeMap<String, Vec<Need>>) -> serde_json::Value {
+    let words = |o: &Vec<Need>| serde_json::Value::from(o.iter().map(|n| n.word()).collect::<Vec<_>>());
+    serde_json::Value::Object(offers.iter().map(|(a, o)| (a.clone(), words(o))).collect::<serde_json::Map<String, serde_json::Value>>())
+}
+
+/// The offers a leader's answer says (`OFFERS_OF_HEADER`): None where it says none (an older leader).
+pub fn offers_of(headers: &http::HeaderMap) -> Option<std::collections::BTreeMap<String, Vec<Need>>> {
+    let words: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_slice(headers.get(OFFERS_OF_HEADER)?.as_bytes()).ok()?;
+    Some(words.into_iter().map(|(a, w)| (a, w.iter().filter_map(|w| Need::named(w)).collect())).collect())
+}
 
 /// The newest format a node knows, from what it said (`headers`; a node that says nothing is from
 /// before formats: 0).
@@ -530,13 +558,12 @@ pub fn watch(lake: Arc<Lake>) {
 }
 
 /// As if a node of this lake's cluster knew only format `n` (a test's node of a release before: `require` refuses past it).
-#[cfg(test)]
-pub(crate) fn as_if_a_node_knew(lake: &Lake, n: u32) { lake.format.ready.store(n + 2, std::sync::atomic::Ordering::Relaxed) }
+#[cfg(any(test, feature = "testing"))]
+pub fn as_if_a_node_knew(lake: &Lake, n: u32) { lake.format.ready.store(n + 2, std::sync::atomic::Ordering::Relaxed) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{json, table_key, TableMeta};
 
     /// A form alone raises a lake in memory, and one it made in a folder; never a folder's made before, nor a bucket's
     /// (`alone`).
@@ -549,103 +576,4 @@ mod tests {
         }
     }
 
-    /// What this process holds of a lake's format is the lake's own (invariant 301): a lake made here says so, and a
-    /// folder's lake made before, opened beside it, doesn't, so a form alone moves the first on and leaves the second as a
-    /// release before left it (11-07 audit L2). Under one static for the process, the second was taken for one made here.
-    #[tokio::test]
-    async fn a_lake_made_here_says_so_and_one_made_before_beside_it_doesnt() -> Result<()> {
-        let dir = |n: &str| std::env::temp_dir().join(format!("pondra-made-{n}-{}", uuid::Uuid::new_v4()));
-        let (before, here) = (dir("before"), dir("here"));
-        let (b, h) = (before.to_str().expect("a path"), here.to_str().expect("a path"));
-        let old = Lake::open(b, true, false, crate::node_state::NodeState::unhosted()).await?;
-        old.cat.commit(vec![(KEY.into(), serde_json::to_vec(&Stamp { format: 5, by: "0.80.0".into() })?)], &[]).await?; // (as 0.80 left it)
-        old.cat.close().await?;
-        drop(old);
-        let new = Lake::open(h, true, false, crate::node_state::NodeState::unhosted()).await?;
-        let old = Lake::open(b, true, false, crate::node_state::NodeState::unhosted()).await?;
-        assert!(made(&new) && !made(&old));
-        // (a fixed-size list's size: kept in the lake made here before its format is committed, not in the other)
-        assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
-        alone(&new).await?;
-        alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (TOLD, 5), "the lake made here moves on, the other stays");
-        for (lake, d) in [(new, here), (old, before)] {
-            lake.cat.close().await?;
-            let _ = std::fs::remove_dir_all(d);
-        }
-        Ok(())
-    }
-
-    /// A lake's commit streams count for its own format alone (invariant 301): a node of format 5 streaming one lake holds
-    /// back that lake's raise (`raise`), not a lake beside it, and it counts no more once its stream ends. Under one static
-    /// for the node, a follower of either lake held back both.
-    #[tokio::test]
-    async fn a_lakes_commit_streams_are_its_own() -> Result<()> {
-        let dir = |n: &str| std::env::temp_dir().join(format!("pondra-streams-{n}-{}", uuid::Uuid::new_v4()));
-        let (one, two) = (dir("one"), dir("two"));
-        let a = Lake::open(one.to_str().expect("a path"), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let b = Lake::open(two.to_str().expect("a path"), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let (old, newer) = (Streamed::to(&a, 5), Streamed::to(&a, 7));
-        assert_eq!((a.format.streamed(), b.format.streamed()), (Some(5), None), "a's streams are a's alone");
-        drop(old);
-        assert_eq!(a.format.streamed(), Some(7), "an ended stream counts no more");
-        drop(newer);
-        assert_eq!(a.format.streamed(), None);
-        for (lake, d) in [(a, one), (b, two)] {
-            lake.cat.close().await?;
-            let _ = std::fs::remove_dir_all(d);
-        }
-        Ok(())
-    }
-
-    /// Format 6 is one small commit: a format-5 lake's entries stay in their shape and answer as before, and each becomes
-    /// its list at its next write (`Catalog::write`), as does an entry made in format 5's shape after it.
-    #[tokio::test]
-    async fn format_6_turns_each_entry_into_its_list_at_its_next_write() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("pondra-lists-{}", uuid::Uuid::new_v4()));
-        let lake = Lake::open(dir.to_str().expect("a path"), true, false, crate::node_state::NodeState::unhosted()).await?;
-        lake.cat.commit(vec![(KEY.into(), serde_json::to_vec(&Stamp { format: 5, by: "0.80.0".into() })?)], &[]).await?;
-        let entry = |i: usize| {
-            let mut t = TableMeta::with_columns((0..8).map(|c| (format!("c{c}"), if c % 2 == 0 { "Int64" } else { "Utf8" }.to_string())).collect());
-            t.rename_column("c1", "renamed");
-            t.drop_column("c2");
-            t.set_not_null("c0", true);
-            t.set_default("c3", Some(format!("'{i}'")));
-            t.set_order(vec!["c7".into()]);
-            t
-        };
-        // (one entry read as its list, from another lake: below format 6 it is written as format 5's fields too)
-        let mut puts: Vec<_> = (0..300).map(|i| (table_key(&format!("t{i}")), json(&entry(i)))).collect();
-        puts[299].1 = json(&entry(299).as_list());
-        lake.cat.commit(puts, &[]).await?;
-        let shapes = |raw: &std::collections::BTreeMap<String, bytes::Bytes>| raw.values().filter(|v| v.starts_with(br#"{"list":"#)).count();
-        let at5 = lake.cat.scan_raw("t/", "t0").await?;
-        assert!(at5.len() == 300 && at5.values().all(|v| v.starts_with(br#"{"columns":"#)), "below format 6, each as 0.80 wrote it");
-        let mut t3: TableMeta = serde_json::from_slice(&at5[&table_key("t3")])?;
-        t3.set_default("c5", Some("'y'".into())); // (a write of an entry read in format 5's shape, below format 6)
-        lake.cat.commit(vec![(table_key("t3"), json(&t3))], &[]).await?;
-        assert!(lake.cat.get_raw(&table_key("t3")).await?.is_some_and(|v| v.starts_with(br#"{"columns":"#)), "and written in it again");
-        set(&lake, LISTS).await?;
-        assert_eq!(of(&lake.cat).await?.format, LISTS);
-        let raised = lake.cat.scan_raw("t/", "t0").await?;
-        assert_eq!(shapes(&raised), 0, "the raise sets the format alone");
-        let again = |k: &str| -> Result<TableMeta> { Ok(serde_json::from_slice(&raised[k])?) };
-        let mut t7 = again(&table_key("t7"))?;
-        t7.set_not_null("c4", true); // (a write of an entry read in format 5's shape, after the raise)
-        lake.cat.commit(vec![(table_key("t7"), json(&t7)), (table_key("made"), json(&entry(0)))], &[]).await?;
-        let after = lake.cat.scan_raw("t/", "t0").await?;
-        assert_eq!(shapes(&after), 2, "the entry written, and the one made: each its list");
-        assert!(after[&table_key("t7")].starts_with(br#"{"list":"#) && after[&table_key("made")].starts_with(br#"{"list":"#));
-        for (k, v) in &after {
-            let (t, was): (TableMeta, TableMeta) = match k.as_str() {
-                "t/t7" => (serde_json::from_slice(v)?, t7.clone()),
-                "t/t3" => (serde_json::from_slice(v)?, t3.clone()),
-                _ => (serde_json::from_slice(v)?, entry(k[3..].parse().unwrap_or(0))),
-            };
-            assert_eq!((t.sql_columns(), t.column_list(), t.logical().list()), (was.sql_columns(), was.column_list(), was.logical().list()), "{k}: as before");
-        }
-        lake.cat.close().await?;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
 }

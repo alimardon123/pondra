@@ -1010,7 +1010,9 @@ A parameter is `$name` in a procedure's body, and `name` or `$name` in a functio
 rights: it needs an admin token, and Python needs a node started with `--python`. What the block prints
 comes back as notices, and its last expression, if it is a frame, table, list of dicts or value, comes
 back as rows (see [Functions and procedures](/pondra/guides/functions-and-procedures/#run-code-once-do)).
-Python functions and procedures need a node started with `--python`. An error a Python routine raises comes back with its words and
+Python functions and procedures need a node started with `--python`. A function's entry may say what it needs (Python today; a GPU
+next, after 1.0): a statement spreads only over the members that offer it, and where this member or every member lacks it, it is
+refused by name. An error a Python routine raises comes back with its words and
 the line it was raised at, SQLSTATE `38000` (`42601` for code that doesn't parse, found when the routine is made).
 Functions, procedures and tasks are kept in the lake, so every node and client has
 them. Every call of a procedure, and every file run, is a row of `pondra.runs`

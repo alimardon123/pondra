@@ -111,6 +111,7 @@ branch engine
 backup engine
 memory engine  # (a lake in memory moving out: ALTER DATABASE … SET LOCATION's copy and settle; the host only stops and starts the node)
 casts engine
+column_sql engine
 change engine
 chosen engine
 change_feed engine
@@ -290,6 +291,7 @@ console extensions:console door
 delta extensions:delta
 read_delta extensions:delta
 iceberg extensions:iceberg
+iceberg_own extensions:iceberg
 iceberg_rest extensions:iceberg door
 iceberg_sign extensions:iceberg
 read_iceberg extensions:iceberg

@@ -1175,12 +1175,20 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     }.await;
     // (its way: from a walk of its plan and what it reads of its source, kept from each change, by key or run whole, and
     // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
-    let seen = crate::rules_of_change::Source {
+    let mut seen = crate::rules_of_change::Source {
         name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
         joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
         ticks: moves.words(lag_secs).is_some(),
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
+    // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until
+    // then it runs whole at each tick, as it did before #1651, and CREATE says so; 12-13 audit L11)
+    let waits = seen.ticks && crate::rerun::over_joins(&plan) && crate::rules_of_change::fits_by_key(&plan, &seen)
+        && !crate::format::reached(lake, crate::format::JOINED_KEYS).await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    seen.ticks &= !waits;
+    if let Some(words) = moves.words(lag_secs).filter(|_| waits) {
+        crate::routines::heard(crate::answer::Notice::notice(format!("{name} reads more than one table: it is worked out by key at each tick ({words}) once every node runs a release that knows the lake's format {}; until then its whole query runs again at each tick. Make it again then to work it out by key", crate::format::JOINED_KEYS)));
+    }
     let way = crate::rules_of_change::way(&plan, &seen);
     let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
     // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
@@ -1217,7 +1225,9 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             false => {
                 // (12-11 audit L4: no key to work out by, so each tick reruns the whole query and compares its rows: said at
                 // CREATE, not only in EXPLAIN and pondra.flows)
-                crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                if !waits {
+                    crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                }
                 (Rule::Whole, format!("{words}: the whole query is run again at each tick"))
             }
         };
@@ -3232,7 +3242,7 @@ impl Streamed {
         // (a row view of the tables it joins carries its source rows' ids, as `written` writes them: M18c)
         let spread_files = match by_source(&v, &meta) {
             true => None,
-            false => spread(app, &name, &v, upto, &node).await,
+            false => spread(app, &name, &v, upto, &node).await?,
         };
         let (files, failed, rejected) = match spread_files {
             Some(files) => (files, vec![], vec![]), // (no expectations: `spread` takes only a view without them)
@@ -3328,25 +3338,31 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
 /// `upto`), where that writes what `written` would here: a view without row ids or expectations, whose query reads its
 /// source as of `upto` (`spread_text`). None: it is written here (one node, a plan that doesn't split or wouldn't pay,
 /// a text that can't be rewritten, or a spread that failed, which is logged: what it wrote is no commit's, the sweep's).
-async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Option<Vec<crate::store::DataFile>> {
+async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Result<Option<Vec<crate::store::DataFile>>> {
     if v.ids || !v.expect.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let text = crate::sys::planned(&spread_text(&v.sql, &v.source, upto)?).ok()?.into_owned(); // (it names `_version`: read with the system columns)
-    let over = crate::spmd::Over::of(&*app.members);
+    let Some(sql) = spread_text(&v.sql, &v.source, upto) else { return Ok(None) };
+    let text = match crate::sys::planned(&sql) {
+        Ok(text) => text.into_owned(), // (it names `_version`: read with the system columns)
+        Err(_) => return Ok(None),
+    };
+    // (refused by name, before any work, where a function it calls needs a fact this member lacks: the view's run fails, as its
+    // statement would)
+    let over = crate::spmd::Over::of(&*app.members, &app.lake, &text, None).await?;
     // (not `write::settled`'s: a view's table has no links, so no self-reference to check over the nodes' rows)
     let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, None, Some(upto), node);
     // (spread where it pays, as an INSERT … SELECT is; a test's however small: `harness.py fills`' `fill_spread`)
     let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
     let out = if forced { crate::spmd::SPREAD.scope(true, insert).await } else { insert.await };
-    match out {
+    Ok(match out {
         Ok(Some(w)) => Some(w.files), // (a view's table has no checks of its own: its expectations are the view's, and `spread` takes none)
         Ok(None) => None,
         Err(e) => {
             eprintln!("filling {name} across the nodes failed, filling it from here: {e:#}");
             None
         }
-    }
+    })
 }
 
 /// A view's query (`sql`) as a text every node runs (`spread`): each reference to its source read as

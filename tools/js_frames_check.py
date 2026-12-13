@@ -115,6 +115,7 @@ PIPELINES = [
     ("when / then / otherwise", lambda c, o, u, q: o.select("id", when(col("qty") > 6).then(lit("big")).when(col("qty") > 2).then(lit("mid")).otherwise(lit("small")).alias("size")), False),
     ("is_in, is_between, is_null, fill_null", lambda c, o, u, q: o.select("id", col("item").is_in(["tea", "bun"]).alias("a"), col("price").is_between(5, 10).alias("b"),
         col("qty").is_null().alias("c"), col("qty").fill_null(-1).alias("d")), False),
+    ("is_in a frame: IN (its query)", lambda c, o, u, q: o.filter(col("user").is_in(u.filter(col("tier") == "gold").select("user"))).select("id", "user"), False),
     ("fill_null over the frame, drop_nulls", lambda c, o, u, q: o.fill_null(0).drop_nulls("region"), False),
     ("str: case, contains, starts_with, len, slice, replace_all", lambda c, o, u, q: o.select("id", col("item").str.to_uppercase().alias("up"), col("item").str.contains("ea").alias("ea"),
         col("item").str.starts_with("co").alias("co"), col("item").str.len_chars().alias("n"), col("item").str.slice(1, 2).alias("s"),
@@ -283,6 +284,8 @@ def misc_check(report, tmp):
         ("keepUnknown", "Error: unique({ keep: 'x' }): any, first, last or none"),
         ("maintainOrder", f"Error: unique({{ maintainOrder: true }}): {unsorted} (sort it first)"),
         ("groupMaintainOrder", "Error: groupBy({ maintainOrder: true }): groups come in no particular order here; sort the result by its keys (.sort(...))"),
+        ("isInParams", "Error: isIn takes a frame without parameters: its SQL goes inside an expression, which carries none"),
+        ("isInPending", "Error: isIn takes a frame whose SQL is known now, and this one's waits on the node (a step that reads its columns): await frame.sql() first and write the IN with sqlExpr"),
     ]:
         report.check(refused.get(key) == text, f"refused by name, saying why: {text[len('Error: '):]}" if refused.get(key) == text
                      else f"{key}: {refused.get(key)!r}, not {text!r}")

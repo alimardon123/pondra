@@ -63,7 +63,7 @@ impl crate::ledger::Holds for Spilled {
 }
 
 /// The program's end (`memory::leave`): every lake held in this process's memory goes, and its spill folder with it.
-pub(crate) fn forget_all() {
+pub fn forget_all() {
     let lakes = std::mem::take(&mut *MEMORY.lock().unwrap_or_else(PoisonError::into_inner));
     drop(lakes); // (after the lock is let go: a lake's folder goes with its last store)
 }
@@ -106,7 +106,7 @@ pub fn place(lake: &str) -> String {
 }
 
 /// The store of the lake held in memory at `url`, if one is (a move's source: `memory::settle`); none is made.
-pub(crate) fn held(url: &str) -> Option<Store> { MEMORY.lock().unwrap_or_else(PoisonError::into_inner).get(url.trim_end_matches('/')).cloned() }
+pub fn held(url: &str) -> Option<Store> { MEMORY.lock().unwrap_or_else(PoisonError::into_inner).get(url.trim_end_matches('/')).cloned() }
 
 /// Let a lake in memory go (the library's close, once its node has stopped): its memory with it.
 pub fn forget_memory(url: &str) { MEMORY.lock().unwrap_or_else(PoisonError::into_inner).remove(url.trim_end_matches('/')); }
@@ -464,7 +464,7 @@ impl Disk {
 
 /// What one blocking read of a spilled file takes; and what a move copies at a time, so a spilled file
 /// never comes into memory whole (it was spilled because memory was short).
-pub(crate) const PIECE: u64 = 8 << 20;
+pub const PIECE: u64 = 8 << 20;
 
 /// `range` of a spilled file, as a stream of pieces of at most `PIECE`, each read in one blocking call.
 /// The file stays open while it is read, as a file's own stream keeps it: deleted meanwhile, it still reads.
@@ -636,7 +636,7 @@ impl ObjectStore for Held {
 /// The mark a move writes at its target first and takes away last, so a place it didn't finish is never taken
 /// for a lake: a copy of one with no mark would open as a lake that is missing things. A lake's own objects are
 /// under `catalog/`, `data/`, `log/`, `files/` and the like, so this name is never one of them.
-pub(crate) const MOVING: &str = "_moving";
+pub const MOVING: &str = "_moving";
 
 /// Refuses a place a move didn't finish (its `MOVING` mark is there), by name: a move to it, or a node opening
 /// it (`store.rs`'s `Lake::open` runs this beside the catalog's own opening, so a bucket pays no extra trip).

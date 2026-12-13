@@ -119,7 +119,7 @@ fn field(text: &str) -> Result<Field> {
     Ok(Field { transform, column: unquote(args[args.len() - 1]) })
 }
 
-fn text_of(f: &Field) -> String {
+pub fn text_of(f: &Field) -> String {
     match f.transform {
         Transform::Identity => f.column.clone(),
         Transform::Time(u) => format!("{u}({})", f.column),
@@ -342,21 +342,6 @@ mod tests {
         assert_eq!(n(Arc::new(Decimal128Array::from(vec![1420]).with_precision_and_scale(9, 2).unwrap())), vec![(-500754589i32 & i32::MAX) % 16]);
     }
 
-    #[test]
-    fn reads_every_form() {
-        let s = Spec::parse("day(ts), bucket(16, id), truncate(3, \"Name\"), region").unwrap();
-        assert_eq!(s.fields.iter().map(text_of).collect::<Vec<_>>(), ["day(ts)", "bucket(16, id)", "truncate(3, Name)", "region"]);
-        assert_eq!(s.columns(), ["ts", "id", "Name", "region"]);
-        let cols = |t: &str| vec![("ts".to_string(), "Timestamp(Microsecond, None)".to_string()), ("id".to_string(), "Int64".to_string()), ("Name".to_string(), t.to_string()), ("region".to_string(), "Utf8".to_string())];
-        s.check(&cols("Utf8")).unwrap();
-        assert!(s.check(&cols("Float64")).is_err(), "truncate of a float");
-        assert!(Spec::parse("bucket(0, id)").is_err() && Spec::parse("bucket(id)").is_err() && Spec::parse("week(ts)").is_err() && Spec::parse("day(ts").is_err());
-        assert!(Spec::parse("id, id").unwrap().check(&cols("Utf8")).is_err(), "a field twice");
-        assert!(Spec::parse("day(id)").unwrap().check(&cols("Utf8")).is_err(), "day of a number");
-        let file = crate::column_types::stored("file").map(|t| crate::answer::type_name(&t)).expect("FILE's struct");
-        assert!(Spec::parse("Name").unwrap().check(&cols(&file)).is_err(), "a FILE's struct names no part");
-    }
-
     /// A one-field spec's part is its value as lakes written before name it; several are escaped and joined.
     #[tokio::test]
     async fn splits_by_every_field() {
@@ -373,15 +358,4 @@ mod tests {
         assert!(p.iter().all(|(b, _)| b == "null" || b.parse::<i32>().is_ok_and(|b| (0..4).contains(&b))));
     }
 
-    /// An INET column's part is its address as the type shows it, never its bytes cast to text (which Arrow refuses).
-    #[tokio::test]
-    async fn an_inet_column_splits_by_its_address() {
-        use datafusion::arrow::datatypes::{Field as F, Schema};
-        let field = crate::column_types::mark(F::new("ip", DataType::FixedSizeBinary(crate::column_types::inet::WIDTH as i32), true), &crate::column_types::INET);
-        let text: ArrayRef = Arc::new(StringArray::from(vec![Some("10.0.0.1"), Some("2001:db8::1"), None, Some("10.0.0.1")]));
-        let ip = crate::column_types::parsed(&text, &field).expect("a type with parse").unwrap();
-        let b = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![ip]).unwrap();
-        let parts = split("ip", vec![b]).await.unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>();
-        assert_eq!(parts, [("10.0.0.1".into(), 2), ("2001:db8::1".into(), 1), ("null".into(), 1)]);
-    }
 }

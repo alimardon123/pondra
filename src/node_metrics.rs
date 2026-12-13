@@ -134,9 +134,9 @@ static CORE: &[Metric] = &[
         by("side", [("sent", get(&m.view_runs_sent)), ("taken", get(&m.view_runs_taken))])
     }),
     counter("ranged_queries_total", 1, "queries run across the cluster from here with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
-    counter("spread_fewer_total", 2, "statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead", |l| {
+    counter("spread_fewer_total", 3, "statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `needs`, members lacking a fact the statement's functions need left out (a Python function, on a member without Python); `planned`, a shuffle whose members planned it apart, run here instead", |l| {
         let m = &l.node.metrics;
-        by("reason", [("release", get(&m.fewer_release)), ("planned", get(&m.fewer_planned))])
+        by("reason", [("release", get(&m.fewer_release)), ("needs", get(&m.fewer_needs)), ("planned", get(&m.fewer_planned))])
     }),
     counter("files_scanned_total", 1, "Parquet files queries read", |l| one(get(&l.node.metrics.files_scanned))),
     counter("catalog_records_total", 2, "catalog records this node read and wrote", |l| {
@@ -161,6 +161,12 @@ static CORE: &[Metric] = &[
     }),
     counter("background_failures_total", crate::metrics::JOBS.len() as u16, "background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep) that failed; a rising count is a stall to look at", |l| {
         by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
+    }),
+    counter("background_runs_total", crate::metrics::JOBS.len() as u16, "background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep), failed or not", |l| {
+        by("job", l.node.metrics.runs().into_iter().map(|(k, n, _)| (k, n as f64)))
+    }),
+    counter("background_run_seconds_total", crate::metrics::JOBS.len() as u16, "the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep), failed or not", |l| {
+        by("job", l.node.metrics.runs().into_iter().map(|(k, _, s)| (k, s)))
     }),
     counter("shuffle_spilled_bytes_total", 1, "shuffle rows written to this node's disk", |l| one(get(&l.node.metrics.spilled))),
     counter("shuffle_kept_written_bytes_total", 1, "of them, a shuffle's kept buckets' rows written to disk because the node needed the memory back (they are read from there if a step runs again)", |l| one(get(&l.node.metrics.kept_written))),

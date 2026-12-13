@@ -888,7 +888,7 @@ pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Valu
 /// Whether each placeholder of `sql` (`$1`, `$name`) stands where its value bound typed answers as it does bound into the
 /// text: an operand of a comparison, a BETWEEN, an IN list or a LIKE with no ESCAPE (the front reads that one's pattern,
 /// `friendly::like_escape`), in parentheses or not. Never one in a select list (text binding names its column as written,
-/// `named_as_written`, and the planner types its comparisons: `column_types::sql::Compared`), a GROUP BY or an ORDER BY
+/// `named_as_written`, and the planner types its comparisons: `column_sql::Compared`), a GROUP BY or an ORDER BY
 /// (matched to the select list as written). False with none, or for a text that doesn't parse.
 pub fn binds_typed(sql: &str) -> bool {
     let Ok(stmts) = crate::parsed::pondra(sql) else { return false };
@@ -1366,8 +1366,9 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>, 
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
         let rows = Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
+        let wrote = rows.num_rows() as u64; // (its tag's count, whatever `MAX_ROWS` sends: `pg::counted`)
         let (rows, _) = crate::app::cut(vec![rows], who.scope.max_rows().filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
-        return Ok(Answer::rows(rows).kinded(kind, None));
+        return Ok(Answer::rows(rows).kinded(kind, Some(wrote)));
     }
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
