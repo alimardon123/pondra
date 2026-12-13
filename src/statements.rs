@@ -531,7 +531,7 @@ mod tests {
         assert!(pipelines["example"].is_null(), "{pipelines}");
         assert_eq!(row("PRAGMA")["refused"], "PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders");
         assert_eq!(row("PRAGMA")["example"], "PRAGMA table_info('orders')");
-        assert_eq!(row("CREATE SEQUENCE")["example"], "CREATE SEQUENCE s_{n} START 5 INCREMENT 2;\nSELECT nextval('s_{n}');\nSELECT nextval('s_{n}') AS v", "a taken entry's script, its statements joined");
+        assert_eq!(row("CREATE SEQUENCE")["example"], "CREATE SEQUENCE s_{n} START 5 INCREMENT 2;\nCREATE TABLE t_{n} (v BIGINT);\nINSERT INTO t_{n} SELECT nextval('s_{n}');\nINSERT INTO t_{n} SELECT nextval('s_{n}');\nSELECT max(v) AS v FROM t_{n}", "a taken entry's script, its statements joined");
         assert!(row("CREATE TABLE … CLONE")["example"].as_str().is_some_and(|e| e.contains("CLONE src_{n}")), "{}", row("CREATE TABLE … CLONE"));
         assert!(row("PREPARE … FROM")["refused"].as_str().is_some_and(|w| w.starts_with("PREPARE … FROM is MySQL's")));
         let mut words: Vec<&str> = rows.iter().filter_map(|r| r["statement"].as_str()).collect();
@@ -605,7 +605,7 @@ mod tests {
     /// no test every door runs (`doors_generated` runs each example), so the count of those without may only fall.
     #[test]
     fn entries_without_an_example_only_fall() {
-        const WITHOUT_EXAMPLE: usize = 104;
+        const WITHOUT_EXAMPLE: usize = 22;
         let without: Vec<String> = crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()).filter(|s| s.example.is_empty()).map(|s| s.words.join(" ")).collect();
         assert!(without.len() <= WITHOUT_EXAMPLE, "a new statement needs an example (`.example(&[…])`), and a piece that adds examples lowers WITHOUT_EXAMPLE: {} taken entries have none, {}", without.len(), without.join(", "));
     }
