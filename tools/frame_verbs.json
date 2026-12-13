@@ -23,7 +23,7 @@
   {"of": "expr", "py": "is_null", "sql": "({x} IS NULL)"},
   {"of": "expr", "py": "is_not_null", "sql": "({x} IS NOT NULL)"},
   {"of": "expr", "py": "is_nan", "sql": "isnan({x})"},
-  {"of": "expr", "py": "is_in", "hand": "a list of values as IN (...), or no values as false; a frame as IN (its query) (JavaScript: a frame whose SQL is known now, without parameters, else refused by name)"},
+  {"of": "expr", "py": "is_in", "hand": "a list of values as IN (...), or no values as false; a frame as IN (its query), one without parameters, else refused by name (JavaScript: and whose SQL is known now)"},
   {"of": "expr", "py": "is_between", "hand": "closed on either or both sides (branches on the closed argument)"},
   {"of": "expr", "py": "fill_null", "args": ["value"], "sql": "coalesce({x}, {value})"},
   {"of": "expr", "py": "fill_nan", "args": ["value"], "sql": "CASE WHEN isnan({x}) THEN {value} ELSE {x} END"},

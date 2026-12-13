@@ -436,6 +436,9 @@ def keeps(con):
         "group_by(maintain_order=True): refused by name": refused(lambda: o.group_by("user", maintain_order=True))
             == "group_by(maintain_order=True): groups come in no particular order here; sort the result by its keys (.sort(...))",
         "group_by(maintain_order=False): as it always was": o.group_by("user", maintain_order=False).len().select(pondra.len()).item() == 40,
+        # (is_in's frame goes inside an expression, which binds no $name: one with parameters is refused, as JavaScript's isIn)
+        "is_in(a frame with parameters): refused by name": refused(lambda: pondra.col("user").is_in(con.sql("SELECT $n AS v", n=2)))
+            == "is_in takes a frame without parameters: its SQL goes inside an expression, which carries none",
     }
     # (keep='any' with maintain_order on a sorted frame has no Polars answer to compare with: one row per user,
     # the first of each in the sort, in the sort's order)
