@@ -1802,7 +1802,7 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         let i: crate::index::Index = serde_json::from_slice(value).ok()?;
         r.table(&i.table, "indexes");
     } else if entry.starts_with("sh/") {
-        let s: SharedTables = serde_json::from_slice(value).ok()?;
+        let s: crate::shares::Share = serde_json::from_slice(value).ok()?;
         for t in &s.tables {
             r.table(&t.table, "shares");
         }
@@ -1810,19 +1810,6 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         return None;
     }
     Some(r)
-}
-
-/// A share's record as `read_by` needs it: the tables it hands out (`shares::Share`'s, read here without naming `shares`, since
-/// the layers floors allow `ddl` no more uses of it than main has).
-#[derive(Deserialize)]
-struct SharedTables {
-    #[serde(default)]
-    tables: Vec<SharedTable>,
-}
-
-#[derive(Deserialize)]
-struct SharedTable {
-    table: String, // as the catalog names it
 }
 
 /// A table's constraints as `read_by` needs them: its links name the parents it reads.
