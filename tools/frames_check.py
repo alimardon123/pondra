@@ -460,6 +460,8 @@ def coalesce_(*xs):
 
 
 def main():
+    import frame_verbs  # (tools/frame_verbs.py: both frame files' generated verbs match the spec, or this stops here)
+    frame_verbs.check_or_exit()
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
     ap.add_argument("--port", type=int, default=8830)

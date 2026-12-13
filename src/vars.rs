@@ -497,43 +497,6 @@ fn above(stmt: &str) -> Option<String> {
     Some(text).filter(|t| !t.is_empty() && !t.starts_with('$'))
 }
 
-/// `pondra.parameters('etl/orders.sql')` in a query: the file's parameters, as rows (name, type,
-/// default, required, description) put in its place where SQL comes in.
-pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<String> {
-    use datafusion::sql::sqlparser::tokenizer::Token;
-    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"parameters")) {
-        return Ok(sql.to_string());
-    }
-    let mut out = String::new();
-    let mut last = 0;
-    for (at, args) in crate::find::calls_of(sql, "parameters") {
-        let [Token::SingleQuotedString(file)] = &args[..] else {
-            return Err(crate::codes::coded("42601", "pondra.parameters('path'): a file's path, in quotes"));
-        };
-        let path = crate::lake_files::under_files(file)?;
-        let (bytes, _) = lake.file(&path).await.map_err(|e| match e.downcast_ref::<object_store::Error>() {
-            Some(object_store::Error::NotFound { .. }) => anyhow::anyhow!("pondra.parameters: no file {path}"),
-            _ => e,
-        })?;
-        let text = String::from_utf8(bytes.to_vec()).with_context(|| format!("pondra.parameters: {path} is not text"))?;
-        out.push_str(&sql[last..at.start]);
-        out.push_str(&rows(&crate::workspace::parameters(&path, &text)?.unwrap_or_default()));
-        last = at.end;
-    }
-    out.push_str(&sql[last..]);
-    Ok(out)
-}
-
-/// Parameters as a subquery of rows, in the file's order (one VALUES list: one batch).
-fn rows(all: &[Param]) -> String {
-    let s = |v: &Option<String>| v.as_ref().map_or("CAST(NULL AS VARCHAR)".to_string(), |t| format!("CAST('{}' AS VARCHAR)", t.replace('\'', "''")));
-    let none = [Param { name: String::new(), ty: None, default: None, required: false, description: None, declared: false }];
-    let each = match all.is_empty() { true => &none[..], false => all };
-    let values = each.iter().map(|p| format!("({}, {}, {}, {}, {})", s(&Some(p.name.clone())), s(&p.ty), s(&p.default), p.required, s(&p.description))).collect::<Vec<_>>().join(", ");
-    let only = if all.is_empty() { " WHERE false" } else { "" };
-    format!("(SELECT * FROM (VALUES {values}) AS parameters(name, type, \"default\", required, description){only})")
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

@@ -78,9 +78,9 @@ impl std::fmt::Debug for Read {
 /// An anyhow error for DataFusion, its SQLSTATE kept (`codes::for_datafusion`).
 fn df(e: anyhow::Error) -> DataFusionError { crate::codes::for_datafusion(e) }
 
-/// One call of the part off the async threads, waiting its turn among the node's extension calls (`extension::calling`).
+/// One call of the part off the async threads, waiting its turn among the node's extension calls (`ext_host::calling`).
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> datafusion::error::Result<T> {
-    tokio::task::spawn_blocking(move || crate::extension::calling(f)).await.map_err(|e| DataFusionError::External(Box::new(e)))?.map_err(df)
+    tokio::task::spawn_blocking(move || crate::ext_host::calling(f)).await.map_err(|e| DataFusionError::External(Box::new(e)))?.map_err(df)
 }
 
 #[derive(Debug)]
