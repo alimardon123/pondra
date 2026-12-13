@@ -350,7 +350,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
 }
 
 /// A manifest's entries (read once: a manifest never changes).
-async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Result<Arc<Vec<Value>>> {
+pub(crate) async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Result<Arc<Vec<Value>>> {
     let kept = lake.state::<Manifests>()?;
     if let Some(e) = kept.0.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned() {
         return Ok(e);

@@ -13592,6 +13592,20 @@ mod tests {
                 assert!(said.contains("as existing"), "{why}: {said}");
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
+            // (each file once among what a snapshot lists: a file the table has added again, one carried as existing beside
+            // main's manifest that lists it, or a new file listed twice, would be read twice; re-review R1)
+            let (e5, r5, b5) = engine_parquet(&app, "ice", "e5.parquet", vec![("a", 1, longs(vec![9])), ("b", 2, texts_of(vec!["z"]))]).await;
+            for (entries, words, why) in [
+                (vec![manifest_entry(1, 0, &e1, r1, b1, "PARQUET", None)], "has already", "a file the table has, added again"),
+                (vec![manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1))], "twice", "a file carried as existing beside main's manifest that lists it"),
+                (vec![manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None), manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None)], "twice", "a new file listed twice"),
+            ] {
+                let asked = engine_commit_of(&app, "ice", entries, true, "append").await;
+                let (status, said) = door_commit(&app, &ann, "ice", &asked).await.expect_err(why);
+                assert_eq!(status, 400, "{why}: {said}");
+                assert!(said.contains(words), "{why}: {said}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
             // (a manifest merged: e1 carried as it is, e2 added, main's own manifest let go of)
             let (e2, r2, b2) = engine_parquet(&app, "ice", "e2.parquet", vec![("a", 1, longs(vec![4])), ("b", 2, texts_of(vec!["s"]))]).await;
             let merged = engine_commit_of(&app, "ice", vec![manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1)), manifest_entry(1, 0, &e2, r2, b2, "PARQUET", None)], false, "append").await;
