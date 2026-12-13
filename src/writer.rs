@@ -168,7 +168,8 @@ pub async fn audited<T, E>(app: &App, who: &Principal, door: &str, table: &str, 
 /// Pondra's own: a replace's staged table is made here by the node its statement runs on, a follower too
 /// (`replace::replacing_with`), under the name its job gives it (`sys::staged`), and by no other. A caller that isn't the
 /// cluster's own (`cluster` false: a user's sign-in) is refused a protected database's table (`protect::check_table`),
-/// since it may add columns to one.
+/// since it may add columns to one. A spec that names no format takes its schema's or database's default (`write::with_default_format`),
+/// unless the cluster's own sent it (`cluster`: a follower's, as SQL's CREATE resolved it).
 #[cfg(feature = "doors")]
 pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> Result<serde_json::Value> {
     let staged = crate::sys::staged_for(name).is_some_and(|t| serde_json::from_str::<serde_json::Value>(body).ok().and_then(|s| s["made_by"].as_str().map(|job| crate::sys::staged(t, job) == name)).unwrap_or(false));
@@ -179,7 +180,11 @@ pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> R
         crate::protect::check_table(&app.lake, name).await?; // (it may add columns to a project's table)
     }
     let _guard = app.lock.lock().await;
-    crate::write::create_table(&app.lake, name, body).await
+    let body = match cluster {
+        true => body.to_string(),
+        false => crate::write::with_default_format(&app.lake, name, body).await?,
+    };
+    crate::write::create_table(&app.lake, name, &body).await
 }
 
 /// A task made from its JSON (`tasks::Task`: `{"source", "target", "sql"}`) for `scope`, its SQL expanded as `scope` reads
@@ -486,6 +491,14 @@ pub struct Writer {
     ask: Ask,
 }
 
+/// A table's rules for a row door or Kafka's produce, or why its rows don't go through Pondra's log, by name (12-13 audit L12).
+pub(crate) fn door_rules(table: &str, meta: &Arc<TableMeta>) -> Result<Arc<crate::rules::Table>> {
+    match meta.kept_by() {
+        Some(f) => Err(TableMeta::kept_elsewhere(table, f, "rows a row door sends (Flight, /append, /insert, Kafka, COPY FROM STDIN) aren't taken on it yet: INSERT or COPY INTO writes them")),
+        None => meta.rules(),
+    }
+}
+
 impl Writer {
     /// `table` for `who`, written as `how` says. The caller's rights come first, so a caller without them learns
     /// nothing of the table, not even whether it is there. Then its entry (a follower catches up first: `table_meta`),
@@ -500,7 +513,7 @@ impl Writer {
         let (other, local) = crate::ddl::resolve(&app.lake, table).await.map_err(Refused::Table)?;
         let Some(other) = other else {
             let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
-            let rules = meta.rules().map_err(Refused::Table)?;
+            let rules = door_rules(table, &meta).map_err(Refused::Table)?;
             return Self::with(app, who, table, meta, rules, how, ask);
         };
         let scope = caller(who.as_ref()).map_or_else(crate::rights::Scope::nothing, |p| p.scope.clone());
@@ -510,7 +523,7 @@ impl Writer {
         let actions = ask.actions(&meta, false);
         crate::users::named_there(ns, &local, &actions, &scope).map_err(Refused::Rights)?; // (as SQL's: `users::across_write`)
         unfiltered_there(&scope, table, &actions)?;
-        let rules = meta.rules().map_err(Refused::Table)?;
+        let rules = door_rules(&local, &meta).map_err(Refused::Table)?;
         let mut w = Self::with(app, who, table, meta, rules, how, ask)?;
         w.there = Some((other, local));
         Ok(w)

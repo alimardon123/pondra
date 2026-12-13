@@ -163,7 +163,7 @@ async fn delta(lake: &Lake, root: &str, rows: Rows, job: &str, replace: bool, sc
             None => f,
         }
     }).collect();
-    let fit = Fit::new(&df, &target, columns.iter().map(|(_, _, t)| t.clone()).collect(), columns.iter().map(|(_, l, _)| not_null.contains(l).then(|| l.clone())).collect(), root)?; // (said by its logical name)
+    let fit = Fit::new(&df, &target, columns.iter().map(|(_, _, t)| t.clone()).collect(), columns.iter().map(|(_, l, _)| not_null.contains(l).then(|| l.clone())).collect(), root, None)?; // (said by its logical name)
     let partition_at: Vec<usize> = partitions.iter().map(|p| target.iter().position(|f| f.name() == p).expect("a partition column")).collect();
     let file_fields: Vec<Field> = target.iter().enumerate().filter(|(i, _)| !partition_at.contains(i)).map(|(_, f)| f.clone()).collect();
     let parts = |b: &RecordBatch| -> Result<Vec<Part>> {
@@ -472,19 +472,21 @@ async fn finish(lake: &Lake, root: &str, folder: &str, w: ArrowWriter<Vec<u8>>, 
 /// in a column the table's format says is NOT NULL (Delta's `nullable: false`, Iceberg's `required`) is refused with 23502,
 /// as a lake table refuses it. These are `rules::shape`'s steps for a table whose rules are its format's: it has no DEFAULT
 /// (Delta's column defaults are a writer feature not written here, and Iceberg v2 has none) and no CHECK (a Delta table
-/// with one is refused by name, `delta_writable`).
+/// with one is refused by name, `delta_writable`). An own table's rows also meet its held types and enum labels, as a lake
+/// table's do (`rules` is its rules; `None` for another engine's table, which has none here).
 pub struct Fit {
     target: SchemaRef,
     cast: Vec<DataType>, // (each column's type as SQL reads it: the target's, but for a mapped Delta table's struct names)
     not_null: Vec<Option<String>>, // (a NOT NULL column's name, as SQL names it)
     table: String,
+    rules: Option<Arc<crate::rules::Table>>, // (an own table's: its held types and enum labels; another engine's table has none here)
 }
 
 impl Fit {
-    fn new(df: &datafusion::prelude::DataFrame, target: &[Field], cast: Vec<DataType>, not_null: Vec<Option<String>>, table: &str) -> Result<Fit> {
+    fn new(df: &datafusion::prelude::DataFrame, target: &[Field], cast: Vec<DataType>, not_null: Vec<Option<String>>, table: &str, rules: Option<Arc<crate::rules::Table>>) -> Result<Fit> {
         let have = df.schema().fields().len();
         ensure!(have == target.len(), "INSERT into {table}: the query gives {have} columns, the table has {} ({})", target.len(), target.iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(", "));
-        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string() })
+        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string(), rules })
     }
 
     fn fit(&self, b: RecordBatch) -> Result<RecordBatch> {
@@ -492,7 +494,12 @@ impl Fit {
         if let Some(name) = cols.iter().zip(&self.not_null).find_map(|(c, n)| n.as_ref().filter(|_| c.null_count() > 0)) {
             return Err(crate::codes::coded("23502", format!("{}: column {name} is NOT NULL, and a row gives it no value", self.table)));
         }
-        Ok(RecordBatch::try_new(self.target.clone(), cols)?)
+        let b = RecordBatch::try_new(self.target.clone(), cols)?;
+        match &self.rules {
+            // (an own table's rows meet its held types and enum labels as a lake table's do: `rules::logged`, 12-13 audit M1)
+            Some(t) => crate::rules::logged(t, &self.table, b),
+            None => Ok(b),
+        }
     }
 }
 
@@ -568,6 +575,7 @@ struct Own<'a> {
     table: &'a str,
     folder: String,
     location: String,
+    rules: Arc<crate::rules::Table>, // (the table's held types and enum labels, as its entry makes them: `TableMeta::to_rules`)
 }
 
 impl Own<'_> {
@@ -597,20 +605,15 @@ pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, 
     };
     crate::table_formats::may(name, format, crate::table_formats::Ability::Insert)?; // (TRUNCATE too: its snapshot is this writer's replace, as COPY … TO's OVERWRITE)
     let (pointer, folder) = crate::table_formats::own_pointer(name, &entry)?;
-    let o = Own { app, table: name, location: lake.full(folder.trim_end_matches('/')), folder };
+    let o = Own { app, table: name, location: lake.full(folder.trim_end_matches('/')), folder, rules: Arc::new(entry.to_rules()?) };
     let way = Way::Own(&o);
     let (at, current) = way.kept(o.read(pointer)).await?;
     // (TRUNCATE answers the rows it removed: the replaced snapshot's, R7)
-    let removed = query.is_none().then(|| current.get("snapshots").and_then(Value::as_array).and_then(|s| s.iter().find(|s| s["snapshot-id"] == current["current-snapshot-id"])).and_then(|s| s["summary"]["total-records"].as_str()?.parse::<u64>().ok()).unwrap_or(0));
     let rows = match query {
         Some(q) => Rows::Insert { name: name.to_string(), names, query: q.to_string() },
         None => Rows::Nothing,
     };
-    let mut out = written(lake, &way, rows, job, query.is_none(), at, current, scope).await?;
-    if let (Some(n), false) = (removed, out["duplicate"] == true) {
-        out["rows"] = n.into();
-    }
-    Ok(out)
+    written(lake, &way, rows, job, query.is_none(), at, current, scope).await
 }
 
 /// Write a table's files and commit their snapshot, on top of its current metadata (`at`, `meta`),
@@ -662,7 +665,11 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
     let keep: Vec<usize> = (0..target.len()).collect();
     let written = match df {
         Some(df) => {
-            let fit = Fit::new(&df, &target, target.iter().map(|f| f.data_type().clone()).collect(), required, url)?;
+            let rules = match way {
+                Way::Own(o) => Some(o.rules.clone()),
+                Way::Outside(_) => None,
+            };
+            let fit = Fit::new(&df, &target, target.iter().map(|f| f.data_type().clone()).collect(), required, url, rules)?;
             way.kept(write_files(lake, &location, "data/", df, &fit, Arc::new(Schema::new(target.clone())), &keep, &parts, scope)).await?
         }
         None => vec![],
@@ -735,7 +742,15 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                 }
             },
         };
-        let Some(moved) = lost else { return Ok(json!({"rows": rows, "snapshot": snapshot_id})) };
+        let Some(moved) = lost else {
+            // (an own table's TRUNCATE, its one replace (`own`), answers the rows it removed: those of the snapshot this commit
+            // replaced, the one it was made on, read again after another writer's commit, R7; 12-13 audit L13)
+            let rows = match way {
+                Way::Own(_) if replace => current.and_then(snapshot).and_then(|s| s["summary"]["total-records"].as_str()?.parse::<u64>().ok()).unwrap_or(0),
+                _ => rows,
+            };
+            return Ok(json!({"rows": rows, "snapshot": snapshot_id}));
+        };
         // Another writer committed first: on top of theirs (our files stay; the lists are new), unless it changed what we
         // wrote for (the files' columns and partitions are the schema's and spec's we read), as a Delta table's INSERT is.
         (at, meta) = match way {

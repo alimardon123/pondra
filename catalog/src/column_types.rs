@@ -10,10 +10,9 @@
 //! A type whose storage isn't its text (INET's bytes, `inet`; FILE's struct of a path, a version and a content type, `file`)
 //! says how its values are read from text and shown as text (`parse`, `show`), and each door asks it: a write fits text to
 //! it (`parsed`), a text answer shows it (`show_of`; a JSON answer shows a struct as its object), and SQL casts to it and
-//! from it and compares a string with it (`sql`).
+//! from it and compares a string with it (the engine's `column_sql`).
 pub mod file;
 pub mod inet;
-pub mod sql;
 
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -76,10 +75,11 @@ impl ColumnTypes {
     pub fn add(&mut self, t: &'static ColumnType) { self.0.push(t) }
 }
 
+/// Every column type the registry has.
+pub fn all() -> impl Iterator<Item = &'static ColumnType> { crate::registry::get().find::<ColumnTypes>().into_iter().flat_map(|s| s.0.iter().copied()) }
+
 /// The column type `name` names (a column record's `held`, a mark), if one does.
-pub fn named(name: &str) -> Option<&'static ColumnType> {
-    crate::registry::get().find::<ColumnTypes>()?.0.iter().copied().find(|t| t.name == name)
-}
+pub fn named(name: &str) -> Option<&'static ColumnType> { all().find(|t| t.name == name) }
 
 /// The column type a field is marked with (`mark`), if any.
 pub fn of(field: &Field) -> Option<&'static ColumnType> { field.metadata().get(MARK).and_then(|n| named(n)) }
@@ -156,38 +156,4 @@ mod tests {
         }
     }
 
-    /// The build's types: Postgres's held as text, each marked on a field and read back from it, its metadata kept.
-    #[test]
-    fn the_builds_types_mark_a_field_and_read_back() {
-        for name in ["uuid", "json", "jsonb", "inet", "file"] {
-            let t = named(name).unwrap_or_else(|| panic!("{name}: an entry"));
-            let field = Field::new("c", (t.storage)(&[]), true).with_metadata([("x".to_string(), "y".to_string())].into());
-            let marked = mark(field, t);
-            assert_eq!(of(&marked).map(|t| t.name), Some(name));
-            assert_eq!(marked.metadata().get("x").map(String::as_str), Some("y"), "{name}: its other metadata kept");
-            assert_eq!(marked.metadata().get(EXTENSION).map(String::as_str), Some(t.extension), "{name}: its Arrow extension name");
-        }
-        assert_eq!(named("json").map(|t| t.extension), Some("arrow.json"));
-        assert!(named("varchar(3)").is_none() && of(&Field::new("c", DataType::Utf8, true)).is_none());
-        assert_eq!((stored("inet"), stored("uuid"), stored("varchar(3)")), (Some(DataType::FixedSizeBinary(inet::WIDTH as i32)), None, None));
-    }
-
-    /// A write's schema marks the columns whose storage isn't text, and text given for one is read as its type; any other
-    /// column, or a value that isn't text, is the write's own cast's.
-    #[test]
-    fn text_written_into_a_typed_column_is_read_as_its_type() {
-        use datafusion::arrow::array::{Array, AsArray, Int32Array, StringArray};
-        let schema = Arc::new(Schema::new(vec![Field::new("ip", DataType::FixedSizeBinary(inet::WIDTH as i32), true), Field::new("u", DataType::Utf8, true)]));
-        let held = |n: &str| match n { "ip" => Some("inet"), "u" => Some("uuid"), _ => None };
-        let marked = parsing(schema.clone(), held);
-        assert_eq!((of(marked.field(0)).map(|t| t.name), of(marked.field(1)).map(|t| t.name)), (Some("inet"), None));
-        assert!(Arc::ptr_eq(&parsing(schema.clone(), |_| None), &schema), "none marked: the same schema");
-        let text: ArrayRef = Arc::new(StringArray::from(vec![Some("10.0.0.1"), None]));
-        let read = parsed(&text, marked.field(0)).expect("text for an inet").expect("an address");
-        assert_eq!((read.data_type(), read.is_null(1)), (&DataType::FixedSizeBinary(inet::WIDTH as i32), true));
-        assert_eq!(show_of(marked.field(0)).expect("inet shows")(&read).unwrap().as_string::<i32>().value(0), "10.0.0.1");
-        assert!(parsed(&text, marked.field(1)).is_none() && parsed(&(Arc::new(Int32Array::from(vec![1])) as ArrayRef), marked.field(0)).is_none());
-        let refused = parsed(&(Arc::new(StringArray::from(vec!["10.0.0.256"])) as ArrayRef), marked.field(0)).unwrap().unwrap_err();
-        assert_eq!(crate::codes::of(&refused), "22P02");
-    }
 }

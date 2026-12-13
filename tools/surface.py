@@ -36,7 +36,7 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT = os.path.join(REPO, "docs", "surface.json")
-# The Rust sources: src/'s and the other crates' (base/src/, platform/src/: whose lib.rs only declares modules), from layers.py.
+# The Rust sources: src/'s and the other crates' (base/src/, platform/src/, catalog/src/: whose lib.rs only declares modules), from layers.py.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from layers import SOURCES as CRATE_FOLDERS, SRC as ROOT_SRC  # noqa: E402
 SRC = sorted(f for d in CRATE_FOLDERS for f in glob.glob(os.path.join(d, "*.rs")) if d == ROOT_SRC or os.path.basename(f) != "lib.rs")

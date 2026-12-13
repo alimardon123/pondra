@@ -53,7 +53,7 @@ jobs:
           by=$(sed -n 's/^# Built by \(rustc .*\)\.$/\1/p' tools/startup.txt)
           # (build.yml's `bin`: the program and the library, their build scripts and the linker's pin)
           if [ -n "$at" ] && git cat-file -e "$at^{commit}" 2>/dev/null \
-            && git diff --quiet "$at" HEAD -- src capi launcher brand build.rs tools/startup_layout.rs tools/zig-requirements.txt Cargo.toml Cargo.lock \
+            && git diff --quiet "$at" HEAD -- src base platform catalog capi launcher brand build.rs tools/startup_layout.rs tools/zig-requirements.txt Cargo.toml Cargo.lock \
             && [ "$by" = "$(rustc --version)" ]; then
             echo "The list was traced on $at by $by, and neither the code nor the toolchain has changed since."
             echo "due=false" >> "$GITHUB_OUTPUT"

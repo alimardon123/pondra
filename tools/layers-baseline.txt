@@ -21,17 +21,13 @@ ext -> catalogs  7
 ext -> crypto  8
 ext -> wasm32  6
 extension -> wasm32  1
-facts -> measures  2
 fetch -> unsafe  5
 fetch -> wasm32  15
-find -> measures  1
 flight -> tls  4
 friendly -> pg_bytea  5
-front -> measures  3
 front -> pg_trace  1
 git -> crypto  1
 held -> wasm32  1
-host -> measures  1
 host -> pg_trace  1
 hot -> unsafe  3
 iceberg -> delta  2

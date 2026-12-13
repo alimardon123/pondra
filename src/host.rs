@@ -2,7 +2,7 @@
 
 use crate::ext_names::Attached;
 use crate::front::{Host, Own, Relation};
-use crate::measures::{Definition, Stored};
+use crate::measure_views::{Definition, Stored};
 use crate::pg_trace::Ty;
 use crate::rights::Scope;
 use crate::store::{Lake, TableMeta};

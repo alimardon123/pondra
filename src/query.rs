@@ -868,6 +868,10 @@ pub fn names_deleted(text: &str) -> bool { text.to_lowercase().split(|c: char| !
 /// is now, until its versions are kept too (I9b's decision: piece 11).
 #[allow(clippy::too_many_arguments)]
 async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, held: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    if let (Some(_), Some(f)) = (held, meta.kept_by()) {
+        // (said, not only here, until its versions are kept too: I9b's piece 11, 12-13 audit L13)
+        crate::routines::heard(crate::answer::Notice::notice(crate::store::TableMeta::kept_elsewhere(name, f, "this transaction reads it as it is now, not as of its snapshot (REPEATABLE READ)").to_string()));
+    }
     match held.filter(|n| meta.kept_by().is_none() && (meta.rows_at > *n || meta.purged() > *n)) {
         Some(n) => crate::past::in_snapshot(lake, ctx, name, meta, n, sys, scope).await,
         None => table_view(lake, ctx, name, meta, sys, upto, scope).await,

@@ -593,7 +593,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     }
     if lives {
         // (the node's background jobs: `app::KINDS`, and the extensions'; the tiering rounds by `round`, as the node tiers by itself)
-        crate::jobs::start(app, leader && app.log.is_some(), reader, crate::jobs::Paces { quiet: Duration::from_millis(s.task_ms), round: (s.tier_secs > 0.0).then(|| Duration::from_secs_f64(s.tier_secs)) });
+        crate::jobs::start(app, leader && app.log.is_some(), reader, crate::jobs::Paces { quiet: Duration::from_millis(s.task_ms), round: (s.tier_secs > 0.0).then(|| Duration::from_secs_f64(s.tier_secs)), every: crate::env::parse::<u64>("PONDRA_TEST_EVERY_SECS").map(Duration::from_secs) });
     }
     if lives {
         app.lake.node.serving.send_replace(true); // (the catalog's compactor and garbage collector start now: C5)
@@ -1078,6 +1078,34 @@ mod tests {
             assert_eq!(once_mark(Some("j3"), &Ddl::RefreshView { name: "x".into() }), None);
             assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }), None);
             assert_eq!(once_mark(Some("j3"), &Ddl::Staged { name: "x".into(), job: "j3".into(), step: Step::Swap }), None);
+        })
+        .await
+    }
+
+    /// A CTAS's undo sent again with its job drops the table its job made again: its mark is not left (`once_mark`), so the
+    /// second answer is not a duplicate, and a table a retried statement made again is gone (12-13 audit L1).
+    #[tokio::test]
+    async fn a_ctas_undo_sent_again_with_its_job_drops_the_table_its_job_made_again() {
+        use crate::ddl::Ddl;
+        use crate::write::{handle, once_mark, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let seq = app.seq.as_ref().unwrap();
+            let spec = r#"{"columns": [["id", "Int64"]], "made_by": "j9"}"#;
+            let undo = Ddl::DropTable { name: "t".into(), if_exists: true, purge: true, made_by: Some("j9".into()) };
+            let req = || Request::Ddl(undo.clone(), Some("j9#ddl0".into()));
+            crate::write::create_table(&app.lake, "t", spec).await.unwrap();
+            let first = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_ne!(first, serde_json::json!({"duplicate": true}), "{first}");
+            assert!(run_sql(&app, &node, "SELECT id FROM t").await.is_err(), "the first undo dropped it");
+            crate::write::create_table(&app.lake, "t", spec).await.unwrap(); // (the retried statement makes it again)
+            let again = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_ne!(again, serde_json::json!({"duplicate": true}), "{again}");
+            assert!(run_sql(&app, &node, "SELECT id FROM t").await.is_err(), "its job's undo drops the table it made again");
+            assert_eq!(once_mark(Some("j9#ddl0"), &undo), None);
+            let unmade = Ddl::DropTable { name: "t".into(), if_exists: true, purge: true, made_by: None };
+            assert_eq!(once_mark(Some("j9#ddl0"), &unmade).as_deref(), Some("ddl:j9#ddl0:drop_table"));
         })
         .await
     }
@@ -3758,7 +3786,7 @@ mod tests {
             run("CREATE MATERIALIZED VIEW cust (PRIMARY KEY (id)) AS SELECT c.id, c.name, a.city FROM customers c JOIN addresses a ON a.customer_id = c.id".into()).await;
             run("INSERT INTO addresses VALUES (2, 'rome')".into()).await; // (a row the view doesn't have yet: no runner has run since)
             lake.cat.frozen.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_millis(50), round: None });
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_millis(50), round: None, every: None });
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             assert!(!rows("SELECT id, city FROM cust ORDER BY id".into()).await.contains("rome"), "a backup runs no job");
             lake.cat.frozen.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -7857,11 +7885,11 @@ mod tests {
         .await
     }
 
-    /// J8 piece 2 (P7): a GROUP BY over joins kept by key (one that moves at ticks) waits for every node to know its format
-    /// (`format::JOINED_KEYS`): a node from before runs its ticks as windows over a join, and refuses each. One that moves
-    /// with every commit is made whole and doesn't wait.
+    /// J8 piece 2 (P7), 12-13 audit L11: a GROUP BY over joins kept by key (one that moves at ticks) needs every node to know its
+    /// format (`format::JOINED_KEYS`): a node from before runs its ticks as windows over a join, and refuses each. Until then it
+    /// runs whole at each tick, and CREATE says so. One that moves with every commit is made whole and doesn't wait.
     #[tokio::test]
-    async fn a_group_by_over_joins_kept_by_key_waits_for_every_node_to_know_its_format() {
+    async fn a_group_by_over_joins_at_ticks_runs_whole_until_every_node_knows_its_format() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
@@ -7870,15 +7898,19 @@ mod tests {
             }
             const AT_TICKS: &str = "CREATE MATERIALIZED VIEW jm SCHEDULE '1 day' AS SELECT c.seg, median(o.amt) AS m FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg";
             crate::format::as_if_a_node_knew(&lake, crate::format::JOINED_KEYS - 1);
-            let e = run_sql(&app, &node, AT_TICKS).await.unwrap_err();
-            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
-            assert!(format!("{e:#}").contains(&format!("format {}", crate::format::JOINED_KEYS)), "{e:#}");
+            let (ran, heard) = crate::routines::with_notices(run_sql(&app, &node, AT_TICKS)).await;
+            ran.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().any(|n| n.text.contains(&format!("format {}", crate::format::JOINED_KEYS))), "{heard:?}");
+            assert!(heard.iter().all(|n| !n.text.contains("has no key to work out by")), "{heard:?}");
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("jm")).await.unwrap().unwrap();
+            assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some()), "jm runs whole");
             run_sql(&app, &node, "CREATE MATERIALIZED VIEW jw AS SELECT c.seg, median(o.amt) AS m FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg").await
                 .unwrap_or_else(|e| panic!("with every commit: {e:#}"));
             let v: crate::views::View = lake.cat.get(&crate::views::view_key("jw")).await.unwrap().unwrap();
             assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some()), "jw runs whole");
             assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::JOINED_KEYS, "and the lake stays where that node reads it");
             crate::format::as_if_a_node_knew(&lake, crate::format::JOINED_KEYS);
+            run_sql(&app, &node, "DROP MATERIALIZED VIEW jm").await.unwrap_or_else(|e| panic!("{e:#}"));
             run_sql(&app, &node, AT_TICKS).await.unwrap_or_else(|e| panic!("{e:#}"));
             by_key_over_joins(&lake, "jm").await;
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::JOINED_KEYS, "every node knows it: kept by key");
@@ -12188,8 +12220,9 @@ mod tests {
         listed.iter().map(|o| o.location.to_string()).collect()
     }
 
-    /// A kept table's folder is never swept as an orphan, its objects a day old and unlisted by any entry of ours: the
-    /// folder of a table gone (`gone`) is, which shows the sweep ran.
+    /// A kept table's folder is never swept as ours (its objects a day old and unlisted by any entry of ours), nor by its own upkeep while its
+    /// metadata can't be read (I9g-2: this one's pointer names no object; the failure is counted): the folder of a table gone (`gone`) is,
+    /// which shows the sweep ran.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kept_tables_folder_survives_the_orphan_sweep() {
         crate::auth::as_node(async {
@@ -12201,7 +12234,9 @@ mod tests {
             }
             app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
             crate::tier::expire(&app.lake, 0).await.unwrap();
+            crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await; // (the compaction step's next start: its upkeep fails reading its metadata)
             assert_eq!(under(&app, &folder).await, [mine.clone()], "the kept folder's object survives the sweep");
+            assert!(app.lake.node.metrics.failures().iter().any(|(k, n)| *k == "tiering" && *n == 1), "the failed upkeep is counted: {:?}", app.lake.node.metrics.failures());
             assert!(under(&app, "data/nobody").await.is_empty(), "a folder no table holds is swept: the sweep ran");
             marks.abort();
             Ok::<(), anyhow::Error>(())
@@ -12267,7 +12302,7 @@ mod tests {
 
     // (I9a, worker B)
     /// A table another format keeps (`kept_by_iceberg`) is refused where its rows would be written, its columns or constraints
-    /// changed, its changes or past read or it followed, as if it were Pondra's; a COMMENT and a RENAME still change only
+    /// changed, its changes read or it followed, as if it were Pondra's; a COMMENT and a RENAME still change only
     /// Pondra's record, and nothing is written by the refused statements.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_iceberg_keeps_is_refused_where_it_would_be_written_or_followed_as_ours() {
@@ -12285,13 +12320,13 @@ mod tests {
                 "CREATE OR REPLACE TABLE ice (id BIGINT)",
                 "CREATE MATERIALIZED VIEW m AS SELECT count(*) AS n FROM ice",
                 "SELECT * FROM changes('ice')",
-                "SELECT * FROM ice AT (TIMESTAMP => now())",
             ] {
                 let e = run_sql(&app, &node, sql).await.expect_err(sql);
                 assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
                 assert!(format!("{e:#}").contains("kept by iceberg"), "{sql}: {e:#}");
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0", "nothing was written through the log");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice AT (TIMESTAMP => now())").await.unwrap(), "0", "its past is its format's (I9f): no snapshot yet, empty");
             run_sql(&app, &node, "COMMENT ON TABLE ice IS 'the iceberg one'").await.unwrap();
             run_sql(&app, &node, "ALTER TABLE ice RENAME TO ice2").await.unwrap();
             let moved = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice2")).await.unwrap().expect("renamed");
@@ -12333,6 +12368,58 @@ mod tests {
             crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
+    }
+
+    /// 12-13 audit L13 (item 2): a REPEATABLE READ transaction reads an own table as it is now, not as of its snapshot, and says
+    /// so; a READ COMMITTED one says nothing about it.
+    #[tokio::test]
+    async fn a_repeatable_read_transaction_says_it_reads_an_own_table_as_it_is_now() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let (ran, heard) = crate::routines::with_notices(run_sql(&app, &node, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM ice; COMMIT")).await;
+            ran.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().any(|n| n.text.contains("ice's versions are kept by iceberg") && n.text.contains("as it is now")), "{heard:?}");
+            let (ran, heard) = crate::routines::with_notices(run_sql(&app, &node, "BEGIN; SELECT count(*) FROM ice; COMMIT")).await;
+            ran.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().all(|n| !n.text.contains("kept by iceberg")), "{heard:?}");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// 12-13 audit L11: a branch starts at its base's format, as its entries are written for it. A node from before that format
+    /// refuses the make, until every node knows it.
+    #[tokio::test]
+    async fn a_branch_starts_at_its_bases_format_or_waits_for_every_node_to_know_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            crate::format::require(&app.lake, crate::format::JOINED_KEYS, "a test's base").await.unwrap();
+            let at = crate::format::of(&app.lake.cat).await.unwrap().format;
+            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
+            let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
+            assert!(crate::format::of(&branch.cat).await.unwrap().format >= at);
+            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
+            let branch2 = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+            crate::format::as_if_a_node_knew(&branch2, at - 1);
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let err = crate::branch::make(&branch2, made, &crate::rights::Scope::everything()).await.unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("format {at}")), "{err:#}");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     }
 
     /// A moved metadata pointer is read at once, and each metadata file is read once and remembered by its path (a table's
@@ -12606,6 +12693,72 @@ mod tests {
         .await
     }
 
+    /// M2 (12-13 audit): the HTTP door refuses a table spec naming USING iceberg what SQL's CREATE refuses, in the same words.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_spec_over_http_is_refused_what_create_using_iceberg_refuses_in_the_same_words() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in [
+                "CREATE TABLE r (a INT PRIMARY KEY) USING iceberg",
+                "CREATE TABLE r (k INT PRIMARY KEY, v BIGINT MERGE sum) USING iceberg",
+                "CREATE TABLE r (a INT CHECK (a > 0)) USING iceberg",
+                "CREATE TABLE r (a INT, EXPECT (a < 100)) USING iceberg",
+                "CREATE TABLE r (a INT UNIQUE) USING iceberg",
+                "CREATE TABLE r (a INT DEFAULT 1) USING iceberg",
+                "CREATE TABLE r (id BIGINT GENERATED ALWAYS AS IDENTITY) USING iceberg",
+                "CREATE TABLE r (a INT NOT NULL) USING iceberg",
+                "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
+                "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
+                "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
+            ] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                let what = format!("{e:#}");
+                let what = what.split_once("USING iceberg): ").map(|(_, w)| w.to_string()).unwrap_or_else(|| panic!("{sql}: {what}"));
+                // (the same statement without USING: its spec names no format, so nothing is refused for it, and HTTP is asked)
+                let bare = sql.replace(" USING iceberg", "");
+                let c = crate::write::parse(&bare).unwrap();
+                let crate::write::Stmt::Create(c) = c else { panic!("{bare}: not a CREATE TABLE") };
+                let mut spec: serde_json::Value = serde_json::from_str(&crate::write::create_spec(&c, &app.lake, false, &node.scope).await.unwrap()).unwrap();
+                spec["table_format"] = "iceberg".into();
+                let e = crate::writer::define_table(&app, "r", &spec.to_string(), false).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains("r's versions are kept by iceberg"), "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains(&what), "{sql}: {e:#}");
+            }
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("r")).await.unwrap().is_none());
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::OWN_TABLES);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// I11b over HTTP: a spec that names no format takes its schema's default format, as SQL's CREATE does; one that names
+    /// `pondra`, a table that is there, or a cluster's own spec keeps what it names.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_spec_over_http_takes_its_schemas_default_table_format_as_create_does() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s WITH (default_table_format = 'iceberg')").await.unwrap();
+            crate::writer::define_table(&app, "s.h", r#"[["a", "Int64"]]"#, false).await.unwrap();
+            assert_eq!(kept_as(&app, "s.h").await.as_deref(), Some("iceberg"));
+            let e = crate::writer::define_table(&app, "s.k", r#"{"columns": [["id", "Int64"]], "key": ["id"]}"#, false).await.expect_err("a key");
+            assert!(format!("{e:#}").contains("kept by iceberg"), "{e:#}");
+            crate::writer::define_table(&app, "s.p", r#"{"columns": [["a", "Int64"]], "table_format": "pondra"}"#, false).await.unwrap();
+            assert_eq!(kept_as(&app, "s.p").await, None);
+            crate::writer::define_table(&app, "s.c", r#"[["a", "Int64"]]"#, true).await.unwrap();
+            assert_eq!(kept_as(&app, "s.c").await, None);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// An own table's pointer moves (I9d, `App::record_pointer`): only from the metadata its entry names, once per job, and only
     /// to a metadata file in its own folder; a plain table has none to move. A batch of moves is one commit: some of its jobs in
     /// and others not is 40001, nothing moved.
@@ -12833,6 +12986,82 @@ mod tests {
         .await
     }
 
+    /// An own Iceberg table's rows meet its held types and enum labels as a lake table's do: the same refusals, the same text
+    /// (12-13 audit M1, `write_outside::Fit`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_rows_meet_its_held_types_and_enum_labels_as_a_lake_tables_do() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let cols = "(id uuid, j jsonb, v varchar(3), m ENUM('a','b'))";
+            run_sql(&app, &node, &format!("CREATE TABLE n {cols}")).await.unwrap();
+            run_sql(&app, &node, &format!("CREATE TABLE ice {cols} USING iceberg")).await.unwrap();
+            for (sql, code) in [
+                ("INSERT INTO {t} (id) VALUES ('not-a-uuid')", "22P02"),
+                ("INSERT INTO {t} (j) VALUES ('{')", "22P02"),
+                ("INSERT INTO {t} (v) VALUES ('abcde')", "22001"),
+                ("INSERT INTO {t} (v) SELECT 'abcd'", "22001"),
+                ("INSERT INTO {t} (m) VALUES ('c')", "22P02"),
+            ] {
+                for t in ["n", "ice"] {
+                    let sql = sql.replace("{t}", t);
+                    let e = run_sql(&app, &node, &sql).await.expect_err(&sql);
+                    assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+                }
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            for t in ["n", "ice"] {
+                run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', '{{\"b\":1,\"a\":2}}', 'ab   ', 'a')")).await.unwrap();
+            }
+            // (an upper-case uuid is taken and kept in lower case, as Postgres keeps it)
+            let text = |t: &str| format!("SELECT id::text, j, v || '|' FROM {t}");
+            let ice = run_sql(&app, &node, &text("ice")).await.unwrap();
+            assert_eq!(ice, run_sql(&app, &node, &text("n")).await.unwrap());
+            assert!(ice.starts_with("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11") && ice.contains("{\"a\": 2, \"b\": 1}") && ice.ends_with("ab |"), "{ice}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
+            // (a column Pondra keeps as bytes of its own, INET: refused by name at CREATE, not cast wrongly at its first INSERT)
+            let e = run_sql(&app, &node, "CREATE TABLE icei (ip INET) USING iceberg").await.expect_err("an INET column");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("icei's versions are kept by iceberg") && format!("{e:#}").contains("a column of type INET"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A TRUNCATE of an own Iceberg table that read the snapshot before another write's commit answers the rows of the snapshot it
+    /// replaced, the one its commit was made on (12-13 audit L13, `write_outside::written`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncate_of_an_own_iceberg_table_answers_the_rows_of_the_snapshot_it_replaced() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1), (2)").await.unwrap();
+            // (every own write stops at its pointer's move, in the order it came: the INSERT reaches the lock first, then the TRUNCATE)
+            let guard = app.lock.lock().await;
+            let insert = crate::write::on_node(&app, crate::write::parse("INSERT INTO ice VALUES (3)").unwrap(), None, &node);
+            let truncate = async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await
+            };
+            let release = async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                drop(guard);
+            };
+            let (i, t, ()) = futures::join!(insert, truncate, release);
+            let (i, t) = (i.unwrap(), t.unwrap());
+            let (_, m) = own_metadata(&app, "ice").await;
+            let snap = m["snapshots"].as_array().unwrap().iter().find(|s| s["snapshot-id"] == t["snapshot"]).expect("the TRUNCATE's snapshot");
+            assert_eq!(snap["parent-snapshot-id"], i["snapshot"], "the INSERT reached the lake's lock first");
+            assert_eq!(t["rows"], 3, "the rows of the snapshot the TRUNCATE replaced");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A metadata file put beside an own table's pointer, with a version hint, is never read: the table is what its entry names (I9d).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_metadata_file_put_beside_an_own_tables_pointer_is_never_read() {
@@ -12882,6 +13111,43 @@ mod tests {
             let e = run_sql(&app, &bob, "INSERT INTO ice VALUES (3, 'z')").await.expect_err("bob reads only");
             assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An own Iceberg table's refusals name it and what isn't taken on it yet (L12): UPDATE, DELETE … WHERE, a MERGE and what
+    /// runs as one, TRUNCATE beside another table, and a row door's load (`writer::door_rules`), not `rules()`'s words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_refusals_name_it_and_what_it_doesnt_take() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE src (a INT, b TEXT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE p (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO p VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            for (sql, words) in [
+                ("UPDATE ice SET b = 'y'", "UPDATE isn't taken on it yet"),
+                ("DELETE FROM ice WHERE a = 1", "DELETE … WHERE isn't taken"),
+                ("MERGE INTO ice USING src ON ice.a = src.a WHEN MATCHED THEN UPDATE SET b = src.b", "a MERGE, and what runs as one"),
+                ("INSERT INTO ice VALUES (1, 'x') ON CONFLICT (a) DO NOTHING", "a MERGE, and what runs as one"),
+                ("TRUNCATE p, ice", "TRUNCATE it alone"),
+            ] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                let text = format!("{e:#}");
+                assert!(text.contains("ice's versions are kept by iceberg") && text.contains(words), "{sql}: {text}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM p").await.unwrap(), "1");
+            let Err(crate::writer::Refused::Table(e)) = crate::writer::Writer::open(&app, Some(node.clone()), "ice", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await else {
+                panic!("a row door opened an own Iceberg table");
+            };
+            let text = format!("{e:#}");
+            assert!(text.contains("ice's versions are kept by iceberg") && text.contains("row door"), "{text}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
@@ -13088,6 +13354,496 @@ mod tests {
             let more = crate::apply::plan(&app.lake, &crate::apply::project(&ask("CREATE TABLE ice (a INT, b TEXT, c INT) USING iceberg")).unwrap(), false, false, &scope).await.unwrap();
             assert!(!more.steps.iter().any(|s| s.name == "ice"), "{:?}", more.steps.iter().map(|s| (&s.mark, &s.name)).collect::<Vec<_>>());
             assert!(more.refused.iter().any(|r| r.contains("kept by iceberg")), "{:?}", more.refused);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    // (I9f: AT on an own Iceberg table)
+    /// One step of the moment tests: each snapshot (and each moment taken between them) its own millisecond.
+    async fn sleep3() {
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    }
+
+    /// A statement the write door runs, as `a_database_is_attached_as_it_was_at_a_moment` runs its ATTACH: `expand_front`,
+    /// `write::parse`, `write::on_node`.
+    async fn written(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> anyhow::Result<()> {
+        let text = crate::routines::expand_front(&app.lake, sql, &node.scope).await?.text;
+        let stmt = crate::write::parse(&text).ok_or_else(|| anyhow::anyhow!("{sql}: not a statement"))?;
+        crate::write::on_node(app, stmt, None, node).await.map(|_| ())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_is_read_at_each_of_its_snapshots_by_id_and_by_time() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            sleep3().await;
+            let empty_ms = crate::log::now_ms();
+            sleep3().await;
+            for row in ["(1, 'x')", "(2, 'y')", "(3, 'z')"] {
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES {row}")).await.unwrap();
+                sleep3().await;
+            }
+            let (_, m) = own_metadata(&app, "ice").await;
+            let snaps = m["snapshots"].as_array().unwrap();
+            assert_eq!(snaps.len(), 3, "{m}");
+            let ids: Vec<i64> = snaps.iter().map(|s| s["snapshot-id"].as_i64().unwrap()).collect();
+            let ts: Vec<i64> = snaps.iter().map(|s| s["timestamp-ms"].as_i64().unwrap()).collect();
+            assert!(ts.windows(2).all(|w| w[0] < w[1]), "{ts:?}");
+            for (k, want) in ["1", "1\n2", "1\n2\n3"].into_iter().enumerate() {
+                for sql in [
+                    format!("SELECT a FROM ice AT (VERSION => {}) ORDER BY a", ids[k]),
+                    format!("SELECT a FROM ice VERSION AS OF {} ORDER BY a", ids[k]),
+                    format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({})) ORDER BY a", ts[k]),
+                ] {
+                    assert_eq!(run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), want, "{sql}");
+                }
+            }
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (TIMESTAMP => to_timestamp_millis({empty_ms}))")).await.unwrap(), "0", "made, not yet written: empty");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (VERSION => {})", ids[0])).await.unwrap(), "1");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3", "a past read leaves the current snapshot alone");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AS n JOIN ice AT (VERSION => {}) AS t ON n.a = t.a", ids[1])).await.unwrap(), "2");
+            run_sql(&app, &node, "CREATE USER bob PASSWORD 'bob-password-1'").await.unwrap();
+            run_sql(&app, &node, "GRANT SELECT (a) ON ice TO bob").await.unwrap();
+            run_sql(&app, &node, "CREATE USER dan PASSWORD 'dan-password-1'").await.unwrap();
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            let dan = crate::users::principal(&app.lake, "dan").await.unwrap();
+            assert_eq!(run_sql(&app, &bob, &format!("SELECT a FROM ice AT (VERSION => {}) ORDER BY a", ids[1])).await.unwrap(), "1\n2");
+            let e = run_sql(&app, &bob, &format!("SELECT b FROM ice AT (VERSION => {})", ids[1])).await.expect_err("b isn't granted");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            let e = run_sql(&app, &dan, &format!("SELECT count(*) FROM ice AT (VERSION => {})", ids[1])).await.expect_err("dan has no grant");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            run_sql(&app, &node, "CREATE VIEW iv AS SELECT a FROM ice").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM iv AT (TIMESTAMP => to_timestamp_millis({}))", ts[1])).await.unwrap(), "2");
+            let e = run_sql(&app, &node, &format!("SELECT count(*) FROM iv AT (VERSION => {})", ids[1])).await.expect_err("a view's commit isn't a snapshot");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("snapshots"), "{e:#}");
+            let here = crate::ddl::lake_name(&app.lake);
+            written(&app, &node, &format!("ATTACH {here} AS back AT (TIMESTAMP => to_timestamp_millis({}))", ts[0])).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM back.ice ORDER BY a").await.unwrap(), "1");
+            let v = app.lake.visible();
+            written(&app, &node, &format!("ATTACH {here} AS nov1 AT (VERSION => {v})")).await.unwrap();
+            let e = run_sql(&app, &node, "SELECT a FROM nov1.ice").await.expect_err("a database's version isn't a snapshot");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("isn't one of its snapshots"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_read_before_its_truncate_has_its_old_rows() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x'), (2, 'y')").await.unwrap();
+            let s1 = own_metadata(&app, "ice").await.1["current-snapshot-id"].as_i64().unwrap();
+            sleep3().await;
+            let before_ms = crate::log::now_ms();
+            sleep3().await;
+            crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {s1}) ORDER BY a")).await.unwrap(), "1\n2");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({before_ms})) ORDER BY a")).await.unwrap(), "1\n2");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice AT (OFFSET => 0)").await.unwrap(), "0");
+            run_sql(&app, &node, &format!("INSERT INTO ice SELECT a, b FROM ice AT (VERSION => {s1})")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM ice ORDER BY a").await.unwrap(), "1\n2");
+            let e = run_sql(&app, &node, &format!("RESTORE TABLE ice TO VERSION AS OF {s1}")).await.expect_err("RESTORE of an own table");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("RESTORE: not yet"), "{e:#}");
+            run_sql(&app, &node, "ALTER TABLE ice RENAME TO ice2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice2 AT (VERSION => {s1}) ORDER BY a")).await.unwrap(), "1\n2");
+            run_sql(&app, &node, "DROP TABLE ice2").await.unwrap();
+            let e = run_sql(&app, &node, &format!("SELECT count(*) FROM ice2 AT (VERSION => {s1})")).await.expect_err("dropped");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            run_sql(&app, &node, "UNDROP TABLE ice2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice2 AT (VERSION => {s1})")).await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_made_again_under_its_name_has_no_past_before_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            let s_old = own_metadata(&app, "ice").await.1["current-snapshot-id"].as_i64().unwrap();
+            sleep3().await;
+            let old_ms = crate::log::now_ms();
+            sleep3().await;
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({old_ms}))")).await.unwrap(), "1");
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (9, 'n')").await.unwrap();
+            let (path, m) = own_metadata(&app, "ice").await;
+            assert!(path.starts_with("data/ice__2/metadata/"), "{path}");
+            let s_new = m["current-snapshot-id"].as_i64().unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {s_new})")).await.unwrap(), "9");
+            let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({old_ms}))")).await.expect_err("a time before it was made");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("was made at version"), "{e:#}");
+            let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {s_old})")).await.expect_err("the old table's snapshot");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("no snapshot {s_old}")), "{e:#}");
+            // (Pondra's own, copied: tools/history_check.py:327-332 "AT before the table was made: refused by name"; past.rs:77-80)
+            run_sql(&app, &node, "CREATE TABLE p (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO p VALUES (1)").await.unwrap();
+            sleep3().await;
+            let p_ms = crate::log::now_ms();
+            sleep3().await;
+            run_sql(&app, &node, "DROP TABLE p").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE p (a INT)").await.unwrap();
+            let e = run_sql(&app, &node, &format!("SELECT * FROM p AT (TIMESTAMP => to_timestamp_millis({p_ms}))")).await.expect_err("a Pondra table's time before it was made");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("was made at version"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_refuses_a_snapshot_it_doesnt_have() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            let s = own_metadata(&app, "ice").await.1["current-snapshot-id"].as_i64().unwrap();
+            let missing = if s == 1 { 2 } else { 1 };
+            let e = run_sql(&app, &node, &format!("SELECT * FROM ice AT (VERSION => {missing})")).await.expect_err("no such snapshot");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("ice AT (…): no snapshot {missing}")), "{e:#}");
+            let e = run_sql(&app, &node, "SELECT * FROM ice AT (TIMESTAMP => to_timestamp_millis(0))").await.expect_err("a time before it was made");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("was made at version"), "{e:#}");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (VERSION => {s})")).await.unwrap(), "1");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    // (I9g: an own Iceberg table's upkeep)
+    /// A moment past the default retention (`ddl::KEEP_MS`, 7 days): an upkeep then lets every snapshot but the current one go.
+    const UPKEEP_LATER: u64 = 8 * 24 * 3_600_000;
+
+    /// An own table's snapshot ids and their times, oldest first, from its metadata.
+    fn snapshots_of(m: &serde_json::Value) -> (Vec<i64>, Vec<i64>) {
+        let s = m["snapshots"].as_array().cloned().unwrap_or_default();
+        (s.iter().map(|x| x["snapshot-id"].as_i64().unwrap()).collect(), s.iter().map(|x| x["timestamp-ms"].as_i64().unwrap()).collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_objects_stay_flat_over_a_hundred_inserts_once_its_snapshots_expire() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            let upkeep = || crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, None, false, &app.lock);
+            // (R3: what it let go is garbage, deleted past the grace, 0 here. A round tiers first, as the node's do: the statements' history
+            // rows wait in the log until then, and hold its floor, and with it every table's garbage, `tier::expire_with`)
+            // (twice: a retention round reads the log's floor its round before set, `floors`, so the second sees the first's)
+            let let_go = || async {
+                sleep3().await;
+                app.tier_all(0).await.unwrap();
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+                sleep3().await;
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+            };
+            let mut counts = vec![];
+            for i in 0..50 {
+                crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await.unwrap();
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({i})")).await.unwrap();
+                upkeep().await.unwrap();
+                let_go().await;
+                counts.push(under(&app, &folder).await.len());
+            }
+            assert!(counts.iter().all(|c| *c == counts[0]) && counts[0] <= 6, "{counts:?}");
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM ice").await.unwrap(), "49");
+            for i in 0..50 {
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({})", 100 + i)).await.unwrap();
+                upkeep().await.unwrap();
+                let_go().await;
+                let objects = under(&app, &folder).await;
+                let metas = objects.iter().filter(|p| p.ends_with(".metadata.json")).count();
+                let snaps = objects.iter().filter(|p| p.contains("/metadata/snap-")).count();
+                assert_eq!((metas, snaps), (1, 1), "{objects:?}");
+                let parquets = objects.iter().filter(|p| p.ends_with(".parquet")).count();
+                assert_eq!(parquets, i + 2, "every row's file is live: {objects:?}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "51");
+            let (_, m) = own_metadata(&app, "ice").await;
+            assert_eq!(m["snapshots"].as_array().map_or(0, Vec::len), 1);
+            assert_eq!(m["metadata-log"].as_array().map_or(0, Vec::len), 0);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_snapshot_at_a_pinned_moment_is_kept_and_read_at_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            sleep3().await;
+            run_sql(&app, &node, "INSERT INTO ice VALUES (2)").await.unwrap();
+            sleep3().await;
+            let pin_ms = crate::log::now_ms();
+            sleep3().await;
+            run_sql(&app, &node, "INSERT INTO ice VALUES (3)").await.unwrap();
+            sleep3().await;
+            run_sql(&app, &node, "INSERT INTO ice VALUES (4)").await.unwrap();
+            let (ids, ts) = snapshots_of(&own_metadata(&app, "ice").await.1);
+            assert_eq!((ids.len(), ts.len()), (4, 4));
+            let pin = crate::branch::Pin { lake: "memory://no-such-branch".into(), ms: pin_ms, at_ms: crate::log::now_ms(), lease: false, by: None, release: None };
+            app.lake.cat.commit(vec![("pn/i9g".to_string(), crate::store::json(&pin))], &[]).await.unwrap();
+            let held = crate::pins::held(&app.lake).await.unwrap();
+            assert_eq!(held.map(|h| h.0), Some(pin_ms), "the pin is the oldest moment held: {held:?}");
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, held, false, &app.lock).await.unwrap();
+            let (kept, _) = snapshots_of(&own_metadata(&app, "ice").await.1);
+            assert_eq!(kept, ids[1..].to_vec(), "the snapshot current at the pin stays");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({pin_ms})) ORDER BY a")).await.unwrap(), "1\n2");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {}) ORDER BY a", ids[1])).await.unwrap(), "1\n2");
+            let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {})", ids[0])).await.expect_err("let go");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("no snapshot {}", ids[0])), "{e:#}");
+            let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({}))", ts[1] - 1)).await.expect_err("before its oldest kept");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("its past is kept from"), "{e:#}");
+            app.lake.cat.commit(vec![], &["pn/i9g".to_string()]).await.unwrap();
+            assert!(crate::pins::held(&app.lake).await.unwrap().is_none());
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, None, false, &app.lock).await.unwrap();
+            let (kept, _) = snapshots_of(&own_metadata(&app, "ice").await.1);
+            assert_eq!(kept, vec![ids[3]], "the pin gone: only the current one");
+            let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({pin_ms}))")).await.expect_err("the pin's moment is let go");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("its past is kept from"), "{e:#}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_read_before_its_oldest_kept_snapshot_is_refused() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            sleep3().await;
+            for n in [1, 2, 3] {
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({n})")).await.unwrap();
+                sleep3().await;
+            }
+            let (p0, m) = own_metadata(&app, "ice").await;
+            let (ids, ts) = snapshots_of(&m);
+            assert_eq!(ids.len(), 3);
+            // (within its retention nothing goes, and nothing is written)
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 60_000, None, false, &app.lock).await.unwrap();
+            assert_eq!(own_metadata(&app, "ice").await.0, p0, "guard: an idle table is left as it is");
+            let key = crate::store::table_key("ice");
+            let e = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            assert!(e.past_from.is_none());
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, None, false, &app.lock).await.unwrap();
+            let e = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            assert_eq!(e.past_from.map(|p| p.1), Some(ts[2] as u64), "its past is kept from its oldest kept snapshot");
+            let (kept, _) = snapshots_of(&own_metadata(&app, "ice").await.1);
+            assert_eq!(kept, vec![ids[2]]);
+            let e = run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (TIMESTAMP => to_timestamp_millis({}))", ts[1])).await.expect_err("before its past");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("its past is kept from"), "{e:#}");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (TIMESTAMP => to_timestamp_millis({}))", ts[2])).await.unwrap(), "3");
+            let e = run_sql(&app, &node, &format!("SELECT * FROM ice AT (VERSION => {})", ids[0])).await.expect_err("let go");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("no snapshot {}", ids[0])), "{e:#}");
+            let e = run_sql(&app, &node, "SELECT * FROM ice AT (TIMESTAMP => to_timestamp_millis(0))").await.expect_err("a time before it was made");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("was made at version"), "{e:#}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
+            let past_before = e_past(&app, "ice").await;
+            run_sql(&app, &node, "INSERT INTO ice VALUES (4)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
+            let (_, m) = own_metadata(&app, "ice").await;
+            assert_eq!(m["snapshots"].as_array().map_or(0, Vec::len), 2);
+            assert_eq!(m["snapshots"][1]["parent-snapshot-id"].as_i64(), Some(ids[2]));
+            assert_eq!(e_past(&app, "ice").await, past_before, "a write keeps its past_from");
+            let e = run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (TIMESTAMP => to_timestamp_millis({}))", ts[1])).await.expect_err("still before its past");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An own table's entry's `past_from`.
+    async fn e_past(app: &crate::app::App, name: &str) -> Option<(u64, u64)> {
+        app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().past_from
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_insert_landing_while_an_own_iceberg_tables_upkeep_reads_wins_and_the_upkeep_goes_again() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (2)").await.unwrap();
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            let (p2, _) = own_metadata(&app, "ice").await;
+            // (the upkeep reads, outside the lake's lock)
+            let (from, up) = crate::tier::own_read(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, None, false).await.unwrap().expect("an own table");
+            assert_eq!(from, p2);
+            assert!(up.to.is_some(), "it wrote its next metadata, letting the first snapshot go");
+            // (an INSERT lands meanwhile)
+            run_sql(&app, &node, "INSERT INTO ice VALUES (3)").await.unwrap();
+            let (p3, m3) = own_metadata(&app, "ice").await;
+            assert_ne!(p3, p2);
+            // (the move, under the lock: beaten)
+            assert!(!crate::tier::own_point(&app.lake, &app.lock, "ice", &from, &up).await.unwrap(), "beaten by the INSERT");
+            assert_eq!(own_metadata(&app, "ice").await.0, p3);
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM ice ORDER BY a").await.unwrap(), "1\n2\n3");
+            let e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+            assert!(e.garbage.is_empty() && e.past_from.is_none(), "nothing let go");
+            assert!(under(&app, &folder).await.contains(&up.to.clone().unwrap()), "its file is left for the orphan pass");
+            // (the upkeep goes again)
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, None, false, &app.lock).await.unwrap();
+            let (_, m) = own_metadata(&app, "ice").await;
+            assert_eq!(m["snapshots"].as_array().map_or(0, Vec::len), 1);
+            assert_eq!(m["snapshots"][0]["snapshot-id"], m3["current-snapshot-id"]);
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM ice ORDER BY a").await.unwrap(), "1\n2\n3");
+            let e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+            assert!(!e.garbage.is_empty() && e.past_from.is_some());
+            sleep3().await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            let e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+            assert!(e.garbage.is_empty(), "{:?}", e.garbage);
+            let parquets = under(&app, &folder).await.iter().filter(|p| p.ends_with(".parquet")).count();
+            assert_eq!(parquets, 3, "every row's file is live: the one snapshot's list names the three manifests");
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM ice ORDER BY a").await.unwrap(), "1\n2\n3");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_hourly_round_upkeeps_live_own_iceberg_tables_and_leaves_a_dropped_one_whole() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg WITH (retention = '0 seconds')").await.unwrap();
+            let e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+            assert_eq!(e.retention_secs, Some(0));
+            for n in [1, 2, 3] {
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({n})")).await.unwrap();
+            }
+            run_sql(&app, &node, "CREATE TABLE gone (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO gone VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO gone VALUES (2)").await.unwrap();
+            let g1 = own_metadata(&app, "gone").await.1["snapshots"][0]["snapshot-id"].as_i64().unwrap();
+            run_sql(&app, &node, "DROP TABLE gone").await.unwrap();
+            let gone_objects = under(&app, "data/gone").await;
+            crate::tier::expire(&app.lake, 0).await.unwrap(); // (the first round in this test: the sweep's hourly turn queues the live own tables)
+            crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await; // (the compaction step's next start, outside the lake's lock)
+            let (_, m) = own_metadata(&app, "ice").await;
+            assert_eq!(m["snapshots"].as_array().map_or(0, Vec::len), 1, "the hourly round upkept it");
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM ice ORDER BY a").await.unwrap(), "1\n2\n3");
+            assert_eq!(under(&app, "data/gone").await, gone_objects, "a dropped table's folder is left whole");
+            crate::tier::own_upkeep(&app.lake, "gone", crate::log::now_ms() + UPKEEP_LATER, 0, None, false, &app.lock).await.unwrap();
+            assert_eq!(under(&app, "data/gone").await, gone_objects, "a dropped table has no entry, so no upkeep");
+            run_sql(&app, &node, "UNDROP TABLE gone").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM gone").await.unwrap(), "2");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM gone AT (VERSION => {g1})")).await.unwrap(), "1");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An object of `p`'s path, written with the lake's own store (`x`): a lost race's, a killed writer's, an upkeep's left.
+    async fn put_x(app: &crate::app::App, p: &str) {
+        object_store::ObjectStoreExt::put(&app.lake.store, &object_store::path::Path::from(p), bytes::Bytes::from_static(b"x").into()).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_orphans_go_once_a_day_old_and_nothing_its_snapshots_name_goes() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (2)").await.unwrap();
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            let s1 = own_metadata(&app, "ice").await.1["snapshots"][0]["snapshot-id"].as_i64().unwrap();
+            run_sql(&app, &node, "CREATE TABLE ice2 (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice2 VALUES (1)").await.unwrap();
+            let lost = vec![format!("{folder}/metadata/99999-lost.metadata.json"), format!("{folder}/metadata/lost-m0.avro"), format!("{folder}/data/pondra-lost.parquet")];
+            for p in lost.iter().cloned().chain(["data/ice2/data/pondra-lost.parquet".to_string()]) {
+                put_x(&app, &p).await;
+            }
+            let all = under(&app, &folder).await;
+            let sibling = under(&app, "data/ice2").await;
+            let chain: Vec<String> = all.iter().filter(|p| !lost.contains(*p)).cloned().collect();
+            // (young: a day's grace)
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
+            assert_eq!(under(&app, &folder).await, all, "guard: a day's grace");
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            // (a pinned moment newer than them)
+            let now = crate::log::now_ms();
+            crate::tier::own_upkeep(&app.lake, "ice", now, 0, Some((now, now)), true, &app.lock).await.unwrap();
+            assert_eq!(under(&app, &folder).await, all, "nothing older than the pinned moment goes");
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
+            assert_eq!(under(&app, &folder).await, chain, "the lost objects go, what the chain names stays");
+            assert_eq!(under(&app, "data/ice2").await, sibling, "a path segment, never a sibling's folder");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (VERSION => {s1})")).await.unwrap(), "1", "nothing a kept snapshot names went");
+            // (the round's turn: a new lost object, the hourly sweep queues the live own tables, and each one's folder is due)
+            put_x(&app, &format!("{folder}/data/pondra-lost2.parquet")).await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await;
+            assert_eq!(under(&app, &folder).await, chain, "the round's turn sweeps its folder");
+            assert!(!under(&app, "data/ice2").await.iter().any(|p| p.ends_with("pondra-lost.parquet")), "its sibling's folder is swept by its own upkeep");
+            // (once a day: this folder was looked at already today)
+            put_x(&app, &format!("{folder}/data/pondra-lost3.parquet")).await;
+            crate::tier::queue_upkeeps(&app.lake, vec![("ice".to_string(), folder["data/".len()..].to_string())]).unwrap();
+            crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await;
+            assert!(under(&app, &folder).await.contains(&format!("{folder}/data/pondra-lost3.parquet")), "a folder looked at today is not again");
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())

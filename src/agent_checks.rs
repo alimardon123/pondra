@@ -7,7 +7,8 @@
 //! Only key facts say a join is one to many, so a join no fact speaks of is never told. The pass never changes the tree.
 
 use crate::front::{Facts, Front, TreePass};
-use crate::measures::{last_part, Definition};
+use crate::measure_views::Definition;
+use crate::measures::last_part;
 use crate::table_record::{Constraint, Kind};
 use crate::text;
 use crate::users::Checks;
