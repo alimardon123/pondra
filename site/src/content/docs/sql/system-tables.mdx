@@ -809,7 +809,7 @@ that aren't entries yet (`SELECT`, `INSERT`, `CREATE TABLE`) aren't listed.
 | `extension` | the part of Pondra that adds it: `core`, or an extension's name (`connections`, `kept` for 1.1's refusals, `dialect_stmts` for other databases') |
 | `about` | what it does; null for a refused one |
 | `right` | what the caller must be: `admin`, or `what it names` (the rights on the objects it names) |
-| `needs` | what a form must offer to run it (`listening`: a node started with `pondra serve`); a form without it refuses the statement by name |
+| `needs` | what a form must offer to run it (`listening`: a node started with `pondra serve`; `python`, for a statement that calls a Python function: it spreads only over the members that offer it); a form without it refuses the statement by name |
 | `refused` | for a refused one, what it says: the statement to write instead. Null for the rest |
 | `example` | for a refused one whose message reads the statement, the statement that `refused` is said of (`PRAGMA table_info('orders')`) |
 | `code` | a refused one's SQLSTATE (`0A000`) |

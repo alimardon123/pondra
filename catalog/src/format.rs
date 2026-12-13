@@ -15,6 +15,7 @@
 //! nothing that needs the new format is written until the last older node has gone; asked for
 //! before that, it is refused by name.
 use crate::members::Members;
+use crate::needs::Need;
 use crate::store::{Catalog, Lake};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -397,6 +398,33 @@ async fn look(lake: &Lake, n: u32, wait: Duration) -> Result<Look> {
 /// A heartbeat's answer: each live member's release, as JSON (`Cluster::releases`), which a follower spreads its queries by
 /// (`Members::alike`). A header, so a follower of an older release reads the answer's body as it always did.
 pub const RELEASES_HEADER: &str = "x-pondra-releases";
+
+/// A beat says what its member offers that its members may lack (`needs::reported`): its words, joined by `,` (`offers_header`).
+pub const OFFERS_HEADER: &str = "x-pondra-offers";
+
+/// A heartbeat's answer: each live member's offers, as JSON of their words (`Cluster::offers`), which a follower reads
+/// beside its releases (`offers_of`). A header, as `RELEASES_HEADER` is.
+pub const OFFERS_OF_HEADER: &str = "x-pondra-offers-of";
+
+/// A member's reported facts as a beat's header value (`OFFERS_HEADER`).
+pub fn offers_header(reported: &[Need]) -> String { reported.iter().map(|n| n.word()).collect::<Vec<_>>().join(",") }
+
+/// The facts a beat says (`OFFERS_HEADER`); a word this build doesn't know is skipped. None or empty: none.
+pub fn offers_said(headers: &http::HeaderMap) -> Vec<Need> {
+    headers.get(OFFERS_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().split(',').filter_map(Need::named).collect()
+}
+
+/// Each live member's offers as JSON of their words (`OFFERS_OF_HEADER`, and `/stats`' `offers`).
+pub fn offers_json(offers: &std::collections::BTreeMap<String, Vec<Need>>) -> serde_json::Value {
+    let words = |o: &Vec<Need>| serde_json::Value::from(o.iter().map(|n| n.word()).collect::<Vec<_>>());
+    serde_json::Value::Object(offers.iter().map(|(a, o)| (a.clone(), words(o))).collect::<serde_json::Map<String, serde_json::Value>>())
+}
+
+/// The offers a leader's answer says (`OFFERS_OF_HEADER`): None where it says none (an older leader).
+pub fn offers_of(headers: &http::HeaderMap) -> Option<std::collections::BTreeMap<String, Vec<Need>>> {
+    let words: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_slice(headers.get(OFFERS_OF_HEADER)?.as_bytes()).ok()?;
+    Some(words.into_iter().map(|(a, w)| (a, w.iter().filter_map(|w| Need::named(w)).collect())).collect())
+}
 
 /// The newest format a node knows, from what it said (`headers`; a node that says nothing is from
 /// before formats: 0).
