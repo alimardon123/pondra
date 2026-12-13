@@ -14,6 +14,10 @@ the Python and JavaScript clients. One request may hold several statements separ
 in order, and the answer is the last one's: rows for a query, a small JSON outcome such as
 `{"rows": 2}` for a write.
 
+Each statement that has an `example` runs through every one of those doors in the doors matrix (`tools/harness.py doors`),
+and a door's answer must equal HTTP's. `pondra.statements` lists each example in its `example` column, and
+`docs/doors.json` lists the few ways a door may differ, each with why.
+
 ## Types
 
 Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an embedding.
