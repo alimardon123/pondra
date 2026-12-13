@@ -13526,7 +13526,7 @@ mod tests {
             let append = engine_commit(&app, "ice", &[(0, &e1, r1, b1, "PARQUET")], "append").await;
             let refused = crate::iceberg_rest::update_as(&app, &bob, "default", "ice", &append).await.expect_err("bob may not insert");
             assert_eq!(refused.0.as_u16(), 403, "{}", refused.1 .0);
-            crate::iceberg_rest::update_as(&app, &ann, "default", "ice", &append).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            let _ = crate::iceberg_rest::update_as(&app, &ann, "default", "ice", &append).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
             let (d1, dr, db) = engine_parquet(&app, "ice", "d1.parquet", vec![("file_path", 2147483546, texts_of(vec![&e1])), ("pos", 2147483545, longs(vec![0]))]).await;
             let delete = engine_commit(&app, "ice", &[(1, &d1, dr, db, "PARQUET")], "append").await;
             let (status, said) = door_commit(&app, &ann, "ice", &delete).await.expect_err("ann may not delete");
