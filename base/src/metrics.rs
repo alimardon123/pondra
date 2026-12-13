@@ -49,6 +49,9 @@ pub struct Metrics {
     /// Background loops that fail without failing a request, by `JOBS`: counted here, so a stall that otherwise shows only
     /// on stderr is visible in `/metrics` and `/stats`.
     failed: [AtomicU64; JOBS.len()],
+    /// Each background loop's runs, failed or not, and the time they took (µs), by `JOBS`.
+    runs: [AtomicU64; JOBS.len()],
+    run_us: [AtomicU64; JOBS.len()],
     /// The series each metric's samples had past its cap (`node_metrics::samples`) at its last read, by its name: set at
     /// each read, not added to, and 0 removes the metric (so it lists only the metrics cut at their last read).
     pub cut: std::sync::Mutex<std::collections::HashMap<&'static str, u64>>,
@@ -65,8 +68,21 @@ impl Metrics {
         }
     }
 
+    /// A background loop's run, failed or not, and how long it took.
+    pub fn job_ran(&self, job: &str, took: std::time::Duration) {
+        if let Some(i) = JOBS.iter().position(|j| *j == job) {
+            self.runs[i].fetch_add(1, Relaxed);
+            self.run_us[i].fetch_add(took.as_micros() as u64, Relaxed);
+        }
+    }
+
     /// Each background loop and how often it failed.
     pub fn failures(&self) -> Vec<(&'static str, u64)> { JOBS.iter().zip(&self.failed).map(|(k, c)| (*k, c.load(Relaxed))).collect() }
+
+    /// Each background loop, its runs and the seconds they took.
+    pub fn runs(&self) -> Vec<(&'static str, u64, f64)> {
+        JOBS.iter().zip(self.runs.iter().zip(&self.run_us)).map(|(k, (n, us))| (*k, n.load(Relaxed), us.load(Relaxed) as f64 / 1e6)).collect()
+    }
 }
 
 // (these two are the process's, not a node's: a stopped node's last queries still count themselves
