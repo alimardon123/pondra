@@ -13692,4 +13692,104 @@ mod tests {
         })
         .await
     }
+
+    /// I12b: a table given to Iceberg is read as it was before, at a version or a time, as the Pondra table it was (its entry kept aside, its
+    /// changes' old rows too), by whoever reads the table (the same table; a replaced one's is an admin's); at the give-out's version its one
+    /// snapshot; once what it kept aside expires, a moment before is refused by name, and the table reads as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_given_to_iceberg_is_read_as_it_was_before() {
+        use crate::users::{Access, Grant, On};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let mut seen = vec![]; // (each statement's version and time)
+            for sql in ["CREATE TABLE t (a INT, b TEXT)", "INSERT INTO t VALUES (1, 'x'), (2, 'y')", "tier", "UPDATE t SET b = 'w' WHERE a = 2", "DELETE FROM t WHERE a = 1", "INSERT INTO t VALUES (3, 'z')"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => _ = run_sql(&app, &node, sql).await.unwrap(),
+                }
+                seen.push((app.lake.visible(), crate::log::now_ms()));
+                sleep3().await;
+            }
+            let out = crate::write::on_node(&app, crate::write::parse("ALTER TABLE t SET USING iceberg").unwrap(), None, &node).await.unwrap();
+            let v = out["version"].as_u64().expect("its version");
+            run_sql(&app, &node, "INSERT INTO t VALUES (4, 'u')").await.unwrap();
+            let read = |at: String| format!("SELECT a, b FROM t AT ({at}) ORDER BY a");
+            let ((v1, ms1), (v4, _)) = (seen[1], seen[4]); // (after the first INSERT; after the DELETE)
+            assert_eq!(run_sql(&app, &node, &read(format!("VERSION => {v1}"))).await.unwrap(), "1 x\n2 y");
+            assert_eq!(run_sql(&app, &node, &read(format!("TIMESTAMP => to_timestamp_millis({ms1})"))).await.unwrap(), "1 x\n2 y");
+            assert_eq!(run_sql(&app, &node, &read(format!("VERSION => {v4}"))).await.unwrap(), "2 w");
+            assert_eq!(run_sql(&app, &node, &read(format!("VERSION => {v}"))).await.unwrap(), "2 w\n3 z", "at the give-out: its one snapshot");
+            assert_eq!(run_sql(&app, &node, "SELECT a, b FROM t ORDER BY a").await.unwrap(), "2 w\n3 z\n4 u");
+            let grants = std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }]));
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            assert_eq!(run_sql(&app, &ann, &read(format!("VERSION => {v1}"))).await.unwrap(), "1 x\n2 y", "its reader reads its past: the same table");
+            drop_past_its_time(&app, "t").await;
+            for _ in 0..2 {
+                sleep3().await;
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+            }
+            let e = run_sql(&app, &node, &read(format!("VERSION => {v1}"))).await.expect_err("no longer kept");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("no longer kept"), "{e:#}");
+            assert_eq!(run_sql(&app, &node, &read(format!("VERSION => {v}"))).await.unwrap(), "2 w\n3 z", "its own past stays");
+            assert_eq!(run_sql(&app, &node, "SELECT a, b FROM t ORDER BY a").await.unwrap(), "2 w\n3 z\n4 u", "its folder stays: the table uses it");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// I12b: what a give-out kept aside names stays through its table's own orphan pass while it is kept, and goes a day after it expires; a
+    /// table given out and dropped with PURGE keeps its folder while what it kept aside is kept, and the folder goes whole once that expires.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_give_out_kept_aside_stays_while_it_is_kept() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            async fn aside_of(app: &crate::app::App, name: &str) -> String {
+                app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().in_place_of.expect("kept aside")
+            }
+            for sql in ["CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1)", "ALTER TABLE t SET USING iceberg"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let folder = own_metadata(&app, "t").await.0.split("/metadata/").next().unwrap().to_string();
+            // (an object only the entry kept aside names, as a Pondra manifest it reads its files by)
+            let kept = format!("{folder}/_manifests/kept-aside.avro");
+            put_x(&app, &kept).await;
+            let aside = aside_of(&app, "t").await;
+            let mut d = app.lake.cat.get::<crate::ddl::Dropped>(&aside).await.unwrap().unwrap();
+            d.meta.garbage.push((kept.clone(), 0));
+            app.lake.cat.commit(vec![(aside.clone(), crate::store::json(&d))], &[]).await.unwrap();
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            crate::tier::own_upkeep(&app.lake, "t", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
+            assert!(under(&app, &folder).await.contains(&kept), "named while kept aside");
+            drop_past_its_time(&app, "t").await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            crate::tier::own_upkeep(&app.lake, "t", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
+            assert!(!under(&app, &folder).await.contains(&kept), "a day old once it expired: it goes");
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM t").await.unwrap(), "1", "the table's own files stay");
+            // (purged: its folder stays while what it kept aside is kept, then goes whole)
+            for sql in ["CREATE TABLE u (a INT)", "INSERT INTO u VALUES (1)", "ALTER TABLE u SET USING iceberg", "INSERT INTO u VALUES (2)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let folder_u = own_metadata(&app, "u").await.0.split("/metadata/").next().unwrap().to_string();
+            let aside_u = aside_of(&app, "u").await;
+            run_sql(&app, &node, "DROP TABLE u PURGE").await.unwrap();
+            sleep3().await;
+            crate::tier::expire(&app.lake, 0).await.unwrap(); // (its purged drop expires; what it kept aside holds the folder)
+            assert!(!under(&app, &folder_u).await.is_empty(), "held by what it kept aside");
+            // (that expires now, its time up to now: every object of the folder is within it)
+            let mut d = app.lake.cat.get::<crate::ddl::Dropped>(&aside_u).await.unwrap().unwrap();
+            d.keep_ms = crate::log::now_ms() - d.at_ms;
+            app.lake.cat.commit(vec![(aside_u.clone(), crate::store::json(&d))], &[]).await.unwrap();
+            sleep3().await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(under(&app, &folder_u).await.is_empty(), "its folder goes whole once nothing keeps it");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
 }
