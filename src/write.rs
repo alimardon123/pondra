@@ -2357,12 +2357,22 @@ fn refusals(rows: datafusion::execution::SendableRecordBatchStream) -> datafusio
     Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, worded))
 }
 
-/// A write rule's refusal as a stream's error: a DataFusion error (a cast's, `casts::into`) as it is, so `codes::of` finds
-/// its code; any other inside it.
+/// A write rule's refusal as a stream's error: a DataFusion error (a cast's, `casts::into`) as it is, a coded refusal or a
+/// rule's violation boxed as itself, so `codes::of` finds its code (a held type's 22001 or 22P02 by INSERT … SELECT was
+/// XX000, 12-13); any other inside it.
 fn refused(e: anyhow::Error) -> datafusion::error::DataFusionError {
-    match e.downcast::<datafusion::error::DataFusionError>() {
-        Ok(d) => d,
-        Err(e) => datafusion::error::DataFusionError::External(e.into()),
+    use datafusion::error::DataFusionError::External;
+    let e = match e.downcast::<datafusion::error::DataFusionError>() {
+        Ok(d) => return d,
+        Err(e) => e,
+    };
+    let e = match e.downcast::<crate::codes::Coded>() {
+        Ok(c) => return External(Box::new(c)),
+        Err(e) => e,
+    };
+    match e.downcast::<crate::codes::Violation>() {
+        Ok(v) => External(Box::new(v)),
+        Err(e) => External(e.into()),
     }
 }
 
