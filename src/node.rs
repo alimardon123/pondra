@@ -12262,9 +12262,10 @@ mod tests {
     /// are the ones the unfiltered rows give.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn health_works_out_the_keys_of_the_tables_it_names() {
-        use datafusion::arrow::array::{AsArray, RecordBatch};
+        use datafusion::arrow::array::{Array, AsArray, RecordBatch};
         crate::auth::as_node(async {
             let (app, _marks) = lake_app().await;
+            crate::format::alone(&app.lake).await.unwrap(); // (format 17: every entry stamped from here)
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE ka (x BIGINT, CONSTRAINT ka_x UNIQUE (x) NOT ENFORCED)", "CREATE TABLE kb (x BIGINT, CONSTRAINT kb_x UNIQUE (x) NOT ENFORCED)"] {
                 Box::pin(crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
@@ -12284,10 +12285,43 @@ mod tests {
             let want: Vec<(String, String)> = keys_of(&[every]).into_iter().filter(|(t, _)| t == "ka").collect();
             assert_eq!(keys_of(&[only.clone()]), want, "the rows for ka are the ones the unfiltered keys give");
             assert_eq!(keys_of(&[only]), [("ka".to_string(), "ka_x".to_string())]);
-            // (the plan of one table's health: the filter reaches the keys' scan, which reads what it names)
-            let plan = app.query("EXPLAIN SELECT fact, name FROM pondra.health WHERE table_name = 'ka'", None, &node.scope).await.unwrap();
-            eprintln!("HEALTH PLAN {:?}", plan.iter().map(|b| b.num_rows()).sum::<usize>());
-            for b in &plan { for r in 0..b.num_rows() { for c in 0..b.num_columns() { eprintln!("PLAN {}", datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap()); } } }
+            // (the plan: the health query's filter reaches the keys' scan, which then reads ka alone; the filter is also
+            // applied above it, as Inexact filters are)
+            let plan_text = |plan: &[RecordBatch]| -> String {
+                plan.iter().flat_map(|b| {
+                    let c = b.column(b.num_columns() - 1).as_string::<i32>().clone();
+                    (0..c.len()).map(|i| c.value(i).to_string()).collect::<Vec<_>>()
+                }).collect::<Vec<_>>().join("\n")
+            };
+            let text = plan_text(&app.query("EXPLAIN SELECT fact, name FROM pondra.health WHERE table_name = 'ka'", None, &node.scope).await.unwrap());
+            assert!(text.lines().any(|l| l.contains("TableScan: __health_keys") && l.contains(r#"partial_filters=[__health_keys.table_name = Utf8("ka")]"#)), "the keys' scan carries table_name = 'ka': {text}");
+            let text_in = plan_text(&app.query("EXPLAIN SELECT fact, name FROM pondra.health WHERE table_name IN ('ka', 'kb')", None, &node.scope).await.unwrap());
+            assert!(text_in.lines().any(|l| l.contains("TableScan: __health_keys") && l.contains("partial_filters=[") && l.contains(r#"Utf8("kb")"#)), "IN names the two tables, pushed to the keys' scan: {text_in}");
+            // (the helper gives what the listing gives for the names it lists, and none it can't see)
+            let items = |l: &[crate::ddl::Listed]| l.iter().map(|o| (o.kind, crate::text::join(&o.schema, &o.name))).collect::<Vec<_>>();
+            let named = crate::ddl::listed_named(&app.lake, &node.scope, Some(&std::collections::HashSet::from(["ka".to_string(), "nope".to_string()]))).await.unwrap();
+            let all = crate::ddl::listed_for(&app.lake, &node.scope).await.unwrap();
+            let want_items: Vec<_> = items(&all).into_iter().filter(|(_, n)| n == "ka").collect();
+            assert_eq!(items(&named), want_items, "the named listing is the listing's items for ka");
+            let blind = crate::rights::Scope::nothing();
+            let (none, asked_blind) = crate::health::keys(&app.lake, &state, None, &blind, Some(&wanted)).await.unwrap();
+            assert!(asked_blind.is_empty() && keys_of(&[none]).is_empty(), "a scope that can't see ka reads none of its keys");
+            assert!(crate::ddl::listed_named(&app.lake, &blind, Some(&wanted)).await.unwrap().is_empty());
+            // (an empty list of names reads nothing, and no `IN ()`)
+            let (empty, asked_none) = crate::health::keys(&app.lake, &state, None, &node.scope, Some(&std::collections::HashSet::new())).await.unwrap();
+            assert!(asked_none.is_empty() && keys_of(&[empty]).is_empty(), "no name, no key");
+            // (the monitors' kept rows, filtered to the named tables: ka's count is read from them)
+            Box::pin(app.tier_all(0)).await.unwrap();
+            crate::monitors::sweep_most(app.clone(), usize::MAX).await.unwrap();
+            let kept = {
+                let ctx = crate::query::session_for(&app.lake, "", "", None, &node.scope).await.unwrap();
+                let meta = app.lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
+                crate::query::named(&ctx, crate::query::table_view(&app.lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node.scope).await.unwrap(), &meta, false).unwrap()
+            };
+            let (with_kept, _) = crate::health::keys(&app.lake, &state, Some(kept), &node.scope, Some(&wanted)).await.unwrap();
+            let details: Vec<String> = with_kept.column_by_name("detail").unwrap().as_string::<i32>().iter().flatten().map(str::to_string).collect();
+            assert_eq!(keys_of(&[with_kept]), [("ka".to_string(), "ka_x".to_string())], "with the kept rows, ka's key row");
+            assert!(details.iter().all(|d| !d.contains("not counted yet")), "ka was counted by the sweep: {details:?}");
         })
         .await;
     }
@@ -12351,10 +12385,12 @@ mod tests {
             write("INSERT INTO ka VALUES (2)").await;
             write("INSERT INTO kc VALUES (2)").await;
             Box::pin(app.tier_all(0)).await.unwrap();
+            crate::monitors::forget(&lake); // (a node that starts to lead: the last fact reached is read from the rows)
             sweep().await.unwrap();
             assert_eq!(counted().await, ["ka 2", "kb 1", "kc 1"], "ka, which moved first, counted");
             write("INSERT INTO ka VALUES (3)").await;
             Box::pin(app.tier_all(0)).await.unwrap();
+            crate::monitors::forget(&lake); // (and again: a new leader, from the rows)
             sweep().await.unwrap();
             assert_eq!(counted().await, ["ka 2", "kb 1", "kc 2"], "ka moved again, but the sweep goes on to kc, which waited");
             marks.abort();

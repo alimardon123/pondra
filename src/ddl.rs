@@ -208,17 +208,7 @@ pub async fn listed_in(lake: &Lake, scope: &crate::rights::Scope, attached: bool
         // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there)
         let about: std::collections::HashMap<String, String> =
             l.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
-        let mut materialized: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for (k, v) in l.cat.scan::<Value>("v/", "v0").await? {
-            let sql = crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default());
-            // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
-            // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
-            // attached lake's record this build can't read still lists, as a view keeping none)
-            let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
-            materialized.extend(kept.map(|kept| (kept, sql.clone())));
-            materialized.insert(k[2..].to_string(), sql);
-        }
-        materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
+        let materialized = materialized_in(&l).await?;
         for (name, m) in crate::store::TABLES.all(&l.cat).await? {
             if crate::sys::hidden(&name) {
                 continue;
@@ -245,6 +235,68 @@ pub async fn listed_in(lake: &Lake, scope: &crate::rights::Scope, attached: bool
             }
             None => false,
         });
+    }
+    Ok(all)
+}
+
+/// The materialized views of `l` by name, and their kept tables (a window view's `_final`, an EMIT FINAL view's groups, a
+/// once view's `into`, and the kept views of other kinds), each with the SQL that keeps it: what `listed_in` tells a table is one.
+async fn materialized_in(l: &Lake) -> Result<std::collections::HashMap<String, String>> {
+    let mut materialized: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (k, v) in l.cat.scan::<Value>("v/", "v0").await? {
+        let sql = crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default());
+        // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
+        // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
+        // attached lake's record this build can't read still lists, as a view keeping none)
+        let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
+        materialized.extend(kept.map(|kept| (kept, sql.clone())));
+        materialized.insert(k[2..].to_string(), sql);
+    }
+    materialized.extend(crate::objects::kept_views(l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
+    Ok(materialized)
+}
+
+/// `listed_for`, or the items of this lake for the names `wanted` lists (None: every one). A name is looked up on its own:
+/// its table's record and its view's, its comment and its rights (`seen`), so a query that names one table reads that table's
+/// records alone (`materialized_in` still reads the views' records, a kept table's name being in its view's). Gives what
+/// `listed_for` gives for those names: the same items, as parity is tested.
+pub async fn listed_named(lake: &Lake, scope: &crate::rights::Scope, wanted: Option<&std::collections::HashSet<String>>) -> Result<Vec<Listed>> {
+    let Some(wanted) = wanted else { return listed_for(lake, scope).await };
+    let mut names: Vec<&String> = wanted.iter().collect();
+    names.sort();
+    let mut all = vec![];
+    if names.is_empty() {
+        return Ok(all); // (no name, nothing listed: no `IN ()` either)
+    }
+    let (here, materialized) = (lake_name(lake), materialized_in(lake).await?);
+    for name in names {
+        let (schema, table) = split(name);
+        let rights = match scope.whole() {
+            true => None,
+            false => match seen(scope, None, schema, table) {
+                Some(s) => Some(s),
+                None => continue, // (none of it is the asker's to see)
+            },
+        };
+        let about = lake.cat.get::<String>(&format!("cm/relation/{name}")).await?;
+        let mut items = vec![];
+        if !crate::sys::hidden(name) {
+            if let Some(m) = lake.cat.meta(&crate::store::table_key(name)).await? {
+                let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
+                let kind = if found.is_some() { "materialized view" } else { "table" };
+                let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
+                items.push(Listed { lake: here.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.clone(), columns_about: Default::default(), own: m.about.clone() });
+            }
+        }
+        if let Some(v) = lake.cat.get::<StoredView>(&query_key(name)).await? {
+            items.push(Listed { lake: here.clone(), schema: schema.into(), name: table.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
+        }
+        for mut o in items {
+            if let Some(s) = &rights {
+                (o.shown, o.whole, o.filtered) = (s.shown.clone(), s.whole, s.filtered);
+            }
+            all.push(o);
+        }
     }
     Ok(all)
 }

@@ -50,8 +50,9 @@ pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind {
     vital: false,
 };
 
-/// What the sweep kept last, as its rows say: the version of each table, and the version each key fact was counted at.
-type Marks = (HashMap<String, u64>, HashMap<(String, String), u64>);
+/// What the sweep kept last, as its rows say: the version of each table, the version each key fact was counted at, and the
+/// last key fact it wrote a count of (the next sweep starts after it, L2). Read from the rows by a node that starts to lead.
+type Marks = (HashMap<String, u64>, HashMap<(String, String), u64>, Option<(String, String)>);
 
 /// Objects with key facts to count: each name, its facts, and a stored view's tables (through the views it reads), so
 /// its version is read from those alone (`version_of`).
@@ -64,7 +65,6 @@ pub(crate) struct Kept {
     marks: Mutex<Option<Marks>>,
     holders: Mutex<Option<BTreeSet<String>>>,
     views: Mutex<Option<(u64, Objects)>>,
-    reached: Mutex<Option<(String, String)>>, // (the last key fact a sweep reached: the next one starts after it, L2)
     warned: Mutex<HashMap<(String, String), u64>>, // (each key fact whose count failed, at the version its error was logged for)
     producer: String,
     seq: AtomicU64,
@@ -73,7 +73,7 @@ pub(crate) struct Kept {
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "monitors";
     const ABOUT: &'static str = "the version of each table and key fact its monitors' sweep kept last in pondra$monitors, the tables with a key fact to count, and the producer its rows go in under";
-    fn make() -> Self { Kept { marks: Mutex::new(None), holders: Mutex::new(None), views: Mutex::new(None), reached: Mutex::new(None), warned: Mutex::new(HashMap::new()), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
+    fn make() -> Self { Kept { marks: Mutex::new(None), holders: Mutex::new(None), views: Mutex::new(None), warned: Mutex::new(HashMap::new()), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
 }
 
 /// One sweep: the newest version of each table looked at (`FULL`) whose record tells one newer than the one kept last. A
@@ -93,7 +93,7 @@ async fn sweep_tables(app: &crate::app::App, most: usize) -> Result<()> {
     let lake = &app.lake;
     let kept = lake.state::<Kept>()?;
     let taken = kept.marks.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let (mut marks, mut counted) = match taken {
+    let (mut marks, mut counted, after) = match taken {
         Some(m) => m,
         None => Box::pin(marks(lake)).await?,
     };
@@ -125,7 +125,7 @@ async fn sweep_tables(app: &crate::app::App, most: usize) -> Result<()> {
         rows.extend(of);
         marks.insert(name.clone(), version);
     }
-    let keys = Box::pin(count_keys(lake, &kept, &holders, &mut counted, most)).await?;
+    let (keys, reached) = Box::pin(count_keys(lake, &kept, &holders, &mut counted, after.clone(), most)).await?;
     let mut batches = vec![];
     if !rows.is_empty() {
         batches.push(kept_batch(&rows, None)?);
@@ -143,9 +143,9 @@ async fn sweep_tables(app: &crate::app::App, most: usize) -> Result<()> {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
         let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false, for_table: None }; // (its own table: no other takes its name)
-        Box::pin(app.log()?.append(TABLE.into(), src, batch)).await?;
+        Box::pin(app.log()?.append(TABLE.into(), src, batch)).await?; // (the rows are in before the sweep moves on: a failure reads them again)
     }
-    *kept.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some((marks, counted));
+    *kept.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some((marks, counted, reached.or(after)));
     *kept.holders.lock().unwrap_or_else(|e| e.into_inner()) = Some(holders);
     Ok(())
 }
@@ -155,21 +155,23 @@ async fn sweep_tables(app: &crate::app::App, most: usize) -> Result<()> {
 pub(crate) fn countable(c: &Constraint) -> bool { !c.enforced && (c.kind != Kind::ForeignKey || c.on.is_none()) }
 
 /// One key fact's count: its object, its name, the version it was counted at, when (µs), and the rows that break it
-/// (None: not counted, its count ran past `KEY_CAP`).
+/// (None: not counted, its count ran past `KEY_CAP`, or it failed: then `note` says why).
 struct Counted {
     object: String,
     fact: String,
     version: u64,
     at: i64,
     rows: Option<u64>,
+    note: Option<String>,
 }
 
 /// The key facts of `holders` (tables) and of the stored views whose version moved since they were counted (`counted`,
 /// which it moves on), each counted as the node reads it, while `KEY_BUDGET` lasts and at most `most` of them. They are
-/// taken in one order from the one after the last key fact the previous sweep reached (`Kept::reached`), wrapping round,
-/// so a fact that comes late in the order is counted too (L2). A count that fails is logged once per version, and counted
-/// again at the next one.
-async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>, most: usize) -> Result<Vec<Counted>> {
+/// taken in one order from the one after `after` (the last key fact the previous sweep wrote, as its rows say: `marks`),
+/// wrapping round, so a fact that comes late in the order is counted too (L2). It returns the counts and the last fact it
+/// wrote one of (None: none). A count that fails is written as a row too, with its error (`note`), and counted again when
+/// its version moves, as a timeout is.
+async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>, after: Option<(String, String)>, most: usize) -> Result<(Vec<Counted>, Option<(String, String)>)> {
     let mut objects: Objects = vec![];
     for name in holders {
         objects.extend(crate::facts::key_facts_in(lake, name).await?.map(|facts| (name.clone(), facts, None)));
@@ -192,9 +194,11 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
     *kept.views.lock().unwrap_or_else(|e| e.into_inner()) = Some((rest, views));
     // (each fact not counted at its version yet, in one order, from the one after the last one reached)
     let mut work: Vec<(String, Constraint, u64)> = vec![];
+    let mut live: std::collections::HashSet<(String, String)> = std::collections::HashSet::new(); // (every key fact now: what `warned` keeps)
     for (object, facts, read) in objects {
         let own = Box::pin(version_of(lake, &object, read.as_deref())).await?;
         for c in facts.into_iter().filter(countable) {
+            live.insert((object.clone(), c.name.clone()));
             let version = match &c.references {
                 Some((parent, _)) => own.max(Box::pin(version_of(lake, parent, None)).await?),
                 None => own,
@@ -205,8 +209,8 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
             work.push((object.clone(), c, version));
         }
     }
+    kept.warned.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| live.contains(k)); // (a fact that is gone is forgotten)
     work.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
-    let after = kept.reached.lock().unwrap_or_else(|e| e.into_inner()).clone(); // (read, and let go, before any await)
     let start = after.map_or(0, |(o, f)| work.partition_point(|w| (w.0.as_str(), w.1.name.as_str()) <= (o.as_str(), f.as_str())));
     work.rotate_left(start);
     let (deadline, mut out, mut reached) = (crate::clock::Instant::now() + KEY_BUDGET, vec![], None);
@@ -215,26 +219,23 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
             break; // (the rest wait for the next sweep, from the one reached last)
         }
         let key = (object.clone(), c.name.clone());
-        reached = Some(key.clone());
-        let rows = match tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, &c, lake.visible()))).await {
-            Ok(Ok(Some(n))) => Some(n),
+        let (rows, note) = match tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, &c, lake.visible()))).await {
+            Ok(Ok(Some(n))) => (Some(n), None),
             Ok(Ok(None)) => continue, // (a fact with no columns: nothing said)
             Ok(Err(e)) => {
-                // (no note column in the monitors' rows to keep it in: logged, and counted again once the version moves or the next sweep, as it is new)
+                let note = format!("{e:#}");
                 if kept.warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), version) != Some(version) {
-                    eprintln!("key fact {} of {object}: its count failed: {e:#}", c.name);
+                    eprintln!("key fact {} of {object}: its count failed: {note}", c.name); // (once per version)
                 }
-                continue;
+                (None, Some(note))
             }
-            Err(_) => None,
+            Err(_) => (None, None),
         };
-        counted.insert(key, version);
-        out.push(Counted { object: object.clone(), fact: c.name.clone(), version, at: crate::clock::wall_us() as i64, rows });
+        counted.insert(key.clone(), version);
+        out.push(Counted { object: object.clone(), fact: c.name.clone(), version, at: crate::clock::wall_us() as i64, rows, note });
+        reached = Some(key); // (the last one written: the rows say it, so a node that starts to lead reads it back)
     }
-    if let Some(key) = reached {
-        *kept.reached.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
-    }
-    Ok(out)
+    Ok((out, reached))
 }
 
 /// The version a key fact of `object` is counted at: a table's newest version (a commit that changed its files, as
@@ -271,6 +272,7 @@ fn key_batch(counted: &[Counted]) -> Result<datafusion::arrow::array::RecordBatc
             "fact" => std::sync::Arc::new(counted.iter().map(|c| Some(c.fact.as_str())).collect::<StringArray>()),
             "version" => std::sync::Arc::new(counted.iter().map(|c| Some(c.version as i64)).collect::<Int64Array>()),
             "rows" => std::sync::Arc::new(counted.iter().map(|c| c.rows.map(|n| n as i64)).collect::<Int64Array>()),
+            "note" => std::sync::Arc::new(counted.iter().map(|c| c.note.as_deref()).collect::<StringArray>()),
             "at" => std::sync::Arc::new(counted.iter().map(|c| Some(c.at)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")),
             _ => new_null_array(ty, counted.len()),
         }
@@ -300,16 +302,27 @@ async fn marks(lake: &Lake) -> Result<Marks> {
             };
         }
     }
+    // (the last key fact written: the newest `at` of the fact rows, as the sweep reached it, L2)
+    for b in crate::engine::sql(&ctx, "SELECT table_name, fact FROM __kept WHERE fact IS NOT NULL AND at IS NOT NULL ORDER BY at DESC LIMIT 1").await?.collect().await? {
+        let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8); // (text is read as views)
+        let (names, facts) = (text(0)?, text(1)?);
+        let (names, facts) = (names.as_string::<i32>(), facts.as_string::<i32>());
+        if b.num_rows() > 0 && !names.is_null(0) && !facts.is_null(0) {
+            marks.2 = Some((names.value(0).to_string(), facts.value(0).to_string()));
+        }
+    }
     Ok(marks)
 }
 
 /// `pondra$monitors`' columns: `pondra.table_metrics`' (a version's row and its columns'), then `fact`, null on those:
 /// on a row of its own, the key fact of `table_name` (a NOT ENFORCED UNIQUE, PRIMARY KEY or a view's FOREIGN KEY) its
-/// `rows` break, counted at `version` and `at`. Then `stored`: a column's stored name, null on a version's row.
+/// `rows` break, counted at `version` and `at`. Then `stored`: a column's stored name, null on a version's row. Then `note`:
+/// why a key fact's count failed (its `rows` null), null otherwise (a nullable column: no format change, ADR-039 §3).
 pub(crate) fn columns() -> Vec<(String, String)> {
     let mut all = crate::table_metrics::columns();
     all.push(("fact".into(), "Utf8".into()));
     all.push(("stored".into(), "Utf8".into()));
+    all.push(("note".into(), "Utf8".into()));
     all
 }
 
@@ -319,7 +332,8 @@ fn kept_batch(rows: &[crate::table_metrics::Row], fact: Option<&str>) -> Result<
     use datafusion::arrow::array::{RecordBatch, StringArray};
     let facts = std::sync::Arc::new(std::iter::repeat_n(fact, rows.len()).collect::<StringArray>());
     let stored = std::sync::Arc::new(rows.iter().map(|r| r.stored.as_deref()).collect::<StringArray>());
-    Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, [crate::table_metrics::record_batch(rows)?.columns(), &[facts, stored]].concat())?)
+    let note = std::sync::Arc::new(StringArray::new_null(rows.len()));
+    Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, [crate::table_metrics::record_batch(rows)?.columns(), &[facts, stored, note]].concat())?)
 }
 
 /// Leader: the table, made the first time the sweep has rows for it (`Ddl::MonitorsLog`), and given the columns it lacks
