@@ -1082,6 +1082,34 @@ mod tests {
         .await
     }
 
+    /// A CTAS's undo sent again with its job drops the table its job made again: its mark is not left (`once_mark`), so the
+    /// second answer is not a duplicate, and a table a retried statement made again is gone (12-13 audit L1).
+    #[tokio::test]
+    async fn a_ctas_undo_sent_again_with_its_job_drops_the_table_its_job_made_again() {
+        use crate::ddl::Ddl;
+        use crate::write::{handle, once_mark, Request};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let seq = app.seq.as_ref().unwrap();
+            let spec = r#"{"columns": [["id", "Int64"]], "made_by": "j9"}"#;
+            let undo = Ddl::DropTable { name: "t".into(), if_exists: true, purge: true, made_by: Some("j9".into()) };
+            let req = || Request::Ddl(undo.clone(), Some("j9#ddl0".into()));
+            crate::write::create_table(&app.lake, "t", spec).await.unwrap();
+            let first = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_ne!(first, serde_json::json!({"duplicate": true}), "{first}");
+            assert!(run_sql(&app, &node, "SELECT id FROM t").await.is_err(), "the first undo dropped it");
+            crate::write::create_table(&app.lake, "t", spec).await.unwrap(); // (the retried statement makes it again)
+            let again = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
+            assert_ne!(again, serde_json::json!({"duplicate": true}), "{again}");
+            assert!(run_sql(&app, &node, "SELECT id FROM t").await.is_err(), "its job's undo drops the table it made again");
+            assert_eq!(once_mark(Some("j9#ddl0"), &undo), None);
+            let unmade = Ddl::DropTable { name: "t".into(), if_exists: true, purge: true, made_by: None };
+            assert_eq!(once_mark(Some("j9#ddl0"), &unmade).as_deref(), Some("ddl:j9#ddl0:drop_table"));
+        })
+        .await
+    }
+
     /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
     /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
     #[tokio::test]
@@ -12954,6 +12982,43 @@ mod tests {
             let e = run_sql(&app, &bob, "INSERT INTO ice VALUES (3, 'z')").await.expect_err("bob reads only");
             assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An own Iceberg table's refusals name it and what isn't taken on it yet (L12): UPDATE, DELETE … WHERE, a MERGE and what
+    /// runs as one, TRUNCATE beside another table, and a row door's load (`writer::door_rules`), not `rules()`'s words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_refusals_name_it_and_what_it_doesnt_take() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE src (a INT, b TEXT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE p (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO p VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            for (sql, words) in [
+                ("UPDATE ice SET b = 'y'", "UPDATE isn't taken on it yet"),
+                ("DELETE FROM ice WHERE a = 1", "DELETE … WHERE isn't taken"),
+                ("MERGE INTO ice USING src ON ice.a = src.a WHEN MATCHED THEN UPDATE SET b = src.b", "a MERGE, and what runs as one"),
+                ("INSERT INTO ice VALUES (1, 'x') ON CONFLICT (a) DO NOTHING", "a MERGE, and what runs as one"),
+                ("TRUNCATE p, ice", "TRUNCATE it alone"),
+            ] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                let text = format!("{e:#}");
+                assert!(text.contains("ice's versions are kept by iceberg") && text.contains(words), "{sql}: {text}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM p").await.unwrap(), "1");
+            let Err(crate::writer::Refused::Table(e)) = crate::writer::Writer::open(&app, Some(node.clone()), "ice", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await else {
+                panic!("a row door opened an own Iceberg table");
+            };
+            let text = format!("{e:#}");
+            assert!(text.contains("ice's versions are kept by iceberg") && text.contains("row door"), "{text}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

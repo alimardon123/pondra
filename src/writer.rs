@@ -478,6 +478,14 @@ pub struct Writer {
     ask: Ask,
 }
 
+/// A table's rules for a row door or Kafka's produce, or why its rows don't go through Pondra's log, by name (12-13 audit L12).
+pub(crate) fn door_rules(table: &str, meta: &Arc<TableMeta>) -> Result<Arc<crate::rules::Table>> {
+    match meta.kept_by() {
+        Some(f) => Err(TableMeta::kept_elsewhere(table, f, "rows a row door sends (Flight, /append, /insert, Kafka, COPY FROM STDIN) aren't taken on it yet: INSERT or COPY INTO writes them")),
+        None => meta.rules(),
+    }
+}
+
 impl Writer {
     /// `table` for `who`, written as `how` says. The caller's rights come first, so a caller without them learns
     /// nothing of the table, not even whether it is there. Then its entry (a follower catches up first: `table_meta`),
@@ -492,7 +500,7 @@ impl Writer {
         let (other, local) = crate::ddl::resolve(&app.lake, table).await.map_err(Refused::Table)?;
         let Some(other) = other else {
             let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
-            let rules = meta.rules().map_err(Refused::Table)?;
+            let rules = door_rules(table, &meta).map_err(Refused::Table)?;
             return Self::with(app, who, table, meta, rules, how, ask);
         };
         let scope = caller(who.as_ref()).map_or_else(crate::rights::Scope::nothing, |p| p.scope.clone());
@@ -502,7 +510,7 @@ impl Writer {
         let actions = ask.actions(&meta, false);
         crate::users::named_there(ns, &local, &actions, &scope).map_err(Refused::Rights)?; // (as SQL's: `users::across_write`)
         unfiltered_there(&scope, table, &actions)?;
-        let rules = meta.rules().map_err(Refused::Table)?;
+        let rules = door_rules(&local, &meta).map_err(Refused::Table)?;
         let mut w = Self::with(app, who, table, meta, rules, how, ask)?;
         w.there = Some((other, local));
         Ok(w)

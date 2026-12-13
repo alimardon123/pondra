@@ -2793,13 +2793,15 @@ struct OwnWrite {
 }
 
 /// An INSERT into a table this lake keeps in another format (I9d: `CREATE TABLE … USING iceberg`), or its TRUNCATE: a DELETE with
-/// no WHERE, which a one-table TRUNCATE is parsed to (`Stmt::Delete(t, None)`). None for any other statement or table: an UPDATE,
-/// a DELETE with a WHERE and a MERGE of an own table go on to `TableMeta::rules`' refusal.
+/// no WHERE, which a one-table TRUNCATE is parsed to (`Stmt::Delete(t, None)`). None for any other statement or table. An
+/// UPDATE, a DELETE with a WHERE and a MERGE of an own table are refused here by name (what isn't taken yet, L12).
 async fn own_target(app: &crate::app::App, stmt: &Stmt) -> Result<Option<OwnWrite>> {
     let (t, names, query) = match stmt {
         Stmt::Insert(t, q) => (t, None, Some(q)),
         Stmt::InsertInto(t, names, q) => (t, Some(names), Some(q)),
         Stmt::Delete(t, None) => (t, None, None),
+        Stmt::Update(t, ..) | Stmt::Delete(t, Some(_)) => (t, None, None),
+        Stmt::Merge(m) => (&m.target, None, None),
         _ => return Ok(None),
     };
     let Ok((None, table)) = crate::ddl::resolve(&app.lake, t).await else { return Ok(None) }; // (another lake's table: its own leader's)
@@ -2809,6 +2811,16 @@ async fn own_target(app: &crate::app::App, stmt: &Stmt) -> Result<Option<OwnWrit
         entry = app.lake.cat.meta(&table_key(&table)).await?;
     }
     let Some(format) = entry.and_then(|m| m.kept_by().map(str::to_string)) else { return Ok(None) };
+    // (what it doesn't take yet, by name: `rules()`'s words named no table, 12-13 audit L12)
+    let refused = match stmt {
+        Stmt::Update(..) => Some("UPDATE isn't taken on it yet (INSERT and TRUNCATE are)"),
+        Stmt::Delete(_, Some(_)) => Some("DELETE … WHERE isn't taken on it yet (TRUNCATE, or DELETE with no WHERE, is)"),
+        Stmt::Merge(_) => Some("a MERGE, and what runs as one (INSERT … ON CONFLICT or OR IGNORE | REPLACE, UPDATE … FROM, DELETE … USING), isn't taken on it yet"),
+        _ => None,
+    };
+    if let Some(what) = refused {
+        return Err(TableMeta::kept_elsewhere(&table, &format, what));
+    }
     Ok(Some(OwnWrite { table, format, names: names.cloned(), query: query.cloned() }))
 }
 
@@ -2981,6 +2993,12 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
     };
     if crate::txn::open() {
         return all().await;
+    }
+    // (an own table's TRUNCATE is a snapshot of its own, which `txn::as_one` can't hold beside other tables' rows)
+    for table in &tables {
+        if let Some(o) = own_target(app, &Stmt::Delete(table.clone(), None)).await? {
+            return Err(TableMeta::kept_elsewhere(&o.table, &o.format, "TRUNCATE of it with other tables isn't taken yet: TRUNCATE it alone"));
+        }
     }
     Ok(crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
 }
@@ -3879,8 +3897,10 @@ pub(crate) fn once_mark(job: Option<&str>, d: &crate::ddl::Ddl) -> Option<String
     // (a refresh, a backup's or a restore's run, a location's move: `ddl_here` runs them outside the lake's lock, so a check
     // then a mark can't hold; they are records of their own. A pin, an unpin and a backup's take are renewals that never
     // travel with a job: a frozen lake's catalog refuses their `p/` put. A staged step: its job's `sys::next` does the once)
+    // (a CTAS's undo, `made_drop`: `made_by` keeps it to the table its job made, so it runs again; a mark would answer a
+    // retried statement's second undo as done and leave the table it made again, 12-13 audit L1)
     if matches!(d, Ddl::Refresh { .. } | Ddl::RefreshView { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. }
-        | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. })
+        | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. } | Ddl::DropTable { made_by: Some(_), .. })
     {
         return None;
     }
