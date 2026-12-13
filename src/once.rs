@@ -71,8 +71,8 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
 /// `EMIT FINAL`: a session view if the GROUP BY has `SESSION(ts, gap)`, else a view whose
 /// window is its time bucket (`views::create` under `{name}$open`, with the table `name`).
 pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crate::rights::Scope) -> Result<()> {
-    if crate::pattern::wanted(sql) {
-        return crate::matches::create(lake, name, sql, o, scope).await; // (a MATCH_RECOGNIZE has no GROUP BY time bucket: `matches.rs`)
+    if let Some(m) = crate::views::Matchings::get().filter(|m| (m.wanted)(sql)) {
+        return (m.create)(lake, name, sql, o, scope).await; // (a MATCH_RECOGNIZE has no GROUP BY time bucket: `matches.rs`)
     }
     final_options(&o, "each group once, when it's over")?;
     let (select, mut stmt) = select(sql)?;

@@ -61,6 +61,8 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::front::Trees>().add(crate::agent_checks::tree_pass());
         #[cfg(feature = "lake")] // (a materialized view with measures keeps its grain's GROUP BY: M8)
         r.section_mut::<crate::views::Keeps>().0.push(kept);
+        #[cfg(feature = "lake")] // (a view's text as written: its measures' rewrite taken back first, `views::shown`)
+        r.section_mut::<crate::views::TakenBack>().add(10, crate::measures::written);
         ABOUT.iter().for_each(|k| r.section_mut::<crate::about::Keys>().add(k));
         #[cfg(feature = "lake")] // (SHOW CREATE is a node's: `objects.rs`)
         r.section_mut::<crate::objects::Publishers>().add(&crate::publish::MERMAID);

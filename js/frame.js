@@ -141,7 +141,6 @@ export class Expr {
   gtEq(o) { return this._op(">=", o); }
   and(o) { return this._op("AND", o); }
   or(o) { return this._op("OR", o); }
-  not() { return new Expr(`(NOT ${this.sql})`, this.name); }
   neg() { return new Expr(`(- ${this.sql})`, this.name); }
   pow(o) { return new Expr(`power(${this.sql}, ${expr(o).sql})`, this.name); }
   div(o) { return new Expr(`(CAST(${this.sql} AS DOUBLE) / ${expr(o).sql})`, this.name); } // (Polars: always a true division, as a float)
@@ -154,9 +153,6 @@ export class Expr {
   }
 
   cast(dtype) { return new Expr(castSql(this.sql, sqlType(dtype)), this.name); }
-  isNull() { return new Expr(`(${this.sql} IS NULL)`, this.name); }
-  isNotNull() { return new Expr(`(${this.sql} IS NOT NULL)`, this.name); }
-  isNan() { return this._fn("isnan"); }
 
   isIn(values) {
     if (values instanceof Frame) throw new Error("isIn takes a list of values here: a frame's values are a join or a semi join");
@@ -169,10 +165,6 @@ export class Expr {
     return new Expr(`(${this.sql} ${lo} ${expr(lower).sql} AND ${this.sql} ${hi} ${expr(upper).sql})`, this.name);
   }
 
-  fillNull(value) { return this._fn("coalesce", [value]); }
-  fillNan(value) { return new Expr(`CASE WHEN isnan(${this.sql}) THEN ${expr(value).sql} ELSE ${this.sql} END`, this.name); }
-  abs() { return this._fn("abs"); }
-
   /** Polars' rounding: a half to the even neighbour (SQL's round() goes away from zero). */
   round(decimals = 0, { mode = "half_to_even" } = {}) {
     if (mode !== "half_to_even") return this._fn("round", [lit(decimals)]);
@@ -181,11 +173,7 @@ export class Expr {
     return new Expr(`(CASE WHEN abs(${x} - trunc(${x})) = 0.5 THEN 2 * round(${x} / 2) ELSE round(${x}) END / ${k})`, this.name);
   }
 
-  sqrt() { return this._fn("sqrt"); }
-  exp() { return this._fn("exp"); }
   log(base = Math.E) { return base === Math.E ? this._fn("ln") : new Expr(`log(${literal(base)}, ${this.sql})`, this.name); }
-  floor() { return this._fn("floor"); }
-  ceil() { return this._fn("ceil"); }
 
   clip(lower = null, upper = null) { // (null stays null: SQL's greatest() skips nulls)
     let e = lower == null ? this : new Expr(`greatest(${this.sql}, ${expr(lower).sql})`, this.name);
@@ -194,20 +182,8 @@ export class Expr {
   }
 
   // aggregations (Polars' names; std and var with ddof 1)
-  sum() { return this._fn("sum"); }
-  mean() { return this._fn("avg"); }
-  min() { return this._fn("min"); }
-  max() { return this._fn("max"); }
-  count() { return this._fn("count"); }
-  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END)`, this.name); } // (Polars counts null as a value)
-  first() { return this._fn("first_value"); }
-  last() { return this._fn("last_value"); }
-  median() { return this._fn("median"); }
   std(ddof = 1) { return this._fn(ddof === 1 ? "stddev_samp" : "stddev_pop"); }
   var(ddof = 1) { return this._fn(ddof === 1 ? "var_samp" : "var_pop"); }
-  quantile(q) { return new Expr(`approx_percentile_cont(${literal(q)}) WITHIN GROUP (ORDER BY ${this.sql})`, this.name); }
-  any() { return this._fn("bool_or"); }
-  all() { return this._fn("bool_and"); }
 
   // windows
   /** This expression per group of rows (SQL's `OVER (PARTITION BY … ORDER BY …)`). */
@@ -242,6 +218,32 @@ export class Expr {
     return new Expr(place("", []), this.name, place);
   }
 
+  // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
+  not() { return new Expr(`(NOT ${this.sql})`, this.name); }
+  isNull() { return new Expr(`(${this.sql} IS NULL)`, this.name); }
+  isNotNull() { return new Expr(`(${this.sql} IS NOT NULL)`, this.name); }
+  isNan() { return new Expr(`isnan(${this.sql})`, this.name); }
+  fillNull(value) { return new Expr(`coalesce(${this.sql}, ${expr(value).sql})`, this.name); }
+  fillNan(value) { return new Expr(`CASE WHEN isnan(${this.sql}) THEN ${expr(value).sql} ELSE ${this.sql} END`, this.name); }
+  abs() { return new Expr(`abs(${this.sql})`, this.name); }
+  sqrt() { return new Expr(`sqrt(${this.sql})`, this.name); }
+  exp() { return new Expr(`exp(${this.sql})`, this.name); }
+  floor() { return new Expr(`floor(${this.sql})`, this.name); }
+  ceil() { return new Expr(`ceil(${this.sql})`, this.name); }
+  sum() { return new Expr(`sum(${this.sql})`, this.name); }
+  mean() { return new Expr(`avg(${this.sql})`, this.name); }
+  min() { return new Expr(`min(${this.sql})`, this.name); }
+  max() { return new Expr(`max(${this.sql})`, this.name); }
+  count() { return new Expr(`count(${this.sql})`, this.name); }
+  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END)`, this.name); }
+  first() { return new Expr(`first_value(${this.sql})`, this.name); }
+  last() { return new Expr(`last_value(${this.sql})`, this.name); }
+  median() { return new Expr(`median(${this.sql})`, this.name); }
+  quantile(q) { return new Expr(`approx_percentile_cont(${literal(q)}) WITHIN GROUP (ORDER BY ${this.sql})`, this.name); }
+  any() { return new Expr(`bool_or(${this.sql})`, this.name); }
+  all() { return new Expr(`bool_and(${this.sql})`, this.name); }
+  // --- end of the verbs from tools/frame_verbs.json ---
+
   get str() { return new StrNs(this); }
   get dt() { return new DtNs(this); }
 }
@@ -250,26 +252,28 @@ export class Expr {
 class StrNs {
   constructor(e) { this.e = e; }
   _f(f, ...args) { return this.e._fn(f, args.map((a) => (a instanceof Expr ? a : lit(a)))); }
-  toLowercase() { return this._f("lower"); }
-  toUppercase() { return this._f("upper"); }
-  lenChars() { return this._f("character_length"); }
-  lenBytes() { return this._f("octet_length"); }
 
   contains(pattern, { literal: asText = false } = {}) {
     return asText ? new Expr(`(strpos(${this.e.sql}, ${literal(pattern)}) > 0)`, this.e.name) : this._f("regexp_like", pattern);
   }
-
-  startsWith(prefix) { return this._f("starts_with", prefix); }
-  endsWith(suffix) { return this._f("ends_with", suffix); }
 
   replace(pattern, value, { literal: asText = false } = {}) { return this._f("regexp_replace", asText ? pyEscape(pattern) : pattern, value); }
   replaceAll(pattern, value, { literal: asText = false } = {}) { return this._f("regexp_replace", asText ? pyEscape(pattern) : pattern, value, "g"); }
 
   slice(offset, length = null) { return length == null ? this._f("substr", offset + 1) : this._f("substr", offset + 1, length); }
   stripChars(characters = null) { return characters == null ? this._f("trim") : new Expr(`btrim(${this.e.sql}, ${literal(characters)})`, this.e.name); }
-  split(by) { return this._f("string_to_array", by); }
   toDate(format = null) { return format == null ? this._f("to_date") : this._f("to_date", format); }
   toDatetime(format = null) { return format == null ? this._f("to_timestamp") : this._f("to_timestamp", format); }
+
+  // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
+  toLowercase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
+  toUppercase() { return new Expr(`upper(${this.e.sql})`, this.e.name); }
+  lenChars() { return new Expr(`character_length(${this.e.sql})`, this.e.name); }
+  lenBytes() { return new Expr(`octet_length(${this.e.sql})`, this.e.name); }
+  startsWith(prefix) { return new Expr(`starts_with(${this.e.sql}, ${expr(prefix).sql})`, this.e.name); }
+  endsWith(suffix) { return new Expr(`ends_with(${this.e.sql}, ${expr(suffix).sql})`, this.e.name); }
+  split(by) { return new Expr(`string_to_array(${this.e.sql}, ${expr(by).sql})`, this.e.name); }
+  // --- end of the verbs from tools/frame_verbs.json ---
 }
 
 const UNITS = new Map(Object.entries({ us: "microsecond", ms: "millisecond", s: "second", m: "minute", h: "hour", d: "day", w: "week", mo: "month", q: "quarter", y: "year" }));
@@ -279,17 +283,6 @@ const EPOCH_DIVISORS = new Map([["s", 1_000_000], ["ms", 1_000]]);
 /** `.dt`: date and time functions, with Polars' names. */
 class DtNs {
   constructor(e) { this.e = e; }
-  _part(part) { return new Expr(castSql(`date_part('${part}', ${this.e.sql})`, "BIGINT"), this.e.name); }
-  year() { return this._part("year"); }
-  month() { return this._part("month"); }
-  day() { return this._part("day"); }
-  hour() { return this._part("hour"); }
-  minute() { return this._part("minute"); }
-  second() { return this._part("second"); }
-  quarter() { return this._part("quarter"); }
-  ordinalDay() { return this._part("doy"); }
-  weekday() { return new Expr(castSql(`(date_part('dow', ${this.e.sql}) + 6) % 7 + 1`, "BIGINT"), this.e.name); } // (Monday 1 … Sunday 7)
-  date() { return new Expr(`CAST(${this.e.sql} AS DATE)`, this.e.name); }
 
   /** Down to the start of its `every`: "1h", "15m", "1d", "1mo"… */
   truncate(every) {
@@ -302,8 +295,6 @@ class DtNs {
       : new Expr(`date_bin(INTERVAL '${n} ${unit}s', ${this.e.sql}, TIMESTAMP '1970-01-01')`, this.e.name);
   }
 
-  strftime(format) { return new Expr(`to_char(${this.e.sql}, ${literal(format)})`, this.e.name); }
-
   epoch(timeUnit = "us") {
     if (!["s", "ms", "us", "ns"].includes(timeUnit)) throw new Error(`epoch("${timeUnit}"): s, ms, us or ns`);
     // The same SQL as frame.py's: the microseconds since 1970 in integers, then whole units floored as Polars floors them
@@ -314,6 +305,20 @@ class DtNs {
     const d = EPOCH_DIVISORS.get(timeUnit);
     return new Expr(`(${u} - ((${u} % ${d}) + ${d}) % ${d}) / ${d}`, this.e.name);
   }
+
+  // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
+  year() { return new Expr(`CAST(pondra_truncate(date_part('year', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  month() { return new Expr(`CAST(pondra_truncate(date_part('month', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  day() { return new Expr(`CAST(pondra_truncate(date_part('day', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  hour() { return new Expr(`CAST(pondra_truncate(date_part('hour', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  minute() { return new Expr(`CAST(pondra_truncate(date_part('minute', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  second() { return new Expr(`CAST(pondra_truncate(date_part('second', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  quarter() { return new Expr(`CAST(pondra_truncate(date_part('quarter', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  ordinalDay() { return new Expr(`CAST(pondra_truncate(date_part('doy', ${this.e.sql})) AS BIGINT)`, this.e.name); }
+  weekday() { return new Expr(`CAST(pondra_truncate((date_part('dow', ${this.e.sql}) + 6) % 7 + 1) AS BIGINT)`, this.e.name); }
+  date() { return new Expr(`CAST(${this.e.sql} AS DATE)`, this.e.name); }
+  strftime(format) { return new Expr(`to_char(${this.e.sql}, ${literal(format)})`, this.e.name); }
+  // --- end of the verbs from tools/frame_verbs.json ---
 }
 
 /** A column: `col("amount")`, `col("s.amount")` (of the table called s), `col("*")`. */

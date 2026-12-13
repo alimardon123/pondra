@@ -272,6 +272,8 @@ pub struct Ack {
     pub moved: bool, // rows put by the table's columns in another order than its own now (a move its node hadn't seen: `Part::placed`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool, // rows a node packed before the table's rules changed or views joined it (`Part::rules`, `TableMeta::looked_up`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool, // rows for a table another format keeps (I9d's net: its rows never go through Pondra's log); `refused` is set too
     #[serde(default)]
     pub row: u64, // where the rows start among the table's rows in `seg` (their `_ord`: `ord(seg, row)`)
     #[serde(default)]
@@ -659,8 +661,14 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
     }
 }
 
+/// What rows for a table another format keeps are answered (I9d: its rows never go through Pondra's log).
+pub fn kept(table: &str) -> String { format!("{table}'s versions are kept by another format (CREATE TABLE … USING …): its rows aren't written through Pondra's log") }
+
 /// An append's answer: its ack, or why the sequencer refused it.
 pub(crate) fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
+    if ack.kept {
+        return Err(kept(&a.table).into());
+    }
     match (ack.refused, ack.gone, ack.moved, ack.stale) {
         (true, _, _, _) => Err(format!("{} has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", a.table).into()),
         (_, true, _, _) => Err(format!("no table {}", a.table).into()),
@@ -1025,6 +1033,17 @@ const RECHECK: u64 = 60_000;
 
 fn expiry_key(due: u64, producer: &str) -> String { format!("{EXPIRY}{due:020}/{producer}") }
 
+/// A mark the leader commits by itself, outside the sequencer (a statement's DDL's: `write::apply_once`):
+/// seq 1, with the expiry key `keyed` gives a sequenced one's, so `settle` lets it go after its window.
+pub(crate) fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
+    let mut puts = vec![(producer_key(producer), json(&1u64))];
+    let kept = kept_ms(producer, now);
+    if kept > 0 {
+        puts.push((expiry_key(now + kept, producer), json(&1u64)));
+    }
+    puts
+}
+
 /// A job id for a write that names none: `auto-` and 32 hex digits, kept for the retry window (`store::kept_ms`).
 pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) }
 
@@ -1356,6 +1375,11 @@ async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &m
             match meta {
                 None => acks[i].gone = true,
                 Some(m) if p.src.as_ref().and_then(|s| s.for_table.as_deref()).is_some_and(|id| m.marks.as_deref() != Some(id)) => acks[i].gone = true, // (made for another table that had the name: `Src::for_table`)
+                Some(m) if m.kept_by().is_some() => {
+                    // (I9d's safety net: a node refuses them first, `TableMeta::rules`; a pointer move's file commit carries no rows)
+                    acks[i].refused = true;
+                    acks[i].kept = true;
+                }
                 Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
                 Some(m) if !f.checked && (m.looked_up || m.taken_back) => acks[i].stale = true,
                 Some(m) if !f.checked && p.rules.as_ref().is_some_and(|r| !r.iter().map(String::as_str).eq(m.rule_ids())) => acks[i].stale = true,

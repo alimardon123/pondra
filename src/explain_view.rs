@@ -245,17 +245,21 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
     }
     say("kept", way_of(v));
     if let Some(r) = &v.rerun {
+        // (when it runs: at its ticks or after its tasks, as its CREATE says (M17), else after a commit to what it reads,
+        // at most once a lag: the guide's "When it moves")
+        let runs = |reads: &[String], timed: bool| match (r.moves.words(None), r.moves.cron.is_some()) {
+            (Some(w), true) => format!("at each tick of {w}, if {} changed since its last run{}", reads.join(", "), if timed { " (or as time passes: now(), another lake's table)" } else { "" }),
+            (Some(w), false) => format!("once each task it follows has ended well in a run of their graph ({w}), never on a commit alone"),
+            (None, _) => format!("after a commit to {}{}", reads.join(", "), if timed { ", and as time passes (now(), another lake's table)" } else { "" }),
+        };
         match &r.full {
-            Some(f) => {
-                let timed = if f.timed { ", and as time passes (now(), another lake's table)" } else { "" };
-                say("runs", format!("after a commit to {}{timed}", f.reads.join(", ")));
-            }
+            Some(f) => say("runs", runs(&f.reads, f.timed)),
             None => {
                 if !r.keys.is_empty() {
                     say("key", format!("{}: the ones a change touches are worked out again", r.keys.join(", ")));
                 }
                 if !r.joins.is_empty() {
-                    say("runs", format!("after a commit to {}", r.joins.join(", ")));
+                    say("runs", runs(&r.joins, false));
                 }
             }
         }
@@ -342,6 +346,12 @@ mod tests {
         let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
         assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
         assert!(get(&ranked, "node").iter().any(|n| n.starts_with("limit: first rows, ")) && get(&ranked, "node").iter().any(|n| n.starts_with("sort: first rows, ")), "{ranked:?}");
+        // (one that moves at ticks or after tasks says so, not "after a commit" (M17); a lag's view still runs after a commit,
+        // at most once a lag)
+        let ticked = said("CREATE MATERIALIZED VIEW ranked SCHEDULE 'cron 0 2 * * * UTC' AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
+        assert_eq!(get(&ticked, "runs"), ["at each tick of SCHEDULE 'cron 0 2 * * * UTC', if orders changed since its last run"], "{ticked:?}");
+        let lagged = said("CREATE MATERIALIZED VIEW ranked SCHEDULE '1 minute' AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
+        assert!(get(&lagged, "runs") == ["after a commit to orders"] && get(&lagged, "lag") == ["at most one run each 1 minute"], "{lagged:?}");
         // (a join's nodes, each side under it: its source's scan and the other table's)
         crate::write::create_table(&lake, "regions", r#"{"columns": [["region", "Utf8"], ["team", "Utf8"]]}"#).await?;
         let joined = said("CREATE MATERIALIZED VIEW teams AS SELECT r.team, max(o.amount) AS most FROM orders o JOIN regions r ON o.region = r.region GROUP BY r.team", false).await?;

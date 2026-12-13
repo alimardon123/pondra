@@ -7,6 +7,7 @@ use crate::store::{Lake, TableMeta};
 use crate::table_record::Spec;
 use anyhow::Result;
 use futures::future::BoxFuture;
+use std::sync::{Arc, Weak};
 
 /// What Pondra does with a format's tables. One an entry doesn't declare is refused by name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,6 +78,9 @@ pub struct TableFormat {
     /// Its tables' files cut into splits of about the bytes given, where the format knows better than its files' own
     /// format does (`splits`). None: by its files' format (every format's today).
     pub splits: Option<fn(&TableMeta, u64) -> Vec<Split>>,
+    /// A new table it keeps (`CREATE TABLE … USING x`, I9c): its first metadata's lake-relative path and bytes, of the entry
+    /// alone (the same entry, the same file). None: this build makes none (Delta's come in 1.1).
+    pub first: Option<fn(&Lake, &str, &TableMeta) -> Result<(String, Vec<u8>)>>,
 }
 
 /// One piece of a table that a member of a spread query reads (step 11.9 deals them): a file, or a range of its bytes,
@@ -196,6 +200,10 @@ pub struct Writer {
     pub columns: for<'a> fn(&'a Lake, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<Vec<String>>>,
     #[allow(clippy::type_complexity)]
     pub copy_table: for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, datafusion::prelude::DataFrame, &'a str, &'a str, bool, bool, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
+    /// An own table's write (I9d, `write_outside::own`): an INSERT's rows (`query`, into the columns the list names), or none in
+    /// place of its rows (`query` None: TRUNCATE), as its next snapshot, whose metadata the leader then points its entry at.
+    #[allow(clippy::type_complexity)]
+    pub own: for<'a> fn(&'a crate::app::App, &'a str, Option<Vec<String>>, Option<&'a str>, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
 }
 
 /// The registry's writer of other engines' tables: one, or none.
@@ -261,6 +269,169 @@ pub(crate) fn outside_id(lake: &str, table: &str, made: Option<(u64, u64)>, form
     uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string()
 }
 
+/// The current metadata of the tables another format keeps (I9b), by metadata file: each file read once, whoever reads its
+/// table next (`at_pointer`), charged to the lake's line as the manifests are (`read_iceberg::Manifests`): the newest 256,
+/// and 64 MiB of them.
+pub struct Current(std::sync::Mutex<crate::ledger::ByteLru<String, Kept>>);
+
+/// A metadata file's resolved table: the record it was made from (weakly: a read of another record re-uses its files, and
+/// a read of this one gets this entry), and the entry a read of that record gets.
+struct Kept {
+    record: Weak<TableMeta>,
+    entry: Arc<TableMeta>,
+}
+
+impl crate::lake_state::LakeState for Current {
+    const NAME: &'static str = "kept_tables";
+    const ABOUT: &'static str = "its tables another format keeps, as their current metadata lists them, by metadata file";
+
+    fn make() -> Self { Current(std::sync::Mutex::new(crate::ledger::ByteLru::new(64 << 20).with_count(256))) }
+
+    fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self) }
+}
+
+impl crate::ledger::Charged for Current {
+    fn held(&self) -> usize { crate::ledger::Charged::held(&self.0) }
+
+    fn give_back(&self, bytes: usize) -> usize { crate::ledger::Charged::give_back(&self.0, bytes) }
+
+    fn gives_back(&self) -> bool { true }
+}
+
+#[cfg(test)]
+impl Current {
+    /// Is `url` (a metadata file's full URL) remembered?
+    pub(crate) fn holds(&self, url: &str) -> bool { self.0.lock().unwrap_or_else(|e| e.into_inner()).contains(url) }
+}
+
+/// An own table's current metadata, as a read of it reads it (`kept_by` set): the metadata its entry names first
+/// (`at_pointer`), never its folder's newest. A table with no `ext` is its own record, as it is.
+pub fn current<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, scope: &'a crate::rights::Scope) -> BoxFuture<'a, Result<Arc<TableMeta>>> {
+    Box::pin(async move {
+        let Some(spec) = meta.ext.as_ref() else { return Ok(meta.clone()) };
+        match spec.urls.first() {
+            Some(pointer) => at_pointer(lake, name, meta, pointer, scope).await,
+            None => Err(TableMeta::kept_elsewhere(name, &spec.format, "it names no metadata")),
+        }
+    })
+}
+
+/// An own table's record `meta` as its metadata file `pointer` lists it: its files (full URLs, read through the format's own
+/// resolve in the table's folder: `ext::in_kept_folder`), its columns matched by name, and the entry's `urls` naming
+/// `pointer`. Cached by the file (`Current`); a read of a record made again since re-uses the cached files.
+pub fn at_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, pointer: &'a str, scope: &'a crate::rights::Scope) -> BoxFuture<'a, Result<Arc<TableMeta>>> {
+    read_pointer(lake, name, meta, pointer, None, scope)
+}
+
+/// `at_pointer`'s read: at the file's current snapshot (`past` None: kept in `Current`), or at the one its format's option for its past names
+/// (`as_of`, I9f: not kept, since `Current` holds each file's current snapshot).
+fn read_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, pointer: &'a str, past: Option<(&'static str, String)>, scope: &'a crate::rights::Scope) -> BoxFuture<'a, Result<Arc<TableMeta>>> {
+    Box::pin(async move {
+        let Some(format) = meta.kept_by() else {
+            return Err(crate::codes::coded("40001", format!("{name} changed while the statement read it: run it again")));
+        };
+        if format != "iceberg" {
+            return Err(TableMeta::kept_elsewhere(name, format, "reads of it come in a later piece"));
+        }
+        let folder = format!("data/{}/", meta.folder(name));
+        if !(pointer.starts_with(&format!("{folder}metadata/")) && pointer.ends_with(".metadata.json") && !crate::lake_files::leaves(pointer)) {
+            return Err(TableMeta::kept_elsewhere(name, format, &format!("its metadata {pointer} isn't a metadata file in its folder")));
+        }
+        let Some(fmt) = named(format) else {
+            return Err(crate::codes::coded("0A000", format!("this build reads no {format} table")));
+        };
+        let at = lake.full(pointer);
+        let kept = lake.state::<Current>().ok().filter(|_| past.is_none()); // (a past read neither takes nor leaves a file's current snapshot, I9f)
+        // (the hit is copied out of the lock first: no guard lives across the fetch below)
+        let hit = match &kept {
+            Some(c) => {
+                let mut g = c.0.lock().unwrap_or_else(|e| e.into_inner());
+                let found = g.get(&at).map(|k| (k.record.upgrade(), k.entry.clone()));
+                found
+            }
+            None => None,
+        };
+        let (files, outside) = match hit {
+            Some((Some(record), k)) if Arc::ptr_eq(&record, meta) => return Ok(k),
+            Some((_, k)) => (k.files.clone(), k.outside.clone()), // (a record changed since, by a COMMENT or a tag: the same files)
+            None => {
+                let spec = Spec { format: format.to_string(), urls: vec![at.clone()], options: past.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() };
+                let r = crate::ext::in_kept_folder(folder.clone(), (fmt.resolve)(lake, &spec, scope)).await?;
+                let mut fetched = r.meta;
+                // (a file the metadata names outside the folder is refused: its own table's files are in it)
+                let rename = |p: &str| -> Result<String> {
+                    lake.inside(p).filter(|rel| rel.starts_with(&folder)).map(|rel| lake.full(&rel)).ok_or_else(|| TableMeta::kept_elsewhere(name, format, &format!("its metadata names {p}, outside its folder")))
+                };
+                for f in fetched.files.iter_mut() {
+                    f.path = rename(&f.path)?;
+                    for d in f.outside.iter_mut().flat_map(|o| o.deletes.iter_mut()) {
+                        match d {
+                            crate::scan::Delete::Vector { path, .. } | crate::scan::Delete::Blob { path, .. } | crate::scan::Delete::Positions { path, .. } | crate::scan::Delete::Equality { path, .. } => *path = rename(path.as_str())?,
+                            crate::scan::Delete::Inline { .. } => {}
+                        }
+                    }
+                }
+                // (the record's live columns, by the name SQL gives them: a column the metadata doesn't name is refused, never NULL)
+                let mut outside = fetched.outside.take().unwrap_or_default();
+                let mut ids = std::collections::BTreeMap::new();
+                for (stored, sql, _) in meta.live() {
+                    let id = outside.field_ids.get(sql).copied().ok_or_else(|| crate::codes::coded("0A000", format!("{name}'s column {sql} isn't in the schema of {pointer}: the table keeps it, so its metadata must too")))?;
+                    ids.insert(stored.to_string(), id);
+                }
+                outside.field_ids = ids;
+                (fetched.files, Some(outside))
+            }
+        };
+        let mut e = (**meta).clone(); // (the record's columns, rights and tags: this read's own)
+        e.files = files;
+        e.outside = outside;
+        e.sealed = None;
+        e.changed = false;
+        if let Some(s) = e.ext.as_mut() {
+            s.urls = vec![pointer.to_string()];
+        }
+        let entry = Arc::new(e);
+        if let Some(c) = kept {
+            let bytes = crate::store::json(&entry.files).len();
+            let left = c.0.lock().unwrap_or_else(|e| e.into_inner()).put(at, Kept { record: Arc::downgrade(meta), entry: entry.clone() }, bytes);
+            drop(left); // (what the put made room by, let go after the lock)
+        }
+        Ok(entry)
+    })
+}
+
+/// A moment of an own table's past (I9f, `as_of`): its snapshot of an id (`AT (VERSION => id)`, `VERSION AS OF id`), or the one current at a
+/// time (microseconds since 1970, UTC: `AT (TIMESTAMP => …)`, `AT (OFFSET => …)`).
+#[derive(Clone, Copy, Debug)]
+pub enum Past {
+    Snapshot(i64),
+    Time(i64),
+}
+
+/// An own table's record `meta` as it was at `past` (I9f): the metadata its entry names now, whose snapshots are its history, read at the
+/// snapshot `past` names through its format's options for its past (`TableFormat::past`: Iceberg's `snapshot_from_id`,
+/// `snapshot_from_timestamp`), as `at_pointer` reads it at its current one. A moment it has no snapshot for is its format's refusal (22023).
+pub fn as_of<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, past: Past, scope: &'a crate::rights::Scope) -> BoxFuture<'a, Result<Arc<TableMeta>>> {
+    Box::pin(async move {
+        let Some(spec) = meta.ext.as_ref() else {
+            return Err(crate::codes::coded("40001", format!("{name} changed while the statement read it: run it again")));
+        };
+        let f = may(name, &spec.format, Ability::AsOf)?;
+        let option = match past {
+            Past::Snapshot(id) => ("snapshot_from_id", id.to_string()),
+            Past::Time(us) => {
+                let then = chrono::DateTime::from_timestamp_millis(us.div_euclid(1000)).ok_or_else(|| crate::codes::coded("22008", format!("{name} AT (…): no such time ({us} µs)")))?;
+                ("snapshot_from_timestamp", then.format("%Y-%m-%d %H:%M:%S%.3f").to_string()) // (UTC, to the millisecond its snapshots are stamped by)
+            }
+        };
+        if !f.past.contains(&option.0) {
+            return Err(refused(name, f, Ability::AsOf));
+        }
+        let Some(pointer) = spec.urls.first() else { return Err(TableMeta::kept_elsewhere(name, &spec.format, "it names no metadata")) };
+        read_pointer(lake, name, meta, pointer, Some(option), scope).await
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,9 +441,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);

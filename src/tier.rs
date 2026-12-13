@@ -367,7 +367,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
 
 /// Is `m` to publish as Iceberg with a struct column, its files not yet checked for the struct's field ids
 /// (`TableMeta::struct_ids`)? Then `maintain` takes it in the next round (`Brief::untidy`) and rewrites those without
-/// them, and it publishes as Iceberg after that, not before (`delta::publish_named`). A table with no files has none to
+/// them, and it publishes as Iceberg after that, not before (`outside::publish_named`). A table with no files has none to
 /// check: it publishes at once, empty (ADR-028).
 pub fn unchecked(m: &TableMeta) -> bool {
     !m.struct_ids && (!m.files.is_empty() || m.sealed.is_some()) && m.publish.iter().any(|f| f == "iceberg") && m.live().any(|(_, _, t)| crate::column::struct_fields_of(t).is_some())
@@ -428,7 +428,7 @@ async fn struct_ids(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: D
 /// A file a tenth or more of whose rows were deleted by position: `maintain` rewrites it.
 /// An upsert table that others read, each round (ADR-029 §4): the rows its new files shadow in
 /// older ones — older versions of their keys — and the new files' delete markers become positions,
-/// so other engines read one row per key between compactions (`delta::publishable`). Pondra's own
+/// so other engines read one row per key between compactions (`outside::publishable`). Pondra's own
 /// reads pass over them: the newest row per key is theirs anyway (`query::files_once`). `older`:
 /// look for the new keys in the older files (a squash's output shadows nothing new).
 async fn shadow(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[String], older: bool) -> Result<()> {
@@ -1346,7 +1346,7 @@ pub fn metric_lines(tables: &Tables, per_table: bool) -> [Vec<(String, f64)>; 5]
     samples
 }
 
-/// How often a leader's rounds read every table again (`refresh`, `delta::publish_named`): between sweeps they read only
+/// How often a leader's rounds read every table again (`refresh`, `outside::publish_named`): between sweeps they read only
 /// the tables committed since their last round, so a table a round missed waits at most this. Every commit names its
 /// tables to them (`Catalog::written`), and a gap or a new snapshot reads every table at once: the sweep is only the net
 /// under that. Once a minute it read 1,700 entries a second on an idle leader of 100,000 tables.
@@ -1403,7 +1403,8 @@ pub async fn refresh(lake: &Lake, tables: &tokio::sync::Mutex<Tables>) -> Result
 
 /// Retention: drop log segments that every table and every streaming task has consumed, and
 /// files replaced by compaction, once older than `grace_ms` (readers holding an older snapshot
-/// may still use them). Catalog first, then the objects: a crash leaves only unreferenced objects.
+/// may still use them). Catalog first, then the objects: a crash leaves only unreferenced objects (but an own table's folder,
+/// at its drop's expiry: objects first, while its entry still keeps the folder, `expire_with`).
 /// Over every table's entry: `expire_with` over a round's briefs reads only those with garbage due.
 #[cfg(test)]
 pub async fn expire(lake: &Lake, grace_ms: u64) -> Result<()> {
@@ -1480,7 +1481,7 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     let mut dead: Vec<String> = segs.iter().filter(|(_, s)| !s.path.is_empty()).map(|(_, s)| s.path.clone()).collect();
     let mut deletes: Vec<String> = segs.iter().map(|(k, _)| k.clone()).collect();
     deletes.extend(segs.iter().filter(|(_, s)| s.path.is_empty()).map(|(k, _)| data_key(k[2..].parse().unwrap_or(0))));
-    // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on.
+    // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on. An own table's folder goes whole first (below, I9e).
     #[derive(serde::Deserialize)]
     struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta }
     let now = crate::log::now_ms();
@@ -1496,6 +1497,18 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     if dropped.iter().any(|(_, d)| expired(d)) {
         let live = lake.cat.scan::<TableMeta>("t/", "t0").await?;
         let used: std::collections::HashSet<String> = live.iter().filter(|(k, _)| !let_gone.contains(&k[2..])).map(|(k, m)| m.folder(&k[2..]).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
+        // (I9e) An own table's folder (`TableMeta::kept_by`) holds files only its format's metadata names, which no sweep can
+        // tell in use: it goes whole here, before this round's commit deletes the entry, which until then keeps the folder from
+        // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
+        // keeps its entry, and is tried again next round.
+        let mut stays: Vec<String> = vec![];
+        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && d.meta.kept_by().is_some()) {
+            let f = folder(k, &d.meta);
+            if !used.contains(&f) && own_folder_gone(lake, &f, d.at_ms.saturating_add(d.keep_ms)).await.is_err() { // (R4: only what was there by the drop's end)
+                stays.push(k.clone());
+            }
+        }
+        deletes.retain(|k| !stays.contains(k));
         let mut let_go: Vec<String> = dropped.iter().filter(|(_, d)| expired(d)).map(|(k, d)| folder(k, &d.meta)).filter(|f| !used.contains(f)).collect();
         let_go.sort();
         let_go.dedup();
@@ -1545,6 +1558,22 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     lake.cat.wait_durable(lake.cat.committed()).await; // (replicated acks: forget objects only once the bucket has)
     futures::stream::iter(dead).for_each_concurrent(16, |path| async move { lake.delete(&path).await }).await; // (one round trip each)
     collect_orphans(lake).await
+}
+
+/// Every object in an own table's folder (`data/{folder}/`, I9e: CREATE TABLE … USING iceberg): its data files, manifests,
+/// manifest lists and metadata, which only its format's metadata names. Listed whole first, then deleted in batches
+/// (`delete_stream`, as `ddl::delete_lake` deletes a lake) through the lake's own client: nothing outside the folder. Only
+/// objects last written by `ends_ms` (the drop's end): a writer that lost the lake mid-round and still runs this can't delete
+/// a later table's, which took the folder once the entry went (an object written within the bucket's clock skew of the end
+/// stays, a leftover as a stray write's).
+async fn own_folder_gone(lake: &Lake, folder: &str, ends_ms: u64) -> Result<()> {
+    use futures::TryStreamExt;
+    let at = object_store::path::Path::from(format!("data/{folder}"));
+    let listed: Vec<object_store::path::Path> = lake.store.list(Some(&at))
+        .try_filter(|o| std::future::ready(o.last_modified.timestamp_millis() <= ends_ms as i64))
+        .map_ok(|o| o.location).try_collect().await?;
+    lake.store.delete_stream(futures::stream::iter(listed.into_iter().map(Ok)).boxed()).try_collect::<Vec<_>>().await?;
+    Ok(())
 }
 
 /// The position-delete files the table's files name: a replaced file's stay while another names
@@ -1607,7 +1636,9 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     }
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
     let gone = listed.common_prefixes.iter().map(|p| p.to_string()).filter(|p| !folders.contains_key(p));
-    let parts: Vec<String> = std::iter::once("log".to_string()).chain(folders.keys().cloned()).chain(gone).collect();
+    // (a folder of a table another format keeps is that format's: never swept, its objects listed by that format (I9))
+    let ours = folders.iter().filter(|(_, all)| !all.iter().any(|(_, m)| m.kept_by().is_some())).map(|(p, _)| p.clone());
+    let parts: Vec<String> = std::iter::once("log".to_string()).chain(ours).chain(gone).collect();
     let due: Vec<String> = {
         let swept = &rounds.swept.lock().unwrap().1;
         let mut due: Vec<(u64, String)> = parts.iter().map(|p| (swept.get(p).copied().unwrap_or(0), p.clone())).filter(|(at, _)| now - at >= DAY).collect();
@@ -2509,7 +2540,7 @@ mod tests {
     /// A table about to publish as Iceberg with a struct column (5-TY-c3e): a file whose struct's fields have no field ids,
     /// as Pondra wrote them before, is rewritten with them first (DuckDB's `iceberg_scan` read its fields as NULLs), its
     /// rows as they were; a file with them stays. Until that is done the table is `unchecked`, which Iceberg's publishing
-    /// waits for (`delta::publish_named`).
+    /// waits for (`outside::publish_named`).
     #[tokio::test]
     async fn a_structs_older_file_is_rewritten_with_its_fields_ids_before_it_publishes_as_iceberg() -> Result<()> {
         use datafusion::arrow::array::StructArray;

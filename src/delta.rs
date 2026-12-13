@@ -14,6 +14,7 @@
 //! versions of a key between compactions, so they are published whenever a single file holds
 //! exactly one row per key: after each compaction (at most 8 tiering rounds apart).
 use crate::store::*;
+use crate::outside::{publishable, Parts};
 use crate::write_outside::stat_json;
 use anyhow::Result;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
@@ -64,218 +65,36 @@ impl std::fmt::Display for Taken {
 
 impl std::error::Error for Taken {}
 
-/// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
-/// last published, by its key (`seen`), so a table that hasn't changed since is skipped without loading its manifests.
-/// Two lakes in one process publish apart: a table of one is never taken as seen by the other's. And for Delta: each
-/// table's log as this node last wrote it (`heads`, by folder), read from the log after a restart, another node's
-/// commit, a table made anew there or its log deleted (a drop: `forget`); each sealed manifest's newest file and newest deletes (commits, `marks`, by path), so one older than the log's
-/// last commit, which holds no file changed since (a manifest never changes), isn't read. Neither is needed to be right.
-pub struct Publishing {
-    one: tokio::sync::Mutex<()>,
-    seen: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+/// What a lake keeps of its Delta logs (invariant 301): each table's log as this node last wrote it (`heads`, by folder),
+/// read from the log after a restart, another node's commit, a table made anew there or its log deleted (a drop: `forget`);
+/// each sealed manifest's newest file and newest deletes (commits, `marks`, by path), so one older than the log's last
+/// commit, which holds no file changed since (a manifest never changes), isn't read. Neither is needed to be right.
+pub struct Heads {
     heads: std::sync::Mutex<std::collections::HashMap<String, Head>>,
     marks: std::sync::Mutex<lru::LruCache<String, (u64, u64)>>,
 }
 
-impl crate::lake_state::LakeState for Publishing {
-    const NAME: &'static str = "published";
-    const ABOUT: &'static str = "its tables' metadata as last published in Delta and Iceberg, and its publishing's turn";
+impl crate::lake_state::LakeState for Heads {
+    const NAME: &'static str = "delta_heads";
+    const ABOUT: &'static str = "each table's Delta log as this node last wrote it, and the sealed manifests' newest files";
     fn make() -> Self {
         let marks = lru::LruCache::new(std::num::NonZeroUsize::new(1 << 16).expect("not 0"));
-        Publishing { one: Default::default(), seen: Default::default(), heads: Default::default(), marks: std::sync::Mutex::new(marks) }
+        Heads { heads: Default::default(), marks: std::sync::Mutex::new(marks) }
     }
 }
 
-/// Every table in every format it's published in at once (each is an object-store write or
-/// two), then one catalog write that records what was published. One round at a time, each
-/// starting from the last one's recorded state: a tiering round and a `CHECKPOINT` publishing at
-/// once both wrote an Iceberg table's next version, and the second failed (real R2, round 21).
-pub async fn publish_all(lake: &Lake) -> Result<()> { publish_named(lake, &[]).await }
-
-/// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028).
-pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> Result<()> {
-    let kept = lake.state::<Publishing>()?;
-    let _one = kept.one.lock().await;
-    lake.cat.wait_durable(lake.cat.committed()).await; // (replicated acks: publish only what's in the bucket)
-    // A table whose metadata is as last published is skipped without loading its manifests (`Publishing::seen`).
-    let print = |meta: &TableMeta| std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(), json(meta));
-    // Only tables committed since the last call can have changed (`Catalog::written`), and a table that failed to publish
-    // is put back for the next: every table is read at the first call and once a sweep (`tier::SWEEP`). A reader reads
-    // them all: it commits nothing, so it keeps no list.
-    let written = match lake.cat.is_writer() {
-        true => lake.cat.written("publish", crate::tier::SWEEP),
-        false => None,
-    };
-    let tables: Vec<(String, TableMeta)> = match &written {
-        None => lake.cat.scan::<TableMeta>("t/", "t0").await?,
-        Some(names) => {
-            let mut names: Vec<String> = names.iter().cloned().chain(named.iter().map(|n| n.table.to_string())).collect();
-            (names.sort(), names.dedup());
-            let mut tables = vec![];
-            for name in names {
-                let key = table_key(&name);
-                match lake.cat.get::<TableMeta>(&key).await {
-                    Ok(Some(meta)) => tables.push((key, meta)),
-                    Ok(None) => {} // (dropped since)
-                    Err(e) => {
-                        lake.cat.missed("publish"); // (the next call reads every table)
-                        return Err(e);
-                    }
-                }
-            }
-            tables
-        }
-    };
-    // (a staged table of a CREATE OR REPLACE TABLE is published once it has taken the old table's place: `replace::replace`)
-    let tables: Vec<_> = tables.into_iter().filter(|(key, _)| crate::sys::staged_for(&key[2..]).is_none()).collect();
-    // (the version of ours each table's new version stands for, the newest commit this node's reads include: read after
-    // their entries, so every file they name was committed at or before it, and a version restored to it never loses a row
-    // the copy showed, L1 12-02)
-    let at = lake.visible();
-    let changed: Vec<_> = tables.iter().filter(|(key, meta)| named.iter().any(|n| key[2..] == *n.table) || kept.seen.lock().unwrap().get(key) != Some(&print(meta))).collect();
-    // Each table's formats publish at once (Delta's PUTs must not add to Iceberg's freshness every
-    // round: `freshness.py --s3`), and the table's puts extend together only if all its formats
-    // succeed. One table that fails (a bucket error, a schema it can't yet publish) is named and
-    // left to the next round, and does not stop the other tables from publishing or being marked
-    // seen. The good tables are committed, and the failures are returned, so a caller that must
-    // publish (a DDL or a writer's commit) still sees them.
-    let done = futures::future::join_all(changed.iter().map(|(key, meta)| async move {
-        let table = &key[2..];
-        // (each outside format's entry: one that waits for something, Iceberg for its struct files' field ids, publishes later)
-        let views = meta.publish.iter().filter(|f| crate::outside::refused(meta, f).is_none()).filter_map(|f| crate::outside::named(f)).filter(|v| !(v.waits)(meta));
-        let formats = futures::future::join_all(views.map(|v| (v.publish)(lake, table, meta, named.iter().find(|n| n.table == table), at)))
-        .await;
-        let mut puts = vec![];
-        for r in formats {
-            match r {
-                Ok(state) => puts.extend(state),
-                Err(e) => return ((*key).clone(), meta, Err(format!("{table}: {e:#}"))),
-            }
-        }
-        ((*key).clone(), meta, Ok(puts))
-    }))
-    .await;
-    let (mut puts, mut failed, mut seen, mut again): (Vec<(String, Vec<u8>)>, Vec<String>, Vec<(String, u64)>, Vec<String>) = (vec![], vec![], vec![], vec![]);
-    for (key, meta, r) in done {
-        match r {
-            Ok(p) => { puts.extend(p); seen.push((key, print(meta))); }
-            Err(e) => { failed.push(e); again.push(key[2..].to_string()); }
-        }
-    }
-    if !puts.is_empty() {
-        if let Err(e) = lake.cat.commit(puts, &[]).await { // (committed before the next round reads it)
-            lake.cat.missed("publish"); // (none of them is seen: the next call reads every table)
-            return Err(e);
-        }
-    }
-    kept.seen.lock().unwrap().extend(seen); // (only the tables that published: a failed one retries next round)
-    if written.is_some() {
-        lake.cat.again("publish", again);
-    }
-    anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
-    Ok(())
-}
-
-/// What another engine should read as the table, if it reads right without Pondra: an append
-/// table's sealed manifests (immutable, so what they hold is published once) and its inline
-/// files; for a keyed table only a single generation of files (one per partition) with one row
-/// per key and no delete markers (a compaction's output, or a first fold of a table without deletes) — between compactions the
-/// last published version stays.
-///
-/// Published in these two parts, a commit costs what changed, not what the table holds: a table
-/// of a million files publishes a new manifest's worth, not a million paths (ADR-012).
-pub struct Parts {
-    pub manifests: Vec<crate::manifest::Manifest>,
-    pub inline: Vec<DataFile>,
-}
-
-pub async fn publishable(lake: &Lake, meta: &TableMeta) -> Result<Option<Parts>> {
-    let deletes = meta.columns().any(|(c, _)| c == "_deleted");
-    Ok(match meta.key.is_empty() {
-        true => Some(Parts { manifests: crate::manifest::list(lake, meta).await?, inline: meta.files.clone() }),
-        // (every generation, its older versions and markers positions: `tier::shadow`)
-        false if (meta.shadows || meta.files.is_empty()) && meta.merge.is_empty() && meta.order.is_none() => Some(Parts { manifests: vec![], inline: meta.files.clone() }),
-        // (one generation: a compaction's files, one per partition)
-        false if meta.files.windows(2).all(|w| w[0].ord == w[1].ord) && !meta.files.is_empty() && meta.files.iter().all(|f| f.whole || !deletes) => Some(Parts { manifests: vec![], inline: meta.files.clone() }),
-        false => None,
-    })
-}
+/// The Delta log's state prefix (`outside::View::state`): a table's published state, read no more since 14e-3c.
+const STATE: &str = "x/";
 
 /// The Delta log's records in the catalog (`records`); Iceberg's `i/` is iceberg's.
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "x/", owner: "delta", holds: "a table's published Delta log, as kept before 14e-3c: its version and files (state_key); read no more, it goes with the table" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: STATE, owner: "delta", holds: "a table's published Delta log, as kept before 14e-3c: its version and files (outside::state_key); read no more, it goes with the table" }];
 
-/// The catalog key of a table's published state in `format`: the Delta log's (`x/`) or the Iceberg metadata's (`i/`).
-pub fn state_key(table: &str, format: &str) -> String {
-    match format {
-        "delta" => format!("x/{table}"),
-        _ => format!("i/{table}"),
-    }
-}
-
-/// A table's published copies, as a drop or a replace takes them out: their states (`keys`) go in the caller's commit and
-/// their objects (`delete`) after it, so other engines read the copies until the commit, and no state is left naming
-/// objects that are gone.
-pub struct Copies {
-    table: String,
-    folder: String,
-    formats: Vec<String>,
-    states: Vec<String>,
-}
-
-impl Copies {
-    /// Those of `formats` with objects of the table's in `folder`: each one whose state the catalog holds for `table`, and
-    /// each of a table published from its record, which keeps none (`iceberg::told`). A staged table has none: its folder is
-    /// its live table's.
-    pub async fn of(lake: &Lake, table: &str, folder: &str, formats: &[String]) -> Result<Copies> {
-        let (mut found, mut states) = (vec![], vec![]);
-        for format in formats {
-            let kept = lake.cat.get_raw(&state_key(table, format)).await?.is_some();
-            if kept {
-                states.push(format.clone());
-            }
-            if kept || crate::sys::staged_for(table).is_none() {
-                found.push(format.clone());
-            }
-        }
-        Ok(Copies { table: table.to_string(), folder: folder.to_string(), formats: found, states })
-    }
-
-    /// Their catalog keys, for the caller's commit to delete.
-    pub fn keys(&self) -> impl Iterator<Item = String> + '_ { self.states.iter().map(|f| state_key(&self.table, f)) }
-
-    /// Deletes their objects (each format's Delta log or Iceberg metadata), once the commit is in. A failure is logged: no
-    /// state names them any more, so they are garbage.
-    pub async fn delete(&self, lake: &Lake) {
-        forget(lake, &self.folder);
-        for format in &self.formats {
-            let Some(view) = crate::outside::named(format) else { continue };
-            let dir = format!("data/{}/{}", self.folder, view.folder);
-            let listed: Result<Vec<_>, _> = futures::TryStreamExt::try_collect(lake.store.list(Some(&Path::from(dir)))).await;
-            match listed {
-                Ok(objects) => drop(futures::future::join_all(objects.iter().map(|o| lake.delete(o.location.as_ref()))).await),
-                Err(e) => eprintln!("{}: deleting its {format} copy: {e:#}", self.table),
-            }
-        }
-    }
-}
-
-/// Forgets the Delta log's newest commit this node knows in `folder` (`Publishing::heads`): its log is deleted (a drop), or
+/// Forgets the Delta log's newest commit this node knows in `folder` (`Heads::heads`): its log is deleted (a drop), or
 /// is to be read again (an undrop: the drop may have been another node's). The next commit there reads the log.
-pub fn forget(lake: &Lake, folder: &str) {
-    if let Ok(kept) = lake.state::<Publishing>() {
+fn forget(lake: &Lake, folder: &str) {
+    if let Ok(kept) = lake.state::<Heads>() {
         kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&format!("data/{folder}/"));
     }
-}
-
-/// Stop publishing a table in `format`: its state goes, then its objects, so no engine reads a stale copy.
-pub async fn unpublish(lake: &Lake, table: &str, format: &str) -> Result<()> {
-    let copies = Copies::of(lake, table, &crate::store::folder_of(lake, table).await?, &[format.to_string()]).await?;
-    let keys: Vec<String> = copies.keys().collect();
-    if !keys.is_empty() {
-        lake.cat.commit(vec![], &keys).await?;
-    }
-    copies.delete(lake).await;
-    Ok(())
 }
 
 /// Delta's logs: open-format files Pondra writes but never reads (`store::Published`).
@@ -291,10 +110,12 @@ pub fn decimal(t: &str) -> Option<(u8, i8)> {
 pub static VIEW: crate::outside::View = crate::outside::View {
     name: "delta",
     folder: "_delta_log",
+    state: STATE,
     carries: |t| schema_string(&[(String::new(), t.to_string())]).is_some(),
     waits: |_| false,
     publish: publish_view,
     in_use: crate::outside::none_in_use,
+    forget,
 };
 
 fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
@@ -307,7 +128,7 @@ fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Opti
 async fn publish(lake: &Lake, table: &str, meta: &TableMeta, _at: u64) -> Result<Option<(String, Vec<u8>)>> {
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
     let dir = format!("data/{}/", meta.folder(table));
-    let kept = lake.state::<Publishing>()?;
+    let kept = lake.state::<Heads>()?;
     for again in [false, true] {
         let known = kept.heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&dir).cloned();
         let head = match known {
@@ -363,8 +184,8 @@ async fn vector_of(lake: &Lake, f: &DataFile) -> Result<Option<Value>> {
 
 /// The change since version `c` of ours, whose files the log holds: from the record alone (`stamps`), where it tells `c`.
 /// A file in since goes in; one whose rows were deleted since goes out with its vector then and back in with its vector now;
-/// one let go of since goes out. A sealed manifest older than `c` is skipped unread (`Publishing::marks`).
-async fn since(lake: &Lake, meta: &TableMeta, parts: &Parts, dir: &str, c: u64, kept: &Publishing) -> Result<Change> {
+/// one let go of since goes out. A sealed manifest older than `c` is skipped unread (`Heads::marks`).
+async fn since(lake: &Lake, meta: &TableMeta, parts: &Parts, dir: &str, c: u64, kept: &Heads) -> Result<Change> {
     use crate::stamps::{as_of, held_at};
     let (mut came, mut redone): (Vec<DataFile>, Vec<DataFile>) = (vec![], vec![]);
     let mut sort = |f: &DataFile| match () {
@@ -442,7 +263,7 @@ fn said(schema: &str) -> String { crate::text::hex(&crate::manifest::named_by(sc
 /// The table's next commit to the log at `head` (None: none yet), if its files or schema changed since; the log's newest
 /// commit after. A commit says what it published (`Said`), first, in its `commitInfo`. Written once, never overwritten:
 /// one there already is another node's (`Taken`).
-async fn commit(lake: &Lake, table: &str, meta: &TableMeta, parts: &Parts, dir: &str, head: Option<Head>, kept: &Publishing) -> Result<Option<Head>> {
+async fn commit(lake: &Lake, table: &str, meta: &TableMeta, parts: &Parts, dir: &str, head: Option<Head>, kept: &Heads) -> Result<Option<Head>> {
     let before = head.as_ref().and_then(|h| h.said.clone());
     let told = before.as_ref().filter(|s| s.c > 0 && s.made == meta.made && crate::stamps::files_at(meta, s.c).is_some());
     let (change, was) = match (&head, told) {
@@ -797,7 +618,7 @@ mod tests {
             v
         };
         let said = |actions: &[Value]| -> Said { serde_json::from_value(actions[0]["commitInfo"]["pondra"].clone()).unwrap() };
-        let forget = || lake.state::<Publishing>().unwrap().heads.lock().unwrap().clear(); // (a restart)
+        let forget = || lake.state::<Heads>().unwrap().heads.lock().unwrap().clear(); // (a restart)
         let mut meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
         (meta.publish, meta.files) = (vec!["delta".into()], vec![file(0), file(1)]);
         let mut meta = commit(&meta).await;
@@ -805,7 +626,7 @@ mod tests {
         assert_eq!(paths(&v0, "add"), ["data/f0.parquet", "data/f1.parquet"]);
         assert_eq!((said(&v0).c, said(&v0).made), (crate::stamps::newest(&meta).unwrap(), meta.made));
         assert!(v0.iter().any(|a| a.get("protocol").is_some()) && v0.iter().any(|a| a.get("metaData").is_some()));
-        assert!(lake.cat.get_raw(&state_key("t", "delta")).await.unwrap().is_none(), "no state kept");
+        assert!(lake.cat.get_raw(&crate::outside::state_key("t", &VIEW)).await.unwrap().is_none(), "no state kept");
         // (a file in: it alone, as data)
         meta.files.push(file(2));
         meta.rows_at = meta.at; // (rows in, as a file commit's)
@@ -845,31 +666,10 @@ mod tests {
         assert_eq!((paths(&version(0).await, "add"), version(5).await.len()), (vec!["data/f5.parquet".to_string()], 0));
         // (that table dropped, its log with it, and undropped as it was: its log begun again, its Delta id kept)
         let id = said(&version(0).await).id;
-        Copies::of(&lake, "t", "t", &["delta".to_string()]).await.unwrap().delete(&lake).await;
+        crate::outside::Copies::of(&lake, "t", "t", &["delta".to_string()]).await.unwrap().delete(&lake).await;
         assert!(version(0).await.is_empty(), "the log went with the drop");
         commit(&anew).await;
         let again = version(0).await;
         assert_eq!((paths(&again, "add"), said(&again).id, version(1).await.len()), (vec!["data/f5.parquet".to_string()], id, 0));
-    }
-
-    /// A table's copies in other formats go with it, though one published from its record keeps no state for them (its
-    /// Iceberg metadata, `iceberg::told`); a staged table's folder is its live table's, so it takes none; a state there goes.
-    #[tokio::test]
-    async fn a_tables_copies_go_though_it_kept_no_state() {
-        let lake = Lake::open(&format!("memory://copies-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        for f in ["v3.metadata.json", "version-hint.text", "d-snap-1.avro"] {
-            lake.put(&format!("data/u/metadata/{f}"), b"{}".to_vec()).await.unwrap();
-        }
-        lake.put("data/u/_delta_log/00000000000000000000.json", b"{}".to_vec()).await.unwrap();
-        let objects = async |dir: &str| futures::TryStreamExt::try_collect::<Vec<_>>(lake.store.list(Some(&Path::from(dir)))).await.unwrap().len();
-        let formats = ["iceberg".to_string(), "delta".to_string()];
-        let staged = Copies::of(&lake, "u$new-0123abcd", "u", &formats).await.unwrap();
-        staged.delete(&lake).await;
-        assert!(staged.keys().next().is_none() && objects("data/u/metadata").await == 3, "a staged table's: none");
-        lake.cat.commit(vec![(state_key("u", "delta"), json(&json!({"version": 3})))], &[]).await.unwrap(); // (kept before 14e-3c)
-        let copies = Copies::of(&lake, "u", "u", &formats).await.unwrap();
-        assert_eq!(copies.keys().collect::<Vec<_>>(), ["x/u"], "the states it kept, for the caller's commit");
-        copies.delete(&lake).await;
-        assert_eq!((objects("data/u/metadata").await, objects("data/u/_delta_log").await), (0, 0), "both copies gone");
     }
 }

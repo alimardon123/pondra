@@ -89,6 +89,15 @@ pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> {
     &OWN
 }
 
+/// The registry's plan errors (`planned_in`): each entry rewords a plan error in its own part's terms, or answers None for one it
+/// leaves alone. The first that rewords one wins; a build with none keeps DataFusion's error as it is.
+#[derive(Default)]
+pub struct Rewords(pub Vec<fn(&datafusion::error::DataFusionError, &str) -> Option<anyhow::Error>>);
+
+impl crate::registry::Section for Rewords {
+    const NAME: &'static str = "plan errors";
+}
+
 /// The registry's functions section (designs/redesign/redesign.md §6): the sets of functions sessions have, each added by
 /// the extension that owns it, in the order the build lists them (`crate::built_in`), and each in its tier (`Tier`), which
 /// says how often a session is given it: a statement pays for no set that its tier lets a session keep. Within a tier each
@@ -286,6 +295,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::page_records::Counted>();
             states.add::<crate::ext::Stores>();
             states.add::<crate::ext::Tokens>();
+            states.add::<crate::table_formats::Current>(); // (the current metadata of the tables another format keeps, by file: table_formats.rs)
+            states.add::<crate::outside::Round>(); // (the publishing round's turn and what it last published: outside.rs)
             states.add::<crate::spmd::Shuffles>();
             states.add::<crate::history::History>();
             states.add::<crate::monitors::Kept>();
@@ -304,6 +315,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::users::SignIns>();
             states.add::<crate::users::Turns>();
             states.add::<crate::users::Memory>();
+            states.add::<crate::users::Providers>();
             states.add::<crate::temp::Sessions>();
             states.add::<crate::follow::Reads>();
             states.add::<crate::follow::Watched>();
@@ -738,7 +750,7 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
-    // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `pattern::reworded`)
+    // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
     let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
@@ -758,7 +770,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
-        crate::pattern::reworded(crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str))), sql)
+        let e = crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str)));
+        let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
+        rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
     Ok(plan)
 }

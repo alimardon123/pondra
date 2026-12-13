@@ -7,6 +7,7 @@
 //! Where SQL comes in, `t AT (…)` is read as `pondra_at(t, version => …)` (`past_names::at`, a hook of the fallback
 //! dialect), then a table of its own, `"at:<base64url JSON>"` (`past_names::table_factor`), which every
 //! session reading it registers (`table`), as files anywhere are (`ext.rs`).
+//! An own table's past (CREATE TABLE … USING iceberg) is its format's snapshots, read from its current metadata (`own_then`, I9f).
 
 use anyhow::{anyhow, bail, ensure, Result};
 use crate::past_names::Spec;
@@ -65,6 +66,16 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
         }
         bail!("no table {t}");
     };
+    if let Some(f) = meta.kept_by() {
+        // (I9f: an own table's past is its format's snapshots, not Pondra's log: `own_then`)
+        let at = when(home, &spec, scope).await?;
+        if spec.moment && matches!(at, At::Version(_)) {
+            // (R1, L1: a database attached AT (VERSION => n) stands at its commit n, which is none of the table's snapshots, and no commit
+            // maps to a time: refused by name, never read as a snapshot id)
+            return Err(crate::codes::coded("0A000", format!("{t} AT (…): {t} is kept by {f}: a database's version isn't one of its snapshots; read it AT (TIMESTAMP => …), or AT (VERSION => one of its snapshot ids)")));
+        }
+        return Ok((named, own_then(lake, ctx, t, &local, &meta, &at, scope).await?, attached));
+    }
     readable(t, &meta)?;
     let at = when(home, &spec, scope).await?;
     let Was { meta, deleted: kept, name: local, upto } = was(lake, t, meta, local, &at, upto, scope).await?;
@@ -76,10 +87,37 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
     }
     if let Some((v, ms)) = meta.made.filter(|(v, ms)| before(&at, *v, *ms)) {
         // (strictly before `v`: at `v` itself the table may already be there, as after CREATE TABLE)
-        return Err(crate::codes::coded("22023", format!("{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms))));
+        return Err(unmade(t, v, ms));
     }
     let rows = rows_then(lake, ctx, &local, &meta, &kept, &at, upto, sys, scope).await?;
     Ok((named, crate::query::named(ctx, rows.into_view(), &meta, false)?, attached))
+}
+
+/// An own table's past (I9f, `CREATE TABLE … USING iceberg`): its format's, read from the metadata its entry names now, whose snapshots are its
+/// history (`table_formats::as_of`): `VERSION => n` is the snapshot whose id is n (an Iceberg table's version is its snapshot id), a time
+/// (TIMESTAMP, OFFSET) the snapshot current then. A time before it was made is refused as a Pondra table's is (`made`: one made again under
+/// its name has another folder and other snapshots); a time after, before its first snapshot, reads it empty, as it was (its first metadata
+/// has none, I9c). Read as its current metadata is (`query::table_view_once`: no system columns, no log); the caller guards it.
+async fn own_then(lake: &Lake, ctx: &SessionContext, t: &str, local: &str, meta: &Arc<TableMeta>, at: &At, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    use crate::table_formats::Past;
+    if let (At::Time(_), Some((v, ms))) = (at, meta.made.filter(|(v, ms)| before(at, *v, *ms))) {
+        return Err(unmade(t, v, ms)); // (R3)
+    }
+    let past = match at {
+        At::Version(id) => Past::Snapshot(*id),
+        At::Time(us) => Past::Time(*us),
+    };
+    let entry = match crate::table_formats::as_of(lake, local, meta, past, scope).await {
+        Ok(entry) => entry,
+        // (made by then, written only since: no snapshot that early, so it was empty. A time's only 22023 here is that one)
+        Err(e) if matches!(at, At::Time(_)) && crate::codes::of(&e) == "22023" => {
+            let mut empty = Arc::unwrap_or_clone(crate::table_formats::current(lake, local, meta, scope).await?);
+            empty.files.clear();
+            Arc::new(empty)
+        }
+        Err(e) => return Err(e.context(format!("{t} AT (…)"))),
+    };
+    crate::query::named(ctx, crate::query::table_view_once(lake, ctx, local, entry, None, scope).await?, meta, false)
 }
 
 /// `name` as a REPEATABLE READ transaction's snapshot, commit `n`, reads it once its files have rows of a commit after `n`
@@ -168,13 +206,18 @@ async fn rows_then(lake: &Lake, ctx: &SessionContext, local: &str, meta: &Arc<Ta
 /// then, unless that was a delete. Its files and its log hold each key's versions from its last fold or merge on, and
 /// its history (`TableMeta::versions`) the ones those let go, each with the commit and time its next one came in
 /// (`_dead_in`, `_dead_at`). As of commit `n`: the versions made by `n` from the files and the log (`_version <= n`),
-/// and those from the history that were still the newest at `n` (`_dead_in > n` too); of each key, the newest of them,
-/// by `_version` and then `_ord`. As of a time, the same by `_updated_at` and `_dead_at`. A history version is the newest
-/// of its key while it is there, so the newest of these is the one the table held, whichever file holds an older one.
+/// and those from the history that were still the newest at `n` (`_dead_in > n` too); of each key, the newest of them.
+/// As of a time, the same by `_updated_at` and `_dead_at`. Read as today's rows are (`query::newest_rows`), not by ranking
+/// every version (a sort of the whole table: 1.06 s for 2M keys where today's read takes 0.06 s): each generation of its
+/// files holds one row per key, newer ones newer versions, and the log's rows are newer than every file's; a history
+/// version still the newest at `n` is newer than any file's version of its key made by then, and older than any of the
+/// log's (the log's rows came after every fold), so it goes as a part between the log and the files: of each key, the
+/// newest of those (a merge marks a version it lets go dead in the next one it read, maybe past a version in the history). Each key's newest
+/// part is worked out from the keys of every part but the oldest, so a table of one file and a short past reads its file
+/// once, less the keys the past or the log hold.
 async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
-    use datafusion::functions_window::expr_fn::row_number;
-    use datafusion::logical_expr::ExprFunctionExt;
+    use datafusion::functions_aggregate::expr_fn::first_value;
     let meta = crate::sys::with_sys(table);
     let ts = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
     let columns: Vec<Expr> = meta.columns().map(|(c, _)| ident(c)).chain([col("_ord")]).collect();
@@ -182,22 +225,31 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
         At::Version(n) => col(VERSION).lt_eq(lit(*n)),
         At::Time(us) => col(UPDATED).lt_eq(ts(*us)),
     };
-    let mut rows = crate::query::raw(lake, ctx, name, &meta, upto, scope).await?.filter(made.clone())?.select(columns.clone())?;
+    let (tail, files) = crate::query::sources(lake, ctx, name, &meta, upto, scope).await?;
+    let tail = tail.map(|t| t.filter(made.clone())).transpose()?;
+    let mut parts = vec![];
     if !meta.versions.is_empty() {
         let history = crate::query::files_once(lake, ctx, &meta.versions.iter().collect::<Vec<_>>(), &meta, &crate::tier::history_schema(&meta)?).await?;
         let newest = match at {
             At::Version(n) => col("_dead_in").gt(lit(*n)),
             At::Time(us) => col("_dead_at").gt(ts(*us)),
         };
-        rows = rows.union(history.filter(made.and(newest))?.select(columns)?)?;
+        // (a merge marks a version it lets go dead in the next one of its key that it read, which may be past one a fold
+        // let go into the history before: so the history can hold more than one version of a key still the newest at `n`
+        // by its mark, and the newest of them is the key's)
+        let order = || vec![col(VERSION).sort(false, false), col("_ord").sort(false, false)];
+        let key: Vec<Expr> = meta.key.iter().map(|k| ident(k)).collect();
+        let rest = meta.columns().map(|(c, _)| c).filter(|c| !meta.key.iter().any(|k| k == c)).chain(["_ord"]);
+        let newest_each: Vec<Expr> = rest.map(|c| first_value(ident(c), order()).alias(c)).collect();
+        parts.push(history.filter(made.clone().and(newest))?.aggregate(key, newest_each)?.select(columns.clone())?);
     }
-    let key: Vec<Expr> = meta.key.iter().map(|k| ident(k)).collect();
-    let order = vec![col(VERSION).sort(false, false), col("_ord").sort(false, false)];
-    let rank = row_number().partition_by(key).order_by(order).build()?.alias("__newest");
-    let mut rows = rows.window(vec![rank])?.filter(col("__newest").eq(lit(1u64)))?;
-    if meta.columns().any(|(c, _)| c == "_deleted") {
-        rows = rows.filter(col("_deleted").is_not_true())?;
+    for f in files {
+        parts.push(f.filter(made.clone())?.select(columns.clone())?);
     }
+    let rows = match crate::query::newest_rows(lake, &meta, tail, parts).await? {
+        Some(rows) => ctx.read_table(rows.into_view())?,
+        None => ctx.read_table(Arc::new(datafusion::datasource::MemTable::try_new(meta.read_schema()?, vec![vec![]])?))?,
+    };
     let system = if sys { [ROW_ID, VERSION, CREATED, UPDATED].map(col).to_vec() } else { vec![] };
     Ok(rows.select(table.columns().map(|(c, _)| ident(c)).chain(system).collect::<Vec<Expr>>())?) // (the columns a plain read of it has)
 }
@@ -205,6 +257,9 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
 /// Whether `meta`, `t`'s entry, is one read as it was: an append table, or a keyed one that keeps its past
 /// (`tier::keeps_past`), and not a history view.
 fn readable(t: &str, meta: &TableMeta) -> Result<()> {
+    if let Some(f) = meta.kept_by() {
+        return Err(TableMeta::kept_elsewhere(t, f, "AT comes in a later piece: its past is kept by that format, not Pondra's log"));
+    }
     if !meta.key.is_empty() && meta.ttl.is_some() {
         // (its rows past the ttl leave the past when it is next tiered, not when they expired: as of a time between, a
         // row would be there that its ttl had taken out. So it keeps no past either, `tier::keeps_past`)
@@ -333,6 +388,10 @@ fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): 
                 Ok((Some(_), _)) => {
                     found.insert(name, Inside::Table); // (at the same time: `table` reads it there)
                 }
+                Ok((None, local)) if at == "version" && lake.cat.meta(&table_key(&local)).await?.is_some_and(|m| m.kept_by().is_some()) => {
+                    // (I9f: an own table's versions are its format's snapshots, not this database's commits)
+                    return Err(refused(format!("it reads {name}, whose versions are its format's snapshots, not this database's commits: read it AT (TIMESTAMP => …)")));
+                }
                 Ok((None, local)) if lake.cat.meta(&table_key(&local)).await?.is_some() => {
                     found.insert(name, Inside::Table);
                 }
@@ -365,6 +424,12 @@ fn before(at: &At, v: u64, ms: u64) -> bool {
 /// A time in ms, as an error names it.
 fn stamp(ms: u64) -> String { chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default() }
 
+/// A moment before `t` was made (version `v`, at `ms`): a value out of its range (22023). A Pondra table's (`table`) and an own one's
+/// (`own_then`) in the same words.
+fn unmade(t: &str, v: u64, ms: u64) -> anyhow::Error {
+    crate::codes::coded("22023", format!("{t} AT (…): {t} was made at version {v} ({}); it has no past before that", stamp(ms)))
+}
+
 /// The version (and time, in ms) before which `meta`'s past is no longer whole: a purge has let
 /// old versions go (`TableMeta::past_from`). A table changed before this was kept (legacy) is whole
 /// from its oldest purge kept on.
@@ -379,7 +444,7 @@ pub(crate) fn kept_since(meta: &TableMeta) -> Option<(u64, u64)> {
 /// (`attach_at.rs`).
 pub(crate) async fn moment(lake: &Lake, what: &str, at: &str, expr: &str, scope: &crate::rights::Scope) -> Result<crate::attach_at::When> {
     use crate::attach_at::When;
-    let spec = Spec { table: what.into(), at: at.into(), expr: expr.into(), within: None, query: None };
+    let spec = Spec { table: what.into(), at: at.into(), expr: expr.into(), within: None, query: None, moment: false };
     Ok(match when(lake, &spec, scope).await? {
         At::Version(n) => When::Version(n),
         At::Time(us) => When::Time(us),
@@ -431,6 +496,9 @@ pub async fn restore(lake: &Lake, sql: &str) -> Result<Option<String>> {
     let name = crate::text::object_of(&c[1]);
     let t = crate::ddl::local(lake, &name).ok_or_else(|| anyhow!("RESTORE {name}: a table of this lake (run it on a node of {name}'s)"))?;
     let meta: TableMeta = lake.cat.get(&table_key(&t)).await?.ok_or_else(|| anyhow!("no table {name}"))?;
+    if let Some(f) = meta.kept_by() {
+        crate::table_formats::may(&name, f, crate::table_formats::Ability::Restore)?; // (I9f: a write of its past, which its format's entry doesn't take yet: by name, not as the MERGE below)
+    }
     let cols: Vec<String> = meta.live().filter(|(_, n, _)| meta.key.is_empty() || *n != "_deleted").map(|(_, n, _)| format!("\"{}\"", n.replace('"', "\"\""))).collect();
     let all = |p: &str| cols.iter().map(|c| format!("{p}{c}")).collect::<Vec<_>>();
     let target = &c[1];

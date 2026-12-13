@@ -15,9 +15,18 @@ pub fn asked(sql: &str) -> bool {
 /// over the members as the query alone would, answering what each member's steps ran (`spmd::query`, step 11.2). None
 /// for anything else, which runs here as it always has. Read from `tree`, its parse, where its caller hands one down (a
 /// door's query: `App::query_front`), else from its text.
-pub fn analyzed(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<String> {
+pub fn analyzed(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<String> { explained_query(sql, tree, true) }
+
+/// The query of a plain `EXPLAIN <query>` (no ANALYZE, VERBOSE, FORMAT or options): the one `App::choice` says where
+/// it would run on a cluster (E1). None for anything else.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))]
+pub fn plain(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<String> { explained_query(sql, tree, false) }
+
+/// The query of an `EXPLAIN` (`analyze`: of an `EXPLAIN ANALYZE`) with no options, from `tree` or from its text.
+fn explained_query(sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool) -> Option<String> {
     use datafusion::sql::sqlparser::ast::{DescribeAlias, Statement};
-    if !crate::text::begins(&crate::text::first_words(sql, 2), &["EXPLAIN", "ANALYZE"]) {
+    let words: &[&str] = if analyze { &["EXPLAIN", "ANALYZE"] } else { &["EXPLAIN"] };
+    if !crate::text::begins(&crate::text::first_words(sql, words.len()), words) {
         return None;
     }
     let read;
@@ -28,14 +37,34 @@ pub fn analyzed(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<Stri
             &read
         }
     };
-    let [Statement::Explain { describe_alias: DescribeAlias::Explain, analyze: true, verbose: false, query_plan: false, estimate: false, statement, format: None, options: None }] = &stmts[..] else { return None };
-    if !matches!(**statement, Statement::Query(_)) {
+    let [Statement::Explain { describe_alias: DescribeAlias::Explain, analyze: ran, verbose: false, query_plan: false, estimate: false, statement, format: None, options: None }] = &stmts[..] else { return None };
+    if *ran != analyze || !matches!(**statement, Statement::Query(_)) {
         return None;
     }
-    // (past its two words, each whole as `first_words` read them: `EXPLAIN` and `ANALYZE` are seven letters each)
-    let inner = crate::text::first_word(&crate::text::first_word(sql)[7..]);
-    let inner = crate::text::first_word(&inner[7..]).trim_end().trim_end_matches(';').trim_end();
-    Some(inner.to_string())
+    // (past its words, each whole as `first_words` read them: `EXPLAIN` and `ANALYZE` are seven letters each)
+    let past = &crate::text::first_word(sql)[7..];
+    let inner = match analyze {
+        true => crate::text::first_word(&crate::text::first_word(past)[7..]),
+        false => crate::text::first_word(past),
+    };
+    Some(inner.trim_end().trim_end_matches(';').trim_end().to_string())
+}
+
+/// `batches` with `rows` (`where`, `guard`, `stage n`: `Choice::rows`) appended as rows of DataFusion's two text columns, the
+/// answer of an EXPLAIN. Any other shape is returned as it was.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))]
+pub fn with_rows(mut batches: Vec<RecordBatch>, rows: &[(String, String)]) -> anyhow::Result<Vec<RecordBatch>> {
+    let Some(schema) = batches.first().map(|b| b.schema()) else { return Ok(batches) };
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let texts = schema.fields().iter().all(|f| f.data_type() == &DataType::Utf8);
+    if names != ["plan_type", "plan"] || !texts || rows.is_empty() {
+        return Ok(batches);
+    }
+    let first: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let second: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+    let cols = vec![Arc::new(StringArray::from(first)) as ArrayRef, Arc::new(StringArray::from(second)) as ArrayRef];
+    batches.push(RecordBatch::try_new(schema.clone(), cols)?);
+    Ok(batches)
 }
 
 /// When `sql` is an EXPLAIN, asks DataFusion for each operator's statistics, which `expected` makes readable. Postgres's
@@ -163,6 +192,31 @@ mod tests {
         // (a door's query: read from the parse handed down, not its text's)
         let verbose = Arc::new(crate::parsed::generic("EXPLAIN ANALYZE VERBOSE SELECT 1"));
         assert_eq!(super::analyzed("EXPLAIN ANALYZE SELECT 1", Some(&verbose)), None);
+    }
+
+    /// A plain EXPLAIN gives its query, which E1 says where it would run; with ANALYZE, options or another statement: none.
+    #[test]
+    fn a_plain_explain_gives_its_query() {
+        assert_eq!(super::plain("EXPLAIN SELECT count(*) FROM t", None).as_deref(), Some("SELECT count(*) FROM t"));
+        assert_eq!(super::plain("  -- a note\n explain  /* why */ SELECT 1 ; ", None).as_deref(), Some("SELECT 1"));
+        for other in ["EXPLAIN ANALYZE SELECT 1", "EXPLAIN VERBOSE SELECT 1", "EXPLAIN (FORMAT JSON) SELECT 1", "EXPLAIN INSERT INTO t VALUES (1)", "SELECT 1"] {
+            assert_eq!(super::plain(other, None), None, "{other}");
+        }
+    }
+
+    /// A plain EXPLAIN's rows go after DataFusion's two columns; an answer of any other shape is as it was.
+    #[test]
+    fn a_plain_explain_adds_its_rows_after_datafusions() -> anyhow::Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("plan_type", DataType::Utf8, false), Field::new("plan", DataType::Utf8, false)]));
+        let plan = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec!["logical_plan"])), Arc::new(StringArray::from(vec!["Projection: 1"]))])?;
+        let rows = vec![("where".to_string(), "here: not learned yet".to_string())];
+        let out = with_rows(vec![plan], &rows)?;
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].column(0).as_string::<i32>().value(0), "where");
+        assert_eq!(out[1].column(1).as_string::<i32>().value(0), "here: not learned yet");
+        let json = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)])), vec![Arc::new(StringArray::from(vec!["[]"]))])?;
+        assert_eq!(with_rows(vec![json], &rows)?.len(), 1);
+        Ok(())
     }
 
     #[test]

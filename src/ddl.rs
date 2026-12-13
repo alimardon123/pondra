@@ -13,8 +13,9 @@
 //!
 //! Other lakes are attached with `--attach name=dir` when a node starts, or in SQL with
 //! `ATTACH 'dir' AS name` (kept in the catalog, so every node attaches it) and `DETACH name`.
-use crate::delta::Copies;
+use crate::outside::Copies;
 use crate::store::{json, table_key, Lake, TableMeta};
+use crate::records::Of;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
@@ -43,8 +44,9 @@ pub fn no_schema(s: &str) -> String {
         false => format!("no schema {s} (CREATE SCHEMA {s})"),
     }
 }
-/// A stored view (`CREATE VIEW`): a query with a name, run where it is used.
-pub fn query_key(v: &str) -> String { format!("q/{v}") }
+/// A stored view (`CREATE VIEW`) or an external table (`StoredView`): a query with a name, run where it is used.
+pub const QUERIES: Of<StoredView> = Of::new("q/");
+pub fn query_key(v: &str) -> String { QUERIES.key(v) }
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Schema {
@@ -55,6 +57,10 @@ pub struct Schema {
     /// Its questions (`ALTER SCHEMA s ADD QUESTION …`, `questions.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<crate::questions::Question>,
+    /// Its defaults for a new table's format, `default_table_format` and `default_file_format` (`CREATE SCHEMA … WITH`, `ALTER
+    /// SCHEMA … SET`), read by `set::table_format`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub defaults: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -188,9 +194,12 @@ impl Listed {
 
 /// Every table and view of this lake and the lakes attached to it, lake by lake, as `scope` may see them (the asker's, or
 /// a planning session's: `query::session_for`).
-pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<Listed>> {
+pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<Listed>> { listed_in(lake, scope, true).await }
+
+/// The listing of this lake's tables and views, and (`attached`) of the lakes attached to it that `scope` may use.
+pub async fn listed_in(lake: &Lake, scope: &crate::rights::Scope, attached: bool) -> Result<Vec<Listed>> {
     let mut all = vec![];
-    let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
+    let attached: Vec<(String, Arc<Lake>)> = if attached { lake.attached.read().unwrap().clone() } else { vec![] };
     for (catalog, l) in std::iter::once((lake_name(lake), lake.arc())).chain(attached) {
         if catalog != lake_name(lake) && crate::users::across(lake, &l, &catalog, scope).await.is_err() {
             continue; // (another database that signs in on its own: not even its tables' names)
@@ -210,21 +219,20 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             materialized.insert(k[2..].to_string(), sql);
         }
         materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
-        for (k, m) in l.cat.scan::<TableMeta>("t/", "t0").await? {
-            let name = &k[2..];
-            if crate::sys::hidden(name) {
+        for (name, m) in crate::store::TABLES.all(&l.cat).await? {
+            if crate::sys::hidden(&name) {
                 continue;
             }
-            let (schema, table) = split(name);
-            let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
+            let (schema, table) = split(&name);
+            let found = materialized.get(&name).or_else(|| materialized.get(&crate::once::open(&name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
             let m = Arc::new(m);
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(&name).cloned(), columns_about: Default::default(), own: m.about.clone() });
         }
-        for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
-            let (schema, view) = split(&k[2..]);
-            let about = about.get(&k[2..]).cloned();
+        for (name, v) in QUERIES.all(&l.cat).await? {
+            let (schema, view) = split(&name);
+            let about = about.get(&name).cloned();
             all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
         }
     }
@@ -370,7 +378,7 @@ pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Ddl {
-    CreateSchema { name: String, if_not_exists: bool },
+    CreateSchema { name: String, if_not_exists: bool, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] defaults: std::collections::BTreeMap<String, String> }, // (`defaults`: CREATE SCHEMA … WITH (default_table_format = …), `set.rs`)
     DropSchema { name: String, if_exists: bool, cascade: bool },
     // (made_by: only the table that job made, a failed CREATE TABLE … AS undoing itself; any other table under the name is left)
     DropTable { name: String, if_exists: bool, #[serde(default)] purge: bool, #[serde(default, skip_serializing_if = "Option::is_none")] made_by: Option<String> }, // (PURGE: not kept to be undropped)
@@ -396,9 +404,11 @@ pub enum Ddl {
     Backup(crate::backup::Take), // the backup's (or the restored lake's) leader: a run
     Protect { database: String, on: bool, #[serde(default)] by: String }, // ALTER DATABASE b SET (protected = …): b's leader (ADR-058, `protect.rs`)
     Binding { database: String, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER DATABASE d SET (binding = …) | RESET (binding): d's default for a rename's readers (`binding_default`)
+    SchemaDefaults { name: String, #[serde(default)] set: std::collections::BTreeMap<String, String>, #[serde(default)] reset: Vec<String> }, // ALTER SCHEMA s SET (default_table_format = …) | RESET (…): the schema's default format for a new table (`schema_defaults`)
+    DatabaseDefaults { database: String, #[serde(default)] set: std::collections::BTreeMap<String, String>, #[serde(default)] reset: Vec<String> }, // ALTER DATABASE d SET (default_file_format = …) | RESET (…): the database's (`database_defaults`)
     // (the wire op keeps the old word: a node of the last release sends it to the leader)
     #[serde(rename = "deploy")]
-    Apply { claim: bool, after: u64, record: Vec<u8> }, // an apply's entry: its claim, its record, a migration done (`apply::keep`, ADR-047 §4)
+    Apply { claim: bool, after: u64, record: Vec<u8> }, // an apply's entry: its claim, its record, a migration done (`applies::keep`, ADR-047 §4)
     DropDatabase { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] purge: bool }, // a folder of databases' (`dbserver.rs`): its node stopped, its folder kept to be undropped (`undrop::LAKE_MARK`), or deleted with PURGE (ADR-030)
     AlterColumn { table: String, column: String, change: Change }, // ALTER TABLE … RENAME/DROP/ALTER COLUMN (ADR-022)
     RenameTable { name: String, to: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] stays: bool, #[serde(default, skip_serializing_if = "Option::is_none")] binding: Option<Binding> }, // ALTER TABLE | VIEW … RENAME TO (ADR-030); `stays`: its readers and grants stay on the name; `binding`: the RENAME's `WITH (binding = …)` (`readers_follow`)
@@ -687,14 +697,15 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             ensure!(other.is_none(), "{view} is an attached lake's: change its facts from a node of that lake");
             crate::facts::apply(lake, &view, if_exists, change, &by.scope).await
         }
-        Ddl::CreateSchema { name, if_not_exists } => {
+        Ddl::CreateSchema { name, if_not_exists, defaults } => {
             check(&name)?;
             not_system(&name, "name the schema another way")?;
             if has_schema(lake, &name).await? {
                 ensure!(if_not_exists, "schema {name} already exists");
                 return Ok(j!({"schema": name, "unchanged": true}));
             }
-            lake.cat.commit(vec![(schema_key(&name), json(&Schema { created_ms: crate::log::now_ms(), ..Default::default() }))], &[]).await?;
+            own_default(lake, &defaults).await?;
+            lake.cat.commit(vec![(schema_key(&name), json(&Schema { created_ms: crate::log::now_ms(), defaults, ..Default::default() }))], &[]).await?;
             Ok(j!({"schema": name}))
         }
         Ddl::DropSchema { name, if_exists, cascade } => {
@@ -816,7 +827,9 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
         Ddl::Backup(t) => crate::backup::take(lake, t).await,
         Ddl::Protect { database, on, by } => crate::protect::set(lake, &database, on, &by).await,
         Ddl::Binding { database, binding } => binding_default(lake, &database, binding).await,
-        Ddl::Apply { claim, after, record } => crate::apply::keep(lake, claim, after, &record).await,
+        Ddl::SchemaDefaults { name, set, reset } => schema_defaults(lake, &name, set, reset).await,
+        Ddl::DatabaseDefaults { database, set, reset } => database_defaults(lake, &database, set, reset).await,
+        Ddl::Apply { claim, after, record } => crate::applies::keep(lake, claim, after, &record).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
             database_name(&name)?;
             let dir = dir.unwrap_or_else(|| beside(&lake.url, &name));
@@ -1533,7 +1546,8 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
 /// is a view's own. It is kept to be undropped for its `retention` (7 days unless set: ADR-043),
 /// its rows in the log sent to files first, so nothing of it is left in a log that moves on; with
 /// PURGE, or `retention = '0 seconds'`, it isn't, and its files go once a day old
-/// (`tier::collect_orphans`). It leaves the shares that hand it out (`shares::tables_moved`).
+/// (`tier::collect_orphans`; an own table's whole folder at the next round instead: `set_aside`, I9e). It leaves the shares
+/// that hand it out (`shares::tables_moved`).
 /// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped. The leader decides it
 /// here, under the lake's lock: a follower may not see the table yet, and another statement's table under the name stays.
 /// `with`: the tables the same drop also drops (a DROP SCHEMA's, a transaction's), whose links to it go too (`droppable`).
@@ -1601,7 +1615,8 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept).await?;
-    let copies = Copies::of(lake, name, meta.folder(name), &meta.publish).await?; // (their states go in this commit)
+    let publish: &[String] = if meta.kept_by().is_some() { &[] } else { &meta.publish }; // (a kept table's metadata is its format's, none of ours to delete: I9)
+    let copies = Copies::of(lake, name, meta.folder(name), publish).await?; // (their states go in this commit)
     let mut gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
     if !kept {
         gone.extend(crate::rules::whole::tables_of(&meta.expect)); // (its whole-table rules' totals; kept with it otherwise, `tier::expire`)
@@ -1623,7 +1638,7 @@ impl Dropping {
 
 /// What a statement on a table leaves alone, for `doing` (the verb its refusal names: "dropped", "renamed", "swapped",
 /// "replaced"): a materialized view's own table, a window view's `_final` part (`views::final_of`), its open table, and a table a topic feeds
-/// (`feeds::feed_key`: a feed has no view of its own, so a drop missed it before). Drop, rename, swap and replace all call it.
+/// (`views::feed_key`: a feed has no view of its own, so a drop missed it before). Drop, rename, swap and replace all call it.
 pub(crate) async fn table_only(lake: &Lake, name: &str, doing: &str) -> Result<()> {
     let open = crate::once::open(name);
     for (key, view) in [(name, name), (open.as_str(), name)] {
@@ -1635,7 +1650,7 @@ pub(crate) async fn table_only(lake: &Lake, name: &str, doing: &str) -> Result<(
     if let Some(owner) = crate::views::final_of(lake, name).await? {
         bail!(kept_by(name, &owner, doing));
     }
-    ensure!(lake.cat.get::<Value>(&crate::feeds::feed_key(name)).await?.is_none(), "{name} is fed by a topic, so it can't be {doing}: DROP MATERIALIZED VIEW {name}");
+    ensure!(lake.cat.get::<Value>(&crate::views::feed_key(name)).await?.is_none(), "{name} is fed by a topic, so it can't be {doing}: DROP MATERIALIZED VIEW {name}");
     Ok(())
 }
 
@@ -1676,6 +1691,7 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: FOLDER_USES, owner: "ddl", holds: "a folder a table uses: its own, a clone's share, a dropped one's kept (fu/folder/entry)" },
     crate::records::Prefix { prefix: DEPENDS, owner: "ddl", holds: "an object another reads or calls, and who (dep/name/entry, dep/%fn/name/entry, dep/%task/name/entry)" },
     crate::records::Prefix { prefix: DEFAULT_KEY, owner: "ddl", holds: "a database's default setting for a rename's readers, 'object' or 'name' (ALTER DATABASE d SET (binding = …))" },
+    crate::records::Prefix { prefix: FORMAT_DEFAULTS_KEY, owner: "ddl", holds: "a database's default table and file format for a new table (ALTER DATABASE d SET (default_table_format = …))" },
 ];
 
 /// Where the folders tables use are recorded: `fu/{folder}/{entry}`, the entry `t/{name}` or `dt/{name}/{at}`.
@@ -1787,7 +1803,7 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         let i: crate::index::Index = serde_json::from_slice(value).ok()?;
         r.table(&i.table, "indexes");
     } else if entry.starts_with("sh/") {
-        let s: SharedTables = serde_json::from_slice(value).ok()?;
+        let s: crate::shares::Share = serde_json::from_slice(value).ok()?;
         for t in &s.tables {
             r.table(&t.table, "shares");
         }
@@ -1795,19 +1811,6 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         return None;
     }
     Some(r)
-}
-
-/// A share's record as `read_by` needs it: the tables it hands out (`shares::Share`'s, read here without naming `shares`, since
-/// the layers floors allow `ddl` no more uses of it than main has).
-#[derive(Deserialize)]
-struct SharedTables {
-    #[serde(default)]
-    tables: Vec<SharedTable>,
-}
-
-#[derive(Deserialize)]
-struct SharedTable {
-    table: String, // as the catalog names it
 }
 
 /// A table's constraints as `read_by` needs them: its links name the parents it reads.
@@ -1938,14 +1941,16 @@ pub async fn folder_used(lake: &Lake, folder: &str) -> Result<Vec<(String, Use)>
 
 /// A table's entries set aside as a drop sets them (leader, under the lock): kept to be undropped when `kept`, as `dt/` with
 /// its changed rows' old versions; taken out of every share (`shares::tables_moved`). The caller's commit deletes the table's own
-/// entries and its published states (`delta::Copies`), and deletes their objects after it: until then other engines still
-/// find the table's copies, so nothing is unpublished here. Returns the puts, and the shares it left.
+/// entries and its published states (`outside::Copies`), and deletes their objects after it: until then other engines still
+/// find the table's copies, so nothing is unpublished here. Returns the puts, and the shares it left. An own table (`TableMeta::kept_by`)
+/// not kept is set aside too, for none (`keep_ms` 0, I9e): the next round deletes its folder whole (`tier::expire_with`), and until then
+/// its entry keeps the folder from a new table.
 pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Option<String>)> {
     let mut puts = vec![];
     let mut aside = None;
-    if kept {
+    if kept || meta.kept_by().is_some() {
         let at_ms = crate::log::now_ms();
-        let keep_ms = meta.retention_secs.map_or(KEEP_MS, |s| s * 1000);
+        let keep_ms = if kept { meta.retention_secs.map_or(KEEP_MS, |s| s * 1000) } else { 0 }; // (I9e: an own table purged)
         let deleted = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted(name))).await?;
         let key = format!("dt/{name}/{at_ms:020}");
         puts.push((key.clone(), json(&Dropped { at_ms, keep_ms, meta: meta.clone(), deleted, by: crate::auth::name() })));
@@ -1972,7 +1977,8 @@ pub const KEEP_MS: u64 = 7 * 24 * 3_600_000; // (7 days, as Delta keeps a table'
 
 /// A dropped table, kept while it can be undropped (`dt/{name}/{at_ms}`, ADR-043): its entries as
 /// they were when it was dropped, every row in files. `tier::expire` lets it go after `keep_ms`;
-/// until then its files are in use (`tier::collect_orphans`) and its folder taken (`free_folder`).
+/// until then its files are in use (`tier::collect_orphans`) and its folder taken (`free_folder`). An own table's folder goes whole
+/// then (`tier::expire_with`, I9e); one purged is kept for none (`set_aside`).
 #[derive(Serialize, Deserialize)]
 pub struct Dropped {
     pub at_ms: u64,
@@ -2001,7 +2007,8 @@ pub fn retention(text: &str) -> Result<u64> {
 
 /// `UNDROP TABLE t`: the table dropped last under that name, back as it was. It reads the log from
 /// now on (its rows went to files when it was dropped; the log since may hold another table's of
-/// its name). Refused while something else has the name: rename that first.
+/// its name). Refused while something else has the name: rename that first. An own table's drop past its time isn't brought back:
+/// its folder is being deleted (I9e).
 pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal) -> Result<Value> {
     let taken = lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
         || lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some();
@@ -2009,6 +2016,8 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
         return Err(crate::codes::coded("42P07", format!("{name} exists: rename it (ALTER TABLE {name} RENAME TO …), then UNDROP TABLE {name}")));
     }
     let mut kept: Vec<(String, Dropped)> = lake.cat.scan::<Dropped>(&format!("dt/{name}/"), &format!("dt/{name}0")).await?;
+    let now = crate::log::now_ms();
+    kept.retain(|(_, d)| d.meta.kept_by().is_none() || now < d.at_ms.saturating_add(d.keep_ms)); // (an own table's past its time: `tier::expire_with` deletes its folder, I9e)
     let Some((key, d)) = kept.pop() else {
         if crate::undrop::has(lake, "external table", name).await? {
             return Box::pin(crate::undrop::undrop(lake, "external table", name, by)).await; // (DROP TABLE drops one too)
@@ -2017,7 +2026,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     };
     names_kept(lake).await?;
     let at = lake.visible();
-    crate::delta::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
+    crate::outside::forget(lake, d.meta.folder(name)); // (its Delta log went with the drop: published again from version 0)
     let mut notes = vec![];
     for c in d.meta.links() {
         let Some((parent, _)) = c.references.as_ref() else { continue };
@@ -2033,7 +2042,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
         }
     }
     lake.cat.commit(puts, &[key]).await?;
-    crate::delta::publish_all(lake).await?; // (other engines see it again, if it published)
+    crate::outside::publish_all(lake).await?; // (other engines see it again, if it published)
     Ok(match notes.is_empty() {
         true => j!({"table": name, "undropped": true}),
         false => j!({"table": name, "undropped": true, "notice": notes.join("; ")}),
@@ -2051,7 +2060,10 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
     let taken = lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
         || lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some();
     ensure!(!taken, "{name} exists already");
-    ensure!(lake.cat.get::<TableMeta>(&table_key(&from)).await?.is_some(), "no table {from}");
+    let source = lake.cat.get::<TableMeta>(&table_key(&from)).await?.ok_or_else(|| anyhow::anyhow!("no table {from}"))?;
+    if let Some(f) = source.kept_by() {
+        return Err(TableMeta::kept_elsewhere(&from, f, "a clone shares its files, which only that format's metadata lists"));
+    }
     ensure!(!crate::sys::hidden(&from), "{from} is a hidden table");
     names_kept(lake).await?;
     let deleted = crate::sys::deleted(&from);
@@ -2550,11 +2562,10 @@ pub enum Use {
 /// The tables that use each folder under `data/`, and how: the live tables, and the dropped ones kept to be undropped.
 pub async fn folder_users(lake: &Lake) -> Result<std::collections::BTreeMap<String, Vec<(String, Use)>>> {
     let mut users: std::collections::BTreeMap<String, Vec<(String, Use)>> = Default::default();
-    for (k, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = &k[2..];
-        users.entry(m.folder(name).to_string()).or_default().push((name.to_string(), Use::Own));
+    for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
+        users.entry(m.folder(&name).to_string()).or_default().push((name.clone(), Use::Own));
         for folder in m.shares {
-            users.entry(folder).or_default().push((name.to_string(), Use::Shares));
+            users.entry(folder).or_default().push((name.clone(), Use::Shares));
         }
     }
     for (n, d) in dropped(lake).await? {
@@ -2657,7 +2668,7 @@ pub(crate) async fn schema_objects(lake: &Lake, name: &str) -> Result<(Vec<Strin
     let views: Vec<String> = lake.cat.scan::<Value>("v/", "v0").await?.into_iter().chain(lake.cat.scan::<Value>("q/", "q0").await?)
         .filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
     let routines: Vec<String> = lake.cat.scan::<Value>("r/", "r0").await?.into_iter().filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
-    let tables: Vec<String> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(k, _)| inside(k, 2) && !crate::sys::hidden(k)).map(|(k, _)| k[2..].to_string()).collect();
+    let tables: Vec<String> = crate::store::TABLES.all(&lake.cat).await?.into_iter().map(|(t, _)| t).filter(|t| inside(t, 0) && !crate::sys::hidden(t)).collect();
     Ok((views, routines, tables))
 }
 
@@ -3030,6 +3041,9 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         }
     }
     let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else { anyhow::bail!("no table {name}") };
+    if let Some(f) = m.kept_by() {
+        return Err(TableMeta::kept_elsewhere(&name, f, "its columns are Iceberg's: ALTER COLUMN would change only Pondra's record"));
+    }
     column_alterable(lake, &name, column).await?;
     if let c @ (Change::Default(_) | Change::NotNull(_)) = change {
         return crate::defaults::alter(lake, &name, column, c).await; // (no name or type changes: a view that reads the table doesn't stop it)
@@ -3044,7 +3058,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     puts.extend(deleted_follows(lake, &name, &m).await?);
     lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
     if !m.publish.is_empty() {
-        crate::delta::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
+        crate::outside::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
     Ok(j!({"table": name, "altered": what}))
 }
@@ -3219,6 +3233,56 @@ impl Binding {
 
 /// The plain key a database's default setting is kept under (`ALTER DATABASE d SET (binding = …)`): read by `carried_readers`.
 pub(crate) const DEFAULT_KEY: &str = "binding";
+
+/// The plain key a database's default table and file format is kept under (`ALTER DATABASE d SET (default_table_format = …)`),
+/// a map of the two keys' values (not to be confused with `DEFAULT_KEY`): read by `set::table_format`.
+pub(crate) const FORMAT_DEFAULTS_KEY: &str = "defaults";
+
+/// A default_table_format other than Pondra's, stored (I11b): the lake is raised first (`format::OWN_TABLES`).
+async fn own_default(lake: &Lake, set: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    match set.get("default_table_format").map(String::as_str) {
+        None | Some("pondra" | "default") => Ok(()),
+        Some(_) => crate::format::require(lake, crate::format::OWN_TABLES, "a default_table_format other than pondra").await,
+    }
+}
+
+/// `ALTER SCHEMA s SET (…)` and `RESET (…)` of a schema's default format (`set.rs`): run by the leader under the lake lock, as
+/// `about::schema` changes a schema's meaning. public has no record of its own, so its defaults are the database's.
+async fn schema_defaults(lake: &Lake, name: &str, set: std::collections::BTreeMap<String, String>, reset: Vec<String>) -> Result<Value> {
+    if name == PUBLIC {
+        return Err(crate::codes::coded("0A000", format!("public takes its defaults from the database: ALTER DATABASE {} SET (…)", crate::naming::lake_name(lake))));
+    }
+    let key = schema_key(name);
+    let Some(mut s) = lake.cat.get::<Schema>(&key).await? else {
+        return Err(crate::codes::coded("3F000", no_schema(name)));
+    };
+    own_default(lake, &set).await?;
+    s.defaults.extend(set);
+    for k in &reset {
+        s.defaults.remove(k);
+    }
+    lake.cat.commit(vec![(key, json(&s))], &[]).await?;
+    Ok(j!({"schema": name, "defaults": s.defaults}))
+}
+
+/// `ALTER DATABASE d SET (…)` and `RESET (…)` of a database's default format, run on d's own leader as `binding_default` is. A
+/// database with none left has no record.
+async fn database_defaults(lake: &Lake, database: &str, set: std::collections::BTreeMap<String, String>, reset: Vec<String>) -> Result<Value> {
+    let here = lake_name(lake);
+    ensure!(database == here, "this is the database {here}: ALTER DATABASE {database} SET (…) is run on {database}");
+    let mut defaults = lake.cat.get::<std::collections::BTreeMap<String, String>>(FORMAT_DEFAULTS_KEY).await?.unwrap_or_default();
+    own_default(lake, &set).await?;
+    defaults.extend(set);
+    for k in &reset {
+        defaults.remove(k);
+    }
+    let (puts, gone) = match defaults.is_empty() {
+        true => (vec![], vec![FORMAT_DEFAULTS_KEY.to_string()]),
+        false => (vec![(FORMAT_DEFAULTS_KEY.to_string(), json(&defaults))], vec![]),
+    };
+    lake.cat.commit(puts, &gone).await?;
+    Ok(j!({"database": database, "defaults": defaults}))
+}
 
 /// `ALTER DATABASE d SET (binding = …)` or `RESET (binding)`: run on d's own leader, as `protect::set` is (`database == here`).
 async fn binding_default(lake: &Lake, database: &str, binding: Option<Binding>) -> Result<Value> {
@@ -3606,7 +3670,7 @@ pub(crate) async fn column_placed(lake: &Lake, name: &str, m: &mut TableMeta, co
 /// Once columns moved: other engines list them in SQL's order too, the table's and its readers' that list them anew.
 async fn published_after_move(lake: &Lake, m: &TableMeta, readers: &[String]) -> Result<()> {
     if !m.publish.is_empty() || readers.iter().any(|r| r.contains("new order")) {
-        crate::delta::publish_all(lake).await?;
+        crate::outside::publish_all(lake).await?;
     }
     Ok(())
 }
@@ -3669,7 +3733,7 @@ async fn place_view_column(lake: &Lake, name: &str, column: &str, place: &Place)
     let (puts, readers) = keep_readers(lake, name, column, typed(&was), typed(&now)).await?;
     if !puts.is_empty() {
         lake.cat.commit(puts, &[]).await?;
-        crate::delta::publish_all(lake).await?;
+        crate::outside::publish_all(lake).await?;
     }
     let mut out = j!({"view": name, "altered": {"column": column, "place": place.sql()}});
     if let Some(n) = notice {
@@ -3877,25 +3941,25 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
 /// A plain view that says `*` keeps nothing: it lists the columns in their new order, as it lists a column added, so it
 /// is no reader itself; what reads that view so is one in turn. They keep reading as they did: `keep_readers`.
 async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let (views, plain, tasks) = (lake.cat.scan::<crate::views::View>("v/", "v0").await?, lake.cat.scan::<StoredView>("q/", "q0").await?, lake.cat.scan::<crate::tasks::Task>("k/", "k0").await?);
+    let (views, plain, tasks) = (crate::views::VIEWS.all(&lake.cat).await?, QUERIES.all(&lake.cat).await?, crate::tasks::STREAMS.all(&lake.cat).await?);
     let (mut out, mut by, mut asked, mut follow): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (vec![], vec![], vec![], vec![name.to_string()]);
     while let Some(t) = follow.pop() {
         if asked.contains(&t) {
             continue;
         }
-        for (k, v) in &views {
-            if (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && crate::rules::alter::by_position(&v.sql) && !out.contains(&k[2..].to_string()) {
-                out.push(k[2..].to_string());
+        for (view, v) in &views {
+            if (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && crate::rules::alter::by_position(&v.sql) && !out.contains(view) {
+                out.push(view.clone());
             }
         }
-        for (k, v) in &plain {
+        for (name, v) in &plain {
             if reads(lake, &v.sql, &t) && crate::rules::alter::by_position(&v.sql) {
-                follow.push(k[2..].to_string()); // (it follows the new order: what reads it so is asked too)
+                follow.push(name.clone()); // (it follows the new order: what reads it so is asked too)
             }
         }
-        for (k, task) in &tasks {
-            if (task.target == t || (task.source == t && crate::rules::alter::by_position(&task.sql))) && !by.contains(&k[2..].to_string()) {
-                by.push(k[2..].to_string());
+        for (name, task) in &tasks {
+            if (task.target == t || (task.source == t && crate::rules::alter::by_position(&task.sql))) && !by.contains(name) {
+                by.push(name.clone());
             }
         }
         asked.push(t);
@@ -4078,15 +4142,15 @@ async fn made_from(lake: &Lake, name: &str, what: &str, but: &[String]) -> Resul
 pub(crate) async fn is_materialized(lake: &Lake, name: &str) -> Result<bool> {
     Ok(lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some()
         || lake.cat.get::<Value>(&crate::views::view_key(&crate::once::open(name))).await?.is_some()
-        || lake.cat.get::<Value>(&crate::feeds::feed_key(name)).await?.is_some())
+        || lake.cat.get::<Value>(&crate::views::feed_key(name)).await?.is_some())
 }
 
 /// The feed of topic's view `name`, if it is one.
-async fn feed_of(lake: &Lake, name: &str) -> Result<Option<crate::feeds::Feed>> { lake.cat.get(&crate::feeds::feed_key(name)).await }
+async fn feed_of(lake: &Lake, name: &str) -> Result<Option<crate::views::Feed>> { lake.cat.get(&crate::views::feed_key(name)).await }
 
 /// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, under `DRY`).
 pub(crate) async fn feed_made(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
-    crate::feeds::create(lake, name, sql, topic, options).await
+    (crate::views::feeder()?.create)(lake, name, sql, topic, options).await
 }
 
 /// The refusal of a view's name where an external table is (a view of files): DROP TABLE says how (42809).
@@ -4241,7 +4305,7 @@ pub(crate) async fn materialized_entry(lake: &Lake, name: &str) -> Result<Option
 pub(crate) fn view_tables(entry: &str, view: &crate::views::View) -> Vec<String> {
     let mut tables = vec![entry.to_string()];
     tables.extend(crate::views::kept_table(entry, view)); // (what it keeps once)
-    tables.extend(view.matches.iter().flat_map(|_| crate::matches::tables(entry)));
+    tables.extend(view.matches.iter().flat_map(|_| crate::views::Matches::tables(entry)));
     tables
 }
 
@@ -4284,7 +4348,7 @@ async fn view_dropping(lake: &Lake, name: &str, removal: Removal) -> Result<Opti
             ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
         }
         let offsets = feed_offsets(lake, name).await?;
-        let gone: Vec<String> = [crate::feeds::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
+        let gone: Vec<String> = [crate::views::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
         let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?;
         let producers = offsets.into_iter().map(|k| k[2..].to_string()).collect(); // (its offsets: made again, it starts over)
         return Ok(Some(ViewDropping { puts: unshared, gone, copies: vec![], producers, out: left_shares(j!({"view": name, "dropped": true}), from), kind: None }));
@@ -4633,7 +4697,7 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     if feed_of(lake, name).await?.is_some() {
         // (its offsets go with the feed: a shard's append in flight, made against them, is refused)
         let offsets = feed_offsets(lake, name).await?;
-        let gone: Vec<String> = std::iter::once(crate::feeds::feed_key(name)).chain(offsets.iter().cloned()).collect();
+        let gone: Vec<String> = std::iter::once(crate::views::feed_key(name)).chain(offsets.iter().cloned()).collect();
         lake.cat.commit(vec![], &gone).await?;
         crate::log::forget_producers(lake, offsets.into_iter().map(|k| k[2..].to_string())); // (`p/…`: a feed made again starts over)
         return Ok(j!({"view": name, "detached": true, "table": name}));
@@ -4651,7 +4715,7 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     let producers = crate::views::producers(job);
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     if view.matches.is_some() {
-        gone.extend(crate::matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
+        gone.extend(crate::views::Matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
     }
     gone.extend(crate::rules::whole::tables_of(&view.expect)); // (its checks go with the view: its table keeps none)
     lake.cat.commit(crate::views::unlooked(lake, name, &view).await?, &gone).await?;
@@ -4672,6 +4736,22 @@ fn reads(lake: &Lake, sql: &str, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_of_kinds_have_their_kinds_prefix() {
+        for (kind, prefix) in [
+            ("table", crate::store::TABLES.prefix),
+            ("view", QUERIES.prefix),
+            ("external table", QUERIES.prefix),
+            ("materialized view", crate::views::VIEWS.prefix),
+            ("user", crate::users::USERS.prefix),
+            ("role", crate::users::USERS.prefix),
+            ("task", crate::runs::TASKS.prefix),
+            ("secret", crate::ext::SECRETS.prefix),
+        ] {
+            assert_eq!(crate::kinds::kind(kind).unwrap().prefix, prefix, "{kind}");
+        }
+    }
 
     /// 12-09 audit L4: a materialized view made a view again is one commit (its drop and the view's entry together, `create_view`).
     #[tokio::test]

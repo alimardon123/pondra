@@ -476,6 +476,9 @@ async fn kept_then_settled(lake: &Lake, puts: Vec<(String, Vec<u8>)>) -> Result<
 pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_json::Value> {
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.ok_or_else(|| anyhow::anyhow!("relation \"{table}\" does not exist"))?;
+    if let Some(f) = m.kept_by() {
+        return Err(TableMeta::kept_elsewhere(table, f, "its constraints are Iceberg's: a constraint would change only Pondra's record"));
+    }
     ensure!(!crate::sys::hidden(table) && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_none(), "{table} is a view's: a constraint is on a table");
     let change = match change {
         Change::AddRule(mut e) => {
@@ -663,10 +666,9 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
 /// `DROP INDEX name` of a unique index made as a constraint: the table in `schema` holding a UNIQUE of
 /// that name, if one does.
 pub async fn index_of(lake: &Lake, schema: &str, name: &str) -> Result<Option<String>> {
-    for (key, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let table = &key[2..];
-        if crate::text::split(table).0 == schema && m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique) {
-            return Ok(Some(table.to_string()));
+    for (table, m) in crate::store::TABLES.all(&lake.cat).await? {
+        if crate::text::split(&table).0 == schema && m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique) {
+            return Ok(Some(table));
         }
     }
     Ok(None)
