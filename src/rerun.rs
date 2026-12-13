@@ -790,7 +790,7 @@ pub(crate) async fn overlapping(lake: &Lake, t: &str, held: &Held, near: &[Near]
 ///   values, so the touched keys' range lies within the widest); every other table whole.
 /// `names`, `held` and `spans` (each table's change, `Spans`: None where it put no row in or out) are in `c.leaves`'
 /// order. With no change, (0, 0): its steps touch no key. Sums saturate. Each count only grows as a span widens or goes
-/// None (`overlapping`), so spans that hold the change's rows' (`Spans::of_records`) count at least what those do.
+/// None (`overlapping`), so spans that hold the change's rows' (`of_records`) count at least what those do.
 async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], spans: &[Option<Spans>]) -> Result<(u64, u64)> {
     let changed: Vec<(usize, &Spans)> = spans.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))).collect();
     if changed.is_empty() {
@@ -2176,7 +2176,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
 /// F1 item 5), or the join rule can't take a step (`step_keys`). And where a run from its keys would read more than a
 /// whole run (`rules_of_change::pick`, F5): besides `change` (`sized`'s), a keyed table's change, read whole as it was
 /// and as it is (`moved_rows`); then what its steps read beside it and its work-out (`joined_reads`), from its change's
-/// spans as the records bound them (`Spans::of_records`, J8 P9), no row read. The change is read once, by the run from
+/// spans as the records bound them (`of_records`, J8 P9), no row read. The change is read once, by the run from
 /// its keys; a run sent whole reads none of it to weigh it but its log's part, and that only where it is little.
 #[allow(clippy::too_many_arguments)]
 async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, change: Change, scope: &crate::rights::Scope) -> Result<(Work, String)> {
@@ -2251,13 +2251,6 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
     let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
         return Ok(every("a table it reads could not be read as of its last run (it moved meanwhile)"));
     };
-    #[cfg(debug_assertions)]
-    {
-        // (the bound: the change's rows weigh at most what the records' spans do, J8 P9)
-        let exact = weigh(rows_spans(&c, &names, &steps, &moved)).await?.from_change();
-        let bound = weigh(spans(true).await?.0).await?.from_change();
-        debug_assert!(exact <= bound, "{view}: from its change's rows {exact}, more than its records' bound {bound}");
-    }
     Ok(match or_whole(stepped(lake, v, d, now, &steps, moved, &c, &names, scope).await)? {
         None => every("a table it reads could not be read as of its last run (it moved meanwhile)"),
         Some(None) => every("a step of its change can't be taken through its joins (a table read on both sides of one)"),
@@ -2265,14 +2258,15 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
     })
 }
 
-/// Each of `c`'s tables' change (`done`, `now`] as its records bound it (`Spans::of_records`, its log's part from the kept
-/// tail where `tail`), in `names`' order: None where no commit of `segments` put a row of it in or out (`has_rows`); and
+/// Each of `c`'s tables' change (`done`, `now`] as its records bound it (`of_records`, its log's part from the kept
+/// tail where `tail`), in `names`' order: None where it takes no step (`steps_in`: no commit of `segments` moved it, and with
+/// no file taken out, `filed_out`, a commit that moved it put rows of it in or out); and
 /// the rows of their logs a second stage spans (`of_records`').
 #[allow(clippy::too_many_arguments)]
 async fn change_spans(lake: &Lake, c: &Cuts, names: &[String], segments: &[(String, Arc<Segment>)], steps: &Steps, done: u64, now: u64, tail: bool) -> Result<(Vec<Option<Spans>>, u64)> {
     let (mut spans, mut logged) = (vec![], 0_u64);
     for (l, name) in names.iter().enumerate() {
-        spans.push(match steps.order.contains(name) && has_rows(segments, name) {
+        spans.push(match steps.order.contains(name) {
             true => {
                 let (s, rows) = of_records(lake, name, &asked(c, l), done, now, segments, tail).await?;
                 logged = logged.saturating_add(rows);
@@ -2286,7 +2280,7 @@ async fn change_spans(lake: &Lake, c: &Cuts, names: &[String], segments: &[(Stri
 
 /// Each of `c`'s tables' change as `moved_of` read it (`moved`, in `steps`' order), spanned from its rows (`Spans::of_rows`),
 /// in `names`' order: None where it has no row. What the records' spans are held to (J8 P9).
-#[cfg(any(test, debug_assertions))]
+#[cfg(test)]
 fn rows_spans(c: &Cuts, names: &[String], steps: &Steps, moved: &[Vec<RecordBatch>]) -> Vec<Option<Spans>> {
     names.iter().enumerate().map(|(l, n)| {
         let rows = steps.order.iter().position(|t| t == n).map_or(&[][..], |i| &moved[i][..]);
@@ -2323,11 +2317,6 @@ pub(crate) async fn weighed_ways(lake: &Lake, view: &str, done: u64, now: u64, s
     Ok(Weighed { tables: names, spans, reads, logged })
 }
 
-/// Whether commits in `segments` put rows of `t` in or out: its own, a file commit's, or old versions out (`{t}$deleted`).
-fn has_rows(segments: &[(String, Arc<Segment>)], t: &str) -> bool {
-    segments.iter().any(|(_, s)| s.rows_of(t) > 0 || s.rows_of(&crate::sys::deleted(t)) > 0)
-}
-
 /// The tables whose change a GROUP BY over joins kept by key takes a step each (`Steps`, F3): those it follows that a
 /// commit of `segments` moved, in `follows`' order, its source first.
 fn steps_in(v: &View, segments: &[(String, Arc<Segment>)]) -> Steps {
@@ -2352,7 +2341,7 @@ fn asked(c: &Cuts, i: usize) -> Vec<String> {
 /// rule: a NULL, a float, no order, no row) or can't be told. From the change's rows (`of_rows`), or bounded from the
 /// records (`of_records`, J8 P9): each column's span then holds its rows' span or is None, so a weighing from the records
 /// reads at least what one from the rows does (`overlapping` only grows as a near widens, and is most with none).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Spans(HashMap<String, Option<(ScalarValue, ScalarValue)>>);
 
 impl Spans {
@@ -2382,11 +2371,19 @@ impl Spans {
 /// from `done` on, the old versions taken out in the window and those of rows a commit since `now` took out, which that read
 /// brings back from there; and each one's log past its files' mark, which at stage 1 (`tail` false) says nothing, each
 /// column None, no row read, and at stage 2 is this node's kept tail's rows of those commits (`query::kept_tail`, which a
-/// whole run's read takes next), or where it keeps none, those commits' rows as the log holds them (`log_rows`). A keyed table's change is its commits' rows in the window, file commits' too, whose keys
-/// `moved_rows` takes: at stage 2 its key columns spanned from the kept tail where its files' mark is at most `done` and no
-/// file commit added to it, else from the log itself (`query::tail`); its other columns None (`overlapping` reads a keyed
-/// table whole whatever its near; an old row's other values lie outside the change's range). And the rows that stage 2
-/// spans (by the segments' counts, none read): what `weighable` and `Timings::costly` price.
+/// whole run's read takes next), or where it keeps none, those commits' rows as the log holds them (`log_rows`).
+///
+/// A part that may also hold rows from before `done` (a tier round filed them with the change's, a merge rewrote files
+/// together) is at stage 2 spanned from what put the change there instead: the window's segments a tier round filed, as the
+/// log holds them, and the files its commits added, by their bounds. A view run again holds the log from its last run on
+/// (`floor`), so those segments are there.
+///
+/// A keyed table's change is its commits' rows in the window, file commits' too, whose keys `moved_rows` takes: the files its
+/// commits added and, where a tier round filed some of the window, the files whose versions meet it, by their bounds; its log
+/// past its files' mark as an append table's. Its other columns None (`overlapping` reads a keyed table whole whatever its
+/// near; an old row's other values lie outside the change's range). No file of a table is read.
+///
+/// And the log rows that stage 2 spans (by the segments' counts, none read): what `weighable` and `Timings::costly` price.
 async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u64, segments: &[(String, Arc<Segment>)], tail: bool) -> Result<(Spans, u64)> {
     type Span = Option<(ScalarValue, ScalarValue)>;
     let meta = lake.cat.meta(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
@@ -2396,7 +2393,6 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
         (c, ty.filter(|ty| crate::manifest::orderable(ty) && !ty.is_floating()))
     }).collect();
     let mut parts: Vec<Vec<Span>> = vec![vec![]; columns.len()];
-    let filed = segments.iter().any(|(_, s)| s.files.get(t).is_some_and(|f| !f.added.is_empty()));
     let keyed: Vec<&str> = meta.key.iter().map(|c| meta.name_of(c)).collect();
     // (each table its rows come from, the last commit whose rows count, and the log's segments after `now` it reads too)
     let mut tables = vec![(t.to_string(), meta.clone(), now, vec![])];
@@ -2407,6 +2403,7 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
         }
     }
     let numbered = |k: &str| k.get(2..).and_then(|n| n.parse::<u64>().ok());
+    let rows_in = |s: &Segment, name: &str| s.parts.get(name).map_or(0, |p| p.iter().map(|x| x.2).sum::<u64>());
     let mut logged = 0_u64;
     for (name, m, end, later) in &tables {
         let one = |part: &dyn crate::bounds::Ranged, nulls: Option<&Vec<String>>, i: usize| -> Span {
@@ -2415,59 +2412,90 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
             nulls.filter(|n| !n.iter().any(|x| x == stored))?;
             part.range(stored, ty.as_ref()?).filter(|(lo, hi)| !lo.is_null() && !hi.is_null())
         };
+        let push = |parts: &mut Vec<Vec<Span>>, part: &dyn crate::bounds::Ranged, nulls: Option<&Vec<String>>| {
+            for (i, p) in parts.iter_mut().enumerate() {
+                p.push(one(part, nulls, i));
+            }
+        };
+        // (the window's commits, and of them those a tier round has filed, below its files' mark, and those past it)
+        let window = || segments.iter().chain(later).filter(|(k, _)| numbered(k.as_str()).is_some_and(|n| n <= *end));
+        let filed = || window().filter(|(k, _)| numbered(k.as_str()).is_some_and(|n| n <= m.tiered));
+        let logs = || window().filter(|(k, _)| numbered(k.as_str()).is_some_and(|n| n > m.tiered));
+        // (a part may also hold rows from before `done`, filed with the change's: a tier round files the log past an older
+        // mark, a merge rewrites files together. Its bounds then are wider than the change's: at stage 2 its share of the
+        // change is spanned from what put it there, the segments of the window a tier round filed (log rows, read as the
+        // log holds them) and the files its commits added (their bounds), which between them hold every row the window
+        // wrote, L1 12-13 M1. One with no versions kept may be such a part)
+        let across = |part: &dyn crate::bounds::Ranged| part.longs(VERSION).is_none_or(|(lo, _)| lo <= done as i64);
+        let mut straddled = false;
         if keyed.is_empty() {
             for f in &m.files {
-                let window = match &f.lineage {
-                    Some(l) => l.version > done && l.version <= *end,
-                    None => in_window(f, done, *end),
+                let (meets, wide) = match &f.lineage {
+                    Some(l) => (l.version > done && l.version <= *end, false),
+                    None => (in_window(f, done, *end), across(f)),
                 };
-                if window {
-                    for (i, p) in parts.iter_mut().enumerate() {
-                        p.push(one(f, f.nulls.as_ref(), i));
+                if meets {
+                    straddled |= wide;
+                    if !(wide && tail) {
+                        push(&mut parts, f, f.nulls.as_ref());
                     }
                 }
             }
             if m.sealed.is_some() {
                 for man in crate::query::facts(lake, m, false).await?.manifests.iter().filter(|x| in_window(*x, done, *end)) {
-                    for (i, p) in parts.iter_mut().enumerate() {
-                        p.push(one(man, man.nulls.as_ref(), i));
+                    let wide = across(man);
+                    straddled |= wide;
+                    if !(wide && tail) {
+                        push(&mut parts, man, man.nulls.as_ref());
                     }
                 }
             }
-        }
-        // (an append table's log past its files' mark; a keyed table's every commit in the window, file commits' too: its
-        // keys, as `moved_rows` takes them)
-        let logs = || segments.iter().chain(later).filter(|(k, _)| numbered(k.as_str()).is_some_and(|n| n <= *end && (n > m.tiered || !keyed.is_empty())));
-        let past: u64 = logs().map(|(_, s)| match keyed.is_empty() {
-            true => s.parts.get(name.as_str()).map_or(0, |p| p.iter().map(|x| x.2).sum::<u64>()),
-            false => s.rows_of(name),
-        }).sum();
-        if past == 0 {
-            continue; // (none of the change in its log past its files' mark: its files hold it)
-        }
-        logged = logged.saturating_add(past);
-        // (its rows in their stored names from the kept tail; a keyed table's whose files took some in, or a file commit
-        // added to, in its SQL names from the log itself, a read `weighable` prices)
-        let (rows, stored): (Vec<RecordBatch>, bool) = match (tail, keyed.is_empty() || (m.tiered <= done && !filed)) {
-            (false, _) => (vec![], true),
-            (true, true) => {
-                let upto = logs().filter_map(|(k, _)| numbered(k.as_str())).max().unwrap_or(now).max(now);
-                match crate::query::kept_tail(lake, m, name, done, upto)? {
-                    Some(rows) => (rows, true),
-                    None => (log_rows(lake, name, logs()).await?, true),
-                }
+        } else if filed().any(|(_, s)| rows_in(s, name) > 0) {
+            // (a keyed table's commits a tier round has filed: their keys within the files whose versions meet the window,
+            // by those files' bounds, no row of them read, L1 12-13 M2)
+            for f in m.files.iter().filter(|f| f.lineage.as_ref().map_or(in_window(*f, done, *end), |l| l.version > done && l.version <= *end)) {
+                push(&mut parts, f, f.nulls.as_ref());
             }
-            (true, false) => (crate::query::tail(lake, name, done, Some(now), false).await?, false),
-        };
-        let rows: Vec<RecordBatch> = rows.into_iter().filter(|b| b.num_rows() > 0).collect();
-        for (i, p) in parts.iter_mut().enumerate() {
-            let (c, ty) = &typed[i];
-            let column = if stored { m.stored(c) } else { m.stored(c).map(|_| c.as_str()) };
-            let span = match (rows.is_empty(), column, ty) {
-                (false, Some(column), Some(ty)) => spanned(&rows, column).and_then(|(lo, hi)| Some((lo.cast_to(ty).ok()?, hi.cast_to(ty).ok()?))),
-                _ => None,
-            };
-            p.push(span);
+        }
+        // (the files the window's commits added: their bounds, as a keyed table's keys or a part filed across the window's)
+        if straddled || !keyed.is_empty() {
+            for d in window().filter_map(|(_, s)| s.files.get(name.as_str())).flat_map(|f| &f.added) {
+                push(&mut parts, d, d.nulls.as_ref());
+            }
+        }
+        let filed_rows: u64 = if straddled { filed().map(|(_, s)| rows_in(s, name)).sum() } else { 0 };
+        let past: u64 = logs().map(|(_, s)| rows_in(s, name)).sum();
+        logged = logged.saturating_add(past).saturating_add(filed_rows);
+        // (the log's rows: past its files' mark from this node's kept tail, which a whole run's read takes next, or where
+        // it keeps none, as the log holds them; and the ones a tier round filed into a part across the window, as the log
+        // holds them. Nothing read at stage 1)
+        let mut reads: Vec<Vec<RecordBatch>> = vec![];
+        if past > 0 {
+            reads.push(match tail {
+                false => vec![],
+                true => {
+                    let upto = logs().filter_map(|(k, _)| numbered(k.as_str())).max().unwrap_or(now).max(now);
+                    match crate::query::kept_tail(lake, m, name, done.max(m.tiered), upto)? {
+                        Some(rows) => rows,
+                        None => log_rows(lake, name, logs()).await?,
+                    }
+                }
+            });
+        }
+        if filed_rows > 0 && tail {
+            // (at stage 1 the part across the window, pushed above, bounds them)
+            reads.push(log_rows(lake, name, filed()).await?);
+        }
+        for rows in reads {
+            let rows: Vec<RecordBatch> = rows.into_iter().filter(|b| b.num_rows() > 0).collect();
+            for (i, p) in parts.iter_mut().enumerate() {
+                let (c, ty) = &typed[i];
+                let span = match (rows.is_empty(), m.stored(c), ty) {
+                    (false, Some(column), Some(ty)) => spanned(&rows, column).and_then(|(lo, hi)| Some((lo.cast_to(ty).ok()?, hi.cast_to(ty).ok()?))),
+                    _ => None,
+                };
+                p.push(span);
+            }
         }
     }
     let spans = Spans(columns.iter().zip(parts).enumerate().map(|(i, (c, p))| {
@@ -2477,9 +2505,10 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
     Ok((spans, logged))
 }
 
-/// Table `name`'s rows in `segments`' parts as the log holds them, to span them where this node keeps no tail of them
-/// (`of_records`): decoded (`Lake::segment_rows`, which keeps them so), in their stored names, never conformed into a
-/// tail, which a whole run it may send them to builds once itself.
+/// Table `name`'s rows in `segments`' parts as the log holds them, to span them where this node keeps no tail of them, or
+/// where a tier round filed them across the window (`of_records`): decoded (`Lake::segment_rows`, which keeps those past the
+/// table's files' mark, the ones a whole run reads next), in their stored names, never conformed into a tail, which a whole
+/// run it may send them to builds once itself.
 async fn log_rows<'a>(lake: &Lake, name: &str, segments: impl Iterator<Item = &'a (String, Arc<Segment>)>) -> Result<Vec<RecordBatch>> {
     use futures::{StreamExt, TryStreamExt};
     let reads: Vec<_> = segments.filter_map(|(k, s)| Some((k.get(2..)?.parse::<u64>().ok()?, s))).map(|(n, s)| lake.segment_rows(n, s, name)).collect();

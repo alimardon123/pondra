@@ -3170,6 +3170,29 @@ pub async fn deleted_rows(lake: &Lake, seg: &Segment, table: &str) -> Result<Vec
 #[cfg(test)]
 mod tests {
 
+    /// A kept tail's rows of segments (`after`, `u`] (`Tail::between`, what a weighing spans, J8 P9): `after` inside the tail
+    /// skips the rows of the segments up to it, a segment with no rows of the table counts none, and past the tail's last
+    /// segment nothing more comes.
+    #[test]
+    fn a_tails_rows_between_two_segments_are_theirs_alone() {
+        use datafusion::arrow::array::{AsArray, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = |v: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(v))]).unwrap();
+        let mut t = super::Tail { of: (3, String::new()), through: 9, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        // (segments 4, 6 and 9 with rows of it, 7 with none; 6's in two batches)
+        t.add(vec![(4, vec![batch(vec![1, 2])]), (6, vec![batch(vec![3]), batch(vec![4, 5])]), (7, vec![]), (9, vec![batch(vec![6])])], &schema).unwrap();
+        let values = |bs: Vec<RecordBatch>| bs.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
+        assert_eq!(values(t.between(3, 9)), [1, 2, 3, 4, 5, 6], "the whole tail");
+        assert_eq!(values(t.between(4, 9)), [3, 4, 5, 6], "after 4");
+        assert_eq!(values(t.between(5, 6)), [3, 4, 5], "6 alone: 5 has none");
+        assert_eq!(values(t.between(6, 7)), Vec::<i64>::new(), "7 has none");
+        assert_eq!(values(t.between(7, 20)), [6], "past its last segment, nothing more");
+        assert_eq!(values(t.between(9, 20)), Vec::<i64>::new());
+    }
+
     /// A light plan's partitions run on the runtime its query runs on, where they start at once, and so do the tasks they
     /// spawn; a plan that may hold a thread long (a join, scans over `LIGHT_ROWS` rows or `LIGHT_BYTES`) has its partitions
     /// on the queries' runtime (`spawns::off_node`), as has every task outside a run. Heavy whatever its rows: a recursive query, rows a

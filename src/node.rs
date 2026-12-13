@@ -8880,10 +8880,11 @@ mod tests {
     }
 
     /// J8 P9: a GROUP BY over joins weighs its change from the spans its records bound, no row read (`rerun::by_steps`):
-    /// tight where the change has a file of its own or sits in the log (stage 2, the kept tail's rows of its commits; a keyed
-    /// table's whose files took its change in, the log's own); None where a row holds a NULL or a string is past what bounds
-    /// keep; wider where a tier round filed older rows with it, and then it runs whole, its log unread. The rows' weighing
-    /// is held to it at each step (`weighed_bound`; `by_steps` asserts it too), and each view keeps its query's rows.
+    /// tight where the change has a file of its own or sits in the log (stage 2, the kept tail's rows of its commits, or the
+    /// log's segments where no tail is kept); None where a row holds a NULL or a string is past what bounds keep; wider at
+    /// stage 1 where a tier round filed older rows with it, and at stage 2 spanned from the segments that tier round filed;
+    /// a keyed table's change a tier round filed, from its files' bounds, no row read. The rows' weighing is held to it at
+    /// each step (`weighed_bound`), and each view keeps its query's rows.
     #[tokio::test]
     async fn a_join_views_weighing_bounds_its_change_from_the_records() {
         const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jk", "tier, n, s", "tier")];
@@ -8923,13 +8924,19 @@ mod tests {
             let long = |a: i64, b: i64| Some((datafusion::common::ScalarValue::Int64(Some(a)), datafusion::common::ScalarValue::Int64(Some(b))));
             let at = |w: &crate::rerun::Weighed, t: &str| w.tables.iter().position(|n| n == t).unwrap();
             let c_id = |w: &crate::rerun::Weighed, t: &str, stage: usize| w.spans[stage][at(w, t)].as_ref().and_then(|s| s.get("c_id"));
-            // (1: an order for c8, in the log alone: stage 1 says nothing of it, stage 2 spans it as its rows do)
+            // (1: an order for c8, in the log alone: stage 1 says nothing of it, stage 2 spans it as its rows do, from the
+            // tail this node keeps of o, read through it first)
             run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
+            run("SELECT * FROM o".into()).await;
+            let o = lake.cat.meta(&crate::store::table_key("o")).await.unwrap().unwrap();
+            let kept = || crate::query::kept_tail(&lake, &o, "o", o.tiered, lake.visible()).unwrap();
+            assert!(kept().is_some_and(|rows| rows.iter().map(|b| b.num_rows()).sum::<usize>() >= 1), "o's tail kept through its INSERT");
             let w = weighed_bound(&lake, "jb", "an order in the log").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (None, long(8, 8), long(8, 8), 1));
             assert_eq!((w.reads[1], &w.spans[1]), (w.reads[2], &w.spans[2]), "stage 2: tight");
             // (and with no tail kept (past what the node keeps, or not read yet), from the log's segments as they are)
             crate::query::tails_of(&lake).lock().unwrap().clear();
+            assert!(kept().is_none());
             let unkept = weighed_bound(&lake, "jb", "an order in the log, its tail not kept").await;
             assert_eq!((&unkept.spans, unkept.reads, unkept.logged), (&w.spans, w.reads, w.logged));
             assert_eq!(way_of(&lake, "jb").await.0, "keys", "jb: its log's one row read");
@@ -8944,16 +8951,18 @@ mod tests {
             assert_eq!(way_of(&lake, "jb").await.0, "keys");
             refresh("an order in a file of its own").await;
             // (3: an order for c1,000,000 before jb's last run, one for c9 after, filed together by one tier round: the
-            // file's span is much wider than the change's, and meets every band of c: whole, its log unread, where the rows
-            // alone would run by key)
+            // file's span is much wider than the change's, and meets every band of c. Stage 2 spans the change's share of it
+            // from the segment the tier round filed, as tight as its rows, and it runs by key, L1 M1)
             run("INSERT INTO o VALUES (9003, 1000000, 1)".into()).await;
             refresh("an order for c1,000,000 in the log").await;
             run("INSERT INTO o VALUES (9004, 9, 2)".into()).await;
             app.tier_all(0).await.unwrap();
             let w = weighed_bound(&lake, "jb", "a wide file").await;
-            assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 2), w.logged), (long(9, 1_000_000), long(9, 9), 0));
+            assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (long(9, 1_000_000), long(9, 9), long(9, 9), 1));
+            assert_eq!(w.reads[1], w.reads[2], "stage 2: tight");
+            assert!(w.reads[0].0 > w.reads[2].0, "stage 1: wide, {:?}", w.reads);
             let (kind, why) = way_of(&lake, "jb").await;
-            assert!(kind == "every" && why.contains("run whole"), "jb: {kind} ({why})");
+            assert_eq!(kind, "keys", "jb: the filed segment's one row read ({why})");
             refresh("a wide file").await;
             // (4: an order with no customer: its rows give c_id no span, nor do the records)
             run("INSERT INTO o VALUES (9005, NULL, 2)".into()).await;
@@ -8989,7 +8998,10 @@ mod tests {
             run("UPDATE k SET tier = 'gold' WHERE c_id = 3".into()).await;
             app.tier_all(0).await.unwrap();
             let w = weighed_bound(&lake, "jk", "a keyed change filed").await;
-            assert_eq!((c_id(&w, "k", 0), c_id(&w, "k", 1), c_id(&w, "k", 2), w.logged), (None, long(3, 3), long(3, 3), 1));
+            // (filed by a tier round: its keys within the files whose versions meet the window, by their bounds, no row
+            // of the table read and none of the log, L1 M2)
+            assert_eq!((c_id(&w, "k", 2), w.logged), (long(3, 3), 0));
+            assert_eq!(w.spans[0], w.spans[1], "no stage 2: nothing in the log");
             refresh("a keyed change filed").await;
             // (8: a column added, then an order in a file of its own: still tight)
             run("ALTER TABLE o ADD COLUMN note VARCHAR".into()).await;
@@ -9001,6 +9013,61 @@ mod tests {
             // (9: nothing changed in any table it joins: nothing counted)
             let w = weighed_bound(&lake, "jb", "nothing").await;
             assert_eq!(w.reads, [(0, 0); 3]);
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 P9 (L1's review): the records' bound in its rarer parts. `o$deleted`'s segments after `now`: a row a commit since
+    /// took out, which a read as of `now` brings back, widens the span of the change; and a join key that is a table's 33rd
+    /// column. The rows' weighing is held to it (`weighed_bound`'s checks, as of an earlier `now` too).
+    #[tokio::test]
+    async fn a_join_views_records_bound_its_change_in_its_rarer_parts() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let fillers: String = (1..=32).map(|i| format!("x{i} BIGINT, ")).collect();
+            run("CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)".into()).await;
+            run("CREATE TABLE c (c_id BIGINT, seg VARCHAR)".into()).await;
+            run(format!("CREATE TABLE w ({fillers}c_id BIGINT, seg VARCHAR)")).await;
+            let zeros: String = (1..=32).map(|_| "0, ").collect();
+            for lo in [1_u64, 101] {
+                run(format!("INSERT INTO c SELECT value AS c_id, CASE value % 2 WHEN 0 THEN 'a' ELSE 'b' END AS seg FROM range({lo}, {})", lo + 100)).await;
+                run(format!("INSERT INTO w SELECT {zeros}value AS c_id, CASE value % 2 WHEN 0 THEN 'a' ELSE 'b' END AS seg FROM range({lo}, {})", lo + 100)).await;
+                run(format!("INSERT INTO o SELECT value AS o_id, value AS c_id, value % 7 AS amt FROM range({lo}, {})", lo + 100)).await;
+                app.tier_all(0).await.unwrap();
+            }
+            for (name, query) in [
+                ("jb", "SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg"),
+                ("jw", "SELECT w.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN w ON o.c_id = w.c_id GROUP BY w.seg"),
+            ] {
+                run(format!("CREATE MATERIALIZED VIEW {name} SCHEDULE '1 day' AS {query}")).await;
+                by_key_over_joins(&lake, name).await;
+            }
+            refreshed_as_its_query(&app, "jb", "c_id, seg, n, s", "c_id, seg", "made").await;
+            refreshed_as_its_query(&app, "jw", "seg, n, s", "seg", "made").await;
+            let long = |a: i64, b: i64| Some((datafusion::common::ScalarValue::Int64(Some(a)), datafusion::common::ScalarValue::Int64(Some(b))));
+            let c_id = |w: &crate::rerun::Weighed, t: &str, stage: usize| w.spans[stage][w.tables.iter().position(|n| n == t).unwrap()].as_ref().and_then(|s| s.get("c_id"));
+            // (an order for c8 in the log; then, after `now`, order 150 taken out: a read as of `now` brings it back from
+            // `o$deleted`'s log, so the change's span as the records bound it holds c150 too, and the rows' doesn't)
+            run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
+            let now = lake.visible();
+            run("DELETE FROM o WHERE o_id = 150".into()).await;
+            let w = crate::rerun::weighed_ways(&lake, "jb", done_of(&lake, "jb").await, now, &node.scope).await.unwrap();
+            assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2)), (None, long(8, 150), long(8, 8)));
+            let w = weighed_bound(&lake, "jb", "an order in, then one out after the weighing's now").await;
+            assert_eq!(c_id(&w, "o", 1), long(8, 150));
+            refreshed_as_its_query(&app, "jb", "c_id, seg, n, s", "c_id, seg", "an order in, one out").await;
+            // (a customer of w, whose c_id is its 33rd column, filed: its span as its file's bounds keep it, or None)
+            run(format!("INSERT INTO w VALUES ({zeros}5, 'c')")).await;
+            app.tier_all(0).await.unwrap();
+            let w = weighed_bound(&lake, "jw", "a row of a table with 33 columns, filed").await;
+            assert_eq!(c_id(&w, "w", 2), long(5, 5));
+            refreshed_as_its_query(&app, "jw", "seg, n, s", "seg", "a row of a table with 33 columns").await;
             marks.abort();
         })
         .await
