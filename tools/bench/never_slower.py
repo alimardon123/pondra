@@ -8,14 +8,19 @@ then its twin. Per refresh: the bytes and GETs the node read from the bucket (a 
 run's time (pondra.runs' started..ended on the node's clock).
 
   PONDRA_BIN=/path/to/pondra python3 tools/bench/never_slower.py [--orders 200000] [--customers 20000]
-                                                                [--port 7700] [--out ns.json]
+                                                                [--port 7700] [--out ns.json] [--clustered] [--settle]
+
+`--clustered`: o is CLUSTER BY (c_id), and each of its four loads holds a quarter of the customers, so its files' c_id
+ranges don't meet and a run from the change can skip the files of keys it doesn't touch. `--settle`: after each tick's
+refreshes, a CHECKPOINT (a tier round over every table, the views' own too) and a quiet bucket, so each view's table is
+merged as a node's rounds would keep it before the next tick is measured.
 
 Verdict per (tick, shape): `ok` when view bytes <= twin bytes × 1.1 + 64 KiB and view ms <= twin ms × 1.2 + 50, else
 `SLOWER`. A run with no row is `NO ROW`. A count (or, for top, row) mismatch against the twin is a `FAIL` line.
 Times on a shared container are indicative; bytes and GETs are exact. The thresholds are not to be tuned to a result.
 The node runs no tier rounds of its own (`--tier-secs=0`: CHECKPOINT files the rows), and each REFRESH waits for a quiet bucket
 first: a round's merge landing in a refresh's window read 2.7 MB more for a 1-row change once (12-13). So a view's own table is
-never merged here either: a view kept by key carries its runs' small files, which a node's rounds would merge.
+never merged here either, unless `--settle`: a view kept by key carries its runs' small files, which a node's rounds would merge.
 
 Exit: 2 when a `_w` twin is not kept whole, 1 on any FAIL, else 0.
 """
@@ -121,12 +126,14 @@ def ticks(orders, customers):
     ]
 
 
-def load(port, orders, customers):
-    harness.sql(port, "CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT, ts TIMESTAMP)")
+def load(port, orders, customers, clustered=False):
+    harness.sql(port, "CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT, ts TIMESTAMP)" + (" CLUSTER BY (c_id)" if clustered else ""))
     harness.sql(port, "CREATE TABLE c (c_id BIGINT PRIMARY KEY, seg VARCHAR)")
+    # (clustered: the i-th load's customers are the i-th quarter, so each file holds one band of c_id)
+    c_id = f"value * {customers} // {orders}" if clustered else f"value % {customers}"
     for i in range(4):  # four equal inserts, a checkpoint after each
         lo, hi = orders * i // 4, orders * (i + 1) // 4
-        harness.sql(port, f"INSERT INTO o SELECT value, value % {customers}, value % 97, "
+        harness.sql(port, f"INSERT INTO o SELECT value, {c_id}, value % 97, "
                           f"TIMESTAMP '2026-01-01' + value * INTERVAL '1 minute' FROM range({lo}, {hi})")
         harness.sql(port, "CHECKPOINT")
     harness.sql(port, f"INSERT INTO c SELECT value, CASE value % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END "
@@ -142,6 +149,8 @@ def main():
     ap.add_argument("--orders", type=int, default=200000)
     ap.add_argument("--customers", type=int, default=20000)
     ap.add_argument("--out", default=None, help="also write the rows as JSON to this path")
+    ap.add_argument("--clustered", action="store_true", help="o CLUSTER BY (c_id), each load a band of customers")
+    ap.add_argument("--settle", action="store_true", help="a CHECKPOINT and a quiet bucket after each tick's refreshes")
     A = ap.parse_args()
     sim_port = A.port + 50
 
@@ -166,7 +175,7 @@ def main():
         node = harness.Node(lake, A.port, env=env, bin=A.bin, tier_secs=0).start()  # (no tier rounds of its own: CHECKPOINT files the rows, and no round's merge lands in a refresh's measure)
         port = A.port
 
-        load(port, A.orders, A.customers)
+        load(port, A.orders, A.customers, A.clustered)
         for name, query in SHAPES:
             harness.sql(port, f"CREATE MATERIALIZED VIEW {name} SCHEDULE '1 day' AS {query}")
             harness.sql(port, f"CREATE MATERIALIZED VIEW {name}_w SCHEDULE '1 day' AS SELECT * FROM ({query}) AS w LIMIT 1000000000")
@@ -209,6 +218,9 @@ def main():
                 out_rows.append({"tick": label, "shape": name, "why": why, "view_ms": v["ms"], "twin_ms": t["ms"],
                                  "view_bytes": v["bytes"], "twin_bytes": t["bytes"], "view_gets": v["gets"], "twin_gets": t["gets"],
                                  "verdict": verdict(v, t), "count_check": "FAIL" if bad else "ok"})
+            if A.settle:  # (the views' own tables merged as a node's rounds would, before the next tick)
+                harness.sql(port, "CHECKPOINT")
+                quiet(sim_port)
 
         def ms(x):
             return "-" if x is None else str(x)
@@ -221,14 +233,14 @@ def main():
         ok = sum(r["verdict"] == "ok" for r in out_rows)
         slower = sum(r["verdict"] == "SLOWER" for r in out_rows)
         norow = sum(r["verdict"] == "NO ROW" for r in out_rows)
-        print(idle)
+        print(idle + (" (o clustered by c_id)" if A.clustered else "") + (" (settled after each tick)" if A.settle else ""))
         print("\n".join(lines))
         for f in fails:
             print(f)
         print(f"\nSummary: {ok} ok, {slower} SLOWER, {norow} NO ROW, {len(fails)} FAIL (of {len(out_rows)} rows)")
         if A.out:
             with open(A.out, "w") as fh:
-                json.dump({"idle": {"bytes_per_s": idle_bytes, "gets_per_s": idle_gets}, "flows": flows, "rows": out_rows,
+                json.dump({"idle": {"bytes_per_s": idle_bytes, "gets_per_s": idle_gets}, "clustered": A.clustered, "settle": A.settle, "flows": flows, "rows": out_rows,
                            "fails": fails}, fh, indent=1)
         sys.exit(1 if fails else 0)
     finally:
