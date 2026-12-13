@@ -83,23 +83,22 @@ impl Over {
         let mut nodes = members.alike(live);
         let (mut for_needs, mut need) = (0, None);
         if count >= 2 {
-            if let Some(calls) = calls_made(sql, tree) {
-                let needs = crate::engine::needs(lake, &|f: &str| calls.functions.contains(&f.to_lowercase())).await?;
-                if !needs.is_empty() {
-                    // (this member's facts are its process's, as it runs: the sim's members share the process's, `NodeState::reported`)
-                    let (offers, me, mine) = (members.offers(), members.me(), lake.node.reported());
-                    for (what, want) in &needs {
-                        if !mine.contains(want) {
-                            let elsewhere = offers.iter().any(|(a, o)| a != me && o.contains(want));
-                            return Err(if elsewhere { lacking(what, *want) } else { lacking_on_every(what, *want) });
-                        }
-                    }
-                    let lacks = |n: &String, want: &Need| !offers.get(n).is_some_and(|o| o.contains(want));
-                    need = needs.iter().map(|(_, want)| *want).find(|want| nodes.iter().any(|n| lacks(n, want)));
-                    let alike = nodes.len();
-                    nodes.retain(|n| needs.iter().all(|(_, want)| !lacks(n, want)));
-                    for_needs = alike - nodes.len();
+            // (its calls, parsed only where the lake has a function that needs a fact and asks for one by its name)
+            let calls = std::sync::OnceLock::new();
+            let named = |f: &str| calls.get_or_init(|| calls_made(sql, tree)).as_ref().is_some_and(|m: &crate::mentioned::Mentioned| m.functions.contains(&f.to_lowercase()));
+            let needs = crate::engine::needs(lake, &named).await?;
+            if !needs.is_empty() {
+                // (this member's facts are its own as it runs, `NodeState::reported`; the others', as its leader keeps them)
+                let (offers, me, mine) = (members.offers(), members.me(), lake.node.reported());
+                if let Some((what, want)) = needs.iter().find(|(_, want)| !mine.contains(want)) {
+                    let elsewhere = offers.iter().any(|(a, o)| a != me && o.contains(want));
+                    return Err(if elsewhere { lacking(what, *want) } else { lacking_on_every(what, *want) });
                 }
+                let lacks = |n: &String, want: &Need| n != me && !offers.get(n).is_some_and(|o| o.contains(want));
+                need = needs.iter().map(|(_, want)| *want).find(|want| nodes.iter().any(|n| lacks(n, want)));
+                let alike = nodes.len();
+                nodes.retain(|n| needs.iter().all(|(_, want)| !lacks(n, want)));
+                for_needs = alike - nodes.len();
             }
         }
         Ok(Over { live: count, nodes, for_needs, need })
