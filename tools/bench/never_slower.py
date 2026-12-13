@@ -13,6 +13,9 @@ run's time (pondra.runs' started..ended on the node's clock).
 Verdict per (tick, shape): `ok` when view bytes <= twin bytes × 1.1 + 64 KiB and view ms <= twin ms × 1.2 + 50, else
 `SLOWER`. A run with no row is `NO ROW`. A count (or, for top, row) mismatch against the twin is a `FAIL` line.
 Times on a shared container are indicative; bytes and GETs are exact. The thresholds are not to be tuned to a result.
+The node runs no tier rounds of its own (`--tier-secs=0`: CHECKPOINT files the rows), and each REFRESH waits for a quiet bucket
+first: a round's merge landing in a refresh's window read 2.7 MB more for a 1-row change once (12-13). So a view's own table is
+never merged here either: a view kept by key carries its runs' small files, which a node's rounds would merge.
 
 Exit: 2 when a `_w` twin is not kept whole, 1 on any FAIL, else 0.
 """
@@ -48,8 +51,21 @@ def rows(port, q):
     return a["rows"] if isinstance(a, dict) and "rows" in a else a
 
 
+def quiet(sim_port, secs=30):
+    """Waits until the node reads next to nothing from the bucket on its own (under 16 KiB over half a second: a tier round, a
+    merge or a compaction after a write is done), so what a REFRESH reads is its run's. At most `secs`."""
+    end, last = time.time() + secs, stats(sim_port)
+    while time.time() < end:
+        time.sleep(0.5)
+        now = stats(sim_port)
+        if now.get("bytes", 0) - last.get("bytes", 0) < 16 * 1024:
+            return
+        last = now
+
+
 def refresh(port, sim_port, name):
     """REFRESH the view, and say what it read from the bucket and how long its run took (the node's own line in pondra.runs)."""
+    quiet(sim_port)
     s0 = stats(sim_port)
     t0 = int(time.time() * 1000)
     harness.sql(port, f"REFRESH MATERIALIZED VIEW {name}")
@@ -147,7 +163,7 @@ def main():
                "AWS_REGION": "us-east-1", "AWS_ALLOW_HTTP": "true", "PONDRA_HOT_GB": "0", "PONDRA_MEMORY_CACHE_MB": "0",
                "PONDRA_CACHE_GB": "0"}
         lake = f"s3://lakes/ns-{uuid.uuid4().hex[:8]}"
-        node = harness.Node(lake, A.port, env=env, bin=A.bin).start()
+        node = harness.Node(lake, A.port, env=env, bin=A.bin, tier_secs=0).start()  # (no tier rounds of its own: CHECKPOINT files the rows, and no round's merge lands in a refresh's measure)
         port = A.port
 
         load(port, A.orders, A.customers)
@@ -190,7 +206,7 @@ def main():
                 if bad:
                     fails.append(f"FAIL tick {label}, shape {name}: " + "; ".join(bad))
                 why = v["why"] or flow_of.get(name, {}).get("reason") or ""
-                out_rows.append({"tick": label, "shape": name, "why": why[:60], "view_ms": v["ms"], "twin_ms": t["ms"],
+                out_rows.append({"tick": label, "shape": name, "why": why, "view_ms": v["ms"], "twin_ms": t["ms"],
                                  "view_bytes": v["bytes"], "twin_bytes": t["bytes"], "view_gets": v["gets"], "twin_gets": t["gets"],
                                  "verdict": verdict(v, t), "count_check": "FAIL" if bad else "ok"})
 
@@ -200,7 +216,7 @@ def main():
         lines = ["| tick | shape | why | view ms | twin ms | view MB | twin MB | view GETs | twin GETs | verdict |",
                  "|---|---|---|---|---|---|---|---|---|---|"]
         for r in out_rows:
-            lines.append(f"| {r['tick']} | {r['shape']} | {r['why'].replace('|', '/')} | {ms(r['view_ms'])} | {ms(r['twin_ms'])} | "
+            lines.append(f"| {r['tick']} | {r['shape']} | {r['why'][:60].replace('|', '/')} | {ms(r['view_ms'])} | {ms(r['twin_ms'])} | "
                          f"{r['view_bytes'] / 1e6:.3f} | {r['twin_bytes'] / 1e6:.3f} | {r['view_gets']} | {r['twin_gets']} | {r['verdict']} |")
         ok = sum(r["verdict"] == "ok" for r in out_rows)
         slower = sum(r["verdict"] == "SLOWER" for r in out_rows)
