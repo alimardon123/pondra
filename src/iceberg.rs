@@ -650,7 +650,7 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
         false => put_once(lake, &file(c), metadata.to_string().into_bytes()).await?,
     }
     lake.store.put(&Path::from(hint), c.to_string().into_bytes().into()).await?; // (only a hint)
-    for f in gone.iter().filter_map(|e| e["metadata-file"].as_str().and_then(|f| inside(lake, f))).filter(|f| f.starts_with(&format!("{dir}/v"))) {
+    for f in gone.iter().filter_map(|e| e["metadata-file"].as_str().and_then(|f| lake.inside(f))).filter(|f| f.starts_with(&format!("{dir}/v"))) {
         lake.delete(&f).await;
     }
     Ok(())
@@ -1194,7 +1194,7 @@ async fn written(lake: &Lake, st: &Published, listed: &[(Value, String)], out: &
         }
     }
     // (the version's metadata file, as `current` builds it: its round's would have been the same bytes)
-    let file = out["metadata-location"].as_str().and_then(|m| inside(lake, m));
+    let file = out["metadata-location"].as_str().and_then(|m| lake.inside(m));
     if let Some(file) = file.filter(|f| current && !seen(f)) {
         put(file.as_str(), out["metadata"].to_string().into_bytes()).await?;
     }
@@ -2147,7 +2147,7 @@ async fn list_of(lake: &Lake, st: &Published, list: &str) -> Result<bytes::Bytes
 async fn from_manifests(lake: &Lake, layout: &Layout, list: &[u8]) -> Result<Vec<Task>> {
     let manifests = crate::avro::records(list)?;
     let read = futures::future::try_join_all(manifests.iter().map(async |m| -> Result<Vec<Value>> {
-        let path = inside(lake, m["manifest_path"].as_str().unwrap_or_default()).context("a manifest outside the lake")?;
+        let path = lake.inside(m["manifest_path"].as_str().unwrap_or_default()).context("a manifest outside the lake")?;
         crate::avro::records(&lake.object(&path).await?)
     })).await?;
     let (mut data, mut deletes) = (vec![], vec![]); // (spec, sequence number, file)
@@ -2493,7 +2493,7 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
     let under = |uri: &Value, folder: &str| -> Result<String, Refusal> {
         let uri = uri.as_str().unwrap_or_default();
         let at = format!("data/{home}/{folder}{}", if folder.is_empty() { "" } else { "/" });
-        inside(lake, uri).filter(|p| p.starts_with(&at)).ok_or_else(|| bad(format!("{uri}: not in {table}'s {} folder", if folder.is_empty() { "own" } else { folder })))
+        lake.inside(uri).filter(|p| p.starts_with(&at)).ok_or_else(|| bad(format!("{uri}: not in {table}'s {} folder", if folder.is_empty() { "own" } else { folder })))
     };
     let get = |path: String| async move {
         let bytes = lake.store.get(&Path::from(path.as_str())).await.map_err(|e| bad(format!("{path}: {e}")))?.bytes().await.map_err(|e| bad(format!("{path}: {e}")))?;
@@ -2570,7 +2570,7 @@ async fn deleted(lake: &Lake, deletes: &[DataFile]) -> Result<Vec<(String, crate
     let mut out = vec![];
     for (d, names) in deletes.iter().zip(named) {
         for (file, n) in names {
-            let path = inside(lake, &file).with_context(|| format!("{}: it deletes rows of {file}, not a file in the lake", d.path))?;
+            let path = lake.inside(&file).with_context(|| format!("{}: it deletes rows of {file}, not a file in the lake", d.path))?;
             out.push((path, crate::scan::Delete::Positions { path: d.path.clone(), file, rows: d.rows, bytes: d.bytes }, n));
         }
     }
@@ -2578,12 +2578,6 @@ async fn deleted(lake: &Lake, deletes: &[DataFile]) -> Result<Vec<(String, crate
 }
 
 /// A writer's URI as a path in the lake, if it is in it (`file:` or none, for a lake on disk).
-fn inside(lake: &Lake, uri: &str) -> Option<String> {
-    let plain = |u: &str| u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")).unwrap_or(u).replacen("s3a://", "s3://", 1);
-    let rest = plain(uri).strip_prefix(&format!("{}/", plain(&lake.url).trim_end_matches('/')))?.to_string();
-    (!rest.split('/').any(|p| p == ".." || p == "." || p.is_empty())).then_some(rest)
-}
-
 /// A schema change's requirements, checked against the table as published: its uuid, its schema, its sort order
 /// and its main snapshot (409 when it changed since the writer read it).
 pub(crate) fn requirements(meta: &Value, asked: &Value) -> Result<(), Refusal> {
@@ -3127,7 +3121,7 @@ mod tests {
         let entries = async |list: &str| -> Vec<(String, i64, u64)> {
             let mut out = vec![];
             for m in crate::avro::records(&lake.object(list).await.unwrap()).unwrap() {
-                let path = inside(&lake, m["manifest_path"].as_str().unwrap()).unwrap();
+                let path = lake.inside(m["manifest_path"].as_str().unwrap()).unwrap();
                 for e in crate::avro::records(&lake.object(&path).await.unwrap()).unwrap() {
                     out.push((e["data_file"]["file_path"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), e["status"].as_i64().unwrap(), e["sequence_number"].as_u64().unwrap()));
                 }

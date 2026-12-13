@@ -254,6 +254,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_readings_past_a_day_total` | counter | statements still reading a day after they began, whose files expiry no longer keeps: a session kept by mistake, or a query a day long |
 | `pondra_resident_bytes` | gauge | resident memory of the process |
 | `pondra_rows_in_total` | counter | rows taken into the log here |
+| `pondra_series_cut` | gauge | series an entry's samples had past its cap at its last read, by metric: an extension whose labels keep growing; each metric's cap is its entry's `most` |
 | `pondra_shuffle_disk_bytes` | gauge | shuffle buckets on this node's disk now |
 | `pondra_shuffle_join_filters_total` | counter | shuffled joins whose probe side's scans were given every member's build keys as one filter |
 | `pondra_shuffle_joins_broadcast_total` | counter | shuffled joins gone broadcast after all: one side came out small, so it went whole to every node and the other stayed where it was hashed |
