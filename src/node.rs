@@ -14078,7 +14078,6 @@ mod tests {
             crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
-        .unwrap();
     }
 
     /// apply's `current` as it was before the listing (step 5 piece 3), verbatim from origin/main: its seven scans and the
