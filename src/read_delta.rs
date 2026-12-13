@@ -7,6 +7,7 @@
 //! In the core over `reach::Reach`, so a page reads a lake's published Delta tables too; a node's `TableMeta` is made
 //! from what it finds (`ext::table_meta`).
 use crate::data_file::DataFile;
+use crate::ext::Found;
 use crate::ledger::ByteLru;
 use crate::reach::Reach;
 use crate::scan::{Delete, Outside};
@@ -206,18 +207,6 @@ pub async fn served(lake: &crate::store::Lake, table: &str, meta: &crate::store:
     let log = Arc::new(Log::of(version, &actions));
     logs.seen(&asked, &log);
     Ok(Some(log))
-}
-
-/// A table as its log says it at a version: its columns (name and type), the names of its renamed columns, and its
-/// files. A node makes its own table from it (`ext::table_meta`).
-pub struct Found {
-    /// (physical name, the files' type), as `TableMeta::made` takes them.
-    pub columns: Vec<(String, String)>,
-    pub names: BTreeMap<String, String>,
-    /// A column's type as SQL reads it, where its files hold another: a mapped table's struct, its fields under their
-    /// physical names in the files (`Col::sql_type`).
-    pub logical_types: BTreeMap<String, String>,
-    pub files: Vec<DataFile>,
 }
 
 /// The table at `root` (its latest version, or `version`), as a table of files.
