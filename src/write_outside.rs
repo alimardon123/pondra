@@ -29,7 +29,7 @@ const WRITER: crate::table_formats::Writer = crate::table_formats::Writer {
     insert: |lake, table, name, names, query, job, scope| Box::pin(insert(lake, table, name, names, query, job, scope)),
     columns: |lake, target, scope| Box::pin(columns(lake, target, scope)),
     copy_table: |lake, ctx, df, to, format, append, overwrite, job, scope| Box::pin(copy_table(lake, ctx, df, to, format, append, overwrite, job, scope)),
-    own: |app, name, names, query, job, scope| Box::pin(own(app, name, names, query, job, scope)),
+    own: |app, name, names, query, job, scope, base| Box::pin(own(app, name, names, query, job, scope, base)),
 };
 
 const FILE_BYTES: usize = 128 << 20; // (a file this big is closed, and another started)
@@ -163,7 +163,7 @@ async fn delta(lake: &Lake, root: &str, rows: Rows, job: &str, replace: bool, sc
             None => f,
         }
     }).collect();
-    let fit = Fit::new(&df, &target, columns.iter().map(|(_, _, t)| t.clone()).collect(), columns.iter().map(|(_, l, _)| not_null.contains(l).then(|| l.clone())).collect(), root)?; // (said by its logical name)
+    let fit = Fit::new(&df, &target, columns.iter().map(|(_, _, t)| t.clone()).collect(), columns.iter().map(|(_, l, _)| not_null.contains(l).then(|| l.clone())).collect(), root, None)?; // (said by its logical name)
     let partition_at: Vec<usize> = partitions.iter().map(|p| target.iter().position(|f| f.name() == p).expect("a partition column")).collect();
     let file_fields: Vec<Field> = target.iter().enumerate().filter(|(i, _)| !partition_at.contains(i)).map(|(_, f)| f.clone()).collect();
     let parts = |b: &RecordBatch| -> Result<Vec<Part>> {
@@ -472,19 +472,21 @@ async fn finish(lake: &Lake, root: &str, folder: &str, w: ArrowWriter<Vec<u8>>, 
 /// in a column the table's format says is NOT NULL (Delta's `nullable: false`, Iceberg's `required`) is refused with 23502,
 /// as a lake table refuses it. These are `rules::shape`'s steps for a table whose rules are its format's: it has no DEFAULT
 /// (Delta's column defaults are a writer feature not written here, and Iceberg v2 has none) and no CHECK (a Delta table
-/// with one is refused by name, `delta_writable`).
+/// with one is refused by name, `delta_writable`). An own table's rows also meet its held types and enum labels, as a lake
+/// table's do (`rules` is its rules; `None` for another engine's table, which has none here).
 pub struct Fit {
     target: SchemaRef,
     cast: Vec<DataType>, // (each column's type as SQL reads it: the target's, but for a mapped Delta table's struct names)
     not_null: Vec<Option<String>>, // (a NOT NULL column's name, as SQL names it)
     table: String,
+    rules: Option<Arc<crate::rules::Table>>, // (an own table's: its held types and enum labels; another engine's table has none here)
 }
 
 impl Fit {
-    fn new(df: &datafusion::prelude::DataFrame, target: &[Field], cast: Vec<DataType>, not_null: Vec<Option<String>>, table: &str) -> Result<Fit> {
+    fn new(df: &datafusion::prelude::DataFrame, target: &[Field], cast: Vec<DataType>, not_null: Vec<Option<String>>, table: &str, rules: Option<Arc<crate::rules::Table>>) -> Result<Fit> {
         let have = df.schema().fields().len();
         ensure!(have == target.len(), "INSERT into {table}: the query gives {have} columns, the table has {} ({})", target.len(), target.iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(", "));
-        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string() })
+        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string(), rules })
     }
 
     fn fit(&self, b: RecordBatch) -> Result<RecordBatch> {
@@ -492,7 +494,12 @@ impl Fit {
         if let Some(name) = cols.iter().zip(&self.not_null).find_map(|(c, n)| n.as_ref().filter(|_| c.null_count() > 0)) {
             return Err(crate::codes::coded("23502", format!("{}: column {name} is NOT NULL, and a row gives it no value", self.table)));
         }
-        Ok(RecordBatch::try_new(self.target.clone(), cols)?)
+        let b = RecordBatch::try_new(self.target.clone(), cols)?;
+        match &self.rules {
+            // (an own table's rows meet its held types and enum labels as a lake table's do: `rules::logged`, 12-13 audit M1)
+            Some(t) => crate::rules::logged(t, &self.table, b),
+            None => Ok(b),
+        }
     }
 }
 
@@ -562,12 +569,16 @@ impl Way<'_> {
 }
 
 /// An own table being written (I9d): the node's app (the leader is asked through it), its name, its folder in the lake
-/// (`data/{folder}/`, trusted while its files are put: `Way::kept`) and that folder's URL (its metadata's `location`).
+/// (`data/{folder}/`, trusted while its files are put: `Way::kept`) and that folder's URL (its metadata's `location`), and
+/// whether it is written in a transaction (`staged`, I9t).
 struct Own<'a> {
     app: &'a crate::app::App,
     table: &'a str,
     folder: String,
     location: String,
+    /// (I9t) in a transaction: its next metadata is put and named in the answer (`staged`); its COMMIT moves the pointer, not `point`.
+    staged: bool,
+    rules: Arc<crate::rules::Table>, // (the table's held types and enum labels, as its entry makes them: `TableMeta::to_rules`)
 }
 
 impl Own<'_> {
@@ -584,15 +595,16 @@ impl Own<'_> {
         let inside = |u: &str| lake.inside(u).with_context(|| format!("{}: its metadata {u} isn't in the lake", self.table));
         let (from, to) = (inside(at)?, inside(to)?);
         crate::store::maybe_crash("after_own_metadata_put", &lake.node); // (the sim's: a member gone between its metadata and its pointer)
-        self.app.record_pointer(crate::adopt::Pointer { table: self.table.to_string(), job: job.to_string(), from, to }).await
+        self.app.record_pointer(crate::adopt::Pointer { table: self.table.to_string(), job: job.to_string(), from, to, columns: vec![] }).await
     }
 }
 
 /// An own table's write (I9d, `table_formats::Writer::own`): an INSERT's rows into `name` (the columns `names` lists), or none
 /// in place of its rows (`query` None: TRUNCATE), as its next snapshot on top of the metadata its entry points at. Its files and
 /// metadata go into its folder (`put_new` under `Way::kept`); the leader moves the pointer, or says where another write moved
-/// it, on top of which `written` commits again.
-pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, query: Option<&str>, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+/// it, on top of which `written` commits again. With `base` (I9t), on top of that metadata instead, its pointer left where it is
+/// (`Own::staged`).
+pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, query: Option<&str>, job: &str, scope: &crate::rights::Scope, base: Option<&str>) -> Result<Value> {
     let lake = &app.lake;
     let entry = lake.cat.meta(&crate::store::table_key(name)).await?.with_context(|| format!("no table {name}"))?;
     let (Some(format), Some(pointer)) = (entry.kept_by(), entry.ext.as_ref().and_then(|s| s.urls.first())) else {
@@ -600,34 +612,16 @@ pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, 
     };
     crate::table_formats::may(name, format, crate::table_formats::Ability::Insert)?; // (TRUNCATE too: its snapshot is this writer's replace, as COPY … TO's OVERWRITE)
     let folder = format!("data/{}", entry.folder(name));
-    let o = Own { app, table: name, folder: format!("{folder}/"), location: lake.full(&folder) };
+    let pointer = base.unwrap_or(pointer.as_str());
+    ensure!(pointer.starts_with(&format!("{folder}/metadata/")) && pointer.ends_with(".metadata.json"), "{name}: {pointer} isn't a metadata file in its folder");
+    let o = Own { app, table: name, folder: format!("{folder}/"), location: lake.full(&folder), staged: base.is_some(), rules: Arc::new(entry.to_rules()?) };
     let way = Way::Own(&o);
     let (at, current) = way.kept(o.read(pointer)).await?;
-    // (TRUNCATE answers the rows it removed: the replaced snapshot's, R7)
-    let removed = query.is_none().then(|| current.get("snapshots").and_then(Value::as_array).and_then(|s| s.iter().find(|s| s["snapshot-id"] == current["current-snapshot-id"])).and_then(|s| s["summary"]["total-records"].as_str()?.parse::<u64>().ok()).unwrap_or(0));
     let rows = match query {
         Some(q) => Rows::Insert { name: name.to_string(), names, query: q.to_string() },
         None => Rows::Nothing,
     };
-    let mut out = written(lake, &way, rows, job, query.is_none(), at, current, scope).await?;
-    if let (Some(n), false) = (removed, out["duplicate"] == true) {
-        out["rows"] = n.into();
-    }
-    Ok(out)
-}
-
-/// The metadata after `meta` (read at `at`) with `snap` its current snapshot: a folder's next file's, and an own table's.
-fn next_metadata(meta: &Value, at: &str, snap: &Value) -> Value {
-    let (id, now) = (snap["snapshot-id"].clone(), snap["timestamp-ms"].clone());
-    let mut next = meta.clone();
-    next["last-sequence-number"] = snap["sequence-number"].clone();
-    next["last-updated-ms"] = now.clone();
-    next["current-snapshot-id"] = id.clone();
-    push(&mut next, "snapshots", snap.clone());
-    push(&mut next, "snapshot-log", json!({"snapshot-id": id, "timestamp-ms": now}));
-    push(&mut next, "metadata-log", json!({"metadata-file": at, "timestamp-ms": meta["last-updated-ms"]}));
-    next["refs"]["main"] = json!({"snapshot-id": id, "type": "branch"});
-    next
+    written(lake, &way, rows, job, query.is_none(), at, current, scope).await
 }
 
 /// Write a table's files and commit their snapshot, on top of its current metadata (`at`, `meta`),
@@ -679,7 +673,11 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
     let keep: Vec<usize> = (0..target.len()).collect();
     let written = match df {
         Some(df) => {
-            let fit = Fit::new(&df, &target, target.iter().map(|f| f.data_type().clone()).collect(), required, url)?;
+            let rules = match way {
+                Way::Own(o) => Some(o.rules.clone()),
+                Way::Outside(_) => None,
+            };
+            let fit = Fit::new(&df, &target, target.iter().map(|f| f.data_type().clone()).collect(), required, url, rules)?;
             way.kept(write_files(lake, &location, "data/", df, &fit, Arc::new(Schema::new(target.clone())), &keep, &parts, scope)).await?
         }
         None => vec![],
@@ -738,9 +736,14 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
         // (None: committed. Some: another writer's came first; an own table's pointer is named where it is now)
         let lost: Option<String> = match way {
             Way::Outside(spec) if spec.options.contains_key("namespace") => (!crate::read_iceberg::rest_commit(lake, url, &spec.options, current, &snap, scope).await?).then(String::new),
-            _ => match (way, way.kept(crate::read_iceberg::commit_file(lake, url, &at, &next_metadata(&meta, &at, &snap), scope)).await?) {
+            _ => match (way, way.kept(crate::read_iceberg::commit_snapshot(lake, url, &at, &meta, &snap, scope)).await?) {
                 (_, None) => Some(String::new()), // (another writer's next file is there: read where the table is now)
                 (Way::Outside(_), Some(_)) => None,
+                // (in a transaction, I9t: the file is its statement's; its COMMIT moves the pointer to its last one)
+                (Way::Own(o), Some(to)) if o.staged => {
+                    let staged = lake.inside(&to).with_context(|| format!("{}: its metadata {to} isn't in the lake", o.table))?;
+                    return Ok(json!({"rows": rows, "snapshot": snapshot_id, "staged": staged}));
+                }
                 (Way::Own(o), Some(to)) => {
                     let out = o.point(&at, &to, job).await?;
                     if let Some(head) = out["at"].as_str().filter(|_| out["duplicate"] == true) {
@@ -752,7 +755,15 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                 }
             },
         };
-        let Some(moved) = lost else { return Ok(json!({"rows": rows, "snapshot": snapshot_id})) };
+        let Some(moved) = lost else {
+            // (an own table's TRUNCATE, its one replace (`own`), answers the rows it removed: those of the snapshot this commit
+            // replaced, the one it was made on, read again after another writer's commit, R7; 12-13 audit L13)
+            let rows = match way {
+                Way::Own(_) if replace => current.and_then(snapshot).and_then(|s| s["summary"]["total-records"].as_str()?.parse::<u64>().ok()).unwrap_or(0),
+                _ => rows,
+            };
+            return Ok(json!({"rows": rows, "snapshot": snapshot_id}));
+        };
         // Another writer committed first: on top of theirs (our files stay; the lists are new), unless it changed what we
         // wrote for (the files' columns and partitions are the schema's and spec's we read), as a Delta table's INSERT is.
         (at, meta) = match way {
@@ -760,6 +771,7 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                 let (a, m, _) = crate::read_iceberg::current(lake, url, &spec.options, scope).await?;
                 (a, m)
             }
+            Way::Own(o) if o.staged => bail!("{}: the next metadata file it wrote was there already: run the INSERT again", o.table), // (a transaction's base isn't the entry's: never redone on another, I9t)
             Way::Own(o) if !moved.is_empty() => way.kept(o.read(&moved)).await?,
             Way::Own(o) => {
                 let m = o.app.lake.cat.meta(&crate::store::table_key(o.table)).await?.with_context(|| format!("no table {}", o.table))?;
@@ -785,13 +797,6 @@ fn iceberg_duplicate(s: &Value) -> Value {
         out["rows"] = json!(rows);
     }
     out
-}
-
-fn push(v: &mut Value, key: &str, item: Value) {
-    match v[key].as_array_mut() {
-        Some(a) => a.push(item),
-        None => v[key] = json!([item]),
-    }
 }
 
 /// A partition field's Avro type: what its transform gives.

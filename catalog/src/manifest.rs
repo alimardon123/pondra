@@ -212,7 +212,7 @@ pub type Kept = Mutex<crate::ledger::ByteLru<String, Arc<Vec<u8>>>>;
 pub fn kept() -> Arc<Kept> { Arc::new(Mutex::new(crate::ledger::ByteLru::new(CACHE_BYTES))) }
 const CACHE_BYTES: usize = 256 << 20;
 
-async fn object(lake: &Lake, path: &str) -> Result<Arc<Vec<u8>>> {
+pub async fn object(lake: &Lake, path: &str) -> Result<Arc<Vec<u8>>> {
     if let Some(b) = lake.manifests.lock().unwrap().get(path) {
         return Ok(b.clone());
     }
@@ -428,84 +428,4 @@ pub async fn unseal(lake: &Lake, table: &str, meta: &mut TableMeta, mut list: Ve
 
 #[cfg(test)]
 mod tests {
-    /// A file a write puts in isn't sealed before its commit stamps it (`stamps::stamp` reads no manifest), so each sealed
-    /// file carries the commit that put it in; a record not stamped yet seals as before.
-    #[tokio::test]
-    async fn a_file_is_sealed_once_its_commit_has_stamped_it() -> anyhow::Result<()> {
-        use crate::store::{DataFile, Made, TableMeta};
-        let lake = crate::store::Lake::open(&format!("memory://seal-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let file = |n: usize, since: u64| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 1, bytes: 10, ord: n as u64, since, ..Default::default() };
-        for stamped in [5, 0] {
-            let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
-            meta.stamped = stamped;
-            meta.files = (0..super::INLINE).map(|n| file(n, stamped)).chain((super::INLINE..super::INLINE + 100).map(|n| file(n, 0))).collect();
-            let told: std::collections::BTreeSet<u64> = super::to_seal(&meta).iter().map(|f| f.ord).collect();
-            let all: std::collections::BTreeSet<u64> = meta.files.iter().map(|f| f.ord).collect();
-            assert!(super::seal(&lake, &format!("t{stamped}"), &mut meta).await?);
-            let inline: Vec<u64> = meta.files.iter().map(|f| f.ord).collect();
-            assert_eq!(told, all.difference(&inline.iter().copied().collect()).copied().collect(), "to_seal tells what seal takes (12-07 audit L1)");
-            match stamped {
-                0 => assert_eq!(inline, (super::INLINE + 100 - super::SEAL..super::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the newest SEAL"),
-                _ => assert_eq!(inline, (super::INLINE..super::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the new ones, all of them"),
-            }
-        }
-        Ok(())
-    }
-
-    /// A merge whose round seals in the same write (`tier::tidy`): its merged file takes an old file's place in the order,
-    /// yet stays inline till its commit has stamped it, so an earlier version doesn't hold it beside the files it replaced
-    /// (daily audit 12-06 H1: a share read at a past version counted the merged rows twice).
-    #[tokio::test]
-    async fn a_merge_sealed_in_its_round_is_not_in_the_versions_before_it() -> anyhow::Result<()> {
-        use crate::store::{json, table_key, DataFile, Made, TableMeta};
-        let lake = crate::store::Lake::open(&format!("memory://merge-seal-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
-        crate::format::alone(&lake).await?; // (format 17: every entry stamped)
-        let file = |n: usize| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 2, bytes: 10, ord: n as u64, ..Default::default() };
-        let commit = async |meta: &TableMeta| -> anyhow::Result<TableMeta> {
-            lake.cat.commit(vec![(table_key("t"), json(meta))], &[]).await?;
-            Ok((*lake.table_meta_if("t").await?.expect("there")).clone())
-        };
-        let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
-        meta.files = (0..super::INLINE + 40).map(file).collect();
-        let mut meta = commit(&meta).await?;
-        let first = meta.at;
-        // (the two oldest merged into one that takes the first's place in the order, then sealed in the same write)
-        let gone: Vec<DataFile> = meta.files.drain(..2).collect();
-        meta.discard(&gone);
-        meta.files.push(DataFile { path: "data/t/data/merged.parquet".into(), rows: 4, ord: 0, ..file(0) });
-        assert!(super::seal(&lake, "t", &mut meta).await?);
-        let meta = commit(&meta).await?;
-        let mut held: Vec<String> = crate::stamps::files_at(&meta, first).expect("told").map(|f| f.path.clone()).collect();
-        for m in super::list(&lake, &meta).await? {
-            held.extend(super::files(&lake, &m).await?.into_iter().filter(|f| crate::stamps::held_at(f, first)).map(|f| f.path));
-        }
-        held.sort();
-        let mut want: Vec<String> = (0..super::INLINE + 40).map(|n| file(n).path).collect();
-        want.sort();
-        assert_eq!(held, want, "the first version's files: not the merged one");
-        Ok(())
-    }
-
-    /// A lake's manifests are its own (`Lake::manifests`): the same path in two lakes of one process reads each lake's object,
-    /// and what one lake reads is kept in its cache alone. (They were the node's, keyed by path alone: a second lake with an
-    /// object at the same path read the first one's.)
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_same_path_in_two_lakes_reads_each_lakes_own_object() -> anyhow::Result<()> {
-        use crate::ledger::Charged;
-        let dirs = [0, 1].map(|_| std::env::temp_dir().join(format!("pondra-manifests-{}", uuid::Uuid::new_v4())));
-        let a = crate::store::Lake::open(dirs[0].to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let b = crate::store::Lake::open(dirs[1].to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let path = "tables/t/list-of-a-test.zst";
-        for (lake, words) in [(&a, "a's"), (&b, "b's")] {
-            lake.put(path, zstd::encode_all(words.as_bytes(), 3)?).await?;
-        }
-        assert_eq!(super::object(&a, path).await?.as_slice(), b"a's");
-        assert!(a.manifests.held() > 0 && b.manifests.held() == 0, "a's read is kept in a's cache alone");
-        assert_eq!(super::object(&b, path).await?.as_slice(), b"b's", "b reads its own object at the same path");
-        for (lake, dir) in [a, b].into_iter().zip(&dirs) {
-            lake.cat.close().await?;
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        Ok(())
-    }
 }

@@ -349,7 +349,10 @@ impl App {
         if let Some(why) = self.here_only_why(query, scope).await {
             return Ok(Chosen::Here(why));
         }
-        let over = crate::spmd::Over::of(&*self.members);
+        let over = match crate::spmd::Over::of(&*self.members, &self.lake, query, tree).await {
+            Ok(over) => over,
+            Err(e) => return Ok(Chosen::Refused(e)),
+        };
         if over.live < 2 {
             return Ok(Chosen::Here(Why::OneNode));
         }
@@ -367,6 +370,7 @@ impl App {
         let said = match self.choose(query, None, params, spread, crate::guard::Look::Explain, scope).await {
             Ok(Chosen::Here(why)) => return crate::guard::Choice::here(why),
             Ok(Chosen::May(over, ready)) => Box::pin(crate::spmd::would(&self.lake, &over, ready, self.members.me(), query, scope)).await,
+            Ok(Chosen::Refused(e)) => Err(e),
             Err(e) => Err(e),
         };
         said.unwrap_or_else(|e| crate::guard::Choice::here(crate::guard::Why::Failed(format!("{e:#}"))))
@@ -424,6 +428,7 @@ impl App {
                     (over, out)
                 }
                 Ok(crate::spmd::Chosen::Here(_)) => (crate::spmd::Over::here(), Ok(None)),
+                Ok(crate::spmd::Chosen::Refused(e)) => return Err(e), // (refused by name, before any work: not run here)
                 Err(e) => (crate::spmd::Over::here(), Err(e)),
             };
             match spread_out {
@@ -549,10 +554,13 @@ impl App {
 
     /// An own table's metadata pointer moved (I9d, `write_outside::own`): checked and committed here under the lake's lock when
     /// this node leads, else asked of the leader (`/cluster/pointer`).
-    pub async fn record_pointer(&self, p: crate::adopt::Pointer) -> anyhow::Result<Value> {
-        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Pointer(p)).await };
+    pub async fn record_pointer(&self, p: crate::adopt::Pointer) -> anyhow::Result<Value> { self.record_pointers(vec![p]).await }
+
+    /// Own tables' pointers moved together (a REST transaction's, I9 piece 10): all of them, or none (`write::record_pointer`).
+    pub async fn record_pointers(&self, ps: Vec<crate::adopt::Pointer>) -> anyhow::Result<Value> {
+        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Pointer(ps)).await };
         let _guard = self.lock.lock().await;
-        crate::write::record_pointer(&self.lake, seq, p).await
+        crate::write::record_pointer(&self.lake, seq, ps).await
     }
 
     /// Where this node gets commit numbers (`log::To::reserve`): its own sequencer, or the leader's.
@@ -677,6 +685,7 @@ impl App {
         if crate::backup::frozen(&self.lake) {
             return Ok((Duration::ZERO, Duration::ZERO)); // (its tables never change: the tier step tends its clones' pins)
         }
+        crate::tier::own_upkeeps(&self.lake, &self.lock, self.retain_ms).await; // (I9g: the own tables the last hourly sweep queued, kept up outside the lake's lock, which each move takes)
         crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since: a tier step's folds too)
         let untidy: Vec<String> = {
             // Tables with files to merge or seal (bulk INSERTs don't go through the log), or history to let go.

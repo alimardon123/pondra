@@ -25,6 +25,9 @@ pub trait Members: Send + Sync + 'static {
     fn by_inbox(&self) -> bool { false }
     /// Live members, sorted, itself among them when it leads or is alone; none while a follower hasn't heard its leader.
     fn nodes(&self) -> Vec<String>;
+    /// The facts each live member offers that its members may lack (`needs::reported`), by address, this member's too: what a
+    /// statement's placement reads (`spmd::Over::of`). Only a cluster has more than one member to read.
+    fn offers(&self) -> std::collections::BTreeMap<String, Vec<crate::needs::Need>> { Default::default() }
     /// Of the live members `live` (one look at `nodes()`), those that make the plans it makes (they run its release), in
     /// the same order: what a query spreads over (`spmd::Over`).
     fn alike(&self, live: Vec<String>) -> Vec<String> { live }

@@ -1387,6 +1387,85 @@ async fn a_query_spreads_only_over_the_members_that_run_its_release() {
     }
 }
 
+/// How many members a member's `/stats` says offer Python (`offers`: each one's facts, by their words).
+async fn offering(c: &Cluster, m: usize) -> Option<usize> {
+    let stats = c.stats(m).await?;
+    Some(stats["offers"].as_object()?.values().filter(|o| o.as_array().is_some_and(|o| o.iter().any(|w| w == "python"))).count())
+}
+
+/// `pondra_spread_queries_total` on member `m`'s `/metrics`: a statement that is refused before any work leaves it as it was.
+async fn spread_queries(c: &Cluster, m: usize) -> Option<f64> {
+    let (_, body) = c.ask(m, "GET", "/metrics", vec![]).await.ok()?;
+    String::from_utf8_lossy(&body).lines().find(|l| l.starts_with("pondra_spread_queries_total ")).and_then(|l| l.rsplit(' ').next()?.parse().ok())
+}
+
+/// A statement that calls a Python function (`CREATE FUNCTION … LANGUAGE python`) spreads only over the members that offer
+/// Python (`needs`, `spmd::Over::of`): member 1 says it (`say_reported`) and the others don't. Where its coordinator lacks
+/// it, the statement is refused by name, 0A000, before any work, as where no member offers it; from member 1, it keeps
+/// member 1 alone, which EXPLAIN says. A statement that calls no such function spreads over all three, as before. Placement is
+/// checked by EXPLAIN: no Python runs in the sim.
+#[tokio::test(start_paused = true)]
+async fn a_statement_calling_a_python_function_spreads_only_over_the_members_that_offer_python() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.faults(1).say_reported(&[crate::needs::Need::Python]);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        c.sql(0, "CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE python AS 'return x'").await.unwrap();
+        // (the leader and a follower each hear that one member offers Python, and no other one)
+        for m in [0, 2] {
+            c.until(&format!("member {m} hears what member 1 offers"), Duration::from_secs(30), || async { offering(&c, m).await == Some(1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT v, count(*) AS n, sum(f(k)) AS s FROM t GROUP BY v ORDER BY v";
+        let placed = |answer: &[u8]| -> String {
+            let answer: serde_json::Value = serde_json::from_slice(answer).unwrap_or_else(|e| panic!("seed {seed}: {e}: {}", String::from_utf8_lossy(answer)));
+            rows(&answer).iter().find(|r| r["plan_type"] == "where").map(|r| r["plan"].as_str().unwrap_or_default().to_string()).unwrap_or_default()
+        };
+        // (a member without Python, the leader or a follower: refused by name, and nothing spread)
+        for m in [0, 2] {
+            let before = spread_queries(&c, m).await;
+            let (status, code, body) = c.ask_with(m, "POST", "/sql?spread=1", &[], format!("{q} -- refused from {m}").into_bytes()).await.unwrap();
+            let body = String::from_utf8_lossy(&body).to_string();
+            assert_eq!(code.as_deref(), Some("0A000"), "seed {seed}: member {m} answered {status}: {body}");
+            assert!(body.contains("the Python function f needs Python, which this node doesn't have: it was started without --python"), "seed {seed}: member {m}: {body}");
+            assert_eq!(spread_queries(&c, m).await, before, "seed {seed}: member {m} spread nothing");
+        }
+        // (the member that offers it keeps itself alone: no other member offers what it needs, so it runs here)
+        let (status, answer) = c.ask(1, "POST", "/sql?spread=1", format!("EXPLAIN {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let place = placed(&answer);
+        assert!(place.starts_with("here: no other live member offers what it needs"), "seed {seed}: {place}");
+        // (a statement that calls no such function spreads over all three, as it did before)
+        let plain = "SELECT v, count(*) AS n, sum(k) AS s FROM t GROUP BY v ORDER BY v";
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN {plain}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let place = placed(&answer);
+        assert!(place.starts_with("spread over 3 nodes"), "seed {seed}: {place}");
+        // (a cluster where no member offers Python: refused by name, the one where none does)
+        let none = Cluster::new(seed, 3);
+        for m in 0..3 {
+            none.start(m).await.unwrap();
+        }
+        none.until("the leader hears both its members", Duration::from_secs(30), || async { none.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        none.sql(0, "CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE python AS 'return x'").await.unwrap();
+        let (status, code, body) = none.ask_with(0, "POST", "/sql?spread=1", &[], format!("{q} -- none offers it").into_bytes()).await.unwrap();
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(code.as_deref(), Some("0A000"), "seed {seed}: answered {status}: {body}");
+        assert!(body.contains("the Python function f needs Python, which none of this lake's live members has: start one with it (--python <python>, or --python auto)"), "seed {seed}: {body}");
+        println!("seed {seed}: a Python function's statement kept to the member that offers Python, refused by name where none does");
+    }
+}
+
 /// A plain EXPLAIN says where its query would run, and why, after DataFusion's two plans (E1): on a cluster, `where`, then
 /// `guard` or `stage n` rows. Forced, it says it spreads over the three members, and its run does; `?spread=0` and a table too
 /// small say they stay here, and their runs spread nothing (their history's `nodes` is NULL).

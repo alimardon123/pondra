@@ -48,11 +48,11 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 }
 
 /// DataFusion's state with Pondra's config (`optimize::config`: TIMESTAMPTZ in UTC, …) and its column types
-/// (`column_types::sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
+/// (`column_sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
 /// (`session`) and the one a CREATE TABLE's declared columns are read in (`write::declared`).
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
-    let types = Arc::new(crate::column_types::sql::Named(config.options().clone()));
+    let types = Arc::new(crate::column_sql::Named(config.options().clone()));
     SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
 }
 
@@ -62,7 +62,7 @@ pub fn typed(config: SessionConfig) -> SessionStateBuilder {
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     let state = typed(config.with_information_schema(true)).with_runtime_env(rt);
     let mut state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
-    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_types::sql::Compared)); // (ip = '10.0.0.1')
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_sql::Compared)); // (ip = '10.0.0.1')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
@@ -132,12 +132,17 @@ pub enum Tier {
     /// `query::session_for`): the functions a lake's users make, read from its catalog (Flight's, Python's, an installed
     /// extension's).
     #[cfg(feature = "lake")]
-    Mentioned(Mentioned),
+    Mentioned(Mentioned, Option<(crate::needs::Need, Needing)>),
 }
 
 /// A mentioned set's `add`: it registers, in the statement's session, those of its functions that `Calls` asks for.
 #[cfg(feature = "lake")]
 pub type Mentioned = for<'a> fn(&'a crate::store::Lake, &'a SessionContext, &'a Calls<'a>) -> futures::future::BoxFuture<'a, anyhow::Result<()>>;
+
+/// A mentioned set's needing (`Functions::mentioned_needing`): of its functions, the first (by name) that the statement calls
+/// (`named`, its calls by their short names), as the refusal names it, or None where it calls none.
+#[cfg(feature = "lake")]
+pub type Needing = for<'a> fn(&'a crate::store::Lake, &'a (dyn Fn(&str) -> bool + Sync)) -> futures::future::BoxFuture<'a, anyhow::Result<Option<String>>>;
 
 /// What a statement asks of the mentioned sets (`Tier::Mentioned`). A function it calls that its session misses would fail
 /// it, or, where the function has a built-in's name, run the built-in: so where a call may be anywhere but its text and its
@@ -189,7 +194,12 @@ impl Functions {
 
     /// A set added only where a statement names it (`Tier::Mentioned`).
     #[cfg(feature = "lake")]
-    pub fn mentioned(&mut self, name: &'static str, add: Mentioned) { self.set(name, Tier::Mentioned(add)) }
+    pub fn mentioned(&mut self, name: &'static str, add: Mentioned) { self.set(name, Tier::Mentioned(add, None)) }
+
+    /// A set added only where a statement names one of its functions, which needs `need` of the node that runs it
+    /// (`needs`: a statement that calls one is spread only over the members that have it, `spmd::Over::of`).
+    #[cfg(feature = "lake")]
+    pub fn mentioned_needing(&mut self, name: &'static str, add: Mentioned, need: crate::needs::Need, needing: Needing) { self.set(name, Tier::Mentioned(add, Some((need, needing)))) }
 
     fn set(&mut self, name: &'static str, tier: Tier) {
         assert!(self.0.iter().all(|s| s.name != name), "two function sets are named {name}");
@@ -216,8 +226,23 @@ impl Functions {
     /// The mentioned sets (`Tier::Mentioned`), in order.
     #[cfg(feature = "lake")]
     pub fn of_mentioned(&self) -> impl Iterator<Item = Mentioned> + '_ {
-        self.0.iter().filter_map(|s| match s.tier { Tier::Mentioned(add) => Some(add), _ => None })
+        self.0.iter().filter_map(|s| match s.tier { Tier::Mentioned(add, _) => Some(add), _ => None })
     }
+}
+
+/// What a statement's calls need of the node that runs it (`Tier::Mentioned` sets added with `mentioned_needing`): each
+/// need with the refusal's words for the function the statement calls, in the order the sets are listed. `named` is the
+/// statement's calls (`Calls::named`).
+#[cfg(feature = "lake")]
+pub async fn needs(lake: &crate::store::Lake, named: &(dyn Fn(&str) -> bool + Sync)) -> anyhow::Result<Vec<(String, crate::needs::Need)>> {
+    let sets: Vec<(crate::needs::Need, Needing)> = crate::registry::get().section::<Functions>().0.iter().filter_map(|s| match s.tier { Tier::Mentioned(_, n) => n, _ => None }).collect();
+    let mut out = vec![];
+    for (need, needing) in sets {
+        if let Some(what) = needing(lake, named).await? {
+            out.push((what, need));
+        }
+    }
+    Ok(out)
 }
 
 impl Tier {
@@ -230,7 +255,7 @@ impl Tier {
             #[cfg(feature = "lake")]
             Tier::Session(_) => "session",
             #[cfg(feature = "lake")]
-            Tier::Mentioned(_) => "mentioned",
+            Tier::Mentioned(..) => "mentioned",
         }
     }
 }
@@ -419,7 +444,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
-    crate::column_types::sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
+    crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
     crate::dialect_fns::register(&ctx); // safe_divide(a, b): BigQuery's, typed by its arguments
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
     crate::fvar::register_parts(&ctx); // pondra_mean_parts(x), pondra_var_parts(x): what a view keeps for an average and a variance

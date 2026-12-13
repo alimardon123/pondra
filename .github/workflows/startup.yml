@@ -53,7 +53,7 @@ jobs:
           by=$(sed -n 's/^# Built by \(rustc .*\)\.$/\1/p' tools/startup.txt)
           # (build.yml's `bin`: the program and the library, their build scripts and the linker's pin)
           if [ -n "$at" ] && git cat-file -e "$at^{commit}" 2>/dev/null \
-            && git diff --quiet "$at" HEAD -- src capi launcher brand build.rs tools/startup_layout.rs tools/zig-requirements.txt Cargo.toml Cargo.lock \
+            && git diff --quiet "$at" HEAD -- src base platform catalog capi launcher brand build.rs tools/startup_layout.rs tools/zig-requirements.txt Cargo.toml Cargo.lock \
             && [ "$by" = "$(rustc --version)" ]; then
             echo "The list was traced on $at by $by, and neither the code nor the toolchain has changed since."
             echo "due=false" >> "$GITHUB_OUTPUT"
@@ -77,7 +77,7 @@ jobs:
         env:
           RUSTFLAGS: -A linker_messages # (build.yml's, so main's cached dependencies are this build's)
         run: |
-          sudo apt-get install -y valgrind
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind > /dev/null # (the image's package lists go stale: libc6-dbg 404ed three nights, 12-10 to 12-12)
           pip install -r tools/zig-requirements.txt
           # (`-C strip=none` after the profile's own strip: these two crates keep their names, the rest is cached)
           cargo-zigbuild rustc --profile dist --target "$ZIG_TARGET" -p pondra-capi --lib -- -C strip=none

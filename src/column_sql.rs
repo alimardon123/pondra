@@ -6,7 +6,7 @@
 //! `pondra_<type>(x)` (TRY_CAST: `pondra_<type>(x, true)`, NULL for what isn't one), and `x::text` is
 //! `pondra_<type>_text(x)`. Every session has both functions for each such type (`register`), so a plan spread over the
 //! nodes names them.
-use super::{mark, named, of, ColumnType};
+use crate::column_types::{mark, named, of, ColumnType};
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 /// Every column type whose storage isn't text.
 fn typed() -> impl Iterator<Item = &'static ColumnType> {
-    crate::registry::get().find::<super::ColumnTypes>().into_iter().flat_map(|s| s.0.iter().copied()).filter(|t| t.parse.is_some())
+    crate::column_types::all().filter(|t| t.parse.is_some())
 }
 
 /// The type a field is marked with, if its storage isn't text.
@@ -276,12 +276,12 @@ fn touches(plan: &LogicalPlan) -> Result<bool> {
 }
 
 /// Whether a plan node's schema has a column of a type whose storage isn't text: the step part of `Casts`' look.
-pub(crate) fn typed_in_schema(p: &LogicalPlan) -> bool {
+pub fn typed_in_schema(p: &LogicalPlan) -> bool {
     p.schema().fields().iter().any(|f| typed_field(f).is_some())
 }
 
 /// Whether an expression is a cast to a type whose storage isn't text: the expression part of `Casts`' look.
-pub(crate) fn typed_cast(e: &Expr) -> bool {
+pub fn typed_cast(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if typed_field(field).is_some())
 }
 

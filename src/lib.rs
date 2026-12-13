@@ -53,10 +53,12 @@ pub mod ext_names;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
-mod column_types;
-mod file_formats;
-pub mod lake_files;
-pub mod sketch;
+use pondra_catalog::column_types;
+// How SQL reaches a column type whose storage isn't its text: the engine's planners over the catalog's `column_types`.
+mod column_sql;
+use pondra_catalog::file_formats;
+pub use pondra_catalog::lake_files;
+pub use pondra_catalog::sketch;
 mod asof;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
@@ -164,20 +166,16 @@ mod eager;
 mod morsels;
 mod median;
 mod reuse;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a file's ranges, typed: a page reads files too)
-mod bounds;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (another engine's files: a page reads them from step 4i-3)
-mod data_file;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (another engine's files: a page reads them from step 4i-3)
-mod scan;
+use pondra_catalog::bounds;
+use pondra_catalog::data_file;
+use pondra_catalog::scan;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
 mod reach;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
 mod read_delta;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a write's rules: a node makes its table from its entry; a page's come with `shape`)
 mod rules;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the parts of a table's record the rules read: every form has them)
-mod table_record;
+use pondra_catalog::table_record;
 
 // A node: the catalog in the bucket, the doors, the cluster and the command line (`cli.rs`).
 // Feature `server`, on by default; every module the node is made of is one of these.
@@ -192,14 +190,14 @@ mod table_record;
 #[cfg(feature = "lake")] mod avro;
 #[cfg(feature = "lake")] mod backup;
 #[cfg(feature = "lake")] mod branch;
-#[cfg(feature = "lake")] mod bridge;
+#[cfg(feature = "lake")] use pondra_catalog::bridge;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_when;
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
-#[cfg(feature = "lake")] mod replica;
-#[cfg(feature = "lake")] mod records; // (the catalog's record scheme: every prefix, and whose it is)
+#[cfg(feature = "lake")] use pondra_catalog::replica;
+#[cfg(feature = "lake")] use pondra_catalog::records; // (the catalog's record scheme: every prefix, and whose it is)
 #[cfg(feature = "lake")] mod auth;
 #[cfg(feature = "lake")] mod rights; // (what a principal may do, decided in one place: step 6)
 #[cfg(feature = "lake")] mod row_filter; // (a grant's filter on its rows: checked when set, filled in for its reader)
@@ -208,7 +206,7 @@ mod table_record;
 #[cfg(feature = "lake")] use pondra_base::buckets; // (what opens a lake's bucket: the hosts fill it, `hosted`)
 #[cfg(feature = "lake")] mod hosted;
 #[cfg(feature = "lake")] use pondra_base::byte_range;
-#[cfg(feature = "lake")] mod cache;
+#[cfg(feature = "lake")] use pondra_catalog::cache;
 #[cfg(feature = "lake")] mod catalogs;
 #[cfg(feature = "lake")] mod change;
 #[cfg(feature = "lake")] mod follow; // (one follow reader for /watch, Flight and MCP: step 13-3)
@@ -216,8 +214,8 @@ mod table_record;
 #[cfg(feature = "lake")] pub use pondra_platform::crypto;
 #[cfg(feature = "lake")] mod cursors;
 #[cfg(feature = "lake")] mod guard;
-#[cfg(feature = "lake")] mod hilbert;
-#[cfg(feature = "lake")] mod partition;
+#[cfg(feature = "lake")] use pondra_catalog::hilbert;
+#[cfg(feature = "lake")] use pondra_catalog::partition;
 #[cfg(feature = "lake")] mod history;
 #[cfg(feature = "lake")] mod chosen; // (P1: the path each statement takes, pinned by tests/paths/choices.txt)
 #[cfg(feature = "lake")] mod ddl;
@@ -233,7 +231,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
 #[cfg(feature = "lake")] mod files;
-#[cfg(feature = "lake")] mod format;
+#[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;
 #[cfg(feature = "lake")] mod fresh;
 #[cfg(feature = "lake")] mod frugal;
@@ -258,6 +256,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod lineage; // (`pondra.lineage`: the edges the catalog, the history and the measures record, step 12)
 #[cfg(feature = "lake")] mod column_lineage; // (the columns each column's values come from: tags that follow the data, Q3)
 #[cfg(feature = "lake")] mod iceberg;
+#[cfg(feature = "lake")] mod iceberg_own;
 #[cfg(feature = "doors")] mod iceberg_rest;
 #[cfg(feature = "doors")] mod iceberg_sign;
 #[cfg(feature = "lake")] mod inbox;
@@ -267,9 +266,9 @@ mod table_record;
 #[cfg(feature = "lake")] mod kafka_wire;
 #[cfg(feature = "lake")] mod json_rows;
 #[cfg(feature = "lake")] mod keep_parquet;
-#[cfg(feature = "lake")] mod lake_scan;
+#[cfg(feature = "lake")] use pondra_catalog::lake_scan;
 #[cfg(feature = "doors")] mod live;
-#[cfg(feature = "lake")] mod lake_lock;
+#[cfg(feature = "lake")] use pondra_catalog::lake_lock;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod serve;
 #[cfg(feature = "doors")] mod served;
@@ -285,14 +284,14 @@ mod table_record;
 #[cfg(feature = "doors")] mod dbserver;
 #[cfg(feature = "lake")] mod drain;
 #[cfg(feature = "lake")] mod idle;
-#[cfg(feature = "lake")] mod log;
-#[cfg(feature = "lake")] mod manifest;
+#[cfg(feature = "lake")] use pondra_catalog::log;
+#[cfg(feature = "lake")] use pondra_catalog::manifest;
 #[cfg(feature = "lake")] pub mod memory;
-#[cfg(feature = "lake")] pub mod memory_lake;
-#[cfg(feature = "lake")] pub mod members;
+#[cfg(feature = "lake")] pub use pondra_catalog::memory_lake;
+#[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
-#[cfg(feature = "lake")] mod kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
+#[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] use pondra_platform::jemalloc;
 #[cfg(feature = "lake")] mod once;
@@ -345,7 +344,7 @@ mod table_record;
 #[cfg(feature = "lake")] mod host;
 #[cfg(feature = "lake")] mod script;
 #[cfg(feature = "lake")] mod seq;
-#[cfg(feature = "lake")] mod sequencer;
+#[cfg(feature = "lake")] use pondra_catalog::sequencer;
 #[cfg(feature = "doors")] mod server;
 #[cfg(feature = "doors")] mod peers;
 #[cfg(feature = "doors")] mod prometheus;
@@ -354,20 +353,20 @@ mod table_record;
 #[cfg(feature = "lake")] mod spmd;
 #[cfg(feature = "lake")] mod statement;
 #[cfg(feature = "lake")] mod status;
-#[cfg(feature = "lake")] mod kv;
-#[cfg(feature = "lake")] mod store;
-#[cfg(feature = "lake")] mod stamps; // (a table's versions told file by file: step 14b-3)
-#[cfg(feature = "lake")] mod frozen; // (a backup takes writes from its runs alone: ADR-070)
-#[cfg(feature = "lake")] mod naming; // (what a lake and its objects may be called)
-#[cfg(feature = "lake")] mod pins;
-#[cfg(feature = "lake")] use pondra_base::store_wire;
+#[cfg(feature = "lake")] use pondra_catalog::kv;
+#[cfg(feature = "lake")] use pondra_catalog::store;
+#[cfg(feature = "lake")] use pondra_catalog::stamps; // (a table's versions told file by file: step 14b-3)
+#[cfg(feature = "lake")] use pondra_catalog::frozen; // (a backup takes writes from its runs alone: ADR-070)
+#[cfg(feature = "lake")] use pondra_catalog::naming; // (what a lake and its objects may be called)
+#[cfg(feature = "lake")] use pondra_catalog::pins;
+#[cfg(feature = "doors")] use pondra_base::store_wire; // (served.rs's wire names: the store moved to catalog, which takes it itself)
 #[cfg(feature = "doors")] mod sync;
-#[cfg(feature = "lake")] mod row_stamps;
+#[cfg(feature = "lake")] use pondra_catalog::row_stamps;
 #[cfg(feature = "lake")] mod sys;
 #[cfg(feature = "lake")] mod signin;
 #[cfg(feature = "lake")] mod tasks;
 #[cfg(feature = "lake")] mod temp;
-#[cfg(feature = "lake")] mod terms;
+#[cfg(feature = "lake")] use pondra_catalog::terms;
 #[cfg(feature = "lake")] mod tier;
 #[cfg(feature = "lake")] mod udf;
 #[cfg(feature = "lake")] mod users;
@@ -383,7 +382,7 @@ mod table_record;
 // The core's statement families in that section, each read from its words (step 8, PR 8).
 #[cfg(feature = "lake")] mod core_statements;
 // The registry's connection types section, and the `connections` extension that adds the kind and its statements.
-#[cfg(feature = "lake")] pub mod connections;
+#[cfg(feature = "lake")] pub use pondra_catalog::connections;
 #[cfg(feature = "lake")] mod connect;
 #[cfg(feature = "lake")] mod writer;
 #[cfg(feature = "lake")] mod keep_load;
