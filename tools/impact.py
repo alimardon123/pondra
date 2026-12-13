@@ -35,6 +35,10 @@ import subprocess
 import sys
 import zipfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from layers import SHOWN  # (the crates' source folders as git names them: "src/", "base/src/", "platform/src/")
+CRATE_DIRS = list(SHOWN.values())
+
 MAX_AGE_DAYS = 4
 
 # The checks besides the harness's sections, by unit: the scripts each runs (a change to one runs the unit). The suite's
@@ -401,7 +405,7 @@ def pick(mp, base, main, head, files, sections_now):
     for f in files:
         read = readers(main, f, tuple(sorted(sections_now)))  # (a check that opens it as text, or lists its folder)
         extra |= read
-        if f.endswith(".rs") and f.startswith(("src/", "base/src/")):
+        if f.endswith(".rs") and f.startswith(tuple(CRATE_DIRS)):
             got, note = rust(mp, f, base, main, head)
             mask |= got
             notes += [note] if note else []
@@ -566,7 +570,7 @@ def naming(mp, base, main, name):
     one), and every method of an impl whose header names it, in any file of our crates. A use, a field's type or a
     bound names it where no code runs. None, so the caller takes its whole file, where it is named in over NAMED_FILES
     files or the map can't place a mention."""
-    out = git("grep", "-n", "-w", "-F", "-e", name, main, "--", "src", "base/src", check=False) or ""
+    out = git("grep", "-n", "-w", "-F", "-e", name, main, "--", *(d.rstrip("/") for d in CRATE_DIRS), check=False) or ""
     hits = {}
     for row in out.splitlines():
         _, path, line, _ = row.split(":", 3)
@@ -824,7 +828,7 @@ def included(mp, f, base, main):
     """A file the program includes (`include_str!`, `include_bytes!`) as a change to the line including it; None where
     no source of main's includes it."""
     mask, found = 0, False
-    listing = git("grep", "-l", "-E", r"include_(str|bytes)!", main, "--", "src", "base/src", check=False) or ""
+    listing = git("grep", "-l", "-E", r"include_(str|bytes)!", main, "--", *(d.rstrip("/") for d in CRATE_DIRS), check=False) or ""
     for row in listing.splitlines():
         rs = row.split(":", 1)[1]
         text = show(main, rs) or ""

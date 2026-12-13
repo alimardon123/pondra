@@ -32,7 +32,7 @@ pub async fn render(app: &App, process: bool) -> anyhow::Result<String> {
     metric("role", "gauge", "1 for this node's role", &[(format!("{{role=\"{role}\"}}"), 1.0)]);
     metric("nodes", "gauge", "live nodes in the cluster", &one(app.members.nodes().len() as f64));
     for m in crate::registry::get().section::<Entries>().all().iter().filter(|m| process || !m.process) {
-        let samples: Vec<(String, f64)> = (m.read)(&app.lake).iter().map(|(labels, v)| (labelled(labels), *v)).collect();
+        let samples: Vec<(String, f64)> = crate::node_metrics::samples(m, &app.lake).iter().map(|(labels, v)| (labelled(labels), *v)).collect();
         if !samples.is_empty() {
             metric(m.name, m.kind.word(), m.help, &samples);
         }
