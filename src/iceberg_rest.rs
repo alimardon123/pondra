@@ -623,6 +623,12 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
     Ok(format!("CREATE TABLE {name} ({}) USING pondra WITH ({})", columns.join(", "), options.join(", ")))
 }
 
+/// The door's commit as a test asks it (`update`).
+#[cfg(test)]
+pub(crate) async fn update_as(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, table: &str, asked: &Value) -> Reply {
+    update(axum::extract::State(app.clone()), axum::Extension(who.clone()), axum::extract::Path((ns.to_string(), table.to_string())), bytes::Bytes::from(asked.to_string())).await
+}
+
 /// The door's create as a test asks it (`create`).
 #[cfg(test)]
 pub(crate) async fn create_as(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, asked: &Value) -> Reply {
@@ -914,16 +920,30 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
     let alters = |a: &str| ["add-schema", "set-properties", "remove-properties", "add-sort-order", "set-default-sort-order"].contains(&a);
     if updates.iter().any(|u| alters(u["action"].as_str().unwrap_or_default())) && !updates.iter().any(|u| u["action"] == "add-snapshot") {
+        // (one engine's change of a table's definition at a time, the cluster over: its requirements are checked against
+        // the table as it is once the lock is held, so two changes made from one version can't both pass, audit 12-13 L8)
+        let wait = std::time::Duration::from_secs(10);
+        let _held = crate::iceberg::defining(&app, &lake, &name, wait).await.map_err(|e| match crate::codes::of(&e) {
+            "55P03" => conflict(format!("{name}: another engine's change of its definition held it for {}s: send this one again", wait.as_secs())),
+            code => exception(code, crate::codes::said(&e), Doing::Commit),
+        })?;
+        let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
         requirements(&current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
-        let mut sql = match updates.iter().any(|u| u["action"] == "add-schema") {
+        // (every statement worked out before any runs, each refusal its own; then the properties first, whose values
+        // Pondra's SET reads, and the order by the columns as they are named now, ahead of the schema's change: a refusal
+        // comes before anything is changed. Each needs DEFINE alone, so the first one's rights are every one's)
+        let columns = match updates.iter().any(|u| u["action"] == "add-schema") {
             true => schema_sql(&target, &current["metadata"], &asked).map_err(|e| bad(crate::codes::said(&e)))?,
             false => vec![],
         };
-        sql.extend(properties_sql(&target, &updates));
-        sql.extend(order_sql(&target, &current["metadata"], &updates).map_err(|e| bad(crate::codes::said(&e)))?);
+        let order = order_sql(&target, &current["metadata"], &updates).map_err(|e| bad(crate::codes::said(&e)))?;
+        let (comments, mut sql): (Vec<String>, Vec<String>) = properties_sql(&target, &updates).into_iter().partition(|s| s.starts_with("COMMENT ON "));
+        sql.extend(order);
+        sql.extend(columns);
         // (a comment changes no table's version: only another statement does, which `published` waits for)
-        let changed = sql.iter().any(|s| !s.starts_with("COMMENT ON "));
+        let changed = !sql.is_empty();
+        sql.extend(comments);
         for s in &sql {
             as_caller(&app, &who, s, Doing::Commit).await?;
         }

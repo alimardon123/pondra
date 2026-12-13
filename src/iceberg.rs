@@ -2712,6 +2712,31 @@ async fn incoming(lake: &Lake, meta: &TableMeta, files: &[DataFile]) -> Result<(
     Ok((ctx, format!("SELECT {} FROM __incoming", columns.join(", "))))
 }
 
+/// The lock an engine's change of `table`'s definition through the REST door holds on the leader, the cluster over
+/// (`iceberg_rest::update`, audit 12-13 L8): its requirements are checked against the table as it is once this is held.
+/// Let go however the change ends; its lease ends it if the node goes. A wait past `wait` is 55P03.
+#[cfg(feature = "doors")]
+pub(crate) struct Defining(Option<crate::locks::Place>);
+
+#[cfg(feature = "doors")]
+pub(crate) async fn defining(app: &crate::app::App, lake: &Lake, table: &str, wait: std::time::Duration) -> Result<Defining> {
+    let owner = format!("iceberg-define-{}", uuid::Uuid::new_v4());
+    let key = [format!("{}{sep}{table}{sep}definition", lake.url, sep = crate::txn::KEY_SEP)];
+    let leader = app.seq.is_none().then(|| (app.members.leader().addr.clone(), Arc::downgrade(&app.lake.node)));
+    let held = Defining(Some((Arc::downgrade(&app.lake), leader, owner.clone()))); // (let go even if the take fails: its place in the queue)
+    crate::locks::take_on(app, &owner, &key, Some(wait), None).await?;
+    Ok(held)
+}
+
+#[cfg(feature = "doors")]
+impl Drop for Defining {
+    fn drop(&mut self) {
+        if let Some(place) = self.0.take() {
+            crate::locks::release_place(place);
+        }
+    }
+}
+
 /// Other engines' commits, recorded as one by the leader of `lake` (`record`): this node's lake's through its own
 /// (`App::record_iceberg`), an attached lake's sent to that lake's leader (`write::send`). The REST catalog's commits
 /// (`iceberg_rest::commit`).

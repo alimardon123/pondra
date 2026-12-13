@@ -12531,6 +12531,34 @@ mod tests {
         .await
     }
 
+    /// Two engines' changes of one table's sort order made from the same version (audit 12-13 L8): each asserts the default
+    /// order it read and makes another the default, at once. The door takes one; the other's requirement, checked against
+    /// the table once the first is in, is a 409 the engine sends again, and the table's cluster_by is the one taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_engines_changes_of_a_tables_sort_order_from_one_version_take_one() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
+            let asked = serde_json::json!({"name": "t", "schema": {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "a", "type": "long", "required": false}, {"id": 2, "name": "b", "type": "string", "required": false}]}});
+            let made = crate::iceberg_rest::create_as(&app, &node, "s", &asked).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            assert_eq!(made.0["metadata"]["default-sort-order-id"], 0, "unsorted: {}", made.0);
+            let by = |field: i64| serde_json::json!({"requirements": [{"type": "assert-default-sort-order-id", "default-sort-order-id": 0}], "updates": [
+                {"action": "add-sort-order", "sort-order": {"order-id": 1, "fields": [{"transform": "identity", "source-id": field, "direction": "asc", "null-order": "nulls-first"}]}},
+                {"action": "set-default-sort-order", "sort-order-id": -1}]});
+            let (one, two) = (by(1), by(2));
+            let (a, b) = tokio::join!(crate::iceberg_rest::update_as(&app, &node, "s", "t", &one), crate::iceberg_rest::update_as(&app, &node, "s", "t", &two));
+            let statuses = [&a, &b].map(|r| r.as_ref().map_or_else(|(status, _)| status.as_u16(), |_| 200));
+            assert!(statuses.contains(&200) && statuses.contains(&409), "one taken, one 409: {statuses:?}");
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("s.t")).await.unwrap().expect("its entry");
+            assert_eq!(meta.cluster, [if a.is_ok() { "a" } else { "b" }], "the order taken");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: a default_table_format of iceberg makes a plain CREATE TABLE an own table, but no temporary table or view; a table
     /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
