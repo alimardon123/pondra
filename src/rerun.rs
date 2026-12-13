@@ -2312,9 +2312,10 @@ pub(crate) async fn weighed_ways(lake: &Lake, view: &str, done: u64, now: u64, s
     let counts = held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?;
     let segments = lake.cat.segments(&seg_key(done + 1), &seg_key(now + 1)).await?;
     let steps = steps_in(&v, &segments);
-    let moved = moved_of(lake, &steps, done, now, scope).await?;
     let (first, logged) = change_spans(lake, &c, &names, &segments, &steps, done, now, false).await?;
-    let spans = [first, change_spans(lake, &c, &names, &segments, &steps, done, now, true).await?.0, rows_spans(&c, &names, &steps, &moved)];
+    let second = change_spans(lake, &c, &names, &segments, &steps, done, now, true).await?.0; // (before any read keeps a tail)
+    let moved = moved_of(lake, &steps, done, now, scope).await?;
+    let spans = [first, second, rows_spans(&c, &names, &steps, &moved)];
     let mut reads = [(0, 0); 3];
     for (read, s) in reads.iter_mut().zip(&spans) {
         *read = joined_reads(lake, &c, &names, &counts, s).await?;
@@ -2381,7 +2382,7 @@ impl Spans {
 /// from `done` on, the old versions taken out in the window and those of rows a commit since `now` took out, which that read
 /// brings back from there; and each one's log past its files' mark, which at stage 1 (`tail` false) says nothing, each
 /// column None, no row read, and at stage 2 is this node's kept tail's rows of those commits (`query::kept_tail`, which a
-/// whole run's read takes next). A keyed table's change is its commits' rows in the window, file commits' too, whose keys
+/// whole run's read takes next), or where it keeps none, those commits' rows as the log holds them (`log_rows`). A keyed table's change is its commits' rows in the window, file commits' too, whose keys
 /// `moved_rows` takes: at stage 2 its key columns spanned from the kept tail where its files' mark is at most `done` and no
 /// file commit added to it, else from the log itself (`query::tail`); its other columns None (`overlapping` reads a keyed
 /// table whole whatever its near; an old row's other values lie outside the change's range). And the rows that stage 2
@@ -2451,7 +2452,10 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
             (false, _) => (vec![], true),
             (true, true) => {
                 let upto = logs().filter_map(|(k, _)| numbered(k.as_str())).max().unwrap_or(now).max(now);
-                (crate::query::kept_tail(lake, m, name, done, upto).await?, true)
+                match crate::query::kept_tail(lake, m, name, done, upto)? {
+                    Some(rows) => (rows, true),
+                    None => (log_rows(lake, name, logs()).await?, true),
+                }
             }
             (true, false) => (crate::query::tail(lake, name, done, Some(now), false).await?, false),
         };
@@ -2471,6 +2475,16 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
         (c.clone(), (key && !p.is_empty() && typed[i].1.is_some()).then(|| widest(p)).flatten())
     }).collect());
     Ok((spans, logged))
+}
+
+/// Table `name`'s rows in `segments`' parts as the log holds them, to span them where this node keeps no tail of them
+/// (`of_records`): decoded (`Lake::segment_rows`, which keeps them so), in their stored names, never conformed into a
+/// tail, which a whole run it may send them to builds once itself.
+async fn log_rows<'a>(lake: &Lake, name: &str, segments: impl Iterator<Item = &'a (String, Arc<Segment>)>) -> Result<Vec<RecordBatch>> {
+    use futures::{StreamExt, TryStreamExt};
+    let reads: Vec<_> = segments.filter_map(|(k, s)| Some((k.get(2..)?.parse::<u64>().ok()?, s))).map(|(n, s)| lake.segment_rows(n, s, name)).collect();
+    let rows: Vec<Rows> = futures::stream::iter(reads).buffered(16).try_collect().await?;
+    Ok(rows.iter().flat_map(|r| r.iter().filter(|b| b.num_rows() > 0).cloned()).collect())
 }
 
 /// Whether a part (a file, a sealed manifest) may hold rows commits (`done`, `end`] wrote: its `_version` range meets that.

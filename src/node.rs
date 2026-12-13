@@ -8817,6 +8817,10 @@ mod tests {
             let w = weighed_bound(&lake, "jb", "an order in the log").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (None, long(8, 8), long(8, 8), 1));
             assert_eq!((w.reads[1], &w.spans[1]), (w.reads[2], &w.spans[2]), "stage 2: tight");
+            // (and with no tail kept (past what the node keeps, or not read yet), from the log's segments as they are)
+            crate::query::tails_of(&lake).lock().unwrap().clear();
+            let unkept = weighed_bound(&lake, "jb", "an order in the log, its tail not kept").await;
+            assert_eq!((&unkept.spans, unkept.reads, unkept.logged), (&w.spans, w.reads, w.logged));
             assert_eq!(way_of(&lake, "jb").await.0, "keys", "jb: its log's one row read");
             refresh("an order in the log").await;
             app.tier_all(0).await.unwrap();
