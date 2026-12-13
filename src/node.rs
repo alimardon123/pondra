@@ -12821,6 +12821,8 @@ mod tests {
             point_at(&app, "ice", &other_versions[0]).await;
             let e = run_sql(&app, &node, "SELECT count(*) FROM ice").await.expect_err("another table's metadata");
             assert!(format!("{e:#}").contains("isn't a metadata file in its folder"), "{e:#}");
+            let e = run_sql(&app, &node, "INSERT INTO ice VALUES (2, 'b')").await.expect_err("an INSERT on top of another table's metadata");
+            assert!(format!("{e:#}").contains("isn't a metadata file in its folder"), "{e:#}");
             let copy = format!("{ice}/metadata/00009-copy.metadata.json");
             let bytes = app.lake.object(&other_versions[0]).await.unwrap();
             app.lake.put(&copy, bytes).await.unwrap();
@@ -15238,6 +15240,31 @@ mod tests {
                 assert!(said.contains("as existing"), "{why}: {said}");
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
+            // (each file once among what a snapshot lists: a file the table has added again, one carried as existing beside
+            // main's manifest that lists it, or a new file listed twice, would be read twice; re-review R1)
+            // (a URI spelled another way names the same object, `Lake::inside`: counted once, L1 S1)
+            let (e5, r5, b5) = engine_parquet(&app, "ice", "e5.parquet", vec![("a", 1, longs(vec![9])), ("b", 2, texts_of(vec!["z"]))]).await;
+            let respelled = |u: &str| match u.strip_prefix("file://") { Some(rest) => format!("file:{rest}"), None => format!("file:{u}") };
+            assert_eq!(app.lake.inside(&respelled(&e1)), app.lake.inside(&e1), "one object");
+            // (main's file carried into a merge under another spelling, main's manifest let go of: not main's entry as it is,
+            // since a reader matches position deletes by the path as written, L1 M3)
+            let carried = engine_commit_of(&app, "ice", vec![manifest_entry(0, 0, &respelled(&e1), r1, b1, "PARQUET", Some(s1))], false, "append").await;
+            let (status, said) = door_commit(&app, &ann, "ice", &carried).await.expect_err("main's file carried under another spelling");
+            assert_eq!(status, 400, "{said}");
+            assert!(said.contains("as existing"), "{said}");
+            for (entries, words, why) in [
+                (vec![manifest_entry(1, 0, &e1, r1, b1, "PARQUET", None)], "has already", "a file the table has, added again"),
+                (vec![manifest_entry(1, 0, &respelled(&e1), r1, b1, "PARQUET", None)], "has already", "a file the table has, added again under another spelling"),
+                (vec![manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1))], "keeps main's manifest", "a file carried as existing beside main's manifest that lists it"),
+                (vec![manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None), manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None)], "twice", "a new file listed twice"),
+                (vec![manifest_entry(1, 0, &e5, r5, b5, "PARQUET", None), manifest_entry(1, 0, &respelled(&e5), r5, b5, "PARQUET", None)], "twice", "a new file listed twice, spelled two ways"),
+            ] {
+                let asked = engine_commit_of(&app, "ice", entries, true, "append").await;
+                let (status, said) = door_commit(&app, &ann, "ice", &asked).await.expect_err(why);
+                assert_eq!(status, 400, "{why}: {said}");
+                assert!(said.contains(words), "{why}: {said}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
             // (a manifest merged: e1 carried as it is, e2 added, main's own manifest let go of)
             let (e2, r2, b2) = engine_parquet(&app, "ice", "e2.parquet", vec![("a", 1, longs(vec![4])), ("b", 2, texts_of(vec!["s"]))]).await;
             let merged = engine_commit_of(&app, "ice", vec![manifest_entry(0, 0, &e1, r1, b1, "PARQUET", Some(s1)), manifest_entry(1, 0, &e2, r2, b2, "PARQUET", None)], false, "append").await;
@@ -15402,7 +15429,7 @@ mod tests {
                     let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap();
                     match crate::iceberg_own::prepare(&app.lake, t, &meta, &asked, None, &crate::auth::Principal::node()).await.unwrap_or_else(|e| panic!("{e:?}")) {
                         crate::iceberg_own::Prepared::Ready(r) => r,
-                        crate::iceberg_own::Prepared::Done(_) => panic!("not in yet"),
+                        crate::iceberg_own::Prepared::Done(_) | crate::iceberg_own::Prepared::Unchanged(_) => panic!("not in yet"),
                     }
                 }
             };
@@ -15418,6 +15445,33 @@ mod tests {
             crate::iceberg_own::moved(&app, ready).await.unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM one").await.unwrap(), "1");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "2");
+            // (through the route: a transaction one of whose tables has its change in already, and another not, is another
+            // commit's: 409, and the other table doesn't move; one that changes nothing on a table goes with the rest)
+            let (f3, r3, b3) = engine_parquet(&app, "one", "f3.parquet", vec![("a", 1, longs(vec![4])), ("b", 2, texts_of(vec!["w"]))]).await;
+            let c1 = engine_commit(&app, "one", &[(0, &f3, r3, b3, "PARQUET")], "append").await;
+            door_commit(&app, &node, "one", &c1).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let (f4, r4, b4) = engine_parquet(&app, "two", "f4.parquet", vec![("a", 1, longs(vec![5])), ("b", 2, texts_of(vec!["v"]))]).await;
+            let c2 = engine_commit(&app, "two", &[(0, &f4, r4, b4, "PARQUET")], "append").await;
+            let change = |t: &str, c: &serde_json::Value| { let mut c = c.clone(); c["identifier"] = serde_json::json!({"namespace": ["default"], "name": t}); c };
+            let (status, _) = crate::iceberg_rest::transaction_as(&app, &node, &serde_json::json!({"table-changes": [change("one", &c1), change("two", &c2)]})).await.expect_err("one's change is in");
+            assert_eq!(status.as_u16(), 409);
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "2", "two didn't move");
+            let nothing = serde_json::json!({"requirements": [], "updates": []});
+            crate::iceberg_rest::transaction_as(&app, &node, &serde_json::json!({"table-changes": [change("one", &nothing), change("two", &c2)]})).await.unwrap_or_else(|e| panic!("{:?}", e.1));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "3");
+            // (the same transaction sent twice, its first answer lost: one's properties, no snapshot, and two's snapshot. The
+            // second finds two's snapshot in and one's change new, its job hashing the pointer its own move changed: 204 both
+            // times, two's snapshot in once, one's properties as asked; L1 M1)
+            let (f5, r5, b5) = engine_parquet(&app, "two", "f5.parquet", vec![("a", 1, longs(vec![6])), ("b", 2, texts_of(vec!["u"]))]).await;
+            let c2 = engine_commit(&app, "two", &[(0, &f5, r5, b5, "PARQUET")], "append").await;
+            let owner = serde_json::json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {"owner": "data-team"}}]});
+            let tx = serde_json::json!({"table-changes": [change("one", &owner), change("two", &c2)]});
+            for sent in 1..=2 {
+                let status = crate::iceberg_rest::transaction_as(&app, &node, &tx).await.unwrap_or_else(|e| panic!("sent {sent}: {:?}", e.1));
+                assert_eq!(status.as_u16(), 204, "sent {sent}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "4", "two's snapshot once");
+            assert_eq!(own_metadata(&app, "one").await.1["properties"]["owner"], "data-team");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

@@ -1674,6 +1674,7 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
         Some(at) if at.as_str() == from => *at = to.clone(),
         _ => return Ok(false),
     }
+    crate::table_formats::own_folder(name, &entry, to)?; // (a metadata file in its folder, as every move is: `write::record_pointer`)
     if let Some(ms) = up.past_from_ms {
         let v = lake.visible();
         entry.past_from = Some(entry.past_from.map_or((v, ms), |(a, b)| (a.max(v), b.max(ms))));
