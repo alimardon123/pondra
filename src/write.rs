@@ -466,7 +466,7 @@ async fn kept_first(lake: &Lake, name: &str, meta: &mut TableMeta, format: &str)
 
 /// The lake raised to `format::OWN_TABLES` for a table another format keeps (I9c), 0A000 if it can't be: the writer raises it;
 /// a follower (its catalog is read-only) only finds it raised, else the first such table is made through the leader.
-async fn own_tables(lake: &Lake) -> Result<()> {
+pub(crate) async fn own_tables(lake: &Lake) -> Result<()> {
     const WHAT: &str = "a table another format keeps (CREATE TABLE … USING iceberg)";
     let to = crate::format::OWN_TABLES;
     if lake.cat.is_writer() {
@@ -1278,29 +1278,92 @@ async fn kept_format(c: &ast::CreateTable, d: &crate::rules::create::Declared, f
     Ok(Some(format))
 }
 
-/// Why `c` can't make a table `format` keeps yet, in one ordered list (I9c), in `TableMeta::kept_elsewhere`'s words (0A000);
-/// then the lake's format is raised, asked here too: a leader from before would make the table Pondra's own.
+/// What a table another format keeps holds of the ways Pondra keeps rows, for `not_taken`: as CREATE … USING declares them
+/// (`kept_refused`, I9c) or as a Pondra table's entry has them (`Takes::of`: ALTER TABLE … SET USING, I12a, `ddl::give_out`).
+pub(crate) struct Takes<'a> {
+    pub key: bool,
+    pub merge: bool,
+    pub checks: bool,
+    pub expect: bool,
+    pub enforced: bool,
+    pub defaults: bool,
+    pub identity: bool,
+    pub not_null: bool,
+    pub ttl: bool,
+    pub order_by: bool,
+    pub file_format: Option<&'a str>,
+    pub publish: bool,
+}
+
+impl<'a> Takes<'a> {
+    /// A Pondra table's, from its entry (its live columns).
+    pub(crate) fn of(m: &'a TableMeta) -> Takes<'a> {
+        let live = || m.list().columns.iter().filter(|c| !c.dropped);
+        Takes {
+            key: !m.key.is_empty(),
+            merge: !m.merge.is_empty(),
+            checks: !m.checks.is_empty(),
+            expect: !m.expect.is_empty(),
+            enforced: m.constraints.iter().any(|k| k.enforced || k.on.is_some()),
+            defaults: live().any(|c| c.default.is_some() && c.identity.is_none()), // (R2: an identity column's entry holds its nextval DEFAULT too, write.rs:298: named as identity below)
+            identity: live().any(|c| c.identity.is_some()),
+            not_null: live().any(|c| c.not_null),
+            ttl: m.ttl.is_some(),
+            order_by: m.order.is_some(),
+            file_format: (!m.file_format.is_empty()).then_some(m.file_format.as_str()),
+            publish: !m.publish.is_empty(),
+        }
+    }
+}
+
+/// The first of what a table another format keeps doesn't take yet (I9c), in one ordered list, as `kept_elsewhere`'s and
+/// `given_elsewhere`'s `what`. None: it takes them all. (R1: the list alone, CREATE's words as they were; each caller asks the branch.)
+pub(crate) fn not_taken(t: &Takes<'_>) -> Option<&'static str> {
+    let why = [
+        (t.key, "a PRIMARY KEY, and the upserts it keeps, isn't taken on it yet"),
+        (t.merge, "a merge table isn't taken on it yet"),
+        (t.checks, "a CHECK isn't taken on it yet"),
+        (t.expect, "an EXPECT or ON VIOLATION DROP ROW check isn't taken on it yet"),
+        (t.enforced, "a UNIQUE or FOREIGN KEY Pondra enforces isn't taken on it yet (NOT ENFORCED is)"),
+        (t.defaults, "a column's DEFAULT isn't taken on it yet"),
+        (t.identity, "an identity column isn't taken on it yet"),
+        (t.not_null, "NOT NULL isn't taken on it yet"),
+        (t.ttl, "TTL isn't taken on it yet"),
+        (t.order_by, "SEQUENCE BY isn't taken on it yet"),
+        (t.file_format.is_some_and(|f| !f.trim().eq_ignore_ascii_case("parquet")), "its files are Parquet: file_format isn't taken on it"),
+        (t.publish, "other engines read its own metadata: publish isn't taken on it"),
+    ];
+    why.iter().find(|(refused, _)| *refused).map(|(_, what)| *what)
+}
+
+/// Why `c` can't make a table `format` keeps yet (I9c): CREATE's own two, then `not_taken`, in `TableMeta::kept_elsewhere`'s words
+/// (0A000); then a branch's tables, which are its base's; then the lake's format is raised, asked here too: a leader from before would
+/// make the table Pondra's own.
 async fn kept_refused(c: &ast::CreateTable, d: &crate::rules::create::Declared, format: &str, target: &Lake) -> Result<()> {
     let opt = |k: &str| d.options.get(k).is_some_and(|v| !v.trim().is_empty());
-    let why = [
+    let first = [
         (c.or_replace, "CREATE OR REPLACE isn't taken on it yet"),
         (crate::txn::open(), "it isn't made in a transaction yet: CREATE it outside BEGIN … COMMIT"),
-        (!d.key.is_empty(), "a PRIMARY KEY, and the upserts it keeps, isn't taken on it yet"),
-        (!d.merge.is_empty() || opt("merge"), "a merge table isn't taken on it yet"),
-        (!d.checks.is_empty(), "a CHECK isn't taken on it yet"),
-        (!d.expect.is_empty(), "an EXPECT or ON VIOLATION DROP ROW check isn't taken on it yet"),
-        (d.constraints.iter().any(|k| k.enforced || k.on.is_some()), "a UNIQUE or FOREIGN KEY Pondra enforces isn't taken on it yet (NOT ENFORCED is)"),
-        (!d.defaults.is_empty(), "a column's DEFAULT isn't taken on it yet"),
-        (!d.identity.is_empty(), "an identity column isn't taken on it yet"),
-        (!d.not_null.is_empty(), "NOT NULL isn't taken on it yet"),
-        (opt("ttl"), "TTL isn't taken on it yet"),
-        (opt("order_by"), "SEQUENCE BY isn't taken on it yet"),
-        (d.options.get("file_format").is_some_and(|f| !f.trim().eq_ignore_ascii_case("parquet")), "its files are Parquet: file_format isn't taken on it"),
-        (opt("publish"), "other engines read its own metadata: publish isn't taken on it"),
     ];
-    if let Some((_, what)) = why.iter().find(|(refused, _)| *refused) {
+    let takes = Takes {
+        key: !d.key.is_empty(),
+        merge: !d.merge.is_empty() || opt("merge"),
+        checks: !d.checks.is_empty(),
+        expect: !d.expect.is_empty(),
+        enforced: d.constraints.iter().any(|k| k.enforced || k.on.is_some()),
+        defaults: !d.defaults.is_empty(),
+        identity: !d.identity.is_empty(),
+        not_null: !d.not_null.is_empty(),
+        ttl: opt("ttl"),
+        order_by: opt("order_by"),
+        file_format: d.options.get("file_format").map(String::as_str),
+        publish: opt("publish"),
+    };
+    let what = first.iter().find(|(refused, _)| *refused).map(|(_, what)| *what).or_else(|| not_taken(&takes));
+    if let Some(what) = what {
         return Err(TableMeta::kept_elsewhere(&object(&c.name), format, what));
     }
+    // (R1: as at 116bbfacf, words unchanged)
     if crate::branch::is_clone(target).await? {
         return Err(TableMeta::kept_elsewhere(&object(&c.name), format, "a branch's tables are its base's: CREATE it in the base"));
     }
@@ -1327,6 +1390,40 @@ pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value>
         None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d)).await,
         Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d)).await, // (as the leader takes a follower's)
     }
+}
+
+/// `ALTER TABLE t SET USING format` (I12a; `layout::clauses` writes it `SET (table_format = 'format')`, which is taken as said too): the
+/// format that keeps `t`'s versions from now on. Pondra's on a Pondra table changes nothing; a format not made here is refused as CREATE …
+/// USING refuses it (`kept::using_refused`); Pondra's on an own table (its take-in) isn't taken yet. Another: the leader gives it out
+/// (`ddl::give_out`, through `ddl_now`: under the lake's lock, which refuses the rest by name), never in a transaction (its DDL runs at
+/// once, and its ROLLBACK wouldn't take this back).
+async fn set_using(app: &crate::app::App, table: &str, options: &[(String, String)]) -> Result<Value> {
+    let [(_, said)] = options else {
+        return Err(crate::codes::coded("42601", format!("ALTER TABLE {table} SET (table_format = …) is set alone: ALTER TABLE {table} SET USING iceberg")));
+    };
+    let format = said.trim().to_ascii_lowercase();
+    if let Some(why) = crate::kept::using_refused("ALTER TABLE … SET USING", &format) {
+        return Err(crate::codes::coded("0A000", why));
+    }
+    let Some(meta) = app.lake.cat.get::<TableMeta>(&table_key(table)).await? else {
+        if crate::temp::columns_of(table).is_some() {
+            return match format.as_str() {
+                "pondra" => Ok(j!({"table": table, "unchanged": true})),
+                _ => Err(TableMeta::given_elsewhere(table, &format, "a temporary table is the session's, kept in Pondra's own format")),
+            };
+        }
+        return Err(crate::codes::coded("42P01", format!("no table {table}")));
+    };
+    match (meta.kept_by(), format.as_str()) {
+        (None, "pondra") => return Ok(j!({"table": table, "unchanged": true})),
+        (Some(f), "pondra") => return Err(TableMeta::kept_elsewhere(table, f, "turning it back into a Pondra table isn't taken yet")), // (R3: L1's answer 4, no release named)
+        (Some(f), _) if f == format => return Ok(j!({"table": table, "unchanged": true})),
+        _ => {}
+    }
+    if crate::txn::open() {
+        return Err(TableMeta::given_elsewhere(table, &format, "it isn't given out in a transaction: ALTER it outside BEGIN … COMMIT"));
+    }
+    ddl_now(app, crate::ddl::Ddl::GiveOut { name: table.into(), format }).await
 }
 
 /// `ALTER TABLE name ADD COLUMN …` carried out at once, as outside a transaction (`alter_spec`, then `define`): a transaction's
@@ -1435,6 +1532,9 @@ async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<Stri
         }
         // (files written from now on follow them; the ones before keep their order until merged)
         Stmt::SetOptions(_, options) => {
+            if options.iter().any(|(k, _)| k == "table_format") {
+                return Err(crate::codes::coded("0A000", format!("ALTER TABLE {table} SET USING …: a table is given to another format by its own database's leader: run it from a node of that database that reaches its leader")));
+            }
             let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
             let mut taken = vec![];
             let mut off: Vec<String> = vec![];
@@ -3148,6 +3248,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             return raced(c.if_not_exists, &object(&c.name), Box::pin(define(app, &table, &spec)).await);
         }
         Stmt::Define(_, spec) => return Box::pin(define(app, &table, spec)).await,
+        Stmt::SetOptions(t, o) if o.iter().any(|(k, _)| k == "table_format") => return Box::pin(set_using(app, t, o)).await, // (I12a: ALTER TABLE … SET USING)
         Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) => {
             return match alter_spec(lake, &table, &stmt).await? {
                 Some(spec) => Box::pin(define(app, t, &spec)).await,

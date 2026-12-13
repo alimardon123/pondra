@@ -1006,9 +1006,9 @@ pub struct TableMeta {
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_by: Option<String>,
-    /// The entry this table took the place of (CREATE OR REPLACE), kept aside for its retention (`dt/{name}/{at}`, as a
-    /// drop keeps one): `t AT (…)` before `made` reads it (I2, `past::table`). None: made anew, or the one it replaced
-    /// wasn't kept (a retention of 0).
+    /// The entry this table took the place of (CREATE OR REPLACE), or had before ALTER TABLE … SET USING gave it to another format
+    /// (I12a, `ddl::give_out`), kept aside for its retention (`dt/{name}/{at}`, as a drop keeps one): `t AT (…)` before `made`
+    /// reads it (I2, `past::table`; I12b for a given table). None: made anew, or the one before wasn't kept (a retention of 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_place_of: Option<String>,
     /// A clone's (`CREATE TABLE c CLONE t`, ADR-043): the folders of other tables whose files it
@@ -1070,6 +1070,12 @@ impl TableMeta {
     /// One place for the words (0A000), every refusal of such a table.
     pub fn kept_elsewhere(table: &str, format: &str, what: &str) -> anyhow::Error {
         crate::codes::coded("0A000", format!("{table}'s versions are kept by {format} (CREATE TABLE … USING {format}): {what}"))
+    }
+
+    /// Why ALTER TABLE … SET USING doesn't give table `table` to `format` (I12a): `what` says what the table it would be doesn't take, in
+    /// `kept_elsewhere`'s words for it (0A000).
+    pub fn given_elsewhere(table: &str, format: &str, what: &str) -> anyhow::Error {
+        crate::codes::coded("0A000", format!("ALTER TABLE {table} SET USING {format}: {table}'s versions would be kept by {format}, and {what}"))
     }
 
     /// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks this table has: the ones that fail a write by

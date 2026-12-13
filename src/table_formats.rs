@@ -81,6 +81,10 @@ pub struct TableFormat {
     /// A new table it keeps (`CREATE TABLE … USING x`, I9c): its first metadata's lake-relative path and bytes, of the entry
     /// alone (the same entry, the same file). None: this build makes none (Delta's come in 1.1).
     pub first: Option<fn(&Lake, &str, &TableMeta) -> Result<(String, Vec<u8>)>>,
+    /// A Pondra table it takes on (`ALTER TABLE t SET USING x`, I12a, `ddl::give_out`): its first metadata's lake-relative path and bytes, of
+    /// the files and deletes the entry names, its one snapshot numbered and timed by `made` (the log's version at the give-out, and its time;
+    /// the objects it names written). None: this build gives it none (Delta's come in 1.1).
+    pub given: Option<for<'a> fn(&'a Lake, &'a str, &'a TableMeta, (u64, u64)) -> BoxFuture<'a, Result<(String, Vec<u8>)>>>,
     /// A table it keeps kept up (I9g, `tier::own_upkeep`, hourly): its snapshots past what `Keep` keeps let go, as its next metadata
     /// file, and what only they named. None: it keeps none of the lake's tables (Delta's come in 1.1).
     pub upkeep: Option<for<'a> fn(&'a Lake, &'a str, &'a TableMeta, Keep) -> BoxFuture<'a, Result<Upkept>>>,
@@ -470,9 +474,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, upkeep: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, upkeep: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, upkeep: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);

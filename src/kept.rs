@@ -18,10 +18,10 @@ use crate::registry::BuiltIn;
 use crate::text::contains_ci;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
-/// What a table's `USING x` says, where a table is made; `{}` is the format named.
-const USING: &str = "CREATE TABLE … USING {}: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)";
+/// What a table's `USING x` says, where a table is made or given (`using_refused`): after the statement's words and the format named.
+const USING: &str = "tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)";
 /// What a table's `USING delta` says: Delta's own tables come in 1.1 (as `set::taken` says of default_table_format).
-const DELTA: &str = "CREATE TABLE … USING {}: this lake's own Delta tables come in 1.1; until then a table is published as Delta with WITH (publish = 'delta')";
+const DELTA: &str = "this lake's own Delta tables come in 1.1; until then a table is published as Delta with WITH (publish = 'delta')";
 /// The types kept free for after 1.0 (ADR-051), each a word written before `(`, and what it says: a vector is VECTOR(n)
 /// (`friendly::vector`: FLOAT[n]) and a tensor FLOAT[] until then. 1.1 gives them their meaning without changing what
 /// anything meant (designs/ai-data-plan.md).
@@ -163,7 +163,7 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
         return None;
     }
     let tokens = crate::text::tokens(sql)?.solid_tokens();
-    if let Some(why) = table_using(&tokens).and_then(|f| using_refused(&f)) {
+    if let Some(why) = table_using(&tokens).and_then(|f| using_refused("CREATE TABLE … USING", &f)) {
         return Some(why);
     }
     let typed = |i: usize| matches!(tokens.get(i + 1), Some(Token::LParen)) && !names_a_relation(&tokens, i);
@@ -254,13 +254,15 @@ fn table_using(tokens: &[Token]) -> Option<String> {
     None
 }
 
-/// What a table's `USING x` is refused with; None for a format a table is made in here (`layout.rs` takes it).
-fn using_refused(format: &str) -> Option<String> {
-    match format.to_ascii_lowercase().as_str() {
-        "pondra" | "iceberg" => None,
-        "delta" => Some(DELTA.replace("{}", format)),
-        _ => Some(USING.replace("{}", format)),
-    }
+/// What a table's `USING x` is refused with, `said` the statement's words before it (`CREATE TABLE … USING` here, `ALTER TABLE … SET
+/// USING` in `write::set_using`); None for a format a table is kept in here (`layout.rs` takes it).
+pub(crate) fn using_refused(said: &str, format: &str) -> Option<String> {
+    let why = match format.to_ascii_lowercase().as_str() {
+        "pondra" | "iceberg" => return None,
+        "delta" => DELTA,
+        _ => USING,
+    };
+    Some(format!("{said} {format}: {why}"))
 }
 
 /// Is `t` the unquoted word `name`, in any case.

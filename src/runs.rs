@@ -1598,7 +1598,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         bytes: Option<u64>,
         by: String,
     }
-    let mut gone: Vec<Gone> = crate::ddl::dropped(lake).await?.into_iter().map(|(name, d)| Gone {
+    let mut gone: Vec<Gone> = crate::ddl::dropped(lake).await?.into_iter().filter(|(_, d)| !d.given).map(|(name, d)| Gone {
         rows: d.meta.kept_by().is_none().then(|| d.meta.files.iter().map(|f| f.rows).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.rows)), // (an own table's: its format's, unknown here)
         bytes: d.meta.kept_by().is_none().then(|| d.meta.files.iter().map(|f| f.bytes).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.bytes)),
         kind: "table".into(), at_ms: d.at_ms, until: d.at_ms + d.keep_ms, by: d.by, name,

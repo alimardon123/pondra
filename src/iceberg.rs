@@ -880,17 +880,23 @@ pub fn empty(location: &str, columns: &[(String, String)], now: u64) -> Option<V
     }))
 }
 
+/// What a table Iceberg keeps refuses of a record (`said`: the statement, `first`'s CREATE TABLE … USING iceberg, `given`'s ALTER TABLE … SET
+/// USING iceberg): a type Iceberg lacks (`outside::refused`), a partition_by its metadata can't say (0A000). Its fields, when it takes them.
+fn takes(meta: &TableMeta, said: &str) -> Result<Vec<Value>> {
+    if let Some(why) = crate::outside::refused(meta, "iceberg") {
+        return Err(crate::codes::coded("0A000", format!("{said}: {why}")));
+    }
+    if !Layout::followable(meta) {
+        return Err(crate::codes::coded("0A000", format!("{said}: its partition_by {} isn't one Iceberg's metadata can say", meta.partition.as_deref().unwrap_or_default())));
+    }
+    fields(meta).context("a column Iceberg has no type for")
+}
+
 /// An own table's first metadata (I9c, CREATE TABLE … USING iceberg): `frame`'s with no snapshot, at
 /// `data/{folder}/metadata/00000-{uuid}.metadata.json`, its table-uuid `table_formats::outside_id`'s of the entry's `made`: the
 /// same entry gives the same path and bytes. Refused (0A000) as publishing it would be (`outside::refused`): a type Iceberg lacks.
 pub fn first(lake: &Lake, table: &str, meta: &TableMeta) -> Result<(String, Vec<u8>)> {
-    if let Some(why) = crate::outside::refused(meta, "iceberg") {
-        return Err(crate::codes::coded("0A000", format!("CREATE TABLE {table} … USING iceberg: {why}")));
-    }
-    if !Layout::followable(meta) {
-        return Err(crate::codes::coded("0A000", format!("CREATE TABLE {table} … USING iceberg: its partition_by {} isn't one Iceberg's metadata can say", meta.partition.as_deref().unwrap_or_default())));
-    }
-    let fields = fields(meta).context("a column Iceberg has no type for")?;
+    let fields = takes(meta, &format!("CREATE TABLE {table} … USING iceberg"))?;
     let (layout, folder) = (Layout::of(meta), meta.folder(table));
     let uuid = crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg");
     let mut m = frame(lake, folder, &uuid, &schema_of(fields, &layout), &layout, meta);
@@ -899,6 +905,38 @@ pub fn first(lake: &Lake, table: &str, meta: &TableMeta) -> Result<(String, Vec<
         m[k] = v;
     }
     Ok((format!("{}/00000-{uuid}.metadata.json", metadata_dir(folder)), serde_json::to_vec(&m)?))
+}
+
+/// (I12a) A Pondra table's first metadata as a table Iceberg keeps (ALTER TABLE t SET USING iceberg, `ddl::give_out`: under the lake's lock,
+/// its rows all in files and its changes purged into delete files first): `derive`'s of its record, its objects written, one snapshot naming
+/// its files and their deletes, the table-uuid the REST catalog served it under (`uuid_of`). The snapshot is numbered and timed by the
+/// give-out (`made`: the log's version then, and its time): `AT (VERSION => n)` before it is Pondra's version n (`past::table`), and its
+/// upkeep lets it go no sooner than its retention after the give-out (`tier::own_read`). Written at `00000-{uuid}.metadata.json`, so its
+/// writer's next is 00001 (`read_iceberg::commit_file`); a fresh uuid each time, so a give-out that didn't commit never wrote over one that
+/// did. (`derive`'s own `d-{print}.metadata.json` is named by nothing after: its folder's orphan pass takes it.) Refused as `first` is: `takes`.
+pub(crate) async fn given(lake: &Lake, table: &str, meta: &TableMeta, made: (u64, u64)) -> Result<(String, Vec<u8>)> {
+    takes(meta, &format!("ALTER TABLE {table} SET USING iceberg"))?;
+    let Some((_, out)) = derive(lake, table, meta, true, false).await? else { anyhow::bail!("ALTER TABLE {table} SET USING iceberg: its record has no Iceberg metadata") };
+    let (v, ms) = made;
+    let mut m = out["metadata"].clone();
+    {
+        let Some(snapshot) = m["snapshots"].get_mut(0) else { anyhow::bail!("ALTER TABLE {table} SET USING iceberg: its metadata has no snapshot") };
+        snapshot["snapshot-id"] = json!(v);
+        snapshot["timestamp-ms"] = json!(ms);
+        if let Some(s) = snapshot.as_object_mut() {
+            s.remove("parent-snapshot-id");
+        }
+    }
+    for (k, x) in [
+        ("current-snapshot-id", json!(v)),
+        ("refs", json!({"main": {"snapshot-id": v, "type": "branch"}})),
+        ("snapshot-log", json!([{"snapshot-id": v, "timestamp-ms": ms}])),
+        ("metadata-log", json!([])),
+        ("last-updated-ms", json!(ms)),
+    ] {
+        m[k] = x;
+    }
+    Ok((format!("{}/00000-{}.metadata.json", metadata_dir(meta.folder(table)), uuid::Uuid::new_v4()), serde_json::to_vec(&m)?))
 }
 
 /// Does Iceberg have a type for a column of type `t`?

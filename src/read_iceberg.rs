@@ -58,6 +58,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     prime: Some(|lake, spec, meta, scope| Box::pin(async move { if spec.options.contains_key("namespace") { crate::catalogs::prime(lake, spec, meta, scope).await } else { Ok(()) } })),
     splits: Some(crate::table_formats::by_offsets),
     first: Some(crate::iceberg::first),
+    given: Some(|lake, name, meta, made| Box::pin(crate::iceberg::given(lake, name, meta, made))),
     upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
 };
 

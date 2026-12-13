@@ -237,6 +237,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     prime: None,
     splits: None,
     first: None,
+    given: None,
     upkeep: None,
 };
 
