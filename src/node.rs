@@ -12942,15 +12942,10 @@ mod tests {
             assert_eq!(ice, run_sql(&app, &node, &text("n")).await.unwrap());
             assert!(ice.starts_with("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11") && ice.contains("{\"a\": 2, \"b\": 1}") && ice.ends_with("ab |"), "{ice}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
-            // (a column whose storage is text, INET: its values are cast as the lake table's are, `typed::check` skips it)
-            run_sql(&app, &node, "CREATE TABLE ni (ip INET)").await.unwrap();
-            run_sql(&app, &node, "CREATE TABLE icei (ip INET) USING iceberg").await.unwrap();
-            for t in ["ni", "icei"] {
-                run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('10.0.0.1')")).await.unwrap();
-            }
-            let ip = run_sql(&app, &node, "SELECT ip::text FROM icei").await.unwrap();
-            assert_eq!(ip, run_sql(&app, &node, "SELECT ip::text FROM ni").await.unwrap());
-            assert_eq!(ip, "10.0.0.1");
+            // (a column Pondra keeps as bytes of its own, INET: refused by name at CREATE, not cast wrongly at its first INSERT)
+            let e = run_sql(&app, &node, "CREATE TABLE icei (ip INET) USING iceberg").await.expect_err("an INET column");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("icei's versions are kept by iceberg") && format!("{e:#}").contains("a column of type INET"), "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

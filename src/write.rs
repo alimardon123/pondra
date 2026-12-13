@@ -462,6 +462,11 @@ async fn kept_first(lake: &Lake, name: &str, meta: &mut TableMeta, format: &str)
     let Some(first) = crate::table_formats::named(format).and_then(|f| f.first) else {
         return Err(crate::codes::coded("0A000", format!("CREATE TABLE {name} … USING {format}: this build makes no table {format} keeps")));
     };
+    // (a column Pondra keeps as bytes of its own, INET or FILE (`column_types::stored`), has no Iceberg type its rows are written
+    // as yet: refused by name, not cast wrongly at its first INSERT, 12-13)
+    if let Some(held) = meta.live().find_map(|(s, _, _)| meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some())) {
+        return Err(TableMeta::kept_elsewhere(name, format, &format!("a column of type {} isn't taken on it yet", held.to_uppercase())));
+    }
     meta.publish.clear();
     let (path, bytes) = first(lake, name, meta)?;
     own_tables(lake).await?;
