@@ -16,9 +16,9 @@ use serde_json::{json as j, Value};
 use object_store::ObjectStoreExt;
 use std::collections::BTreeMap;
 
-/// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `apply::bind` binds it.
+/// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `applies::bind` binds it.
 pub(crate) const IDENTITY: &str = "z/identity";
-/// The environment every branch sends (`project::section`; `apply::bind`): a branch's own database is `dev`'s.
+/// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database is `dev`'s.
 pub(crate) const BRANCH_ENV: &str = "dev";
 
 /// Which environment a database is, and the ones it may never be. Its id is random and made with the record.

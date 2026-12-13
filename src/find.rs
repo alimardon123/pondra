@@ -401,7 +401,7 @@ pub(crate) fn said(about: Option<&crate::store::About>, key: &str) -> Option<Str
 }
 
 /// `pondra.find('words' [, kind => 'k'])` where SQL comes in: each call becomes its rows, as a
-/// subquery of VALUES (as `vars::parameters_in` does for `pondra.parameters`). The catalog is read
+/// subquery of VALUES (as `workspace::parameters_in` does for `pondra.parameters`). The catalog is read
 /// once for all the calls in a statement.
 pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<String> {
     if !sql.to_lowercase().contains("pondra.find") || keeps_calls(sql) {

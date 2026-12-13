@@ -286,6 +286,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::page_records::Counted>();
             states.add::<crate::ext::Stores>();
             states.add::<crate::ext::Tokens>();
+            states.add::<crate::table_formats::Current>(); // (the current metadata of the tables another format keeps, by file: table_formats.rs)
             states.add::<crate::outside::Round>(); // (the publishing round's turn and what it last published: outside.rs)
             states.add::<crate::spmd::Shuffles>();
             states.add::<crate::history::History>();
