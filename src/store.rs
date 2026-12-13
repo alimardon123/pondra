@@ -3281,6 +3281,14 @@ impl Lake {
         format!("{}/{path}", self.url)
     }
 
+    /// A URI (`file:`, `s3a:`, or as `full` names it) as a path in this lake. None when it is outside the lake, or has a `.`,
+    /// `..` or empty part, or leaves its folder when escaped (`lake_files::leaves`: `%2e` and a backslash are collapsed by the url crate).
+    pub fn inside(&self, uri: &str) -> Option<String> {
+        let plain = |u: &str| u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")).unwrap_or(u).replacen("s3a://", "s3://", 1);
+        let rest = plain(uri).strip_prefix(&format!("{}/", plain(&self.url).trim_end_matches('/')))?.to_string();
+        (!rest.split('/').any(|p| p == ".." || p == "." || p.is_empty()) && !crate::lake_files::leaves(&rest)).then_some(rest)
+    }
+
     /// A branch's base (ADR-047), so the paths it lists there resolve: DataFusion reads its files
     /// through this lake's bucket reader when they share a bucket, or one of its own. Its files go through its own SSD tier
     /// on this node (N2), the one its own lake uses when that is open here too.
@@ -5496,6 +5504,21 @@ impl Drop for Sending {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A lake's `inside` takes what is in the lake, and refuses what leaves its folder, escaped or not (`%2E%2E`, `..\`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inside_refuses_what_leaves_the_lake() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-inside-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let root = dir.display().to_string();
+        assert_eq!(lake.inside(&format!("{root}/data/ice/metadata/v1.metadata.json")).as_deref(), Some("data/ice/metadata/v1.metadata.json"));
+        assert_eq!(lake.inside(&format!("file://{root}/data/ice/metadata/v1.metadata.json")).as_deref(), Some("data/ice/metadata/v1.metadata.json"));
+        assert_eq!(lake.inside(&format!("{root}/data/ice/%2E%2E/o/x")), None, "an escaped `..` leaves the folder");
+        assert_eq!(lake.inside(&format!("{root}/data/ice/..\\o\\x")), None, "a backslash `..` leaves it too");
+        assert_eq!(lake.inside(&format!("{root}/data/./ice")), None);
+        assert_eq!(lake.inside("/elsewhere/data/ice/x"), None, "outside the lake");
+        Ok(())
+    }
 
     /// A node opens one SSD tier per folder (`disk_tier`): a second call for a url gets the first's, another url gets another,
     /// and once both are gone a call opens a new one. No cache folder on this machine: the test says nothing (returns early).

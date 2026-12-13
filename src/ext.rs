@@ -36,6 +36,10 @@ tokio::task_local! {
     /// parsed once. The next statement lists again: a file changed under its name is read as it is now, never by an
     /// old size.
     static LISTED: std::cell::RefCell<Statement>;
+    /// An own table's folder, lake-relative (`data/<folder>/`), while `table_formats::current` reads its metadata (I9b). The lake's
+    /// own files under it need no secret of the caller's (the session checks its SELECT). Only that path sets it: `iceberg_scan('<lake>/data/t/')`
+    /// is checked as any URL is.
+    static KEPT_FOLDER: String;
 }
 
 /// A statement's listing (`LISTED`).
@@ -50,6 +54,13 @@ struct Statement {
 pub async fn scope<F: std::future::Future>(owner: bool, f: F) -> F::Output {
     OWNER.scope(owner, listing(f)).await
 }
+
+/// Run `f` reading an own table's metadata in `folder` (`data/<folder>/`, `KEPT_FOLDER`): the URLs it may read are that folder's
+/// (`kept_file`), and any other is refused before the owner's shortcut.
+pub(crate) fn in_kept_folder<F: std::future::Future>(folder: String, f: F) -> impl std::future::Future<Output = F::Output> { KEPT_FOLDER.scope(folder, f) }
+
+/// Is `u` a file under the folder `KEPT_FOLDER` names (while an own table's metadata is read)? False when none is set.
+fn kept_file(lake: &Lake, u: &str) -> bool { KEPT_FOLDER.try_with(|d| lake.inside(u).is_some_and(|p| p.starts_with(d.as_str()))).unwrap_or(false) }
 
 /// Run `f`, a statement sent to the lake at `url` (`ROOT`): `audit::statement` runs every door's so.
 pub async fn rooted<F: std::future::Future>(url: &str, f: F) -> F::Output {
@@ -280,7 +291,12 @@ pub fn local(lake: &Lake, table: &str) -> bool {
 /// A table by name: this lake's, or the files an `ext:` name reads (checked: see `check`).
 pub async fn meta(lake: &Lake, table: &str, scope: &crate::rights::Scope) -> Result<Option<TableMeta>> {
     if !is(table) {
-        return lake.cat.meta(&crate::store::table_key(table)).await.map(|m| m.map(Arc::unwrap_or_clone));
+        // (a catalog entry: an own table's metadata is read as its current metadata lists it, `table_formats::current`)
+        let Some(m) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(None) };
+        if m.kept_by().is_some() {
+            return Ok(Some(Arc::unwrap_or_clone(crate::table_formats::current(lake, table, &m, scope).await?)));
+        }
+        return Ok(Some(Arc::unwrap_or_clone(m)));
     }
     let spec = for_caller(lake, spec(table).context("not a table of files")?)?;
     check(lake, &spec, scope).await?;
@@ -380,10 +396,16 @@ pub async fn check_url(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> 
 /// asks, with the secrets read once. A file under the location a catalog vouched for (`catalogs::scoped`) needs none.
 pub async fn check_urls(lake: &Lake, urls: &[&str], scope: &crate::rights::Scope) -> Result<()> {
     urls.iter().try_for_each(|u| off_page(u))?; // (as `check` does: before anything is listed, for the owner too)
+    if KEPT_FOLDER.try_with(|_| ()).is_ok() {
+        // (before any shortcut: what the resolver caches for an own table never depends on who resolved it first)
+        if let Some(u) = urls.iter().find(|u| !kept_file(lake, u)) {
+            return Err(crate::codes::coded("0A000", format!("{u} is outside the folder of the table whose metadata names it")));
+        }
+    }
     if reads_any_url() {
         return Ok(());
     }
-    let asked: Vec<&str> = urls.iter().copied().filter(|u| !own_file(lake, u) && crate::catalogs::scoped(u).is_none()).collect();
+    let asked: Vec<&str> = urls.iter().copied().filter(|u| !own_file(lake, u) && !kept_file(lake, u) && crate::catalogs::scoped(u).is_none()).collect();
     if asked.is_empty() {
         return Ok(());
     }

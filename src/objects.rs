@@ -552,6 +552,7 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     parts.extend(m.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e)))); // (EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)
     parts.extend(m.constraints.iter().map(|c| c.sql(&ident)));
     let mut s = format!("CREATE TABLE {name} (\n  {}\n)", parts.join(",\n  "));
+    if let Some(f) = m.kept_by() { s += &format!("\nUSING {f}"); } // (I9c: Pondra's own prints none, so goldens stay)
     if let Some(p) = &m.partition {
         match crate::partition::Spec::parse(p).is_ok_and(|s| s.fields.len() > 1) {
             true => s += &format!("\nPARTITION BY ({p})"),
