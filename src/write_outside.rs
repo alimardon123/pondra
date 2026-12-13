@@ -214,8 +214,9 @@ async fn delta(lake: &Lake, root: &str, rows: Rows, job: &str, replace: bool, sc
                 if let Some(&v) = newer.txns.get(&app) {
                     return delta_duplicate(lake, root, &app, v, scope).await;
                 }
-                ensure!(newer.metadata["schemaString"] == last.metadata["schemaString"] && newer.metadata["partitionColumns"] == last.metadata["partitionColumns"] && newer.protocol == last.protocol,
-                        "{root}: the table's schema or protocol changed while this INSERT wrote: run it again");
+                if !(newer.metadata["schemaString"] == last.metadata["schemaString"] && newer.metadata["partitionColumns"] == last.metadata["partitionColumns"] && newer.protocol == last.protocol) {
+                    return Err(crate::codes::coded("40001", format!("could not serialize the write into {root}: the table's schema or protocol changed while this INSERT wrote. Run it again")));
+                }
                 version = newer.version + 1;
                 last = newer;
             }
@@ -771,7 +772,7 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                 let (a, m, _) = crate::read_iceberg::current(lake, url, &spec.options, scope).await?;
                 (a, m)
             }
-            Way::Own(o) if o.staged => bail!("{}: the next metadata file it wrote was there already: run the INSERT again", o.table), // (a transaction's base isn't the entry's: never redone on another, I9t)
+            Way::Own(o) if o.staged => return Err(crate::codes::coded("40001", format!("could not serialize the write into {}: the next metadata file it wrote was there already. Run it again", o.table))), // (a transaction's base isn't the entry's: never redone on another, I9t)
             Way::Own(o) if !moved.is_empty() => way.kept(o.read(&moved)).await?,
             Way::Own(o) => {
                 let m = o.app.lake.cat.meta(&crate::store::table_key(o.table)).await?.with_context(|| format!("no table {}", o.table))?;
@@ -782,8 +783,10 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
         if let Some(s) = done(&meta, job) {
             return Ok(iceberg_duplicate(s));
         }
-        ensure!((meta["table-uuid"].clone(), meta["current-schema-id"].clone(), meta["default-spec-id"].as_i64().unwrap_or(0)) == wrote_for,
-                "{url}: the table was made again, or its schema or partitioning changed, while this INSERT wrote: run it again");
+        if (meta["table-uuid"].clone(), meta["current-schema-id"].clone(), meta["default-spec-id"].as_i64().unwrap_or(0)) != wrote_for {
+            // (40001 as adopt's moved pointer says it: a client runs it again on its own)
+            return Err(crate::codes::coded("40001", format!("could not serialize the write into {url}: the table was made again, or its schema or partitioning changed, while this INSERT wrote. Run it again")));
+        }
     }
 }
 
