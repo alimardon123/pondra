@@ -697,7 +697,8 @@ impl Backend {
     }
 
     /// A statement's whole answer as the door sends it: rows typed as the client wrote the statement (`shape_of`), under its
-    /// kind's tag where it counts and isn't SELECT (`rows_tag`: pgwire adds the count); else what it did (`done`). An empty
+    /// kind's tag where it counts and isn't SELECT (`rows_tag`: pgwire adds the count, or the door's writer a write's own,
+    /// `counted`); else what it did (`done`). An empty
     /// answer with no columns (a plan that made no batch, a remembered empty answer) is planned for them (`planned_columns`).
     async fn response(&self, whole: crate::answer::Whole, sql: &str, user: &str, format: &Format) -> PgWireResult<Response> {
         if !whole.is_rows() {
@@ -713,6 +714,11 @@ impl Backend {
         let mut answer = rows(&schema, batches, format)?;
         if let Some(prefix) = rows_tag(status.kind.as_ref()) {
             answer.command_tag = prefix;
+            if status.rows.is_some() {
+                // (a count of its own, a RETURNING's rows written: kept as its End, so the door's writer (`rows_out`) tags it so)
+                let counts = crate::answer::Status { kind: status.kind, rows: status.rows, ..Default::default() };
+                *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(counts))));
+            }
         }
         Ok(Response::Query(answer))
     }
@@ -756,6 +762,7 @@ impl Backend {
     /// says after its first row goes with its End (`rows_out`).
     async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, format: &Format, streams: bool) -> PgWireResult<Response> {
         let t0 = crate::clock::Instant::now();
+        *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
         let who = self.signed().await?;
@@ -775,10 +782,7 @@ impl Backend {
             let _ = client.feed(notice(n)).await; // (a client gone: the answer fails too)
         }
         let out = match ended {
-            Ok(done) => {
-                *self.ended.lock().unwrap() = None;
-                done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m))))
-            }
+            Ok(done) => done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))),
             Err(answer) => {
                 // (its columns as the client wrote the statement, read in the statement's session and sign-in: `shape_of`)
                 let shape = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), self.shape_of(sql))).await;
@@ -2138,7 +2142,8 @@ impl SimpleQueryHandler for Backend {
             return Ok(vec![Response::EmptyQuery]); // (a query of nothing but comments or blanks: Postgres's EmptyQueryResponse)
         }
         // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
-        // makes it, written here; each of several is collected, as before answers streamed)
+        // makes it, written here, as one with a count of its own is (`counted`); each of several is collected, as before
+        // answers streamed, and its tag counts the rows sent)
         let streams = statements.len() == 1;
         for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
             let one = Box::pin(async {
@@ -2167,7 +2172,7 @@ impl SimpleQueryHandler for Backend {
 }
 
 /// Writes an answer's rows as its plan makes them, then what its statement said after them (`ended`: its End's
-/// `answer::Status::notices`, in order), and returns how many rows. For a lone simple query and an Execute with no row
+/// `answer::Status::notices`, in order), and returns the count its tag carries (`counted`). For a lone simple query and an Execute with no row
 /// limit; pgwire's portal would first collect every row (`Portal::fetch`, outside the query's memory) and, on an error
 /// after some, drop them all. Here the rows before an error reach the client, then the error, as in Postgres.
 async fn rows_out<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>) -> PgWireResult<usize>
@@ -2180,11 +2185,23 @@ where
         client.feed(PgWireBackendMessage::DataRow(row?)).await?;
         n += 1;
     }
-    let said = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).map(|s| s.notices).unwrap_or_default();
-    for n in said {
+    let status = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_default();
+    let count = counted(&status, n);
+    for n in status.notices {
         client.feed(notice(n)).await?;
     }
-    Ok(n)
+    Ok(count)
+}
+
+/// The count a rows answer's tag carries: the rows sent, but a write's own where its End has one (`Status::rows`), a
+/// RETURNING's rows written, of which `MAX_ROWS` may have sent fewer. psycopg's and JDBC's rowcount is the tag's, and it
+/// says what the write did, as in Postgres. (An answer pgwire writes itself, one of several statements in a simple query
+/// or a portal read a few rows an Execute, counts the rows sent.)
+fn counted(status: &crate::answer::Status, sent: usize) -> usize {
+    match (rows_tag(status.kind.as_ref()), status.rows) {
+        (Some(_), Some(n)) => n as usize,
+        _ => sent,
+    }
 }
 
 /// A notice as Postgres sends it, with its own severity and code.
@@ -2985,6 +3002,18 @@ mod tests {
         for k in [Some("SELECT"), Some("CALL"), Some("DO"), None] {
             assert_eq!(t(k), None, "{k:?}");
         }
+    }
+
+    /// The count is the rows sent, but a write's own where its End has one: a RETURNING `MAX_ROWS` cut to 3 rows of the 10 it
+    /// wrote is tagged `INSERT 0 10`, as psycopg's and JDBC's rowcount read it (`counted`).
+    #[test]
+    fn a_writes_tag_counts_the_rows_it_wrote() {
+        let at = |k: &'static str, rows| crate::answer::Status { kind: Some(Kind::new(k)), rows, ..Default::default() };
+        assert_eq!(counted(&at("INSERT", Some(10)), 3), 10);
+        assert_eq!(counted(&at("DELETE", Some(10)), 3), 10);
+        assert_eq!(counted(&at("INSERT", None), 3), 3);
+        assert_eq!(counted(&at("SELECT", Some(10)), 3), 3);
+        assert_eq!(counted(&Default::default(), 3), 3);
     }
 
     /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here (COMMIT PREPARED,

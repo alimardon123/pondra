@@ -218,7 +218,7 @@ pub fn ident(n: &str) -> String {
     if bare { n.to_string() } else { format!("\"{}\"", n.replace('"', "\"\"")) }
 }
 
-pub(crate) fn list_sql(names: &[String]) -> String { names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", ") }
+pub fn list_sql(names: &[String]) -> String { names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", ") }
 
 /// An Arrow type, as the lake records it, by its one name (`type_names::named`); a text that isn't one stays as it is.
-pub(crate) fn sql_type(t: &str) -> String { crate::type_names::named(t) }
+pub fn sql_type(t: &str) -> String { crate::type_names::named(t) }

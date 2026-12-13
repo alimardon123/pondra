@@ -331,26 +331,7 @@ pub fn dir(lake_url: &str, addr: &str) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{recover, Ack, ReplicaLog};
-    use crate::store::{Delta, Lake};
-    use std::sync::Arc;
-
-    /// A new leader reads what it recovered at once: the log segments the old leader's followers held are under its read
-    /// mark (`Lake::visible`) as `recover` ends, as a follower's commit puts them there.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_new_leader_reads_what_it_recovered() -> anyhow::Result<()> {
-        let url = format!("memory://recovered-{}", uuid::Uuid::new_v4().simple());
-        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
-        let (at, n, before) = (lake.cat.committed(), lake.cat.get::<u64>("n").await?.unwrap_or(1), lake.visible());
-        let held = ReplicaLog::open(std::env::temp_dir().join(format!("pondra-recovered-{}", uuid::Uuid::new_v4().simple())))?;
-        for i in 1..=3 {
-            held.hold(6, &Arc::new(Delta { id: at + i, puts: vec![("n".into(), serde_json::to_vec(&(n + i))?.into())], deletes: vec![] }))?;
-        }
-        assert_eq!(recover(&lake, "me", 7, Some(&held)).await?, 3, "the three commits the bucket lacked");
-        assert_eq!(lake.visible(), before + 3, "their log segments are read at once");
-        crate::memory_lake::forget_memory(&url);
-        Ok(())
-    }
+    use super::{Ack};
 
     #[test]
     fn auto_acks_on_copies_from_three_nodes() {

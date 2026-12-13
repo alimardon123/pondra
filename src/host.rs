@@ -2,7 +2,7 @@
 
 use crate::ext_names::Attached;
 use crate::front::{Host, Own, Relation};
-use crate::measures::{Definition, Stored};
+use crate::measure_views::{Definition, Stored};
 use crate::pg_trace::Ty;
 use crate::rights::Scope;
 use crate::store::{Lake, TableMeta};
@@ -135,13 +135,34 @@ async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::pre
     crate::engine::sql(&ctx, &sql).await
 }
 
+/// An extension's own table function, written as its rows where SQL comes in, as the front's own are (`find`,
+/// `describe`): each call of it replaced by a subquery of VALUES (`pondra.parameters('etl/orders.sql')`,
+/// `pondra.git_status('sales')`), or the text as it was.
+pub type TableCall = for<'a> fn(&'a Lake, &'a str) -> futures::future::BoxFuture<'a, Result<String>>;
+
+/// The registry's table calls, run in `own` in the order added.
+#[derive(Default)]
+pub struct TableCalls(Vec<TableCall>);
+
+impl crate::registry::Section for TableCalls {
+    const NAME: &'static str = "table calls";
+}
+
+impl TableCalls {
+    pub fn add(&mut self, f: TableCall) { self.0.push(f) }
+}
+
 /// The node's own statements, asked before anything else (`Host::own`): the six passes of the
 /// front, in their order.
 async fn own(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
-    let sql = &crate::vars::parameters_in(lake, sql).await?; // (`pondra.parameters('etl/orders.sql')`: a file's parameters, as rows)
     let sql = &crate::find::functions_in(lake, sql, scope).await?; // (`pondra.find('revenue')`: the catalog searched, as rows)
     let sql = &crate::describe::functions_in(lake, sql, scope).await?; // (`pondra.describe('sales.revenue')`: all that is known of it, as rows)
-    let sql = &crate::git::status_in(lake, sql).await?; // (`pondra.git_status('sales')`: a Git folder's local changes, as rows)
+    // (an extension's own table functions, as rows: `pondra.parameters('etl/orders.sql')`, a file's parameters; `pondra.git_status('sales')`, a Git folder's local changes)
+    let mut sql = std::borrow::Cow::Borrowed(sql.as_str());
+    for f in crate::registry::get().find::<TableCalls>().map(|s| s.0.as_slice()).unwrap_or_default() {
+        sql = std::borrow::Cow::Owned(f(lake, &sql).await?);
+    }
+    let sql = &*sql;
     let sql = &crate::view_check::calls_in(lake, sql).await?; // (`view_check('v')`: where a materialized view and its query differ, M3)
     if let Some(q) = crate::routines::show(sql) {
         return Ok(Own::Answer(q));

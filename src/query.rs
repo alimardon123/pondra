@@ -868,6 +868,10 @@ pub fn names_deleted(text: &str) -> bool { text.to_lowercase().split(|c: char| !
 /// is now, until its versions are kept too (I9b's decision: piece 11).
 #[allow(clippy::too_many_arguments)]
 async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, held: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    if let (Some(_), Some(f)) = (held, meta.kept_by()) {
+        // (said, not only here, until its versions are kept too: I9b's piece 11, 12-13 audit L13)
+        crate::routines::heard(crate::answer::Notice::notice(crate::store::TableMeta::kept_elsewhere(name, f, "this transaction reads it as it is now, not as of its snapshot (REPEATABLE READ)").to_string()));
+    }
     match held.filter(|n| meta.kept_by().is_none() && (meta.rows_at > *n || meta.purged() > *n)) {
         Some(n) => crate::past::in_snapshot(lake, ctx, name, meta, n, sys, scope).await,
         None => table_view(lake, ctx, name, meta, sys, upto, scope).await,
@@ -2325,7 +2329,8 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
     // (a match's spec carries its DEFINEs as text (`pondra_match`, `pondra_open`): a function only a DEFINE calls is in no parse,
     // and the matcher plans the DEFINE that reads the match with the session's functions, so it needs every one: a Python
     // one there is refused by name, 0A000, not as unknown)
-    let matched = crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open");
+    let matching = crate::views::Matchings::get();
+    let matched = matching.is_some_and(|m| (m.wanted)(&text)) || calls("pondra_match") || calls("pondra_open");
     // (and Postgres's `pg_proc`, which lists them too: `pg_catalog::Functions`)
     let lists = |t: &datafusion::common::TableReference| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema")) || t.table().eq_ignore_ascii_case("pg_proc");
     let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(lists));
@@ -2334,7 +2339,9 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
         add(lake, &ctx, &wanted).await?;
     }
     if matched {
-        crate::matcher::register(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
+        if let Some(m) = matching {
+            (m.register)(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
+        }
     }
     // (a system column named: the tables get theirs; `_deleted` named: a keyed table's deleted rows are read too. What the
     // statement and its views name, `mentioned.rs`; a listing's or an unparsed text's, from its words)

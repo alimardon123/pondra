@@ -41,7 +41,7 @@ pub struct Pins(Vec<Pin>);
 
 impl Pins {
     pub fn add(&mut self, p: Pin) { self.0.push(p) }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ { self.0.iter().map(|p| p.name) }
 }
 
@@ -105,21 +105,11 @@ pub async fn behind(lake: &Lake, done: u64, floor: u64, reads: impl Fn(&crate::s
 }
 
 /// The span the kinds' spans make together.
-fn span(each: impl IntoIterator<Item = Option<(u64, u64)>>) -> Option<(u64, u64)> {
+pub fn span(each: impl IntoIterator<Item = Option<(u64, u64)>>) -> Option<(u64, u64)> {
     each.into_iter().flatten().reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
-    #[test]
-    fn the_oldest_reader_of_any_kind_holds_and_none_holds_nothing() {
-        assert_eq!(span([None, None]), None);
-        assert_eq!(span([Some((5, 9)), None, Some((3, 7))]), Some((3, 9)));
-        let names: Vec<_> = crate::registry::get().section::<Pins>().names().collect();
-        for kind in ["branches", "tasks", "views run again", #[cfg(feature = "doors")] "consumer groups"] {
-            assert!(names.contains(&kind), "{kind} are a kind of reader: {names:?}");
-        }
-    }
 }

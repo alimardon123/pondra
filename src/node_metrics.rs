@@ -162,6 +162,12 @@ static CORE: &[Metric] = &[
     counter("background_failures_total", crate::metrics::JOBS.len() as u16, "background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes) that failed; a rising count is a stall to look at", |l| {
         by("job", l.node.metrics.failures().into_iter().map(|(k, n)| (k, n as f64)))
     }),
+    counter("background_runs_total", crate::metrics::JOBS.len() as u16, "background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not", |l| {
+        by("job", l.node.metrics.runs().into_iter().map(|(k, n, _)| (k, n as f64)))
+    }),
+    counter("background_run_seconds_total", crate::metrics::JOBS.len() as u16, "the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not", |l| {
+        by("job", l.node.metrics.runs().into_iter().map(|(k, _, s)| (k, s)))
+    }),
     counter("shuffle_spilled_bytes_total", 1, "shuffle rows written to this node's disk", |l| one(get(&l.node.metrics.spilled))),
     counter("shuffle_kept_written_bytes_total", 1, "of them, a shuffle's kept buckets' rows written to disk because the node needed the memory back (they are read from there if a step runs again)", |l| one(get(&l.node.metrics.kept_written))),
     gauge("shuffle_disk_bytes", 1, "shuffle buckets on this node's disk now", |l| one(crate::spill::held_by(&l.node) as f64)),

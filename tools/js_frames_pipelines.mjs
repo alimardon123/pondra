@@ -55,6 +55,7 @@ const PIPELINES = [
   ["when / then / otherwise", (o) => o.select("id", when(col("qty").gt(6)).then(lit("big")).when(col("qty").gt(2)).then(lit("mid")).otherwise(lit("small")).alias("size"))],
   ["is_in, is_between, is_null, fill_null", (o) => o.select("id", col("item").isIn(["tea", "bun"]).alias("a"), col("price").isBetween(5, 10).alias("b"),
     col("qty").isNull().alias("c"), col("qty").fillNull(-1).alias("d"))],
+  ["is_in a frame: IN (its query)", (o, u) => o.filter(col("user").isIn(u.filter(col("tier").eq("gold")).select("user"))).select("id", "user")],
   ["fill_null over the frame, drop_nulls", (o) => o.fillNull(0).dropNulls("region")],
   ["str: case, contains, starts_with, len, slice, replace_all", (o) => o.select("id", col("item").str.toUppercase().alias("up"), col("item").str.contains("ea").alias("ea"),
     col("item").str.startsWith("co").alias("co"), col("item").str.lenChars().alias("n"), col("item").str.slice(1, 2).alias("s"),
@@ -162,6 +163,10 @@ async function misc(dir) {
     keepUnknown: refusal(() => db.table("orders").unique("user", { keep: "x" })),
     maintainOrder: refusal(() => db.table("orders").unique("user", { maintainOrder: true })),
     groupMaintainOrder: refusal(() => db.table("orders").groupBy("user", { maintainOrder: true })),
+    // (isIn's frame: its SQL goes into the expression's text now, so one with parameters or a step still asking the node
+    // for its columns is refused by name)
+    isInParams: refusal(() => col("v").isIn(db.sql("SELECT $n AS v", { n: 2 }))),
+    isInPending: refusal(() => col("id").isIn(db.table("wrows").withColumns(lit(1).alias("one")).select("id"))),
   };
   console.log(JSON.stringify(out));
   await db.close();

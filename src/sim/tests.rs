@@ -1767,7 +1767,12 @@ async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer, its kept buckets written to disk meanwhile");
         let while_it_ran = covered.load(Relaxed);
         // (the coordinator let its job go with the answer; the others keep theirs for a step run again until their sweep,
-        // nothing reading them now: what they still hold in memory is written whole, before a byte of anything else)
+        // nothing reading them once their steps and takes have let go: what they still hold in memory is written whole,
+        // before a byte of anything else. A step's rows may still be held a moment after its last bytes reached the
+        // coordinator, and a bucket read now keeps its rows (`Spill::put_down`), so the line gives the ask to its other
+        // caches: a look at that moment failed on CI once (12-13, #1680). A tenth of a second of the paused clock lets
+        // every task that holds them run to its end first: tokio advances it only once nothing else is ready)
+        tokio::time::sleep(Duration::from_millis(100)).await;
         for m in 1..3 {
             let (kept, hot_before) = (shuffle(m), hot[m].held());
             if kept == 0 {
@@ -2459,5 +2464,31 @@ async fn an_idle_leader_answers_its_catalogs_polls_from_what_it_wrote() {
         c.sql(0, "CHECKPOINT").await.unwrap();
         assert_eq!(count(&c, 0, "t").await, Some(3), "seed {seed}: its writes go on");
         println!("seed {seed}: idle for 30 s, the leader read the bucket {idle} times");
+    }
+}
+
+/// I9d: a member stopped between an own Iceberg table's next metadata file and its pointer's move: started again, the table
+/// reads as it was (the file it wrote is named by nothing); the INSERT sent again under its job lands once, and once more is
+/// answered as the duplicate it is.
+#[tokio::test(start_paused = true)]
+async fn a_stop_between_an_own_tables_metadata_and_its_pointer_leaves_the_old_snapshot() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+        c.sql(0, "INSERT INTO ice VALUES (1)").await.unwrap();
+        let insert = || c.ask(0, "POST", "/sql?job=ice-2", b"INSERT INTO ice VALUES (2)".to_vec());
+        c.faults(0).stop_at("after_own_metadata_put", 1.0);
+        let _ = insert().await; // (stopped before it answers)
+        assert!(!c.up(0), "seed {seed}: the member stopped between its metadata and its pointer\n{}", c.met());
+        c.faults(0).stop_at("after_own_metadata_put", 0.0);
+        c.kill(0);
+        c.start(0).await.unwrap();
+        assert_eq!(count(&c, 0, "ice").await, Some(1), "seed {seed}: the old snapshot\n{}", c.met());
+        for _ in 0..2 {
+            let (status, body) = insert().await.unwrap();
+            assert!((200..300).contains(&status), "seed {seed}: {status} {}", String::from_utf8_lossy(&body));
+        }
+        assert_eq!(count(&c, 0, "ice").await, Some(2), "seed {seed}: the INSERT sent again landed once\n{}", c.met());
     }
 }

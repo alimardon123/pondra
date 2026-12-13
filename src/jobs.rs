@@ -177,11 +177,13 @@ pub(crate) enum On {
 
 /// The node's paces for its kinds: `quiet` (how long a `Commits` kind waits for a commit at most: the node's `task_ms`),
 /// and `round` (a tiering round's period: the node's `tier_secs`; None when the node tiers only when asked: /tier,
-/// CHECKPOINT).
+/// CHECKPOINT), and `every` (a test's cap on every `Every` and `CommitsOr` kind's period: `PONDRA_TEST_EVERY_SECS`; None
+/// on a node).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Paces {
     pub(crate) quiet: Duration,
     pub(crate) round: Option<Duration>,
+    pub(crate) every: Option<Duration>,
 }
 
 /// A run of a kind of job: its own future, on a clone of the node's `App`.
@@ -305,7 +307,9 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 let Some(mut turn) = r.turns.take(k.name, k.name, std::mem::take, ready) else { continue };
                 let (a, r) = (app.clone(), r.clone());
                 app.lake.node.tasks.aside(crate::spawns::Node, async move {
+                    let t = crate::clock::Instant::now();
                     let out = run_of(k, a.clone()).await;
+                    a.lake.node.metrics.job_ran(k.counted, t.elapsed());
                     let failed = out.is_err();
                     if failed {
                         a.lake.node.metrics.job_failed(k.counted);
@@ -360,7 +364,7 @@ pub(crate) struct Due {
 fn period(wakes: Wakes, paces: &Paces) -> Duration {
     match wakes {
         Wakes::Commits => paces.quiet,
-        Wakes::Every(p) | Wakes::CommitsOr(p) => p,
+        Wakes::Every(p) | Wakes::CommitsOr(p) => paces.every.map_or(p, |e| e.min(p)),
         Wakes::Round => unreachable!("a round's pace is due's"),
     }
 }
@@ -682,7 +686,7 @@ mod tests {
     fn a_kind_is_due_after_a_commit_or_its_time() {
         let now = crate::clock::now();
         let quiet = Duration::from_millis(1000);
-        let paces = Paces { quiet, round: None };
+        let paces = Paces { quiet, round: None, every: None };
         let mut d = Due::default();
         assert!(due(Wakes::Commits, &d, now, &paces), "never run: due");
         d.last = Some(now);
@@ -708,10 +712,22 @@ mod tests {
     }
 
     #[test]
+    fn a_test_pace_shortens_an_hourly_period() {
+        let now = crate::clock::now();
+        let hourly = Wakes::Every(Duration::from_secs(3600));
+        let paces = Paces { quiet: Duration::from_millis(50), round: None, every: Some(Duration::from_secs(1)) };
+        let d = Due { last: Some(now - Duration::from_millis(900)), ..Default::default() };
+        assert!(!due(hourly, &d, now, &paces), "900 ms of the 1 s test period: not due");
+        let d = Due { last: Some(now - Duration::from_secs(1)), ..Default::default() };
+        assert!(due(hourly, &d, now, &paces), "1 s after its last run: due, not an hour");
+        assert_eq!(next_due(hourly, &d, &paces), Some(now), "due at once: its test period is 1 s since the run");
+    }
+
+    #[test]
     fn a_round_waits_a_round_then_a_loud_commit_or_five() {
         let now = crate::clock::now();
         let round = Duration::from_millis(500);
-        let paces = Paces { quiet: Duration::from_millis(50), round: Some(round) };
+        let paces = Paces { quiet: Duration::from_millis(50), round: Some(round), every: None };
         let run = |began: u64, ended: u64, dirty: bool| Due {
             dirty,
             began: Some(now - Duration::from_millis(began)),
@@ -729,7 +745,7 @@ mod tests {
         let d = run(3000, 1000, false);
         assert!(!due(Wakes::Round, &d, now, &paces), "a long round rests four rounds after its end");
         assert_eq!(next_due(Wakes::Round, &d, &paces), Some(now + Duration::from_millis(1000)), "its end + 2 s");
-        let none = Paces { quiet: Duration::from_millis(50), round: None };
+        let none = Paces { quiet: Duration::from_millis(50), round: None, every: None };
         assert!(!due(Wakes::Round, &run(3000, 1000, true), now, &none), "no round: never due");
         assert_eq!(next_due(Wakes::Round, &run(3000, 1000, true), &none), None, "no round: no time of its own");
         let mut backed = run(400, 300, true);
@@ -740,7 +756,7 @@ mod tests {
     #[test]
     fn next_due_waits_out_the_backoff() {
         let now = crate::clock::now();
-        let paces = Paces { quiet: Duration::from_millis(50), round: None };
+        let paces = Paces { quiet: Duration::from_millis(50), round: None, every: None };
         let d = Due { dirty: false, last: Some(now), after: Some(now + Duration::from_secs(2)), ..Default::default() };
         assert_eq!(next_due(Wakes::Every(Duration::from_millis(500)), &d, &paces), Some(now + Duration::from_secs(2)));
         let d = Due { dirty: false, last: Some(now), after: None, ..Default::default() };
