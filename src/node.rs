@@ -8979,6 +8979,14 @@ mod tests {
             let long = |a: i64, b: i64| Some((datafusion::common::ScalarValue::Int64(Some(a)), datafusion::common::ScalarValue::Int64(Some(b))));
             let at = |w: &crate::rerun::Weighed, t: &str| w.tables.iter().position(|n| n == t).unwrap();
             let c_id = |w: &crate::rerun::Weighed, t: &str, stage: usize| w.spans[stage][at(w, t)].as_ref().and_then(|s| s.get("c_id"));
+            // (its rules decide, not a busy runner's clock: `slower` and the weighing gate would answer first)
+            let way = |name: &'static str| {
+                let lake = &lake;
+                async move {
+                    crate::rerun::forget_timings(lake, name);
+                    way_of(lake, name).await
+                }
+            };
             // (1: an order for c8, in the log alone: stage 1 says nothing of it, stage 2 spans it as its rows do, from the
             // tail this node keeps of o, read through it first)
             run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
@@ -8994,7 +9002,8 @@ mod tests {
             assert!(kept().is_none());
             let unkept = weighed_bound(&lake, "jb", "an order in the log, its tail not kept").await;
             assert_eq!((&unkept.spans, unkept.reads, unkept.logged), (&w.spans, w.reads, w.logged));
-            assert_eq!(way_of(&lake, "jb").await.0, "keys", "jb: its log's one row read");
+            let (kind, why) = way("jb").await;
+            assert_eq!(kind, "keys", "jb: its log's one row read ({why})");
             refresh("an order in the log").await;
             app.tier_all(0).await.unwrap();
             // (2: an order for c20 in a file of its own: stage 1 is tight, the log unread)
@@ -9003,7 +9012,8 @@ mod tests {
             let w = weighed_bound(&lake, "jb", "an order in a file of its own").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 2), w.logged), (long(20, 20), long(20, 20), 0));
             assert_eq!(w.reads[0], w.reads[2], "stage 1: tight");
-            assert_eq!(way_of(&lake, "jb").await.0, "keys");
+            let (kind, why) = way("jb").await;
+            assert_eq!(kind, "keys", "jb: its own file's one row read ({why})");
             refresh("an order in a file of its own").await;
             // (3: an order for c1,000,000 before jb's last run, one for c9 after, filed together by one tier round: the
             // file's span is much wider than the change's, and meets every band of c. Stage 2 spans the change's share of it
@@ -9016,7 +9026,7 @@ mod tests {
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (long(9, 1_000_000), long(9, 9), long(9, 9), 1));
             assert_eq!(w.reads[1], w.reads[2], "stage 2: tight");
             assert!(w.reads[0].0 > w.reads[2].0, "stage 1: wide, {:?}", w.reads);
-            let (kind, why) = way_of(&lake, "jb").await;
+            let (kind, why) = way("jb").await;
             assert_eq!(kind, "keys", "jb: the filed segment's one row read ({why})");
             refresh("a wide file").await;
             // (4: an order with no customer: its rows give c_id no span, nor do the records)
