@@ -1767,7 +1767,12 @@ async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer, its kept buckets written to disk meanwhile");
         let while_it_ran = covered.load(Relaxed);
         // (the coordinator let its job go with the answer; the others keep theirs for a step run again until their sweep,
-        // nothing reading them now: what they still hold in memory is written whole, before a byte of anything else)
+        // nothing reading them once their steps and takes have let go: what they still hold in memory is written whole,
+        // before a byte of anything else. A step's rows may still be held a moment after its last bytes reached the
+        // coordinator, and a bucket read now keeps its rows (`Spill::put_down`), so the line gives the ask to its other
+        // caches: a look at that moment failed on CI once (12-13, #1680). A tenth of a second of the paused clock lets
+        // every task that holds them run to its end first: tokio advances it only once nothing else is ready)
+        tokio::time::sleep(Duration::from_millis(100)).await;
         for m in 1..3 {
             let (kept, hot_before) = (shuffle(m), hot[m].held());
             if kept == 0 {

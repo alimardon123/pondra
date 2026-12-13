@@ -29,7 +29,8 @@ use crate::objects::{ident, name_sql as quoted, sql_type}; // (`SHOW CREATE`'s s
 use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
-use crate::branch::{Identity, BRANCH_ENV, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
+use crate::branch::{Identity, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
+use crate::applies::{bind, last_finished, records, split_key, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::tokenizer::Token;
@@ -37,17 +38,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::{BTreeMap, HashMap};
 
-const LOCK: &str = "dl"; // (the apply under way: its number and when it last said it was alive. A stored key keeps the old word: the lake's format is its name)
-const STALE_MS: u64 = 120_000;
 // (stored keys keep the old word, deploy: "dp" and "dm" are the lake's format, and a rename must not move them)
-fn record_key(n: u64) -> String { format!("dp/{n:010}") }
 pub(crate) fn migration_key(project: &str, file: &str) -> String { format!("dm/{project}/{file}") }
 
-/// The `project` extension (a project's plans, applies and migrations), as the registry knows it: its catalog records.
+/// The `project` extension (a project's plans, applies and migrations; the workspace's files run; its Git folders), as
+/// the registry knows it: its catalog records, its own procedures and its table calls.
 pub static PROJECT: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "project",
     requires: &[],
-    register: |r| r.section_mut::<crate::records::Prefixes>().add(PREFIXES),
+    register: |r| {
+        r.section_mut::<crate::records::Prefixes>().add(PREFIXES);
+        let p = r.section_mut::<crate::routines::OwnProcedures>();
+        p.add(&crate::workspace::RUN);
+        p.add(&PROCEDURES);
+        p.add(&crate::git::PROCEDURES);
+        let t = r.section_mut::<crate::host::TableCalls>();
+        t.add(|lake, sql| Box::pin(crate::workspace::parameters_in(lake, sql)));
+        t.add(|lake, sql| Box::pin(crate::git::status_in(lake, sql)));
+    },
 };
 
 /// A project's records in the catalog (`records`).
@@ -57,24 +65,6 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: LOCK, owner: "apply", holds: "the apply under way, and when it last said it was alive" },
     crate::records::Prefix { prefix: IDENTITY, owner: "apply", holds: "which environment the database is, and the ones it may never be" },
 ];
-
-/// The one rule for a database's environment: `asked` (the env an apply names) is bound by the first apply, and
-/// refused for another. `Ok(None)`: nothing to bind. Pure: `ask` checks it, `keep` binds it under the lock.
-fn bind(db: &str, have: Option<&Identity>, asked: Option<&str>, by: &str, now: u64) -> Result<Option<Identity>> {
-    let Some(asked) = asked else { return Ok(None) };
-    if let Some(env) = have.and_then(|h| h.env.as_deref()) {
-        if env.eq_ignore_ascii_case(asked) {
-            return Ok(None);
-        }
-        return Err(crate::codes::coded("42501", format!("permission denied: {db} is {env}'s database (its first apply named it), so an apply here can't name env => '{asked}': apply {asked} to its own database")));
-    }
-    if have.is_some_and(|h| h.not.iter().any(|n| n.eq_ignore_ascii_case(asked))) {
-        return Err(crate::codes::coded("42501", format!("permission denied: {db} was cloned from {asked}'s database, so it is never {asked}: apply it as its own environment (a branch's is {BRANCH_ENV}), and {asked} to its own database")));
-    }
-    let id = have.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), |h| h.id.clone());
-    let not = have.map(|h| h.not.clone()).unwrap_or_default();
-    Ok(Some(Identity { id, env: Some(asked.to_string()), not, at_ms: now, by: by.into() }))
-}
 
 /// What is asked of a project: `POST /plan`, `/apply`, `/test`, `/status` and `/capture` (`CALL plan`, `CALL
 /// apply`, `CALL status`; capture writes files, so only the command line and `POST /capture` ask it).
@@ -518,15 +508,6 @@ fn revoke(sql: &str) -> String {
 
 // ---------------------------------------------------------------- the database as files
 
-/// A table as an apply left it: its folder, which a rename keeps, and each live column's stored name
-/// with the name SQL gives it (a rename changes only the second). `status.rs` tells renames from
-/// drops by them.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct Shape {
-    pub folder: String,
-    pub columns: Vec<(String, String)>, // (stored, SQL's)
-}
-
 /// An object as the database has it: its statement as `export` writes it.
 pub(crate) struct Current {
     pub(crate) sql: String,
@@ -697,76 +678,6 @@ pub struct Plan {
     objects: BTreeMap<String, String>, // key → fingerprint, for the record
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub new: bool, // (a brand-new database: `new_database`)
-}
-
-/// An apply as it is kept (`dp/<n>`): who, which commit, the plan, each step, the tests.
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct Record {
-    pub n: u64,
-    pub project: String,
-    #[serde(default)]
-    pub env: Option<String>,
-    #[serde(default)]
-    pub commit: Option<String>,
-    pub who: String,
-    pub started_ms: u64,
-    #[serde(default)]
-    pub ended_ms: Option<u64>,
-    pub status: String, // running, ok, failed, tests_failed (as pondra.runs': one word each)
-    #[serde(default)]
-    pub steps: Vec<Value>,
-    #[serde(default)]
-    pub tests: Vec<Value>,
-    #[serde(default)]
-    pub error: Option<String>,
-    /// Each object it left declared: its fingerprint as written, and as the database has it after.
-    #[serde(default)]
-    pub objects: BTreeMap<String, (String, String)>,
-    /// Each declared table's shape after it (`Shape`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub shapes: BTreeMap<String, Shape>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub new: bool, // (it made a brand-new database: `new_database`)
-    /// The plan id the apply showed (`Ask.plan`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    /// What the apply is, as the caller says (`Ask.kind`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    /// The release's tag (`Ask.tag`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag: Option<String>,
-    /// The CI run that sent the apply (`Ask.run`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<String>,
-    /// The change reference, a pull request or ticket (`Ask.change`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<String>,
-    /// Why, in the caller's words: an emergency apply's reason (`Ask.reason`, E10).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Who approved the plan and when: set by the approval step, None until then.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval: Option<Value>,
-}
-
-/// The apply entries, newest last.
-pub(crate) async fn records(lake: &Lake) -> Result<Vec<Record>> { Ok(lake.cat.scan::<Record>("dp/", "dp0").await?.into_iter().map(|(_, r)| r).collect()) }
-
-/// Each project's last finished apply (a record that ended `ok` or `tests_failed`): what it left declared.
-pub(crate) fn last_finished(all: &[Record]) -> BTreeMap<String, &Record> {
-    let mut last = BTreeMap::new();
-    for r in all.iter().filter(|r| r.status == "ok" || r.status == "tests_failed") {
-        last.insert(r.project.clone(), r);
-    }
-    last
-}
-
-/// Every object a project's last finished apply left declared, by its key (`table sales.orders`),
-/// with the project's name. A protected database changes these only by an apply (`protect.rs`).
-pub async fn declared(lake: &Lake) -> Result<BTreeMap<String, String>> {
-    let all = records(lake).await?;
-    Ok(last_finished(&all).into_iter().flat_map(|(project, r)| r.objects.keys().map(move |k| (k.clone(), project.clone()))).collect())
 }
 
 /// The plan for `p` here, as the database is now.
@@ -951,13 +862,6 @@ fn new_database(all: &[Record], project: &str, empty: bool) -> bool {
     match mine.peek() {
         None => empty,
         Some(_) => mine.all(|r| r.new && r.status != "ok" && r.status != "tests_failed"),
-    }
-}
-
-pub(crate) fn split_key(k: &str) -> (&str, &str) {
-    match k.strip_prefix("materialized view ") {
-        Some(n) => ("materialized view", n),
-        None => k.split_once(' ').unwrap_or((k, "")),
     }
 }
 
@@ -1395,86 +1299,18 @@ async fn beat(app: App, n: u64) {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Held {
-    n: u64,
-    alive_ms: u64,
-}
-
-/// Leader, under the lake's lock: an apply's entry. A claim (`claim`) takes the next number when
-/// the newest apply is still `after` and none is under way; else it writes the record, a
-/// migration done, or that the apply under way is alive. Its answer names the number `deploy`: nodes send
-/// it to one another, so the key keeps the old word.
-pub async fn keep(lake: &Lake, claim: bool, after: u64, record: &[u8]) -> Result<Value> {
-    let now = crate::log::now_ms();
-    let v: Value = serde_json::from_slice(record)?;
-    if let Some(k) = v["migration"].as_str() {
-        ensure!(k.starts_with("dm/"), "not a migration's entry");
-        lake.cat.commit(vec![(k.to_string(), json(&now))], &[]).await?;
-        return Ok(j!({"migration": k}));
-    }
-    let mut r: Record = serde_json::from_value(v)?;
-    if r.status == "alive" {
-        lake.cat.commit(vec![(LOCK.into(), json(&Held { n: r.n, alive_ms: now }))], &[]).await?;
-        return Ok(j!({"deploy": r.n}));
-    }
-    if !claim {
-        let done = r.status != "running";
-        let held: Option<Held> = lake.cat.get(LOCK).await?;
-        let free: Vec<String> = if done && held.is_some_and(|h| h.n == r.n) { vec![LOCK.into()] } else { vec![] };
-        lake.cat.commit(vec![(record_key(r.n), json(&r))], &free).await?;
-        return Ok(j!({"deploy": r.n}));
-    }
-    let all = records(lake).await?;
-    let newest = all.last().map_or(0, |r| r.n);
-    if let Some(h) = lake.cat.get::<Held>(LOCK).await? {
-        ensure!(now.saturating_sub(h.alive_ms) > STALE_MS, "apply {} is under way: wait for it to end", h.n);
-    }
-    ensure!(newest == after, "apply {newest} ran since that plan: plan again");
-    let mut puts = vec![];
-    if let Some(id) = bind(&crate::ddl::lake_name(lake), lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), r.env.as_deref(), &r.who, now)? {
-        puts.push((IDENTITY.into(), json(&id)));
-    }
-    for mut old in all.into_iter().filter(|r| r.status == "running") {
-        old.status = "stopped".into(); // (its node went before it ended: what it did is done)
-        puts.push((record_key(old.n), json(&old)));
-    }
-    r.n = newest + 1;
-    puts.push((record_key(r.n), json(&r)));
-    puts.push((LOCK.into(), json(&Held { n: r.n, alive_ms: now })));
-    lake.cat.commit(puts, &[]).await?;
-    Ok(j!({"deploy": r.n}))
-}
-
-/// `pondra.applies`: every apply, newest last.
-pub async fn table(lake: &Lake) -> Result<datafusion::arrow::array::RecordBatch> {
-    use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
-    use std::sync::Arc;
-    let all = records(lake).await?;
-    let s = |f: &dyn Fn(&Record) -> Option<String>| Arc::new(all.iter().map(f).collect::<StringArray>()) as ArrayRef;
-    let at = |f: &dyn Fn(&Record) -> Option<u64>| Arc::new(all.iter().map(|r| f(r).map(|ms| ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef;
-    Ok(datafusion::arrow::array::RecordBatch::try_from_iter(vec![
-        ("id", Arc::new(all.iter().map(|r| Some(r.n as i64)).collect::<Int64Array>()) as ArrayRef),
-        ("project", s(&|r| Some(r.project.clone()))),
-        ("env", s(&|r| r.env.clone())),
-        ("commit", s(&|r| r.commit.clone())),
-        ("caller", s(&|r| Some(r.who.clone()))),
-        ("started", at(&|r| Some(r.started_ms))),
-        ("ended", at(&|r| r.ended_ms)),
-        ("status", s(&|r| Some(r.status.clone()))),
-        ("steps", s(&|r| Some(serde_json::to_string(&r.steps).unwrap_or_default()))),
-        ("tests", s(&|r| Some(serde_json::to_string(&r.tests).unwrap_or_default()))),
-        ("error", s(&|r| r.error.clone())),
-    ])?)
-}
-
 // ---------------------------------------------------------------- CALL plan(…), CALL apply(…)
 
 /// The first `n` rows as JSON objects.
 pub(crate) fn rows_json(rows: &[datafusion::arrow::array::RecordBatch], n: usize) -> Result<Vec<Value>> { crate::answer::json_values(rows, n) }
 
-/// Pondra's own procedures for a project kept in the workspace (`capture` is one only to refuse it by name).
-pub fn is_own(name: &str) -> bool { matches!(name.to_ascii_lowercase().as_str(), "plan" | "apply" | "status" | "capture" | "pondra.plan" | "pondra.apply" | "pondra.status" | "pondra.capture") }
+/// Pondra's own procedures for a project kept in the workspace (`routines::OwnProcedures`; `capture` is one only to refuse it by name).
+pub const PROCEDURES: crate::routines::OwnProcedure = crate::routines::OwnProcedure {
+    names: &["plan", "apply", "status", "capture"],
+    reserved: "plan, apply, status and capture are Pondra's own procedures (CALL apply('files/sales', env => 'prod'))",
+    call: |app, name, args, who, _, _| Box::pin(call(app, name, args, who)),
+    start: None,
+};
 
 /// `CALL plan('files/sales', env => 'prod')`, `CALL apply('files/sales', env => 'prod', test => true,
 /// prune => false)`: the plan's lines, or the apply's steps, as rows.
@@ -1538,6 +1374,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::applies::{keep, record_key};
 
     #[test]
     fn a_new_database_is_one_nothing_made() {
@@ -1742,24 +1579,6 @@ mod tests {
         .await
     }
 
-    #[test]
-    fn what_a_database_is_binds_once() {
-        let bound = bind("sales", None, Some("prod"), "ann", 1).unwrap().unwrap();
-        assert!(bind("sales", Some(&bound), Some("prod"), "", 0).unwrap().is_none());
-        assert!(bind("sales", Some(&bound), Some("PROD"), "", 0).unwrap().is_none());
-        assert_eq!(crate::codes::of(&bind("sales", Some(&bound), Some("dev"), "", 0).err().expect("refused")), "42501");
-        assert!(bind("sales", Some(&bound), None, "", 0).unwrap().is_none());
-        // a clone never takes its base's environment, and is never its base's name; `dev` is a branch's own
-        let clone = Identity::of_clone(Some(bound.clone()), "prod", "", 0);
-        assert!(clone.not.iter().any(|n| n == "prod") && clone.env.is_none() && clone.id != bound.id);
-        assert_eq!(crate::codes::of(&bind("sales_copy", Some(&clone), Some("prod"), "", 0).err().expect("refused")), "42501");
-        let dev = bind("sales_copy", Some(&clone), Some("dev"), "", 0).unwrap().unwrap();
-        // a branch of that one still binds dev
-        let inner = Identity::of_clone(Some(dev), "add_discounts", "", 0);
-        assert!(bind("sales_copy", Some(&inner), Some("dev"), "", 0).unwrap().is_some());
-        assert_eq!(Identity::of_clone(None, "dev", "", 0).not, Vec::<String>::new(), "a base named dev adds nothing");
-    }
-
     #[tokio::test]
     async fn a_missing_secret_is_made_though_the_record_has_it() {
         crate::auth::as_node(async {
@@ -1784,19 +1603,6 @@ mod tests {
             assert!(dropped(&plan(&lake, &empty, true, false, &scope).await.unwrap()));
         })
         .await
-    }
-
-    /// An old record (no apply fields) still parses; a record with them keeps them and writes only what is set.
-    #[test]
-    fn a_record_keeps_the_apply_fields() {
-        let old: Record = serde_json::from_value(j!({"n": 1, "project": "sales", "who": "ann", "started_ms": 0, "status": "ok"})).unwrap();
-        assert!(old.plan.is_none() && old.change.is_none() && old.approval.is_none());
-        assert!(serde_json::to_value(&old).unwrap().get("plan").is_none(), "an unset field is not written");
-        let r = Record { plan: Some("p1".into()), kind: Some("hotfix".into()), tag: Some("v1.2".into()), run: Some("https://ci.example/1".into()), change: Some("PR 7".into()), reason: Some("prod is down".into()), ..old.clone() };
-        let back: Record = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
-        assert_eq!((back.plan.as_deref(), back.kind.as_deref(), back.tag.as_deref()), (Some("p1"), Some("hotfix"), Some("v1.2")));
-        assert_eq!((back.run.as_deref(), back.change.as_deref()), (Some("https://ci.example/1"), Some("PR 7")));
-        assert_eq!(back.reason.as_deref(), Some("prod is down"), "an emergency's reason (E10)");
     }
 
     async fn topic_fed() {

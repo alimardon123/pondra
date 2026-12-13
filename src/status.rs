@@ -5,7 +5,8 @@
 //! when, comes from `pondra.history`; when that can't be read (history is off, or not made yet) the
 //! status still answers, without who and when.
 
-use crate::apply::{self, Current, Declared, Project, Shape};
+use crate::apply::{self, Current, Declared, Project};
+use crate::applies::{self, Shape};
 use crate::objects::{ident, name_sql as quoted};
 use crate::routines::Who;
 use crate::app::App;
@@ -40,7 +41,7 @@ pub struct Line {
 
 impl Line {
     fn new(p: &Project, state: &'static str, mark: &str, key: &str, what: String) -> Line {
-        let (kind, name) = apply::split_key(key);
+        let (kind, name) = applies::split_key(key);
         let file = p.objects.iter().find(|d| d.key() == key).map(|d| d.file.clone());
         Line { state, mark: mark.into(), kind: kind.into(), name: name.into(), what, file, to: None, who: None, at: None, cols: Columns::default(), statement: None }
     }
@@ -94,15 +95,15 @@ struct View {
 }
 
 /// The name of a key (`table sales.orders` is `sales.orders`).
-fn name_of(key: &str) -> &str { apply::split_key(key).1 }
+fn name_of(key: &str) -> &str { applies::split_key(key).1 }
 
 /// The lines for the project against the database, with who changed what and when.
 async fn view(app: &App, ask: &apply::Ask, who: Who) -> Result<View> {
     let p = apply::project(ask)?;
     let branch = app.lake.cat.get_raw(crate::branch::BASES).await?.is_some();
     let plan = apply::plan(&app.lake, &p, ask.prune, branch, &who.scope).await?;
-    let all = apply::records(&app.lake).await?;
-    let last = apply::last_finished(&all);
+    let all = applies::records(&app.lake).await?;
+    let last = applies::last_finished(&all);
     let now = apply::current(&app.lake).await?;
     let mine = last.get(&p.name).copied();
     let objects = mine.map(|r| r.objects.clone()).unwrap_or_default();
@@ -114,9 +115,9 @@ async fn view(app: &App, ask: &apply::Ask, who: Who) -> Result<View> {
     // A table gone from its name, with a new table in its folder: renamed outside an apply (a folder is kept
     // through a rename, so no other table has it).
     let mut renamed: Vec<(String, String)> = vec![];
-    for a in objects.keys().filter(|a| apply::split_key(a.as_str()).0 == "table" && !now.contains_key(a.as_str())) {
+    for a in objects.keys().filter(|a| applies::split_key(a.as_str()).0 == "table" && !now.contains_key(a.as_str())) {
         let Some(folder) = shapes.get(a).map(|s| s.folder.clone()) else { continue };
-        let found: Vec<&String> = untracked.iter().filter(|b| apply::split_key(b.as_str()).0 == "table" && now.get(b.as_str()).and_then(|c| c.shape.as_ref()).is_some_and(|s| s.folder == folder)).collect();
+        let found: Vec<&String> = untracked.iter().filter(|b| applies::split_key(b.as_str()).0 == "table" && now.get(b.as_str()).and_then(|c| c.shape.as_ref()).is_some_and(|s| s.folder == folder)).collect();
         if let [b] = found.as_slice() {
             renamed.push((a.clone(), b.to_string()));
         }

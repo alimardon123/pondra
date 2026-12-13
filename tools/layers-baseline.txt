@@ -13,7 +13,6 @@ console -> tls  1
 copy -> crypto  1
 crypto -> wasm32  4
 cursors -> pg_types  2
-ddl -> apply  1
 ddl -> matches  2
 delta -> write_outside  1
 engine -> pattern  1
@@ -35,7 +34,6 @@ front -> measures  3
 front -> pg_trace  1
 git -> crypto  1
 held -> wasm32  1
-host -> git  1
 host -> measures  1
 host -> pg_trace  1
 hot -> unsafe  3
@@ -64,7 +62,6 @@ panics -> wasm32  3
 pg -> sso  3
 pg -> tls  6
 pg_json_sets -> measures  1
-protect -> apply  4
 python -> unsafe  1
 python -> wasm32  13
 query -> matcher  1
@@ -75,14 +72,10 @@ replace -> iceberg  1
 rerun -> matcher  1
 rerun -> pattern  1
 returning -> pg_types  1
-routines -> apply  3
-routines -> git  3
-routines -> workspace  6
 rules -> pg_bytea  1
 rules -> pg_casts  1
 rules -> pg_json  1
 rules -> pg_json_make  4
-runs -> apply  1
 runs -> crypto  2
 scan -> wasm32  2
 scratch -> unsafe  5
@@ -107,7 +100,6 @@ terms -> wasm32  1
 types -> pg_casts  1
 udf -> wasm32  4
 users -> crypto  16
-vars -> workspace  1
 vend -> crypto  1
 views -> matches  4
 views -> measures  1
