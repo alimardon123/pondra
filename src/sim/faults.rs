@@ -74,6 +74,8 @@ pub struct Faults {
     clock_off_ms: std::sync::atomic::AtomicI64,
     /// The release it says it runs, when not the build's (`say_release`).
     release: Mutex<Option<String>>,
+    /// The facts it reports on its beat, when not this process's (`say_reported`).
+    reported: Mutex<Option<Vec<crate::needs::Need>>>,
     /// A shuffle it coordinates keeps its pieces in the store (`keep_pieces_in_store`).
     pieces_in_store: std::sync::atomic::AtomicBool,
     /// A shuffle it coordinates runs its steps one after another (`step_shuffles`).
@@ -99,6 +101,7 @@ impl Faults {
             trips: Default::default(),
             clock_off_ms: Default::default(),
             release: Default::default(),
+            reported: Default::default(),
             pieces_in_store: Default::default(),
             shuffles_stepped: Default::default(),
         })
@@ -124,6 +127,13 @@ impl Faults {
     /// It says it runs release `r`, from its next start on: a member of a rolling upgrade, which makes another release's
     /// plans (`NodeState::release`).
     pub fn say_release(&self, r: &str) { *lock(&self.release) = Some(r.into()); }
+
+    /// It reports the facts `facts` on its beat, from its next start on, as a member whose process has them (`NodeState::reported`):
+    /// a member started without `--python` that the others' statements must not spread a Python function over.
+    pub fn say_reported(&self, facts: &[crate::needs::Need]) { *lock(&self.reported) = Some(facts.to_vec()); }
+
+    /// The facts it reports, when set (`say_reported`).
+    pub fn reported(&self) -> Option<Vec<crate::needs::Need>> { lock(&self.reported).clone() }
 
     /// From its next start, a shuffle this member coordinates keeps its pieces in the lake's store, not with the members
     /// that made them (`spmd::pieces::InStore`), so a test runs its shuffles both ways.

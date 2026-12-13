@@ -134,9 +134,9 @@ static CORE: &[Metric] = &[
         by("side", [("sent", get(&m.view_runs_sent)), ("taken", get(&m.view_runs_taken))])
     }),
     counter("ranged_queries_total", 1, "queries run across the cluster from here with their tables sliced by a key's ranges", |l| one(get(&l.node.metrics.ranged))),
-    counter("spread_fewer_total", 2, "statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead", |l| {
+    counter("spread_fewer_total", 3, "statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `needs`, members lacking a fact the statement's functions need left out (a Python function, on a member without Python); `planned`, a shuffle whose members planned it apart, run here instead", |l| {
         let m = &l.node.metrics;
-        by("reason", [("release", get(&m.fewer_release)), ("planned", get(&m.fewer_planned))])
+        by("reason", [("release", get(&m.fewer_release)), ("needs", get(&m.fewer_needs)), ("planned", get(&m.fewer_planned))])
     }),
     counter("files_scanned_total", 1, "Parquet files queries read", |l| one(get(&l.node.metrics.files_scanned))),
     counter("catalog_records_total", 2, "catalog records this node read and wrote", |l| {

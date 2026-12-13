@@ -1219,7 +1219,7 @@ mod tests {
         let copy = |sql: String, to: String, options: &[(&str, &str)]| {
             let options: std::collections::BTreeMap<String, String> = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             let (lake, node) = (&lake, crate::auth::Principal::node().scope);
-            async move { crate::ext::scope(true, async { crate::copy::copy_to(lake, &sql, &to, &options, &crate::spmd::Over { nodes: vec![], live: 1 }, "", &node).await }).await }
+            async move { crate::ext::scope(true, async { crate::copy::copy_to(lake, &sql, &to, &options, &crate::spmd::Over { live: 1, ..crate::spmd::Over::here() }, "", &node).await }).await }
         };
         let o = |p: &str| format!("{}/{p}", out.display());
         let lf = |p: &str| format!("{}/files/{p}", dir.display()); // (the lake's files by their paths: an owner's relative name is its own disk's)
