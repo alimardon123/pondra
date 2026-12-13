@@ -103,6 +103,19 @@ pub struct Part {
     /// of `files`, which it reads by these ranges only. Empty: `files` whole.
     #[serde(default)]
     pub splits: Vec<crate::table_formats::Split>,
+    /// The metadata file an own table's parts were dealt from (`pointer`): each member resolves that one, whatever its own
+    /// entry says by then (`whole_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+}
+
+/// The metadata an own table's parts are dealt from (`Part::pointer`): the first of its entry's `urls` (`ext`, as an entry
+/// that another format keeps names it). None for a table of files (`ext_names`) and a Pondra table, which have none.
+fn pointer(table: &str, meta: &TableMeta) -> Option<String> {
+    if crate::ext_names::is(table) {
+        return None;
+    }
+    meta.ext.as_ref().and_then(|s| s.urls.first().cloned())
 }
 
 /// One node's share of a query: gathering, the main table's part; shuffling, every table's.
@@ -291,7 +304,7 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&
     }
     // Gather: every node computes its partial result at the same time (this one: its files and,
     // as one more slice, the log tail).
-    let tail = Slice { parts: vec![Part { table: m.main.clone(), tail: Some((m.meta.tiered, upto)), purged: m.meta.purged(), ..Default::default() }], ..slices[mine].clone() };
+    let tail = Slice { parts: vec![Part { pointer: pointer(&m.main, &m.meta), table: m.main.clone(), tail: Some((m.meta.tiered, upto)), purged: m.meta.purged(), ..Default::default() }], ..slices[mine].clone() };
     let runs = nodes.iter().zip(&slices).map(|(node, s)| async move {
         match node == me {
             true => Ok((String::new(), vec![])), // below
@@ -524,7 +537,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
         return Ok(refused(Why::RowsDontSplit));
     }
     if meta.ext.is_none() && upto > meta.tiered {
-        shares.push((&nodes[mine], slice(vec![Part { table: main, tail: Some((meta.tiered, upto)), purged: meta.purged(), ..Default::default() }])));
+        shares.push((&nodes[mine], slice(vec![Part { pointer: pointer(&main, &meta), table: main, tail: Some((meta.tiered, upto)), purged: meta.purged(), ..Default::default() }])));
     }
     Ok(Some(shares))
 }
@@ -740,6 +753,44 @@ fn explained(finish: &Arc<dyn ExecutionPlan>, ran_by: Vec<(String, String)>) -> 
     Ok(vec![RecordBatch::try_from_iter_with_nullable([("plan_type", Arc::new(StringArray::from(types)) as ArrayRef, false), ("plan", Arc::new(StringArray::from(plans)) as ArrayRef, false)])?])
 }
 
+/// The whole entry of a part's table, as this member reads it: an `ext:` name's as `ext::meta` reads it; a lake table's at the
+/// metadata its parts were dealt from (`Part::pointer`), so every member plans alike whatever its own entry says by now; with
+/// none, as `table_formats::current` reads a table another format keeps.
+pub(crate) async fn whole_of(lake: &Lake, p: &Part, scope: &crate::rights::Scope) -> Result<Arc<TableMeta>> {
+    if crate::ext_names::is(&p.table) {
+        return Ok(Arc::new(crate::ext::meta(lake, &p.table, scope).await?.context("no table")?));
+    }
+    let entry = lake.cat.meta(&table_key(&p.table)).await?.context("no table")?;
+    match &p.pointer {
+        Some(ptr) => {
+            // (a table dropped and made again since the deal: its folder is another, and its parts are not its own)
+            if !ptr.starts_with(&format!("data/{}/", entry.folder(&p.table))) {
+                return Err(crate::codes::coded("40001", format!("{} changed while the statement read it: run it again", p.table)));
+            }
+            crate::table_formats::at_pointer(lake, &p.table, &entry, ptr, scope).await
+        }
+        None if entry.kept_by().is_some() => crate::table_formats::current(lake, &p.table, &entry, scope).await,
+        None => Ok(entry),
+    }
+}
+
+/// A table's parts dealt over `n` members, as the coordinator deals them (`ext::meta`, then `deal`).
+#[cfg(test)]
+pub(crate) async fn dealt(lake: &Lake, table: &str, n: usize, scope: &crate::rights::Scope) -> Result<Vec<Part>> {
+    let meta = crate::ext::meta(lake, table, scope).await?.context("no table")?;
+    deal(lake, &meta, table, n).await
+}
+
+/// The rows one part reads of `sql`: its slice as a member plans it (`plan`), collected.
+#[cfg(test)]
+pub(crate) async fn part_rows(lake: &Lake, sql: &str, part: Part, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    let tables = vec![part.table.clone()];
+    let ext = crate::ext::of(lake, &tables, scope).await?;
+    let s = Slice { sql: sql.into(), parts: vec![part], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: lake.visible(), partitions: 2, ext, learned: crate::learned::of(&tables), analyze: false, tree: None };
+    let (ctx, plan) = plan(lake, &s, scope).await?;
+    Ok(datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?)
+}
+
 /// The tables of this lake a query reads that aren't sliced, as this node sees them now.
 async fn whole(lake: &Lake, tables: &[String], sliced: &[&str], scope: &crate::rights::Scope) -> Result<Vec<(String, TableMeta)>> {
     let mut out = vec![];
@@ -790,7 +841,7 @@ fn totals(meta: &TableMeta) -> (u64, u64) {
 async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Vec<Part>> {
     let least = crate::optimize::config(Default::default()).options().optimizer.repartition_file_min_size as u64;
     if let Some(spec) = meta.ext.as_ref().filter(|s| crate::ext::ranged(s)) {
-        let mut parts = vec![Part { table: table.into(), purged: meta.purged(), ..Default::default() }; n];
+        let mut parts = vec![Part { table: table.into(), purged: meta.purged(), pointer: pointer(table, meta), ..Default::default() }; n];
         deal_out(&mut parts, &mut vec![0; n], splits(&spec.format, meta, n, least).into_iter());
         return Ok(parts);
     }
@@ -802,7 +853,7 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
         }
     }
     files.extend(meta.files.iter().cloned());
-    let (mut parts, mut load) = (vec![Part { table: table.into(), purged: meta.purged(), ..Default::default() }; n], vec![0u64; n]);
+    let (mut parts, mut load) = (vec![Part { table: table.into(), purged: meta.purged(), pointer: pointer(table, meta), ..Default::default() }; n], vec![0u64; n]);
     let lightest = |load: &[u64]| load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
     for m in manifests {
         let i = lightest(&load);
@@ -1064,10 +1115,7 @@ async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<
         let (after, upto) = p.tail.unwrap_or((0, 0)); // (0, 0): no tail
         // The whole table's facts (its schema, manifests, ranges and statistics), not this slice's: every node has to plan
         // the query alike. A table of the lake is the catalog's entry (kept per version); an ext table's is made here.
-        let whole: Arc<TableMeta> = match crate::ext_names::is(&p.table) {
-            true => Arc::new(crate::ext::meta(lake, &p.table, scope).await?.context("no table")?),
-            false => lake.cat.meta(&table_key(&p.table)).await?.context("no table")?,
-        };
+        let whole: Arc<TableMeta> = whole_of(lake, p, scope).await?;
         let facts = match crate::ext_names::is(&p.table) {
             true => Arc::new(crate::query::facts_once(lake, &whole, sys_cols).await?),
             false => crate::query::facts(lake, &whole, sys_cols).await?,
@@ -1292,7 +1340,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
                 None => deal(lake, meta, t, nodes.len()).await?.into_iter().enumerate().map(|(i, p)| Part { tail: (i == mine).then_some((meta.tiered, upto)), ..p }).collect(), // (the log tail here)
             };
             for (i, p) in parts.into_iter().enumerate() {
-                slices[i].parts.push(p);
+                slices[i].parts.push(Part { pointer: pointer(t, meta), ..p }); // (the ranges' parts too: the metadata they were dealt from)
             }
         }
         let sliced: Vec<&str> = slices[mine].parts.iter().map(|p| p.table.as_str()).collect();

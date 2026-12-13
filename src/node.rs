@@ -940,6 +940,48 @@ mod tests {
         folder
     }
 
+    /// Puts an Iceberg metadata file with one column and no snapshot at `{folder}/metadata/00001-x.metadata.json` (the path
+    /// `kept_by_iceberg` names): a table that reads as empty.
+    async fn empty_iceberg_metadata(app: &crate::app::App, folder: &str) {
+        let body = r#"{"format-version":2,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"current-snapshot-id":-1,"snapshots":[]}"#;
+        app.lake.put(&format!("{folder}/metadata/00001-x.metadata.json"), body).await.unwrap();
+    }
+
+    /// An own table over rows added in batches: `CREATE TABLE {name} (id BIGINT, v TEXT)`, published as Iceberg, then a metadata
+    /// file per batch (`version-hint.text` names the newest). Its entry is turned into an own table at the FIRST version (its
+    /// files and its publish list cleared). Returns its folder (`data/{f}`) and its metadata files, oldest first.
+    async fn kept_with_rows(app: &crate::app::App, name: &str, batches: &[&str]) -> (String, Vec<String>) {
+        let node = crate::auth::Principal::node();
+        run_sql(app, &node, &format!("CREATE TABLE {name} (id BIGINT, v TEXT)")).await.unwrap();
+        run_sql(app, &node, &format!("ALTER TABLE {name} SET (publish = 'iceberg')")).await.unwrap();
+        let key = crate::store::table_key(name);
+        let folder = format!("data/{}", app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().expect("its entry").folder(name));
+        let mut versions = vec![];
+        for batch in batches {
+            run_sql(app, &node, &format!("INSERT INTO {name} VALUES {batch}")).await.unwrap();
+            app.tier_all(0).await.unwrap();
+            crate::outside::publish_all(&app.lake).await.unwrap();
+            let dir = format!("{folder}/metadata");
+            let v = String::from_utf8(app.lake.object(&format!("{dir}/version-hint.text")).await.unwrap().to_vec()).unwrap();
+            versions.push(format!("{dir}/v{}.metadata.json", v.trim()));
+        }
+        let mut m = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().expect("its entry");
+        m.ext = Some(crate::table_record::Spec { format: "iceberg".into(), urls: vec![versions[0].clone()], options: Default::default() });
+        m.files.clear();
+        m.sealed = None;
+        m.publish.clear();
+        app.lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.unwrap();
+        (folder, versions)
+    }
+
+    /// Points an own table's entry at `metadata` (lake-relative), and commits it: nothing is read until a statement does.
+    async fn point_at(app: &crate::app::App, name: &str, metadata: &str) {
+        let key = crate::store::table_key(name);
+        let mut m = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().expect("its entry");
+        m.ext.as_mut().expect("kept by another format").urls = vec![metadata.to_string()];
+        app.lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.unwrap();
+    }
+
     /// A statement's DDL sent again with its job is carried out once (`write::apply_once`): the second answer is a duplicate,
     /// both as a request over HTTP's route and as one through the inbox, and the table is renamed once.
     #[tokio::test]
@@ -12210,7 +12252,8 @@ mod tests {
         crate::auth::as_node(async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            kept_by_iceberg(&app, "ice", &[]).await;
+            let folder = kept_by_iceberg(&app, "ice", &[]).await;
+            empty_iceberg_metadata(&app, &folder).await; // (SELECT, AT and the refusals below plan a read: its metadata is one with no snapshot)
             for sql in [
                 "INSERT INTO ice VALUES (1)",
                 "DELETE FROM ice",
@@ -12235,6 +12278,127 @@ mod tests {
             assert_eq!(moved.kept_by(), Some("iceberg"), "still kept by iceberg");
             let e = crate::follow::read(&app.lake, "ice2", 0, app.lake.visible(), crate::follow::Kind::Rows).await.expect_err("a follow");
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+        })
+        .await
+    }
+
+    /// An own table is read as its current metadata lists it, by the grants of who reads it: its rows as the node reads them,
+    /// the column grant's, none for a user with no grant (42P01), and a table function over its folder or its metadata refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_iceberg_keeps_is_read_from_its_current_metadata() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (folder, versions) = kept_with_rows(&app, "ice", &["(1,'a'),(2,'b'),(3,'c')"]).await;
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
+            assert_eq!(run_sql(&app, &node, "SELECT v FROM ice WHERE id = 2").await.unwrap(), "b");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM ice WHERE id >= 2 ORDER BY id").await.unwrap(), "2\n3");
+            for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON ice TO ann", "CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id) ON ice TO bob", "CREATE USER dan PASSWORD 'dan-password-1'"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert_eq!(run_sql(&app, &ann, "SELECT count(*) FROM ice").await.unwrap(), "3", "ann reads it with no secret in the lake");
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            assert_eq!(run_sql(&app, &bob, "SELECT id FROM ice ORDER BY id").await.unwrap(), "1\n2\n3");
+            let e = run_sql(&app, &bob, "SELECT v FROM ice").await.expect_err("v isn't bob's");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            let dan = crate::users::principal(&app.lake, "dan").await.unwrap();
+            let e = run_sql(&app, &dan, "SELECT count(*) FROM ice").await.expect_err("dan has no grant");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            let e = run_sql(&app, &ann, &format!("SELECT count(*) FROM iceberg_scan('{}/{folder}')", app.lake.url)).await.expect_err("a folder");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            let e = run_sql(&app, &ann, &format!("SELECT count(*) FROM iceberg_scan('{}/{}')", app.lake.url, versions[0])).await.expect_err("a metadata file");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A moved metadata pointer is read at once, and each metadata file is read once and remembered by its path (a table's
+    /// read of the other one comes from the cache, not from its folder's newest).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_moved_metadata_pointer_is_read_at_once_and_each_metadata_once() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (_folder, versions) = kept_with_rows(&app, "ice", &["(1,'a'),(2,'b'),(3,'c')", "(4,'d'),(5,'e')"]).await;
+            assert_ne!(versions[0], versions[1], "two versions");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
+            point_at(&app, "ice", &versions[1]).await;
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "5", "read at once: the pointer moved");
+            point_at(&app, "ice", &versions[0]).await;
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3", "and back");
+            let kept = app.lake.state::<crate::table_formats::Current>().unwrap();
+            assert!(kept.holds(&app.lake.full(&versions[0])) && kept.holds(&app.lake.full(&versions[1])), "each metadata file, by its path");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A spread read of an own table plans every part with the metadata its coordinator dealt it from, whatever the member's
+    /// own entry says by then: each part survives a serde round trip, and the rows of the parts are the rows of that version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spread_read_of_a_table_iceberg_keeps_reads_its_coordinators_metadata() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (_folder, versions) = kept_with_rows(&app, "ice", &["(1,'a'),(2,'b'),(3,'c')", "(4,'d'),(5,'e')"]).await;
+            let dealt = crate::spmd::dealt(&app.lake, "ice", 2, &node.scope).await.unwrap();
+            assert!(dealt.iter().all(|p| p.pointer.as_deref() == Some(versions[0].as_str())), "every part dealt from the first version: {:?}", dealt.iter().map(|p| &p.pointer).collect::<Vec<_>>());
+            point_at(&app, "ice", &versions[1]).await; // (the member's own entry moves after the deal)
+            let parts: Vec<crate::spmd::Part> = dealt.iter().map(|p| serde_json::from_str(&serde_json::to_string(p).unwrap()).unwrap()).collect();
+            let mut rows = 0;
+            for p in &parts {
+                let whole = crate::spmd::whole_of(&app.lake, p, &node.scope).await.unwrap();
+                assert_eq!(whole.ext.as_ref().map(|s| s.urls[0].as_str()), Some(versions[0].as_str()), "the coordinator's metadata");
+                rows += p.files.iter().map(|f| f.rows).sum::<u64>();
+            }
+            assert_eq!(rows, 3, "the first version's three rows, dealt");
+            let mut ids = vec![];
+            for p in parts {
+                for b in crate::spmd::part_rows(&app.lake, "SELECT id FROM ice", p, &node.scope).await.unwrap() {
+                    let col = b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().expect("ids");
+                    ids.extend(col.values().iter().copied());
+                }
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, vec![1i64, 2, 3], "every row of the dealt version, once");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An own table's metadata is read only inside its own folder: another table's metadata (not in its folder) is refused, and
+    /// a copy of it in the folder whose manifests are the other table's is refused outside the folder, as the node and a user alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_iceberg_keeps_is_read_only_inside_its_own_folder() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (ice, ice_versions) = kept_with_rows(&app, "ice", &["(1,'a')"]).await;
+            let (_other, other_versions) = kept_with_rows(&app, "other", &["(9,'z')"]).await;
+            run_sql(&app, &node, "CREATE USER ann PASSWORD 'ann-password-1'").await.unwrap();
+            run_sql(&app, &node, "GRANT SELECT ON ice TO ann").await.unwrap();
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            point_at(&app, "ice", &other_versions[0]).await;
+            let e = run_sql(&app, &node, "SELECT count(*) FROM ice").await.expect_err("another table's metadata");
+            assert!(format!("{e:#}").contains("isn't a metadata file in its folder"), "{e:#}");
+            let copy = format!("{ice}/metadata/00009-copy.metadata.json");
+            let bytes = app.lake.object(&other_versions[0]).await.unwrap();
+            app.lake.put(&copy, bytes).await.unwrap();
+            point_at(&app, "ice", &copy).await;
+            for who in [&node, &ann] {
+                let e = run_sql(&app, who, "SELECT count(*) FROM ice").await.expect_err("a copy of another's metadata");
+                assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+                assert!(format!("{e:#}").contains("outside the folder"), "{e:#}");
+            }
+            point_at(&app, "ice", &ice_versions[0]).await;
+            assert_eq!(run_sql(&app, &ann, "SELECT count(*) FROM ice").await.unwrap(), "1", "its own again");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }
