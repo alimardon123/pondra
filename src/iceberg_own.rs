@@ -7,7 +7,7 @@
 //! leader moves the pointer, the columns the schema adds going into the record in the same commit (`moved`). `add_columns` is
 //! that commit of columns added, which SQL's `ALTER TABLE … ADD COLUMN` on an own table calls later (step 9, piece 4).
 
-use crate::iceberg::{bad, conflict, refused, Refusal, CONFLICT};
+use crate::iceberg::{bad, conflict, main_of, refused, Refusal, CONFLICT};
 use crate::store::{Lake, TableMeta};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -18,22 +18,10 @@ pub(crate) fn is_own(meta: &TableMeta) -> bool { meta.kept_by() == Some("iceberg
 /// Table `name`'s record, if it is an own table's.
 pub(crate) async fn own(lake: &Lake, name: &str) -> Option<std::sync::Arc<TableMeta>> { lake.table_meta_if(name).await.ok().flatten().filter(|m| is_own(m)) }
 
-/// An own table's metadata pointer (lake-relative) and its folder (`data/{folder}/`), checked as a read checks them
-/// (`table_formats::read_pointer`).
-fn pointer_of<'a>(name: &str, meta: &'a TableMeta) -> anyhow::Result<(&'a str, String)> {
-    let folder = format!("data/{}/", meta.folder(name));
-    let pointer = meta.ext.as_ref().and_then(|s| s.urls.first()).ok_or_else(|| TableMeta::kept_elsewhere(name, "iceberg", "it names no metadata"))?;
-    if !(pointer.starts_with(&format!("{folder}metadata/")) && pointer.ends_with(".metadata.json") && !crate::lake_files::leaves(pointer)) {
-        return Err(TableMeta::kept_elsewhere(name, "iceberg", &format!("its metadata {pointer} isn't a metadata file in its folder")));
-    }
-    Ok((pointer, folder))
-}
-
-/// The metadata an own table's entry points at, and that file's full URL.
+/// The metadata an own table's entry points at, and that file's full URL (`table_formats::own_pointer`, `own_metadata`).
 pub(crate) async fn current(lake: &Lake, name: &str, meta: &TableMeta) -> anyhow::Result<(String, Value)> {
-    let (pointer, _) = pointer_of(name, meta)?;
-    let bytes = lake.object(pointer).await?;
-    Ok((lake.full(pointer), serde_json::from_slice(&bytes)?))
+    let (pointer, _) = crate::table_formats::own_pointer(name, meta)?;
+    crate::table_formats::own_metadata(lake, name, pointer).await
 }
 
 /// `loadTable`'s answer for an own table: the metadata its entry points at, as that file holds it.
@@ -51,11 +39,12 @@ pub(crate) struct Ready {
     next: Value,
 }
 
-/// An own table's commit, prepared (`prepare`): ready for the leader, or in already (a retry after an answer that was lost:
-/// the table as it is now).
+/// An own table's commit, prepared (`prepare`): ready for the leader; in already (`Done`: a retry after an answer that was
+/// lost); or one that changes nothing (`Unchanged`). Both of those answer the table as it is now.
 pub(crate) enum Prepared {
     Ready(Ready),
     Done(Value),
+    Unchanged(Value),
 }
 
 /// The updates a commit to an own table may hold; any other is refused by name (`taken`).
@@ -69,20 +58,19 @@ const DEFINES: &[&str] = &["add-schema", "set-current-schema", "set-properties",
 /// leader's (`moved`), with every other table of the same transaction's.
 /// `job`: the commit's own, once (`add_columns`'); None, the request's (`job_of`). `who` asks it: its rights are asked.
 pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &Value, job: Option<&str>, who: &crate::auth::Principal) -> Result<Prepared, Refusal> {
-    let (pointer, folder) = pointer_of(name, meta).map_err(|e| bad(crate::codes::said(&e)))?;
-    let (at, current) = self::current(lake, name, meta).await.map_err(failed)?;
+    let (pointer, folder) = crate::table_formats::own_pointer(name, meta).map_err(|e| bad(crate::codes::said(&e)))?;
+    let (at, current) = crate::table_formats::own_metadata(lake, name, pointer).await.map_err(failed)?;
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
     let job = job_of(&current, &at, asked, &updates, job);
     if crate::write::recorded(lake, &job).await.map_err(failed)? {
         let now = lake.cat.meta(&crate::store::table_key(name)).await.map_err(failed)?.ok_or_else(|| bad(format!("no table {name}")))?;
         return Ok(Prepared::Done(loaded(lake, name, &now).await.map_err(failed)?)); // (its commit is in: answered as the table is)
     }
-    requirements(name, &current, asked)?;
+    crate::iceberg::requirements(name, &current, asked)?;
     // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
     // removes none. Checked, and answered as the table is, nothing written: as the published path does, `iceberg_rest::update`)
-    let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
-    if updates.iter().all(nothing) {
-        return Ok(Prepared::Done(answer(&at, current)));
+    if updates.iter().all(crate::iceberg::changes_nothing) {
+        return Ok(Prepared::Unchanged(answer(&at, current)));
     }
     taken(name, &updates)?;
     let snapshots: Vec<&Value> = updates.iter().filter(|u| u["action"] == "add-snapshot").map(|u| &u["snapshot"]).collect();
@@ -103,13 +91,9 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
         None => vec![],
     };
     let changes = verified(lake, name, &folder, &current, &snapshots, &schemas).await?;
-    // (INSERT the door asked of every commit: `writer::may_commit`; rows taken out, or deleted, DELETE; the definition, DEFINE)
+    // (INSERT the door asked of every commit first: `writer::may_commit`; rows taken out, or deleted, DELETE; the definition, DEFINE)
     let defines = updates.iter().any(|u| DEFINES.iter().any(|a| u["action"] == *a));
-    for (asks, action) in [(changes, crate::rights::Action::Delete), (defines, crate::rights::Action::Define)] {
-        if asks {
-            crate::rights::may_via(Some(who), action, crate::rights::Object::Table(name), crate::rights::Via::Door).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
-        }
-    }
+    crate::writer::may_commit_changes(Some(who), name, crate::writer::Changes { deletes: changes, defines, ..Default::default() }).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
     let next = crate::read_iceberg::next_metadata(&current, &at, &updates, crate::log::now_ms() as i64).map_err(|e| bad(format!("{name}: {e}")))?;
     let written = crate::ext::in_kept_folder(folder, crate::read_iceberg::commit_file(lake, name, &at, &next, &who.scope)).await.map_err(failed)?;
     let to = written.ok_or_else(|| conflict(format!("{name}: another writer's metadata came first: {CONFLICT}")))?;
@@ -139,12 +123,12 @@ pub(crate) async fn moved(app: &crate::app::App, ready: Vec<Ready>) -> Result<Ve
         }
         return Ok(now);
     }
-    // (answered once this node reads each pointer where the leader moved it, as the published path waits, `published`: an
-    // engine's next load through this node finds its commit; ten seconds at most)
+    // (answered once this node reads each pointer moved on from where the commit read it, as the published path waits,
+    // `published`: an engine's next load through this node finds its commit, or a later one on top of it; ten seconds at most)
     for r in &ready {
         for _ in 0..200 {
             let here = app.lake.cat.meta(&crate::store::table_key(&r.pointer.table)).await.ok().flatten();
-            if here.as_ref().and_then(|m| m.ext.as_ref()).and_then(|e| e.urls.first()) == Some(&r.pointer.to) {
+            if here.as_ref().and_then(|m| m.ext.as_ref()).and_then(|e| e.urls.first()).is_some_and(|now| *now != r.pointer.from) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -157,7 +141,7 @@ pub(crate) async fn moved(app: &crate::app::App, ready: Vec<Ready>) -> Result<Ve
 #[cfg(feature = "doors")]
 pub(crate) async fn commit(app: &crate::app::App, name: &str, meta: &TableMeta, asked: &Value, who: &crate::auth::Principal) -> Result<Value, Refusal> {
     match prepare(&app.lake, name, meta, asked, None, who).await? {
-        Prepared::Done(now) => Ok(now),
+        Prepared::Done(now) | Prepared::Unchanged(now) => Ok(now),
         Prepared::Ready(r) => Ok(moved(app, vec![r]).await?.remove(0)),
     }
 }
@@ -189,7 +173,7 @@ pub(crate) async fn add_columns(app: &crate::app::App, name: &str, columns: &[(S
     // (the door's refusal as SQL's: a 409 is a statement to run again, a 403 a right missing)
     let said = |(status, body): Refusal| crate::codes::coded(match status.as_u16() { 409 => "40001", 403 => "42501", 400 => "0A000", _ => "XX000" }, body["error"]["message"].as_str().unwrap_or_default().to_string());
     match prepare(lake, name, &meta, &asked, Some(job), who).await.map_err(said)? {
-        Prepared::Done(now) => Ok(now),
+        Prepared::Done(now) | Prepared::Unchanged(now) => Ok(now),
         Prepared::Ready(r) => Ok(moved(app, vec![r]).await.map_err(said)?.remove(0)),
     }
 }
@@ -209,34 +193,6 @@ fn job_of(meta: &Value, at: &str, asked: &Value, updates: &[Value], job: Option<
     }
 }
 
-/// Main's snapshot in `meta`, if it has one.
-fn main_of(meta: &Value) -> Option<i64> { meta["refs"]["main"]["snapshot-id"].as_i64().or(meta["current-snapshot-id"].as_i64()).filter(|id| *id >= 0) }
-
-/// A commit's requirements, each checked against the metadata its entry points at: one that no longer holds is 409, which an
-/// engine retries on top of the table as it is now. Every kind Iceberg has but `assert-create` (the table is there) and a
-/// ref other than main (an own table has main alone).
-fn requirements(name: &str, meta: &Value, asked: &Value) -> Result<(), Refusal> {
-    for r in asked["requirements"].as_array().into_iter().flatten() {
-        let kind = r["type"].as_str().unwrap_or_default();
-        let holds = match kind {
-            "assert-create" => return Err(conflict(format!("{name} exists"))),
-            "assert-table-uuid" => r["uuid"] == meta["table-uuid"],
-            "assert-ref-snapshot-id" if r["ref"] == "main" => r["snapshot-id"].as_i64() == main_of(meta),
-            "assert-ref-snapshot-id" => return Err(bad(format!("{name}: branch or tag {}: an own table has main alone in 1.0", r["ref"]))),
-            "assert-current-schema-id" => r["current-schema-id"] == meta["current-schema-id"],
-            "assert-last-assigned-field-id" => r["last-assigned-field-id"] == meta["last-column-id"],
-            "assert-last-assigned-partition-id" => r["last-assigned-partition-id"] == meta["last-partition-id"],
-            "assert-default-spec-id" => r["default-spec-id"] == meta["default-spec-id"],
-            "assert-default-sort-order-id" => r["default-sort-order-id"] == meta["default-sort-order-id"],
-            k => return Err(bad(format!("{name}: requirement {k}: not one Pondra checks"))),
-        };
-        if !holds {
-            return Err(conflict(format!("{kind}: {CONFLICT}")));
-        }
-    }
-    Ok(())
-}
-
 /// Is every update one an own table takes, in an order it takes? Each other is refused naming why (400): what does it in
 /// Pondra, or that 1.0 doesn't. Main is set only to the last snapshot the commit adds (no staged snapshot, no rollback); a
 /// schema added is made current; properties Pondra writes stay its own.
@@ -245,7 +201,7 @@ fn taken(name: &str, updates: &[Value]) -> Result<(), Refusal> {
     for u in updates {
         let why = match u["action"].as_str().unwrap_or_default() {
             "set-snapshot-ref" if u["ref-name"] == "main" && u["type"] == "branch" => continue,
-            "set-snapshot-ref" | "remove-snapshot-ref" => format!("branch or tag {}: an own table has main alone in 1.0", u["ref-name"]),
+            "set-snapshot-ref" | "remove-snapshot-ref" => return Err(bad(crate::iceberg::main_alone(name, &u["ref-name"]))),
             "remove-snapshots" => "an expiry of its snapshots: Pondra lets an own table's past go itself, as the lake's retention passes".into(),
             "add-spec" | "set-default-spec" | "remove-partition-specs" => "a change of its partitioning: an own table keeps the PARTITION BY it was made with, in 1.0".into(),
             "add-sort-order" | "set-default-sort-order" => "a change of its sort order: not in 1.0".into(),
@@ -401,25 +357,34 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
             return Err(bad(format!("{name}: snapshot {id}'s summary names {k}, which is Pondra's own")));
         }
         let list = inside(lake, name, &s["manifest-list"], &metadata)?;
-        // (the snapshot before's list, its records by manifest: a manifest kept from it is listed as it lists it)
-        let before: HashMap<String, Value> = match &parent_list {
-            Some(l) => records_at(lake, inside(lake, name, l, &metadata)?).await?.into_iter().filter_map(|m| Some((m["manifest_path"].as_str()?.to_string(), m))).collect(),
-            None => HashMap::new(),
-        };
-        // (the live entries of the snapshot before, read once, and only when an EXISTING entry or a manifest let go of asks)
-        let mut live: Option<HashMap<String, Value>> = None;
+        // (the snapshot before's list, its records by manifest: a manifest kept from it is listed as it lists it. Manifests
+        // and files are keyed by their path in the lake, as `Lake::inside` reads a URI: `file:/…` and `file:///…`, `s3a://`
+        // and `s3://` name one object, L1 S1)
+        let mut before: HashMap<String, Value> = HashMap::new();
+        if let Some(l) = &parent_list {
+            for m in records_at(lake, inside(lake, name, l, &metadata)?).await? {
+                before.insert(inside(lake, name, &m["manifest_path"], &metadata)?, m);
+            }
+        }
+        // (the live entries of the snapshot before, by file, and the manifest each is in: read once a snapshot, when a file
+        // it adds, carries or lets go of asks, its manifests from the lake's cache, `read_iceberg::own_manifest`. A file a
+        // copy-on-write delete took out earlier isn't in it, so adding that one again is taken: an INSERT of rows that were in
+        // the table, which a user who may INSERT may do anyway, where catching it would read every snapshot's manifests on each
+        // commit. Past 1.0, if ever)
+        let mut live: Option<HashMap<String, (Value, String)>> = None;
         let manifests = records_at(lake, list).await?;
-        let (mut kept, mut carried) = (HashSet::new(), HashSet::new());
+        let (mut kept, mut carried, mut listed) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let keeps: HashSet<String> = manifests.iter().filter(|m| m["added_snapshot_id"].as_i64() != Some(id)).filter_map(|m| lake.inside(m["manifest_path"].as_str()?)).collect();
         for m in &manifests {
             let uri = m["manifest_path"].as_str().unwrap_or_default();
             let path = inside(lake, name, &m["manifest_path"], &metadata)?;
-            if !kept.insert(uri.to_string()) {
+            if !kept.insert(path.clone()) {
                 return Err(bad(format!("{name}: snapshot {id} lists {uri} twice")));
             }
             if m["added_snapshot_id"].as_i64() != Some(id) {
                 // (a reader takes a manifest's spec, and an entry's sequence numbers left out, from its list's record: a kept
                 // manifest listed otherwise than main lists it would change what its files are, a delete's reach above all)
-                match before.get(uri) {
+                match before.get(&path) {
                     None => return Err(bad(format!("{name}: snapshot {id} lists {uri}, a manifest neither it nor the snapshot before it adds"))),
                     Some(was) if LISTED.iter().any(|k| m[*k] != was[*k]) => {
                         return Err(bad(format!("{name}: snapshot {id} lists {uri} otherwise than the snapshot before it does (its sequence numbers, spec, counts or partitions)")));
@@ -429,7 +394,7 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
             }
             // (a manifest the snapshot adds: a new one, at its sequence number, in the table's spec, its content and counts
             // its entries')
-            if before.contains_key(uri) {
+            if before.contains_key(&path) {
                 return Err(bad(format!("{name}: snapshot {id} lists {uri} as its own, a manifest the snapshot before it has")));
             }
             if m["sequence_number"].as_i64() != Some(seq) {
@@ -458,7 +423,7 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
             for e in entries {
                 let d = &e["data_file"];
                 let (content, status) = (d["content"].as_i64().unwrap_or(0), e["status"].as_i64().unwrap_or(-1));
-                inside(lake, name, &d["file_path"], folder)?;
+                let file_at = inside(lake, name, &d["file_path"], folder)?;
                 let format = d["file_format"].as_str().unwrap_or_default().to_ascii_uppercase();
                 match (content, format.as_str()) {
                     (0 | 1, "PARQUET") => {}
@@ -466,18 +431,29 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
                     (2, _) => return Err(bad(format!("{name}: {}: an equality-delete file: an own table takes deletes by position (Spark writes those: write.delete.mode = merge-on-read), or its files rewritten (copy-on-write)", d["file_path"]))),
                     (_, f) => return Err(bad(format!("{name}: {}: a {f} file: an own table's are Parquet", d["file_path"]))),
                 }
+                let file = d["file_path"].as_str().unwrap_or_default();
+                // (each file once among what the snapshot lists live: twice, its rows would be read twice)
+                if status != 2 && !listed.insert(file_at.clone()) {
+                    return Err(bad(format!("{name}: snapshot {id} lists {file} twice")));
+                }
+                if live.is_none() && status != 2 {
+                    live = Some(live_entries(lake, &before).await?);
+                }
+                let was = live.as_ref().and_then(|l| l.get(&file_at));
                 match status {
+                    // (a file it adds is a new one: one the table has would be read twice)
+                    1 if was.is_some() => return Err(bad(format!("{name}: snapshot {id} adds {file}, a file the table has already"))),
                     1 if content == 0 => {}
                     0 => {
-                        // (a file of the table's carried into a manifest merged: the one the snapshot before has, as it has it)
-                        let file = d["file_path"].as_str().unwrap_or_default();
-                        if live.is_none() {
-                            live = Some(live_entries(lake, name, &metadata, parent_list.as_ref()).await?);
+                        // (a file of the table's carried into a manifest merged: the one the snapshot before has, as it has it,
+                        // out of a manifest the snapshot doesn't keep, else it is listed twice)
+                        match was {
+                            Some((entry, _)) if *entry != entry_of(&e, m) => None,
+                            Some((_, from)) if keeps.contains(from) => return Err(bad(format!("{name}: snapshot {id} lists {file} as existing in a manifest of its own, and keeps main's manifest that lists it: twice"))),
+                            other => other,
                         }
-                        if live.as_ref().and_then(|l| l.get(file)) != Some(&entry_of(&e, m)) {
-                            return Err(bad(format!("{name}: snapshot {id} lists {file} as existing, which isn't a file of the table's as its main has it")));
-                        }
-                        carried.insert(file.to_string());
+                        .ok_or_else(|| bad(format!("{name}: snapshot {id} lists {file} as existing, which isn't a file of the table's as its main has it")))?;
+                        carried.insert(file_at);
                     }
                     1 | 2 => changes = true, // (a delete file added, or a file taken out)
                     s => return Err(bad(format!("{name}: a manifest entry of status {s}: Iceberg's are 0 (existing), 1 (added) and 2 (deleted)"))),
@@ -492,12 +468,11 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
         }
         // (a manifest of the snapshot before let go of: its live files must be carried in a manifest this one adds, else rows
         // go. A carried file is the snapshot before's own entry, field for field, so its path names it)
-        for gone in before.keys().filter(|m| !kept.contains(*m)) {
-            if changes {
-                break;
+        if !changes && before.keys().any(|m| !kept.contains(m)) {
+            if live.is_none() {
+                live = Some(live_entries(lake, &before).await?);
             }
-            let path = inside(lake, name, &json!(gone), &metadata)?;
-            changes = records_at(lake, path).await?.iter().filter(|e| e["status"].as_i64() != Some(2)).any(|e| !carried.contains(e["data_file"]["file_path"].as_str().unwrap_or_default()));
+            changes = live.as_ref().is_some_and(|l| l.iter().any(|(file, (_, from))| !kept.contains(from) && !carried.contains(file)));
         }
         parent = Some(id);
         parent_list = Some(s["manifest-list"].clone());
@@ -515,7 +490,7 @@ const LISTED: &[&str] = &["manifest_length", "partition_spec_id", "content", "se
 const MINUTE_MS: i64 = 60_000;
 
 /// The most bytes of a manifest list or a manifest read (64 MB): one bigger is refused, so a commit can't fill the node.
-const MANIFEST_MAX: usize = 64 << 20;
+const MANIFEST_MAX: u64 = 64 << 20;
 
 /// `uri` as a path in the lake under `under` (the table's folder, or its `metadata/`), else refused naming which.
 fn inside(lake: &Lake, name: &str, uri: &Value, under: &str) -> Result<String, Refusal> {
@@ -525,38 +500,46 @@ fn inside(lake: &Lake, name: &str, uri: &Value, under: &str) -> Result<String, R
 
 /// The records of the Avro file at `path` (a manifest list, a manifest), MANIFEST_MAX bytes at most.
 async fn records_at(lake: &Lake, path: String) -> Result<Vec<Value>, Refusal> {
-    let bytes = lake.object(&path).await.map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))?;
-    if bytes.len() > MANIFEST_MAX {
-        return Err(bad(format!("{path}: {} bytes, over the {} MB a manifest of an own table's commit may be", bytes.len(), MANIFEST_MAX >> 20)));
+    // (one GET, its size checked before its body is read: one over the cap is refused before a byte of it is, and no other
+    // object put between a HEAD and the read is read in its place, L1 S3)
+    use object_store::ObjectStoreExt as _;
+    let (store, at) = lake.reader(&path).map_err(failed)?;
+    let got = store.get(&at).await.map_err(|e| bad(format!("{path}: {e}")))?;
+    if got.meta.size > MANIFEST_MAX {
+        return Err(bad(format!("{path}: {} bytes, over the {} MB a manifest of an own table's commit may be", got.meta.size, MANIFEST_MAX >> 20)));
     }
+    let bytes = got.bytes().await.map_err(|e| bad(format!("{path}: {e}")))?;
     crate::avro::records(&bytes).map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))
 }
 
-/// The live entries (not deleted) of the manifests in the manifest list `list` (none: a table with no snapshot), by file
-/// path, each as `entry_of` says it.
-async fn live_entries(lake: &Lake, name: &str, metadata: &str, list: Option<&Value>) -> Result<HashMap<String, Value>, Refusal> {
+/// The live entries (not deleted) of the manifests the snapshot before lists (`before`, its list's records by manifest path,
+/// checked in the table's `metadata/` as they were read), by file path in the lake, each as `entry_of` says it, with the
+/// manifest it is in. Read with the lake's own client, from its cache (`read_iceberg::own_manifest`).
+async fn live_entries(lake: &Lake, before: &HashMap<String, Value>) -> Result<HashMap<String, (Value, String)>, Refusal> {
     let mut out = HashMap::new();
-    let Some(list) = list else { return Ok(out) };
-    for m in records_at(lake, inside(lake, name, list, metadata)?).await? {
-        for e in records_at(lake, inside(lake, name, &m["manifest_path"], metadata)?).await? {
+    for (path, m) in before {
+        for e in crate::read_iceberg::own_manifest(lake, path).await.map_err(failed)?.iter() {
+            let file = e["data_file"]["file_path"].as_str().unwrap_or_default();
             if e["status"].as_i64() != Some(2) {
-                out.insert(e["data_file"]["file_path"].as_str().unwrap_or_default().to_string(), entry_of(&e, &m));
+                out.insert(lake.inside(file).unwrap_or_else(|| file.to_string()), (entry_of(e, m), path.clone()));
             }
         }
     }
     Ok(out)
 }
 
-/// What manifest entry `e` (of the manifest `m` lists) says of its file: its content, its sequence numbers (an ADDED entry's
-/// left out are its manifest's), its partition, its rows and its bytes. An EXISTING entry carrying a file into a manifest
-/// merged says it again, field for field.
+/// What manifest entry `e` (of the manifest `m` lists) says of its file: its path as written, its content, its sequence
+/// numbers (an ADDED entry's left out are its manifest's), its partition, its rows and its bytes. An EXISTING entry carrying
+/// a file into a manifest merged says it again, field for field: its path too, spelled as main spells it, since a reader
+/// matches position deletes by the path as written (spelled another way, main's deletes of its rows would no longer apply,
+/// L1 M3).
 fn entry_of(e: &Value, m: &Value) -> Value {
     let d = &e["data_file"];
     let inherited = |k: &str| match (&e[k], e["status"].as_i64()) {
         (Value::Null, Some(1)) => m["sequence_number"].clone(),
         (n, _) => n.clone(),
     };
-    json!([d["content"].as_i64().unwrap_or(0), inherited("sequence_number"), inherited("file_sequence_number"), d["partition"], d["record_count"], d["file_size_in_bytes"]])
+    json!([d["file_path"], d["content"].as_i64().unwrap_or(0), inherited("sequence_number"), inherited("file_sequence_number"), d["partition"], d["record_count"], d["file_size_in_bytes"]])
 }
 
 fn failed(e: anyhow::Error) -> Refusal { refused(500, "ServiceFailureException", crate::codes::said(&e)) }

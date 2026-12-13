@@ -735,17 +735,17 @@ async fn joined_cuts(lake: &Lake, v: &View, now: u64, scope: &crate::rights::Sco
     Ok((c, names))
 }
 
-/// What of table `j` of `c` may meet `rows`, a change to table `i` (J8 piece 2): each column of `j` an equality of the join
-/// holds equal to one of `i` (`Cuts::links`), kept to that column's span in `rows` (`spanned`). A row of `j` outside
-/// meets no changed row: no row the change gives or takes away holds it (an outer join's padded rows only gain from its
-/// absence: `rules_of_change::join_delta`).
-fn meets(c: &Cuts, i: usize, j: usize, rows: &[RecordBatch]) -> Vec<Near> {
+/// What of table `j` of `c` may meet a change to table `i` (J8 piece 2), whose spans are `spans` (`Spans`): each column
+/// of `j` an equality of the join holds equal to one of `i` (`Cuts::links`), kept to that column's span in the change. A
+/// row of `j` outside meets no changed row: no row the change gives or takes away holds it (an outer join's padded rows
+/// only gain from its absence: `rules_of_change::join_delta`).
+fn meets(c: &Cuts, i: usize, j: usize, spans: &Spans) -> Vec<Near> {
     c.links.iter().filter_map(|[a, b]| match (a.0, b.0) {
         (x, y) if x == i && y == j => Some((&a.1, &b.1)),
         (x, y) if x == j && y == i => Some((&b.1, &a.1)),
         _ => None,
     }).filter_map(|(on_i, on_j)| {
-        let (lo, hi) = spanned(rows, on_i)?;
+        let (lo, hi) = spans.get(on_i)?;
         Some(Near { column: on_j.clone(), lo, hi })
     }).collect()
 }
@@ -788,17 +788,22 @@ pub(crate) async fn overlapping(lake: &Lake, t: &str, held: &Held, near: &[Near]
 /// - `at_keys`: each table as the work-out reads it (`work_plan`, `semi_at`): at a span of each column a key cuts it by,
 ///   where every changed table holds a column of that key's class with a span (each step's keys of it are that column's
 ///   values, so the touched keys' range lies within the widest); every other table whole.
-/// `names`, `held` and `moved` (each table's change, empty where it didn't move) are in `c.leaves`' order. Sums saturate.
-async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], moved: &[Vec<RecordBatch>]) -> Result<(u64, u64)> {
-    let changed: Vec<usize> = (0..moved.len()).filter(|&i| moved[i].iter().any(|b| b.num_rows() > 0)).collect();
+/// `names`, `held` and `spans` (each table's change, `Spans`: None where it put no row in or out) are in `c.leaves`'
+/// order. With no change, (0, 0): its steps touch no key. Sums saturate. Each count only grows as a span widens or goes
+/// None (`overlapping`), so spans that hold the change's rows' (`of_records`) count at least what those do.
+async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], spans: &[Option<Spans>]) -> Result<(u64, u64)> {
+    let changed: Vec<(usize, &Spans)> = spans.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))).collect();
+    if changed.is_empty() {
+        return Ok((0, 0));
+    }
     let mut others = 0_u64;
-    for &i in &changed {
+    for &(i, change) in &changed {
         let m = 5_u64.saturating_pow(c.padded[i]);
         if m > 1 {
             others = others.saturating_add((m - 1).saturating_mul(overlapping(lake, &names[i], &held[i], &[]).await?));
         }
         for j in (0..names.len()).filter(|&j| j != i) {
-            others = others.saturating_add(m.saturating_mul(overlapping(lake, &names[j], &held[j], &meets(c, i, j, &moved[i])).await?));
+            others = others.saturating_add(m.saturating_mul(overlapping(lake, &names[j], &held[j], &meets(c, i, j, change)).await?));
         }
     }
     let mut at_keys = 0_u64;
@@ -810,8 +815,8 @@ async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], mo
                 Expr::Column(col) => Some((c.leaves.iter().position(|t| *t == x.leaf)?, col.name.as_str())),
                 _ => None,
             }).collect();
-            let spans = changed.iter().map(|&i| widest(class.iter().filter(|(t, _)| *t == i).map(|(_, col)| spanned(&moved[i], col))));
-            if let Some((lo, hi)) = widest(spans) {
+            let of = changed.iter().map(|&(i, change)| widest(class.iter().filter(|(t, _)| *t == i).map(|(_, col)| change.get(col))));
+            if let Some((lo, hi)) = widest(of) {
                 near.push(Near { column: on.name.clone(), lo, hi });
             }
         }
@@ -1424,7 +1429,8 @@ struct Timings {
     /// whole sets (`weighed`).
     unweighed: u32,
     backoff: u32,
-    /// The last weighing that read: its time and the rows it read (`Change::to_weigh`), so its cost a row (`costly`); and
+    /// The last weighing that read: its time and the rows of its log it read (`by_steps`' second stage), so its cost a row
+    /// (`costly`); and
     /// this run's where it sent the run whole, till `timing` takes it out of that whole run's time (that run's own work is
     /// what a weighing is held to).
     weighing: Option<(Duration, u64)>,
@@ -1441,16 +1447,10 @@ impl Timings {
     }
 
     /// Why this run runs whole without planning its query or weighing its change (`to_run`, before either): one of the runs
-    /// a weighing that ran whole holds off (`skips`), or one whose change alone, `rows` written and taken out, would cost
-    /// more to weigh than it may (`costly`: its records and planning, 5 ms a tick on q5's 40 ms run, aren't spent), which
-    /// holds the next off as a weighing that ran whole does.
-    fn unweighed(&mut self, rows: u64) -> Option<String> {
-        if self.skips() {
-            return Some(format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)"));
-        }
-        let why = self.costly(rows)?;
-        self.weighed(true, None);
-        Some(why)
+    /// a weighing that ran whole holds off (`skips`: its records and planning, 5 ms a tick on q5's 40 ms run, aren't
+    /// spent). A weighing reads no row but its log's (`by_steps`, J8 P9), so `costly` is asked there, of those.
+    fn unweighed(&mut self) -> Option<String> {
+        self.skips().then(|| format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)"))
     }
 
     /// Notes how a weighing ended: whole, the next 1, 2, 4 … up to `AGAIN` runs skip it, each such weighing in a row doubling
@@ -2128,7 +2128,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                     // may: whole, its query not planned nor its change weighed, P8: `Timings::unweighed`)
                     let picked = crate::rules_of_change::pick(&change);
                     let held = match picked.0 {
-                        Pick::Change if !r.joins.is_empty() => timings(lake, view, r, |t| t.unweighed(change.to_weigh())).flatten(),
+                        Pick::Change if !r.joins.is_empty() => timings(lake, view, r, Timings::unweighed).flatten(),
                         _ => None,
                     };
                     match (picked, held) {
@@ -2175,8 +2175,9 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
 /// another engine's commit took rows out of one since (`filed_out`, F1 item 6), one moved as the run read it (40001,
 /// F1 item 5), or the join rule can't take a step (`step_keys`). And where a run from its keys would read more than a
 /// whole run (`rules_of_change::pick`, F5): besides `change` (`sized`'s), a keyed table's change, read whole as it was
-/// and as it is (`moved_rows`), weighed before the change is read; then what its steps read beside it and its work-out
-/// (`joined_reads`, from the change's spans). The change is read once.
+/// and as it is (`moved_rows`); then what its steps read beside it and its work-out (`joined_reads`), from its change's
+/// spans as the records bound them (`of_records`, J8 P9), no row read. The change is read once, by the run from
+/// its keys; a run sent whole reads none of it to weigh it but its log's part, and that only where it is little.
 #[allow(clippy::too_many_arguments)]
 async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, change: Change, scope: &crate::rights::Scope) -> Result<(Work, String)> {
     let every = |w: &str| (Work::Every, format!("{w}: every key worked out again"));
@@ -2200,7 +2201,8 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
         Err(e) => return Ok(every(&format!("its joins can't be cut as it was made ({e:#})"))),
     };
     let counts = held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?;
-    let steps = steps_of(lake, v, d, now).await?;
+    let segments = lake.cat.segments(&seg_key(d + 1), &seg_key(now + 1)).await?;
+    let steps = steps_in(v, &segments);
     let mut keyed = 0_u64;
     for (l, name) in names.iter().enumerate() {
         if counts[l].keyed && steps.order.contains(name) {
@@ -2208,37 +2210,324 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
         }
     }
     let first = Change { others: keyed, cut: true, ..change };
-    // (and the change read to weigh it further only where that read is at most a fifth of a whole run's: lost when the
-    // weighing sends it whole, P8; a pick of whole here holds the next weighings off too, as their planning and records
-    // cost each tick what main's whole tick doesn't)
-    let (pick, why) = match crate::rules_of_change::pick(&first) {
-        (Pick::Change, _) => match timings(lake, view, r, |t| t.costly(first.to_weigh())).flatten() {
-            Some(why) => (Pick::Whole, why),
-            None => crate::rules_of_change::weighable(&first),
-        },
-        whole => whole,
-    };
-    if pick == Pick::Whole {
+    if let (Pick::Whole, why) = crate::rules_of_change::pick(&first) {
         timings(lake, view, r, |t| t.weighed(true, None));
         return Ok((Work::Every, why));
     }
-    let read = Instant::now();
-    let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
-        return Ok(every("a table it reads could not be read as of its last run (it moved meanwhile)"));
+    // (J8 P9: weighed from the change's spans as the records bound them, no row read. Stage 1 says nothing of the log's
+    // rows; a pick from its keys there stands (the rows' spans are within, so their reads are too), and the change is read
+    // once, as the run's own. Stage 2, where stage 1 runs whole and the log holds some of the change: the log's rows spanned
+    // from this node's kept tail, which the whole run reads next, unless reading them costs more than it may (`weighable`,
+    // `Timings::costly`).)
+    let weigh = |spans: Vec<Option<Spans>>| {
+        let (c, names, counts) = (&c, &names, &counts);
+        async move {
+            let (others, at_keys) = joined_reads(lake, c, names, counts, &spans).await?;
+            anyhow::Ok(Change { others: keyed.saturating_add(others), at_keys, ..first })
+        }
     };
-    // (then with it: what its steps read beside each change and its work-out reads, each table's change in `names`' order)
-    let of_leaf: Vec<Vec<RecordBatch>> = names.iter().map(|n| steps.order.iter().position(|t| t == n).map_or_else(Vec::new, |i| moved[i].clone())).collect();
-    let (others, at_keys) = joined_reads(lake, &c, &names, &counts, &of_leaf).await?;
-    let (pick, why) = crate::rules_of_change::pick(&Change { others: keyed.saturating_add(others), at_keys, ..first });
-    timings(lake, view, r, |t| t.weighed(pick == Pick::Whole, Some((read.elapsed(), first.to_weigh()))));
+    let spans = |tail: bool| change_spans(lake, &c, &names, &segments, &steps, d, now, tail);
+    let (first_spans, logged) = spans(false).await?;
+    let (mut pick, mut why) = crate::rules_of_change::pick(&weigh(first_spans).await?);
+    let mut read = None;
+    if pick == Pick::Whole && logged > 0 {
+        let held_off = timings(lake, view, r, |t| t.costly(logged)).flatten().or_else(|| match crate::rules_of_change::weighable(logged, &first) {
+            (Pick::Whole, why) => Some(why),
+            (Pick::Change, _) => None,
+        });
+        match held_off {
+            Some(held) => why = held,
+            None => {
+                let took = Instant::now();
+                (pick, why) = crate::rules_of_change::pick(&weigh(spans(true).await?.0).await?);
+                read = Some((took.elapsed(), logged));
+            }
+        }
+    }
+    timings(lake, view, r, |t| t.weighed(pick == Pick::Whole, read));
     if pick == Pick::Whole {
         return Ok((Work::Every, why));
     }
+    let Some(moved) = or_whole(moved_of(lake, &steps, d, now, scope).await)? else {
+        return Ok(every("a table it reads could not be read as of its last run (it moved meanwhile)"));
+    };
     Ok(match or_whole(stepped(lake, v, d, now, &steps, moved, &c, &names, scope).await)? {
         None => every("a table it reads could not be read as of its last run (it moved meanwhile)"),
         Some(None) => every("a step of its change can't be taken through its joins (a table read on both sides of one)"),
         Some(Some(keys)) => (Work::Keys(keys), why),
     })
+}
+
+/// Each of `c`'s tables' change (`done`, `now`] as its records bound it (`of_records`, its log's part from the kept
+/// tail where `tail`), in `names`' order: None where it takes no step (`steps_in`: no commit of `segments` moved it, and with
+/// no file taken out, `filed_out`, a commit that moved it put rows of it in or out); and
+/// the rows of their logs a second stage spans (`of_records`').
+#[allow(clippy::too_many_arguments)]
+async fn change_spans(lake: &Lake, c: &Cuts, names: &[String], segments: &[(String, Arc<Segment>)], steps: &Steps, done: u64, now: u64, tail: bool) -> Result<(Vec<Option<Spans>>, u64)> {
+    let (mut spans, mut logged) = (vec![], 0_u64);
+    for (l, name) in names.iter().enumerate() {
+        spans.push(match steps.order.contains(name) {
+            true => {
+                let (s, rows) = of_records(lake, name, &asked(c, l), done, now, segments, tail).await?;
+                logged = logged.saturating_add(rows);
+                Some(s)
+            }
+            false => None,
+        });
+    }
+    Ok((spans, logged))
+}
+
+/// Each of `c`'s tables' change as `moved_of` read it (`moved`, in `steps`' order), spanned from its rows (`Spans::of_rows`),
+/// in `names`' order: None where it has no row. What the records' spans are held to (J8 P9).
+#[cfg(test)]
+fn rows_spans(c: &Cuts, names: &[String], steps: &Steps, moved: &[Vec<RecordBatch>]) -> Vec<Option<Spans>> {
+    names.iter().enumerate().map(|(l, n)| {
+        let rows = steps.order.iter().position(|t| t == n).map_or(&[][..], |i| &moved[i][..]);
+        rows.iter().any(|b| b.num_rows() > 0).then(|| Spans::of_rows(rows, &asked(c, l)))
+    }).collect()
+}
+
+/// J8 P9 (tests): what a weighing of view `view`'s change (`done`, `now`] makes of it, as `by_steps` does: its joins'
+/// tables (`joined_cuts`' order); their changes' spans from the records at stage 1 and stage 2 (`change_spans`) and from
+/// the rows (`rows_spans`), and what each weighs (`joined_reads`: others, at_keys); and the change's rows in the log.
+#[cfg(test)]
+pub(crate) struct Weighed {
+    pub(crate) tables: Vec<String>,
+    pub(crate) spans: [Vec<Option<Spans>>; 3],
+    pub(crate) reads: [(u64, u64); 3],
+    pub(crate) logged: u64,
+}
+
+#[cfg(test)]
+pub(crate) async fn weighed_ways(lake: &Lake, view: &str, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Weighed> {
+    let v: View = lake.cat.get(&crate::views::view_key(view)).await?.context("no view")?;
+    let (c, names) = joined_cuts(lake, &v, now, scope).await?;
+    let counts = held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?;
+    let segments = lake.cat.segments(&seg_key(done + 1), &seg_key(now + 1)).await?;
+    let steps = steps_in(&v, &segments);
+    let (first, logged) = change_spans(lake, &c, &names, &segments, &steps, done, now, false).await?;
+    let second = change_spans(lake, &c, &names, &segments, &steps, done, now, true).await?.0; // (before any read keeps a tail)
+    let moved = moved_of(lake, &steps, done, now, scope).await?;
+    let spans = [first, second, rows_spans(&c, &names, &steps, &moved)];
+    let mut reads = [(0, 0); 3];
+    for (read, s) in reads.iter_mut().zip(&spans) {
+        *read = joined_reads(lake, &c, &names, &counts, s).await?;
+    }
+    Ok(Weighed { tables: names, spans, reads, logged })
+}
+
+/// The tables whose change a GROUP BY over joins kept by key takes a step each (`Steps`, F3): those it follows that a
+/// commit of `segments` moved, in `follows`' order, its source first.
+fn steps_in(v: &View, segments: &[(String, Arc<Segment>)]) -> Steps {
+    Steps { order: follows(v).into_iter().filter(|t| segments.iter().any(|(_, s)| moved(s, t))).collect() }
+}
+
+/// The columns of table `i` of `c` whose spans its weighing and its steps take (`meets`, `joined_reads`): those
+/// `Cuts::links` hold equal to another table's, and those a key cuts it by.
+fn asked(c: &Cuts, i: usize) -> Vec<String> {
+    let mut out: Vec<String> = c.links.iter().flatten().filter(|(t, _)| *t == i).map(|(_, col)| col.clone()).collect();
+    out.extend(c.cuts.iter().filter(|x| x.leaf == c.leaves[i]).filter_map(|x| match &x.column {
+        Expr::Column(col) => Some(col.name.clone()),
+        _ => None,
+    }));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A changed table's change as a GROUP BY over joins weighs and steps it (`joined_reads`, `meets`): for each column asked
+/// (its SQL name), the least and greatest of its values, or None where that is no range a scan prunes by (`spanned`'s
+/// rule: a NULL, a float, no order, no row) or can't be told. From the change's rows (`of_rows`), or bounded from the
+/// records (`of_records`, J8 P9): each column's span then holds its rows' span or is None, so a weighing from the records
+/// reads at least what one from the rows does (`overlapping` only grows as a near widens, and is most with none).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Spans(HashMap<String, Option<(ScalarValue, ScalarValue)>>);
+
+impl Spans {
+    /// `columns`' spans in a change's `rows` (`spanned`).
+    fn of_rows(rows: &[RecordBatch], columns: &[String]) -> Spans { Spans(columns.iter().map(|c| (c.clone(), spanned(rows, c))).collect()) }
+
+    /// Column `column`'s span, None where it has none or wasn't asked.
+    pub(crate) fn get(&self, column: &str) -> Option<(ScalarValue, ScalarValue)> { self.0.get(column).cloned().flatten() }
+
+    /// Whether these spans hold `rows`' (the bound, tests): each column's span holds theirs or is None, and is None where
+    /// theirs is.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, rows: &Spans) -> bool {
+        rows.0.keys().all(|c| match (self.get(c), rows.get(c)) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some((lo, hi)), Some((a, b))) => lo <= a && b <= hi,
+        })
+    }
+}
+
+/// Table `t`'s change (done, now] bounded from the records, no data file opened (J8 P9): each asked column's span over the
+/// parts that may hold its rows, or None as the rows' would be or the parts can't tell (one that may hold a NULL in it,
+/// `nulls` None or naming it; one with no range of it; a float, or a type of no order). A read as of `now` reads its files
+/// now with its log to `now` (`past::in_snapshot`), so the parts are: its files and sealed manifests now whose `_version`
+/// range meets (done, now] (an adopted file: its lineage's version; one with no versions kept, any); `{t}$deleted`'s alike
+/// from `done` on, the old versions taken out in the window and those of rows a commit since `now` took out, which that read
+/// brings back from there; and each one's log past its files' mark, which at stage 1 (`tail` false) says nothing, each
+/// column None, no row read, and at stage 2 is this node's kept tail's rows of those commits (`query::kept_tail`, which a
+/// whole run's read takes next), or where it keeps none, those commits' rows as the log holds them (`log_rows`).
+///
+/// A part that may also hold rows from before `done` (a tier round filed them with the change's, a merge rewrote files
+/// together) is at stage 2 spanned from what put the change there instead: the window's segments a tier round filed, as the
+/// log holds them, and the files its commits added, by their bounds. A view run again holds the log from its last run on
+/// (`floor`), so those segments are there. Where no tier round filed any of the window's rows, the files its commits added
+/// hold them all (a merge put one with older files), so stage 1 sets such a part aside too, nothing read.
+///
+/// A keyed table's change is its commits' rows in the window, file commits' too, whose keys `moved_rows` takes: the files its
+/// commits added and, where a tier round filed some of the window, the files whose versions meet it, by their bounds; its log
+/// past its files' mark as an append table's. Its other columns None (`overlapping` reads a keyed table whole whatever its
+/// near; an old row's other values lie outside the change's range). No file of a table is read.
+///
+/// And the log rows that stage 2 spans (by the segments' counts, none read): what `weighable` and `Timings::costly` price.
+async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u64, segments: &[(String, Arc<Segment>)], tail: bool) -> Result<(Spans, u64)> {
+    type Span = Option<(ScalarValue, ScalarValue)>;
+    let meta = lake.cat.meta(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
+    let types = crate::answer::schema(&meta.sql_columns())?;
+    let typed: Vec<(&String, Option<DataType>)> = columns.iter().map(|c| {
+        let ty = types.field_with_name(c).ok().map(|f| f.data_type().clone());
+        (c, ty.filter(|ty| crate::manifest::orderable(ty) && !ty.is_floating()))
+    }).collect();
+    let mut parts: Vec<Vec<Span>> = vec![vec![]; columns.len()];
+    let keyed: Vec<&str> = meta.key.iter().map(|c| meta.name_of(c)).collect();
+    // (each table its rows come from, the last commit whose rows count, and the log's segments after `now` it reads too)
+    let mut tables = vec![(t.to_string(), meta.clone(), now, vec![])];
+    if meta.changed && keyed.is_empty() {
+        if let Some(gone) = lake.cat.meta(&table_key(&crate::sys::deleted(t))).await? {
+            let later = lake.cat.segments(&seg_key(now + 1), "s0").await?; // ("s0" sorts right after every "s/…")
+            tables.push((crate::sys::deleted(t), gone, u64::MAX, later));
+        }
+    }
+    let numbered = |k: &str| k.get(2..).and_then(|n| n.parse::<u64>().ok());
+    let rows_in = |s: &Segment, name: &str| s.parts.get(name).map_or(0, |p| p.iter().map(|x| x.2).sum::<u64>());
+    let mut logged = 0_u64;
+    for (name, m, end, later) in &tables {
+        let one = |part: &dyn crate::bounds::Ranged, nulls: Option<&Vec<String>>, i: usize| -> Span {
+            let (c, ty) = &typed[i];
+            let stored = m.stored(c)?;
+            nulls.filter(|n| !n.iter().any(|x| x == stored))?;
+            part.range(stored, ty.as_ref()?).filter(|(lo, hi)| !lo.is_null() && !hi.is_null())
+        };
+        let push = |parts: &mut Vec<Vec<Span>>, part: &dyn crate::bounds::Ranged, nulls: Option<&Vec<String>>| {
+            for (i, p) in parts.iter_mut().enumerate() {
+                p.push(one(part, nulls, i));
+            }
+        };
+        // (the window's commits, and of them those a tier round has filed, below its files' mark, and those past it)
+        let window = || segments.iter().chain(later).filter(|(k, _)| numbered(k.as_str()).is_some_and(|n| n <= *end));
+        let filed = || window().filter(|(k, _)| numbered(k.as_str()).is_some_and(|n| n <= m.tiered));
+        let logs = || window().filter(|(k, _)| numbered(k.as_str()).is_some_and(|n| n > m.tiered));
+        // (a part may also hold rows from before `done`, filed with the change's: a tier round files the log past an older
+        // mark, a merge rewrites files together. Its bounds then are wider than the change's: at stage 2 its share of the
+        // change is spanned from what put it there, the segments of the window a tier round filed (log rows, read as the
+        // log holds them) and the files its commits added (their bounds), which between them hold every row the window
+        // wrote, L1 12-13 M1. One with no versions kept may be such a part)
+        let across = |part: &dyn crate::bounds::Ranged| part.longs(VERSION).is_none_or(|(lo, _)| lo <= done as i64);
+        // (such a part is set aside at stage 2, and at stage 1 too where no tier round filed any of the window's rows: then
+        // the files its commits added hold them all, a merge having put them there, and bound it with no read, L1 12-13)
+        let filed_count: u64 = filed().map(|(_, s)| rows_in(s, name)).sum();
+        let aside = tail || filed_count == 0;
+        let mut straddled = false;
+        if keyed.is_empty() {
+            for f in &m.files {
+                let (meets, wide) = match &f.lineage {
+                    Some(l) => (l.version > done && l.version <= *end, false),
+                    None => (in_window(f, done, *end), across(f)),
+                };
+                if meets {
+                    straddled |= wide;
+                    if !(wide && aside) {
+                        push(&mut parts, f, f.nulls.as_ref());
+                    }
+                }
+            }
+            if m.sealed.is_some() {
+                for man in crate::query::facts(lake, m, false).await?.manifests.iter().filter(|x| in_window(*x, done, *end)) {
+                    let wide = across(man);
+                    straddled |= wide;
+                    if !(wide && aside) {
+                        push(&mut parts, man, man.nulls.as_ref());
+                    }
+                }
+            }
+        } else if filed_count > 0 {
+            // (a keyed table's commits a tier round has filed: their keys within the files whose versions meet the window,
+            // by those files' bounds, no row of them read, L1 12-13 M2)
+            for f in m.files.iter().filter(|f| f.lineage.as_ref().map_or(in_window(*f, done, *end), |l| l.version > done && l.version <= *end)) {
+                push(&mut parts, f, f.nulls.as_ref());
+            }
+        }
+        // (the files the window's commits added: their bounds, as a keyed table's keys or a part filed across the window's)
+        if straddled || !keyed.is_empty() {
+            for d in window().filter_map(|(_, s)| s.files.get(name.as_str())).flat_map(|f| &f.added) {
+                push(&mut parts, d, d.nulls.as_ref());
+            }
+        }
+        let filed_rows: u64 = if straddled { filed_count } else { 0 };
+        let past: u64 = logs().map(|(_, s)| rows_in(s, name)).sum();
+        logged = logged.saturating_add(past).saturating_add(filed_rows);
+        // (the log's rows: past its files' mark from this node's kept tail, which a whole run's read takes next, or where
+        // it keeps none, as the log holds them; and the ones a tier round filed into a part across the window, as the log
+        // holds them. Nothing read at stage 1)
+        let mut reads: Vec<Vec<RecordBatch>> = vec![];
+        if past > 0 {
+            reads.push(match tail {
+                false => vec![],
+                true => {
+                    let upto = logs().filter_map(|(k, _)| numbered(k.as_str())).max().unwrap_or(now).max(now);
+                    match crate::query::kept_tail(lake, m, name, done.max(m.tiered), upto)? {
+                        Some(rows) => rows,
+                        None => log_rows(lake, name, logs()).await?,
+                    }
+                }
+            });
+        }
+        if filed_rows > 0 && tail {
+            // (at stage 1 the part across the window, pushed above, bounds them)
+            reads.push(log_rows(lake, name, filed()).await?);
+        }
+        for rows in reads {
+            let rows: Vec<RecordBatch> = rows.into_iter().filter(|b| b.num_rows() > 0).collect();
+            for (i, p) in parts.iter_mut().enumerate() {
+                let (c, ty) = &typed[i];
+                let span = match (rows.is_empty(), m.stored(c), ty) {
+                    (false, Some(column), Some(ty)) => spanned(&rows, column).and_then(|(lo, hi)| Some((lo.cast_to(ty).ok()?, hi.cast_to(ty).ok()?))),
+                    _ => None,
+                };
+                p.push(span);
+            }
+        }
+    }
+    let spans = Spans(columns.iter().zip(parts).enumerate().map(|(i, (c, p))| {
+        let key = keyed.is_empty() || keyed.contains(&c.as_str());
+        (c.clone(), (key && !p.is_empty() && typed[i].1.is_some()).then(|| widest(p)).flatten())
+    }).collect());
+    Ok((spans, logged))
+}
+
+/// Table `name`'s rows in `segments`' parts as the log holds them, to span them where this node keeps no tail of them, or
+/// where a tier round filed them across the window (`of_records`): decoded (`Lake::segment_rows`, which keeps those past the
+/// table's files' mark, the ones a whole run reads next), in their stored names, never conformed into a tail, which a whole
+/// run it may send them to builds once itself.
+async fn log_rows<'a>(lake: &Lake, name: &str, segments: impl Iterator<Item = &'a (String, Arc<Segment>)>) -> Result<Vec<RecordBatch>> {
+    use futures::{StreamExt, TryStreamExt};
+    let reads: Vec<_> = segments.filter_map(|(k, s)| Some((k.get(2..)?.parse::<u64>().ok()?, s))).map(|(n, s)| lake.segment_rows(n, s, name)).collect();
+    let rows: Vec<Rows> = futures::stream::iter(reads).buffered(16).try_collect().await?;
+    Ok(rows.iter().flat_map(|r| r.iter().filter(|b| b.num_rows() > 0).cloned()).collect())
+}
+
+/// Whether a part (a file, a sealed manifest) may hold rows commits (`done`, `end`] wrote: its `_version` range meets that.
+/// One with no versions kept may hold any.
+fn in_window(part: &dyn crate::bounds::Ranged, done: u64, end: u64) -> bool {
+    match part.longs(VERSION) {
+        Some((lo, hi)) => hi > done as i64 && lo <= i64::try_from(end).unwrap_or(i64::MAX),
+        None => true,
+    }
 }
 
 /// `read`'s answer, or None where a table it read could not be read as of a run's last one (40001, `past::in_snapshot`: a
@@ -2785,19 +3074,12 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
 /// (`moved_rows`, one `MemTable`, F3 item 6). Its keys are its lowest GROUP BY's (`Keyed::low_by`) over the rows of the
 /// join under it (`Keyed::low`) that its change gives or takes away (`step_keys`). None where the join rule can't take
 /// a step: the run works every key out. A table that can't be read so refuses (40001, `or_whole`). Read in `scope`, the
-/// run's: `steps_of`, `moved_of`, then `stepped` (`by_steps` calls the three, between its picks; the tests call this).
+/// run's: `steps_in`, `moved_of`, then `stepped` (`by_steps` calls the three, between its picks; the tests call this).
 pub(crate) async fn touched_joined(lake: &Lake, v: &View, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
     let (c, names) = joined_cuts(lake, v, now, scope).await?;
-    let steps = steps_of(lake, v, done, now).await?;
+    let steps = steps_in(v, &lake.cat.segments(&seg_key(done + 1), &seg_key(now + 1)).await?);
     let moved = moved_of(lake, &steps, done, now, scope).await?;
     stepped(lake, v, done, now, &steps, moved, &c, &names, scope).await
-}
-
-/// The tables whose change (done, now] a GROUP BY over joins kept by key takes a step each (`Steps`, F3): those it follows
-/// that a commit moved, in `follows`' order, its source first.
-async fn steps_of(lake: &Lake, v: &View, done: u64, now: u64) -> Result<Steps> {
-    let segments = lake.cat.segments(&seg_key(done + 1), &seg_key(now + 1)).await?;
-    Ok(Steps { order: follows(v).into_iter().filter(|t| segments.iter().any(|(_, s)| moved(s, t))).collect() })
 }
 
 /// Each of `steps`' tables' change (done, now], in their order: its rows gone, then those added (`moved_rows`, in its SQL
@@ -2838,8 +3120,9 @@ async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, move
         // (each table beside the change read at the rows that may meet it (`meets`, `bounded`): its scans skip the other
         // files. Never the change's own table as it was or as it is: `join_delta` reads those whole for padded rows)
         let at = names.iter().position(|n| n == t);
-        let beside: Vec<Vec<Near>> = read.iter().map(|(o, ..)| match (at, names.iter().position(|n| n == *o)) {
-            (Some(a), Some(b)) if a != b => meets(c, a, b, &rows),
+        let spans = at.map(|a| Spans::of_rows(&rows, &asked(c, a)));
+        let beside: Vec<Vec<Near>> = read.iter().map(|(o, ..)| match (at.zip(spans.as_ref()), names.iter().position(|n| n == *o)) {
+            (Some((a, spans)), Some(b)) if a != b => meets(c, a, b, spans),
             _ => vec![],
         }).collect();
         let changed: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![rows])?);
@@ -4764,7 +5047,7 @@ mod tests {
         let ms = Duration::from_millis;
         let mut t = Timings::default();
         assert_eq!(t.costly(1_000_000), None, "no weighing noted: read");
-        assert_eq!(t.unweighed(1_000_000), None, "nor held off");
+        assert_eq!(t.unweighed(), None, "nor held off");
         t.ran(&Work::Every, ms(36));
         t.weighed(true, Some((ms(99), 340_000)));
         t.ran(&Work::Every, ms(135));
@@ -4772,9 +5055,8 @@ mod tests {
         let why = t.costly(340_000).expect("99 ms against a fifth of 36");
         let held = format!("its last weighing ran whole: run whole without weighing it (weighed again within {AGAIN} runs)");
         let mut early = t;
-        assert_eq!(early.unweighed(0).as_deref(), Some(held.as_str()), "the run after a weighing that ran whole is held off");
-        assert_eq!(early.unweighed(340_000), Some(why.clone()), "to_run's check before planning gives costly's words");
-        assert_eq!((early.unweighed(0).as_deref(), early.unweighed(0).as_deref(), early.unweighed(0)), (Some(held.as_str()), Some(held.as_str()), None), "and holds the next two off, as a second weighing in a row that ran whole does");
+        assert_eq!(early.unweighed().as_deref(), Some(held.as_str()), "the run after a weighing that ran whole is held off");
+        assert_eq!(early.unweighed(), None, "and that one alone: the next weighs from its records, `costly` asked of its log's rows");
         assert!(why.contains("read 340000 rows in 99 ms: this one's 340000 would take about 99 ms, more than a fifth of its last whole run's 36 ms"), "{why}");
         assert_eq!(t.costly(20_000), None, "20,000 rows: about 6 ms, within 7");
         t.weighed(false, Some((ms(5), 20_000)));

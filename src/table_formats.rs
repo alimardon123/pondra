@@ -81,6 +81,10 @@ pub struct TableFormat {
     /// A new table it keeps (`CREATE TABLE … USING x`, I9c): its first metadata's lake-relative path and bytes, of the entry
     /// alone (the same entry, the same file). None: this build makes none (Delta's come in 1.1).
     pub first: Option<fn(&Lake, &str, &TableMeta) -> Result<(String, Vec<u8>)>>,
+    /// A Pondra table it takes on (`ALTER TABLE t SET USING x`, I12a, `ddl::give_out`): its first metadata's lake-relative path and bytes, of
+    /// the files and deletes the entry names, its one snapshot numbered and timed by `made` (the log's version at the give-out, and its time;
+    /// the objects it names written). None: this build gives it none (Delta's come in 1.1).
+    pub given: Option<for<'a> fn(&'a Lake, &'a str, &'a TableMeta, (u64, u64)) -> BoxFuture<'a, Result<(String, Vec<u8>)>>>,
     /// A table it keeps kept up (I9g, `tier::own_upkeep`, hourly): its snapshots past what `Keep` keeps let go, as its next metadata
     /// file, and what only they named. None: it keeps none of the lake's tables (Delta's come in 1.1).
     pub upkeep: Option<for<'a> fn(&'a Lake, &'a str, &'a TableMeta, Keep) -> BoxFuture<'a, Result<Upkept>>>,
@@ -345,6 +349,29 @@ pub fn current<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, scop
     })
 }
 
+/// Where an own table's pointer may point: at a metadata file in its folder's `metadata/`, never beside it or out of it. Its
+/// folder (`data/{folder}/`), if so. Every read and every move of an own table's pointer is checked here.
+pub fn own_folder(name: &str, meta: &TableMeta, pointer: &str) -> Result<String> {
+    let folder = format!("data/{}/", meta.folder(name));
+    match pointer.starts_with(&format!("{folder}metadata/")) && pointer.ends_with(".metadata.json") && !crate::lake_files::leaves(pointer) {
+        true => Ok(folder),
+        false => Err(TableMeta::kept_elsewhere(name, meta.kept_by().unwrap_or("iceberg"), &format!("its metadata {pointer} isn't a metadata file in its folder"))),
+    }
+}
+
+/// An own table's pointer (lake-relative), the metadata file its entry names first, and its folder: checked (`own_folder`).
+pub fn own_pointer<'a>(name: &str, meta: &'a TableMeta) -> Result<(&'a str, String)> {
+    let pointer = meta.ext.as_ref().and_then(|s| s.urls.first()).ok_or_else(|| TableMeta::kept_elsewhere(name, meta.kept_by().unwrap_or("iceberg"), "it names no metadata"))?;
+    Ok((pointer, own_folder(name, meta, pointer)?))
+}
+
+/// The metadata at an own table's pointer (lake-relative, `own_pointer`'s or one the leader answered), and the file's URL.
+pub async fn own_metadata(lake: &Lake, name: &str, pointer: &str) -> Result<(String, serde_json::Value)> {
+    use anyhow::Context;
+    let bytes = lake.object(pointer).await.with_context(|| format!("{name}: reading its metadata {pointer}"))?;
+    Ok((lake.full(pointer), serde_json::from_slice(&bytes)?))
+}
+
 /// An own table's record `meta` as its metadata file `pointer` lists it: its files (full URLs, read through the format's own
 /// resolve in the table's folder: `ext::in_kept_folder`), its columns matched by name, and the entry's `urls` naming
 /// `pointer`. Cached by the file (`Current`); a read of a record made again since re-uses the cached files.
@@ -362,10 +389,7 @@ fn read_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, poi
         if format != "iceberg" {
             return Err(TableMeta::kept_elsewhere(name, format, "reads of it come in a later piece"));
         }
-        let folder = format!("data/{}/", meta.folder(name));
-        if !(pointer.starts_with(&format!("{folder}metadata/")) && pointer.ends_with(".metadata.json") && !crate::lake_files::leaves(pointer)) {
-            return Err(TableMeta::kept_elsewhere(name, format, &format!("its metadata {pointer} isn't a metadata file in its folder")));
-        }
+        let folder = own_folder(name, meta, pointer)?;
         let Some(fmt) = named(format) else {
             return Err(crate::codes::coded("0A000", format!("this build reads no {format} table")));
         };
@@ -470,9 +494,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, upkeep: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, upkeep: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, upkeep: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);
