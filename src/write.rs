@@ -2757,6 +2757,26 @@ async fn own_target(app: &crate::app::App, stmt: &Stmt) -> Result<Option<OwnWrit
     Ok(Some(OwnWrite { table, format, names: names.cloned(), query: query.cloned() }))
 }
 
+/// What an own table's write isn't taken with yet (I9d), in `TableMeta::kept_elsewhere`'s words: a guest's through the inbox,
+/// RETURNING, a grant that filters the rows the writer may insert (`inserts`), or delete or read (a TRUNCATE). Asked outside a
+/// transaction (`run_listed`) and in one (`txn::own_kept`, I9t).
+pub(crate) fn own_refused(app: &crate::app::App, table: &str, inserts: bool, by: &crate::auth::Principal) -> Option<&'static str> {
+    use crate::rights::Privilege;
+    let filtered = match inserts {
+        true => by.scope.rows(&Privilege::Insert, table).is_some(),
+        false => [Privilege::Delete, Privilege::Select].iter().any(|p| by.scope.rows(p, table).is_some()),
+    };
+    if app.members.by_inbox() {
+        Some("a write to it needs the lake's leader, which is alive but doesn't answer from here")
+    } else if crate::returning::asked() {
+        Some("RETURNING isn't taken on it yet")
+    } else if filtered {
+        Some("a grant that filters the rows this user may write isn't checked on it yet")
+    } else {
+        None
+    }
+}
+
 /// Is there a table for SQL's INSERT into `table` to write? A file, another engine's table
 /// attached, and a name this lake can't resolve answer yes: their own paths take them (or refuse
 /// them by name).
@@ -3018,24 +3038,10 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     // An own table's INSERT or TRUNCATE (I9d): its next snapshot, written from here, its pointer moved by the leader
     // (`table_formats::Writer::own`). What it doesn't take yet is refused in `TableMeta::kept_elsewhere`'s words.
     if let Some(o) = own_target(app, &stmt).await? {
-        use crate::rights::Privilege;
-        let filtered = match o.query.is_some() {
-            true => by.scope.rows(&Privilege::Insert, &o.table).is_some(),
-            false => [Privilege::Delete, Privilege::Select].iter().any(|p| by.scope.rows(p, &o.table).is_some()),
-        };
-        let refused = if inbox {
-            Some("a write to it needs the lake's leader, which is alive but doesn't answer from here")
-        } else if crate::returning::asked() {
-            Some("RETURNING isn't taken on it yet")
-        } else if filtered {
-            Some("a grant that filters the rows this user may write isn't checked on it yet")
-        } else {
-            None
-        };
-        if let Some(what) = refused {
+        if let Some(what) = own_refused(app, &o.table, o.query.is_some(), by) {
             return Err(TableMeta::kept_elsewhere(&o.table, &o.format, what));
         }
-        return (crate::table_formats::writer()?.own)(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope).await;
+        return (crate::table_formats::writer()?.own)(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope, None).await;
     }
     let stmt = match stmt {
         Stmt::InsertInto(t, names, query) => match crate::ext::outside_target(&app.lake, &t).await? {
