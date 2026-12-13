@@ -4342,9 +4342,7 @@ dependencies = [
  "datafusion-spark",
  "flate2",
  "futures",
- "getrandom 0.3.4",
  "glob",
- "hmac",
  "http",
  "http-body",
  "http-body-util",
@@ -4363,6 +4361,7 @@ dependencies = [
  "percent-encoding",
  "pgwire",
  "pondra-base",
+ "pondra-platform",
  "pondra-tokio-web",
  "postgres-types",
  "prost",
@@ -4373,15 +4372,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha1",
- "sha2 0.11.0",
  "slatedb",
  "slatedb-common",
  "snap",
  "strsim",
- "subtle",
  "sysinfo",
- "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tokio-rustls",
@@ -4450,6 +4445,39 @@ name = "pondra-launcher"
 version = "0.34.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "pondra-platform"
+version = "0.34.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "getrandom 0.3.4",
+ "hmac",
+ "http",
+ "libc",
+ "object_store 0.14.2",
+ "pondra-base",
+ "pondra-tokio-web",
+ "reqwest",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.0",
+ "subtle",
+ "sysinfo",
+ "tikv-jemalloc-sys",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "url",
+ "uuid",
 ]
 
 [[package]]

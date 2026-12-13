@@ -43,34 +43,32 @@ Only the standard library; it reads the source, not a build.
 import argparse, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "..", "src")
-BASE_SRC = os.path.join(HERE, "..", "base", "src")  # (the base floor's crate: its files are the floor's, named as before)
-# The files of base/src (its lib.rs only declares modules): a file's name is its rel, as in src/, and shown() says where it is.
-BASE_NAMES = {f for f in os.listdir(BASE_SRC) if f.endswith(".rs") and f != "lib.rs"}
+sys.path.insert(0, HERE)
+from layers import SOURCES, SHOWN, CRATE_FOLDER, SRC, BASE_SRC  # (the crates' folders, once: layers.py)
 
 
 def walk_src():
-    """os.walk over src/ and then base/src/, as one tree of files: (dir, dirs, files)."""
-    for top in (SRC, BASE_SRC):
+    """os.walk over src/ and then the other crates' folders, as one tree of files: (dir, dirs, files)."""
+    for top in SOURCES:
         for base, dirs, files in os.walk(top):
             # (built_tests.rs is the base floor's tests that read the whole build: `#[cfg(test)] mod built_tests` in lib.rs)
-            yield base, dirs, [f for f in files if not (top == BASE_SRC and f == "lib.rs") and not (top == SRC and f == "built_tests.rs")]
+            yield base, dirs, [f for f in files if not (top != SRC and f == "lib.rs") and not (top == SRC and f == "built_tests.rs")]
 
 
 def rel_of(path):
-    """A file's name under its root (src/ or base/src/), with / for the separator."""
-    root = BASE_SRC if os.path.abspath(path).startswith(os.path.abspath(BASE_SRC) + os.sep) else SRC
+    """A file's name under its folder (src/, base/src/ or platform/src/), with / for the separator."""
+    root = next(s for s in SOURCES if os.path.abspath(path).startswith(os.path.abspath(s) + os.sep))
     return os.path.relpath(path, root).replace(os.sep, "/")
 
 
 def path_of(rel):
-    """Where a rel's file is: base/src's for a base file, src/'s otherwise."""
-    return os.path.join(BASE_SRC if rel in BASE_NAMES else SRC, rel)
+    """Where a rel's file is: its crate's folder for a crate's file, src/'s otherwise."""
+    return os.path.join(CRATE_FOLDER.get(rel, SRC), rel)
 
 
 def shown(rel):
     """A file's path from the checkout, for a message."""
-    return ("base/src/" if rel in BASE_NAMES else "src/") + rel
+    return SHOWN[CRATE_FOLDER.get(rel, SRC)] + rel
 
 # What outlives a node, by `file:NAME`, each with its reason. One by one, never a pattern (a name
 # twice in one file is one entry for both).
@@ -174,6 +172,7 @@ PROCESS = {
     "terms.rs:RUNG": "what this process heard of claimers on other machines, keyed by the store, the term and its lock: the same for any node here (the CLI's `alive` reads it too); answers older than `RUNG_AGAIN` are let go as one is written",
     "panics.rs:RUNNING": "the requests running in this process: its one memory watch stops the one that grew the process's memory, whatever its node (`oom.rs`), and a long one sends the ones after it to the process's queries' runtime",
     "vend.rs:MADE": "each bucket's URL signer, made from the process's environment's credentials (as `from_env` reads them): the same for any lake here",
+    "iceberg_sign.rs:MADE": "each bucket's credentials and endpoint for an engine's signed requests, made from the process's environment (as `from_env` reads them, as vend.rs's signers are): the same for any lake here",
     "memory_lake.rs:PROCESS": "the spill disk is the machine's: every lake in memory in this process counts its bytes on disk in one count (a lake that goes gives its bytes back in its drop)",
     "jemalloc.rs:POINTERS": "a thread's own allocation counters (jemalloc's), found once a thread: they belong to the thread, not to a node",
     "oom.rs:NET": "the process's allocator's thread counter (`machine::Allocator`), looked up once: the allocator is the process's, chosen once",
@@ -191,8 +190,8 @@ PROCESS = {
     "spill.rs:SHUFFLES": "the process's shuffle folder, every node's under it, on the spill disk's room list once",
     "store.rs:START": "the clock the spill disk's last look is measured from: the disk is the machine's",
     "store.rs:LOOKED": "when the spill disk was last looked at: the disk is the machine's, so one look serves every lake",
-    "extension.rs:PARTS": "extensions' parts loaded in this process, by their file's SHA-256: a part holds no lake's state and its file never changes under its hash, so one serves every node",
-    "extension.rs:TURNS": "the extension calls running in this process, against one a core: the cores are the machine's, so every node in a process shares one count (each call gives its turn back as it ends)",
+    "ext_host.rs:PARTS": "extensions' parts loaded in this process, by their file's SHA-256: a part holds no lake's state and its file never changes under its hash, so one serves every node",
+    "ext_host.rs:TURNS": "the extension calls running in this process, against one a core: the cores are the machine's, so every node in a process shares one count (each call gives its turn back as it ends)",
     "wasm.rs:ENGINE": "Wasmtime's engine, the process's compiler: compiled code is shared by every node in a process, and holds no node's state",
     "http.rs:RUNTIME": "the runtime extensions' requests wait on (`http@1`): two threads that only wait on the network, for every node's calls in a process; a request carries its node's grants and limits with it, so the runtime holds no node's state",
     "store.rs:DISKS": "the window sorts' spill disks (`window_sorts`, invariant 423), one for each merge fan-in (PONDRA_SPILL_FAN_IN, else of the node's memory for queries: 4 to 64, so at most 61), made once: the disk is the machine's, as ledger.rs's ROOM says, and holds no node's state",

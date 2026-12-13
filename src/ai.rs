@@ -50,6 +50,7 @@ pub static AI: crate::registry::BuiltIn = crate::registry::BuiltIn {
 static REQUESTS: crate::node_metrics::Metric = crate::node_metrics::Metric {
     name: "ai_requests_total",
     kind: crate::node_metrics::Kind::Counter,
+    most: 3, // (answered, failed, retried)
     help: "requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again",
     read: |_| [("answered", &CALLS), ("failed", &FAILED), ("retried", &RETRIED)].into_iter().map(|(r, c)| (vec![("result", r.to_string())], c.load(Relaxed) as f64)).collect(),
     process: true, // (the process\'s: every lake it serves)
