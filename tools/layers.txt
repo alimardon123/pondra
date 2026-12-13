@@ -110,6 +110,7 @@ branch engine
 backup engine
 memory engine  # (a lake in memory moving out: ALTER DATABASE … SET LOCATION's copy and settle; the host only stops and starts the node)
 casts engine
+column_sql engine
 change engine
 chosen engine
 change_feed engine

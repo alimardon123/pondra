@@ -10,10 +10,9 @@
 //! A type whose storage isn't its text (INET's bytes, `inet`; FILE's struct of a path, a version and a content type, `file`)
 //! says how its values are read from text and shown as text (`parse`, `show`), and each door asks it: a write fits text to
 //! it (`parsed`), a text answer shows it (`show_of`; a JSON answer shows a struct as its object), and SQL casts to it and
-//! from it and compares a string with it (`sql`).
+//! from it and compares a string with it (the engine's `column_sql`).
 pub mod file;
 pub mod inet;
-pub mod sql;
 
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -76,10 +75,11 @@ impl ColumnTypes {
     pub fn add(&mut self, t: &'static ColumnType) { self.0.push(t) }
 }
 
+/// Every column type the registry has.
+pub fn all() -> impl Iterator<Item = &'static ColumnType> { crate::registry::get().find::<ColumnTypes>().into_iter().flat_map(|s| s.0.iter().copied()) }
+
 /// The column type `name` names (a column record's `held`, a mark), if one does.
-pub fn named(name: &str) -> Option<&'static ColumnType> {
-    crate::registry::get().find::<ColumnTypes>()?.0.iter().copied().find(|t| t.name == name)
-}
+pub fn named(name: &str) -> Option<&'static ColumnType> { all().find(|t| t.name == name) }
 
 /// The column type a field is marked with (`mark`), if any.
 pub fn of(field: &Field) -> Option<&'static ColumnType> { field.metadata().get(MARK).and_then(|n| named(n)) }

@@ -888,7 +888,7 @@ pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Valu
 /// Whether each placeholder of `sql` (`$1`, `$name`) stands where its value bound typed answers as it does bound into the
 /// text: an operand of a comparison, a BETWEEN, an IN list or a LIKE with no ESCAPE (the front reads that one's pattern,
 /// `friendly::like_escape`), in parentheses or not. Never one in a select list (text binding names its column as written,
-/// `named_as_written`, and the planner types its comparisons: `column_types::sql::Compared`), a GROUP BY or an ORDER BY
+/// `named_as_written`, and the planner types its comparisons: `column_sql::Compared`), a GROUP BY or an ORDER BY
 /// (matched to the select list as written). False with none, or for a text that doesn't parse.
 pub fn binds_typed(sql: &str) -> bool {
     let Ok(stmts) = crate::parsed::pondra(sql) else { return false };

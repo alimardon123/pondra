@@ -54,6 +54,8 @@ use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
 use pondra_catalog::column_types;
+// How SQL reaches a column type whose storage isn't its text: the engine's planners over the catalog's `column_types`.
+mod column_sql;
 use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
 pub use pondra_catalog::sketch;
