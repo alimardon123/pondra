@@ -15208,7 +15208,7 @@ mod tests {
 
     /// An engine's commits to an own table through the REST door (I9 piece 10): an append is its next snapshot, which SELECT
     /// and a server-planned scan read; a merge-on-read delete by position is read by Pondra's SELECT (count and sum); a commit
-    /// on a main that moved is 409, and the same commit again once it is in is answered as the table is; an update it doesn't
+    /// on a main that moved is 409, and the same commit again once it is in is answered as the table is (its mark gone too); an update it doesn't
     /// take, a requirement that doesn't hold, a file outside its folder, an equality delete and a deletion vector are refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_commits_to_an_own_table_are_verified_and_taken() {
@@ -15228,6 +15228,16 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "63");
             let again = door_commit(&app, &node, "ice", &append).await.unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!(again["metadata"]["current-snapshot-id"], first, "the same commit again, once it is in: the table as it is");
+            // (its mark kept for the retry window alone: once it is gone, the commit sent again is still answered from the metadata,
+            // its snapshot there on the same manifest list, and is in once; L1 N12)
+            let uuid = own_metadata(&app, "ice").await.1["table-uuid"].as_str().unwrap().to_string();
+            let mark = crate::store::producer_key(&format!("job:rest:{uuid}:{first}"));
+            assert!(app.lake.cat.get::<u64>(&mark).await.unwrap().is_some(), "its mark");
+            assert_eq!(crate::store::kept_ms(&format!("job:rest:{uuid}:{first}"), 0), crate::store::retry_ms());
+            app.lake.cat.commit(vec![], &[mark]).await.unwrap();
+            let again = door_commit(&app, &node, "ice", &append).await.unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(again["metadata"]["current-snapshot-id"], first, "no mark: answered from the metadata");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "5", "in once");
             // (two commits on one main: the second is 409, which an engine retries on top of the first)
             let (e2, r2, b2) = engine_parquet(&app, "ice", "e2.parquet", vec![("a", 1, longs(vec![100])), ("b", 2, texts_of(vec!["s"]))]).await;
             let (e3, r3, b3) = engine_parquet(&app, "ice", "e3.parquet", vec![("a", 1, longs(vec![1000])), ("b", 2, texts_of(vec!["t"]))]).await;
@@ -15341,6 +15351,10 @@ mod tests {
             assert_eq!(record.live().filter(|(_, n, _)| *n == "d").count(), 1, "once a job");
             let (_, m) = own_metadata(&app, "ice").await;
             assert_eq!(crate::read_iceberg::schema_of(&m).unwrap().1.iter().map(|(n, ..)| n.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+            // (its name mapping names d by its field id, as an engine's add-column does: L1 N10)
+            let d_id = crate::read_iceberg::schema_of(&m).unwrap().1.iter().find(|(n, ..)| n == "d").unwrap().1;
+            let mapping: Vec<serde_json::Value> = serde_json::from_str(m["properties"]["schema.name-mapping.default"].as_str().unwrap()).unwrap();
+            assert!(mapping.iter().any(|e| e["names"] == json!(["d"]) && e["field-id"] == d_id), "{mapping:?}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice WHERE d IS NULL").await.unwrap(), "2");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
@@ -15583,6 +15597,57 @@ mod tests {
             ahead["updates"][0]["snapshot"]["timestamp-ms"] = json!(crate::log::now_ms() + 600_000);
             let (status, said) = door_commit(&app, &node, "ice", &ahead).await.expect_err("ten minutes ahead");
             assert!(status == 400 && said.contains("a minute off"), "{status}: {said}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An engine's statistics of an own table's snapshot (Trino commits them after its INSERT, L1 N11): set-statistics takes a file in the
+    /// table's metadata/ for a snapshot it has, replacing that snapshot's; remove-statistics takes it out; a file elsewhere, or a
+    /// snapshot it doesn't have, is refused by name. The upkeep keeps a kept snapshot's file named and lets one go with its snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engines_statistics_of_an_own_table_are_taken_and_go_with_their_snapshot() {
+        use serde_json::json;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
+            let file = |n: &str| format!("{folder}/metadata/{n}.stats");
+            let stats_of = |id: &serde_json::Value, path: &str| json!({"snapshot-id": id, "statistics-path": app.lake.full(path), "file-size-in-bytes": 15, "file-footer-size-in-bytes": 8, "blob-metadata": []});
+            let set = |st: serde_json::Value| json!({"requirements": [], "updates": [{"action": "set-statistics", "snapshot-id": st["snapshot-id"], "statistics": st}]});
+            let stats = |m: &serde_json::Value| m["statistics"].as_array().cloned().unwrap_or_default();
+            let first = own_metadata(&app, "ice").await.1["current-snapshot-id"].clone();
+            app.lake.put(&file("first"), b"PFA1 statistics".to_vec()).await.unwrap();
+            door_commit(&app, &node, "ice", &set(stats_of(&first, &file("first")))).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let m = own_metadata(&app, "ice").await.1;
+            assert_eq!(stats(&m).iter().map(|s| s["statistics-path"].clone()).collect::<Vec<_>>(), [json!(app.lake.full(&file("first")))]);
+            door_commit(&app, &node, "ice", &set(stats_of(&first, &file("first")))).await.unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(stats(&own_metadata(&app, "ice").await.1).len(), 1, "one a snapshot: set again, replaced");
+            for (st, words) in [(stats_of(&first, &format!("{folder}/first.stats")), "isn't in the table's metadata/"),
+                                (stats_of(&first, &format!("{folder}/metadata/../../other/metadata/x.stats")), "isn't in the table's metadata/"),
+                                (stats_of(&json!(42), &file("x")), "not a snapshot the table has")] {
+                let (status, said) = door_commit(&app, &node, "ice", &set(st)).await.expect_err(words);
+                assert!(status == 400 && said.contains(words), "{words}: {status} {said}");
+            }
+            door_commit(&app, &node, "ice", &json!({"requirements": [], "updates": [{"action": "remove-statistics", "snapshot-id": first}]})).await.unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(stats(&own_metadata(&app, "ice").await.1).is_empty(), "taken out");
+            door_commit(&app, &node, "ice", &set(stats_of(&first, &file("first")))).await.unwrap_or_else(|e| panic!("{e:?}"));
+            run_sql(&app, &node, "INSERT INTO ice VALUES (2, 'y')").await.unwrap();
+            let second = own_metadata(&app, "ice").await.1["current-snapshot-id"].clone();
+            app.lake.put(&file("second"), b"PFA1 statistics".to_vec()).await.unwrap();
+            door_commit(&app, &node, "ice", &set(stats_of(&second, &file("second")))).await.unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(stats(&own_metadata(&app, "ice").await.1).len(), 2, "a snapshot's statistics each");
+            // (the upkeep: the first snapshot goes, and its statistics with it; the second's stay named)
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+            let keep = crate::table_formats::Keep { snapshots_from: crate::log::now_ms() + UPKEEP_LATER, metadata_from: 0, named: true };
+            let up = (crate::table_formats::named("iceberg").unwrap().upkeep.unwrap())(&app.lake, "ice", &meta, keep).await.unwrap();
+            assert!(up.gone.contains(&file("first")) && !up.named.contains(&file("first")), "{up:?}");
+            assert!(up.named.contains(&file("second")) && !up.gone.contains(&file("second")), "{up:?}");
+            let next: serde_json::Value = serde_json::from_slice(&app.lake.object(up.to.as_deref().unwrap()).await.unwrap()).unwrap();
+            assert_eq!(stats(&next).iter().map(|s| s["snapshot-id"].clone()).collect::<Vec<_>>(), [second]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

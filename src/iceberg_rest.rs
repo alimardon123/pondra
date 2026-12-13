@@ -985,26 +985,27 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
 async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
-    let (mut ready, mut kinds, mut done, mut adds) = (vec![], std::collections::BTreeSet::new(), 0, false);
+    let (mut ready, mut done, mut adds) = (vec![], 0, false);
+    // (each table's kind decided once, its entry kept from here on: one dropped and made again `USING iceberg` between two
+    // looks would slip a mixed transaction through as two commits, L1 N6)
+    let mut tables = vec![];
     for change in asked["table-changes"].as_array().into_iter().flatten() {
         let ns: Vec<&str> = change["identifier"]["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
         let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
-        kinds.insert(crate::iceberg_own::own(&lake, &crate::text::join(&schema, change["identifier"]["name"].as_str().unwrap_or_default())).await.is_some());
+        let table = change["identifier"]["name"].as_str().unwrap_or_default();
+        let name = crate::text::join(&schema, table);
+        let own = crate::iceberg_own::own(&lake, &name).await;
+        tables.push((change, ns, lake, table, name, own));
     }
-    if kinds.len() > 1 {
+    if tables.iter().any(|t| t.5.is_some()) && tables.iter().any(|t| t.5.is_none()) {
         return Err(bad("a transaction over tables this lake keeps in Iceberg and Pondra's own: commit each kind alone, in 1.0".into()));
     }
-    for change in asked["table-changes"].as_array().into_iter().flatten() {
-        let id = &change["identifier"];
-        let ns: Vec<&str> = id["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
-        let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
+    for (change, ns, lake, table, name, own) in tables {
         if at.as_ref().is_some_and(|l| !std::sync::Arc::ptr_eq(l, &lake)) {
             return Err(bad("a transaction over tables of two databases: each database commits its own".into()));
         }
-        let table = id["name"].as_str().unwrap_or_default();
-        let name = crate::text::join(&schema, table);
         crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
-        if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
+        if let Some(meta) = own {
             match crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
                 crate::iceberg_own::Prepared::Ready(r) => {
                     adds |= change["updates"].as_array().is_some_and(|us| us.iter().any(|u| u["action"] == "add-snapshot"));
