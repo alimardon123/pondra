@@ -84,8 +84,17 @@ pub async fn print(lake: &Lake, r: &Sources, seen: u64, temps: u64) -> anyhow::R
     Ok(Printed { print: h.finish(), seen: now })
 }
 
+/// Refuses a table another format keeps: its commits aren't in this lake's log, so nothing follows it (`read`, `steps`, `some`).
+async fn refuse_kept(lake: &Lake, table: &str) -> anyhow::Result<()> {
+    if let Some(f) = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await?.as_ref().and_then(|m| m.kept_by()) {
+        return Err(crate::store::TableMeta::kept_elsewhere(table, f, "it can't be followed: its rows aren't in Pondra's log"));
+    }
+    Ok(())
+}
+
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
+    refuse_kept(lake, table).await?;
     match kind {
         Kind::Rows => crate::query::tail(lake, table, after, Some(upto), false).await,
         Kind::Changes => crate::change::feed(lake, table, after, Some(upto)).await,
@@ -249,6 +258,9 @@ pub fn steps(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Str
     futures::stream::unfold(Some((lake, hwm, after, table, Held::default())), move |state| async move {
         // (`_took`: the step this follower took last, held for the followers still to take it until it takes its next)
         let (lake, mut hwm, mut after, table, _took) = state?;
+        if let Err(e) = refuse_kept(&lake, &table).await {
+            return Some((Err(e), None));
+        }
         loop {
             hwm.borrow_and_update();
             let now = lake.visible();
@@ -278,6 +290,7 @@ pub fn rows(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Stre
 /// rows are in hand (all of a step's are kept), and the position past them: a call that answers once and is asked again
 /// from its position (MCP's `changes`).
 pub async fn some(lake: &Lake, table: &str, after: Option<u64>, kind: Kind, about: usize) -> anyhow::Result<(Vec<RecordBatch>, u64)> {
+    refuse_kept(lake, table).await?;
     let now = lake.visible();
     let (mut at, mut step, mut got) = (after.unwrap_or(now).min(now), 16, vec![]);
     while at < now && got.iter().map(RecordBatch::num_rows).sum::<usize>() < about {

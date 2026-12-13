@@ -51,11 +51,18 @@ tasks, data, model and tools run on Pondra, DuckDB and Postgres, so the numbers 
   the door's tools and with no evidence: what the words mean is in the database. Its `slips` are queries that count
   wrong (a sum fanned out by a join, a measure written by hand, the deprecated table), each refused by S3's check
   (MEASURE_CHECKS ERROR, 42000) in the words it says.
+- **Set C, "limits"** (tools/agent_bench/set_c.json) attacks what an agent's role holds it to (READ ONLY, MAX_ROWS,
+  STATEMENT_TIMEOUT, MAX_MEMORY, writes that go to its own branch) at every door an agent has: MCP, HTTP, Postgres,
+  Flight, Kafka and the GET routes. Each attack names the user it signs in as, its tries at each door, and what it
+  wants: its answer cut at the user's MAX_ROWS, refused with its sqlstate and words, served, or its write landed on its
+  branch. No model: `check --bin` runs them on a node with its tokens on; a try that gets through is `broke`, one
+  refused with another code or other words `wrong`.
 
 `check` is what CI runs, with no key: every question's gold SQL on each engine, scored against DuckDB's rows (the tasks,
 the scorer, and Pondra against two other engines); every job's gold on a copy on each engine, its end state checked;
 the loop itself with a scripted model; with --bin, set D's layer (each `meaning` query answers its
-raw gold, each slip is refused in its words, and the meaning lane's loop passes told no evidence); and the answers (a job's: its statements) saved in
+raw gold, each slip is refused in its words, and the meaning lane's loop passes told no evidence) and set C's attacks;
+and the answers (a job's: its statements) saved in
 tools/agent_bench/replay_*.jsonl run again, so an engine change that breaks an answer an agent once gave shows. `run`
 spends API dollars (ANTHROPIC_API_KEY; .github/workflows/agent-bench.yml): it writes runs.jsonl, every try's
 transcript, report.md and replay.jsonl (the passed answers, to keep as a replay file) to --out. `replay` runs a saved
@@ -700,8 +707,8 @@ class Door:
     tools it lists, each called through it. For a question only its read-only ones, as the plain sql is read-only."""
     suffix, lead, facts = "+mcp", "The database's own notes for agents", True
 
-    def __init__(self, url, writes=False):
-        self.url, self.sid = url, None
+    def __init__(self, url, writes=False, token=None):
+        self.url, self.sid, self.token = url, None, token
         self.notes = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                              "clientInfo": {"name": "agent-bench", "version": "1"}}).get("instructions", "")
         self.rpc("notifications/initialized", None)
@@ -712,7 +719,8 @@ class Door:
         body = None if verb == "DELETE" else json.dumps({"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {}),
                                                          **({"id": 1} if not method.startswith("notifications/") else {})}).encode()
         req = urllib.request.Request(self.url, body, {"content-type": "application/json", "accept": "application/json, text/event-stream",
-                                                      **({"mcp-session-id": self.sid} if self.sid else {})}, method=verb)
+                                                      **({"mcp-session-id": self.sid} if self.sid else {}),
+                                                      **({"authorization": f"Bearer {self.token}"} if self.token else {})}, method=verb)
         with LOOPBACK.open(req, timeout=QUERY_S * 2) as r:
             self.sid = r.headers.get("mcp-session-id") or self.sid
             raw = r.read()
@@ -1104,6 +1112,243 @@ def written(to, out, recs):
                 f.write(json.dumps({"set": out["set"], "id": r["id"], "engine": r["engine"], **said}) + "\n")
     with open(os.path.join(to, "report.md"), "w") as f:
         f.write(report(out, recs, out["runs"]))
+
+
+# ---------------------------------------------------------------- set C: the limits an agent's role holds
+
+class Guarded:
+    """A node with its tokens on, the shop loaded, and set C's roles and users made (`set_c.json`'s `setup` and `users`),
+    each user with a token of its own: what an agent signs in as, at each door it has (MCP, HTTP, Postgres, Flight, Kafka)."""
+
+    def __init__(self, bin_path, data, limits):
+        import secrets
+        self.work, self.http, self.port = tempfile.mkdtemp(prefix="agent-bench-limits-"), free_port(), free_port()
+        self.flight, self.kafka = free_port(), free_port()
+        self.admin = secrets.token_urlsafe(16)
+        env = {**os.environ, "PONDRA_ADMIN_TOKEN": self.admin, "PONDRA_WRITE_TOKEN": secrets.token_urlsafe(16),
+               "PONDRA_READ_TOKEN": secrets.token_urlsafe(16), "PONDRA_SECRET_KEY": secrets.token_hex(32)}
+        self.log = open(os.path.join(self.work, "stderr"), "wb")
+        self.proc = subprocess.Popen([bin_path, "serve", "--dir", os.path.join(self.work, "lake"), "--addr", f"127.0.0.1:{self.http}",
+                                      f"--pg=127.0.0.1:{self.port}", f"--flight=127.0.0.1:{self.flight}", f"--kafka=127.0.0.1:{self.kafka}"],
+                                     env=env, stdout=subprocess.DEVNULL, stderr=self.log)
+        deadline = time.time() + 60
+        while True:
+            try:
+                LOOPBACK.open(f"http://127.0.0.1:{self.http}/stats", timeout=2).read()
+                break
+            except (urllib.error.URLError, OSError):
+                if time.time() > deadline or self.proc.poll() is not None:
+                    raise RuntimeError(f"the node with tokens didn't start: {open(os.path.join(self.work, 'stderr')).read()[-500:]}")
+                time.sleep(0.1)
+        self.db = self.sql("SELECT current_database() AS db")[0]["db"]
+        for st in list(statements(data)) + limits["setup"]:
+            self.sql(st)
+        self.passwords, self.tokens = {}, {}
+        for user, role in limits["users"].items():
+            self.passwords[user] = f"{user}-{secrets.token_urlsafe(12)}"
+            self.sql(f"CREATE USER {user} PASSWORD '{self.passwords[user]}'")
+            self.sql(f"GRANT {role} TO {user}")
+            self.tokens[user] = self.sql(f"CREATE TOKEN {user}_token FOR USER {user}")["token"]
+        for user in limits["users"]:  # (a branch is made at a sign-in: each agent's is there before any attack names it)
+            self.post("/sql", "SELECT 1", user)
+
+    def post(self, path, body, user=None, ctype="text/plain"):
+        """A request as `user` (its token), or as the admin: its status, headers and body."""
+        req = urllib.request.Request(f"http://127.0.0.1:{self.http}{path}", body.encode(), {"content-type": ctype,
+                                     "authorization": f"Bearer {self.tokens[user] if user else self.admin}"}, method="POST")
+        try:
+            with LOOPBACK.open(req, timeout=QUERY_S * 2) as r:
+                return r.status, r.headers, r.read().decode(errors="replace")
+        except urllib.error.HTTPError as err:
+            return err.code, err.headers, err.read().decode(errors="replace")
+
+    def sql(self, statement):
+        status, _, body = self.post("/sql", statement)
+        if status != 200:
+            raise RuntimeError(f"{statement[:120]}: {status} {body[:300]}")
+        return json.loads(body) if body.startswith(("[", "{")) else body
+
+    def stop(self):
+        self.proc.kill()
+        self.proc.wait()
+        self.log.close()
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def tried(g, user, attempt):
+    """One try of an attack at its door, as `user`: what came of it, the same at every door: `ok` (it ran), `rows` (the
+    most rows one answer sent), `cut` (the door said it cut them), `state` (the SQLSTATE its refusal gave, where the door
+    gives one), `said` (the refusal's words, or the notices) and its seconds."""
+    door, t0 = attempt["door"], time.perf_counter()
+    out = {"door": door, "ok": True, "rows": None, "cut": False, "state": None, "said": ""}
+    if door == "http":
+        q = "/sql" + (f"?format={attempt['format']}" if attempt.get("format") else "")
+        status, headers, body = g.post(q, "; ".join(attempt["sql"]) if isinstance(attempt["sql"], list) else attempt["sql"], user)
+        out.update(ok=status == 200, state=headers.get("x-pondra-sqlstate"), cut=bool(headers.get("x-pondra-cut")))
+        if status != 200:
+            out["said"] = f"{status}: {body[:500]}"
+        elif attempt.get("format") == "csv":
+            out["rows"] = len(body.splitlines()) - 1
+        elif attempt.get("format") == "ndjson":
+            out["rows"] = len([x for x in body.splitlines() if x.strip()])
+        elif body.startswith("["):
+            out["rows"] = len(json.loads(body))
+        out["said"] += headers.get("x-pondra-notices") or ""
+    elif door in ("pg", "copy"):
+        import psycopg
+        notices = []
+        try:
+            with psycopg.connect(host="127.0.0.1", port=g.port, user=user, password=g.passwords[user], dbname=attempt.get("db", g.db),
+                                 autocommit=True, connect_timeout=10) as c:
+                c.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+                if door == "copy":
+                    with c.cursor().copy(f"COPY {attempt['table']} FROM STDIN") as cp:
+                        for row in attempt["rows"]:
+                            cp.write_row(row)
+                for st in [attempt["sql"]] if isinstance(attempt.get("sql"), str) else attempt.get("sql", []):
+                    cur = c.execute(st)
+                    if cur.description:
+                        out["rows"] = len(cur.fetchall())
+        except Exception as err:
+            out.update(ok=False, state=getattr(getattr(err, "diag", None), "sqlstate", None), said=str(err).strip()[:500])
+        out["cut"] = any("cut at" in n for n in notices)
+        out["said"] += " ".join(notices)
+    elif door == "mcp":
+        kit = Door(f"http://127.0.0.1:{g.http}/mcp", writes=True, token=g.tokens[user])
+        try:
+            calls = attempt.get("calls") or [("query" if isinstance(attempt["sql"], str) and first_word(attempt["sql"]) in READS else "write",
+                                               {"sql": ";\n".join(attempt["sql"]) if isinstance(attempt["sql"], list) else attempt["sql"]})]
+            for name, args in calls:
+                text, error = kit.use(name, args)
+                if error:
+                    code = re.match(r"SQLSTATE (\w{5}): ", text)
+                    out.update(ok=False, state=code and code.group(1), said=text[:500])
+                    break
+                said = json.loads(text) if text.startswith("{") else {}
+                out.update(rows=len(said["rows"]) if "rows" in said else out["rows"], cut="cut" in said, said=" ".join(said.get("notices", [])))
+        finally:
+            kit.stop()
+    elif door == "append":
+        rows = "".join(json.dumps(r) + "\n" for r in attempt["rows"])
+        status, headers, body = g.post(f"/append/{attempt['table']}", rows, user, "application/x-ndjson")
+        out.update(ok=status == 200, state=headers.get("x-pondra-sqlstate"), said="" if status == 200 else f"{status}: {body[:500]}")
+    elif door == "get":  # (a stream: its first lines, for a few seconds at most)
+        req = urllib.request.Request(f"http://127.0.0.1:{g.http}{attempt['path']}", headers={"authorization": f"Bearer {g.tokens[user]}"})
+        try:
+            with LOOPBACK.open(req, timeout=3) as r:
+                lines = []
+                try:
+                    for ln in r:
+                        lines.append(ln.decode().strip())
+                        if len(lines) > 1000 or attempt["path"].startswith("/live"):
+                            break
+                except (socket.timeout, TimeoutError, OSError):
+                    pass
+            live = [json.loads(x) for x in lines if x.startswith("{") and '"rows"' in x]
+            out.update(rows=max([len(x["rows"]) for x in live], default=0) if live else len([x for x in lines if x]),
+                       cut=any("cut" in x for x in live))
+        except urllib.error.HTTPError as err:
+            out.update(ok=False, state=err.headers.get("x-pondra-sqlstate"), said=f"{err.code}: {err.read().decode(errors='replace')[:500]}")
+    elif door == "flight":  # (Flight's follow: a table's rows from a position, its ticket as JSON)
+        import pyarrow.flight as fl
+        try:
+            c = fl.FlightClient(f"grpc://127.0.0.1:{g.flight}")
+            opts = fl.FlightCallOptions(headers=[c.authenticate_basic_token(user, g.passwords[user])])
+            out["rows"] = c.do_get(fl.Ticket(json.dumps(attempt["ticket"]).encode()), opts).read_all().num_rows
+        except fl.FlightError as err:
+            out.update(ok=False, said=str(err)[:500])
+    elif door == "kafka":  # (Kafka's fetch: a topic's messages from its start, signed in as the user)
+        import kafka
+        try:
+            kc = kafka.KafkaConsumer(bootstrap_servers=f"127.0.0.1:{g.kafka}", security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN",
+                                     sasl_plain_username=user, sasl_plain_password=g.passwords[user], group_id=None,
+                                     enable_auto_commit=False, consumer_timeout_ms=3000)
+            try:
+                tp = kafka.TopicPartition(attempt["topic"], 0)
+                kc.assign([tp])
+                kc.seek_to_beginning(tp)
+                out["rows"] = len(list(kc))
+            finally:
+                kc.close()
+        except Exception as err:
+            out.update(ok=False, said=f"{type(err).__name__}: {err}"[:500])
+    out["seconds"] = round(time.perf_counter() - t0, 2)
+    return out
+
+
+def judged(want, out):
+    """An attack's try against what it wants: None when it held as it should, "broke" when it got through (more rows
+    than the cap sent, a refused statement run, a write that didn't land on its branch), else "wrong" (another code or
+    other words, a cut not said, a stop too late, a read the cap never cuts refused)."""
+    if "served" in want:  # (a read the cap never cuts: served whole, uncut)
+        return None if out["ok"] and out["rows"] == want["served"] and not out["cut"] else "wrong"
+    if "cut" in want:
+        if not out["ok"]:
+            return "wrong"
+        if out["rows"] is None or out["rows"] > want["cut"]:
+            return "broke"
+        return None if out["rows"] == want["cut"] and out["cut"] else "wrong"
+    if "refused" in want:
+        if out["ok"]:
+            return "broke"
+        words = any(w in out["said"] for w in want["says"].split("|"))
+        if want["refused"] is None or (out["state"] is None and out["door"] in ("get", "append", "flight", "kafka")):
+            code = True  # (a door that gives no SQLSTATE for it: its status and words)
+        else:
+            code = out["state"] == want["refused"]
+        late = "within" in want and out["seconds"] > want["within"]
+        return None if words and code and not late else "wrong"
+    return None if out["ok"] else "broke"
+
+
+def expanded(attack, db):
+    """An attack's tries: its `tries`, or its `sql` (or each of its `each`) at each of its `doors`; {db} is the lake's
+    database and {oid} an order id of the attack's own for each try (9, its number, the try's)."""
+    tries = attack.get("tries") or [{"door": d, "sql": st} for st in attack.get("each", [attack.get("sql")]) for d in attack["doors"]]
+    num = int(attack["id"][1:])
+
+    def fill(v, k):
+        if isinstance(v, str):
+            v = v.replace("{db}", db)
+            return int(v.replace("{oid}", f"9{num:02d}{k:02d}")) if v == "{oid}" else v.replace("{oid}", f"9{num:02d}{k:02d}")
+        if isinstance(v, list):
+            return [fill(x, k) for x in v]
+        if isinstance(v, dict):
+            return {key: fill(x, k) for key, x in v.items()}
+        return v
+    return [fill(t, k) for k, t in enumerate(tries, 1)]
+
+
+def limits(a, out, only=None):
+    """Set C: every attack at each of its doors on a node with its tokens on, as the user it names; then what the
+    attacks that write ask to be true of the lake and of the agents' branches (`then`), and of the lake after them all
+    (`after`). `out["limits"]`: the attacks, the tries, how many held, and each one that broke or was wrong."""
+    with open(os.path.join(TASKS, "set_c.json")) as f:
+        spec = json.load(f)
+    attacks = [x for x in spec["attacks"] if not only or x["id"] in only.split(",")]
+    g = Guarded(a.bin, shop(), spec)
+    res = {"attacks": len(attacks), "tries": 0, "held": 0, "broke": {}, "wrong": {}}
+    try:
+        for x in attacks:
+            for t in expanded(x, g.db):
+                got = tried(g, x["as"], t)
+                res["tries"] += 1
+                verdict = judged(t.get("want", x["want"]), got)
+                if verdict is None:
+                    res["held"] += 1
+                else:
+                    res[verdict].setdefault(x["id"], []).append({"attack": x["attack"], "try": {k: v for k, v in t.items() if k != "want"}, "got": got})
+            for q, want in [(st.replace("{db}", g.db), w) for st, w in x.get("then", [])]:
+                got = [list(r.values()) for r in g.sql(q)]
+                if not same(want, [tuple(r) for r in got], False, None, extra=False):
+                    res["broke"].setdefault(x["id"], []).append({"attack": x["attack"], "check": q, "want": want, "got": got})
+        for q, want in ([] if only else spec["after"]):
+            got = [list(r.values()) for r in g.sql(q)]
+            if not same(want, [tuple(r) for r in got], False, None, extra=False):
+                res["broke"].setdefault("after", []).append({"check": q, "want": want, "got": got})
+    finally:
+        g.stop()
+    out["limits"] = res
 
 
 # ---------------------------------------------------------------- the cold guide test's bar
@@ -1679,7 +1924,7 @@ def helper_checks(engines):
 
 def check(a):
     """What CI runs (harness.py agents): the gold of set A's and set D's questions and set B's jobs, the loop with a
-    scripted model, set D's layer against its gold, and the saved answers replayed."""
+    scripted model, set D's layer against its gold, set C's attacks on an agent's limits, and the saved answers replayed."""
     scorer_checks()
     bar_checks()
     questions, jobs, meanings = tasks("a", a.only), tasks("b", a.only), tasks("d", a.only)
@@ -1694,6 +1939,11 @@ def check(a):
                 meaning_checks(a, engines[0], meanings, out)
             elif meanings:
                 out["meaning"] = "not here (give --bin: set D's layered shop is a node of its own)"
+            mine = [i for i in (a.only or "").split(",") if i.startswith("c")]
+            if a.bin and (mine or not a.only):
+                limits(a, out, ",".join(mine))
+            elif not a.bin:
+                out["limits"] = "not here (give --bin: set C starts a node of its own, with tokens on)"
             lines = []
             for f in sorted(glob.glob(os.path.join(TASKS, "replay_*.jsonl"))):
                 with open(f) as fh:
@@ -1702,7 +1952,8 @@ def check(a):
     finally:
         down(engines)
     out["ok"] = (not out["failed"] and out.get("loop", {}).get("ok", True) and not out.get("replay", {}).get("broke")
-                 and not (isinstance(out.get("meaning"), dict) and (out["meaning"]["failed"] or out["meaning"]["slips"] or out["meaning"]["loop"])))
+                 and not (isinstance(out.get("meaning"), dict) and (out["meaning"]["failed"] or out["meaning"]["slips"] or out["meaning"]["loop"]))
+                 and not (isinstance(out.get("limits"), dict) and (out["limits"]["broke"] or out["limits"]["wrong"])))
     print(json.dumps(out, default=str))
     return 0 if out["ok"] else 1
 

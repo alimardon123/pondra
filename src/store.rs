@@ -953,7 +953,9 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
-    /// Not the lake's: files outside it a query reads as a table (`ext.rs`), never in the catalog.
+    /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
+    /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
+    /// has no files and no log rows of its own (`kept_by`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<crate::table_record::Spec>,
     /// Another engine's table (`scan.rs`): what matches its files' columns to its own.
@@ -1059,6 +1061,17 @@ pub struct TableMeta {
 
 
 impl TableMeta {
+    /// The table format that keeps this table's versions, for an entry read from the catalog (I9): `iceberg` for a table made
+    /// `USING iceberg`, whose files and versions only its format's metadata lists. None: Pondra's own. What reads a table's
+    /// files or follows its log asks this first, and refuses or goes to the format's entry (`table_formats`).
+    pub fn kept_by(&self) -> Option<&str> { self.ext.as_ref().map(|s| s.format.as_str()) }
+
+    /// Why a table `kept_by` another format isn't read, written or followed as Pondra's own: `what` says what isn't done.
+    /// One place for the words (0A000), every refusal of such a table.
+    pub fn kept_elsewhere(table: &str, format: &str, what: &str) -> anyhow::Error {
+        crate::codes::coded("0A000", format!("{table}'s versions are kept by {format} (CREATE TABLE … USING {format}): {what}"))
+    }
+
     /// Does a definition (`spec`, as `write::create_spec` writes it) declare the checks this table has: the ones that fail a write by
     /// their conditions (a check given no name is named as Postgres names it, which tables made before named `{table}_check`),
     /// the ones that keep or leave out a row by condition and what they do.
@@ -1520,6 +1533,10 @@ impl TableMeta {
     /// The rules of this entry, made once per parse and kept beside it: `Catalog::parsed` hands out one `Arc` per
     /// entry's bytes, so a write takes them with no lookup. An owned or changed entry calls `to_rules` instead.
     pub fn rules(self: &Arc<Self>) -> Result<Arc<crate::table_record::Table>> {
+        // (a write's rules: a table another format keeps takes no row through Pondra's log, so none is checked here)
+        if let Some(f) = self.kept_by() {
+            return Err(Self::kept_elsewhere("this table", f, "its rows aren't written through Pondra's log"));
+        }
         self.rules.get_or_try_init(|| self.to_rules())
     }
 
@@ -3262,6 +3279,14 @@ impl Lake {
             }
         }
         format!("{}/{path}", self.url)
+    }
+
+    /// A URI (`file:`, `s3a:`, or as `full` names it) as a path in this lake. None when it is outside the lake, or has a `.`,
+    /// `..` or empty part, or leaves its folder when escaped (`lake_files::leaves`: `%2e` and a backslash are collapsed by the url crate).
+    pub fn inside(&self, uri: &str) -> Option<String> {
+        let plain = |u: &str| u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")).unwrap_or(u).replacen("s3a://", "s3://", 1);
+        let rest = plain(uri).strip_prefix(&format!("{}/", plain(&self.url).trim_end_matches('/')))?.to_string();
+        (!rest.split('/').any(|p| p == ".." || p == "." || p.is_empty()) && !crate::lake_files::leaves(&rest)).then_some(rest)
     }
 
     /// A branch's base (ADR-047), so the paths it lists there resolve: DataFusion reads its files
@@ -5479,6 +5504,21 @@ impl Drop for Sending {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A lake's `inside` takes what is in the lake, and refuses what leaves its folder, escaped or not (`%2E%2E`, `..\`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inside_refuses_what_leaves_the_lake() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-inside-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let root = dir.display().to_string();
+        assert_eq!(lake.inside(&format!("{root}/data/ice/metadata/v1.metadata.json")).as_deref(), Some("data/ice/metadata/v1.metadata.json"));
+        assert_eq!(lake.inside(&format!("file://{root}/data/ice/metadata/v1.metadata.json")).as_deref(), Some("data/ice/metadata/v1.metadata.json"));
+        assert_eq!(lake.inside(&format!("{root}/data/ice/%2E%2E/o/x")), None, "an escaped `..` leaves the folder");
+        assert_eq!(lake.inside(&format!("{root}/data/ice/..\\o\\x")), None, "a backslash `..` leaves it too");
+        assert_eq!(lake.inside(&format!("{root}/data/./ice")), None);
+        assert_eq!(lake.inside("/elsewhere/data/ice/x"), None, "outside the lake");
+        Ok(())
+    }
 
     /// A node opens one SSD tier per folder (`disk_tier`): a second call for a url gets the first's, another url gets another,
     /// and once both are gone a call opens a new one. No cache folder on this machine: the test says nothing (returns early).
