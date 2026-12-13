@@ -12920,7 +12920,6 @@ mod tests {
             run_sql(&app, &node, &format!("CREATE TABLE n {cols}")).await.unwrap();
             run_sql(&app, &node, &format!("CREATE TABLE ice {cols} USING iceberg")).await.unwrap();
             for (sql, code) in [
-                ("INSERT INTO {t} (id) VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')", "22P02"),
                 ("INSERT INTO {t} (id) VALUES ('not-a-uuid')", "22P02"),
                 ("INSERT INTO {t} (j) VALUES ('{')", "22P02"),
                 ("INSERT INTO {t} (v) VALUES ('abcde')", "22001"),
@@ -12935,12 +12934,13 @@ mod tests {
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
             for t in ["n", "ice"] {
-                run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{{\"b\":1,\"a\":2}}', 'ab   ', 'a')")).await.unwrap();
+                run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', '{{\"b\":1,\"a\":2}}', 'ab   ', 'a')")).await.unwrap();
             }
-            let text = |t: &str| format!("SELECT j, v || '|' FROM {t}");
+            // (an upper-case uuid is taken and kept in lower case, as Postgres keeps it)
+            let text = |t: &str| format!("SELECT id::text, j, v || '|' FROM {t}");
             let ice = run_sql(&app, &node, &text("ice")).await.unwrap();
             assert_eq!(ice, run_sql(&app, &node, &text("n")).await.unwrap());
-            assert_eq!(ice, "{\"a\": 2, \"b\": 1} ab |");
+            assert!(ice.starts_with("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11") && ice.contains("{\"a\": 2, \"b\": 1}") && ice.ends_with("ab |"), "{ice}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
             // (a column whose storage is text, INET: its values are cast as the lake table's are, `typed::check` skips it)
             run_sql(&app, &node, "CREATE TABLE ni (ip INET)").await.unwrap();
