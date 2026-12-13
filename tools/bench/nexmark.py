@@ -560,7 +560,7 @@ def pondra(n, names, port=8290, nodes=None, peaks=False):
     """One Pondra node on a temporary lake, or, with `nodes` (`--pondra-nodes`: a running cluster's HTTP addresses), that cluster:
     DDL and the reads to its leader, the appends dealt round-robin over all its nodes, each node its own producer per stream
     (`nexmark-{s}-{run}-{i}`, `run` a random tag) and seq counter, so exactly-once seqs never collide (a follower takes an append and sends its flush to
-    the leader, which sequences it per producer: src/server.rs `append`, src/log.rs). `peaks`: each view's runs' peak too
+    the leader, which sequences it per producer: src/server.rs `append`, catalog/src/log.rs). `peaks`: each view's runs' peak too
     (`run_peaks`), after the clock."""
     import harness
     arrow = {"content-type": "application/vnd.apache.arrow.stream"}

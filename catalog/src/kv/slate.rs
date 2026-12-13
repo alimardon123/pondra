@@ -49,7 +49,7 @@ fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: D
 const WAL: &str = "catalog/wal";
 
 /// Did anyone write to the catalog after WAL file `mark`: a commit, or a writer's open? One listing, from the file after.
-pub(crate) fn written_after(store: Store, mark: u64) -> BoxFuture<'static, Result<bool, Error>> {
+pub fn written_after(store: Store, mark: u64) -> BoxFuture<'static, Result<bool, Error>> {
     Box::pin(async move {
         use futures::StreamExt;
         let after = object_store::path::Path::from(format!("{WAL}/{mark:020}.sst"));

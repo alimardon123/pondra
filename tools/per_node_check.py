@@ -56,7 +56,7 @@ def walk_src():
 
 
 def rel_of(path):
-    """A file's name under its folder (src/, base/src/ or platform/src/), with / for the separator."""
+    """A file's name under its folder (src/, base/src/, platform/src/ or catalog/src/), with / for the separator."""
     root = next(s for s in SOURCES if os.path.abspath(path).startswith(os.path.abspath(s) + os.sep))
     return os.path.relpath(path, root).replace(os.sep, "/")
 

@@ -285,13 +285,13 @@ impl AnalyzerRule for Looked {
 }
 
 /// The look of `column_types`' rule (`sql::Casts`): its two parts, which live there, as its skip does (`touches_step`).
-impl Looks for crate::column_types::sql::Casts {
+impl Looks for crate::column_sql::Casts {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        crate::column_types::sql::typed_in_schema(step)
+        crate::column_sql::typed_in_schema(step)
     }
 
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
-        crate::column_types::sql::typed_cast(e)
+        crate::column_sql::typed_cast(e)
     }
 }
 
@@ -325,7 +325,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::casts::TextCasts(readers)), // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
         Arc::new(crate::window_exclude::Excluded), // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)
         Arc::new(crate::similar_to::SimilarTo), // (before type coercion, which types regexp_like's text and pattern as any text)
-        Arc::new(crate::column_types::sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
+        Arc::new(crate::column_sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
