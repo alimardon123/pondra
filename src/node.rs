@@ -12670,6 +12670,14 @@ mod tests {
             let p2 = own_metadata(&app, "ice2").await.0;
             crate::ext::scope(true, run_sql(&app, &node, &format!("INSERT INTO ice SELECT a, b FROM iceberg_scan('{}')", app.lake.full(&p2)))).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "6");
+            // (rows from files outside the lake, the node's owner's: planned outside the table's folder, written inside it; L3's #1683 review)
+            let outside = std::env::temp_dir().join(format!("pondra-i9d-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let csv = outside.join("rows.csv");
+            std::fs::write(&csv, "a,b\n8,r\n").unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("INSERT INTO ice SELECT a, b FROM read_csv('{}')", csv.display()))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT b FROM ice WHERE a = 8").await.unwrap(), "r");
+            std::fs::remove_dir_all(&outside).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
