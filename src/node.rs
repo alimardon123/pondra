@@ -12759,6 +12759,86 @@ mod tests {
         .await
     }
 
+    /// An own Iceberg table's rows meet its held types and enum labels as a lake table's do: the same refusals, the same text
+    /// (12-13 audit M1, `write_outside::Fit`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_rows_meet_its_held_types_and_enum_labels_as_a_lake_tables_do() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let cols = "(id uuid, j jsonb, v varchar(3), m ENUM('a','b'))";
+            run_sql(&app, &node, &format!("CREATE TABLE n {cols}")).await.unwrap();
+            run_sql(&app, &node, &format!("CREATE TABLE ice {cols} USING iceberg")).await.unwrap();
+            for (sql, code) in [
+                ("INSERT INTO {t} (id) VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')", "22P02"),
+                ("INSERT INTO {t} (id) VALUES ('not-a-uuid')", "22P02"),
+                ("INSERT INTO {t} (j) VALUES ('{')", "22P02"),
+                ("INSERT INTO {t} (v) VALUES ('abcde')", "22001"),
+                ("INSERT INTO {t} (v) SELECT 'abcd'", "22001"),
+                ("INSERT INTO {t} (m) VALUES ('c')", "22P02"),
+            ] {
+                for t in ["n", "ice"] {
+                    let sql = sql.replace("{t}", t);
+                    let e = run_sql(&app, &node, &sql).await.expect_err(&sql);
+                    assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+                }
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            for t in ["n", "ice"] {
+                run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{{\"b\":1,\"a\":2}}', 'ab   ', 'a')")).await.unwrap();
+            }
+            let text = |t: &str| run_sql(&app, &node, &format!("SELECT j, v || '|' FROM {t}"));
+            assert_eq!(text("ice").await.unwrap(), text("n").await.unwrap());
+            assert_eq!(text("ice").await.unwrap(), "{\"a\": 2, \"b\": 1} ab |");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
+            // (a column whose storage is text, INET: its values are cast as the lake table's are, `typed::check` skips it)
+            run_sql(&app, &node, "CREATE TABLE ni (ip INET)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE icei (ip INET) USING iceberg").await.unwrap();
+            for t in ["ni", "icei"] {
+                run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('10.0.0.1')")).await.unwrap();
+            }
+            let ip = |t: &str| run_sql(&app, &node, &format!("SELECT ip::text FROM {t}"));
+            assert_eq!(ip("icei").await.unwrap(), ip("ni").await.unwrap());
+            assert_eq!(ip("icei").await.unwrap(), "10.0.0.1");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A TRUNCATE of an own Iceberg table that read the snapshot before another write's commit answers the rows of the snapshot it
+    /// replaced, the one its commit was made on (12-13 audit L13, `write_outside::written`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncate_of_an_own_iceberg_table_answers_the_rows_of_the_snapshot_it_replaced() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1), (2)").await.unwrap();
+            // (every own write stops at its pointer's move, in the order it came: the INSERT reaches the lock first, then the TRUNCATE)
+            let guard = app.lock.lock().await;
+            let insert = crate::write::on_node(&app, crate::write::parse("INSERT INTO ice VALUES (3)").unwrap(), None, &node);
+            let truncate = async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await
+            };
+            let release = async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                drop(guard);
+            };
+            let (i, t, ()) = futures::join!(insert, truncate, release);
+            let (i, t) = (i.unwrap(), t.unwrap());
+            let (_, m) = own_metadata(&app, "ice").await;
+            let snap = m["snapshots"].as_array().unwrap().iter().find(|s| s["snapshot-id"] == t["snapshot"]).expect("the TRUNCATE's snapshot");
+            assert_eq!(snap["parent-snapshot-id"], i["snapshot"], "the INSERT reached the lake's lock first");
+            assert_eq!(t["rows"], 3, "the rows of the snapshot the TRUNCATE replaced");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A metadata file put beside an own table's pointer, with a version hint, is never read: the table is what its entry names (I9d).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_metadata_file_put_beside_an_own_tables_pointer_is_never_read() {
