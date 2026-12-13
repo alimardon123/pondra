@@ -15,6 +15,18 @@ use crate::text;
 /// The alias a measure is stored under: `sum(x) AS MEASURE m` is kept as `sum(x) AS "pondra_measure:m"`.
 pub const MARK: &str = crate::store::MEASURE;
 
+/// Aggregates: a measure inside one (other than the uses BI tools put around one, `measures::PLAIN_USES`) is refused, since it is
+/// already an aggregate (`measures`), and so is a set-returning call inside one, as Postgres does (`pg_json_sets`).
+const AGGREGATES: &str = "count sum min max avg median stddev stddev_pop stddev_samp variance var_pop var_samp \
+    string_agg array_agg listagg approx_distinct approx_median approx_percentile_cont first_value last_value \
+    bool_and bool_or corr covar_pop covar_samp any_value count_distinct";
+
+/// Whether a function is one of the `AGGREGATES`.
+pub fn aggregate(name: &ast::ObjectName) -> bool {
+    let name = text::object(name);
+    AGGREGATES.split_whitespace().any(|w| w == name)
+}
+
 // The definition: a view's SELECT, split into its dimensions and its measures.
 
 /// A view with measures: its one SELECT, its dimensions and its measures (each a name and an expression, as written).
