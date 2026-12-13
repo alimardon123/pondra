@@ -7,7 +7,7 @@
 //! Where SQL comes in, `t AT (…)` is read as `pondra_at(t, version => …)` (`past_names::at`, a hook of the fallback
 //! dialect), then a table of its own, `"at:<base64url JSON>"` (`past_names::table_factor`), which every
 //! session reading it registers (`table`), as files anywhere are (`ext.rs`).
-//! An own table's past (CREATE TABLE … USING iceberg) is its format's snapshots, read from its current metadata (`own_then`, I9f).
+//! An own table's past (CREATE TABLE … USING iceberg) is its format's snapshots, read from its current metadata (`own_then`, I9f). A moment before its oldest snapshot kept, once its upkeep let older ones go, is refused (`past_from`, I9g).
 
 use anyhow::{anyhow, bail, ensure, Result};
 use crate::past_names::Spec;
@@ -97,11 +97,16 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
 /// history (`table_formats::as_of`): `VERSION => n` is the snapshot whose id is n (an Iceberg table's version is its snapshot id), a time
 /// (TIMESTAMP, OFFSET) the snapshot current then. A time before it was made is refused as a Pondra table's is (`made`: one made again under
 /// its name has another folder and other snapshots); a time after, before its first snapshot, reads it empty, as it was (its first metadata
-/// has none, I9c). Read as its current metadata is (`query::table_view_once`: no system columns, no log); the caller guards it.
+/// has none, I9c). Read as its current metadata is (`query::table_view_once`: no system columns, no log); the caller guards it. A time
+/// before its oldest snapshot kept, once its upkeep let older ones go (`past_from`, I9g), is refused (22023).
 async fn own_then(lake: &Lake, ctx: &SessionContext, t: &str, local: &str, meta: &Arc<TableMeta>, at: &At, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     use crate::table_formats::Past;
     if let (At::Time(_), Some((v, ms))) = (at, meta.made.filter(|(v, ms)| before(at, *v, *ms))) {
         return Err(unmade(t, v, ms)); // (R3)
+    }
+    if let (At::Time(_), Some((_, ms))) = (at, kept_since(meta).filter(|(v, ms)| before(at, *v, *ms))) {
+        // (I9g: its upkeep let its snapshots before that go, `tier::own_upkeep`: a moment then is refused, never read empty)
+        return Err(crate::codes::coded("22023", format!("{t} AT (…): its past is kept from {} on: its snapshots before that were let go once its retention passed", stamp(ms))));
     }
     let past = match at {
         At::Version(id) => Past::Snapshot(*id),
