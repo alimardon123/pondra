@@ -618,7 +618,15 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
         }
         options.push(format!("cluster_by = '{}'", cols.join(",")));
     }
-    Ok(format!("CREATE TABLE {name} ({}) WITH ({})", columns.join(", "), options.join(", ")))
+    // (Pondra's own format, published as Iceberg, whatever the schema's default: the engine asks the catalog for an Iceberg
+    // table, which a Pondra table published so is, its key too; an own table takes neither key nor publish, audit 12-13 M3)
+    Ok(format!("CREATE TABLE {name} ({}) USING pondra WITH ({})", columns.join(", "), options.join(", ")))
+}
+
+/// The door's create as a test asks it (`create`).
+#[cfg(test)]
+pub(crate) async fn create_as(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, asked: &Value) -> Reply {
+    create(axum::extract::State(app.clone()), axum::Extension(who.clone()), axum::extract::Path(ns.to_string()), bytes::Bytes::from(asked.to_string())).await
 }
 
 /// A commit's table properties (`set-properties`, `remove-properties`: Spark's `ALTER TABLE … SET

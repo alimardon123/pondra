@@ -12502,6 +12502,35 @@ mod tests {
         .await
     }
 
+    /// Audit 12-13 M3: a table made through the Iceberg catalog is Pondra's own, published as Iceberg, in a schema whose default
+    /// table format is iceberg too (`iceberg_rest::create_sql` says USING pondra), its identifier field its key; a plain
+    /// CREATE TABLE there is still an own table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_made_through_the_iceberg_catalog_is_pondras_whatever_its_schemas_default() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
+            run_sql(&app, &node, "ALTER SCHEMA s SET (default_table_format = 'iceberg')").await.unwrap();
+            let asked = serde_json::json!({"name": "k", "schema": {"type": "struct", "schema-id": 0, "identifier-field-ids": [1], "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": true}, {"id": 2, "name": "v", "type": "string", "required": false}]}});
+            let made = crate::iceberg_rest::create_as(&app, &node, "s", &asked).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            assert_eq!(made.0["metadata"]["schemas"][0]["identifier-field-ids"], serde_json::json!([1]), "{}", made.0);
+            assert_eq!(kept_as(&app, "s.k").await, None, "Pondra's own");
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("s.k")).await.unwrap().expect("its entry");
+            assert!(meta.publish.iter().any(|f| f == "iceberg") && !meta.key.is_empty(), "published as Iceberg, keyed: {:?} {:?}", meta.publish, meta.key);
+            run_sql(&app, &node, "INSERT INTO s.k VALUES (1, 'a')").await.unwrap();
+            let twice = run_sql(&app, &node, "INSERT INTO s.k VALUES (1, 'b')").await.unwrap_err().to_string();
+            assert!(twice.contains("k_pkey"), "its key holds: {twice}");
+            assert_eq!(run_sql(&app, &node, "SELECT v FROM s.k").await.unwrap(), "a");
+            run_sql(&app, &node, "CREATE TABLE s.t (a INT)").await.unwrap();
+            assert_eq!(kept_as(&app, "s.t").await.as_deref(), Some("iceberg"));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: a default_table_format of iceberg makes a plain CREATE TABLE an own table, but no temporary table or view; a table
     /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
