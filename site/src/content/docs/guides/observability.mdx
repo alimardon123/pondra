@@ -267,6 +267,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |
 | `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
+| `pondra_spans_dropped_total` | counter | spans not sent because the queue was full (OTEL_BSP_MAX_QUEUE_SIZE) |
 | `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
 | `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
@@ -287,6 +288,10 @@ unless an endpoint is set. The variables are OpenTelemetry's own, and the node r
 | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | how often a node pushes, in milliseconds |
 | `OTEL_SERVICE_NAME` | `pondra` | the service's name in the resource |
 | `OTEL_RESOURCE_ATTRIBUTES` | none | more resource attributes, as `k=v,k2=v2` |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | none | the full URL the spans are posted to, taken as it is. It wins over the base URL, under which the spans go to `/v1/traces` |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | `2048` | how many finished spans may wait to be sent. One more is dropped and counted |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | which traces are kept: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` or `parentbased_traceidratio`. Any other name is the default |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | the share of traces the ratio samplers keep, from 0 to 1 |
 
 The metrics are the ones `GET /metrics` gives, with the same names (`pondra_` and the name): a counter is sent as a
 cumulative sum that starts at the node's start, and a gauge as a gauge, each with its labels. The resource carries
@@ -323,6 +328,33 @@ service:
       receivers: [otlp]
       exporters: [debug]
 ```
+
+### Traces
+
+A node also sends spans to the same collector, over OTLP with JSON: one for each statement a door was sent, and one for each
+background job's run. Nothing is sent unless an endpoint is set. The spans go to the traces endpoint
+(`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, as it is), else to the base URL's `/v1/traces`, with the headers and the resource the
+metrics have.
+
+| Span | Kind | Made for | Attributes |
+|---|---|---|---|
+| the statement's first word, upper case (`SELECT`, `INSERT`) | server | each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own | `db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE |
+| `pondra.job` followed by the job's kind | internal | each background job's run, but the telemetry push's own | `pondra.job` (the kind) |
+
+A span whose statement failed has the status error. Neither the statement's text nor an error's message is sent: the text is
+opt-in in the database conventions, and an error can quote data.
+
+A request can name its trace. Its statement's span then belongs to the caller's trace and is a child of the caller's span.
+The caller sends a W3C `traceparent` in the `traceparent` header at HTTP, in `_meta.traceparent` of an MCP `tools/call`, and
+as the `traceparent` gRPC metadata of an Arrow Flight call. A statement without one starts its own trace, as does every
+statement of the Postgres port, which takes no `traceparent` yet.
+
+`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` decide which traces are kept. A parent-based sampler follows the caller's
+sampling flag where there is a caller. A trace that is not kept makes no span at all.
+
+The finished spans wait in a queue of `OTEL_BSP_MAX_QUEUE_SIZE` (2048 by default), and each push, every 10 seconds, sends
+what is queued. A statement never waits for the queue. A span that finds the queue full is dropped, and so is a batch whose
+send failed; both are counted in `pondra_spans_dropped_total`.
 
 ## The state of a node: GET /stats
 
