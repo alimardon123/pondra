@@ -30,7 +30,7 @@ import argparse, difflib, json, os, re, shutil, socket, subprocess, sys, tempfil
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from layers import SOURCES  # (the crates' source folders, once: the root's, base/src/ and platform/src/)
+from layers import SOURCES  # (the crates' source folders, once: the root's, base/src/, platform/src/ and catalog/src/)
 BIN = os.environ.get("PONDRA_BIN") or os.path.join(ROOT, "target", "release", "pondra")
 DOC_PORTS = {"http": 8080, "pg": 5432, "kafka": 9092, "flight": 8815}  # (what the docs say)
 PORTS = dict(DOC_PORTS)  # (where this run's node listens: --offset moves them, for runs side by side)

@@ -95,7 +95,7 @@ fn file_url(_: &str) -> Option<url::Url> {
 /// Whether `own` may plan a file: its entry keeps every variable-width column's size. One written before entries kept them
 /// is planned from its footer (`Metrics::footers_planned`): without them a plan would size its text by its rows alone, and
 /// pick other sides for its joins.
-pub(crate) fn sized(f: &crate::data_file::DataFile, schema: &Schema) -> bool {
+pub fn sized(f: &crate::data_file::DataFile, schema: &Schema) -> bool {
     schema.fields().iter().all(|c| c.data_type().primitive_width().is_some() || f.sizes.contains_key(c.name()))
 }
 
@@ -104,7 +104,7 @@ pub(crate) fn sized(f: &crate::data_file::DataFile, schema: &Schema) -> bool {
 /// file's place (`Lake::full`). Its ranges are exact (the writer's own, `bounds::kept`, or a footer's that says so:
 /// `manifest::from_footer`), so an aggregate the statistics answer (`max(x)`, `count(*)`) is answered from them, as it
 /// was from the footers; but a float's, which leaves NaN out, isn't.
-pub(crate) fn own(full: impl Fn(&str) -> String, files: &[&crate::data_file::DataFile], schema: &SchemaRef) -> Result<Files> {
+pub fn own(full: impl Fn(&str) -> String, files: &[&crate::data_file::DataFile], schema: &SchemaRef) -> Result<Files> {
     use datafusion::common::stats::Precision::{Absent, Exact, Inexact};
     let first = full(&files.first().context("no files")?.path);
     let url = url_of(&first)?;
@@ -191,7 +191,7 @@ const SEQ: &str = "__pondra_seq";
 /// `files` as `own` lists them from `of` (in its order), each file `cuts` names read by its byte ranges there instead of
 /// whole (a spread query's share of a big file of the lake's own: `spmd::deal`), each range with its share of the file's
 /// statistics, inexact: no answer is read from a range's (`share`).
-pub(crate) fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::collections::HashMap<String, Vec<(u64, u64)>>) -> Files {
+pub fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::collections::HashMap<String, Vec<(u64, u64)>>) -> Files {
     files.files = files.files.into_iter().zip(of).flat_map(|(file, f)| match cuts.get(&f.path) {
         Some(ranges) => ranges.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(share(&file.stats, to - from, f.bytes)), ..file.clone() }).collect(),
         None => vec![file],
@@ -448,11 +448,11 @@ pub fn may_match(stats: &dyn PruningStatistics, filters: &[Expr], schema: &Schem
 
 /// A column's least and greatest value in each batch (of a file's hot columns, or of a log tail; null: none known), and
 /// each batch's nulls and rows, as Parquet's statistics give them for a row group.
-pub(crate) type Bounds = Arc<[ArrayRef; 4]>;
+pub type Bounds = Arc<[ArrayRef; 4]>;
 
 /// Each batch's least and greatest value, for a column whose order can rule a batch out: not
 /// floats (a NaN sorts apart, invariant 65) or strings (rarely in order, and costly to keep).
-pub(crate) fn bounds(arrays: &[ArrayRef]) -> Option<Bounds> {
+pub fn bounds(arrays: &[ArrayRef]) -> Option<Bounds> {
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::compute::{max, min};
     use datafusion::arrow::datatypes::*;
@@ -491,7 +491,7 @@ pub(crate) fn bounds(arrays: &[ArrayRef]) -> Option<Bounds> {
 }
 
 /// Whether `bounds` works out a column of type `t` (numbers but floats, dates, times, decimals).
-pub(crate) fn has_bounds(t: &DataType) -> bool { bounds(&[datafusion::arrow::array::new_null_array(t, 0)]).is_some() }
+pub fn has_bounds(t: &DataType) -> bool { bounds(&[datafusion::arrow::array::new_null_array(t, 0)]).is_some() }
 
 /// What a scan knows of each of its files before opening it: its columns' ranges (`statistics`) and its partition
 /// values. DataFusion's own check of a file reads only exact ranges, and these are bounds (a log's, which a deletion

@@ -33,17 +33,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 BASE_SRC = os.path.join(ROOT, "base", "src")  # (the base floor's crate: its lib.rs only declares modules)
 PLATFORM_SRC = os.path.join(ROOT, "platform", "src")  # (the platform floor's crate: its lib.rs declares its modules and the test registry)
+CATALOG_SRC = os.path.join(ROOT, "catalog", "src")  # (the catalog floor's crate: its lib.rs declares its modules and the test registry; the first with folders of its own)
 # The crates' source folders, the root's first: every tool that reads the floors takes them from here, so each gives the same
-# answer about a module. A file outside the root's folder is named by its file name (CRATE_FOLDER); a crate's lib.rs is no
-# module (the root's `lib` is the root's).
-SOURCES = [SRC, BASE_SRC, PLATFORM_SRC]
-SHOWN = {SRC: "src/", BASE_SRC: "base/src/", PLATFORM_SRC: "platform/src/"}  # (a folder as the repository names it)
+# answer about a module. A file outside the root's folder is named by its path in its crate's folder (CRATE_FOLDER); a crate's
+# lib.rs is no module (the root's `lib` is the root's).
+SOURCES = [SRC, BASE_SRC, PLATFORM_SRC, CATALOG_SRC]
+SHOWN = {SRC: "src/", BASE_SRC: "base/src/", PLATFORM_SRC: "platform/src/", CATALOG_SRC: "catalog/src/"}  # (a folder as the repository names it)
 CRATE_FOLDER = {}
 for _folder in SOURCES[1:]:
-    for _name in os.listdir(_folder):
-        if _name.endswith(".rs") and _name != "lib.rs":
-            assert _name not in CRATE_FOLDER, f"{_name} is in two crates' folders"
-            CRATE_FOLDER[_name] = _folder
+    for _dir, _, _names in os.walk(_folder):
+        for _name in _names:
+            _rel = os.path.relpath(os.path.join(_dir, _name), _folder).replace(os.sep, "/")
+            if _name.endswith(".rs") and _rel != "lib.rs":
+                assert _rel not in CRATE_FOLDER, f"{_rel} is in two crates' folders"
+                CRATE_FOLDER[_rel] = _folder
 MAP = os.path.join(ROOT, "tools", "layers.txt")
 BASELINE = os.path.join(ROOT, "tools", "layers-baseline.txt")
 ORDER = {"base": 0, "catalog": 1, "engine": 2, "extensions": 3, "hosts": 4}

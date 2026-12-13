@@ -5049,7 +5049,7 @@ mod tests {
     /// one, as it did; the entries it holds read as before in `store::tests::old_entries_read_as_before`.
     #[test]
     fn old_dropped_records_read_as_before() {
-        let text = std::fs::read_to_string(crate::store::tests::OLD_ENTRIES).expect("the old entries");
+        let text = std::fs::read_to_string(crate::store::OLD_ENTRIES).expect("the old entries");
         for line in text.lines() {
             let l: serde_json::Value = serde_json::from_str(line).unwrap();
             let (v, k) = (l["release"].as_str().unwrap(), l["key"].as_str().unwrap());

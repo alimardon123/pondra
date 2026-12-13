@@ -406,7 +406,7 @@ impl FileStats for ParquetMetaData {
 }
 
 /// A row group at most, as the writer counts it (`writer`).
-pub(crate) const ROW_GROUP_BYTES: usize = 64 << 20;
+pub const ROW_GROUP_BYTES: usize = 64 << 20;
 
 /// A keyed table's data and dictionary pages at most, as the writer counts them (encoded, before the codec). A lookup
 /// reads its row's page of each column and that column's dictionary page (`BlockIndex::read_rows`): at Parquet's 1 MB
@@ -424,7 +424,7 @@ const KEYED_PAGE: usize = 64 << 10;
 /// table held hundreds of MB a partition (ClickBench's 105 columns on four cores: a top-10 of every
 /// column peaked at 1.9 GB, and a node in a 1.6 GB container was killed; 1.0 GB in groups of this
 /// size, and faster). A narrower table's million rows stay one group (TPC-H's lineitem: 34 MB).
-pub(crate) fn writer(schema: SchemaRef, keys: &[String]) -> Result<ArrowWriter<Vec<u8>>> {
+pub fn writer(schema: SchemaRef, keys: &[String]) -> Result<ArrowWriter<Vec<u8>>> {
     let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES));
     if !keys.is_empty() {
         props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
@@ -456,7 +456,7 @@ pub fn plain(props: WriterProperties) -> datafusion::parquet::arrow::arrow_write
 /// The codec data files are written with (`PONDRA_CODEC`). LZ4 by default: it decodes fastest,
 /// so scans are CPU-cheap (TPC-H runs 13-20% faster than on ZSTD, with files a third bigger).
 /// `zstd` where storage or bandwidth costs more than CPU; `snappy` or `none` also work.
-pub(crate) fn codec() -> Compression {
+pub fn codec() -> Compression {
     match crate::env::get("PONDRA_CODEC").unwrap_or_default().to_lowercase().as_str() {
         "zstd" => Compression::ZSTD(ZstdLevel::try_new(1).expect("a valid level")),
         "snappy" => Compression::SNAPPY,
