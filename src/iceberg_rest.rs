@@ -503,7 +503,7 @@ fn aligned(schema: &Value) -> bool {
 async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, target: &str, lake: &std::sync::Arc<Lake>, name: &str, table: &str, current: &Value, asked: &Value) -> Reply {
     let meta = &current["metadata"];
     let uuid: Vec<Value> = asked["requirements"].as_array().into_iter().flatten().filter(|r| r["type"] == "assert-table-uuid").cloned().collect();
-    requirements(meta, &json!({"requirements": uuid})).map_err(door)?;
+    requirements(name, meta, &json!({"requirements": uuid})).map_err(door)?;
     let publish = crate::iceberg::publishes(lake, name).await;
     let request = replacement(table, asked, meta, &publish);
     let sql = create_sql(target, &request).map_err(|e| bad(crate::codes::said(&e)))?.replacen("CREATE TABLE", "CREATE OR REPLACE TABLE", 1);
@@ -905,12 +905,12 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
     if asked["updates"].as_array().is_none_or(|u| u.iter().all(nothing)) {
         // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
         // removes none. Checked, and answered as the table is)
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         return Ok(axum::Json(current));
     }
     if let Some(to) = rollback(&current["metadata"], &asked) {
         let (id, back) = to.map_err(door)?;
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         if current["metadata"]["current-snapshot-id"].as_i64() == Some(id) {
             return Ok(axum::Json(current)); // (main is there already)
         }
@@ -932,7 +932,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
             code => exception(code, crate::codes::said(&e), Doing::Commit),
         })?;
         let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
         // (every statement worked out before any runs, each refusal its own; then the properties first, whose values
         // Pondra's SET reads, and the order by the columns as they are named now, ahead of the schema's change: a refusal
@@ -1110,7 +1110,37 @@ mod tests {
     fn a_default_sort_order_requirement_is_checked() {
         let meta = serde_json::json!({"default-sort-order-id": 1});
         let asked = |id: i64| serde_json::json!({"requirements": [{"type": "assert-default-sort-order-id", "default-sort-order-id": id}]});
-        assert!(crate::iceberg::requirements(&meta, &asked(1)).is_ok());
-        assert!(crate::iceberg::requirements(&meta, &asked(0)).is_err());
+        assert!(crate::iceberg::requirements("t", &meta, &asked(1)).is_ok());
+        assert!(crate::iceberg::requirements("t", &meta, &asked(0)).is_err());
+    }
+
+    /// A commit's requirements, one check for a published table's and an own table's (`iceberg::requirements`): each kind
+    /// Iceberg has, against the metadata, a 409 where one no longer holds; main's snapshot as its ref names it, none where
+    /// it has none; a ref other than main refused by name (400); `assert-create` a 409, the table being there.
+    #[test]
+    fn a_commits_requirements_are_checked_against_its_tables_metadata() {
+        use serde_json::json;
+        let meta = json!({"table-uuid": "u", "current-schema-id": 0, "default-spec-id": 0, "last-partition-id": 999, "last-column-id": 2,
+                          "default-sort-order-id": 0, "current-snapshot-id": 5, "refs": {"main": {"snapshot-id": 5, "type": "branch"}}});
+        let empty = json!({"table-uuid": "u", "current-snapshot-id": -1, "refs": {}});
+        let check = |meta: &serde_json::Value, r: serde_json::Value| crate::iceberg::requirements("t", meta, &json!({"requirements": [r]})).map_err(|(s, body)| (s.as_u16(), body["error"]["message"].as_str().unwrap_or_default().to_string()));
+        for (r, holds) in [
+            (json!({"type": "assert-table-uuid", "uuid": "u"}), true),
+            (json!({"type": "assert-table-uuid", "uuid": "v"}), false),
+            (json!({"type": "assert-current-schema-id", "current-schema-id": 0}), true),
+            (json!({"type": "assert-default-spec-id", "default-spec-id": 1}), false),
+            (json!({"type": "assert-last-assigned-partition-id", "last-assigned-partition-id": 999}), true),
+            (json!({"type": "assert-last-assigned-field-id", "last-assigned-field-id": 3}), false),
+            (json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 5}), true),
+            (json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 4}), false),
+        ] {
+            assert_eq!(check(&meta, r.clone()).map_err(|e| e.0), if holds { Ok(()) } else { Err(409) }, "{r}");
+        }
+        assert_eq!(check(&empty, json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null})), Ok(()), "no snapshot: none");
+        assert_eq!(check(&empty, json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 5})).map_err(|e| e.0), Err(409));
+        let (status, said) = check(&meta, json!({"type": "assert-ref-snapshot-id", "ref": "b1", "snapshot-id": 5})).unwrap_err();
+        assert_eq!((status, said.contains("main alone")), (400, true), "{said}");
+        assert_eq!(check(&meta, json!({"type": "assert-create"})).map_err(|e| e.0), Err(409));
+        assert_eq!(check(&meta, json!({"type": "assert-something"})).map_err(|e| e.0), Err(400));
     }
 }

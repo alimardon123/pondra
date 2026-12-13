@@ -63,6 +63,19 @@ pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, delet
 #[cfg(feature = "doors")]
 pub fn may_commit(who: Option<&Principal>, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
 
+/// May `who` commit what another engine's commit does to `table` (an own table's, `iceberg_own::prepare`), once it is read:
+/// DELETE where rows go (`deletes`: a file taken out, a delete file in or out), DEFINE where its definition changes
+/// (`defines`), as a door asks them (`Via::Door`, which refuses DELETE under a row filter). The door asked INSERT first
+/// (`may_commit`), before it read the commit; SQL's ALTER TABLE … ADD COLUMN (`iceberg_own::add_columns`) asks DEFINE alone.
+pub fn may_commit_changes(who: &Principal, table: &str, deletes: bool, defines: bool) -> Result<()> {
+    for (asks, action) in [(deletes, crate::rights::Action::Delete), (defines, crate::rights::Action::Define)] {
+        if asks {
+            crate::rights::may_via(Some(who), action, crate::rights::Object::Table(table), crate::rights::Via::Door)?;
+        }
+    }
+    Ok(())
+}
+
 /// May `who` make `table` for its rows, or drop it to make it again (ADBC's ingest, modes create and replace): DEFINE on it
 /// (`rights::may`). A door that makes the table a load goes into asks it before it reads a row (`define_for_load`,
 /// `drop_for_load`).

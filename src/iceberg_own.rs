@@ -7,7 +7,7 @@
 //! leader moves the pointer, the columns the schema adds going into the record in the same commit (`moved`). `add_columns` is
 //! that commit of columns added, which SQL's `ALTER TABLE … ADD COLUMN` on an own table calls later (step 9, piece 4).
 
-use crate::iceberg::{bad, conflict, refused, Refusal, CONFLICT};
+use crate::iceberg::{bad, conflict, main_of, refused, Refusal, CONFLICT};
 use crate::store::{Lake, TableMeta};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -18,22 +18,10 @@ pub(crate) fn is_own(meta: &TableMeta) -> bool { meta.kept_by() == Some("iceberg
 /// Table `name`'s record, if it is an own table's.
 pub(crate) async fn own(lake: &Lake, name: &str) -> Option<std::sync::Arc<TableMeta>> { lake.table_meta_if(name).await.ok().flatten().filter(|m| is_own(m)) }
 
-/// An own table's metadata pointer (lake-relative) and its folder (`data/{folder}/`), checked as a read checks them
-/// (`table_formats::read_pointer`).
-fn pointer_of<'a>(name: &str, meta: &'a TableMeta) -> anyhow::Result<(&'a str, String)> {
-    let folder = format!("data/{}/", meta.folder(name));
-    let pointer = meta.ext.as_ref().and_then(|s| s.urls.first()).ok_or_else(|| TableMeta::kept_elsewhere(name, "iceberg", "it names no metadata"))?;
-    if !(pointer.starts_with(&format!("{folder}metadata/")) && pointer.ends_with(".metadata.json") && !crate::lake_files::leaves(pointer)) {
-        return Err(TableMeta::kept_elsewhere(name, "iceberg", &format!("its metadata {pointer} isn't a metadata file in its folder")));
-    }
-    Ok((pointer, folder))
-}
-
-/// The metadata an own table's entry points at, and that file's full URL.
+/// The metadata an own table's entry points at, and that file's full URL (`table_formats::own_pointer`, `own_metadata`).
 pub(crate) async fn current(lake: &Lake, name: &str, meta: &TableMeta) -> anyhow::Result<(String, Value)> {
-    let (pointer, _) = pointer_of(name, meta)?;
-    let bytes = lake.object(pointer).await?;
-    Ok((lake.full(pointer), serde_json::from_slice(&bytes)?))
+    let (pointer, _) = crate::table_formats::own_pointer(name, meta)?;
+    crate::table_formats::own_metadata(lake, name, pointer).await
 }
 
 /// `loadTable`'s answer for an own table: the metadata its entry points at, as that file holds it.
@@ -69,7 +57,7 @@ const DEFINES: &[&str] = &["add-schema", "set-current-schema", "set-properties",
 /// leader's (`moved`), with every other table of the same transaction's.
 /// `job`: the commit's own, once (`add_columns`'); None, the request's (`job_of`). `who` asks it: its rights are asked.
 pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &Value, job: Option<&str>, who: &crate::auth::Principal) -> Result<Prepared, Refusal> {
-    let (pointer, folder) = pointer_of(name, meta).map_err(|e| bad(crate::codes::said(&e)))?;
+    let (pointer, folder) = crate::table_formats::own_pointer(name, meta).map_err(|e| bad(crate::codes::said(&e)))?;
     let (at, current) = self::current(lake, name, meta).await.map_err(failed)?;
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
     let job = job_of(&current, &at, asked, &updates, job);
@@ -77,7 +65,7 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
         let now = lake.cat.meta(&crate::store::table_key(name)).await.map_err(failed)?.ok_or_else(|| bad(format!("no table {name}")))?;
         return Ok(Prepared::Done(loaded(lake, name, &now).await.map_err(failed)?)); // (its commit is in: answered as the table is)
     }
-    requirements(name, &current, asked)?;
+    crate::iceberg::requirements(name, &current, asked)?;
     // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
     // removes none. Checked, and answered as the table is, nothing written: as the published path does, `iceberg_rest::update`)
     let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
@@ -103,13 +91,9 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
         None => vec![],
     };
     let changes = verified(lake, name, &folder, &current, &snapshots, &schemas).await?;
-    // (INSERT the door asked of every commit: `writer::may_commit`; rows taken out, or deleted, DELETE; the definition, DEFINE)
+    // (INSERT the door asked of every commit first: `writer::may_commit`; rows taken out, or deleted, DELETE; the definition, DEFINE)
     let defines = updates.iter().any(|u| DEFINES.iter().any(|a| u["action"] == *a));
-    for (asks, action) in [(changes, crate::rights::Action::Delete), (defines, crate::rights::Action::Define)] {
-        if asks {
-            crate::rights::may_via(Some(who), action, crate::rights::Object::Table(name), crate::rights::Via::Door).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
-        }
-    }
+    crate::writer::may_commit_changes(who, name, changes, defines).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
     let next = crate::read_iceberg::next_metadata(&current, &at, &updates, crate::log::now_ms() as i64).map_err(|e| bad(format!("{name}: {e}")))?;
     let written = crate::ext::in_kept_folder(folder, crate::read_iceberg::commit_file(lake, name, &at, &next, &who.scope)).await.map_err(failed)?;
     let to = written.ok_or_else(|| conflict(format!("{name}: another writer's metadata came first: {CONFLICT}")))?;
@@ -209,34 +193,6 @@ fn job_of(meta: &Value, at: &str, asked: &Value, updates: &[Value], job: Option<
     }
 }
 
-/// Main's snapshot in `meta`, if it has one.
-fn main_of(meta: &Value) -> Option<i64> { meta["refs"]["main"]["snapshot-id"].as_i64().or(meta["current-snapshot-id"].as_i64()).filter(|id| *id >= 0) }
-
-/// A commit's requirements, each checked against the metadata its entry points at: one that no longer holds is 409, which an
-/// engine retries on top of the table as it is now. Every kind Iceberg has but `assert-create` (the table is there) and a
-/// ref other than main (an own table has main alone).
-fn requirements(name: &str, meta: &Value, asked: &Value) -> Result<(), Refusal> {
-    for r in asked["requirements"].as_array().into_iter().flatten() {
-        let kind = r["type"].as_str().unwrap_or_default();
-        let holds = match kind {
-            "assert-create" => return Err(conflict(format!("{name} exists"))),
-            "assert-table-uuid" => r["uuid"] == meta["table-uuid"],
-            "assert-ref-snapshot-id" if r["ref"] == "main" => r["snapshot-id"].as_i64() == main_of(meta),
-            "assert-ref-snapshot-id" => return Err(bad(format!("{name}: branch or tag {}: an own table has main alone in 1.0", r["ref"]))),
-            "assert-current-schema-id" => r["current-schema-id"] == meta["current-schema-id"],
-            "assert-last-assigned-field-id" => r["last-assigned-field-id"] == meta["last-column-id"],
-            "assert-last-assigned-partition-id" => r["last-assigned-partition-id"] == meta["last-partition-id"],
-            "assert-default-spec-id" => r["default-spec-id"] == meta["default-spec-id"],
-            "assert-default-sort-order-id" => r["default-sort-order-id"] == meta["default-sort-order-id"],
-            k => return Err(bad(format!("{name}: requirement {k}: not one Pondra checks"))),
-        };
-        if !holds {
-            return Err(conflict(format!("{kind}: {CONFLICT}")));
-        }
-    }
-    Ok(())
-}
-
 /// Is every update one an own table takes, in an order it takes? Each other is refused naming why (400): what does it in
 /// Pondra, or that 1.0 doesn't. Main is set only to the last snapshot the commit adds (no staged snapshot, no rollback); a
 /// schema added is made current; properties Pondra writes stay its own.
@@ -245,7 +201,7 @@ fn taken(name: &str, updates: &[Value]) -> Result<(), Refusal> {
     for u in updates {
         let why = match u["action"].as_str().unwrap_or_default() {
             "set-snapshot-ref" if u["ref-name"] == "main" && u["type"] == "branch" => continue,
-            "set-snapshot-ref" | "remove-snapshot-ref" => format!("branch or tag {}: an own table has main alone in 1.0", u["ref-name"]),
+            "set-snapshot-ref" | "remove-snapshot-ref" => return Err(bad(crate::iceberg::main_alone(name, &u["ref-name"]))),
             "remove-snapshots" => "an expiry of its snapshots: Pondra lets an own table's past go itself, as the lake's retention passes".into(),
             "add-spec" | "set-default-spec" | "remove-partition-specs" => "a change of its partitioning: an own table keeps the PARTITION BY it was made with, in 1.0".into(),
             "add-sort-order" | "set-default-sort-order" => "a change of its sort order: not in 1.0".into(),

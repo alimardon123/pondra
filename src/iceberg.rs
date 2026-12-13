@@ -2527,25 +2527,12 @@ async fn keyed(lake: &Lake, name: &str, meta: &TableMeta, c: &mut Commit) -> Res
 /// folder, and the table's files they take out.
 async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<Commit, Refusal> {
     let (mut uuid, mut parent, mut main) = (None, None, None);
+    // (the uuid and main's snapshot are checked by the leader, as it commits: `check`; the rest as `requirements` checks them)
     for r in asked["requirements"].as_array().into_iter().flatten() {
-        let kind = r["type"].as_str().unwrap_or_default();
-        let same = |mine: &str| r[kind.trim_start_matches("assert-")] == meta[mine];
-        match kind {
+        match r["type"].as_str().unwrap_or_default() {
             "assert-table-uuid" => uuid = r["uuid"].as_str().map(String::from),
             "assert-ref-snapshot-id" if r["ref"] == "main" => parent = Some(r["snapshot-id"].as_i64()),
-            "assert-ref-snapshot-id" => return Err(bad(format!("branch or tag {}: Pondra's tables have main only", r["ref"]))),
-            "assert-current-schema-id" | "assert-default-spec-id" | "assert-default-sort-order-id" => {
-                if !same(kind.trim_start_matches("assert-")) {
-                    return Err(conflict(format!("{kind}: {CONFLICT}")));
-                }
-            }
-            "assert-last-assigned-field-id" | "assert-last-assigned-partition-id" => {
-                if !same(if kind.ends_with("field-id") { "last-column-id" } else { "last-partition-id" }) {
-                    return Err(conflict(format!("{kind}: {CONFLICT}")));
-                }
-            }
-            "assert-create" => return Err(conflict(format!("{table} exists"))),
-            k => return Err(bad(format!("requirement {k}: not one Pondra checks"))),
+            _ => requirements(table, meta, &json!({"requirements": [r]}))?,
         }
     }
     let mut snapshots = vec![];
@@ -2553,7 +2540,7 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
         match u["action"].as_str().unwrap_or_default() {
             "add-snapshot" => snapshots.push(u["snapshot"].clone()), // (an overwrite: a delete's and an append's, one after the other)
             "set-snapshot-ref" if u["ref-name"] == "main" && u["type"] == "branch" => main = u["snapshot-id"].as_i64(),
-            "set-snapshot-ref" => return Err(bad(format!("branch or tag {}: Pondra's tables have main only", u["ref-name"]))),
+            "set-snapshot-ref" => return Err(bad(main_alone(table, &u["ref-name"]))),
             a => return Err(bad(format!("{a}: a Pondra table changes through its SQL (ALTER TABLE), and other engines append to it and change its rows"))),
         }
     }
@@ -2653,25 +2640,46 @@ async fn deleted(lake: &Lake, deletes: &[DataFile]) -> Result<Vec<(String, crate
     Ok(out)
 }
 
-/// A writer's URI as a path in the lake, if it is in it (`file:` or none, for a lake on disk).
-/// A schema change's requirements, checked against the table as published: its uuid, its schema, its sort order
-/// and its main snapshot (409 when it changed since the writer read it).
-pub(crate) fn requirements(meta: &Value, asked: &Value) -> Result<(), Refusal> {
+/// A commit's requirements, each checked against `meta`, the table's metadata as the door has it (as published, or an own
+/// table's at its pointer): one that no longer holds is 409, which an engine retries on top of the table as it is now. Every
+/// kind Iceberg has: `assert-create` fails (the table is there), and a ref other than main is refused by name, a table of
+/// Pondra's having main alone (`parse`'s too).
+pub(crate) fn requirements(name: &str, meta: &Value, asked: &Value) -> Result<(), Refusal> {
     for r in asked["requirements"].as_array().into_iter().flatten() {
-        let ok = match r["type"].as_str().unwrap_or_default() {
+        let kind = r["type"].as_str().unwrap_or_default();
+        let holds = match kind {
+            "assert-create" => return Err(conflict(format!("{name} exists"))),
             "assert-table-uuid" => r["uuid"] == meta["table-uuid"],
-            "assert-current-schema-id" => r["current-schema-id"] == meta["current-schema-id"],
-            "assert-default-sort-order-id" => r["default-sort-order-id"] == meta["default-sort-order-id"],
-            "assert-last-assigned-field-id" => r["last-assigned-field-id"] == meta["last-column-id"],
-            "assert-ref-snapshot-id" => r["snapshot-id"] == meta["current-snapshot-id"],
-            k => return Err(bad(format!("requirement {k}: not one Pondra checks with this change"))),
+            "assert-ref-snapshot-id" if r["ref"] == "main" => r["snapshot-id"].as_i64() == main_of(meta),
+            "assert-ref-snapshot-id" => return Err(bad(main_alone(name, &r["ref"]))),
+            k => field_holds(meta, r).ok_or_else(|| bad(format!("{name}: requirement {k}: not one Pondra checks")))?,
         };
-        if !ok {
-            return Err(conflict(format!("{}: {CONFLICT}", r["type"])));
+        if !holds {
+            return Err(conflict(format!("{kind}: {CONFLICT}")));
         }
     }
     Ok(())
 }
+
+/// Does requirement `r` hold on the table's metadata `meta`, for the kinds that name one of its fields (its current schema,
+/// partitioning and sort order, its last field and partition ids)? None: another kind.
+fn field_holds(meta: &Value, r: &Value) -> Option<bool> {
+    let (asked, its) = match r["type"].as_str()? {
+        "assert-current-schema-id" => ("current-schema-id", "current-schema-id"),
+        "assert-default-spec-id" => ("default-spec-id", "default-spec-id"),
+        "assert-default-sort-order-id" => ("default-sort-order-id", "default-sort-order-id"),
+        "assert-last-assigned-field-id" => ("last-assigned-field-id", "last-column-id"),
+        "assert-last-assigned-partition-id" => ("last-assigned-partition-id", "last-partition-id"),
+        _ => return None,
+    };
+    Some(r[asked] == meta[its])
+}
+
+/// Main's snapshot in `meta`, if it has one.
+pub(crate) fn main_of(meta: &Value) -> Option<i64> { meta["refs"]["main"]["snapshot-id"].as_i64().or(meta["current-snapshot-id"].as_i64()).filter(|id| *id >= 0) }
+
+/// Why a ref other than main is refused, a requirement's or an update's.
+pub(crate) fn main_alone(name: &str, r: &Value) -> String { format!("{name}: branch or tag {r}: a table of Pondra's has main alone in 1.0") }
 
 /// Does the table still stand as the writer read it (its uuid, and main's snapshot)? One published from its record
 /// (`told`) as a load serves it (`loaded`: it keeps no state), else as its state holds it.

@@ -2390,8 +2390,7 @@ pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::
         if now != p.from {
             return Ok(j!({"moved": now}));
         }
-        let folder = format!("data/{}/metadata/", meta.folder(&p.table));
-        ensure!(p.to.starts_with(&folder) && p.to.ends_with(".metadata.json") && !crate::lake_files::leaves(&p.to), "{}: {} isn't a metadata file in its folder", p.table, p.to);
+        crate::table_formats::own_folder(&p.table, &meta, &p.to)?;
         commits.push(crate::adopt::FileCommit { table: p.table, job: p.job, pointer: Some((p.from, p.to)), columns: p.columns, ..Default::default() });
     }
     // (a batch is one commit: all of its moves in, or none; some in and others not is another commit's)
