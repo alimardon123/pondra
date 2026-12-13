@@ -775,7 +775,7 @@ impl Catalogs {
     pub fn get() -> Option<&'static Catalog> { crate::registry::get().find::<Catalogs>().and_then(|c| c.0) }
 }
 
-/// The delegated store for `url`, if a catalog's table under it is being read or written (`Catalog::scoped`). Named `delegated`: ext.rs has a `fn scoped` already (~1811).
+/// The delegated store for `url`, if a catalog's table under it is being read or written (`Catalog::scoped`).
 fn delegated(url: &str) -> Option<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> { Catalogs::get().and_then(|c| (c.scoped)(url)) }
 
 /// `store`, a web address's redirects followed or not. An extension's read of a web address (`pondra:files`, `ext_host::call::Caller`)
