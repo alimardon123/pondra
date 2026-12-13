@@ -117,6 +117,10 @@ fn asked(method: &str, query: &[(String, String)], headers: &[(String, Vec<Strin
     if let Some((n, _)) = query.iter().find(|(n, _)| !takes.contains(&n.as_str())) {
         return Err(refuse(format!("a request for `{n}`: only a table's objects' reads and writes, and its folder's listing")));
     }
+    // (a name said twice is refused: the store reads one of them, which needn't be the one checked here, audit 12-13 L9)
+    if let Some((n, _)) = query.iter().enumerate().map(|(i, q)| (&q.0, i)).find(|(n, i)| query[..*i].iter().any(|(m, _)| m == *n)) {
+        return Err(refuse(format!("a request naming `{n}` twice: each of its parameters once")));
+    }
     if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-amz-copy-source")) {
         return Err(refuse("a copy (it reads another object)".into()));
     }
@@ -447,7 +451,8 @@ mod tests {
         assert_eq!(asked("DELETE", &q("uploadId=u"), &none, false).unwrap(), Asked::Upload);
         assert_eq!(asked("POST", &q("uploadId=u"), &none, false).unwrap(), Asked::Done);
         for (m, s, bucket) in [("DELETE", "", false), ("GET", "acl", false), ("PUT", "tagging", false), ("POST", "delete", true), ("GET", "uploadId=u", false),
-            ("GET", "list-type=2", true), ("GET", "", true), ("PUT", "", true), ("GET", "list-type=2&prefix=p", false)] {
+            ("GET", "list-type=2", true), ("GET", "", true), ("PUT", "", true), ("GET", "list-type=2&prefix=p", false),
+            ("GET", "list-type=2&prefix=lake/data/t/x/&prefix=other/", true), ("PUT", "partNumber=1&uploadId=u&uploadId=v", false)] {
             assert!(asked(m, &q(s), &none, bucket).is_err(), "{m} ?{s} {bucket}");
         }
         assert!(asked("PUT", &q(""), &[("x-amz-copy-source".to_string(), vec!["/b/other".to_string()])], false).is_err());

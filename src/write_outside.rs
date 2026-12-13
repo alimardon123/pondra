@@ -595,7 +595,7 @@ impl Own<'_> {
         let inside = |u: &str| lake.inside(u).with_context(|| format!("{}: its metadata {u} isn't in the lake", self.table));
         let (from, to) = (inside(at)?, inside(to)?);
         crate::store::maybe_crash("after_own_metadata_put", &lake.node); // (the sim's: a member gone between its metadata and its pointer)
-        self.app.record_pointer(crate::adopt::Pointer { table: self.table.to_string(), job: job.to_string(), from, to }).await
+        self.app.record_pointer(crate::adopt::Pointer { table: self.table.to_string(), job: job.to_string(), from, to, columns: vec![] }).await
     }
 }
 
@@ -622,20 +622,6 @@ pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, 
         None => Rows::Nothing,
     };
     written(lake, &way, rows, job, query.is_none(), at, current, scope).await
-}
-
-/// The metadata after `meta` (read at `at`) with `snap` its current snapshot: a folder's next file's, and an own table's.
-fn next_metadata(meta: &Value, at: &str, snap: &Value) -> Value {
-    let (id, now) = (snap["snapshot-id"].clone(), snap["timestamp-ms"].clone());
-    let mut next = meta.clone();
-    next["last-sequence-number"] = snap["sequence-number"].clone();
-    next["last-updated-ms"] = now.clone();
-    next["current-snapshot-id"] = id.clone();
-    push(&mut next, "snapshots", snap.clone());
-    push(&mut next, "snapshot-log", json!({"snapshot-id": id, "timestamp-ms": now}));
-    push(&mut next, "metadata-log", json!({"metadata-file": at, "timestamp-ms": meta["last-updated-ms"]}));
-    next["refs"]["main"] = json!({"snapshot-id": id, "type": "branch"});
-    next
 }
 
 /// Write a table's files and commit their snapshot, on top of its current metadata (`at`, `meta`),
@@ -750,7 +736,7 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
         // (None: committed. Some: another writer's came first; an own table's pointer is named where it is now)
         let lost: Option<String> = match way {
             Way::Outside(spec) if spec.options.contains_key("namespace") => (!crate::read_iceberg::rest_commit(lake, url, &spec.options, current, &snap, scope).await?).then(String::new),
-            _ => match (way, way.kept(crate::read_iceberg::commit_file(lake, url, &at, &next_metadata(&meta, &at, &snap), scope)).await?) {
+            _ => match (way, way.kept(crate::read_iceberg::commit_snapshot(lake, url, &at, &meta, &snap, scope)).await?) {
                 (_, None) => Some(String::new()), // (another writer's next file is there: read where the table is now)
                 (Way::Outside(_), Some(_)) => None,
                 // (in a transaction, I9t: the file is its statement's; its COMMIT moves the pointer to its last one)
@@ -811,13 +797,6 @@ fn iceberg_duplicate(s: &Value) -> Value {
         out["rows"] = json!(rows);
     }
     out
-}
-
-fn push(v: &mut Value, key: &str, item: Value) {
-    match v[key].as_array_mut() {
-        Some(a) => a.push(item),
-        None => v[key] = json!([item]),
-    }
 }
 
 /// A partition field's Avro type: what its transform gives.

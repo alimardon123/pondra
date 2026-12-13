@@ -256,6 +256,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod lineage; // (`pondra.lineage`: the edges the catalog, the history and the measures record, step 12)
 #[cfg(feature = "lake")] mod column_lineage; // (the columns each column's values come from: tags that follow the data, Q3)
 #[cfg(feature = "lake")] mod iceberg;
+#[cfg(feature = "lake")] mod iceberg_own;
 #[cfg(feature = "doors")] mod iceberg_rest;
 #[cfg(feature = "doors")] mod iceberg_sign;
 #[cfg(feature = "lake")] mod inbox;
