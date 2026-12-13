@@ -13682,7 +13682,7 @@ mod tests {
                     let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap();
                     match crate::iceberg_own::prepare(&app.lake, t, &meta, &asked, None, &crate::auth::Principal::node()).await.unwrap_or_else(|e| panic!("{e:?}")) {
                         crate::iceberg_own::Prepared::Ready(r) => r,
-                        crate::iceberg_own::Prepared::Done(_) => panic!("not in yet"),
+                        crate::iceberg_own::Prepared::Done(_) | crate::iceberg_own::Prepared::Unchanged(_) => panic!("not in yet"),
                     }
                 }
             };
@@ -13698,6 +13698,20 @@ mod tests {
             crate::iceberg_own::moved(&app, ready).await.unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM one").await.unwrap(), "1");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "2");
+            // (through the route: a transaction one of whose tables has its change in already, and another not, is another
+            // commit's: 409, and the other table doesn't move; one that changes nothing on a table goes with the rest)
+            let (f3, r3, b3) = engine_parquet(&app, "one", "f3.parquet", vec![("a", 1, longs(vec![4])), ("b", 2, texts_of(vec!["w"]))]).await;
+            let c1 = engine_commit(&app, "one", &[(0, &f3, r3, b3, "PARQUET")], "append").await;
+            door_commit(&app, &node, "one", &c1).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let (f4, r4, b4) = engine_parquet(&app, "two", "f4.parquet", vec![("a", 1, longs(vec![5])), ("b", 2, texts_of(vec!["v"]))]).await;
+            let c2 = engine_commit(&app, "two", &[(0, &f4, r4, b4, "PARQUET")], "append").await;
+            let change = |t: &str, c: &serde_json::Value| { let mut c = c.clone(); c["identifier"] = serde_json::json!({"namespace": ["default"], "name": t}); c };
+            let (status, _) = crate::iceberg_rest::transaction_as(&app, &node, &serde_json::json!({"table-changes": [change("one", &c1), change("two", &c2)]})).await.expect_err("one's change is in");
+            assert_eq!(status.as_u16(), 409);
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "2", "two didn't move");
+            let nothing = serde_json::json!({"requirements": [], "updates": []});
+            crate::iceberg_rest::transaction_as(&app, &node, &serde_json::json!({"table-changes": [change("one", &nothing), change("two", &c2)]})).await.unwrap_or_else(|e| panic!("{:?}", e.1));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM two").await.unwrap(), "3");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

@@ -39,11 +39,12 @@ pub(crate) struct Ready {
     next: Value,
 }
 
-/// An own table's commit, prepared (`prepare`): ready for the leader, or in already (a retry after an answer that was lost:
-/// the table as it is now).
+/// An own table's commit, prepared (`prepare`): ready for the leader; in already (`Done`: a retry after an answer that was
+/// lost); or one that changes nothing (`Unchanged`). Both of those answer the table as it is now.
 pub(crate) enum Prepared {
     Ready(Ready),
     Done(Value),
+    Unchanged(Value),
 }
 
 /// The updates a commit to an own table may hold; any other is refused by name (`taken`).
@@ -70,7 +71,7 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
     // removes none. Checked, and answered as the table is, nothing written: as the published path does, `iceberg_rest::update`)
     let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
     if updates.iter().all(nothing) {
-        return Ok(Prepared::Done(answer(&at, current)));
+        return Ok(Prepared::Unchanged(answer(&at, current)));
     }
     taken(name, &updates)?;
     let snapshots: Vec<&Value> = updates.iter().filter(|u| u["action"] == "add-snapshot").map(|u| &u["snapshot"]).collect();
@@ -123,12 +124,12 @@ pub(crate) async fn moved(app: &crate::app::App, ready: Vec<Ready>) -> Result<Ve
         }
         return Ok(now);
     }
-    // (answered once this node reads each pointer where the leader moved it, as the published path waits, `published`: an
-    // engine's next load through this node finds its commit; ten seconds at most)
+    // (answered once this node reads each pointer moved on from where the commit read it, as the published path waits,
+    // `published`: an engine's next load through this node finds its commit, or a later one on top of it; ten seconds at most)
     for r in &ready {
         for _ in 0..200 {
             let here = app.lake.cat.meta(&crate::store::table_key(&r.pointer.table)).await.ok().flatten();
-            if here.as_ref().and_then(|m| m.ext.as_ref()).and_then(|e| e.urls.first()) == Some(&r.pointer.to) {
+            if here.as_ref().and_then(|m| m.ext.as_ref()).and_then(|e| e.urls.first()).is_some_and(|now| *now != r.pointer.from) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -141,7 +142,7 @@ pub(crate) async fn moved(app: &crate::app::App, ready: Vec<Ready>) -> Result<Ve
 #[cfg(feature = "doors")]
 pub(crate) async fn commit(app: &crate::app::App, name: &str, meta: &TableMeta, asked: &Value, who: &crate::auth::Principal) -> Result<Value, Refusal> {
     match prepare(&app.lake, name, meta, asked, None, who).await? {
-        Prepared::Done(now) => Ok(now),
+        Prepared::Done(now) | Prepared::Unchanged(now) => Ok(now),
         Prepared::Ready(r) => Ok(moved(app, vec![r]).await?.remove(0)),
     }
 }
@@ -173,7 +174,7 @@ pub(crate) async fn add_columns(app: &crate::app::App, name: &str, columns: &[(S
     // (the door's refusal as SQL's: a 409 is a statement to run again, a 403 a right missing)
     let said = |(status, body): Refusal| crate::codes::coded(match status.as_u16() { 409 => "40001", 403 => "42501", 400 => "0A000", _ => "XX000" }, body["error"]["message"].as_str().unwrap_or_default().to_string());
     match prepare(lake, name, &meta, &asked, Some(job), who).await.map_err(said)? {
-        Prepared::Done(now) => Ok(now),
+        Prepared::Done(now) | Prepared::Unchanged(now) => Ok(now),
         Prepared::Ready(r) => Ok(moved(app, vec![r]).await.map_err(said)?.remove(0)),
     }
 }
@@ -423,7 +424,7 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
 const MINUTE_MS: i64 = 60_000;
 
 /// The most bytes of a manifest list or a manifest read (64 MB): one bigger is refused, so a commit can't fill the node.
-const MANIFEST_MAX: usize = 64 << 20;
+const MANIFEST_MAX: u64 = 64 << 20;
 
 /// `uri` as a path in the lake under `under` (the table's folder, or its `metadata/`), else refused naming which.
 fn inside(lake: &Lake, name: &str, uri: &Value, under: &str) -> Result<String, Refusal> {
@@ -433,10 +434,13 @@ fn inside(lake: &Lake, name: &str, uri: &Value, under: &str) -> Result<String, R
 
 /// The records of the Avro file at `path` (a manifest list, a manifest), MANIFEST_MAX bytes at most.
 async fn records_at(lake: &Lake, path: String) -> Result<Vec<Value>, Refusal> {
-    let bytes = lake.object(&path).await.map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))?;
-    if bytes.len() > MANIFEST_MAX {
-        return Err(bad(format!("{path}: {} bytes, over the {} MB a manifest of an own table's commit may be", bytes.len(), MANIFEST_MAX >> 20)));
+    // (its size first, from the bucket: one over the cap is refused before a byte of it is read)
+    let (store, at) = lake.reader(&path).map_err(failed)?;
+    let size = store.head(&at).await.map_err(|e| bad(format!("{path}: {e}")))?.size;
+    if size > MANIFEST_MAX {
+        return Err(bad(format!("{path}: {size} bytes, over the {} MB a manifest of an own table's commit may be", MANIFEST_MAX >> 20)));
     }
+    let bytes = lake.object(&path).await.map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))?;
     crate::avro::records(&bytes).map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))
 }
 

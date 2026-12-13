@@ -2741,6 +2741,17 @@ pub(crate) async fn defining(app: &crate::app::App, lake: &Lake, table: &str, wa
 }
 
 #[cfg(feature = "doors")]
+impl Defining {
+    /// Its lease renewed (`locks::renew_places`): a change of several statements renews it before each, so the lock lasts
+    /// while the change runs, however long, and lapses only once its node stops renewing it.
+    pub(crate) fn renewed(&self) {
+        if let Some(place) = &self.0 {
+            crate::locks::renew_places(vec![place.clone()]);
+        }
+    }
+}
+
+#[cfg(feature = "doors")]
 impl Drop for Defining {
     fn drop(&mut self) {
         if let Some(place) = self.0.take() {

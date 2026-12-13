@@ -629,6 +629,12 @@ pub(crate) async fn update_as(app: &crate::statement::App, who: &crate::auth::Pr
     update(axum::extract::State(app.clone()), axum::Extension(who.clone()), axum::extract::Path((ns.to_string(), table.to_string())), bytes::Bytes::from(asked.to_string())).await
 }
 
+/// The door's transaction as a test asks it (`transaction`).
+#[cfg(test)]
+pub(crate) async fn transaction_as(app: &crate::statement::App, who: &crate::auth::Principal, asked: &Value) -> Result<axum::http::StatusCode, Refusal> {
+    transaction(axum::extract::State(app.clone()), axum::Extension(who.clone()), bytes::Bytes::from(asked.to_string())).await
+}
+
 /// The door's create as a test asks it (`create`).
 #[cfg(test)]
 pub(crate) async fn create_as(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, asked: &Value) -> Reply {
@@ -927,7 +933,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         // (one engine's change of a table's definition at a time, the cluster over: its requirements are checked against
         // the table as it is once the lock is held, so two changes made from one version can't both pass, audit 12-13 L8)
         let wait = std::time::Duration::from_secs(10);
-        let _held = crate::iceberg::defining(&app, &lake, &name, wait).await.map_err(|e| match crate::codes::of(&e) {
+        let held = crate::iceberg::defining(&app, &lake, &name, wait).await.map_err(|e| match crate::codes::of(&e) {
             "55P03" => conflict(format!("{name}: another engine's change of its definition held it for {}s: send this one again", wait.as_secs())),
             code => exception(code, crate::codes::said(&e), Doing::Commit),
         })?;
@@ -949,6 +955,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         let changed = !sql.is_empty();
         sql.extend(comments);
         for s in &sql {
+            held.renewed();
             as_caller(&app, &who, s, Doing::Commit).await?;
         }
         return published(&lake, &name, &current, changed).await;
@@ -979,7 +986,7 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
 async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
-    let (mut ready, mut kinds) = (vec![], std::collections::BTreeSet::new());
+    let (mut ready, mut kinds, mut done) = (vec![], std::collections::BTreeSet::new(), 0);
     for change in asked["table-changes"].as_array().into_iter().flatten() {
         let ns: Vec<&str> = change["identifier"]["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
         let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
@@ -999,8 +1006,10 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         let name = crate::text::join(&schema, table);
         crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
         if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
-            if let crate::iceberg_own::Prepared::Ready(r) = crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
-                ready.push(r);
+            match crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
+                crate::iceberg_own::Prepared::Ready(r) => ready.push(r),
+                crate::iceberg_own::Prepared::Done(_) => done += 1,
+                crate::iceberg_own::Prepared::Unchanged(_) => {}
             }
             at = Some(lake);
             continue;
@@ -1014,6 +1023,11 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
             commits.push(c);
         }
         at = Some(lake);
+    }
+    // (a transaction's tables move together: some of its changes in already and others not is another commit's, as the
+    // leader says of such a batch, `write::record_pointer`)
+    if done > 0 && !ready.is_empty() {
+        return Err(conflict(format!("some of the transaction's tables have its changes in already and others don't, so it isn't the one that went in: {CONFLICT}")));
     }
     if !ready.is_empty() {
         crate::iceberg_own::moved(&app, ready).await.map_err(door)?;
