@@ -142,18 +142,6 @@ class Expr:
     def cast(self, dtype):
         return Expr(_cast_sql(self.sql, sql_type(dtype)), self.name)
 
-    def not_(self):
-        return ~self
-
-    def is_null(self):
-        return Expr(f"({self.sql} IS NULL)", self.name)
-
-    def is_not_null(self):
-        return Expr(f"({self.sql} IS NOT NULL)", self.name)
-
-    def is_nan(self):
-        return self._fn("isnan")
-
     def is_in(self, values):
         if isinstance(values, Frame):
             return Expr(f"({self.sql} IN ({values.sql}))", self.name)
@@ -163,15 +151,6 @@ class Expr:
         lo, hi = (">=" if closed in ("both", "left") else ">"), ("<=" if closed in ("both", "right") else "<")
         return Expr(f"({self.sql} {lo} {expr(lower).sql} AND {self.sql} {hi} {expr(upper).sql})", self.name)
 
-    def fill_null(self, value):
-        return self._fn("coalesce", value)
-
-    def fill_nan(self, value):
-        return Expr(f"CASE WHEN isnan({self.sql}) THEN {expr(value).sql} ELSE {self.sql} END", self.name)
-
-    def abs(self):
-        return self._fn("abs")
-
     def round(self, decimals=0, mode="half_to_even"):
         """Polars' rounding: a half to the even neighbour (SQL's round() goes away from zero)."""
         if mode != "half_to_even":
@@ -179,20 +158,8 @@ class Expr:
         x, k = f"({self.sql} * {10 ** decimals})", 10 ** decimals
         return Expr(f"(CASE WHEN abs({x} - trunc({x})) = 0.5 THEN 2 * round({x} / 2) ELSE round({x}) END / {k})", self.name)
 
-    def sqrt(self):
-        return self._fn("sqrt")
-
-    def exp(self):
-        return self._fn("exp")
-
     def log(self, base=math.e):
         return self._fn("ln") if base == math.e else Expr(f"log({_literal(base)}, {self.sql})", self.name)
-
-    def floor(self):
-        return self._fn("floor")
-
-    def ceil(self):
-        return self._fn("ceil")
 
     def clip(self, lower=None, upper=None):  # (null stays null: SQL's greatest() skips nulls)
         e = self if lower is None else Expr(f"greatest({self.sql}, {expr(lower).sql})", self.name)
@@ -200,47 +167,11 @@ class Expr:
         return Expr(f"CASE WHEN {self.sql} IS NULL THEN NULL ELSE {e.sql} END", self.name)
 
     # aggregations (Polars names; `std` and `var` with ddof=1)
-    def sum(self):
-        return self._fn("sum")
-
-    def mean(self):
-        return self._fn("avg")
-
-    def min(self):
-        return self._fn("min")
-
-    def max(self):
-        return self._fn("max")
-
-    def count(self):
-        return self._fn("count")
-
-    def n_unique(self):
-        return Expr(f"count(DISTINCT {self.sql}) + max(CASE WHEN {self.sql} IS NULL THEN 1 ELSE 0 END)", self.name)  # (Polars counts null as a value)
-
-    def first(self):
-        return self._fn("first_value")
-
-    def last(self):
-        return self._fn("last_value")
-
-    def median(self):
-        return self._fn("median")
-
     def std(self, ddof=1):
         return self._fn("stddev_samp" if ddof == 1 else "stddev_pop")
 
     def var(self, ddof=1):
         return self._fn("var_samp" if ddof == 1 else "var_pop")
-
-    def quantile(self, q):
-        return Expr(f"approx_percentile_cont({_literal(q)}) WITHIN GROUP (ORDER BY {self.sql})", self.name)
-
-    def any(self):
-        return self._fn("bool_or")
-
-    def all(self):
-        return self._fn("bool_and")
 
     # windows
     def over(self, partition_by=None, order_by=None, descending=False):
@@ -269,6 +200,77 @@ class Expr:
             return f"CASE WHEN {self.sql} IS NULL THEN NULL ELSE {r} END"
         return Expr(place("", []), self.name, place)
 
+    # --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
+    def not_(self):
+        return Expr(f"(NOT {self.sql})", self.name)
+
+    def is_null(self):
+        return Expr(f"({self.sql} IS NULL)", self.name)
+
+    def is_not_null(self):
+        return Expr(f"({self.sql} IS NOT NULL)", self.name)
+
+    def is_nan(self):
+        return Expr(f"isnan({self.sql})", self.name)
+
+    def fill_null(self, value):
+        return Expr(f"coalesce({self.sql}, {expr(value).sql})", self.name)
+
+    def fill_nan(self, value):
+        return Expr(f"CASE WHEN isnan({self.sql}) THEN {expr(value).sql} ELSE {self.sql} END", self.name)
+
+    def abs(self):
+        return Expr(f"abs({self.sql})", self.name)
+
+    def sqrt(self):
+        return Expr(f"sqrt({self.sql})", self.name)
+
+    def exp(self):
+        return Expr(f"exp({self.sql})", self.name)
+
+    def floor(self):
+        return Expr(f"floor({self.sql})", self.name)
+
+    def ceil(self):
+        return Expr(f"ceil({self.sql})", self.name)
+
+    def sum(self):
+        return Expr(f"sum({self.sql})", self.name)
+
+    def mean(self):
+        return Expr(f"avg({self.sql})", self.name)
+
+    def min(self):
+        return Expr(f"min({self.sql})", self.name)
+
+    def max(self):
+        return Expr(f"max({self.sql})", self.name)
+
+    def count(self):
+        return Expr(f"count({self.sql})", self.name)
+
+    def n_unique(self):
+        return Expr(f"count(DISTINCT {self.sql}) + max(CASE WHEN {self.sql} IS NULL THEN 1 ELSE 0 END)", self.name)
+
+    def first(self):
+        return Expr(f"first_value({self.sql})", self.name)
+
+    def last(self):
+        return Expr(f"last_value({self.sql})", self.name)
+
+    def median(self):
+        return Expr(f"median({self.sql})", self.name)
+
+    def quantile(self, q):
+        return Expr(f"approx_percentile_cont({_literal(q)}) WITHIN GROUP (ORDER BY {self.sql})", self.name)
+
+    def any(self):
+        return Expr(f"bool_or({self.sql})", self.name)
+
+    def all(self):
+        return Expr(f"bool_and({self.sql})", self.name)
+    # --- end of the verbs from tools/frame_verbs.json ---
+
     @property
     def str(self):
         return _Str(self)
@@ -287,26 +289,8 @@ class _Str:
     def _f(self, f, *args):
         return self.e._fn(f, *[lit(a) if not isinstance(a, Expr) else a for a in args])
 
-    def to_lowercase(self):
-        return self._f("lower")
-
-    def to_uppercase(self):
-        return self._f("upper")
-
-    def len_chars(self):
-        return self._f("character_length")
-
-    def len_bytes(self):
-        return self._f("octet_length")
-
     def contains(self, pattern, literal=False):
         return Expr(f"(strpos({self.e.sql}, {_literal(pattern)}) > 0)", self.e.name) if literal else self._f("regexp_like", pattern)
-
-    def starts_with(self, prefix):
-        return self._f("starts_with", prefix)
-
-    def ends_with(self, suffix):
-        return self._f("ends_with", suffix)
 
     def replace(self, pattern, value, literal=False):
         return self._f("regexp_replace", re.escape(pattern) if literal else pattern, value)
@@ -320,14 +304,34 @@ class _Str:
     def strip_chars(self, characters=None):
         return self._f("trim") if characters is None else Expr(f"btrim({self.e.sql}, {_literal(characters)})", self.e.name)
 
-    def split(self, by):
-        return self._f("string_to_array", by)
-
     def to_date(self, format=None):
         return self._f("to_date") if format is None else self._f("to_date", format)
 
     def to_datetime(self, format=None):
         return self._f("to_timestamp") if format is None else self._f("to_timestamp", format)
+
+    # --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
+    def to_lowercase(self):
+        return Expr(f"lower({self.e.sql})", self.e.name)
+
+    def to_uppercase(self):
+        return Expr(f"upper({self.e.sql})", self.e.name)
+
+    def len_chars(self):
+        return Expr(f"character_length({self.e.sql})", self.e.name)
+
+    def len_bytes(self):
+        return Expr(f"octet_length({self.e.sql})", self.e.name)
+
+    def starts_with(self, prefix):
+        return Expr(f"starts_with({self.e.sql}, {expr(prefix).sql})", self.e.name)
+
+    def ends_with(self, suffix):
+        return Expr(f"ends_with({self.e.sql}, {expr(suffix).sql})", self.e.name)
+
+    def split(self, by):
+        return Expr(f"string_to_array({self.e.sql}, {expr(by).sql})", self.e.name)
+    # --- end of the verbs from tools/frame_verbs.json ---
 
 
 class _Dt:
@@ -338,24 +342,6 @@ class _Dt:
     def __init__(self, e):
         self.e = e
 
-    def _part(self, part):
-        return Expr(_cast_sql(f"date_part('{part}', {self.e.sql})", "BIGINT"), self.e.name)
-
-    year = lambda s: s._part("year")
-    month = lambda s: s._part("month")
-    day = lambda s: s._part("day")
-    hour = lambda s: s._part("hour")
-    minute = lambda s: s._part("minute")
-    second = lambda s: s._part("second")
-    quarter = lambda s: s._part("quarter")
-    ordinal_day = lambda s: s._part("doy")
-
-    def weekday(self):  # (Monday 1 … Sunday 7)
-        return Expr(_cast_sql(f"(date_part('dow', {self.e.sql}) + 6) % 7 + 1", "BIGINT"), self.e.name)
-
-    def date(self):
-        return Expr(f"CAST({self.e.sql} AS DATE)", self.e.name)
-
     def truncate(self, every):
         """Down to the start of its `every`: "1h", "15m", "1d", "1mo"…"""
         n, unit = re.fullmatch(r"(\d+)([a-z]+)", every).groups()
@@ -363,9 +349,6 @@ class _Dt:
         if n == "1":
             return Expr(f"date_trunc('{unit}', {self.e.sql})", self.e.name)
         return Expr(f"date_bin(INTERVAL '{n} {unit}s', {self.e.sql}, TIMESTAMP '1970-01-01')", self.e.name)
-
-    def strftime(self, format):
-        return Expr(f"to_char({self.e.sql}, {_literal(format)})", self.e.name)
 
     def epoch(self, time_unit="us"):
         # The microseconds since 1970 in integers, then whole units floored as Polars floors them (a float would round
@@ -377,6 +360,41 @@ class _Dt:
             return Expr(f"{u} * 1000", self.e.name)
         d = {"s": 1_000_000, "ms": 1_000}[time_unit]
         return Expr(f"({u} - (({u} % {d}) + {d}) % {d}) / {d}", self.e.name)
+
+    # --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
+    def year(self):
+        return Expr(f"CAST(pondra_truncate(date_part('year', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def month(self):
+        return Expr(f"CAST(pondra_truncate(date_part('month', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def day(self):
+        return Expr(f"CAST(pondra_truncate(date_part('day', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def hour(self):
+        return Expr(f"CAST(pondra_truncate(date_part('hour', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def minute(self):
+        return Expr(f"CAST(pondra_truncate(date_part('minute', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def second(self):
+        return Expr(f"CAST(pondra_truncate(date_part('second', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def quarter(self):
+        return Expr(f"CAST(pondra_truncate(date_part('quarter', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def ordinal_day(self):
+        return Expr(f"CAST(pondra_truncate(date_part('doy', {self.e.sql})) AS BIGINT)", self.e.name)
+
+    def weekday(self):
+        return Expr(f"CAST(pondra_truncate((date_part('dow', {self.e.sql}) + 6) % 7 + 1) AS BIGINT)", self.e.name)
+
+    def date(self):
+        return Expr(f"CAST({self.e.sql} AS DATE)", self.e.name)
+
+    def strftime(self, format):
+        return Expr(f"to_char({self.e.sql}, {_literal(format)})", self.e.name)
+    # --- end of the verbs from tools/frame_verbs.json ---
 
 
 def col(name):

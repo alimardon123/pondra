@@ -1524,6 +1524,15 @@ pub(crate) fn timing(lake: &Lake, view: &str, r: &Rerun, work: &Work, took: Dura
     timings(lake, view, r, |t| t.ran(work, took));
 }
 
+/// Forgets view `view`'s `Timings` here, as a node that has run it none: a test's pick is then decided by its rules alone, not
+/// by a busy runner's clock (the weighing gate, `Timings::unweighed`, answers before the rules otherwise).
+#[cfg(test)]
+pub(crate) fn forget_timings(lake: &Lake, view: &str) {
+    if let Ok(kept) = lake.state::<Kept>() {
+        kept.timings.lock().unwrap_or_else(|e| e.into_inner()).remove(view);
+    }
+}
+
 /// Why a GROUP BY over joins kept by key runs whole though its pick would read its change (`to_run`, F5 item 4b, Q10):
 /// its last run here from its steps' keys took a tenth more than its last whole one (at least `SLOWER` more), fewer than `AGAIN` whole runs ago.
 /// None otherwise, or with no such runs here.

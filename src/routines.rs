@@ -287,9 +287,9 @@ fn options(p: &mut Parser, o: &mut Options) -> Result<()> {
 pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool) -> Result<Value> {
     let r = spelled(r)?;
     let name = crate::ddl::new_name(lake, name).await?;
-    ensure!(r.kind != Kind::Procedure || !crate::workspace::is_run(crate::text::split(&name).1), "{name}: run is Pondra's own procedure (CALL run('etl/orders.sql') runs a file of the lake's)");
-    ensure!(r.kind != Kind::Procedure || !crate::apply::is_own(crate::text::split(&name).1), "{name}: plan, apply, status and capture are Pondra's own procedures (CALL apply('files/sales', env => 'prod'))");
-    ensure!(r.kind != Kind::Procedure || !crate::git::is_own(crate::text::split(&name).1), "{name}: git_checkout, git_status, git_commit, git_pull and git_pull_request are Pondra's own procedures (CALL git_commit('sales', 'message'))");
+    if let Some(p) = own_procedure(crate::text::split(&name).1) {
+        ensure!(r.kind != Kind::Procedure, "{name}: {}", p.reserved);
+    }
     clash(lake, &name, &r).await?;
     if let Some(old) = lake.cat.get::<Routine>(&key(&name)).await? {
         ensure!(replace, "{} {name} already exists (CREATE OR REPLACE {})", old.what(), r.what().to_uppercase());
@@ -1213,7 +1213,7 @@ pub fn split(text: &str) -> Vec<String> {
 
 /// One statement that another statement answered with, as a procedure's body is run: here, as its caller, one deeper
 /// (`Who::depth`, which a procedure's CALL counts too). An installed extension's statement answers with these
-/// (`extension::answered`, step 15-5).
+/// (`ext_host::answered`, step 15-5).
 #[cfg(feature = "wasm-host")]
 pub(crate) async fn deeper(app: &App, sql: &str, who: &Who, job: Option<String>) -> Result<Answer> {
     ensure!(who.depth < 16, "statements answered with statements, 16 deep (a loop?)");
@@ -1270,8 +1270,8 @@ pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, s
 /// One statement's outcome, a locking read in a transaction (`txn::locked_read`) first: its rows, locked.
 async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     match crate::txn::locked_read(app, sql, &who.scope).await? {
-        Some(rows) => Ok(Answer::rows(rows)),
-        None => one_of(app, sql, who, job).await,
+        Some(rows) => Ok(Answer::rows(crate::app::cut(rows, who.scope.max_rows())?.0)), // (SELECT … FOR UPDATE in a transaction: a door's answer, cut as a query's is)
+        None => one_of(app, sql, who, job, true).await,
     }
 }
 
@@ -1279,7 +1279,10 @@ async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> R
 /// body's last statement was.
 pub(crate) fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Kind::new("CALL"), None) }
 
-pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
+/// One statement's outcome. `door`: its answer is the one its door is sent, which `MAX_ROWS` cuts (`app::cut`), a query's
+/// as a RETURNING's or a writing WITH's; a writing WITH's own parts (`with_writes::steps`) are read whole, as the parts after
+/// them read their rows.
+pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {
@@ -1299,12 +1302,8 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
         return Ok(Answer::done(app.checkpoint().await?).kinded(crate::answer::Kind::new("CHECKPOINT"), None));
     }
     if let Some((name, args)) = call_of(sql) {
-        let answer = if crate::workspace::is_run(&name) {
-            Box::pin(crate::workspace::run(app, &args, who, job, None)).await // (a file of the lake's: ADR-033)
-        } else if crate::apply::is_own(&name) {
-            Box::pin(crate::apply::call(app, &name, &args, who)).await // (a project in the workspace, planned or applied: ADR-047 §4)
-        } else if crate::git::is_own(&name) {
-            Box::pin(crate::git::call(app, &name, &args, who)).await // (a Git folder of the workspace: ADR-060 §8)
+        let answer = if let Some(p) = own_procedure(&name) {
+            (p.call)(app, &name, &args, who, job, None).await // (Pondra's own: a file of the lake's, ADR-033; a project, ADR-047 §4; a Git folder, ADR-060 §8)
         } else {
             let (local, r, row) = Box::pin(prepared(app, &name, &args, who.clone())).await?;
             Box::pin(run(app, local, r, row, who, job, None)).await
@@ -1355,11 +1354,20 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>) 
     if let Some(w) = crate::with_writes::of(sql) {
         let w = w?;
         let kind = w.kind();
-        return Box::pin(crate::with_writes::run(app, &w, who, job)).await.map(|a| a.kinded(kind, None)); // (a WITH that writes: its writes in one transaction, then its answer)
+        let cap = who.scope.max_rows().filter(|_| door);
+        let answer = Box::pin(crate::with_writes::run(app, &w, who, job)).await?.kinded(kind, None); // (a WITH that writes: its writes in one transaction, then its answer)
+        if cap.is_none() {
+            return Ok(answer);
+        }
+        let mut whole = answer.whole().await?; // (`MAX_ROWS`: cut as a query's answer is; its writes ran whole)
+        whole.rows = crate::app::cut(std::mem::take(&mut whole.rows), cap)?.0;
+        return Ok(whole.answer());
     }
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
-        return Ok(Answer::rows(vec![Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?]).kinded(kind, None)); // (INSERT … RETURNING: the rows it wrote)
+        let rows = Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
+        let (rows, _) = crate::app::cut(vec![rows], who.scope.max_rows().filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
+        return Ok(Answer::rows(rows).kinded(kind, None));
     }
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
@@ -1598,7 +1606,7 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
         }
-        last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")))).await?);
+        last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true)).await?);
     }
     last.context("no statement to run")
 }
@@ -1749,12 +1757,12 @@ fn start<'a>(app: &'a App, name: &'a str, args: &'a [FunctionArg], column: &'a s
         ensure!(!crate::protect::applying(), "an apply's statements don't start a procedure (pondra.start, START CALL): it would run after the apply ends, outside its record. CALL it, which waits for it");
         let id = crate::runs::new_id();
         let (app2, id2) = (app.clone(), id.clone());
-        if crate::workspace::is_run(name) {
-            let args = args.to_vec();
-            crate::workspace::arguments(app, &args, &who.scope).await?; // (its mistakes: said now, not only in the log)
+        if let Some((p, check)) = own_procedure(name).and_then(|p| p.start.map(|check| (p, check))) {
+            let (args, name) = (args.to_vec(), name.to_string());
+            check(app, &args, &who.scope).await?; // (its mistakes: said now, not only in the log)
             let node = app2.lake.node.clone();
             node.tasks.spawn_as(crate::auth::caller(), async move {
-                let _ = Box::pin(crate::workspace::run(&app2, &args, who, job, Some(id2))).await;
+                let _ = (p.call)(&app2, &name, &args, who, job, Some(id2)).await;
             });
         } else {
             let (local, r, row) = Box::pin(prepared(app, name, args, who.clone())).await?;
@@ -1887,6 +1895,50 @@ impl Pythons {
 
     /// This build's Python, if it has one.
     pub fn get() -> Option<&'static Python> { crate::registry::get().find::<Pythons>().and_then(|p| p.0) }
+}
+
+/// One of Pondra's own procedures, which an extension adds, called by its name with or without `pondra.`, in any case
+/// (`CALL run(…)`, `CALL pondra.apply(…)`, `CALL git_commit(…)`): `apply::PROJECT` adds the project extension's.
+pub struct OwnProcedure {
+    /// Its names, lower-case, without `pondra.`.
+    pub names: &'static [&'static str],
+    /// What a `CREATE PROCEDURE` under one of its names is told, after "<name>: ".
+    pub reserved: &'static str,
+    /// `CALL` it: the name it was called by, its arguments, the caller, the job, and the run's id (`START CALL`'s).
+    #[allow(clippy::type_complexity)]
+    pub call: for<'a> fn(&'a App, &'a str, &'a [FunctionArg], Who, Option<String>, Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>>,
+    /// Its arguments checked before `START CALL` starts it (its mistakes said now, not only in the log); None: it isn't
+    /// started so, and START CALL takes its name as any other.
+    #[allow(clippy::type_complexity)]
+    pub start: Option<for<'a> fn(&'a App, &'a [FunctionArg], &'a Scope) -> futures::future::BoxFuture<'a, Result<()>>>,
+}
+
+/// The registry's section of Pondra's own procedures, as the build's extensions add them.
+#[derive(Default)]
+pub struct OwnProcedures(Vec<&'static OwnProcedure>);
+
+impl crate::registry::Section for OwnProcedures {
+    const NAME: &'static str = "own procedures";
+
+    /// No two share a name: a CALL by it would run only the first.
+    fn check(&self, _: &crate::registry::Registry) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        match self.0.iter().flat_map(|p| p.names).find(|n| !seen.insert(**n)) {
+            Some(n) => Err(format!("two own procedures are named {n}")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl OwnProcedures {
+    pub fn add(&mut self, p: &'static OwnProcedure) { self.0.push(p) }
+}
+
+/// The build's own procedure called `name` (`pondra.` before it or not, any case), if an extension adds one.
+fn own_procedure(name: &str) -> Option<&'static OwnProcedure> {
+    let lower = name.to_ascii_lowercase();
+    let short = lower.strip_prefix("pondra.").unwrap_or(&lower);
+    crate::registry::get().find::<OwnProcedures>()?.0.iter().copied().find(|p| p.names.contains(&short))
 }
 
 /// Python, ready to run `what` (as its refusal names it: `the Python procedure p`), or why not: this build leaves Python

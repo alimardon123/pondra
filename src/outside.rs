@@ -45,7 +45,7 @@ pub struct Named<'a> {
 }
 
 /// What a lake keeps of its publishing (invariant 301): its rounds take turns (`one`), and each table's metadata as it was
-/// last published, by its key (`seen`), so a table that hasn't changed since is skipped without loading its manifests.
+/// last published, by its name (`seen`), so a table that hasn't changed since is skipped without loading its manifests.
 /// Two lakes in one process publish apart: a table of one is never taken as seen by the other's.
 pub struct Round {
     one: tokio::sync::Mutex<()>,
@@ -79,7 +79,7 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
         false => None,
     };
     let tables: Vec<(String, TableMeta)> = match &written {
-        None => lake.cat.scan::<TableMeta>("t/", "t0").await?,
+        None => crate::store::TABLES.all(&lake.cat).await?,
         Some(names) => {
             let mut names: Vec<String> = names.iter().cloned().chain(named.iter().map(|n| n.table.to_string())).collect();
             (names.sort(), names.dedup());
@@ -87,7 +87,7 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
             for name in names {
                 let key = table_key(&name);
                 match lake.cat.get::<TableMeta>(&key).await {
-                    Ok(Some(meta)) => tables.push((key, meta)),
+                    Ok(Some(meta)) => tables.push((name, meta)),
                     Ok(None) => {} // (dropped since)
                     Err(e) => {
                         lake.cat.missed("publish"); // (the next call reads every table)
@@ -99,20 +99,20 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
         }
     };
     // (a staged table of a CREATE OR REPLACE TABLE is published once it has taken the old table's place: `replace::replace`)
-    let tables: Vec<_> = tables.into_iter().filter(|(key, _)| crate::sys::staged_for(&key[2..]).is_none()).collect();
+    let tables: Vec<_> = tables.into_iter().filter(|(name, _)| crate::sys::staged_for(name).is_none()).collect();
     // (the version of ours each table's new version stands for, the newest commit this node's reads include: read after
     // their entries, so every file they name was committed at or before it, and a version restored to it never loses a row
     // the copy showed, L1 12-02)
     let at = lake.visible();
-    let changed: Vec<_> = tables.iter().filter(|(key, meta)| named.iter().any(|n| key[2..] == *n.table) || kept.seen.lock().unwrap().get(key) != Some(&print(meta))).collect();
+    let changed: Vec<_> = tables.iter().filter(|(name, meta)| named.iter().any(|n| n.table == name.as_str()) || kept.seen.lock().unwrap().get(name) != Some(&print(meta))).collect();
     // Each table's formats publish at once (Delta's PUTs must not add to Iceberg's freshness every
     // round: `freshness.py --s3`), and the table's puts extend together only if all its formats
     // succeed. One table that fails (a bucket error, a schema it can't yet publish) is named and
     // left to the next round, and does not stop the other tables from publishing or being marked
     // seen. The good tables are committed, and the failures are returned, so a caller that must
     // publish (a DDL or a writer's commit) still sees them.
-    let done = futures::future::join_all(changed.iter().map(|(key, meta)| async move {
-        let table = &key[2..];
+    let done = futures::future::join_all(changed.iter().map(|(name, meta)| async move {
+        let table = name.as_str();
         // (each outside format's entry: one that waits for something, Iceberg for its struct files' field ids, publishes later)
         let views = meta.publish.iter().filter(|f| crate::outside::refused(meta, f).is_none()).filter_map(|f| crate::outside::named(f)).filter(|v| !(v.waits)(meta));
         let formats = futures::future::join_all(views.map(|v| (v.publish)(lake, table, meta, named.iter().find(|n| n.table == table), at)))
@@ -121,17 +121,17 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
         for r in formats {
             match r {
                 Ok(state) => puts.extend(state),
-                Err(e) => return ((*key).clone(), meta, Err(format!("{table}: {e:#}"))),
+                Err(e) => return ((*name).clone(), meta, Err(format!("{table}: {e:#}"))),
             }
         }
-        ((*key).clone(), meta, Ok(puts))
+        ((*name).clone(), meta, Ok(puts))
     }))
     .await;
     let (mut puts, mut failed, mut seen, mut again): (Vec<(String, Vec<u8>)>, Vec<String>, Vec<(String, u64)>, Vec<String>) = (vec![], vec![], vec![], vec![]);
-    for (key, meta, r) in done {
+    for (name, meta, r) in done {
         match r {
-            Ok(p) => { puts.extend(p); seen.push((key, print(meta))); }
-            Err(e) => { failed.push(e); again.push(key[2..].to_string()); }
+            Ok(p) => { puts.extend(p); seen.push((name, print(meta))); }
+            Err(e) => { failed.push(e); again.push(name); }
         }
     }
     if !puts.is_empty() {

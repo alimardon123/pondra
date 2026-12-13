@@ -49,11 +49,14 @@ pub struct Metrics {
     /// Background loops that fail without failing a request, by `JOBS`: counted here, so a stall that otherwise shows only
     /// on stderr is visible in `/metrics` and `/stats`.
     failed: [AtomicU64; JOBS.len()],
+    /// The series each metric's samples had past its cap (`node_metrics::samples`) at its last read, by its name: set at
+    /// each read, not added to, and 0 removes the metric (so it lists only the metrics cut at their last read).
+    pub cut: std::sync::Mutex<std::collections::HashMap<&'static str, u64>>,
 }
 
 /// The background loops a node counts the failures of: tiering, publishing, window emission, streaming tasks, checkpoints,
 /// the monitors' sweep.
-const JOBS: [&str; 6] = ["tiering", "publish", "emission", "tasks", "checkpoint", "monitors"];
+pub const JOBS: [&str; 6] = ["tiering", "publish", "emission", "tasks", "checkpoint", "monitors"];
 
 impl Metrics {
     pub fn job_failed(&self, job: &str) {
