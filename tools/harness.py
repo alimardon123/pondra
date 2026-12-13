@@ -35760,12 +35760,15 @@ def doors():
                         out.append(None)
                         continue
                     cur.execute(st)
+                    if cur.description is None:  # (a statement that gives no columns gives no rows: None, as HTTP's answer is)
+                        out.append(None)
+                        continue
                     try:
                         out.append([list(r) for r in cur.fetchall()])
-                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words)
+                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words; any other fetch error is reported)
                         if not txn and "reads only" in str(e):
                             return "refused: " + str(e).splitlines()[0][:160]
-                        out.append(None)
+                        raise
         except Exception as e:
             meta = {(k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v) for k, v in (getattr(e, "details", None) or [])}  # (ADBC: the status's metadata)
             return meta.get("x-pondra-sqlstate") or "refused: " + str(e).splitlines()[0][:160]
@@ -35863,7 +35866,10 @@ finally {{ await db.close?.(); }}"""
     browser = chromium(pw)
     via = {"http": via_http, "python": via_python, "postgres": via_postgres, "flight": via_flight, "javascript": via_javascript, "mcp": via_mcp, "cli": via_cli, "console": via_console}
     matrix, checks = {}, {}
-    no_session = {"USE a schema": {"flight"}}  # (USE needs a session: Flight SQL has none, so it's refused by name there)
+    # (USE needs a session: Flight SQL has none, so it's refused by name there. Both this and docs/doors.json's temporary
+    # functions and secrets at flight rest on that rule, but they test different statements: USE is no statement entry
+    # (`pondra.statements` lists none), so no generated row can list it, and this hand feature is its check at Flight.)
+    no_session = {"USE a schema": {"flight"}}
     for i, door in enumerate(DOORS):
         for name, (stmts, right) in features(i + 1).items():
             try:
@@ -35882,8 +35888,9 @@ finally {{ await db.close?.(); }}"""
     # one, else its statement with each `…` as `d_x`) run at every door, which must answer its code and, where the door
     # gives the message, its words (HTTP's: the entry's `refused` text). Each taken entry's example runs at every door, in
     # one session a door, with `{n}` a name of that door's (`g<door><row>`). HTTP's answers are the reference, and a door
-    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with a
-    # marker between the scripts; a batch that errs runs each of its scripts again alone.
+    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with RESET ALL
+    # and a marker after each script (a session's USE or SET leaks into no other example); a batch that errs runs each of its
+    # scripts again alone. HTTP's last answer of an example must be rows, or the example shows nothing and fails.
     listing = q("SELECT statement, refused, example, code FROM pondra.statements")
     doors_json = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "doors.json")))
     listed = {(d["door"], d["statement"]): d for d in doors_json["differences"]}
@@ -35917,9 +35924,11 @@ finally {{ await db.close?.(); }}"""
     def named(stmts, i, j, again=""):  # (the statements of one example with its names: door i's, row j's; `again` marks a script run again alone)
         return [s.replace("{n}", f"g{i}{j}{again}") for s in stmts]
     gen_matrix, gen_passed, gen_total = {}, 0, 0
+    looked = set()  # (door, statement) of each listing a row ran: a listing none runs is stale (below)
     for r in refused_rows:
         script = [r.get("example")] if r.get("example") else [r["statement"].replace("…", "d_x")]
         reference = run("http", script)
+        looked.update((door, r["statement"]) for door in DOORS)
         words = r.get("refused")[:100]  # (the lake's words, as a door's text cuts them short)
         gen_total += 1
         row = {door: cell_of(r["statement"], door, reference, run(door, script), words) for door in DOORS}
@@ -35930,8 +35939,8 @@ finally {{ await db.close?.(); }}"""
     marker = lambda k: f"SELECT 'entry {k}' AS pondra_entry"
     def batched(door, i):
         stmts = []
-        for j, r in enumerate(taken_rows):
-            stmts += named(r.get("example").split(";\n"), i, j) + [marker(j)]
+        for j, r in enumerate(taken_rows):  # (RESET ALL before each marker: a USE or SET of one example is not the next one's; its answer comes before the marker)
+            stmts += named(r.get("example").split(";\n"), i, j) + ["RESET ALL", marker(j)]
         got = run(door, stmts)
         if not isinstance(got, list):
             print(f"generated rows: {door}'s one-process run answered {str(got)[:300]!r}: each script runs alone", file=sys.stderr)
@@ -35939,7 +35948,7 @@ finally {{ await db.close?.(); }}"""
         segments, cur, k = [], [], 0
         for ans in got:
             if ans == [["entry %d" % k]]:
-                segments.append(cur)
+                segments.append(cur[:-1])  # (without RESET ALL's answer, the last before the marker: `{"command":"RESET"}` in the shell)
                 cur, k = [], k + 1
             else:
                 cur.append(ans)
@@ -35950,10 +35959,14 @@ finally {{ await db.close?.(); }}"""
     for j, r in enumerate(taken_rows):
         gen_total += 1
         reference = references[j]
+        looked.update((door, r["statement"]) for door in DOORS)
         row = {}
         for i, door in enumerate(DOORS):
             if isinstance(reference, str):
                 row[door] = f"WRONG: HTTP refuses the example: {reference}"
+                continue
+            if not reference or reference[-1] is None:  # (HTTP's last answer must be rows: an example that shows nothing fails)
+                row[door] = f"WRONG: HTTP's last answer is no rows, so the example shows nothing"
                 continue
             if door == "http":  # (the reference itself: its names are already made)
                 got = reference
@@ -35966,6 +35979,8 @@ finally {{ await db.close?.(); }}"""
         gen_passed += all(v in ("ok", "listed") for v in row.values())
     for name, row in gen_matrix.items():
         checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
+    stale = [f"{door} {name}" for door, name in listed if (door, name) not in looked]  # (a listing that no row looks up: its example went or was renamed)
+    checks["docs/doors.json: every listing is looked up by a row" + (f" (listed, but no row runs it: {'; '.join(stale)})" if stale else "")] = not stale
     checks[f"generated rows: {gen_passed} of {gen_total} pass ({without_example} taken entries have no example)"] = gen_passed == gen_total
     browser.close()
     pw.stop()
@@ -40145,7 +40160,7 @@ def memorylake():
 SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
         "waits": 72, "serverless": 70, "compacting": 70, "upkeep": 150, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
         "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
-        "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
+        "users": 29, "pace": 25, "found": 24, "doors": 197, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
         "load": 20, "table_checks": 20, "whole_rules": 20, "references": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
         "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
         "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
