@@ -812,7 +812,7 @@ async fn exists(axum::extract::State(app): axum::extract::State<crate::statement
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     let name = crate::text::join(&schema, &table);
     may_read(&name)?;
-    let served = crate::iceberg::is_published(&lake, &name).await.unwrap_or(false) || lake.table_meta_if(&name).await.ok().flatten().is_some_and(|m| crate::iceberg::unserved(&m).is_none());
+    let served = crate::iceberg::is_published(&lake, &name).await.unwrap_or(false) || lake.table_meta_if(&name).await.ok().flatten().is_some_and(|m| crate::iceberg::unserved(&m).is_none() || crate::iceberg_own::is_own(&m));
     served.then_some(axum::http::StatusCode::NO_CONTENT).ok_or_else(no_table)
 }
 
@@ -865,6 +865,10 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
     let name = crate::text::join(&schema, &table);
     crate::writer::may_commit(None, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the commit: {e}")))?;
+    if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
+        // (a table this lake keeps in Iceberg: its own metadata, committed as it asks, I9 piece 10)
+        return crate::iceberg_own::commit(&app, &name, &meta, &asked, &who).await.map(axum::Json).map_err(door);
+    }
     let creates = asked["requirements"].as_array().into_iter().flatten().any(|r| r["type"] == "assert-create");
     let current = match loaded(&lake, &name).await {
         // (a staged create's commit sent again, its table made: its files still to take, or taken once)
@@ -938,10 +942,20 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
 
 /// `POST /v1/transactions/commit`: another engine's changes to several tables of a database, as
 /// one commit (ADR-029 §7): all of them, or none. Each is taken as a table's own commit is
-/// (`update`); a schema change goes on its own.
+/// (`update`); a schema change goes on its own. Own tables' changes (I9 piece 10) are one move of their pointers
+/// (`iceberg_own::moved`); a transaction over own tables and Pondra's is refused in 1.0.
 async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
+    let (mut ready, mut kinds) = (vec![], std::collections::BTreeSet::new());
+    for change in asked["table-changes"].as_array().into_iter().flatten() {
+        let ns: Vec<&str> = change["identifier"]["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
+        let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
+        kinds.insert(crate::iceberg_own::own(&lake, &crate::text::join(&schema, change["identifier"]["name"].as_str().unwrap_or_default())).await.is_some());
+    }
+    if kinds.len() > 1 {
+        return Err(bad("a transaction over tables this lake keeps in Iceberg and Pondra's own: commit each kind alone, in 1.0".into()));
+    }
     for change in asked["table-changes"].as_array().into_iter().flatten() {
         let id = &change["identifier"];
         let ns: Vec<&str> = id["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
@@ -952,6 +966,13 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         let table = id["name"].as_str().unwrap_or_default();
         let name = crate::text::join(&schema, table);
         crate::writer::may_commit(None, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+        if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
+            if let crate::iceberg_own::Prepared::Ready(r) = crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
+                ready.push(r);
+            }
+            at = Some(lake);
+            continue;
+        }
         let current = match loaded(&lake, &name).await {
             Ok(current) => current,
             Err(_) => return Err(unpublished(&lake, &name, &format!("{}.{table}", ns.join("."))).await),
@@ -961,6 +982,9 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
             commits.push(c);
         }
         at = Some(lake);
+    }
+    if !ready.is_empty() {
+        crate::iceberg_own::moved(&app, ready).await.map_err(door)?;
     }
     if let (Some(lake), false) = (at, commits.is_empty()) {
         commit(&app, &lake, commits).await?;

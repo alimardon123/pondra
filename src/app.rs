@@ -549,10 +549,13 @@ impl App {
 
     /// An own table's metadata pointer moved (I9d, `write_outside::own`): checked and committed here under the lake's lock when
     /// this node leads, else asked of the leader (`/cluster/pointer`).
-    pub async fn record_pointer(&self, p: crate::adopt::Pointer) -> anyhow::Result<Value> {
-        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Pointer(p)).await };
+    pub async fn record_pointer(&self, p: crate::adopt::Pointer) -> anyhow::Result<Value> { self.record_pointers(vec![p]).await }
+
+    /// Own tables' pointers moved together (a REST transaction's, I9 piece 10): all of them, or none (`write::record_pointer`).
+    pub async fn record_pointers(&self, ps: Vec<crate::adopt::Pointer>) -> anyhow::Result<Value> {
+        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Pointer(ps)).await };
         let _guard = self.lock.lock().await;
-        crate::write::record_pointer(&self.lake, seq, p).await
+        crate::write::record_pointer(&self.lake, seq, ps).await
     }
 
     /// Where this node gets commit numbers (`log::To::reserve`): its own sequencer, or the leader's.
