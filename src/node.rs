@@ -9019,8 +9019,8 @@ mod tests {
     }
 
     /// J8 P9 (L1's review): the records' bound in its rarer parts. `o$deleted`'s segments after `now`: a row a commit since
-    /// took out, which a read as of `now` brings back, widens the span of the change; and a join key that is a table's 33rd
-    /// column. The rows' weighing is held to it (`weighed_bound`'s checks, as of an earlier `now` too).
+    /// took out, which a read as of `now` brings back, widens the span of the change; a join key that is a table's 33rd
+    /// column; and a file commit merged with older files inside the window (its bounds the added file's). The rows' weighing is held to it (`weighed_bound`'s checks, as of an earlier `now` too).
     #[tokio::test]
     async fn a_join_views_records_bound_its_change_in_its_rarer_parts() {
         crate::auth::as_node(async {
@@ -9068,6 +9068,26 @@ mod tests {
             let w = weighed_bound(&lake, "jw", "a row of a table with 33 columns, filed").await;
             assert_eq!(c_id(&w, "w", 2), long(5, 5));
             refreshed_as_its_query(&app, "jw", "seg, n, s", "seg", "a row of a table with 33 columns").await;
+            // (a file commit's rows merged with older files inside the window: no tier round filed any of the window's rows,
+            // so the files its commits added hold them all, and stage 1 sets the merged file aside, its bounds the added
+            // file's, nothing read and nothing logged, L1 12-13)
+            run("CREATE TABLE f (c_id BIGINT, amt BIGINT)".into()).await;
+            for i in 1..=7 {
+                run(format!("INSERT INTO f VALUES ({i}, 1)")).await;
+                app.tier_all(0).await.unwrap();
+            }
+            run("CREATE MATERIALIZED VIEW jf SCHEDULE '1 day' AS SELECT c.seg, count(*) AS n, sum(f.amt) AS s FROM f JOIN c ON f.c_id = c.c_id GROUP BY c.seg".into()).await;
+            by_key_over_joins(&lake, "jf").await;
+            refreshed_as_its_query(&app, "jf", "seg, n, s", "seg", "made").await;
+            let files = crate::write::write_files(&lake, &lake.session(), "f", "SELECT 150 AS c_id, 1 AS amt", "bulk-f", None).await.unwrap().expect("files to record");
+            app.record_files(files).await.unwrap();
+            let me = app.members.me().to_string();
+            assert!(crate::tier::maintain(&lake, "f", std::slice::from_ref(&me), &me, true, None).await.unwrap(), "f's small files merged");
+            let f = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("f")).await.unwrap().unwrap();
+            assert_eq!(f.files.len(), 1, "the file commit's file merged with the older ones: {:?}", f.files.iter().map(|f| f.rows).collect::<Vec<_>>());
+            let w = weighed_bound(&lake, "jf", "a file commit merged with older files").await;
+            assert_eq!((c_id(&w, "f", 0), w.logged), (long(150, 150), 0), "the added file's bounds");
+            refreshed_as_its_query(&app, "jf", "seg, n, s", "seg", "a file commit merged with older files").await;
             marks.abort();
         })
         .await

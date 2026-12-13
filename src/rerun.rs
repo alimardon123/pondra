@@ -2376,7 +2376,8 @@ impl Spans {
 /// A part that may also hold rows from before `done` (a tier round filed them with the change's, a merge rewrote files
 /// together) is at stage 2 spanned from what put the change there instead: the window's segments a tier round filed, as the
 /// log holds them, and the files its commits added, by their bounds. A view run again holds the log from its last run on
-/// (`floor`), so those segments are there.
+/// (`floor`), so those segments are there. Where no tier round filed any of the window's rows, the files its commits added
+/// hold them all (a merge put one with older files), so stage 1 sets such a part aside too, nothing read.
 ///
 /// A keyed table's change is its commits' rows in the window, file commits' too, whose keys `moved_rows` takes: the files its
 /// commits added and, where a tier round filed some of the window, the files whose versions meet it, by their bounds; its log
@@ -2427,6 +2428,10 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
         // log holds them) and the files its commits added (their bounds), which between them hold every row the window
         // wrote, L1 12-13 M1. One with no versions kept may be such a part)
         let across = |part: &dyn crate::bounds::Ranged| part.longs(VERSION).is_none_or(|(lo, _)| lo <= done as i64);
+        // (such a part is set aside at stage 2, and at stage 1 too where no tier round filed any of the window's rows: then
+        // the files its commits added hold them all, a merge having put them there, and bound it with no read, L1 12-13)
+        let filed_count: u64 = filed().map(|(_, s)| rows_in(s, name)).sum();
+        let aside = tail || filed_count == 0;
         let mut straddled = false;
         if keyed.is_empty() {
             for f in &m.files {
@@ -2436,7 +2441,7 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
                 };
                 if meets {
                     straddled |= wide;
-                    if !(wide && tail) {
+                    if !(wide && aside) {
                         push(&mut parts, f, f.nulls.as_ref());
                     }
                 }
@@ -2445,12 +2450,12 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
                 for man in crate::query::facts(lake, m, false).await?.manifests.iter().filter(|x| in_window(*x, done, *end)) {
                     let wide = across(man);
                     straddled |= wide;
-                    if !(wide && tail) {
+                    if !(wide && aside) {
                         push(&mut parts, man, man.nulls.as_ref());
                     }
                 }
             }
-        } else if filed().any(|(_, s)| rows_in(s, name) > 0) {
+        } else if filed_count > 0 {
             // (a keyed table's commits a tier round has filed: their keys within the files whose versions meet the window,
             // by those files' bounds, no row of them read, L1 12-13 M2)
             for f in m.files.iter().filter(|f| f.lineage.as_ref().map_or(in_window(*f, done, *end), |l| l.version > done && l.version <= *end)) {
@@ -2463,7 +2468,7 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
                 push(&mut parts, d, d.nulls.as_ref());
             }
         }
-        let filed_rows: u64 = if straddled { filed().map(|(_, s)| rows_in(s, name)).sum() } else { 0 };
+        let filed_rows: u64 = if straddled { filed_count } else { 0 };
         let past: u64 = logs().map(|(_, s)| rows_in(s, name)).sum();
         logged = logged.saturating_add(past).saturating_add(filed_rows);
         // (the log's rows: past its files' mark from this node's kept tail, which a whole run's read takes next, or where
