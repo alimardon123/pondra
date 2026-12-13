@@ -325,7 +325,8 @@ pub struct Status {
     /// What the statement was, as Postgres's command tag names it (`Kind`): set by the statement's dispatcher
     /// (`routines::one_of`, `one_in`). None: a query (SELECT).
     pub kind: Option<Kind>,
-    /// The tag's count where it isn't rows sent: MOVE's rows moved. (A write's count is `said`'s `rows`.)
+    /// The tag's count where it isn't rows sent: MOVE's rows moved, a RETURNING's rows written (`MAX_ROWS` may send fewer:
+    /// `pg::counted`). (A write with no rows answer counts in `said`'s `rows`.)
     pub rows: Option<u64>,
     /// How the statement changed its session's transaction (BEGIN, COMMIT…), which Postgres's status byte shows.
     pub txn: Option<Txn>,

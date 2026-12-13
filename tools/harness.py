@@ -14697,8 +14697,8 @@ def max_rows():
     checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
         all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
             and r["count"] == [{"n": 10}] for r in returned.values())
-    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows sent (INSERT 0 3, as pgwire counts any rows), all 10 inserted"] = \
-        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 3" and pg_returned["count"] == [{"n": 10}] \
+    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), all 10 inserted"] = \
+        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] \
         and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
     checks["...and a SELECT … FOR UPDATE in a transaction (ann granted UPDATE on u) sends 3 rows after the WARNING"] = \
         len(locked.get("rows") or []) == 3 and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in locked.get("notices", []))
