@@ -12537,7 +12537,8 @@ mod tests {
     /// apply's `current` as it was before the listing (step 5 piece 3), verbatim from origin/main: its seven scans and the
     /// statements they write. `current_reads_the_listing_and_says_what_the_scans_said` holds the listing's `current` to it.
     async fn current_by_scans(lake: &crate::store::Lake) -> anyhow::Result<std::collections::BTreeMap<String, crate::apply::Current>> {
-        use crate::apply::{key, Current, Kind, Shape};
+        use crate::apply::{key, Current, Kind};
+        use crate::applies::Shape;
         use std::collections::BTreeMap;
         use crate::objects::{ident, materialized_sql, name_sql as quoted, routine_sql, table_sql, task_sql};
         use crate::store::TableMeta;
