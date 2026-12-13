@@ -12937,9 +12937,10 @@ mod tests {
             for t in ["n", "ice"] {
                 run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{{\"b\":1,\"a\":2}}', 'ab   ', 'a')")).await.unwrap();
             }
-            let text = |t: &str| run_sql(&app, &node, &format!("SELECT j, v || '|' FROM {t}"));
-            assert_eq!(text("ice").await.unwrap(), text("n").await.unwrap());
-            assert_eq!(text("ice").await.unwrap(), "{\"a\": 2, \"b\": 1} ab |");
+            let text = |t: &str| format!("SELECT j, v || '|' FROM {t}");
+            let ice = run_sql(&app, &node, &text("ice")).await.unwrap();
+            assert_eq!(ice, run_sql(&app, &node, &text("n")).await.unwrap());
+            assert_eq!(ice, "{\"a\": 2, \"b\": 1} ab |");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
             // (a column whose storage is text, INET: its values are cast as the lake table's are, `typed::check` skips it)
             run_sql(&app, &node, "CREATE TABLE ni (ip INET)").await.unwrap();
@@ -12947,9 +12948,9 @@ mod tests {
             for t in ["ni", "icei"] {
                 run_sql(&app, &node, &format!("INSERT INTO {t} VALUES ('10.0.0.1')")).await.unwrap();
             }
-            let ip = |t: &str| run_sql(&app, &node, &format!("SELECT ip::text FROM {t}"));
-            assert_eq!(ip("icei").await.unwrap(), ip("ni").await.unwrap());
-            assert_eq!(ip("icei").await.unwrap(), "10.0.0.1");
+            let ip = run_sql(&app, &node, "SELECT ip::text FROM icei").await.unwrap();
+            assert_eq!(ip, run_sql(&app, &node, "SELECT ip::text FROM ni").await.unwrap());
+            assert_eq!(ip, "10.0.0.1");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
