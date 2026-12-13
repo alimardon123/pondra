@@ -48,11 +48,11 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 }
 
 /// DataFusion's state with Pondra's config (`optimize::config`: TIMESTAMPTZ in UTC, …) and its column types
-/// (`column_types::sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
+/// (`column_sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
 /// (`session`) and the one a CREATE TABLE's declared columns are read in (`write::declared`).
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
-    let types = Arc::new(crate::column_types::sql::Named(config.options().clone()));
+    let types = Arc::new(crate::column_sql::Named(config.options().clone()));
     SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
 }
 
@@ -62,7 +62,7 @@ pub fn typed(config: SessionConfig) -> SessionStateBuilder {
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     let state = typed(config.with_information_schema(true)).with_runtime_env(rt);
     let mut state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
-    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_types::sql::Compared)); // (ip = '10.0.0.1')
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_sql::Compared)); // (ip = '10.0.0.1')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
@@ -87,6 +87,15 @@ pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> {
         state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
     });
     &OWN
+}
+
+/// The registry's plan errors (`planned_in`): each entry rewords a plan error in its own part's terms, or answers None for one it
+/// leaves alone. The first that rewords one wins; a build with none keeps DataFusion's error as it is.
+#[derive(Default)]
+pub struct Rewords(pub Vec<fn(&datafusion::error::DataFusionError, &str) -> Option<anyhow::Error>>);
+
+impl crate::registry::Section for Rewords {
+    const NAME: &'static str = "plan errors";
 }
 
 /// The registry's functions section (designs/redesign/redesign.md §6): the sets of functions sessions have, each added by
@@ -286,6 +295,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::page_records::Counted>();
             states.add::<crate::ext::Stores>();
             states.add::<crate::ext::Tokens>();
+            states.add::<crate::table_formats::Current>(); // (the current metadata of the tables another format keeps, by file: table_formats.rs)
             states.add::<crate::outside::Round>(); // (the publishing round's turn and what it last published: outside.rs)
             states.add::<crate::spmd::Shuffles>();
             states.add::<crate::history::History>();
@@ -409,7 +419,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
-    crate::column_types::sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
+    crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
     crate::dialect_fns::register(&ctx); // safe_divide(a, b): BigQuery's, typed by its arguments
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
     crate::fvar::register_parts(&ctx); // pondra_mean_parts(x), pondra_var_parts(x): what a view keeps for an average and a variance
@@ -740,7 +750,7 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
-    // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `pattern::reworded`)
+    // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
     let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
@@ -760,7 +770,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
-        crate::pattern::reworded(crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str))), sql)
+        let e = crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str)));
+        let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
+        rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
     Ok(plan)
 }

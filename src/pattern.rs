@@ -667,9 +667,10 @@ pub async fn open_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -
 
 /// A plan error for a measure with the name of a column of its input, in the refusal a lake table's rows get (42701): the
 /// duplicate or ambiguous field DataFusion names is the measure's, when the rewrite's window (`pondra_match`) names it as a measure's
-/// alias. Any other error passes as it is. ALL ROWS PER MATCH gives both the measure and the input's column; ONE ROW PER
-/// MATCH gives the measure next to a PARTITION BY column, or to another measure of the same name.
-pub fn reworded(err: DataFusionError, sql: &str) -> anyhow::Error {
+/// alias. ALL ROWS PER MATCH gives both the measure and the input's column; ONE ROW PER
+/// MATCH gives the measure next to a PARTITION BY column, or to another measure of the same name. Any other error is left
+/// alone (None): `engine::Rewords`.
+pub fn reworded(err: &DataFusionError, sql: &str) -> Option<anyhow::Error> {
     let name = match err.find_root() {
         DataFusionError::SchemaError(e, _) => match e.as_ref() {
             SchemaError::DuplicateUnqualifiedField { name } => Some(name.clone()),
@@ -681,12 +682,12 @@ pub fn reworded(err: DataFusionError, sql: &str) -> anyhow::Error {
     };
     let measure = name.filter(|n| sql.contains("pondra_match") && [format!("AS {n}"), format!("AS \"{n}\"")].iter().any(|a| sql.contains(a.as_str())));
     match measure {
-        Some(name) if sql.contains("EXCLUDE") => coded(
+        Some(name) if sql.contains("EXCLUDE") => Some(coded(
             "42701",
             format!("MATCH_RECOGNIZE: the measure {name} has the name of a column of its input; ALL ROWS PER MATCH gives both, so name the measure otherwise"),
-        ),
-        Some(name) => coded("42701", format!("MATCH_RECOGNIZE: the measure {name} has the name of a PARTITION BY column or of another measure: name each one apart")),
-        None => anyhow::Error::new(err),
+        )),
+        Some(name) => Some(coded("42701", format!("MATCH_RECOGNIZE: the measure {name} has the name of a PARTITION BY column or of another measure: name each one apart"))),
+        None => None,
     }
 }
 
@@ -2782,5 +2783,30 @@ mod tests {
         let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches)?.to_string();
         assert!(text.contains("a''b"), "{sql}\n  became {out}\n{text}");
         Ok(())
+    }
+
+    /// `sql`'s unoptimized plan as a view's query is planned (`rewritten` first), over an empty `ticker` (symbol, day, price),
+    /// with the pattern functions registered, as `rerun`'s tests plan it.
+    #[cfg(feature = "lake")]
+    async fn planned(sql: &str) -> anyhow::Result<datafusion::logical_expr::LogicalPlan> {
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::prelude::SessionContext;
+        use std::sync::Arc;
+        let ctx = SessionContext::new();
+        crate::matcher::register(&ctx);
+        let ticker = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true), Field::new("day", DataType::Int64, true), Field::new("price", DataType::Int64, true)]));
+        let table = datafusion::datasource::MemTable::try_new(ticker.clone(), vec![vec![RecordBatch::new_empty(ticker)]])?;
+        ctx.register_table("ticker", Arc::new(table))?;
+        Ok(ctx.sql(&rewritten(sql)?).await?.into_unoptimized_plan())
+    }
+
+    #[cfg(feature = "lake")]
+    #[tokio::test]
+    async fn keys_of_a_match_recognize_are_its_partition() {
+        for rows in ["ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW", "ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW", "ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW", "ALL ROWS PER MATCH AFTER MATCH SKIP TO NEXT ROW"] {
+            let sql = format!("SELECT * FROM ticker MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY day MEASURES strt.day AS start_day {rows} PATTERN (strt down+ up+) DEFINE down AS down.price < PREV(down.price), up AS up.price > PREV(up.price)) AS m");
+            assert_eq!(crate::rerun::keys(&planned(&sql).await.unwrap()).unwrap(), ["symbol"], "{rows}");
+        }
     }
 }

@@ -27,6 +27,7 @@ use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -69,7 +70,7 @@ pub struct View {
     pub rerun: Option<crate::rerun::Rerun>,
     /// A MATCH_RECOGNIZE with EMIT FINAL (`matches.rs`): each match written once, when it is decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matches: Option<crate::matches::Matches>,
+    pub matches: Option<Matches>,
     /// The tables a GROUP BY view joins besides its source (`joined`, M18b): a write to one, and a change under its source,
     /// works the groups it touches out again in its commit (`rework`), as a change it can't take from its rows does
     /// (M18a). Each is `TableMeta::looked_up`, so its INSERTs are carried out as changes. (A view made before M18b has none:
@@ -97,6 +98,40 @@ pub struct View {
     /// `MATCH_RECOGNIZE` (kept by their own rules), and for one an older Pondra made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub how: Vec<String>,
+}
+
+/// The state of a view made from a MATCH_RECOGNIZE with EMIT FINAL: the id of this view (one made again under the name is
+/// another), the time column the watermark follows and its lateness and idle time, P (the most rows a PREV reaches back),
+/// the PARTITION BY columns, whether the pattern has WITHIN, and the query in open mode (`inner`) and over the matches
+/// (`outer`, None when there is nothing to do over them).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Matches {
+    pub id: String,
+    pub time: String,
+    pub lateness_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    pub look: u64,
+    pub part: Vec<String>,
+    pub within: bool,
+    pub inner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer: Option<String>,
+}
+
+impl Matches {
+    pub(crate) fn held_of(name: &str) -> String { format!("{name}$held") }
+
+    pub(crate) fn resume_of(name: &str) -> String { format!("{name}$resume") }
+
+    /// The producers a matches view's rows and progress are written under by its id (`views::job_id`; what goes when it is dropped or
+    /// detached): its matches, its held rows, its resume rows and its late rows. (The state tables are keyed: their deletes are rows of theirs.)
+    pub fn producers(job: &str) -> Vec<String> {
+        ["", "$held", "$resume", "$late"].iter().map(|p| format!("match:{job}{p}")).collect()
+    }
+
+    /// The state tables a matches view keeps besides its own: its held rows and its resume rows.
+    pub fn tables(name: &str) -> Vec<String> { vec![Self::held_of(name), Self::resume_of(name)] }
 }
 
 /// A view that keeps each group once, when it's over (`EMIT FINAL`). Its GROUP BY has one
@@ -296,9 +331,18 @@ impl View {
     pub fn inline(&self) -> bool { self.sessions.is_none() && self.join.is_none() && self.rerun.is_none() && self.matches.is_none() }
 }
 
-/// A view's stored text as it was written, with the measures' and MATCH_RECOGNIZE's rewrites taken back
-/// (`measures::written`, `pattern::shown`): what every door that shows a definition shows.
-pub fn shown(sql: &str) -> String { crate::pattern::shown(&crate::measures::written(sql)).into_owned() }
+/// A view's stored text as it was written, with the extensions' rewrites taken back (`TakenBack`: the measures', then
+/// MATCH_RECOGNIZE's): what every door that shows a definition shows.
+pub fn shown(sql: &str) -> String {
+    let taken = crate::registry::get().find::<TakenBack>().map_or(&[][..], |t| &t.0[..]);
+    let mut s = Cow::Borrowed(sql);
+    for (_, back) in taken {
+        if let Cow::Owned(o) = back(&s) {
+            s = Cow::Owned(o);
+        }
+    }
+    s.into_owned()
+}
 
 /// What a caller may see of a view's query, or of a name or expression taken from it: `text`, for a caller whose `scope` may see
 /// code (`rights::Scope::shows_code`), and nothing for any other user. A view's query names the tables under it and the filters
@@ -311,7 +355,7 @@ pub fn producers(job: &str) -> Vec<String> {
     let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
     p.extend(["expect", "rejects"].map(|kept| format!("fill:{job}:{kept}")));
     p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job))]);
-    p.extend(crate::matches::producers(job));
+    p.extend(Matches::producers(job));
     p
 }
 
@@ -323,6 +367,53 @@ pub struct Keeps(pub Vec<fn(&str) -> Result<Option<String>>>);
 
 impl crate::registry::Section for Keeps {
     const NAME: &'static str = "materialized view queries";
+}
+
+/// What the match_recognize part does for the lake (ADR-073; `matches.rs`, `pattern.rs`): one, or none.
+pub struct Matching {
+    /// Whether a text may hold a MATCH_RECOGNIZE: a look before anything is parsed (`pattern::wanted`).
+    pub wanted: fn(&str) -> bool,
+    /// An EMIT FINAL view's statement without its EMIT FINAL: None with no MATCH_RECOGNIZE, else whether a subquery stands
+    /// before one (`pattern::under_emit_final`).
+    pub under_emit_final: fn(&str) -> Option<bool>,
+    /// Registers the pattern's window functions with a session, last (`matcher::register`).
+    pub register: fn(&datafusion::prelude::SessionContext),
+    /// CREATE MATERIALIZED VIEW … MATCH_RECOGNIZE … EMIT FINAL, as `once::create` hands it over (`matches::create`).
+    pub create: for<'a> fn(&'a Lake, &'a str, &'a str, Options, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<()>>,
+    /// One run of a matches view, on the leader (`matches::run`).
+    pub run: for<'a> fn(&'a Lake, &'a std::sync::Arc<crate::log::Sequencer>, &'a std::sync::Arc<crate::lake_lock::LakeLock>, &'a str, &'a View, &'a Matches) -> futures::future::BoxFuture<'a, Result<crate::runs::Did>>,
+    /// The state of the matches views `views` no longer has (`matches::forget`).
+    pub forget: fn(&Lake, &[(String, View)]),
+}
+
+/// The registry's match_recognize part: one, or none.
+#[derive(Default)]
+pub struct Matchings(Option<&'static Matching>);
+
+impl crate::registry::Section for Matchings {
+    const NAME: &'static str = "match_recognize";
+}
+
+impl Matchings {
+    pub fn set(&mut self, m: &'static Matching) { self.0 = Some(m) }
+    /// This build's match_recognize part, if it has one.
+    pub fn get() -> Option<&'static Matching> { crate::registry::get().find::<Matchings>().and_then(|m| m.0) }
+}
+
+/// Each extension's reverse of its own rewrite of a stored view's text (`shown`), applied lowest order first, whatever the
+/// registration order (MATCH_RECOGNIZE registers before SEMANTIC, lib.rs ~428).
+#[derive(Default)]
+pub struct TakenBack(Vec<(u8, for<'a> fn(&'a str) -> Cow<'a, str>)>);
+
+impl crate::registry::Section for TakenBack {
+    const NAME: &'static str = "view text as written";
+}
+
+impl TakenBack {
+    pub fn add(&mut self, order: u8, back: for<'a> fn(&'a str) -> Cow<'a, str>) {
+        let at = self.0.partition_point(|(o, _)| *o <= order);
+        self.0.insert(at, (order, back));
+    }
 }
 
 /// `CREATE MATERIALIZED VIEW … WITH (lateness = '10 seconds', idle = '1 minute') AS … EMIT FINAL`,
@@ -878,6 +969,9 @@ pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
     if other.is_some() {
         return Err(coded("0A000", "a view follows a table of this lake"));
     }
+    if let Some(f) = lake.cat.get::<TableMeta>(&table_key(&source)).await?.as_ref().and_then(|m| m.kept_by()) {
+        return Err(TableMeta::kept_elsewhere(&source, f, "a view doesn't follow it: its rows aren't in Pondra's log"));
+    }
     Ok(source)
 }
 
@@ -1081,12 +1175,20 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     }.await;
     // (its way: from a walk of its plan and what it reads of its source, kept from each change, by key or run whole, and
     // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
-    let seen = crate::rules_of_change::Source {
+    let mut seen = crate::rules_of_change::Source {
         name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
         joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
         ticks: moves.words(lag_secs).is_some(),
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
+    // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until
+    // then it runs whole at each tick, as it did before #1651, and CREATE says so; 12-13 audit L11)
+    let waits = seen.ticks && crate::rerun::over_joins(&plan) && crate::rules_of_change::fits_by_key(&plan, &seen)
+        && !crate::format::reached(lake, crate::format::JOINED_KEYS).await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    seen.ticks &= !waits;
+    if let Some(words) = moves.words(lag_secs).filter(|_| waits) {
+        crate::routines::heard(crate::answer::Notice::notice(format!("{name} reads more than one table: it is worked out by key at each tick ({words}) once every node runs a release that knows the lake's format {}; until then its whole query runs again at each tick. Make it again then to work it out by key", crate::format::JOINED_KEYS)));
+    }
     let way = crate::rules_of_change::way(&plan, &seen);
     let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
     // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
@@ -1123,7 +1225,9 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             false => {
                 // (12-11 audit L4: no key to work out by, so each tick reruns the whole query and compares its rows: said at
                 // CREATE, not only in EXPLAIN and pondra.flows)
-                crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                if !waits {
+                    crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                }
                 (Rule::Whole, format!("{words}: the whole query is run again at each tick"))
             }
         };
@@ -1851,7 +1955,9 @@ pub async fn emit_all(app: &crate::app::App) -> Result<()> {
     let (lake, Some(log), Some(seq)) = (&app.lake, &app.log, &app.seq) else { return Ok(()) };
     let views = VIEWS.all(&lake.cat).await?;
     forget_runs(lake, &views);
-    crate::matches::forget(lake, &views);
+    if let Some(m) = Matchings::get() {
+        (m.forget)(lake, &views)
+    }
     for (view, v) in views {
         if v.matches.is_none() && v.once.is_none() {
             if v.emit.is_some() || v.sessions.is_some() {
@@ -1863,7 +1969,10 @@ pub async fn emit_all(app: &crate::app::App) -> Result<()> {
         let job = format!("{}:{}", if v.matches.is_some() { "match" } else { "emit" }, job_id(&view, &v));
         hand_out(app, &view, identity(&v), "emission of", "view.emit", job, move |lake, name, v| async move {
             match (&v.matches, &v.once) {
-                (Some(m), _) => crate::matches::run(&lake, &log, &seq, &lock, &name, &v, m).await,
+                (Some(m), _) => match Matchings::get() {
+                    Some(h) => (h.run)(&lake, &seq, &lock, &name, &v, m).await,
+                    None => Err(coded("0A000", format!("{name}: a MATCH_RECOGNIZE view runs only in a build with the match_recognize part"))),
+                },
                 (_, Some(o)) => crate::once::emit(&lake, &log, &name, &v, o).await,
                 _ => Ok(crate::runs::Did::Nothing),
             }

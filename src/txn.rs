@@ -1282,6 +1282,9 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     }
     writable("ALTER TABLE")?;
     let Some((base, read)) = read_kept(lake, &name).await? else { return Ok(None) };
+    if base.kept_by().is_some() {
+        return Ok(None); // (one another format keeps runs at once, and is refused there: `ddl::alter_column`)
+    }
     let mut m = (*base).clone();
     let column = alter.column().to_string();
     let gone_column = m.stored(&column).map(str::to_string).filter(|_| matches!(alter, Alter::Drop { .. })); // (its stored name: a DROP takes the indexes on it)
@@ -2585,6 +2588,9 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
         crate::routines::heard(crate::answer::Notice::notice(note));
     }
     let stored = stored_table(lake, &name).await?;
+    if let Some(f) = stored.kept_by() {
+        return Err(TableMeta::kept_elsewhere(&name, f, "a write to it in a transaction isn't taken yet: run it outside BEGIN … COMMIT")); // (I9d: its snapshot commits at once)
+    }
     let meta = stored.logical_ref();
     refuse_change(lake, &name, &meta, stmt).await?;
     if insert.is_some() {

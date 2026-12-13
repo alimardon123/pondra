@@ -547,6 +547,17 @@ impl App {
         crate::iceberg::record(&self.lake, seq, c, &nodes, self.members.me(), self.retain_ms).await
     }
 
+    /// An own table's metadata pointer moved (I9d, `write_outside::own`): checked and committed here under the lake's lock when
+    /// this node leads, else asked of the leader (`/cluster/pointer`).
+    pub async fn record_pointer(&self, p: crate::adopt::Pointer) -> anyhow::Result<Value> { self.record_pointers(vec![p]).await }
+
+    /// Own tables' pointers moved together (a REST transaction's, I9 piece 10): all of them, or none (`write::record_pointer`).
+    pub async fn record_pointers(&self, ps: Vec<crate::adopt::Pointer>) -> anyhow::Result<Value> {
+        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Pointer(ps)).await };
+        let _guard = self.lock.lock().await;
+        crate::write::record_pointer(&self.lake, seq, ps).await
+    }
+
     /// Where this node gets commit numbers (`log::To::reserve`): its own sequencer, or the leader's.
     pub fn to(&self) -> crate::log::To {
         match &self.seq {
@@ -669,6 +680,7 @@ impl App {
         if crate::backup::frozen(&self.lake) {
             return Ok((Duration::ZERO, Duration::ZERO)); // (its tables never change: the tier step tends its clones' pins)
         }
+        crate::tier::own_upkeeps(&self.lake, &self.lock, self.retain_ms).await; // (I9g: the own tables the last hourly sweep queued, kept up outside the lake's lock, which each move takes)
         crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since: a tier step's folds too)
         let untidy: Vec<String> = {
             // Tables with files to merge or seal (bulk INSERTs don't go through the log), or history to let go.

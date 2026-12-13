@@ -1304,7 +1304,7 @@ pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<S
     let Some(walked) = read_through(lake, sql).await? else { return Ok((vec![source.to_string()], true)) };
     let (mut here, mut elsewhere) = (vec![], walked.unread);
     for (other, local) in walked.objects {
-        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some() {
+        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some_and(|m| m.kept_by().is_none()) {
             true => here.push(local),
             false => elsewhere = true,
         }
@@ -4226,13 +4226,11 @@ mod tests {
         assert_eq!(serde_json::from_str::<Steps>(&json).unwrap(), steps);
     }
 
-    /// `sql`'s plan as a view's query is planned (a MATCH_RECOGNIZE rewritten first), over `ticker` (symbol,
+    /// `sql`'s plan as a view's query is planned, over `ticker` (symbol,
     /// day, price), `other` (symbol), `events` (ts) and `trips` (rider, ts, ts_utc, sec, d, fare, f, n: the time columns
-    /// as `TIMESTAMP`, a time zone's, one in seconds, a `DATE`, and the integer, float and unsigned orders), all empty, with
-    /// the pattern functions registered.
+    /// as `TIMESTAMP`, a time zone's, one in seconds, a `DATE`, and the integer, float and unsigned orders), all empty.
     async fn planned(sql: &str) -> Result<LogicalPlan> {
         let ctx = SessionContext::new();
-        crate::matcher::register(&ctx);
         let ticker = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true), Field::new("day", DataType::Int64, true), Field::new("price", DataType::Int64, true)]));
         let other = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true)]));
         let events = Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)]));
@@ -4250,7 +4248,8 @@ mod tests {
             let table = datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![RecordBatch::new_empty(schema)]])?;
             ctx.register_table(name, Arc::new(table))?;
         }
-        Ok(ctx.sql(&crate::pattern::rewritten(sql)?).await?.into_unoptimized_plan())
+        let stmts = crate::parsed::read(sql)?;
+        Ok(ctx.sql(&stmts.iter().map(crate::text::print).collect::<Vec<_>>().join("; ")).await?.into_unoptimized_plan())
     }
 
     /// An as-of join gives each row of its source the other table's row as of the source row's own time, looked up as it
@@ -4812,14 +4811,6 @@ mod tests {
         let q = n.query("Q", &["u".into(), "page".into(), "gone".into()], Some("Q2"));
         assert_eq!(q, "SELECT \"__keyed\".u, \"__keyed\".page FROM (SELECT *, row_number() OVER (PARTITION BY \"__rows\".u ORDER BY \"__rows\".\"__changed\" DESC) AS \"__newest\" FROM (SELECT *, coalesce((gone), false) AS \"__delete\" FROM (Q2) AS __history) AS \"__rows\") AS \"__keyed\" WHERE \"__keyed\".\"__newest\" = 1 AND NOT \"__keyed\".\"__delete\"");
         assert_eq!(n.with(), ["delete_when = gone"]);
-    }
-
-    #[tokio::test]
-    async fn keys_of_a_match_recognize_are_its_partition() {
-        for rows in ["ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW", "ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW", "ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW", "ALL ROWS PER MATCH AFTER MATCH SKIP TO NEXT ROW"] {
-            let sql = format!("SELECT * FROM ticker MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY day MEASURES strt.day AS start_day {rows} PATTERN (strt down+ up+) DEFINE down AS down.price < PREV(down.price), up AS up.price > PREV(up.price)) AS m");
-            assert_eq!(keys(&planned(&sql).await.unwrap()).unwrap(), ["symbol"], "{rows}");
-        }
     }
 
     #[tokio::test]

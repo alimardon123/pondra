@@ -650,7 +650,7 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
         false => put_once(lake, &file(c), metadata.to_string().into_bytes()).await?,
     }
     lake.store.put(&Path::from(hint), c.to_string().into_bytes().into()).await?; // (only a hint)
-    for f in gone.iter().filter_map(|e| e["metadata-file"].as_str().and_then(|f| inside(lake, f))).filter(|f| f.starts_with(&format!("{dir}/v"))) {
+    for f in gone.iter().filter_map(|e| e["metadata-file"].as_str().and_then(|f| lake.inside(f))).filter(|f| f.starts_with(&format!("{dir}/v"))) {
         lake.delete(&f).await;
     }
     Ok(())
@@ -880,6 +880,27 @@ pub fn empty(location: &str, columns: &[(String, String)], now: u64) -> Option<V
     }))
 }
 
+/// An own table's first metadata (I9c, CREATE TABLE … USING iceberg): `frame`'s with no snapshot, at
+/// `data/{folder}/metadata/00000-{uuid}.metadata.json`, its table-uuid `table_formats::outside_id`'s of the entry's `made`: the
+/// same entry gives the same path and bytes. Refused (0A000) as publishing it would be (`outside::refused`): a type Iceberg lacks.
+pub fn first(lake: &Lake, table: &str, meta: &TableMeta) -> Result<(String, Vec<u8>)> {
+    if let Some(why) = crate::outside::refused(meta, "iceberg") {
+        return Err(crate::codes::coded("0A000", format!("CREATE TABLE {table} … USING iceberg: {why}")));
+    }
+    if !Layout::followable(meta) {
+        return Err(crate::codes::coded("0A000", format!("CREATE TABLE {table} … USING iceberg: its partition_by {} isn't one Iceberg's metadata can say", meta.partition.as_deref().unwrap_or_default())));
+    }
+    let fields = fields(meta).context("a column Iceberg has no type for")?;
+    let (layout, folder) = (Layout::of(meta), meta.folder(table));
+    let uuid = crate::table_formats::outside_id(&lake.url, table, meta.made, "iceberg");
+    let mut m = frame(lake, folder, &uuid, &schema_of(fields, &layout), &layout, meta);
+    let ms = meta.made.map_or(0, |(_, ms)| ms);
+    for (k, v) in [("last-sequence-number", json!(0)), ("last-updated-ms", json!(ms)), ("current-snapshot-id", json!(-1)), ("refs", json!({})), ("snapshots", json!([])), ("snapshot-log", json!([])), ("metadata-log", json!([]))] {
+        m[k] = v;
+    }
+    Ok((format!("{}/00000-{uuid}.metadata.json", metadata_dir(folder)), serde_json::to_vec(&m)?))
+}
+
 /// Does Iceberg have a type for a column of type `t`?
 pub fn carries(t: &str) -> bool {
     fields(&TableMeta::with_columns(vec![("x".into(), t.into())])).is_some()
@@ -919,6 +940,14 @@ fn fields(meta: &TableMeta) -> Option<Vec<Value>> {
     };
     // (listed in SQL's order: a field is known by its id, wherever it is listed; a key's are required, as identifier fields)
     list.sql().filter(|c| !meta.marker(&c.stored)).map(|c| Some(json!({"id": c.id, "name": c.name, "required": meta.key.contains(&c.stored), "type": kind(c.id, &c.dtype)?}))).collect()
+}
+
+/// A column type's Iceberg primitive type (`fields`' own), if it has one: none for a list or a struct (an own table's
+/// column added through SQL, `iceberg_own::add_columns`).
+#[cfg_attr(not(test), allow(dead_code))] // (`iceberg_own::add_columns`' own, till SQL calls it)
+pub(crate) fn primitive(t: &str) -> Option<String> {
+    let f = fields(&TableMeta::with_columns(vec![("x".into(), t.into())]))?;
+    f.first()?["type"].as_str().map(String::from)
 }
 
 // ---------------------------------------------------------------- Avro, just what manifests need
@@ -1093,6 +1122,11 @@ pub(crate) fn staged_folder(lake: &Lake, folder: &str) -> Result<()> {
 
 /// A table's current version, as the catalog answers it (`metadata-location`, `metadata`).
 pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
+    if let Some(meta) = lake.table_meta_if(table).await?.filter(|m| crate::iceberg_own::is_own(m)) {
+        let mut out = crate::iceberg_own::loaded(lake, table, &meta).await?; // (an own table: the metadata its entry points at, I9 piece 10)
+        commented(lake, table, &mut out).await?;
+        return Ok(out);
+    }
     let mut out = match lake.table_meta_if(table).await?.filter(|m| told(m)) {
         Some(meta) => {
             anyhow::ensure!(meta.publish.iter().any(|f| f == "iceberg"), "not published"); // (another engine commits to a published table)
@@ -1157,6 +1191,9 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
 /// look up the snapshot they started from in it: one let go of would fail the try. A table served from its record lists the
 /// versions before its current one only when the client loads them all (`history`: not `snapshots=refs`).
 pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64, history: bool) -> Result<Value> {
+    if let Some(meta) = lake.table_meta_if(table).await?.filter(|m| crate::iceberg_own::is_own(m)) {
+        return crate::iceberg_own::loaded(lake, table, &meta).await; // (an own table's snapshots are its metadata's, I9 piece 10)
+    }
     if !is_published(lake, table).await? || lake.table_meta_if(table).await?.is_some_and(|m| told(&m)) {
         let mut out = derived(lake, table, true, history).await?.context("no such table")?.1;
         commented(lake, table, &mut out).await?;
@@ -1194,7 +1231,7 @@ async fn written(lake: &Lake, st: &Published, listed: &[(Value, String)], out: &
         }
     }
     // (the version's metadata file, as `current` builds it: its round's would have been the same bytes)
-    let file = out["metadata-location"].as_str().and_then(|m| inside(lake, m));
+    let file = out["metadata-location"].as_str().and_then(|m| lake.inside(m));
     if let Some(file) = file.filter(|f| current && !seen(f)) {
         put(file.as_str(), out["metadata"].to_string().into_bytes()).await?;
     }
@@ -1246,7 +1283,7 @@ impl std::error::Error for Unserved {}
 
 /// Whether the REST catalog lists table `name` (its `schema.table`) from its record: not one a statement still stages
 /// (`sys::staged_for`), and one it serves (`unserved`). Its listing asks this, so the door uses no more than the catalog.
-pub(crate) fn served_from_record(name: &str, meta: &TableMeta) -> bool { crate::sys::staged_for(name).is_none() && unserved(meta).is_none() }
+pub(crate) fn served_from_record(name: &str, meta: &TableMeta) -> bool { crate::sys::staged_for(name).is_none() && (unserved(meta).is_none() || crate::iceberg_own::is_own(meta)) }
 
 /// The shown tables of `schema` that the catalog serves from their records (daily audit 12-06 M10). Each is read by its own
 /// key from the catalog's parsed entries (`Catalog::meta`, 16 at a time), so a listing reads the tables it shows, not the
@@ -1734,6 +1771,9 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
         return Err(bad(format!("an incremental scan of {table} (start-snapshot-id): plan the scan of each snapshot instead")));
     }
     let scan = Scan { snapshot: asked["snapshot-id"].as_i64(), filter: asked["filter"].clone(), case: asked["case-sensitive"].as_bool().unwrap_or(true) };
+    if let Some(answer) = scan.own(lake, table, &Span::default(), true).await? {
+        return Ok(answer);
+    }
     if let Some(answer) = scan.told(lake, table, &Span::default(), true).await? {
         return Ok(answer);
     }
@@ -1747,6 +1787,9 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
 /// token says it, and the page's tasks.
 pub(crate) async fn fetched(lake: &Lake, table: &str, token: &str) -> Result<Value, Refusal> {
     let next: Next = crate::avro::unhex(token).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| refused(404, "NoSuchPlanTaskException", format!("no plan task {token}")))?;
+    if let Some(answer) = next.scan.own(lake, table, &next.span(), false).await? {
+        return Ok(answer);
+    }
     if let Some(answer) = next.scan.told(lake, table, &next.span(), false).await? {
         return Ok(answer);
     }
@@ -1827,6 +1870,39 @@ fn failed(e: anyhow::Error) -> Refusal { refused(500, "ServiceFailureException",
 
 impl Scan {
     fn filter(&self) -> Option<&Value> { Some(&self.filter).filter(|f| !f.is_null()) }
+
+    /// The scan of an own table (I9 piece 10): the snapshot asked, or main's, of the metadata its entry points at, picked as
+    /// a read at it picks one (`read_iceberg::snapshot`, `snapshot_from_id`: `table_formats::as_of`'s), and the tasks its
+    /// manifests list (`from_manifests`, kept as a version's are: `Versions`). None: not an own table.
+    async fn own(&self, lake: &Lake, table: &str, span: &Span, first: bool) -> Result<Option<Value>, Refusal> {
+        let Some(meta) = lake.table_meta_if(table).await.map_err(failed)?.filter(|m| crate::iceberg_own::is_own(m)) else { return Ok(None) };
+        let (_, m) = crate::iceberg_own::current(lake, table, &meta).await.map_err(failed)?;
+        let options = self.snapshot.map(|id| BTreeMap::from([("snapshot_from_id".to_string(), id.to_string())])).unwrap_or_default();
+        let snapshot = crate::read_iceberg::snapshot(&m, &options).map_err(|e| bad(format!("{table}: {}", crate::ext::said(&e))))?;
+        let Some(snapshot) = snapshot else {
+            return Ok(Some(paged(&[], &[], self, PAGE, first))); // (no snapshot yet: no rows)
+        };
+        let folder = format!("data/{}/metadata/", meta.folder(table));
+        let uri = snapshot["manifest-list"].as_str().unwrap_or_default();
+        let list = lake.inside(uri).filter(|p| p.starts_with(&folder) && !crate::lake_files::leaves(p)).ok_or_else(|| failed(anyhow::anyhow!("{table}: its snapshot's manifest list {uri} isn't in its folder")))?;
+        let scan = Scan { snapshot: snapshot["snapshot-id"].as_i64(), ..self.clone() }; // (its pages' tokens name the snapshot planned)
+        let versions = lake.state::<Versions>().map_err(failed)?;
+        let lock = || versions.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = lock().get(&list).cloned();
+        let files = match kept {
+            Some(files) => files,
+            None => {
+                let mut tasks = from_manifests(lake, &Layout::of(&meta), &lake.object(&list).await.map_err(failed)?).await.map_err(failed)?;
+                tasks.sort_unstable_by(|a, b| path_of(a).cmp(path_of(b)));
+                let files = Arc::new(Files::Listed(tasks));
+                let weight = files.weight();
+                let left = lock().put(list, files.clone(), weight);
+                drop(left); // (after letting go of the lock)
+                files
+            }
+        };
+        page_of(lake, &meta, &files, &scan, span, PAGE, first).map(Some).map_err(failed)
+    }
 
     /// The scan of a table served from its record whose stamps tell the version asked (the current one when none is):
     /// its files from the record alone (`past_of`), kept by the version, the Iceberg objects a load makes of it neither made
@@ -2147,7 +2223,7 @@ async fn list_of(lake: &Lake, st: &Published, list: &str) -> Result<bytes::Bytes
 async fn from_manifests(lake: &Lake, layout: &Layout, list: &[u8]) -> Result<Vec<Task>> {
     let manifests = crate::avro::records(list)?;
     let read = futures::future::try_join_all(manifests.iter().map(async |m| -> Result<Vec<Value>> {
-        let path = inside(lake, m["manifest_path"].as_str().unwrap_or_default()).context("a manifest outside the lake")?;
+        let path = lake.inside(m["manifest_path"].as_str().unwrap_or_default()).context("a manifest outside the lake")?;
         crate::avro::records(&lake.object(&path).await?)
     })).await?;
     let (mut data, mut deletes) = (vec![], vec![]); // (spec, sequence number, file)
@@ -2493,7 +2569,7 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
     let under = |uri: &Value, folder: &str| -> Result<String, Refusal> {
         let uri = uri.as_str().unwrap_or_default();
         let at = format!("data/{home}/{folder}{}", if folder.is_empty() { "" } else { "/" });
-        inside(lake, uri).filter(|p| p.starts_with(&at)).ok_or_else(|| bad(format!("{uri}: not in {table}'s {} folder", if folder.is_empty() { "own" } else { folder })))
+        lake.inside(uri).filter(|p| p.starts_with(&at)).ok_or_else(|| bad(format!("{uri}: not in {table}'s {} folder", if folder.is_empty() { "own" } else { folder })))
     };
     let get = |path: String| async move {
         let bytes = lake.store.get(&Path::from(path.as_str())).await.map_err(|e| bad(format!("{path}: {e}")))?.bytes().await.map_err(|e| bad(format!("{path}: {e}")))?;
@@ -2570,7 +2646,7 @@ async fn deleted(lake: &Lake, deletes: &[DataFile]) -> Result<Vec<(String, crate
     let mut out = vec![];
     for (d, names) in deletes.iter().zip(named) {
         for (file, n) in names {
-            let path = inside(lake, &file).with_context(|| format!("{}: it deletes rows of {file}, not a file in the lake", d.path))?;
+            let path = lake.inside(&file).with_context(|| format!("{}: it deletes rows of {file}, not a file in the lake", d.path))?;
             out.push((path, crate::scan::Delete::Positions { path: d.path.clone(), file, rows: d.rows, bytes: d.bytes }, n));
         }
     }
@@ -2578,12 +2654,6 @@ async fn deleted(lake: &Lake, deletes: &[DataFile]) -> Result<Vec<(String, crate
 }
 
 /// A writer's URI as a path in the lake, if it is in it (`file:` or none, for a lake on disk).
-fn inside(lake: &Lake, uri: &str) -> Option<String> {
-    let plain = |u: &str| u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")).unwrap_or(u).replacen("s3a://", "s3://", 1);
-    let rest = plain(uri).strip_prefix(&format!("{}/", plain(&lake.url).trim_end_matches('/')))?.to_string();
-    (!rest.split('/').any(|p| p == ".." || p == "." || p.is_empty())).then_some(rest)
-}
-
 /// A schema change's requirements, checked against the table as published: its uuid, its schema, its sort order
 /// and its main snapshot (409 when it changed since the writer read it).
 pub(crate) fn requirements(meta: &Value, asked: &Value) -> Result<(), Refusal> {
@@ -2640,6 +2710,35 @@ async fn incoming(lake: &Lake, meta: &TableMeta, files: &[DataFile]) -> Result<(
     ctx.register_table("__incoming", df.into_view())?;
     let columns: Vec<String> = logical.iter().map(|(c, _)| format!("\"{}\"", c.replace('"', "\"\""))).collect();
     Ok((ctx, format!("SELECT {} FROM __incoming", columns.join(", "))))
+}
+
+/// Is `key` a table property Pondra writes itself (`written-by`, and `pondra.*`)? An engine's commit doesn't set it: refused
+/// by name on an own table (`iceberg_own::taken`), passed over on a published one (`iceberg_rest::properties_sql`).
+pub(crate) fn pondras_property(key: &str) -> bool { key == "written-by" || key.starts_with("pondra.") }
+
+/// The lock an engine's change of `table`'s definition through the REST door holds on the leader, the cluster over
+/// (`iceberg_rest::update`, audit 12-13 L8): its requirements are checked against the table as it is once this is held.
+/// Let go however the change ends; its lease ends it if the node goes. A wait past `wait` is 55P03.
+#[cfg(feature = "doors")]
+pub(crate) struct Defining(Option<crate::locks::Place>);
+
+#[cfg(feature = "doors")]
+pub(crate) async fn defining(app: &crate::app::App, lake: &Lake, table: &str, wait: std::time::Duration) -> Result<Defining> {
+    let owner = format!("iceberg-define-{}", uuid::Uuid::new_v4());
+    let key = [format!("{}{sep}{table}{sep}definition", lake.url, sep = crate::txn::KEY_SEP)];
+    let leader = app.seq.is_none().then(|| (app.members.leader().addr.clone(), Arc::downgrade(&app.lake.node)));
+    let held = Defining(Some((Arc::downgrade(&app.lake), leader, owner.clone()))); // (let go even if the take fails: its place in the queue)
+    crate::locks::take_on(app, &owner, &key, Some(wait), None).await?;
+    Ok(held)
+}
+
+#[cfg(feature = "doors")]
+impl Drop for Defining {
+    fn drop(&mut self) {
+        if let Some(place) = self.0.take() {
+            crate::locks::release_place(place);
+        }
+    }
 }
 
 /// Other engines' commits, recorded as one by the leader of `lake` (`record`): this node's lake's through its own
@@ -2704,7 +2803,7 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             (Some(w), _) => (w.files.clone(), w.findings(&meta)?), // (copied through the table's checks: what they found, with them)
             (None, _) => (vec![], vec![]),
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None, columns: vec![] });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;
@@ -3127,7 +3226,7 @@ mod tests {
         let entries = async |list: &str| -> Vec<(String, i64, u64)> {
             let mut out = vec![];
             for m in crate::avro::records(&lake.object(list).await.unwrap()).unwrap() {
-                let path = inside(&lake, m["manifest_path"].as_str().unwrap()).unwrap();
+                let path = lake.inside(m["manifest_path"].as_str().unwrap()).unwrap();
                 for e in crate::avro::records(&lake.object(&path).await.unwrap()).unwrap() {
                     out.push((e["data_file"]["file_path"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), e["status"].as_i64().unwrap(), e["sequence_number"].as_u64().unwrap()));
                 }
@@ -3353,6 +3452,32 @@ mod tests {
     /// (a manifest let go of since is listed from `dropped`). Asked (`PONDRA_ICEBERG_FILES=asked`): a round writes no
     /// list, metadata or hint; a plan of an older version reads its manifests with no list written; and a load writes
     /// each list and the metadata, once, the bytes its round would have written (step 14d).
+    #[tokio::test]
+    async fn a_tables_first_metadata_is_its_entrys_alone() {
+        let lake = Lake::open(&format!("memory://first-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let mut m = TableMeta::with_columns(vec![("a".into(), "Int32".into()), ("b".into(), "Utf8".into())]);
+        m.starts_at(7, 1_000);
+        let (path, bytes) = first(&lake, "t", &m).unwrap();
+        assert_eq!(first(&lake, "t", &m).unwrap(), (path.clone(), bytes.clone()), "the same entry gives the same path and bytes");
+        let uuid = crate::table_formats::outside_id(&lake.url, "t", m.made, "iceberg");
+        assert_eq!(path, format!("data/t/metadata/00000-{uuid}.metadata.json"));
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["format-version"], 2);
+        assert_eq!(v["table-uuid"], uuid.as_str());
+        assert_eq!(v["current-snapshot-id"], -1);
+        assert_eq!(v["snapshots"], json!([]));
+        let names: Vec<&str> = v["schemas"][0]["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["a", "b"]);
+        m.starts_at(7, 2_000);
+        assert_ne!(first(&lake, "t", &m).unwrap().0, path, "a new entry, a new file");
+        // (a partition Iceberg's metadata can't say: a DOUBLE column's identity partition is dropped by `Layout::of`)
+        let mut p = TableMeta::with_columns(vec![("x".into(), "Float64".into())]);
+        p.partition = Some("x".into());
+        let e = first(&lake, "t", &p).unwrap_err();
+        assert_eq!(crate::codes::of(&e), "0A000");
+        assert!(format!("{e:#}").contains("partition_by"), "{e:#}");
+    }
+
     #[tokio::test]
     async fn a_versions_list_and_metadata_from_the_state_are_its_rounds() {
         for asked in [false, true] {

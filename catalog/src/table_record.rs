@@ -93,7 +93,7 @@ pub struct Link {
 /// `checks` meets them. A clone starts without them, since its checks may be changed; two tables are equal by their other
 /// fields.
 #[derive(Default)]
-pub struct Planned(pub(crate) std::sync::OnceLock<(String, Vec<Option<Arc<dyn PhysicalExpr>>>)>);
+pub struct Planned(pub std::sync::OnceLock<(String, Vec<Option<Arc<dyn PhysicalExpr>>>)>);
 
 impl Clone for Planned {
     fn clone(&self) -> Self { Planned::default() }
@@ -118,7 +118,7 @@ pub struct PlannedRules {
 /// A plan the rules make once and keep with the table, as `rules` alone knows it (the catalog's floor can't name its type).
 /// A clone starts without it.
 #[derive(Default)]
-pub struct Memo(pub(crate) std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>);
+pub struct Memo(pub std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>);
 
 impl Clone for Memo {
     fn clone(&self) -> Self { Memo::default() }

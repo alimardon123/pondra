@@ -201,6 +201,21 @@ pub(crate) fn same(file: &DataType, table: &DataType) -> bool {
     plain(file) == plain(table)
 }
 
+/// An own table's pointer moved (I9d, `CREATE TABLE … USING iceberg`'s): from the metadata file its writer wrote on top of, to
+/// the one it wrote, `job`'s, both lake-relative (`data/{folder}/metadata/…`). The leader moves it only while the table's entry
+/// names `from` (`write::record_pointer`, `file`), in one commit with the job's mark.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Pointer {
+    pub table: String,
+    pub job: String,
+    pub from: String,
+    pub to: String,
+    /// The columns the metadata at `to` adds to its schema, (name, type) as the record types them: appended to the entry's in
+    /// the same commit (I9 piece 10, `iceberg_own::add_columns`), so its reads see every field the metadata has.
+    #[serde(default)]
+    pub columns: Vec<(String, String)>,
+}
+
 /// One table's part of a file commit (`file`): the files it puts in, the files it takes out, and
 /// the rows of its files it deletes by position (a file's path, the delete that names it, how
 /// many rows), once (`job`). `new`: the table, if the commit makes it (a bulk INSERT's).
@@ -220,6 +235,11 @@ pub struct FileCommit {
     /// Rows its files' checks derived (their counts and the rows they left out: `write::Files::findings`), committed with its
     /// job's mark, once (`log::Append::also`).
     pub also: Vec<(String, RecordBatch)>,
+    /// An own table's metadata pointer moved, (from, to) (I9d, `Pointer`): its entry's `ext.urls[0]`, checked to be `from` under
+    /// the lake's lock and set to `to` in this commit, which adds, removes and deletes no file.
+    pub pointer: Option<(String, String)>,
+    /// …and the columns its new metadata adds, (name, type), appended to the entry after the pointer's check (`Pointer::columns`).
+    pub columns: Vec<(String, String)>,
 }
 
 impl FileCommit {
@@ -254,6 +274,23 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
                 Some(m) => m,
                 None => c.new.clone().with_context(|| format!("no table {}", c.table))?,
             };
+            if let Some(f) = meta.kept_by().filter(|_| !c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty()) {
+                return Err(TableMeta::kept_elsewhere(&c.table, f, "a file added, removed or deleted here isn't in its versions"));
+            }
+            if let Some((from, to)) = &c.pointer {
+                // (I9d: moved only from where its writer read it, else 40001; `write::record_pointer` says where it is first)
+                match meta.ext.as_mut().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first_mut()) {
+                    Some(at) if *at == *from => *at = to.clone(),
+                    _ => return Err(crate::codes::coded("40001", format!("could not serialize the write into {}: its metadata moved from {from} while it was written. Run it again", c.table))),
+                }
+            }
+            anyhow::ensure!(c.columns.is_empty() || c.pointer.is_some(), "{}: columns added with no metadata of theirs", c.table);
+            for (name, dtype) in &c.columns {
+                if meta.live().any(|(_, n, _)| n == name) {
+                    return Err(crate::codes::coded("42701", format!("column {name} of {} exists", c.table)));
+                }
+                meta.add_column(name, dtype, None, None);
+            }
             if !c.added.is_empty() {
                 crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
             }
@@ -332,6 +369,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
 pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows: RecordBatch, job: &str) -> Result<bool> {
     use crate::log::{Append, Outcome, Src};
     if let Some(m) = lake.cat.meta(&table_key(table)).await? {
+        if let Some(f) = m.kept_by() {
+            return Err(TableMeta::kept_elsewhere(table, f, "another engine's change to it doesn't come in through Pondra's log"));
+        }
         // (a looked-up table's rows packed by another engine's change would come back stale, `log::commit`, and be dropped)
         if m.looked_up {
             return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));

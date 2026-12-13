@@ -3,7 +3,7 @@ r"""Hand-written catalog scans, counted (step 5 piece 2; `records::Of`, the one 
 
 A kind's records are read through `records::Of<T>` (`TABLES.all(cat)`, `TABLES.get(cat, name)`), which names the
 prefix, the type and the scan's end. Until each call site moves onto it, `lake.cat.scan::<T>("t/", "t0")` is written by
-hand, with its own end. This counts those in src/ and base/src/ by file (outside `#[cfg(test)] mod`s, comments and
+hand, with its own end. This counts those in every crate's folder (layers.py's SOURCES) by file (outside `#[cfg(test)] mod`s, comments and
 strings, as scope_check's `code` cuts them). records.rs is not counted: it is the one way. A file's count may only fall.
 
 Counted: `cat.scan(` and `.scan::<` (a turbofish scan): `\bcat\s*\.\s*scan\s*\(|\.scan\s*::\s*<`.
@@ -20,21 +20,22 @@ import os, re, sys
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scope_check import code, load, notes, SRC, BASE_SRC  # noqa: E402
+from scope_check import code, load, notes  # noqa: E402
+from layers import SOURCES, SRC, CATALOG_SRC  # noqa: E402  (the crates' source folders, once)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE = os.path.join(ROOT, "tools", "scans-baseline.txt")
 SCAN = re.compile(r"\bcat\s*\.\s*scan\s*\(|\.scan\s*::\s*<")
-OWN = os.path.join(SRC, "records.rs")  # (the one way: its own scans are its own)
+OWN = os.path.join(CATALOG_SRC, "records.rs")  # (the one way: its own scans are its own)
 
 
 def counts():
     out = Counter()
-    for top in (SRC, BASE_SRC):
+    for top in SOURCES:
         for dirpath, _, names in os.walk(top):
             for name in names:
                 path = os.path.join(dirpath, name)
-                if not name.endswith(".rs") or path == OWN or (top == BASE_SRC and name == "lib.rs"):
+                if not name.endswith(".rs") or path == OWN or (top != SRC and name == "lib.rs"):
                     continue
                 n = len(SCAN.findall(code(path)))
                 if n:

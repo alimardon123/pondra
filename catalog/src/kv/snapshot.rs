@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::store::Store;
 
 /// Where they are kept: beside the store's own files.
-pub(crate) const DIR: &str = "catalog/snapshot";
+pub const DIR: &str = "catalog/snapshot";
 
 /// What one begins with: its kind and its layout's number. A reader that doesn't know it opens the store.
 const MAGIC: &[u8] = b"pondra catalog snapshot 1\n";
@@ -69,7 +69,7 @@ pub(crate) async fn write(store: &Store, name: Name, all: &BTreeMap<String, Byte
 /// The catalog as the newest snapshot holds it, if the bucket shows nothing newer: its term is the latest (`latest`, the
 /// lake's newest term's number) and nothing was written to the store's log after its mark (`written_after`). None
 /// otherwise, or when anything about it fails: the caller opens the store. About four requests, two after two.
-pub(crate) async fn opened(store: &Store, latest: BoxFuture<'_, Option<u64>>, written_after: impl FnOnce(u64) -> BoxFuture<'static, Result<bool, Error>>) -> Option<Arc<dyn Kv>> {
+pub async fn opened(store: &Store, latest: BoxFuture<'_, Option<u64>>, written_after: impl FnOnce(u64) -> BoxFuture<'static, Result<bool, Error>>) -> Option<Arc<dyn Kv>> {
     let (names, latest) = tokio::join!(listed(store), latest);
     let name = names.ok()?.into_iter().max()?;
     if latest != Some(name.term) {
