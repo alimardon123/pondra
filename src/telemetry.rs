@@ -13,6 +13,7 @@ use crate::store::Lake;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
+use futures::StreamExt;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -26,6 +27,14 @@ pub const SETTINGS: &[Setting] = &[
     standard("OTEL_EXPORTER_OTLP_HEADERS", Shape::Secret, Unset::No),
     // How often a node pushes, in ms.
     standard("OTEL_METRIC_EXPORT_INTERVAL", Shape::Int, Unset::Is("60000")),
+    // How long a push may take, in ms.
+    standard("OTEL_EXPORTER_OTLP_TIMEOUT", Shape::Int, Unset::Is("10000")),
+    // The wire protocol: a node sends `http/json` only, and a push with any other fails, saying so (`protocol`).
+    standard("OTEL_EXPORTER_OTLP_PROTOCOL", Shape::Text, Unset::Is("http/json")),
+    // The metrics' own protocol (it wins over the one above).
+    standard("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", Shape::Text, Unset::No),
+    // `true` sends nothing, whatever else is set.
+    standard("OTEL_SDK_DISABLED", Shape::Bool, Unset::Is("false")),
     // The service's name in the resource.
     standard("OTEL_SERVICE_NAME", Shape::Text, Unset::Is("pondra")),
     // Resource attributes, `k=v,…`, added to the resource after the node's own.
@@ -52,7 +61,7 @@ pub(crate) const KIND: jobs::Kind = jobs::Kind {
     counted: "telemetry",
     run: |a| Box::pin(push(a)),
     extension: "telemetry",
-    backups: false,
+    backups: true, // (a backup is when an operator watches, and a push writes nothing to the lake)
     vital: false,
 };
 
@@ -75,7 +84,24 @@ impl LakeState for Pushed {
 /// Where the metrics go: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` as it is, else `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/metrics`
 /// added; None when neither is set, and then nothing is sent.
 pub(crate) fn url() -> Option<String> {
+    if env::flag("OTEL_SDK_DISABLED") {
+        return None;
+    }
     url_of(env::get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"), env::get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+}
+
+/// The protocol set for the metrics (theirs, else the general one), refused unless it is `http/json`: an SDK's default is
+/// `http/protobuf`, and an operator who sets `grpc` would otherwise get JSON POSTed to a gRPC port.
+fn protocol() -> anyhow::Result<()> {
+    let set = env::get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL").or_else(|| env::get("OTEL_EXPORTER_OTLP_PROTOCOL"));
+    protocol_of(set.as_deref())
+}
+
+fn protocol_of(set: Option<&str>) -> anyhow::Result<()> {
+    match set.map(str::trim) {
+        None | Some("http/json") => Ok(()),
+        Some(other) => anyhow::bail!("this node sends http/json only, and OTEL_EXPORTER_OTLP_PROTOCOL is {other}: set it to http/json, or unset it"),
+    }
 }
 
 fn url_of(metrics: Option<String>, base: Option<String>) -> Option<String> {
@@ -159,10 +185,11 @@ fn metric(m: &Metric, lake: &Lake, start_ns: u64, now_ns: u64) -> Option<Value> 
 
 /// One push, if an endpoint is set and the export interval has passed since the last one: the body POSTed to it as JSON with
 /// the headers, through the admin-named service's client (`Policy::ENDPOINT`: the system's certificates and the proxy, never
-/// the nodes' token), with one time limit of the interval within 1 to 10 s. A response that isn't 2xx fails the run:
+/// the nodes' token), within `OTEL_EXPORTER_OTLP_TIMEOUT`. A protocol other than `http/json`, or a response that isn't 2xx, fails the run:
 /// the runner counts it under `background_failures_total{job="telemetry"}` and backs it off.
 async fn push(app: App) -> anyhow::Result<()> {
     let Some(url) = url() else { return Ok(()) };
+    protocol()?;
     let lake = &app.lake;
     let state = lake.state::<Pushed>()?;
     let interval = Duration::from_millis(env::value::<u64>("OTEL_METRIC_EXPORT_INTERVAL"));
@@ -178,11 +205,13 @@ async fn push(app: App) -> anyhow::Result<()> {
     let start_ns = *state.began.get_or_init(|| lake.node.began_wall_us() * 1000);
     let payload = serde_json::to_vec(&body(lake, start_ns, now_ns))?;
     let client = lake.node.net.client(crate::net::Policy::ENDPOINT);
-    let limit = interval.clamp(Duration::from_secs(1), Duration::from_secs(10)); // (an interval of 0 still gives a push its second)
-    let answer = crate::net::timeout(client.post(&url).headers(headers).header(reqwest::header::CONTENT_TYPE, "application/json").body(payload), limit).send().await?;
+    let limit = Duration::from_millis(env::value::<u64>("OTEL_EXPORTER_OTLP_TIMEOUT").max(1));
+    let request = client.post(&url).headers(headers).header(reqwest::header::CONTENT_TYPE, "application/json").body(payload);
+    let answer = crate::fetch::send(crate::net::timeout(request, limit)).await?;
     let status = answer.status();
     if !status.is_success() {
-        let text = answer.bytes().await.unwrap_or_default();
+        // (the first chunk alone, so an endpoint that answers a long body can't make the node hold it)
+        let text = answer.bytes_stream().next().await.and_then(Result::ok).unwrap_or_default();
         let first = String::from_utf8_lossy(&text[..text.len().min(200)]).into_owned();
         anyhow::bail!("the OpenTelemetry collector answered {status}: {first}");
     }
@@ -195,6 +224,16 @@ mod tests {
     use super::*;
 
     /// The metrics endpoint as it is; else the base one with `/v1/metrics` (its trailing `/` trimmed); else none.
+    /// Unset or `http/json` sends; any other protocol (an SDK's `http/protobuf`, `grpc`) is refused, naming it.
+    #[test]
+    fn only_http_json_is_sent() {
+        assert!(protocol_of(None).is_ok() && protocol_of(Some("http/json")).is_ok());
+        for other in ["http/protobuf", "grpc"] {
+            let e = protocol_of(Some(other)).expect_err(other).to_string();
+            assert!(e.contains("http/json only") && e.contains(other), "{e}");
+        }
+    }
+
     #[test]
     fn the_url_is_the_metrics_endpoint_else_the_base_one_else_none() {
         assert_eq!(url_of(Some("https://c.example/otlp/m".into()), Some("https://base.example".into())).as_deref(), Some("https://c.example/otlp/m"));

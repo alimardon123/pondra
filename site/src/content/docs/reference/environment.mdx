@@ -235,7 +235,8 @@ of it needs the same admin token, and the node that serves the store is the one 
 
 A node pushes its metrics to an OpenTelemetry collector when `OTEL_EXPORTER_OTLP_ENDPOINT` or
 `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set, and reads `OTEL_EXPORTER_OTLP_HEADERS`,
-`OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` as the standard names them.
+`OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/json` only),
+`OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` as the standard names them.
 They have no flag and no `PONDRA_` name. What each does, and their defaults:
 [OpenTelemetry](/pondra/guides/observability/#opentelemetry).
 

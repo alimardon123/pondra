@@ -285,6 +285,9 @@ unless an endpoint is set. The variables are OpenTelemetry's own, and the node r
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | none | the full URL the metrics are posted to, taken as it is. It wins over the base URL |
 | `OTEL_EXPORTER_OTLP_HEADERS` | none | headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d` |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | how often a node pushes, in milliseconds |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | how long a push may take, in milliseconds |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | `http/json` | the protocol. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each push, and the failure says so |
+| `OTEL_SDK_DISABLED` | `false` | `true` sends nothing, whatever else is set |
 | `OTEL_SERVICE_NAME` | `pondra` | the service's name in the resource |
 | `OTEL_RESOURCE_ATTRIBUTES` | none | more resource attributes, as `k=v,k2=v2` |
 
@@ -293,7 +296,9 @@ cumulative sum that starts at the node's start, and a gauge as a gauge, each wit
 `service.name`, `service.version`, `service.instance.id` (the node's id), `pondra.lake` (the lake's name) and the
 attributes of `OTEL_RESOURCE_ATTRIBUTES`, whose values are percent-decoded as the headers' are. The node's own keys win
 over that list's, except `service.name`: it is `OTEL_SERVICE_NAME` when that is set, else the list's, else `pondra`. The node looks at the clock every 10 seconds and pushes once the export interval has
-passed since its last push, so with the default a collector gets a push a minute. The push goes out with the
+passed since its last push, so with the default a collector gets a push a minute. A node that serves several lakes
+pushes for each lake, told apart by `pondra.lake`, as `GET /metrics` answers for each: the node-wide entries come
+once in each lake's push. The push goes out with the
 system's certificates and proxy settings, and never with the node's tokens.
 
 A collector that refuses a push, or can't be reached, does not stop the node. The failure counts in
