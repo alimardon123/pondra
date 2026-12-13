@@ -11,6 +11,7 @@ extern crate pondra_tokio_web as tokio;
 use pondra_base::{answer, clock, codes, column, env, ext_spec, lake_state, ledger, lifecycle, lists, machine, memo, node_state, reaches, registry, text, type_names};
 #[cfg(test)] use pondra_base::settings; // (the tests' node settings: `store::tests`)
 #[cfg(feature = "lake")] use pondra_base::{buckets, calls, fetch, metrics, net, pace, requests, scratch, spawns, store_wire};
+#[cfg(target_arch = "wasm32")] use pondra_base::needs; // (a page has no folders: `store::folder`)
 
 // The catalog's modules, each with the floor's gate it is built under.
 pub mod column_types;
