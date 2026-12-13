@@ -13335,10 +13335,13 @@ mod tests {
             Some(s) if keep => crate::avro::records(&app.lake.object(&app.lake.inside(s["manifest-list"].as_str().unwrap()).unwrap()).await.unwrap()).unwrap(),
             _ => vec![],
         };
-        let rows: u64 = entries.iter().filter_map(|e| e["data_file"]["record_count"].as_u64()).sum();
-        list.push(json!({"manifest_path": app.lake.full(&manifest_path), "manifest_length": len, "partition_spec_id": 0, "content": content, "sequence_number": seq, "min_sequence_number": seq,
-            "added_snapshot_id": id, "added_files_count": entries.len(), "existing_files_count": 0, "deleted_files_count": 0, "added_rows_count": rows, "existing_rows_count": 0,
-            "deleted_rows_count": 0, "partitions": null, "key_metadata": null}));
+        // (its counts and lowest sequence number its entries', as an engine lists them: added, existing, deleted)
+        let of = |status: i64| entries.iter().filter(move |e| e["status"] == status);
+        let rows = |status: i64| of(status).filter_map(|e| e["data_file"]["record_count"].as_u64()).sum::<u64>();
+        let lowest = entries.iter().filter(|e| e["status"] != 2).map(|e| e["sequence_number"].as_i64().unwrap_or(seq)).min().unwrap_or(seq);
+        list.push(json!({"manifest_path": app.lake.full(&manifest_path), "manifest_length": len, "partition_spec_id": 0, "content": content, "sequence_number": seq, "min_sequence_number": lowest,
+            "added_snapshot_id": id, "added_files_count": of(1).count(), "existing_files_count": of(0).count(), "deleted_files_count": of(2).count(), "added_rows_count": rows(1),
+            "existing_rows_count": rows(0), "deleted_rows_count": rows(2), "partitions": null, "key_metadata": null}));
         let list_schema: serde_json::Value = serde_json::from_str(&crate::iceberg::list_schema()).unwrap();
         let body = crate::avro::write(&list_schema, &[("snapshot-id", id.to_string()), ("format-version", "2".into())], &list).unwrap();
         let list_path = format!("{dir}/snap-{id}-1-{}.avro", uuid::Uuid::new_v4());
@@ -13349,6 +13352,22 @@ mod tests {
             "requirements": [{"type": "assert-table-uuid", "uuid": meta["table-uuid"]}, {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": current}],
             "updates": [{"action": "add-snapshot", "snapshot": snap}, {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": id}],
         })
+    }
+
+    /// An engine's commit (`engine_commit_of`'s) with its snapshot's manifest list `change`d (given the snapshot's id), written
+    /// again as a new file beside it.
+    async fn relisted(app: &crate::app::App, asked: &serde_json::Value, change: impl FnOnce(&mut Vec<serde_json::Value>, i64)) -> serde_json::Value {
+        let snap = &asked["updates"][0]["snapshot"];
+        let (id, at) = (snap["snapshot-id"].as_i64().unwrap(), app.lake.inside(snap["manifest-list"].as_str().unwrap()).unwrap());
+        let mut list = crate::avro::records(&app.lake.object(&at).await.unwrap()).unwrap();
+        change(&mut list, id);
+        let list_schema: serde_json::Value = serde_json::from_str(&crate::iceberg::list_schema()).unwrap();
+        let body = crate::avro::write(&list_schema, &[("snapshot-id", id.to_string()), ("format-version", "2".into())], &list).unwrap();
+        let path = format!("{}-{}.avro", at.trim_end_matches(".avro"), uuid::Uuid::new_v4());
+        app.lake.put(&path, body).await.unwrap();
+        let mut out = asked.clone();
+        out["updates"][0]["snapshot"]["manifest-list"] = serde_json::json!(app.lake.full(&path));
+        out
     }
 
     /// Own table `name`'s commit through the door (`iceberg_own::commit`) as `who`: its answer, or the refusal's status and words.
@@ -13583,6 +13602,61 @@ mod tests {
             let rewrite = engine_commit_of(&app, "ice", vec![manifest_entry(1, 0, &e3, r3, b3, "PARQUET", None)], false, "overwrite").await;
             assert_eq!(door_commit(&app, &ann, "ice", &rewrite).await.expect_err("rows go: DELETE").0, 403);
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An engine's manifest list (L1's re-review of piece 10, M4): a manifest kept from main is listed as main lists it, since a
+    /// reader takes its spec, and its entries' sequence numbers left out, from there (main's data manifest listed again at a
+    /// higher sequence number would put its rows past a delete by position: the deleted row back, by a user who may only
+    /// INSERT); a manifest the snapshot adds is a new one, listed once, at its sequence number, with its entries' counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engines_manifest_list_lists_mains_manifests_as_main_does() {
+        use serde_json::json;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
+            for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT, INSERT ON ice TO ann"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            let (e1, r1, b1) = engine_parquet(&app, "ice", "e1.parquet", vec![("a", 1, longs(vec![1, 2, 3])), ("b", 2, texts_of(vec!["p", "q", "r"]))]).await;
+            door_commit(&app, &node, "ice", &engine_commit(&app, "ice", &[(0, &e1, r1, b1, "PARQUET")], "append").await).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let (d1, dr, db) = engine_parquet(&app, "ice", "d1.parquet", vec![("file_path", 2147483546, texts_of(vec![&e1])), ("pos", 2147483545, longs(vec![0]))]).await;
+            door_commit(&app, &node, "ice", &engine_commit(&app, "ice", &[(1, &d1, dr, db, "PARQUET")], "delete").await).await.unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
+            let (e2, r2, b2) = engine_parquet(&app, "ice", "e2.parquet", vec![("a", 1, longs(vec![4])), ("b", 2, texts_of(vec!["s"]))]).await;
+            let files = [(0, e2.as_str(), r2, b2, "PARQUET")];
+            let append = || engine_commit(&app, "ice", &files, "append");
+            type Change = Box<dyn FnOnce(&mut Vec<serde_json::Value>, i64)>;
+            // (main's manifest of `content` in the list: data 0, deletes 1)
+            fn main_s(l: &[serde_json::Value], id: i64, content: i64) -> usize { l.iter().position(|m| m["added_snapshot_id"] != id && m["content"] == content).unwrap() }
+            let cases: Vec<(Change, &str, &str)> = vec![
+                (Box::new(|l, id| { let i = main_s(l, id, 0); l[i]["sequence_number"] = json!(3) }), "otherwise than", "main's data manifest at a higher sequence number"),
+                (Box::new(|l, id| { let i = main_s(l, id, 1); l[i]["sequence_number"] = json!(1) }), "otherwise than", "main's delete manifest at a lower one"),
+                (Box::new(|l, id| { let i = main_s(l, id, 1); l[i]["partition_spec_id"] = json!(1) }), "otherwise than", "main's delete manifest in another spec"),
+                (Box::new(|l, id| { let m = l[main_s(l, id, 0)].clone(); l.push(m) }), "twice", "main's data manifest listed twice"),
+                (Box::new(|l, id| l.iter_mut().filter(|m| m["added_snapshot_id"] == id).for_each(|m| m["sequence_number"] = json!(2))), "not its own", "the added manifest at main's sequence number"),
+                (Box::new(|l, id| l.iter_mut().filter(|m| m["added_snapshot_id"] == id).for_each(|m| m["added_files_count"] = json!(0))), "counts", "the added manifest's count of files"),
+                (Box::new(|l, id| l.iter_mut().filter(|m| m["added_snapshot_id"] == id).for_each(|m| m["min_sequence_number"] = json!(9))), "counts", "the added manifest's lowest sequence number"),
+                (Box::new(|l, id| {
+                    let data = l[main_s(l, id, 0)]["manifest_path"].clone();
+                    l.retain(|m| m["manifest_path"] != data);
+                    l.iter_mut().filter(|m| m["added_snapshot_id"] == id).for_each(|m| m["manifest_path"] = data.clone());
+                }), "as its own", "main's data manifest listed as the snapshot's own"),
+            ];
+            for (change, words, why) in cases {
+                let asked = relisted(&app, &append().await, change).await;
+                let (status, said) = door_commit(&app, &ann, "ice", &asked).await.expect_err(why);
+                assert_eq!(status, 400, "{why}: {said}");
+                assert!(said.contains(words), "{why}: {said}");
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2", "the deleted row stays deleted");
+            door_commit(&app, &ann, "ice", &append().await).await.unwrap_or_else(|e| panic!("main's manifests listed as main lists them: {e:?}"));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

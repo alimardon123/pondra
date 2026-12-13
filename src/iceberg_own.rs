@@ -401,9 +401,10 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
             return Err(bad(format!("{name}: snapshot {id}'s summary names {k}, which is Pondra's own")));
         }
         let list = inside(lake, name, &s["manifest-list"], &metadata)?;
-        let before: HashSet<String> = match &parent_list {
-            Some(l) => records_at(lake, inside(lake, name, l, &metadata)?).await?.iter().filter_map(|m| m["manifest_path"].as_str().map(String::from)).collect(),
-            None => HashSet::new(),
+        // (the snapshot before's list, its records by manifest: a manifest kept from it is listed as it lists it)
+        let before: HashMap<String, Value> = match &parent_list {
+            Some(l) => records_at(lake, inside(lake, name, l, &metadata)?).await?.into_iter().filter_map(|m| Some((m["manifest_path"].as_str()?.to_string(), m))).collect(),
+            None => HashMap::new(),
         };
         // (the live entries of the snapshot before, read once, and only when an EXISTING entry or a manifest let go of asks)
         let mut live: Option<HashMap<String, Value>> = None;
@@ -412,14 +413,49 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
         for m in &manifests {
             let uri = m["manifest_path"].as_str().unwrap_or_default();
             let path = inside(lake, name, &m["manifest_path"], &metadata)?;
-            kept.insert(uri.to_string());
-            if m["added_snapshot_id"].as_i64() != Some(id) {
-                if !before.contains(uri) {
-                    return Err(bad(format!("{name}: snapshot {id} lists {uri}, a manifest neither it nor the snapshot before it adds")));
-                }
-                continue;
+            if !kept.insert(uri.to_string()) {
+                return Err(bad(format!("{name}: snapshot {id} lists {uri} twice")));
             }
-            for e in records_at(lake, path).await? {
+            if m["added_snapshot_id"].as_i64() != Some(id) {
+                // (a reader takes a manifest's spec, and an entry's sequence numbers left out, from its list's record: a kept
+                // manifest listed otherwise than main lists it would change what its files are, a delete's reach above all)
+                match before.get(uri) {
+                    None => return Err(bad(format!("{name}: snapshot {id} lists {uri}, a manifest neither it nor the snapshot before it adds"))),
+                    Some(was) if LISTED.iter().any(|k| m[*k] != was[*k]) => {
+                        return Err(bad(format!("{name}: snapshot {id} lists {uri} otherwise than the snapshot before it does (its sequence numbers, spec, counts or partitions)")));
+                    }
+                    Some(_) => continue,
+                }
+            }
+            // (a manifest the snapshot adds: a new one, at its sequence number, in the table's spec, its content and counts
+            // its entries')
+            if before.contains_key(uri) {
+                return Err(bad(format!("{name}: snapshot {id} lists {uri} as its own, a manifest the snapshot before it has")));
+            }
+            if m["sequence_number"].as_i64() != Some(seq) {
+                return Err(bad(format!("{name}: snapshot {id} lists {uri} at sequence number {}, not its own {seq}", m["sequence_number"])));
+            }
+            if m["partition_spec_id"].as_i64() != Some(meta["default-spec-id"].as_i64().unwrap_or(0)) {
+                return Err(bad(format!("{name}: snapshot {id} lists {uri} in spec {}, not the table's {}", m["partition_spec_id"], meta["default-spec-id"])));
+            }
+            let entries = records_at(lake, path).await?;
+            let (mut counts, mut lowest) = ([0i64; 6], i64::MAX); // (added, existing, deleted entries; their rows. The live ones' lowest sequence number)
+            for e in &entries {
+                let k = match e["status"].as_i64() { Some(1) => 0, Some(0) => 1, _ => 2 };
+                counts[k] += 1;
+                counts[k + 3] += e["data_file"]["record_count"].as_i64().unwrap_or(0);
+                if k < 2 {
+                    lowest = lowest.min(e["sequence_number"].as_i64().unwrap_or(seq));
+                }
+                // (a file the snapshot adds is at its sequence number: left out, as engines write it, or given so)
+                if k == 0 && ["sequence_number", "file_sequence_number"].iter().any(|n| e[*n].as_i64().is_some_and(|n| n != seq)) {
+                    return Err(bad(format!("{name}: snapshot {id} adds {} at another sequence number than its own, {seq}", e["data_file"]["file_path"])));
+                }
+                if e["data_file"]["content"].as_i64().unwrap_or(0).min(1) != m["content"].as_i64().unwrap_or(0) {
+                    return Err(bad(format!("{name}: {uri} lists {} in a manifest of the other content (data, or deletes)", e["data_file"]["file_path"])));
+                }
+            }
+            for e in entries {
                 let d = &e["data_file"];
                 let (content, status) = (d["content"].as_i64().unwrap_or(0), e["status"].as_i64().unwrap_or(-1));
                 inside(lake, name, &d["file_path"], folder)?;
@@ -447,10 +483,16 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
                     s => return Err(bad(format!("{name}: a manifest entry of status {s}: Iceberg's are 0 (existing), 1 (added) and 2 (deleted)"))),
                 }
             }
+            let stated = |ks: &[&str]| ks.iter().find_map(|k| m[*k].as_i64());
+            let said = [stated(&["added_files_count", "added_data_files_count"]), stated(&["existing_files_count", "existing_data_files_count"]), stated(&["deleted_files_count", "deleted_data_files_count"]),
+                        stated(&["added_rows_count"]), stated(&["existing_rows_count"]), stated(&["deleted_rows_count"])];
+            if said.iter().zip(counts).any(|(s, n)| s.is_some_and(|s| s != n)) || m["min_sequence_number"].as_i64().is_some_and(|min| min > lowest.min(seq)) {
+                return Err(bad(format!("{name}: snapshot {id} lists {uri} with counts or a lowest sequence number its entries don't have")));
+            }
         }
         // (a manifest of the snapshot before let go of: its live files must be carried in a manifest this one adds, else rows
         // go. A carried file is the snapshot before's own entry, field for field, so its path names it)
-        for gone in before.iter().filter(|m| !kept.contains(*m)) {
+        for gone in before.keys().filter(|m| !kept.contains(*m)) {
             if changes {
                 break;
             }
@@ -462,6 +504,12 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
     }
     Ok(changes)
 }
+
+/// What a manifest list says of a manifest that readers go by (its spec; its sequence numbers, which its entries left out
+/// take; its counts, by which a reader skips it; its partitions' bounds, by which one prunes it): a manifest a snapshot keeps
+/// from the one before is listed with all of them as that one lists it.
+const LISTED: &[&str] = &["manifest_length", "partition_spec_id", "content", "sequence_number", "min_sequence_number", "added_snapshot_id", "added_files_count", "added_data_files_count",
+                          "existing_files_count", "existing_data_files_count", "deleted_files_count", "deleted_data_files_count", "added_rows_count", "existing_rows_count", "deleted_rows_count", "partitions"];
 
 /// A minute, in ms: how far a snapshot's time may be off (Iceberg's readers allow its log a minute out of order).
 const MINUTE_MS: i64 = 60_000;
