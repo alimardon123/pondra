@@ -17,7 +17,7 @@
 //! What Ossie can't hold is said in comments at the document's head, never left out unsaid (a link to another schema's
 //! table, a link to a table with no key, a semi-additive measure, a measure at a changed context or naming one).
 
-use crate::measures::Definition;
+use crate::measure_views::Definition;
 use crate::publish::{Entity, Model};
 use crate::store::About;
 use anyhow::Result;

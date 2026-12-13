@@ -95,8 +95,8 @@ pub fn schema_of(meta: &Value) -> Result<(Value, Vec<(String, i64, DataType)>)> 
 }
 
 /// Commit a folder's table's next metadata: the file after `at` (put if absent), then its
-/// version hint. False: another writer's is there.
-pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: &crate::rights::Scope) -> Result<bool> {
+/// version hint. None: another writer's is there. Some: the full URL of the file it put (I9d: an own table's pointer moves to it).
+pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: &crate::rights::Scope) -> Result<Option<String>> {
     let name = at.rsplit('/').next().unwrap_or_default();
     let (hinted, number) = match name.strip_prefix('v') {
         Some(rest) => (true, rest.split('.').next().and_then(|n| n.parse::<i64>().ok())),
@@ -106,13 +106,13 @@ pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: 
     let file = if hinted { format!("v{n}.metadata.json") } else { format!("{n:05}-{}.metadata.json", uuid::Uuid::new_v4()) };
     let dir = &at[..at.len() - name.len()];
     if !crate::write_outside::put_new(lake, &format!("{dir}{file}"), serde_json::to_vec_pretty(next)?, scope).await? {
-        return Ok(false);
+        return Ok(None);
     }
     if hinted {
         let (store, path) = crate::ext::store(lake, &format!("{dir}version-hint.text"), scope).await?;
         object_store_df::ObjectStoreExt::put(&store, &path, n.to_string().into_bytes().into()).await.with_context(|| format!("writing {url}'s version hint"))?;
     }
-    Ok(true)
+    Ok(Some(format!("{dir}{file}")))
 }
 
 /// Commit a snapshot through a REST catalog, asserting the one it follows. False: another
@@ -301,14 +301,14 @@ fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Result<Option<V
     let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
     if let Some(id) = options.get("snapshot_from_id") {
         let id: i64 = id.parse().with_context(|| format!("snapshot_from_id is a number, not {id}"))?;
-        return Ok(Some(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)).with_context(|| format!("no snapshot {id}"))?));
+        return Ok(Some(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)).ok_or_else(|| crate::codes::coded("22023", format!("no snapshot {id}")))?));
     }
     if let Some(t) = options.get("snapshot_from_timestamp") {
         let ms = match ScalarValue::Utf8(Some(t.clone())).cast_to(&DataType::Timestamp(TimeUnit::Millisecond, None)) {
             Ok(ScalarValue::TimestampMillisecond(Some(ms), _)) => ms,
             _ => bail!("snapshot_from_timestamp: a time, as '2026-09-28 12:00:00', not {t}"),
         };
-        return Ok(Some(snaps.into_iter().filter(|s| s["timestamp-ms"].as_i64().is_some_and(|at| at <= ms)).max_by_key(|s| s["timestamp-ms"].as_i64()).with_context(|| format!("no snapshot as early as {t}"))?));
+        return Ok(Some(snaps.into_iter().filter(|s| s["timestamp-ms"].as_i64().is_some_and(|at| at <= ms)).max_by_key(|s| s["timestamp-ms"].as_i64()).ok_or_else(|| crate::codes::coded("22023", format!("no snapshot as early as {t}")))?));
     }
     let Some(id) = meta["current-snapshot-id"].as_i64().filter(|id| *id >= 0) else { return Ok(None) };
     Ok(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)))

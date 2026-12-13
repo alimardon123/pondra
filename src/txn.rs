@@ -2588,6 +2588,9 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
         crate::routines::heard(crate::answer::Notice::notice(note));
     }
     let stored = stored_table(lake, &name).await?;
+    if let Some(f) = stored.kept_by() {
+        return Err(TableMeta::kept_elsewhere(&name, f, "a write to it in a transaction isn't taken yet: run it outside BEGIN … COMMIT")); // (I9d: its snapshot commits at once)
+    }
     let meta = stored.logical_ref();
     refuse_change(lake, &name, &meta, stmt).await?;
     if insert.is_some() {

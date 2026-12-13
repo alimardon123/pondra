@@ -23,7 +23,7 @@
 
 use crate::codes::coded;
 use crate::measure_query::{ident, Behind};
-use crate::measures::Definition;
+use crate::measure_views::Definition;
 use crate::text;
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{self, Expr, SelectItem, SetExpr, TableFactor};

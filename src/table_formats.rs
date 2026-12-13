@@ -200,6 +200,10 @@ pub struct Writer {
     pub columns: for<'a> fn(&'a Lake, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<Vec<String>>>,
     #[allow(clippy::type_complexity)]
     pub copy_table: for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, datafusion::prelude::DataFrame, &'a str, &'a str, bool, bool, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
+    /// An own table's write (I9d, `write_outside::own`): an INSERT's rows (`query`, into the columns the list names), or none in
+    /// place of its rows (`query` None: TRUNCATE), as its next snapshot, whose metadata the leader then points its entry at.
+    #[allow(clippy::type_complexity)]
+    pub own: for<'a> fn(&'a crate::app::App, &'a str, Option<Vec<String>>, Option<&'a str>, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
 }
 
 /// The registry's writer of other engines' tables: one, or none.
@@ -316,6 +320,12 @@ pub fn current<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, scop
 /// resolve in the table's folder: `ext::in_kept_folder`), its columns matched by name, and the entry's `urls` naming
 /// `pointer`. Cached by the file (`Current`); a read of a record made again since re-uses the cached files.
 pub fn at_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, pointer: &'a str, scope: &'a crate::rights::Scope) -> BoxFuture<'a, Result<Arc<TableMeta>>> {
+    read_pointer(lake, name, meta, pointer, None, scope)
+}
+
+/// `at_pointer`'s read: at the file's current snapshot (`past` None: kept in `Current`), or at the one its format's option for its past names
+/// (`as_of`, I9f: not kept, since `Current` holds each file's current snapshot).
+fn read_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, pointer: &'a str, past: Option<(&'static str, String)>, scope: &'a crate::rights::Scope) -> BoxFuture<'a, Result<Arc<TableMeta>>> {
     Box::pin(async move {
         let Some(format) = meta.kept_by() else {
             return Err(crate::codes::coded("40001", format!("{name} changed while the statement read it: run it again")));
@@ -331,7 +341,7 @@ pub fn at_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, p
             return Err(crate::codes::coded("0A000", format!("this build reads no {format} table")));
         };
         let at = lake.full(pointer);
-        let kept = lake.state::<Current>().ok();
+        let kept = lake.state::<Current>().ok().filter(|_| past.is_none()); // (a past read neither takes nor leaves a file's current snapshot, I9f)
         // (the hit is copied out of the lock first: no guard lives across the fetch below)
         let hit = match &kept {
             Some(c) => {
@@ -345,7 +355,7 @@ pub fn at_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, p
             Some((Some(record), k)) if Arc::ptr_eq(&record, meta) => return Ok(k),
             Some((_, k)) => (k.files.clone(), k.outside.clone()), // (a record changed since, by a COMMENT or a tag: the same files)
             None => {
-                let spec = Spec { format: format.to_string(), urls: vec![at.clone()], options: Default::default() };
+                let spec = Spec { format: format.to_string(), urls: vec![at.clone()], options: past.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() };
                 let r = crate::ext::in_kept_folder(folder.clone(), (fmt.resolve)(lake, &spec, scope)).await?;
                 let mut fetched = r.meta;
                 // (a file the metadata names outside the folder is refused: its own table's files are in it)
@@ -387,6 +397,38 @@ pub fn at_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, p
             drop(left); // (what the put made room by, let go after the lock)
         }
         Ok(entry)
+    })
+}
+
+/// A moment of an own table's past (I9f, `as_of`): its snapshot of an id (`AT (VERSION => id)`, `VERSION AS OF id`), or the one current at a
+/// time (microseconds since 1970, UTC: `AT (TIMESTAMP => …)`, `AT (OFFSET => …)`).
+#[derive(Clone, Copy, Debug)]
+pub enum Past {
+    Snapshot(i64),
+    Time(i64),
+}
+
+/// An own table's record `meta` as it was at `past` (I9f): the metadata its entry names now, whose snapshots are its history, read at the
+/// snapshot `past` names through its format's options for its past (`TableFormat::past`: Iceberg's `snapshot_from_id`,
+/// `snapshot_from_timestamp`), as `at_pointer` reads it at its current one. A moment it has no snapshot for is its format's refusal (22023).
+pub fn as_of<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, past: Past, scope: &'a crate::rights::Scope) -> BoxFuture<'a, Result<Arc<TableMeta>>> {
+    Box::pin(async move {
+        let Some(spec) = meta.ext.as_ref() else {
+            return Err(crate::codes::coded("40001", format!("{name} changed while the statement read it: run it again")));
+        };
+        let f = may(name, &spec.format, Ability::AsOf)?;
+        let option = match past {
+            Past::Snapshot(id) => ("snapshot_from_id", id.to_string()),
+            Past::Time(us) => {
+                let then = chrono::DateTime::from_timestamp_millis(us.div_euclid(1000)).ok_or_else(|| crate::codes::coded("22008", format!("{name} AT (…): no such time ({us} µs)")))?;
+                ("snapshot_from_timestamp", then.format("%Y-%m-%d %H:%M:%S%.3f").to_string()) // (UTC, to the millisecond its snapshots are stamped by)
+            }
+        };
+        if !f.past.contains(&option.0) {
+            return Err(refused(name, f, Ability::AsOf));
+        }
+        let Some(pointer) = spec.urls.first() else { return Err(TableMeta::kept_elsewhere(name, &spec.format, "it names no metadata")) };
+        read_pointer(lake, name, meta, pointer, Some(option), scope).await
     })
 }
 
