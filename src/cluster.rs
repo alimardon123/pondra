@@ -21,6 +21,7 @@
 //!   killed and started again takes the next term: only its own restart takes its term back.
 use crate::calls::Call;
 use crate::log::now_ms;
+use crate::needs::Need;
 use crate::members::{self, Members};
 use crate::lifecycle::Guest;
 use crate::replica::ReplicaLog;
@@ -58,9 +59,10 @@ pub struct Cluster {
     pub addr: String, // a node is known by its address
     pub reader: bool, // read-only nodes never lead, run tasks or accept writes
     pub leader: Term, // fixed for this process's lifetime: a new leader means a restart
-    beats: Mutex<BTreeMap<String, (Instant, String, u32)>>, // leader: follower -> last heartbeat, its release and format
+    beats: Mutex<BTreeMap<String, (Instant, String, u32, Vec<Need>)>>, // leader: follower -> last heartbeat, its release, format and offers
     view: Mutex<Vec<String>>,                // follower: live nodes, as told by the leader
     view_releases: Mutex<Option<BTreeMap<String, String>>>, // follower: their releases, as told with them (None: a leader that doesn't)
+    view_offers: Mutex<Option<BTreeMap<String, Vec<Need>>>>, // follower: their offers (`Cluster::offers`), as told with them (None: a leader that doesn't)
     last_ok: Mutex<Instant>,                 // follower: last heartbeat the leader answered
     heard: std::sync::atomic::AtomicBool,    // follower: the leader has answered us at least once
     cut_off: std::sync::atomic::AtomicBool,       // leader: it can't reach the bucket (`keep_alive`)
@@ -194,8 +196,8 @@ impl Cluster {
     /// Leader side of a heartbeat: our term and the live members, or nothing while this leader
     /// can't reach the bucket (the follower takes over: `follow`). (`said`: the follower's release
     /// and format, `format::said`; the answer keeps its shape, which every release reads.)
-    pub fn beat(&self, addr: String, said: (String, u32)) -> Option<(u64, Vec<String>)> {
-        self.beats.lock().unwrap().insert(addr, (Instant::now(), said.0, said.1));
+    pub fn beat(&self, addr: String, said: (String, u32), offers: Vec<Need>) -> Option<(u64, Vec<String>)> {
+        self.beats.lock().unwrap().insert(addr, (Instant::now(), said.0, said.1, offers));
         (!self.unreached()).then(|| (self.leader.n, self.nodes()))
     }
 
@@ -205,8 +207,16 @@ impl Cluster {
     /// Leader: the live members' releases, this node's too.
     pub fn releases(&self) -> BTreeMap<String, String> {
         let beats = self.beats.lock().unwrap();
-        let mut out: BTreeMap<String, String> = beats.iter().filter(|(_, (t, ..))| t.elapsed() < LEASE).map(|(a, (_, v, _))| (a.clone(), if v.is_empty() { "older".into() } else { v.clone() })).collect();
+        let mut out: BTreeMap<String, String> = beats.iter().filter(|(_, (t, ..))| t.elapsed() < LEASE).map(|(a, (_, v, _, _))| (a.clone(), if v.is_empty() { "older".into() } else { v.clone() })).collect();
         out.insert(self.addr.clone(), self.node.release.clone());
+        out
+    }
+
+    /// Leader: the live members' offers (`NodeState::reported`), this node's too: what a query's placement reads (`Members::offers`).
+    pub fn offers(&self) -> BTreeMap<String, Vec<Need>> {
+        let beats = self.beats.lock().unwrap();
+        let mut out: BTreeMap<String, Vec<Need>> = beats.iter().filter(|(_, (t, ..))| t.elapsed() < LEASE).map(|(a, (.., o))| (a.clone(), o.clone())).collect();
+        out.insert(self.addr.clone(), self.node.reported());
         out
     }
 
@@ -298,7 +308,7 @@ impl Cluster {
                     _ = tokio::time::sleep(pause) => {}
                     _ = untaken.notified(), if self.leader_ok() => {}
                 }
-                let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v));
+                let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v)).header(crate::format::OFFERS_HEADER, crate::format::offers_header(&self.node.reported()));
                 let sent = Instant::now();
                 let answer = crate::calls::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))).await;
                 missed = !answer.as_ref().is_ok_and(|r| r.ok() || r.headers.contains_key(CUT_OFF_HEADER)); // (a leader cut off answers: its branch below keeps its pace)
@@ -338,6 +348,7 @@ impl Cluster {
                 match answer.and_then(crate::calls::Reply::checked) {
                     Ok(r) => {
                         let releases = r.headers.get(crate::format::RELEASES_HEADER).and_then(|v| serde_json::from_slice(v.as_bytes()).ok());
+                        let offers = crate::format::offers_of(&r.headers);
                         let (term, nodes): (u64, Vec<String>) = r.json().await.unwrap_or_default();
                         if term != self.leader.n {
                             self.node.life.restart("a new leader answers at the leader's address", &[]);
@@ -350,6 +361,7 @@ impl Cluster {
                         heard(nodes.len());
                         *self.view.lock().unwrap() = nodes;
                         *self.view_releases.lock().unwrap() = releases;
+                        *self.view_offers.lock().unwrap() = offers;
                         *self.last_ok.lock().unwrap() = Instant::now();
                         self.heard.store(true, std::sync::atomic::Ordering::Relaxed);
                         (there_since, ear) = (None, None);
@@ -482,6 +494,7 @@ impl Cluster {
         self.node.drain.begin();
         *self.view.lock().unwrap() = vec![];
         *self.view_releases.lock().unwrap() = None;
+        *self.view_offers.lock().unwrap() = None;
         let tell = async {
             loop {
                 self.tell(&t.addr, said).await;
@@ -561,12 +574,23 @@ impl Members for Cluster {
     }
 
     /// Leader: the newest format every live follower knows (None: no followers).
-    fn least_known(&self) -> Option<u32> { self.beats.lock().unwrap().values().filter(|(t, ..)| t.elapsed() < LEASE).map(|(_, _, f)| *f).min() }
+    fn least_known(&self) -> Option<u32> { self.beats.lock().unwrap().values().filter(|(t, ..)| t.elapsed() < LEASE).map(|(_, _, f, _)| *f).min() }
 
     /// Of the live members `live`, those that say this node's release, so make its plans: the leader knows each one's from
     /// its beats, a follower from the leader's answer (`format::RELEASES_HEADER`). One with none on record is left out, as
     /// one of another release is. Under a leader that doesn't say them, every live member, as before: plans that differ are
     /// still found when they come back (`spmd::run`).
+    fn offers(&self) -> BTreeMap<String, Vec<Need>> {
+        if self.is_leader() {
+            return self.offers();
+        }
+        // (a follower's view from its leader's answer; an older leader says none: then only this member's own)
+        match self.view_offers.lock().unwrap().as_ref() {
+            Some(o) => o.clone(),
+            None => BTreeMap::from([(self.addr.clone(), self.node.reported())]),
+        }
+    }
+
     fn alike(&self, live: Vec<String>) -> Vec<String> {
         if self.is_leader() {
             let r = self.releases();
@@ -604,12 +628,12 @@ async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
 
 /// A cluster as a node's start decided it (`Cluster::join`, `Cluster::guest`): the term it follows or leads, and what it is.
 fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bool, taken_back: bool, node: Arc<crate::node_state::NodeState>) -> Arc<Cluster> {
-    let (view, view_releases) = (Mutex::new(vec![]), Mutex::new(None)); // a follower runs no shards until the leader lists it
+    let (view, view_releases, view_offers) = (Mutex::new(vec![]), Mutex::new(None), Mutex::new(None)); // a follower runs no shards until the leader lists it
     // (a node that never leads gets no startup grace: a holder that changed under its name shows at
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.

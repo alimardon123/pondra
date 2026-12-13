@@ -132,12 +132,17 @@ pub enum Tier {
     /// `query::session_for`): the functions a lake's users make, read from its catalog (Flight's, Python's, an installed
     /// extension's).
     #[cfg(feature = "lake")]
-    Mentioned(Mentioned),
+    Mentioned(Mentioned, Option<(crate::needs::Need, Needing)>),
 }
 
 /// A mentioned set's `add`: it registers, in the statement's session, those of its functions that `Calls` asks for.
 #[cfg(feature = "lake")]
 pub type Mentioned = for<'a> fn(&'a crate::store::Lake, &'a SessionContext, &'a Calls<'a>) -> futures::future::BoxFuture<'a, anyhow::Result<()>>;
+
+/// A mentioned set's needing (`Functions::mentioned_needing`): of its functions, the first (by name) that the statement calls
+/// (`named`, its calls by their short names), as the refusal names it, or None where it calls none.
+#[cfg(feature = "lake")]
+pub type Needing = for<'a> fn(&'a crate::store::Lake, &'a (dyn Fn(&str) -> bool + Sync)) -> futures::future::BoxFuture<'a, anyhow::Result<Option<String>>>;
 
 /// What a statement asks of the mentioned sets (`Tier::Mentioned`). A function it calls that its session misses would fail
 /// it, or, where the function has a built-in's name, run the built-in: so where a call may be anywhere but its text and its
@@ -189,7 +194,12 @@ impl Functions {
 
     /// A set added only where a statement names it (`Tier::Mentioned`).
     #[cfg(feature = "lake")]
-    pub fn mentioned(&mut self, name: &'static str, add: Mentioned) { self.set(name, Tier::Mentioned(add)) }
+    pub fn mentioned(&mut self, name: &'static str, add: Mentioned) { self.set(name, Tier::Mentioned(add, None)) }
+
+    /// A set added only where a statement names one of its functions, which needs `need` of the node that runs it
+    /// (`needs`: a statement that calls one is spread only over the members that have it, `spmd::Over::of`).
+    #[cfg(feature = "lake")]
+    pub fn mentioned_needing(&mut self, name: &'static str, add: Mentioned, need: crate::needs::Need, needing: Needing) { self.set(name, Tier::Mentioned(add, Some((need, needing)))) }
 
     fn set(&mut self, name: &'static str, tier: Tier) {
         assert!(self.0.iter().all(|s| s.name != name), "two function sets are named {name}");
@@ -216,8 +226,23 @@ impl Functions {
     /// The mentioned sets (`Tier::Mentioned`), in order.
     #[cfg(feature = "lake")]
     pub fn of_mentioned(&self) -> impl Iterator<Item = Mentioned> + '_ {
-        self.0.iter().filter_map(|s| match s.tier { Tier::Mentioned(add) => Some(add), _ => None })
+        self.0.iter().filter_map(|s| match s.tier { Tier::Mentioned(add, _) => Some(add), _ => None })
     }
+}
+
+/// What a statement's calls need of the node that runs it (`Tier::Mentioned` sets added with `mentioned_needing`): each
+/// need with the refusal's words for the function the statement calls, in the order the sets are listed. `named` is the
+/// statement's calls (`Calls::named`).
+#[cfg(feature = "lake")]
+pub async fn needs(lake: &crate::store::Lake, named: &(dyn Fn(&str) -> bool + Sync)) -> anyhow::Result<Vec<(String, crate::needs::Need)>> {
+    let sets: Vec<(crate::needs::Need, Needing)> = crate::registry::get().section::<Functions>().0.iter().filter_map(|s| match s.tier { Tier::Mentioned(_, n) => n, _ => None }).collect();
+    let mut out = vec![];
+    for (need, needing) in sets {
+        if let Some(what) = needing(lake, named).await? {
+            out.push((what, need));
+        }
+    }
+    Ok(out)
 }
 
 impl Tier {
@@ -230,7 +255,7 @@ impl Tier {
             #[cfg(feature = "lake")]
             Tier::Session(_) => "session",
             #[cfg(feature = "lake")]
-            Tier::Mentioned(_) => "mentioned",
+            Tier::Mentioned(..) => "mentioned",
         }
     }
 }

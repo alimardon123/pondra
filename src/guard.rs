@@ -58,6 +58,7 @@ pub enum Why {
     NoAppendTable,
     TooSmall { table: String, files: usize, bytes: u64 },
     OtherRelease,
+    NoOtherOffers,
     LinkUnmeasured,
     NotMeasuredYet,
     NotLearned,
@@ -98,6 +99,7 @@ impl std::fmt::Display for Why {
             Why::NoAppendTable => write!(f, "no append table to slice"),
             Why::TooSmall { table, files, bytes } => write!(f, "{table} is too small ({files} files, {bytes} bytes)"),
             Why::OtherRelease => write!(f, "every other member runs another release"),
+            Why::NoOtherOffers => write!(f, "no other live member offers what it needs"),
             Why::LinkUnmeasured => write!(f, "a node's link can't be measured"),
             Why::NotMeasuredYet => write!(f, "not measured yet: a link to a member is measured (8 MB) when a query may spread, and kept 10 minutes"),
             Why::NotLearned => write!(f, "not learned yet: it hasn't run here, and this node has no read rate yet"),
@@ -472,6 +474,7 @@ mod tests {
         assert_eq!(Why::NoSplit.to_string(), "no split of its plan is correct, or pays");
         assert_eq!(Why::FasterHere.to_string(), "it ran both ways, and runs faster here");
         assert_eq!(Why::OtherRelease.to_string(), "every other member runs another release");
+        assert_eq!(Why::NoOtherOffers.to_string(), "no other live member offers what it needs");
         assert_eq!(Why::TooSmall { table: "orders".into(), files: 4, bytes: 5 << 20 }.to_string(), "orders is too small (4 files, 5242880 bytes)");
         assert_eq!(Why::Failed("x".into()).to_string(), "its spread failed: x");
         assert_eq!(Why::TempCall("f".into()).to_string(), "it calls f, a temporary function of this session");
