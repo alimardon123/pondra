@@ -323,6 +323,11 @@ where
 /// those first). Stored views read a table by name, so they keep working, as after a rename.
 pub(crate) async fn replaceable(lake: &Lake, name: &str) -> Result<()> {
     ensure!(lake.cat.get::<StoredView>(&query_key(name)).await?.is_none(), "{name} is a view: CREATE OR REPLACE VIEW changes a view");
+    if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
+        if let Some(f) = m.kept_by() {
+            return Err(TableMeta::kept_elsewhere(name, f, "its rows are Iceberg's: a key or a replace would change only Pondra's record"));
+        }
+    }
     table_only(lake, name, "replaced").await?;
     ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
     no_followers(lake, name, "they keep rows derived from what it holds").await

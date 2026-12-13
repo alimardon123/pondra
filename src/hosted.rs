@@ -51,9 +51,11 @@ fn turns(most: bool) -> Vec<crate::node_metrics::Sample> {
     crate::budget::turns().iter().map(|(b, l, n, m)| (at(b, l), (if most { *m } else { *n }) as f64)).collect()
 }
 
+// (`most`: one series per bucket and lake in the process, and a process of many buckets and lakes can have many: 64)
 static TURNS: crate::node_metrics::Metric = crate::node_metrics::Metric {
     name: "bucket_turns",
     kind: crate::node_metrics::Kind::Gauge,
+    most: 64,
     help: "requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter)",
     read: |_| turns(false),
     process: true, // (the process\'s: every lake it serves)
@@ -62,6 +64,7 @@ static TURNS: crate::node_metrics::Metric = crate::node_metrics::Metric {
 static TURNS_MOST: crate::node_metrics::Metric = crate::node_metrics::Metric {
     name: "bucket_turns_most",
     kind: crate::node_metrics::Kind::Gauge,
+    most: 64,
     help: "the most requests it had at once there so far",
     read: |_| turns(true),
     process: true, // (the process\'s: every lake it serves)

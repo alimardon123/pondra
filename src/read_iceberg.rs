@@ -57,6 +57,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     },
     prime: Some(|lake, spec, meta, scope| Box::pin(async move { if spec.options.contains_key("namespace") { crate::catalogs::prime(lake, spec, meta, scope).await } else { Ok(()) } })),
     splits: Some(crate::table_formats::by_offsets),
+    first: Some(crate::iceberg::first),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {

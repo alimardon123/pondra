@@ -104,6 +104,9 @@ mod node {
         if !scope.whole() && (crate::sys::hidden(&local) || !scope.reads_all(&local)) {
             return Err(coded("42501", format!("permission denied: SELECT on every column of {t} (changes({t}) gives each row whole)")));
         }
+        if let Some(f) = meta.kept_by() {
+            return Err(TableMeta::kept_elsewhere(t, f, "its changes aren't in Pondra's log, so changes() can't read them"));
+        }
         Ok(Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)? }))
     }
 

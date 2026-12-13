@@ -74,7 +74,8 @@ use std::time::Duration;
 /// name, and so fills or emits it again, and drops when it writes the view's entry again (`JOB_IDS`).
 /// 28: a GROUP BY over joins kept by key (`Rerun::joins` its tables, its ticks from its steps' keys, J8 piece 2), which a
 /// node from before runs as windows over a join and refuses at each tick (`JOINED_KEYS`).
-pub const FORMAT: u32 = 28;
+/// 29: a table another format keeps (`TableMeta::kept_by`: CREATE TABLE … USING iceberg, I9c), or a schema's or the database's default_table_format naming one, which a node from before reads and writes as Pondra's own (`OWN_TABLES`).
+pub const FORMAT: u32 = 29;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -204,6 +205,12 @@ pub const JOB_IDS: u32 = 27;
 /// made (`rerun::create`); below it none is made, and the same view is made whole where it moves with every commit.
 /// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const JOINED_KEYS: u32 = 28;
+
+/// The format whose tables another format keeps (I9c: `CREATE TABLE … USING iceberg`, `TableMeta::kept_by`), and stored non-Pondra
+/// defaults (`ddl::own_default`), which a node from before reads and writes as Pondra's own. A lake moves to it only by `require`,
+/// at the first CREATE TABLE … USING iceberg (`write::kept_refused` on the node, `write::kept_first` on the leader) and as such a
+/// default is stored. (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
+pub const OWN_TABLES: u32 = 29;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

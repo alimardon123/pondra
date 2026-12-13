@@ -603,7 +603,7 @@ fn guarded(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, 
     if scope.whole() {
         return Some(t);
     }
-    if !scope.sees(crate::rights::Object::Table(name)) && (listing || !scope.knows(name)) {
+    if guard_hides(scope, name, listing) {
         if !listing {
             crate::rights::told_unseen(); // (for the audit log: a refusal, `rights::noting`)
         }
@@ -611,6 +611,16 @@ fn guarded(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, 
     }
     let rows = scope.rows(&crate::rights::Privilege::Select, name).map(|sql| crate::row_scan::Rows { sql, told: scope.shows_code() });
     Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns: scope.columns(name), why: None, shown: false, asked: asked.clone(), rows }))
+}
+
+/// Does `guarded` hide the table `name` from `scope` (a statement or a listing of this caller's)?
+fn guard_hides(scope: &crate::rights::Scope, name: &str, listing: bool) -> bool {
+    !scope.whole() && !scope.sees(crate::rights::Object::Table(name)) && (listing || !scope.knows(name))
+}
+
+/// Does `across` hide the attached lake's table `name` (`ns.t`) from `scope`? `locked`: the lake signs in on its own.
+fn across_hides(scope: &crate::rights::Scope, name: &str, listing: bool, locked: &Option<String>) -> bool {
+    (locked.is_some() || !scope.sees_named(name)) && (listing || locked.is_none() && !scope.knows_named(name))
 }
 
 /// An attached lake's table `name` as `scope` may read it: not at all when that
@@ -622,7 +632,7 @@ fn across(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, l
         None if scope.whole() => return Some(t),
         None => scope.columns_named(name),
     };
-    if (locked.is_some() || !scope.sees_named(name)) && (listing || locked.is_none() && !scope.knows_named(name)) {
+    if across_hides(scope, name, listing, locked) {
         if !listing {
             crate::rights::told_unseen();
         }
@@ -853,10 +863,12 @@ pub fn names_deleted(text: &str) -> bool { text.to_lowercase().split(|c: char| !
 /// A table as a statement reads it (`table_view`); in a REPEATABLE READ transaction (`held`: its snapshot) one whose files
 /// took rows of a commit after the snapshot (a tier round or a file commit since: `rows_at`) or let go of rows it had then
 /// (a purge since) as it was at the snapshot (`past::in_snapshot`): its files read now, with the log to the snapshot, would
-/// show those commits' rows. READ COMMITTED reads the newest of them, which its statement may (ADR-067 §3).
+/// show those commits' rows. READ COMMITTED reads the newest of them, which its statement may (ADR-067 §3). A kept table (`kept_by`)
+/// never takes the past (`in_snapshot` would read Pondra's stamps): under REPEATABLE READ it reads its current metadata, as it
+/// is now, until its versions are kept too (I9b's decision: piece 11).
 #[allow(clippy::too_many_arguments)]
 async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, held: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
-    match held.filter(|n| meta.rows_at > *n || meta.purged() > *n) {
+    match held.filter(|n| meta.kept_by().is_none() && (meta.rows_at > *n || meta.purged() > *n)) {
         Some(n) => crate::past::in_snapshot(lake, ctx, name, meta, n, sys, scope).await,
         None => table_view(lake, ctx, name, meta, sys, upto, scope).await,
     }
@@ -865,6 +877,14 @@ async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<Ta
 /// `sys`: with its system columns (`sys::with_sys`). `upto`: the log only that far (a distributed query reads every
 /// node's copy at one snapshot).
 pub async fn table_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    let resolved;
+    let (meta, sys) = match meta.kept_by() {
+        None => (meta, sys),
+        Some(_) => {
+            resolved = crate::table_formats::current(lake, name, meta, scope).await?;
+            (&resolved, false) // (I9b: no system columns, no log)
+        }
+    };
     let facts = match meta.key.is_empty() {
         true => Some(facts(lake, meta, sys).await?), // (kept for every query that plans this version of the table)
         false => None,
@@ -2387,7 +2407,12 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {
                 // (a MERGE's target, with its system columns, as `TARGET_NAME`; and by its own name only where the MERGE reads it)
-                let mut t = named(&ctx, table_read(lake, &ctx, stored, &meta, true, upto, held, scope).await?, &meta, target_deleted)?;
+                let target_view = if meta.kept_by().is_some() && guard_hides(scope, name, listing) {
+                    empty(&ctx, &meta)?.into_view() // (hidden from this caller: not resolved for it, so no resolve error can name its metadata)
+                } else {
+                    table_read(lake, &ctx, stored, &meta, true, upto, held, scope).await?
+                };
+                let mut t = named(&ctx, target_view, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -2401,7 +2426,14 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
                     continue;
                 }
             }
-            let view = table_read(lake, &ctx, stored, &meta, touched || named_sys, upto, held, scope).await?;
+            let view = if meta.kept_by().is_some() && guard_hides(scope, name, listing) {
+                empty(&ctx, &meta)?.into_view() // (hidden from this caller by `guarded`: not resolved for it, so no resolve error can name its metadata)
+            } else {
+                match table_read(lake, &ctx, stored, &meta, touched || named_sys, upto, held, scope).await {
+                    Err(_) if listing && meta.kept_by().is_some() && !crate::text::mentions(sql, name) => continue, // (a listing shows the rest, as it does unreadable ext views)
+                    v => v?,
+                }
+            };
             let mut t = named(&ctx, view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
@@ -2481,8 +2513,17 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
             if named_here.as_ref().is_some_and(|d| d.contains(&name.to_lowercase())) && scope.sees_named(&format!("{ns}.{name}")) {
                 told.extend(crate::about::deprecated(name, &meta.about)); // (by its name there: on the branch a session's path is on, as it wrote it)
             }
-            let view = named(&ctx, table_view(&other, &ctx, name, &meta, named_sys, upto, scope).await?, &meta, deleted)?;
-            let Some(view) = across(scope, &format!("{ns}.{name}"), view, listing, &locked, &asked) else { continue };
+            let qualified = format!("{ns}.{name}");
+            let view = if meta.kept_by().is_some() && across_hides(scope, &qualified, listing, &locked) {
+                empty(&ctx, &meta)?.into_view() // (hidden from this caller by `across`: not resolved for it, as the main read's)
+            } else {
+                match table_view(&other, &ctx, name, &meta, named_sys, upto, scope).await {
+                    Err(_) if listing && meta.kept_by().is_some() && !crate::text::mentions(sql, name) => continue, // (a listing shows the rest)
+                    v => v?,
+                }
+            };
+            let view = named(&ctx, view, &meta, deleted)?;
+            let Some(view) = across(scope, &qualified, view, listing, &locked, &asked) else { continue };
             let (s, t) = split(name);
             if old && s == PUBLIC {
                 default.schema(&ns).expect("registered").register_table(t.to_string(), view.clone())?;

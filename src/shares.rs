@@ -24,6 +24,27 @@ use std::sync::Arc;
 pub fn share_key(n: &str) -> String { format!("sh/{n}") }
 pub fn recipient_key(n: &str) -> String { format!("sr/{n}") }
 
+/// Where recipients reach a lake's door, as its node said (invariant 301): `sharing::set_endpoint`.
+#[derive(Default)]
+pub struct Endpoint(pub(crate) std::sync::OnceLock<String>);
+
+impl crate::lake_state::LakeState for Endpoint {
+    const NAME: &'static str = "sharing_endpoint";
+    const ABOUT: &'static str = "where recipients reach its Delta Sharing door, as its node said";
+    fn make() -> Self {
+        Endpoint::default()
+    }
+}
+
+/// Where recipients reach the lake's door (a profile's `endpoint`): `PONDRA_SHARING_URL` (a cluster's
+/// address that outlives its nodes), or its node's (`sharing::set_endpoint`).
+pub fn endpoint(lake: &Lake) -> String {
+    match crate::env::get("PONDRA_SHARING_URL") {
+        Some(u) => u.trim_end_matches('/').to_string(),
+        None => lake.state::<Endpoint>().ok().and_then(|at| at.0.get().cloned()).unwrap_or_else(|| "http://127.0.0.1:8080/delta-sharing".into()),
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Share {
     pub id: String,
@@ -309,11 +330,11 @@ pub async fn tables_moved(lake: &Lake, moved: &[(&str, Option<&str>)]) -> Result
 }
 
 /// Leader: carry out a change (under the lake's lock). A recipient's profile names where it reaches the door: the
-/// leader's, whichever node the statement came to (`sharing_client::endpoint`), unless the change says.
+/// leader's, whichever node the statement came to (`endpoint`), unless the change says.
 pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
     if let Change::CreateRecipient { endpoint, .. } | Change::RotateToken { endpoint, .. } = &mut c {
         if endpoint.is_empty() {
-            *endpoint = crate::sharing_client::endpoint(lake);
+            *endpoint = self::endpoint(lake);
         }
     }
     let must = |name: &str, s: Option<Share>| s.ok_or_else(|| anyhow!("no share {name} (CREATE SHARE {name})"));
@@ -446,6 +467,9 @@ async fn shareable(lake: &Lake, table: &str) -> Result<(String, TableMeta)> {
     let Some(meta) = lake.cat.meta(&table_key(&t)).await? else {
         bail!("no table {table} (a share hands out files: a view is shared as a materialized view of it, CREATE MATERIALIZED VIEW … AS …)");
     };
+    if let Some(f) = meta.kept_by() {
+        return Err(TableMeta::kept_elsewhere(table, f, "Delta Sharing shares Pondra's own tables"));
+    }
     ensure!(meta.ext.is_none() && meta.shares.is_empty(), "{table} is a clone, whose files are partly another table's: share the table it was cloned from, or a copy (CREATE TABLE … AS SELECT * FROM {table})");
     if let Some(why) = crate::outside::refused(&meta, "delta") {
         bail!("{table} can't be shared: a share hands it out as Delta, and {why}"); // (one check: `outside::refused`)

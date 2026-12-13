@@ -267,7 +267,7 @@ def child_misspelt():
     lake = os.path.join(scratch, "lake")
     try:
         message = refusal(lake, memory_gbb=2)
-        refused = refusal(lake, settings={"default_table_format": "iceberg"})
+        refused = refusal(lake, settings={"default_table_format": "delta"})
         db = pondra.connect(lake, settings={"default_file_format": "PARQUET", "application_name": "check's"})
         shown = [list(db.sql(f"SHOW {n}").rows()[0].values())[0] for n in ("default_file_format", "application_name")]
         db.close()
@@ -523,7 +523,7 @@ def judge_misspelt(f):
     message = f["message"]
     yield message is not None and "memory_gbb isn't a setting (did you mean memory_gb?)" in message, f"a misspelt setting: {message or 'accepted'}"
     refused = f["refused"]
-    yield refused is not None and "WITH (publish = 'iceberg')" in refused, f"settings= with a value SET refuses: {refused or 'accepted'}"
+    yield refused is not None and "WITH (publish = 'delta')" in refused, f"settings= with a value SET refuses: {refused or 'accepted'}"
     yield f["shown"] == ["parquet", "check's"], f"settings= SETs the session's, as it opens: SHOW gives {f['shown']}"
 
 
