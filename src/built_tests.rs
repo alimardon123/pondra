@@ -1655,8 +1655,8 @@ mod store {
 
     /// The segments a table's read looks at (`segments_naming`, step 5 piece 10): among 200 of another table's since its
     /// mark, its own one alone, at one record read; its new one once written again; every one where none are known (commits
-    /// that never arrived); on a follower, every one before its seed, after it none of its seed's or the streamed ones naming
-    /// another table; on a leader just started, none of its catalog's naming another (`Touched::log_from`).
+    /// that never arrived); on a follower, none of its seed's or the streamed ones naming another table past its last; on a
+    /// leader just started, none of its catalog's naming another (`Touched::log_from`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tables_read_skips_the_segments_naming_it_not() -> Result<()> {
         // (the segments read, by number, and the catalog records it took)
@@ -1688,7 +1688,7 @@ mod store {
 
         writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
         let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
-        assert_eq!(naming(&reader, "a", 0).await.0.len(), 203, "a follower knows none before its seed: every one");
+        assert_eq!(naming(&reader, "a", 0).await.0, (1..=202).collect::<Vec<u64>>(), "a follower's seed notes every one: to a's last, not b's after it");
         assert_eq!(naming(&reader, "a", 202).await, (vec![], 0), "its seed's segments, each noted: none after a's last names it");
         assert_eq!(naming(&reader, "b", 202).await, (vec![203], 1), "b's last, from its seed");
         let n = writer.cat.committed() + 1;
