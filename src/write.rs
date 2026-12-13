@@ -2852,6 +2852,26 @@ async fn own_target(app: &crate::app::App, stmt: &Stmt) -> Result<Option<OwnWrit
     Ok(Some(OwnWrite { table, format, names: names.cloned(), query: query.cloned() }))
 }
 
+/// What an own table's write isn't taken with yet (I9d), in `TableMeta::kept_elsewhere`'s words: a guest's through the inbox,
+/// RETURNING, a grant that filters the rows the writer may insert (`inserts`), or delete or read (a TRUNCATE). Asked outside a
+/// transaction (`run_listed`) and in one (`txn::own_kept`, I9t).
+pub(crate) fn own_refused(app: &crate::app::App, table: &str, inserts: bool, by: &crate::auth::Principal) -> Option<&'static str> {
+    use crate::rights::Privilege;
+    let filtered = match inserts {
+        true => by.scope.rows(&Privilege::Insert, table).is_some(),
+        false => [Privilege::Delete, Privilege::Select].iter().any(|p| by.scope.rows(p, table).is_some()),
+    };
+    if app.members.by_inbox() {
+        Some("a write to it needs the lake's leader, which is alive but doesn't answer from here")
+    } else if crate::returning::asked() {
+        Some("RETURNING isn't taken on it yet")
+    } else if filtered {
+        Some("a grant that filters the rows this user may write isn't checked on it yet")
+    } else {
+        None
+    }
+}
+
 /// Is there a table for SQL's INSERT into `table` to write? A file, another engine's table
 /// attached, and a name this lake can't resolve answer yes: their own paths take them (or refuse
 /// them by name).
@@ -3090,7 +3110,8 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     }
     // (COPY … TO reads the lake and writes no lake: a reader may export, as Postgres's read-only transactions allow it)
     if let Stmt::CopyTo(query, to, options) = &stmt {
-        return Box::pin(crate::copy::copy_to(&app.lake, query, to, options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope)).await; // (files outside the lake: from here, or every node its share)
+        let over = Box::pin(crate::spmd::Over::of(&*app.members, &app.lake, query, None)).await?;
+        return Box::pin(crate::copy::copy_to(&app.lake, query, to, options, &over, app.members.me(), &by.scope)).await; // (files outside the lake: from here, or every node its share)
     }
     let named = job.is_some(); // (a job a client sent: its retry may be a duplicate already committed)
     let (lake, job) = (&app.lake, job.unwrap_or_else(crate::log::auto_job));
@@ -3106,7 +3127,8 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         return crate::files::undrop(&app.lake, path, &by.name).await; // (the lake's files: a writer's, and a `.py` an admin's, `rights::asks`)
     }
     if let Some((query, to, options)) = crate::ext::view_write(&app.lake, &stmt, &by.scope).await? {
-        let out = Box::pin(crate::copy::copy_to(&app.lake, &query, &to, &options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope)).await?; // (a view of a folder: a new file in it)
+        let over = Box::pin(crate::spmd::Over::of(&*app.members, &app.lake, &query, None)).await?;
+        let out = Box::pin(crate::copy::copy_to(&app.lake, &query, &to, &options, &over, app.members.me(), &by.scope)).await?; // (a view of a folder: a new file in it)
         return Ok(j!({"rows": out["copied"]}));
     }
     // A joined page's query INSERT is staged (`stage_insert`): its rows are written here as the page's own files, and its node writes
@@ -3119,24 +3141,10 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     // An own table's INSERT or TRUNCATE (I9d): its next snapshot, written from here, its pointer moved by the leader
     // (`table_formats::Writer::own`). What it doesn't take yet is refused in `TableMeta::kept_elsewhere`'s words.
     if let Some(o) = own_target(app, &stmt).await? {
-        use crate::rights::Privilege;
-        let filtered = match o.query.is_some() {
-            true => by.scope.rows(&Privilege::Insert, &o.table).is_some(),
-            false => [Privilege::Delete, Privilege::Select].iter().any(|p| by.scope.rows(p, &o.table).is_some()),
-        };
-        let refused = if inbox {
-            Some("a write to it needs the lake's leader, which is alive but doesn't answer from here")
-        } else if crate::returning::asked() {
-            Some("RETURNING isn't taken on it yet")
-        } else if filtered {
-            Some("a grant that filters the rows this user may write isn't checked on it yet")
-        } else {
-            None
-        };
-        if let Some(what) = refused {
+        if let Some(what) = own_refused(app, &o.table, o.query.is_some(), by) {
             return Err(TableMeta::kept_elsewhere(&o.table, &o.format, what));
         }
-        return (crate::table_formats::writer()?.own)(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope).await;
+        return (crate::table_formats::writer()?.own)(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope, None).await;
     }
     let stmt = match stmt {
         Stmt::InsertInto(t, names, query) => match crate::ext::outside_target(&app.lake, &t).await? {
@@ -3516,7 +3524,8 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
     if recorded(&app.lake, job).await? {
         return Ok(Some(None));
     }
-    match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
+    let over = crate::spmd::Over::of(&*app.members, &app.lake, &query, None).await?;
+    match crate::spmd::insert(&app.lake, &over, app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
         Ok(Some(mut written)) => {
             settled(&app.lake, table, &mut written).await?;
             let Written { columns, files, checked } = written;

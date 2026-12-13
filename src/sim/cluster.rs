@@ -126,6 +126,7 @@ impl Cluster {
             one_runtime: true,
             clock_off_ms: member.faults.clock_off_ms(),
             release: member.faults.release(),
+            reported: member.faults.reported(),
             pieces_in_store: member.faults.pieces_in_store(),
             shuffles_stepped: member.faults.shuffles_stepped(),
         };
@@ -289,6 +290,7 @@ impl Cluster {
                 one_runtime: true,
                 clock_off_ms: faults.clock_off_ms(),
                 release: faults.release(),
+                reported: faults.reported(),
                 pieces_in_store: faults.pieces_in_store(),
                 shuffles_stepped: faults.shuffles_stepped(),
             };

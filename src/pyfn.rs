@@ -38,16 +38,31 @@ pub static PYTHON: crate::registry::BuiltIn = crate::registry::BuiltIn {
         states.add::<Answered>();
         states.add::<crate::python::Workers>();
         r.section_mut::<crate::routines::Pythons>().set(&crate::python::HOOK);
-        r.section_mut::<crate::engine::Functions>().mentioned("python", |lake, ctx, calls| Box::pin(register(lake, ctx, calls)));
+        r.section_mut::<crate::engine::Functions>().mentioned_needing("python", |lake, ctx, calls| Box::pin(register(lake, ctx, calls)), crate::needs::Need::Python, needing);
     },
 };
+
+/// A routine a statement's session registers as a Python function (`register`), and a statement may call (`needing`).
+fn is_python_fn(r: &Routine) -> bool { r.python() && r.kind != Kind::Procedure }
+
+/// The words a Python function's refusal names it by (`ask`, and `needing`'s).
+fn python_fn_words(name: &str) -> String { format!("the Python function {name}") }
+
+/// The refusal a statement that calls a Python function gets where its node lacks Python (`engine::Tier::Mentioned`'s
+/// needing): the smallest name of the functions it calls, as `ask` names it.
+fn needing<'a>(lake: &'a Lake, named: &'a (dyn Fn(&str) -> bool + Sync)) -> futures::future::BoxFuture<'a, Result<Option<String>>> {
+    Box::pin(async move {
+        let all = crate::routines::listed(lake).await?;
+        Ok(all.iter().filter(|(name, r)| is_python_fn(r) && named(crate::text::split(name).1)).map(|(name, _)| name).min().map(|name| python_fn_words(name)))
+    })
+}
 
 /// Register the lake's Python functions that a statement names in its session (on every node: they are in the catalog).
 pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::Calls<'_>) -> Result<()> {
     let all = crate::routines::listed(lake).await?;
     let answers = lake.state::<Answered>()?; // (made at the lake's first session, so its line shows it from then on)
     let workers = crate::python::at(lake)?; // (its lake's Python workers)
-    for (name, r) in all.iter().filter(|(name, r)| r.python() && r.kind != Kind::Procedure && calls.wants(ctx, name)) {
+    for (name, r) in all.iter().filter(|(name, r)| is_python_fn(r) && calls.wants(ctx, name)) {
         let mut args = vec![];
         for p in &r.params {
             args.push(match &p.ty {
@@ -87,7 +102,7 @@ fn head(name: &str, r: &Routine, table: bool) -> serde_json::Value {
 
 /// Rows through a worker: the arguments' batch out, the answer back (as `out`'s columns).
 async fn ask(workers: &crate::python::Workers, name: &str, r: &Routine, table: bool, args: RecordBatch, out: SchemaRef) -> Result<Vec<RecordBatch>> {
-    crate::python::ready(&format!("the Python function {name}"))?;
+    crate::python::ready(&python_fn_words(name))?;
     let limit = std::time::Duration::try_from_secs_f64(r.with.timeout.unwrap_or(60.0)).unwrap_or(std::time::Duration::from_secs(60));
     let parts = vec![crate::answer::ipc(&[args])?, crate::answer::ipc(&[RecordBatch::new_empty(out)])?];
     let mut log = |n: String| eprintln!("function {name}: {n}");

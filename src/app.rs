@@ -349,7 +349,10 @@ impl App {
         if let Some(why) = self.here_only_why(query, scope).await {
             return Ok(Chosen::Here(why));
         }
-        let over = crate::spmd::Over::of(&*self.members);
+        let over = match crate::spmd::Over::of(&*self.members, &self.lake, query, tree).await {
+            Ok(over) => over,
+            Err(e) => return Ok(Chosen::Refused(e)),
+        };
         if over.live < 2 {
             return Ok(Chosen::Here(Why::OneNode));
         }
@@ -367,6 +370,7 @@ impl App {
         let said = match self.choose(query, None, params, spread, crate::guard::Look::Explain, scope).await {
             Ok(Chosen::Here(why)) => return crate::guard::Choice::here(why),
             Ok(Chosen::May(over, ready)) => Box::pin(crate::spmd::would(&self.lake, &over, ready, self.members.me(), query, scope)).await,
+            Ok(Chosen::Refused(e)) => Err(e),
             Err(e) => Err(e),
         };
         said.unwrap_or_else(|e| crate::guard::Choice::here(crate::guard::Why::Failed(format!("{e:#}"))))
@@ -424,6 +428,7 @@ impl App {
                     (over, out)
                 }
                 Ok(crate::spmd::Chosen::Here(_)) => (crate::spmd::Over::here(), Ok(None)),
+                Ok(crate::spmd::Chosen::Refused(e)) => return Err(e), // (refused by name, before any work: not run here)
                 Err(e) => (crate::spmd::Over::here(), Err(e)),
             };
             match spread_out {

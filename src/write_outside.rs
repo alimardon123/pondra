@@ -29,7 +29,7 @@ const WRITER: crate::table_formats::Writer = crate::table_formats::Writer {
     insert: |lake, table, name, names, query, job, scope| Box::pin(insert(lake, table, name, names, query, job, scope)),
     columns: |lake, target, scope| Box::pin(columns(lake, target, scope)),
     copy_table: |lake, ctx, df, to, format, append, overwrite, job, scope| Box::pin(copy_table(lake, ctx, df, to, format, append, overwrite, job, scope)),
-    own: |app, name, names, query, job, scope| Box::pin(own(app, name, names, query, job, scope)),
+    own: |app, name, names, query, job, scope, base| Box::pin(own(app, name, names, query, job, scope, base)),
 };
 
 const FILE_BYTES: usize = 128 << 20; // (a file this big is closed, and another started)
@@ -569,12 +569,15 @@ impl Way<'_> {
 }
 
 /// An own table being written (I9d): the node's app (the leader is asked through it), its name, its folder in the lake
-/// (`data/{folder}/`, trusted while its files are put: `Way::kept`) and that folder's URL (its metadata's `location`).
+/// (`data/{folder}/`, trusted while its files are put: `Way::kept`) and that folder's URL (its metadata's `location`), and
+/// whether it is written in a transaction (`staged`, I9t).
 struct Own<'a> {
     app: &'a crate::app::App,
     table: &'a str,
     folder: String,
     location: String,
+    /// (I9t) in a transaction: its next metadata is put and named in the answer (`staged`); its COMMIT moves the pointer, not `point`.
+    staged: bool,
     rules: Arc<crate::rules::Table>, // (the table's held types and enum labels, as its entry makes them: `TableMeta::to_rules`)
 }
 
@@ -596,19 +599,26 @@ impl Own<'_> {
 /// An own table's write (I9d, `table_formats::Writer::own`): an INSERT's rows into `name` (the columns `names` lists), or none
 /// in place of its rows (`query` None: TRUNCATE), as its next snapshot on top of the metadata its entry points at. Its files and
 /// metadata go into its folder (`put_new` under `Way::kept`); the leader moves the pointer, or says where another write moved
-/// it, on top of which `written` commits again.
-pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, query: Option<&str>, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+/// it, on top of which `written` commits again. With `base` (I9t), on top of that metadata instead, its pointer left where it is
+/// (`Own::staged`).
+pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, query: Option<&str>, job: &str, scope: &crate::rights::Scope, base: Option<&str>) -> Result<Value> {
     let lake = &app.lake;
     let entry = lake.cat.meta(&crate::store::table_key(name)).await?.with_context(|| format!("no table {name}"))?;
     let Some(format) = entry.kept_by() else {
         return Err(crate::codes::coded("0A000", format!("{name}: not a table this lake keeps in another format")));
     };
     crate::table_formats::may(name, format, crate::table_formats::Ability::Insert)?; // (TRUNCATE too: its snapshot is this writer's replace, as COPY … TO's OVERWRITE)
-    let (pointer, folder) = crate::table_formats::own_pointer(name, &entry)?;
-    let o = Own { app, table: name, location: lake.full(folder.trim_end_matches('/')), folder, rules: Arc::new(entry.to_rules()?) };
+    let (current, folder) = crate::table_formats::own_pointer(name, &entry)?;
+    let pointer = match base {
+        Some(b) => {
+            crate::table_formats::own_folder(name, &entry, b)?; // (a staged write's base: a metadata file in its folder too)
+            b
+        }
+        None => current,
+    };
+    let o = Own { app, table: name, location: lake.full(folder.trim_end_matches('/')), folder, staged: base.is_some(), rules: Arc::new(entry.to_rules()?) };
     let way = Way::Own(&o);
     let (at, current) = way.kept(o.read(pointer)).await?;
-    // (TRUNCATE answers the rows it removed: the replaced snapshot's, R7)
     let rows = match query {
         Some(q) => Rows::Insert { name: name.to_string(), names, query: q.to_string() },
         None => Rows::Nothing,
@@ -731,6 +741,11 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
             _ => match (way, way.kept(crate::read_iceberg::commit_snapshot(lake, url, &at, &meta, &snap, scope)).await?) {
                 (_, None) => Some(String::new()), // (another writer's next file is there: read where the table is now)
                 (Way::Outside(_), Some(_)) => None,
+                // (in a transaction, I9t: the file is its statement's; its COMMIT moves the pointer to its last one)
+                (Way::Own(o), Some(to)) if o.staged => {
+                    let staged = lake.inside(&to).with_context(|| format!("{}: its metadata {to} isn't in the lake", o.table))?;
+                    return Ok(json!({"rows": rows, "snapshot": snapshot_id, "staged": staged}));
+                }
                 (Way::Own(o), Some(to)) => {
                     let out = o.point(&at, &to, job).await?;
                     if let Some(head) = out["at"].as_str().filter(|_| out["duplicate"] == true) {
@@ -758,6 +773,7 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                 let (a, m, _) = crate::read_iceberg::current(lake, url, &spec.options, scope).await?;
                 (a, m)
             }
+            Way::Own(o) if o.staged => bail!("{}: the next metadata file it wrote was there already: run the INSERT again", o.table), // (a transaction's base isn't the entry's: never redone on another, I9t)
             Way::Own(o) if !moved.is_empty() => way.kept(o.read(&moved)).await?,
             Way::Own(o) => {
                 let m = o.app.lake.cat.meta(&crate::store::table_key(o.table)).await?.with_context(|| format!("no table {}", o.table))?;
