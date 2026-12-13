@@ -3334,24 +3334,25 @@ mod tests {
             assert_eq!(crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap(), (true, Change { wrote: 3, took: 0, tables: 7, view: 3, ..Default::default() }, false), "in files now");
             caught_up("three rows").await;
             let done = mark(&lake, "med").await;
-            // (thirty rows, most of the table: run whole)
-            let thirty = (0..30).map(|i| format!("('{}', {i})", ["a", "b", "e"][i % 3])).collect::<Vec<_>>().join(", ");
-            run(format!("INSERT INTO o VALUES {thirty}")).await;
+            // (twenty rows, most of the table: run whole)
+            let twenty = (0..20).map(|i| format!("('{}', {i})", ["a", "b", "e"][i % 3])).collect::<Vec<_>>().join(", ");
+            run(format!("INSERT INTO o VALUES {twenty}")).await;
             let now = lake.visible();
             let (moved, c, _) = crate::rerun::sized(&lake, "med", &tables, done, now).await.unwrap();
             assert!(moved, "{c:?}");
-            assert_eq!((c.wrote, c.took, c.tables), (30, 0, 37), "{c:?}");
+            assert_eq!((c.wrote, c.took, c.tables), (20, 0, 27), "{c:?}");
             assert_eq!(pick(&c).0, Pick::Whole, "{}", pick(&c).1);
             let (w, why) = ran(&lake, "med", done, now).await;
             assert!(matches!(w, Work::Every), "{why}");
             assert_eq!(why, pick(&c).1);
-            // (none of the thirty is 'c': they touch no key of `low`, whose WHERE may leave them out of every key)
+            // (none of the twenty is 'c': they touch no key of `low`, whose WHERE may leave them out of every key: counted once,
+            // 20 rows read against 28 whole, within three quarters of it)
             let d = mark(&lake, "low").await;
             let (_, l, _) = crate::rerun::sized(&lake, "low", &tables, d, now).await.unwrap();
             let (w, why) = ran(&lake, "low", d, now).await;
             assert!(matches!(w, Work::Keys(_)), "{why}");
             assert_eq!(why, pick(&Change { cut: true, ..l }).1);
-            caught_up("thirty rows").await;
+            caught_up("twenty rows").await;
             // (G1d-2: a view.rerun run's row says its pick (`recorded_why`), but a commit's runs fold into their minute's row, written
             // when the minute is over: the asserts above, `to_run`'s pick as the run gets it, are what this test can see of it)
             for name in ["med", "low"] {

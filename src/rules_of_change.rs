@@ -1310,14 +1310,14 @@ mod tests {
     }
 
     /// J8 piece 2 (P6): a GROUP BY over joins from its change reads, besides the change, what its steps read beside it
-    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass a whole run; a tie stays with the
-    /// change.
+    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass three quarters of a whole run; a
+    /// tie stays with the change.
     #[test]
     fn pick_weighs_what_a_joins_steps_and_work_out_read() {
         let c = Change { wrote: 3, took: 2, tables: 1_000, view: 100, cut: true, ..Default::default() };
         assert_eq!(c.from_change(), 5);
-        assert_eq!(pick(&Change { others: 50, at_keys: 1_045, ..c }).0, Pick::Change, "1,100 against 1,100");
-        assert_eq!(pick(&Change { others: 50, at_keys: 1_046, ..c }).0, Pick::Whole);
+        assert_eq!(pick(&Change { others: 50, at_keys: 770, ..c }).0, Pick::Change, "825 against 1,100: three quarters");
+        assert_eq!(pick(&Change { others: 50, at_keys: 771, ..c }).0, Pick::Whole);
         let (p, why) = pick(&Change { others: 10, at_keys: 30, ..c });
         assert!(p == Pick::Change && why.contains("at least 45 rows read; whole, at most 1100"), "{why}");
         assert_eq!(Change { others: u64::MAX, at_keys: 1, ..c }.from_change(), u64::MAX, "saturates, never wraps");
