@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn an_example_names_what_it_makes_with_n() {
         for s in crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()) {
-            if let Some(create) = s.example.iter().find(|st| st.to_ascii_uppercase().starts_with("CREATE")) {
+            for create in s.example.iter().filter(|st| st.to_ascii_uppercase().starts_with("CREATE")) {
                 assert!(create.contains("{n}"), "{}: its example makes an object without {{n}} in its name: {create}", s.words.join(" "));
             }
         }

@@ -3,66 +3,6 @@
  "differences": [
   {
    "door": "flight",
-   "statement": "CREATE SEQUENCE",
-   "code": "FailedPrecondition",
-   "words": "a query's ticket reads only",
-   "owner": "L6",
-   "why": "Flight SQL's query ticket reads only: a SELECT that calls nextval changes the sequence, so the ticket is refused when its rows are fetched (FailedPrecondition, \"this changes data\")."
-  },
-  {
-   "door": "flight",
-   "statement": "CREATE OR REPLACE SEQUENCE",
-   "code": "FailedPrecondition",
-   "words": "a query's ticket reads only",
-   "owner": "L6",
-   "why": "Flight SQL's query ticket reads only: a SELECT that calls nextval changes the sequence, so the ticket is refused when its rows are fetched (FailedPrecondition, \"this changes data\")."
-  },
-  {
-   "door": "flight",
-   "statement": "ALTER SEQUENCE",
-   "code": "FailedPrecondition",
-   "words": "a query's ticket reads only",
-   "owner": "L6",
-   "why": "Flight SQL's query ticket reads only: a SELECT that calls nextval changes the sequence, so the ticket is refused when its rows are fetched (FailedPrecondition, \"this changes data\")."
-  },
-  {
-   "door": "flight",
-   "statement": "DROP SEQUENCE",
-   "code": "FailedPrecondition",
-   "words": "a query's ticket reads only",
-   "owner": "L6",
-   "why": "Flight SQL's query ticket reads only: a SELECT that calls nextval changes the sequence, so the ticket is refused when its rows are fetched (FailedPrecondition, \"this changes data\")."
-  },
-  {
-   "door": "mcp",
-   "statement": "CREATE SEQUENCE",
-   "code": "25006",
-   "owner": "L6",
-   "why": "MCP's query tool reads only: a SELECT that calls nextval changes the sequence, so the query tool refuses it (25006). The statement itself runs through the write tool."
-  },
-  {
-   "door": "mcp",
-   "statement": "CREATE OR REPLACE SEQUENCE",
-   "code": "25006",
-   "owner": "L6",
-   "why": "MCP's query tool reads only: a SELECT that calls nextval changes the sequence, so the query tool refuses it (25006). The statement itself runs through the write tool."
-  },
-  {
-   "door": "mcp",
-   "statement": "ALTER SEQUENCE",
-   "code": "25006",
-   "owner": "L6",
-   "why": "MCP's query tool reads only: a SELECT that calls nextval changes the sequence, so the query tool refuses it (25006). The statement itself runs through the write tool."
-  },
-  {
-   "door": "mcp",
-   "statement": "DROP SEQUENCE",
-   "code": "25006",
-   "owner": "L6",
-   "why": "MCP's query tool reads only: a SELECT that calls nextval changes the sequence, so the query tool refuses it (25006). The statement itself runs through the write tool."
-  },
-  {
-   "door": "flight",
    "statement": "CREATE TEMP FUNCTION",
    "code": "55000",
    "words": "a temporary function is a session's",
