@@ -7671,7 +7671,11 @@ mod tests {
             }
             for name in BY_KEY {
                 let (kind, why) = way_of(&lake, name).await;
-                assert_eq!(kind, "keys", "{name} after range 1 is kept by key: {why}");
+                if kind != "keys" {
+                    // (what its weighing made of the change: stage 1's spans, stage 2's, the rows', and what each reads)
+                    let w = crate::rerun::weighed_ways(&lake, name, done_of(&lake, name).await, lake.visible(), &node.scope).await.unwrap();
+                    panic!("{name} after range 1 is kept by key: {why} ({:?}: {:?}, reads {:?}, {} logged)", w.tables, w.spans, w.reads, w.logged);
+                }
             }
             check(&app, &node, "range 1").await;
             // (range 2: c's and o's past let go past the last tick, as a purge's `settle` does once its retention has passed)
@@ -8737,6 +8741,227 @@ mod tests {
             assert!(kind == "every" && why.contains("run whole"), "jb: {kind} ({why})");
             for (name, cols, by) in VIEWS {
                 refreshed_as_its_query(&app, name, cols, by, "orders for c8 and c190").await;
+            }
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 P9: what a weighing of view `name`'s change makes of it now (`rerun::weighed_ways`), checked against the bound:
+    /// each changed table's spans from the records hold its rows' (stage 2's), and stage 1's hold stage 2's; a table whose
+    /// rows moved is changed for the records too; and each read counted (others, at_keys) is at least the next's.
+    async fn weighed_bound(lake: &crate::store::Lake, name: &str, after: &str) -> crate::rerun::Weighed {
+        let node = crate::auth::Principal::node();
+        let w = crate::rerun::weighed_ways(lake, name, done_of(lake, name).await, lake.visible(), &node.scope).await.unwrap();
+        for (i, t) in w.tables.iter().enumerate() {
+            match (&w.spans[0][i], &w.spans[1][i], &w.spans[2][i]) {
+                (_, _, None) => {}
+                (Some(first), Some(second), Some(rows)) => {
+                    assert!(second.holds(rows), "{name} {t}, after {after}: stage 2's {second:?} holds the rows' {rows:?}");
+                    assert!(first.holds(second), "{name} {t}, after {after}: stage 1's {first:?} holds stage 2's {second:?}");
+                }
+                other => panic!("{name} {t}, after {after}: rows moved that the records say none of: {other:?}"),
+            }
+        }
+        let [first, second, rows] = w.reads;
+        assert!(first.0 >= second.0 && second.0 >= rows.0 && first.1 >= second.1 && second.1 >= rows.1, "{name}, after {after}: {:?}", w.reads);
+        w
+    }
+
+    /// J8 P9: a GROUP BY over joins weighs its change from the spans its records bound, no row read (`rerun::by_steps`):
+    /// tight where the change has a file of its own or sits in the log (stage 2, the kept tail's rows of its commits; a keyed
+    /// table's whose files took its change in, the log's own); None where a row holds a NULL or a string is past what bounds
+    /// keep; wider where a tier round filed older rows with it, and then it runs whole, its log unread. The rows' weighing
+    /// is held to it at each step (`weighed_bound`; `by_steps` asserts it too), and each view keeps its query's rows.
+    #[tokio::test]
+    async fn a_join_views_weighing_bounds_its_change_from_the_records() {
+        const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jk", "tier, n, s", "tier")];
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let refresh = |after: &'static str| {
+                let app = &app;
+                async move {
+                    for (name, cols, by) in VIEWS {
+                        refreshed_as_its_query(app, name, cols, by, after).await;
+                    }
+                }
+            };
+            run("CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)".into()).await;
+            run("CREATE TABLE c (c_id BIGINT, seg VARCHAR)".into()).await;
+            run("CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)".into()).await;
+            // (four bands of 50 customers, a file of each table a band: the band's even customers four orders each)
+            for (b, lo) in [1_u64, 51, 101, 151].into_iter().enumerate() {
+                run(format!("INSERT INTO c SELECT value AS c_id, CASE value % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS seg FROM range({lo}, {})", lo + 50)).await;
+                run(format!("INSERT INTO k SELECT value AS c_id, CASE value % 2 WHEN 0 THEN 'gold' ELSE 'silver' END AS tier FROM range({lo}, {})", lo + 50)).await;
+                run(format!("INSERT INTO o SELECT {} + value AS o_id, {} + value % 25 * 2 AS c_id, value % 7 AS amt FROM range(0, 100)", 1000 * b, lo + 1)).await;
+                app.tier_all(0).await.unwrap();
+            }
+            for (name, query) in [
+                ("jb", "SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg"),
+                ("jk", "SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier"),
+            ] {
+                run(format!("CREATE MATERIALIZED VIEW {name} SCHEDULE '1 day' AS {query}")).await;
+                by_key_over_joins(&lake, name).await;
+            }
+            refresh("made").await;
+            let long = |a: i64, b: i64| Some((datafusion::common::ScalarValue::Int64(Some(a)), datafusion::common::ScalarValue::Int64(Some(b))));
+            let at = |w: &crate::rerun::Weighed, t: &str| w.tables.iter().position(|n| n == t).unwrap();
+            let c_id = |w: &crate::rerun::Weighed, t: &str, stage: usize| w.spans[stage][at(w, t)].as_ref().and_then(|s| s.get("c_id"));
+            // (1: an order for c8, in the log alone: stage 1 says nothing of it, stage 2 spans it as its rows do)
+            run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
+            let w = weighed_bound(&lake, "jb", "an order in the log").await;
+            assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (None, long(8, 8), long(8, 8), 1));
+            assert_eq!((w.reads[1], &w.spans[1]), (w.reads[2], &w.spans[2]), "stage 2: tight");
+            assert_eq!(way_of(&lake, "jb").await.0, "keys", "jb: its log's one row read");
+            refresh("an order in the log").await;
+            app.tier_all(0).await.unwrap();
+            // (2: an order for c20 in a file of its own: stage 1 is tight, the log unread)
+            run("INSERT INTO o VALUES (9002, 20, 1)".into()).await;
+            app.tier_all(0).await.unwrap();
+            let w = weighed_bound(&lake, "jb", "an order in a file of its own").await;
+            assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 2), w.logged), (long(20, 20), long(20, 20), 0));
+            assert_eq!(w.reads[0], w.reads[2], "stage 1: tight");
+            assert_eq!(way_of(&lake, "jb").await.0, "keys");
+            refresh("an order in a file of its own").await;
+            // (3: an order for c1,000,000 before jb's last run, one for c9 after, filed together by one tier round: the
+            // file's span is much wider than the change's, and meets every band of c: whole, its log unread, where the rows
+            // alone would run by key)
+            run("INSERT INTO o VALUES (9003, 1000000, 1)".into()).await;
+            refresh("an order for c1,000,000 in the log").await;
+            run("INSERT INTO o VALUES (9004, 9, 2)".into()).await;
+            app.tier_all(0).await.unwrap();
+            let w = weighed_bound(&lake, "jb", "a wide file").await;
+            assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 2), w.logged), (long(9, 1_000_000), long(9, 9), 0));
+            let (kind, why) = way_of(&lake, "jb").await;
+            assert!(kind == "every" && why.contains("run whole"), "jb: {kind} ({why})");
+            refresh("a wide file").await;
+            // (4: an order with no customer: its rows give c_id no span, nor do the records)
+            run("INSERT INTO o VALUES (9005, NULL, 2)".into()).await;
+            let w = weighed_bound(&lake, "jb", "a NULL customer").await;
+            assert_eq!((c_id(&w, "o", 1), c_id(&w, "o", 2)), (None, None));
+            refresh("a NULL customer").await;
+            // (5: a customer whose segment is past the 64 bytes bounds keep, filed: its c_id spanned, its seg not)
+            run(format!("INSERT INTO c VALUES (500, '{}')", "z".repeat(70))).await;
+            app.tier_all(0).await.unwrap();
+            let w = weighed_bound(&lake, "jb", "a long segment").await;
+            let c = w.spans[0][at(&w, "c")].clone().expect("c changed");
+            assert_eq!((c.get("c_id"), c.get("seg").is_some(), w.spans[2][at(&w, "c")].as_ref().unwrap().get("seg").is_some()), (long(500, 500), false, true));
+            refresh("a long segment").await;
+            // (6: an order taken out, then one's customer set to NULL: the old versions' spans from `o$deleted`'s log)
+            run("DELETE FROM o WHERE o_id = 9002".into()).await;
+            let w = weighed_bound(&lake, "jb", "an order taken out").await;
+            assert_eq!((c_id(&w, "o", 1), c_id(&w, "o", 2)), (long(20, 20), long(20, 20)));
+            refresh("an order taken out").await;
+            run("UPDATE o SET c_id = NULL WHERE o_id = 9001".into()).await;
+            let w = weighed_bound(&lake, "jb", "a customer set to NULL").await;
+            assert_eq!((c_id(&w, "o", 1), c_id(&w, "o", 2)), (None, None));
+            refresh("a customer set to NULL").await;
+            app.tier_all(0).await.unwrap();
+            refresh("a tier round").await;
+            // (7: a keyed table's change from its log: customer 2 moved, 300 added, 400 added and deleted (no row moved, so
+            // the rows' span is narrower), then filed by a tier round: from the log itself, as tight)
+            for sql in ["UPDATE k SET tier = 'bronze' WHERE c_id = 2", "INSERT INTO k VALUES (300, 'gold'), (400, 'x')", "DELETE FROM k WHERE c_id = 400"] {
+                run(sql.into()).await;
+            }
+            let w = weighed_bound(&lake, "jk", "keyed upserts").await;
+            assert_eq!((c_id(&w, "k", 1), c_id(&w, "k", 2)), (long(2, 400), long(2, 300)));
+            refresh("keyed upserts").await;
+            run("UPDATE k SET tier = 'gold' WHERE c_id = 3".into()).await;
+            app.tier_all(0).await.unwrap();
+            let w = weighed_bound(&lake, "jk", "a keyed change filed").await;
+            assert_eq!((c_id(&w, "k", 0), c_id(&w, "k", 1), c_id(&w, "k", 2), w.logged), (None, long(3, 3), long(3, 3), 1));
+            refresh("a keyed change filed").await;
+            // (8: a column added, then an order in a file of its own: still tight)
+            run("ALTER TABLE o ADD COLUMN note VARCHAR".into()).await;
+            run("INSERT INTO o VALUES (9010, 12, 1, 'n')".into()).await;
+            app.tier_all(0).await.unwrap();
+            let w = weighed_bound(&lake, "jb", "a column added").await;
+            assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 2)), (long(12, 12), long(12, 12)));
+            refresh("a column added").await;
+            // (9: nothing changed in any table it joins: nothing counted)
+            let w = weighed_bound(&lake, "jb", "nothing").await;
+            assert_eq!(w.reads, [(0, 0); 3]);
+            marks.abort();
+        })
+        .await
+    }
+
+    /// J8 P9: over random commits to the tables two GROUP BYs over joins follow (inserts, a NULL customer, deletes,
+    /// updates, keyed upserts and deletes, a key added and deleted in one tick, tier rounds), the records' spans hold the
+    /// rows' at every tick (`weighed_bound`), and each view keeps its query's rows.
+    #[tokio::test]
+    async fn a_join_views_records_bound_its_change_over_random_commits() {
+        const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jk", "tier, n, s", "tier")];
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for sql in [
+                "CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)",
+                "CREATE TABLE c (c_id BIGINT, seg VARCHAR)",
+                "CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)",
+                "INSERT INTO c SELECT value AS c_id, CASE value % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS seg FROM range(1, 61)",
+                "INSERT INTO k SELECT value AS c_id, CASE value % 2 WHEN 0 THEN 'gold' ELSE 'silver' END AS tier FROM range(1, 61)",
+                "INSERT INTO o SELECT value AS o_id, value % 60 + 1 AS c_id, value % 7 AS amt FROM range(0, 300)",
+                "CREATE MATERIALIZED VIEW jb SCHEDULE '1 day' AS SELECT c.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.c_id, c.seg",
+                "CREATE MATERIALIZED VIEW jk SCHEDULE '1 day' AS SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier",
+            ] {
+                run(sql.into()).await;
+            }
+            app.tier_all(0).await.unwrap();
+            for (name, cols, by) in VIEWS {
+                by_key_over_joins(&lake, name).await;
+                refreshed_as_its_query(&app, name, cols, by, "made").await;
+            }
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut next = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut o_id = 1000;
+            for tick in 0..16 {
+                let mut did = vec![];
+                for _ in 0..=next(3) {
+                    let sql = match next(8) {
+                        0 | 1 => {
+                            o_id += 1;
+                            let c = if next(8) == 0 { "NULL".to_string() } else { (next(60) + 1).to_string() };
+                            format!("INSERT INTO o VALUES ({o_id}, {c}, {})", next(7))
+                        }
+                        2 => format!("DELETE FROM o WHERE o_id = {}", next(300)),
+                        3 => format!("UPDATE o SET c_id = {} WHERE o_id = {}", next(60) + 1, next(300)),
+                        4 => format!("INSERT INTO k VALUES ({}, 'bronze') ON CONFLICT (c_id) DO UPDATE SET tier = 'bronze'", next(80) + 1),
+                        5 => format!("DELETE FROM k WHERE c_id = {}", next(80) + 1),
+                        6 => {
+                            let key = 1000 + tick;
+                            run(format!("INSERT INTO k VALUES ({key}, 'x')")).await;
+                            format!("DELETE FROM k WHERE c_id = {key}")
+                        }
+                        _ => {
+                            app.tier_all(0).await.unwrap();
+                            "-- a tier round".to_string()
+                        }
+                    };
+                    if !sql.starts_with("--") {
+                        run(sql.clone()).await;
+                    }
+                    did.push(sql);
+                }
+                let after = format!("tick {tick}: {}", did.join("; "));
+                for (name, cols, by) in VIEWS {
+                    weighed_bound(&lake, name, &after).await;
+                    refreshed_as_its_query(&app, name, cols, by, &after).await;
+                }
             }
             marks.abort();
         })

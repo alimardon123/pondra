@@ -156,6 +156,26 @@ impl Tail {
         out.into_iter().unzip()
     }
 
+    /// Its rows of segments (`after`, `u`] (`kept_tail`).
+    fn between(&self, after: u64, u: u64) -> Vec<RecordBatch> {
+        let upto = |m: u64| self.ends.iter().take_while(|(n, _)| *n <= m).last().map_or(0, |e| e.1);
+        let (mut skip, mut left) = (upto(after), upto(u).saturating_sub(upto(after)));
+        let mut out = vec![];
+        for b in &self.rows {
+            if left == 0 {
+                break;
+            }
+            if skip >= b.num_rows() {
+                skip -= b.num_rows();
+                continue;
+            }
+            let k = left.min(b.num_rows() - skip);
+            out.push(b.slice(skip, k));
+            (skip, left) = (0, left - k);
+        }
+        out
+    }
+
     fn add(&mut self, segs: Vec<(u64, Vec<RecordBatch>)>, s: &SchemaRef) -> Result<()> {
         let schema = self.rows.first().map_or_else(|| s.clone(), |b| b.schema());
         let (mut new, mut total) = (vec![], self.ends.last().map_or(0, |e| e.1));
@@ -196,6 +216,29 @@ impl Tail {
 /// as `sources` reads them, through the table's kept `Tail`.
 async fn tail_rows(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef) -> Result<Vec<RecordBatch>> {
     Ok(tail_bounded(lake, table, after, upto, keyed, sys, s).await?.0)
+}
+
+/// Table `name`'s log rows that commits (`after`, `upto`] wrote past its files' mark, through its kept `Tail` in the form a
+/// query of it reads (`sources`, `plain_scan`), so that read finds them kept: in its stored names, a keyed table's with
+/// `_ord`, and the system columns where `meta` has them. Where the tail isn't kept (past `TAILS`), all its rows past the
+/// mark up to `upto`, which hold those. A GROUP BY over joins' weighing spans its change's log part so (`rerun::by_steps`,
+/// J8 P9), as the whole run it may send it to reads next.
+pub(crate) async fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, upto: u64) -> Result<Vec<RecordBatch>> {
+    let meta = &*meta.reading();
+    let (schema, keyed) = (meta.read_schema()?, !meta.key.is_empty());
+    let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
+    let mut fields = schema.fields().to_vec();
+    if keyed {
+        fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
+    }
+    let s = Arc::new(Schema::new(fields));
+    let rows = tail_rows(lake, name, meta.tiered, Some(upto), keyed, sys, &s).await?;
+    let of = (meta.tiered, format!("{keyed} {sys} {:?}", s.fields()));
+    let kept = tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of && t.through >= upto).cloned());
+    Ok(match kept {
+        Some(t) => t.between(after, upto),
+        None => rows,
+    })
 }
 
 /// `tail_rows`' rows, with each whole batch's lazy bounds (`kept_by_bounds`).
