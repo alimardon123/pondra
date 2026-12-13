@@ -1403,7 +1403,8 @@ pub async fn refresh(lake: &Lake, tables: &tokio::sync::Mutex<Tables>) -> Result
 
 /// Retention: drop log segments that every table and every streaming task has consumed, and
 /// files replaced by compaction, once older than `grace_ms` (readers holding an older snapshot
-/// may still use them). Catalog first, then the objects: a crash leaves only unreferenced objects.
+/// may still use them). Catalog first, then the objects: a crash leaves only unreferenced objects (but an own table's folder,
+/// at its drop's expiry: objects first, while its entry still keeps the folder, `expire_with`).
 /// Over every table's entry: `expire_with` over a round's briefs reads only those with garbage due.
 #[cfg(test)]
 pub async fn expire(lake: &Lake, grace_ms: u64) -> Result<()> {
@@ -1480,7 +1481,7 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     let mut dead: Vec<String> = segs.iter().filter(|(_, s)| !s.path.is_empty()).map(|(_, s)| s.path.clone()).collect();
     let mut deletes: Vec<String> = segs.iter().map(|(k, _)| k.clone()).collect();
     deletes.extend(segs.iter().filter(|(_, s)| s.path.is_empty()).map(|(k, _)| data_key(k[2..].parse().unwrap_or(0))));
-    // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on.
+    // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on. An own table's folder goes whole first (below, I9e).
     #[derive(serde::Deserialize)]
     struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta }
     let now = crate::log::now_ms();
@@ -1496,6 +1497,18 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     if dropped.iter().any(|(_, d)| expired(d)) {
         let live = lake.cat.scan::<TableMeta>("t/", "t0").await?;
         let used: std::collections::HashSet<String> = live.iter().filter(|(k, _)| !let_gone.contains(&k[2..])).map(|(k, m)| m.folder(&k[2..]).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
+        // (I9e) An own table's folder (`TableMeta::kept_by`) holds files only its format's metadata names, which no sweep can
+        // tell in use: it goes whole here, before this round's commit deletes the entry, which until then keeps the folder from
+        // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
+        // keeps its entry, and is tried again next round.
+        let mut stays: Vec<String> = vec![];
+        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && d.meta.kept_by().is_some()) {
+            let f = folder(k, &d.meta);
+            if !used.contains(&f) && own_folder_gone(lake, &f, d.at_ms.saturating_add(d.keep_ms)).await.is_err() { // (R4: only what was there by the drop's end)
+                stays.push(k.clone());
+            }
+        }
+        deletes.retain(|k| !stays.contains(k));
         let mut let_go: Vec<String> = dropped.iter().filter(|(_, d)| expired(d)).map(|(k, d)| folder(k, &d.meta)).filter(|f| !used.contains(f)).collect();
         let_go.sort();
         let_go.dedup();
@@ -1545,6 +1558,22 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     lake.cat.wait_durable(lake.cat.committed()).await; // (replicated acks: forget objects only once the bucket has)
     futures::stream::iter(dead).for_each_concurrent(16, |path| async move { lake.delete(&path).await }).await; // (one round trip each)
     collect_orphans(lake).await
+}
+
+/// Every object in an own table's folder (`data/{folder}/`, I9e: CREATE TABLE … USING iceberg): its data files, manifests,
+/// manifest lists and metadata, which only its format's metadata names. Listed whole first, then deleted in batches
+/// (`delete_stream`, as `ddl::delete_lake` deletes a lake) through the lake's own client: nothing outside the folder. Only
+/// objects last written by `ends_ms` (the drop's end): a writer that lost the lake mid-round and still runs this can't delete
+/// a later table's, which took the folder once the entry went (an object written within the bucket's clock skew of the end
+/// stays, a leftover as a stray write's).
+async fn own_folder_gone(lake: &Lake, folder: &str, ends_ms: u64) -> Result<()> {
+    use futures::TryStreamExt;
+    let at = object_store::path::Path::from(format!("data/{folder}"));
+    let listed: Vec<object_store::path::Path> = lake.store.list(Some(&at))
+        .try_filter(|o| std::future::ready(o.last_modified.timestamp_millis() <= ends_ms as i64))
+        .map_ok(|o| o.location).try_collect().await?;
+    lake.store.delete_stream(futures::stream::iter(listed.into_iter().map(Ok)).boxed()).try_collect::<Vec<_>>().await?;
+    Ok(())
 }
 
 /// The position-delete files the table's files name: a replaced file's stay while another names
