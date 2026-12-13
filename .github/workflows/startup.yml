@@ -77,7 +77,7 @@ jobs:
         env:
           RUSTFLAGS: -A linker_messages # (build.yml's, so main's cached dependencies are this build's)
         run: |
-          sudo apt-get install -y valgrind
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind > /dev/null # (the image's package lists go stale: libc6-dbg 404ed three nights, 12-10 to 12-12)
           pip install -r tools/zig-requirements.txt
           # (`-C strip=none` after the profile's own strip: these two crates keep their names, the rest is cached)
           cargo-zigbuild rustc --profile dist --target "$ZIG_TARGET" -p pondra-capi --lib -- -C strip=none

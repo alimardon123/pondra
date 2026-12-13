@@ -3734,35 +3734,28 @@ pub struct Catalog {
 /// number of a table not written since the node started), so forgetting `t` could make a kept `SELECT … FROM t` hold again
 /// after `t` is dropped and made anew, where now its later commit makes the answer stale.
 /// Also where each table's rows lie in the log (`log`, `Catalog::segments_naming`): the last segment naming it, of those this node
-/// saw commit by commit.
+/// saw commit by commit or found in its catalog read whole (`log_from`).
 #[derive(Default)]
 pub struct Touched {
     rest: u64,
     tables: HashMap<String, (u64, u64, u64)>, // (entry, rows, the last log segment naming it)
-    /// Every log segment after `.0` up to `.1` was noted with the tables it names (`note`), and none after `.0` before:
+    /// Every log segment after `.0` up to `.1` was noted with the tables it names (`note`, `log_from`), and none after `.0` before:
     /// its number is a table's third only where it names that table. None where some weren't (before the node read its
     /// catalog whole, after commits that never arrived, a segment's entry it couldn't read).
     log: Option<(u64, u64)>,
+    /// A commit noted since the last `log_from` put a segment that couldn't be read: the next `log_from` can't count on the
+    /// segments streamed before it as noted.
+    unread: bool,
 }
 
 impl Touched {
     /// Notes commit `id`: `t` as `tables_changed` says it (None: anything else changed). A quiet commit (`quiet`: no read sees
     /// it, a round's marks moved and segments let go) changes the entries it puts and nothing a read sees: no rows, no `rest`.
-    /// `segs`: the log segments it puts and the tables each names (`segments_put`; None: one couldn't be read).
+    /// `segs`: the log segments it puts and the tables each names (`segments_in`; None: one couldn't be read).
     fn note(&mut self, id: u64, t: Option<BTreeMap<String, bool>>, quiet: bool, segs: Option<&[(u64, Vec<String>)]>) {
         match segs {
-            None => self.log = None,
-            Some(segs) => {
-                for (n, names) in segs {
-                    for name in names {
-                        let e = self.tables.entry(name.clone()).or_default();
-                        e.2 = e.2.max(*n);
-                    }
-                    if let Some((_, noted)) = &mut self.log {
-                        *noted = (*noted).max(*n);
-                    }
-                }
-            }
+            None => (self.log, self.unread) = (None, true),
+            Some(segs) => self.named(segs),
         }
         match t {
             None if quiet => {}
@@ -3788,9 +3781,29 @@ impl Touched {
         self.log = None;
     }
 
-    /// Notes the catalog read whole, with every log segment at or below `n` in it (`last_segment`): the ones after it are
-    /// noted as they commit (`log`).
-    fn log_from(&mut self, n: u64) { self.log = Some((n, n)); }
+    /// Notes the catalog read whole, with every log segment at or below `n` in it (`last_segment`) or streamed before it
+    /// (`note`): the ones after it are noted as they commit (`log`). `segs`: the segments it holds, each with the tables it
+    /// names (`segments_in`), noted too, so a table's first read after a start or a seed reads its own segments, not every
+    /// one since its mark. Where one of those couldn't be read (None), or one streamed before it (`unread`), the segments at
+    /// or below `n` stay unknown: each read reads them.
+    fn log_from(&mut self, n: u64, segs: Option<&[(u64, Vec<String>)]>) {
+        let whole = segs.is_some() && !std::mem::take(&mut self.unread);
+        self.log = Some((if whole { 0 } else { n }, n));
+        self.named(segs.unwrap_or_default());
+    }
+
+    /// Notes log segments `segs` with the tables each names: each table's last, and the newest noted (`log`).
+    fn named(&mut self, segs: &[(u64, Vec<String>)]) {
+        for (n, names) in segs {
+            for name in names {
+                let e = self.tables.entry(name.clone()).or_default();
+                e.2 = e.2.max(*n);
+            }
+            if let Some((_, noted)) = &mut self.log {
+                *noted = (*noted).max(*n);
+            }
+        }
+    }
 
     /// Forgets the staged tables `names` (`staged_gone`): a later read of one counts as never written.
     fn forget(&mut self, names: Vec<String>) {
@@ -3924,9 +3937,10 @@ fn quiet(d: &Delta) -> bool {
         })
 }
 
-/// The log segments `d` puts, by number, each with the tables it names (its rows', its files'); None where an entry
-/// isn't one. Read once a commit, for `tables_changed` and `Touched::note`.
-fn segments_put(d: &Delta) -> Option<Vec<(u64, Vec<String>)>> {
+/// The log segments among `kv` (a commit's puts, or a catalog read whole), by number, each with the tables it names (its
+/// rows', its files'); None where an entry isn't one. Read once a commit, for `tables_changed` and `Touched::note`, and once
+/// a catalog read whole, for `Touched::log_from`.
+fn segments_in<'a>(kv: impl IntoIterator<Item = (&'a String, &'a Bytes)>) -> Option<Vec<(u64, Vec<String>)>> {
     #[derive(Deserialize)]
     struct Names {
         #[serde(default)]
@@ -3935,23 +3949,28 @@ fn segments_put(d: &Delta) -> Option<Vec<(u64, Vec<String>)>> {
         files: BTreeMap<String, serde::de::IgnoredAny>,
     }
     let mut out = vec![];
-    for (k, v) in d.puts.iter().filter(|(k, _)| k.starts_with("s/")) {
+    for (k, v) in kv.into_iter().filter(|(k, _)| k.starts_with("s/")) {
         let s: Names = serde_json::from_slice(v).ok()?;
         out.push((k[2..].parse().ok()?, s.parts.into_keys().chain(s.files.into_keys()).collect()));
     }
     Some(out)
 }
 
+/// The log segments' entries of a catalog read whole (`writer`, `seed`), oldest first: `last_segment`, `segments_in`.
+fn segments_of(all: &BTreeMap<String, Bytes>) -> std::collections::btree_map::Range<'_, String, Bytes> {
+    use std::ops::Bound::{Excluded, Included};
+    all.range::<str, _>((Included("s/"), Excluded("s0")))
+}
+
 /// The newest log segment in a catalog read whole (`writer`, `seed`): its last `s/` key's number, or its "n" (the next
 /// segment's number) less one where that is newer: `Touched::log_from`.
 pub fn last_segment(all: &BTreeMap<String, Bytes>, n: u64) -> u64 {
-    use std::ops::Bound::{Excluded, Included};
-    let last = all.range::<str, _>((Included("s/"), Excluded("s0"))).next_back().and_then(|(k, _)| k[2..].parse().ok());
+    let last = segments_of(all).next_back().and_then(|(k, _)| k[2..].parse().ok());
     last.unwrap_or(0).max(n.saturating_sub(1))
 }
 
 /// The tables `d` changes, each true where its entry changed (else only its rows: a segment of the log naming it, of
-/// `segs`, `segments_put`'s); None where it changes anything else a read may see (a view, a grant, a function, a
+/// `segs`, `segments_in`'s); None where it changes anything else a read may see (a view, a grant, a function, a
 /// setting…): `Touched`. A table kept under another's name (`x$deleted`, the rows a DELETE took from `x`) changes that
 /// one's rows too.
 fn tables_changed(d: &Delta, segs: Option<&[(u64, Vec<String>)]>) -> Option<BTreeMap<String, bool>> {
@@ -4132,7 +4151,7 @@ impl Catalog {
         let mut all = cat.kv.scan_whole(b"".to_vec()..b"d/".to_vec()).await.map_err(|e| fatal(e, &*life))?;
         all.extend(cat.kv.scan_whole(b"d0".to_vec()..vec![0xff]).await.map_err(|e| fatal(e, &*life))?);
         trace_since("the catalog in memory", since);
-        let last = last_segment(&all, cat.last_n.load(Relaxed));
+        let (last, segs) = (last_segment(&all, cat.last_n.load(Relaxed)), segments_in(segments_of(&all)));
         let overlay = cat.overlay.get_mut().unwrap();
         for (k, v) in all {
             overlay.set(k, (c, Some(v)));
@@ -4140,7 +4159,7 @@ impl Catalog {
         cat.streamed.store(c, Relaxed);
         cat.loud.store(c, Relaxed);
         cat.touched.get_mut().unwrap().all(c); // (what changed before it: not told apart)
-        cat.touched.get_mut().unwrap().log_from(last); // (every segment is in `all`)
+        cat.touched.get_mut().unwrap().log_from(last, segs.as_deref()); // (every segment is in `all`)
         cat.rights.store(c, Relaxed);
         cat.told_rights();
         cat.mirror.store(true, Relaxed);
@@ -4302,7 +4321,7 @@ impl Catalog {
     }
 
     pub fn apply(&self, d: &Delta) {
-        let segs = segments_put(d); // (before the overlay's lock: a segment's names are read, which no reader waits on)
+        let segs = segments_in(d.puts.iter().map(|(k, v)| (k, v))); // (before the overlay's lock: a segment's names are read, which no reader waits on)
         let tables = tables_changed(d, segs.as_deref());
         let mut o = self.overlay.lock().unwrap();
         if d.id <= self.pruned.load(Relaxed) {
@@ -4463,7 +4482,7 @@ impl Catalog {
         all.extend(self.kv.scan_whole(b"d0".to_vec()..vec![0xff]).await?);
         let after = self.view_now().await?;
         let n = all.get("n").map_or(Ok(1), |v| serde_json::from_slice(v))?;
-        let last = last_segment(&all, n);
+        let (last, segs) = (last_segment(&all, n), segments_in(segments_of(&all))); // (before the overlay's lock)
         let mut o = self.overlay.lock().unwrap();
         // One consistent picture: the scan saw one view, or the streamed commits we hold cover
         // every change it may have picked up after `before` (they win over it, below). A gap
@@ -4486,7 +4505,8 @@ impl Catalog {
         {
             let mut touched = self.touched.lock().unwrap();
             touched.all(c); // (what changed in it isn't told apart)
-            touched.log_from(last.max(self.last_n.load(Relaxed).saturating_sub(1))); // (it, and every streamed one: those after are noted)
+            // (it, and every streamed one: those after it are noted as they commit, and those in it were noted as they streamed)
+            touched.log_from(last.max(self.last_n.load(Relaxed).saturating_sub(1)), segs.as_deref());
         }
         self.rights.fetch_max(c.max(self.rights_held.swap(0, Relaxed)), Relaxed); // (a whole snapshot: what changed in it isn't told apart)
         self.written.lock().unwrap().clear(); // (…nor which tables: each round's next look reads every table)
@@ -5711,7 +5731,7 @@ pub(crate) mod tests {
         let seg = |table: &str| serde_json::json!({"path": "", "parts": {table: [[0, 10, 1]]}, "ts_ms": 1}).to_string();
         let changed = |puts: &[(&str, &str)], deletes: &[&str]| {
             let d = Delta { id: 9, puts: puts.iter().map(|(k, v)| (k.to_string(), Bytes::from(v.to_string()))).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
-            tables_changed(&d, segments_put(&d).as_deref())
+            tables_changed(&d, segments_in(d.puts.iter().map(|(k, v)| (k, v))).as_deref())
         };
         let says = |t: &[(&str, bool)]| Some(t.iter().map(|(n, e)| (n.to_string(), *e)).collect::<BTreeMap<String, bool>>());
         assert_eq!(changed(&[("s/3", &seg("a")), ("c", "9")], &[]), says(&[("a", false)]), "a plain insert: a's rows");
@@ -5731,6 +5751,22 @@ pub(crate) mod tests {
             let record = format!("{}x/pondra$audit", h.records);
             assert_eq!(changed(&[("t/a", "{}"), (&record, "own"), ("c", "9")], &[]), says(&[("a", true)]), "a table's entry, with its {} records", h.name);
         }
+    }
+
+    /// A catalog read whole notes its segments' tables, so the log is known from 0 (`Touched::log_from`); but where a segment
+    /// streamed before it couldn't be read (`unread`), the segments at or below it stay unknown, until the next one.
+    #[test]
+    fn a_seed_after_an_unread_segment_keeps_the_log_below_it_unknown() {
+        let mut t = Touched::default();
+        t.log_from(5, Some(&[(3, vec!["a".to_string()])]));
+        assert_eq!((t.log, t.tables["a"].2), (Some((0, 5)), 3), "every segment at or below 5 noted");
+        t.note(6, None, false, None);
+        t.log_from(7, Some(&[(3, vec!["a".to_string()])]));
+        assert_eq!(t.log, Some((7, 7)), "one streamed before it couldn't be read: those at or below 7 stay unknown");
+        t.log_from(7, Some(&[(3, vec!["a".to_string()])]));
+        assert_eq!(t.log, Some((0, 7)), "the next catalog read whole knows them");
+        t.log_from(8, None);
+        assert_eq!(t.log, Some((8, 8)), "one of its own it couldn't read: unknown");
     }
 
     /// A change a page's caller sees keeps its id and only the keys it may hold: a change with nothing kept is still
