@@ -159,6 +159,7 @@ questions engine
 find engine
 describe engine
 measure_query engine
+measure_views engine
 finish engine
 few_groups engine
 fresh engine

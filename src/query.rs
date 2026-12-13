@@ -2325,7 +2325,8 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
     // (a match's spec carries its DEFINEs as text (`pondra_match`, `pondra_open`): a function only a DEFINE calls is in no parse,
     // and the matcher plans the DEFINE that reads the match with the session's functions, so it needs every one: a Python
     // one there is refused by name, 0A000, not as unknown)
-    let matched = crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open");
+    let matching = crate::views::Matchings::get();
+    let matched = matching.is_some_and(|m| (m.wanted)(&text)) || calls("pondra_match") || calls("pondra_open");
     // (and Postgres's `pg_proc`, which lists them too: `pg_catalog::Functions`)
     let lists = |t: &datafusion::common::TableReference| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema")) || t.table().eq_ignore_ascii_case("pg_proc");
     let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(lists));
@@ -2334,7 +2335,9 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
         add(lake, &ctx, &wanted).await?;
     }
     if matched {
-        crate::matcher::register(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
+        if let Some(m) = matching {
+            (m.register)(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
+        }
     }
     // (a system column named: the tables get theirs; `_deleted` named: a keyed table's deleted rows are read too. What the
     // statement and its views name, `mentioned.rs`; a listing's or an unparsed text's, from its words)
