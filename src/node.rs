@@ -12596,6 +12596,7 @@ mod tests {
                 "CREATE TABLE r (a INT NOT NULL) USING iceberg",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (cluster_by = 'a')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
                 "CREATE OR REPLACE TABLE r (a INT) USING iceberg",
@@ -12738,6 +12739,7 @@ mod tests {
                 "CREATE TABLE r (a INT NOT NULL) USING iceberg",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
                 "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (cluster_by = 'a')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
                 "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
             ] {
@@ -14334,6 +14336,7 @@ mod tests {
                 ("CREATE TABLE r (a INT DEFAULT 1)", "DEFAULT"),
                 ("CREATE TABLE r (id BIGINT GENERATED ALWAYS AS IDENTITY)", "identity"),
                 ("CREATE TABLE r (a INT NOT NULL)", "NOT NULL"),
+                ("CREATE TABLE r (a INT) WITH (cluster_by = 'a')", "CLUSTER BY"),
                 ("CREATE TABLE r (a INT) WITH (publish = 'delta')", "publish"),
             ] {
                 run_sql(&app, &node, made).await.unwrap_or_else(|e| panic!("{made}: {e:#}"));
