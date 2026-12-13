@@ -14356,6 +14356,12 @@ mod tests {
             let (e5, r5, b5) = engine_parquet(&app, "ice", "e5.parquet", vec![("a", 1, longs(vec![9])), ("b", 2, texts_of(vec!["z"]))]).await;
             let respelled = |u: &str| match u.strip_prefix("file://") { Some(rest) => format!("file:{rest}"), None => format!("file:{u}") };
             assert_eq!(app.lake.inside(&respelled(&e1)), app.lake.inside(&e1), "one object");
+            // (main's file carried into a merge under another spelling, main's manifest let go of: not main's entry as it is,
+            // since a reader matches position deletes by the path as written, L1 M3)
+            let carried = engine_commit_of(&app, "ice", vec![manifest_entry(0, 0, &respelled(&e1), r1, b1, "PARQUET", Some(s1))], false, "append").await;
+            let (status, said) = door_commit(&app, &ann, "ice", &carried).await.expect_err("main's file carried under another spelling");
+            assert_eq!(status, 400, "{said}");
+            assert!(said.contains("as existing"), "{said}");
             for (entries, words, why) in [
                 (vec![manifest_entry(1, 0, &e1, r1, b1, "PARQUET", None)], "has already", "a file the table has, added again"),
                 (vec![manifest_entry(1, 0, &respelled(&e1), r1, b1, "PARQUET", None)], "has already", "a file the table has, added again under another spelling"),

@@ -528,16 +528,18 @@ async fn live_entries(lake: &Lake, before: &HashMap<String, Value>) -> Result<Ha
     Ok(out)
 }
 
-/// What manifest entry `e` (of the manifest `m` lists) says of its file: its content, its sequence numbers (an ADDED entry's
-/// left out are its manifest's), its partition, its rows and its bytes. An EXISTING entry carrying a file into a manifest
-/// merged says it again, field for field.
+/// What manifest entry `e` (of the manifest `m` lists) says of its file: its path as written, its content, its sequence
+/// numbers (an ADDED entry's left out are its manifest's), its partition, its rows and its bytes. An EXISTING entry carrying
+/// a file into a manifest merged says it again, field for field: its path too, spelled as main spells it, since a reader
+/// matches position deletes by the path as written (spelled another way, main's deletes of its rows would no longer apply,
+/// L1 M3).
 fn entry_of(e: &Value, m: &Value) -> Value {
     let d = &e["data_file"];
     let inherited = |k: &str| match (&e[k], e["status"].as_i64()) {
         (Value::Null, Some(1)) => m["sequence_number"].clone(),
         (n, _) => n.clone(),
     };
-    json!([d["content"].as_i64().unwrap_or(0), inherited("sequence_number"), inherited("file_sequence_number"), d["partition"], d["record_count"], d["file_size_in_bytes"]])
+    json!([d["file_path"], d["content"].as_i64().unwrap_or(0), inherited("sequence_number"), inherited("file_sequence_number"), d["partition"], d["record_count"], d["file_size_in_bytes"]])
 }
 
 fn failed(e: anyhow::Error) -> Refusal { refused(500, "ServiceFailureException", crate::codes::said(&e)) }
