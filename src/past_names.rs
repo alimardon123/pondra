@@ -21,6 +21,10 @@ pub(crate) struct Spec {
     /// front left it (`queries`); `table` then names it for its errors, by its alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) query: Option<String>,
+    /// A database's moment (`ATTACH … AT`, `attach_at::Moment::read`), not one the query wrote after this table: its VERSION is that
+    /// database's commit, which a table another format keeps has no snapshot of (I9f: `past::table` refuses it by name).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) moment: bool,
 }
 
 impl Spec {
@@ -166,7 +170,7 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
         _ => bail!("{SHAPE}: after a table's name or a subquery"),
     };
     let table = crate::text::local_in(lake, &table).unwrap_or(table); // (an attached lake's `l.s.t`: as that lake has it, `past::table`)
-    named(t, &Spec { table, at, expr, within: None, query: None })
+    named(t, &Spec { table, at, expr, within: None, query: None, moment: false })
 }
 
 const SHAPE: &str = "t AT (VERSION => n), AT (TIMESTAMP => t) or AT (OFFSET => -seconds)";
@@ -389,7 +393,7 @@ fn queries<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::
                 Ok(Some((ast::Expr::Subquery(q), at, expr))) => {
                     let ast::TableFactor::Table { alias, .. } = &*t else { return ControlFlow::Continue(()) };
                     let table = alias.as_ref().map_or_else(|| "(SELECT …)".to_string(), |a| a.name.to_string());
-                    Spec { table, at, expr, within: None, query: Some(crate::text::print(&*q)) }
+                    Spec { table, at, expr, within: None, query: Some(crate::text::print(&*q)), moment: false }
                 }
                 Ok(_) => return ControlFlow::Continue(()),
                 Err(e) => return ControlFlow::Break(e),
@@ -460,7 +464,7 @@ pub(crate) fn at_moment(q: &mut ast::Query, at: &str, expr: &str, within: &str, 
             let named_as = alias.take().or(Some(ast::TableAlias { explicit: true, name: last, columns: vec![], at: None }));
             match found {
                 Inside::Table => {
-                    let spec = Spec { table, at: self.at.into(), expr: self.expr.into(), within: Some(self.within.into()), query: None };
+                    let spec = Spec { table, at: self.at.into(), expr: self.expr.into(), within: Some(self.within.into()), query: None, moment: false };
                     let named = match serde_json::to_vec(&spec) {
                         Ok(json) => format!("at:{}", B64.encode(json)),
                         Err(e) => return ControlFlow::Break(e.into()),
@@ -606,7 +610,7 @@ mod tests {
     /// a view in it inlined; a table's own AT kept at its moment, within the view; a CTE's name and a file's as written.
     #[test]
     fn a_views_query_is_read_at_one_moment() {
-        let own = format!("at:{}", B64.encode(serde_json::to_vec(&Spec { table: "c".into(), at: "version".into(), expr: "3".into(), within: None, query: None }).unwrap()));
+        let own = format!("at:{}", B64.encode(serde_json::to_vec(&Spec { table: "c".into(), at: "version".into(), expr: "3".into(), within: None, query: None, moment: false }).unwrap()));
         let sql = format!(r#"WITH w AS (SELECT id FROM s.b) SELECT a.id, x.n, c.k FROM a JOIN w ON a.id = w.id JOIN inner_v x ON x.id = a.id JOIN "{own}" AS c ON c.k = a.id"#);
         let mut q = crate::expander::parse_query(&sql).unwrap();
         let found = std::collections::HashMap::from([("a".to_string(), Inside::Table), ("s.b".to_string(), Inside::Table), ("inner_v".to_string(), Inside::View("SELECT 1 AS id, 2 AS n".into()))]);

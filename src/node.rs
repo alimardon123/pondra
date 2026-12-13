@@ -12266,7 +12266,7 @@ mod tests {
 
     // (I9a, worker B)
     /// A table another format keeps (`kept_by_iceberg`) is refused where its rows would be written, its columns or constraints
-    /// changed, its changes or past read or it followed, as if it were Pondra's; a COMMENT and a RENAME still change only
+    /// changed, its changes read or it followed, as if it were Pondra's; a COMMENT and a RENAME still change only
     /// Pondra's record, and nothing is written by the refused statements.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_iceberg_keeps_is_refused_where_it_would_be_written_or_followed_as_ours() {
@@ -12284,13 +12284,13 @@ mod tests {
                 "CREATE OR REPLACE TABLE ice (id BIGINT)",
                 "CREATE MATERIALIZED VIEW m AS SELECT count(*) AS n FROM ice",
                 "SELECT * FROM changes('ice')",
-                "SELECT * FROM ice AT (TIMESTAMP => now())",
             ] {
                 let e = run_sql(&app, &node, sql).await.expect_err(sql);
                 assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
                 assert!(format!("{e:#}").contains("kept by iceberg"), "{sql}: {e:#}");
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0", "nothing was written through the log");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice AT (TIMESTAMP => now())").await.unwrap(), "0", "its past is its format's (I9f): no snapshot yet, empty");
             run_sql(&app, &node, "COMMENT ON TABLE ice IS 'the iceberg one'").await.unwrap();
             run_sql(&app, &node, "ALTER TABLE ice RENAME TO ice2").await.unwrap();
             let moved = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice2")).await.unwrap().expect("renamed");
@@ -13014,6 +13014,187 @@ mod tests {
             let more = crate::apply::plan(&app.lake, &crate::apply::project(&ask("CREATE TABLE ice (a INT, b TEXT, c INT) USING iceberg")).unwrap(), false, false, &scope).await.unwrap();
             assert!(!more.steps.iter().any(|s| s.name == "ice"), "{:?}", more.steps.iter().map(|s| (&s.mark, &s.name)).collect::<Vec<_>>());
             assert!(more.refused.iter().any(|r| r.contains("kept by iceberg")), "{:?}", more.refused);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    // (I9f: AT on an own Iceberg table)
+    /// One step of the moment tests: each snapshot (and each moment taken between them) its own millisecond.
+    async fn sleep3() {
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    }
+
+    /// A statement the write door runs, as `a_database_is_attached_as_it_was_at_a_moment` runs its ATTACH: `expand_front`,
+    /// `write::parse`, `write::on_node`.
+    async fn written(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> anyhow::Result<()> {
+        let text = crate::routines::expand_front(&app.lake, sql, &node.scope).await?.text;
+        let stmt = crate::write::parse(&text).ok_or_else(|| anyhow::anyhow!("{sql}: not a statement"))?;
+        crate::write::on_node(app, stmt, None, node).await.map(|_| ())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_is_read_at_each_of_its_snapshots_by_id_and_by_time() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            sleep3().await;
+            let empty_ms = crate::log::now_ms();
+            sleep3().await;
+            for row in ["(1, 'x')", "(2, 'y')", "(3, 'z')"] {
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES {row}")).await.unwrap();
+                sleep3().await;
+            }
+            let (_, m) = own_metadata(&app, "ice").await;
+            let snaps = m["snapshots"].as_array().unwrap();
+            assert_eq!(snaps.len(), 3, "{m}");
+            let ids: Vec<i64> = snaps.iter().map(|s| s["snapshot-id"].as_i64().unwrap()).collect();
+            let ts: Vec<i64> = snaps.iter().map(|s| s["timestamp-ms"].as_i64().unwrap()).collect();
+            assert!(ts.windows(2).all(|w| w[0] < w[1]), "{ts:?}");
+            for (k, want) in ["1", "1\n2", "1\n2\n3"].into_iter().enumerate() {
+                for sql in [
+                    format!("SELECT a FROM ice AT (VERSION => {}) ORDER BY a", ids[k]),
+                    format!("SELECT a FROM ice VERSION AS OF {} ORDER BY a", ids[k]),
+                    format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({})) ORDER BY a", ts[k]),
+                ] {
+                    assert_eq!(run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), want, "{sql}");
+                }
+            }
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (TIMESTAMP => to_timestamp_millis({empty_ms}))")).await.unwrap(), "0", "made, not yet written: empty");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (VERSION => {})", ids[0])).await.unwrap(), "1");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3", "a past read leaves the current snapshot alone");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AS n JOIN ice AT (VERSION => {}) AS t ON n.a = t.a", ids[1])).await.unwrap(), "2");
+            run_sql(&app, &node, "CREATE USER bob PASSWORD 'bob-password-1'").await.unwrap();
+            run_sql(&app, &node, "GRANT SELECT (a) ON ice TO bob").await.unwrap();
+            run_sql(&app, &node, "CREATE USER dan PASSWORD 'dan-password-1'").await.unwrap();
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            let dan = crate::users::principal(&app.lake, "dan").await.unwrap();
+            assert_eq!(run_sql(&app, &bob, &format!("SELECT a FROM ice AT (VERSION => {}) ORDER BY a", ids[1])).await.unwrap(), "1\n2");
+            let e = run_sql(&app, &bob, &format!("SELECT b FROM ice AT (VERSION => {})", ids[1])).await.expect_err("b isn't granted");
+            assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            let e = run_sql(&app, &dan, &format!("SELECT count(*) FROM ice AT (VERSION => {})", ids[1])).await.expect_err("dan has no grant");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            run_sql(&app, &node, "CREATE VIEW iv AS SELECT a FROM ice").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM iv AT (TIMESTAMP => to_timestamp_millis({}))", ts[1])).await.unwrap(), "2");
+            let e = run_sql(&app, &node, &format!("SELECT count(*) FROM iv AT (VERSION => {})", ids[1])).await.expect_err("a view's commit isn't a snapshot");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("snapshots"), "{e:#}");
+            let here = crate::ddl::lake_name(&app.lake);
+            written(&app, &node, &format!("ATTACH {here} AS back AT (TIMESTAMP => to_timestamp_millis({}))", ts[0])).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM back.ice ORDER BY a").await.unwrap(), "1");
+            let v = app.lake.visible();
+            written(&app, &node, &format!("ATTACH {here} AS nov1 AT (VERSION => {v})")).await.unwrap();
+            let e = run_sql(&app, &node, "SELECT a FROM nov1.ice").await.expect_err("a database's version isn't a snapshot");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("isn't one of its snapshots"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_read_before_its_truncate_has_its_old_rows() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x'), (2, 'y')").await.unwrap();
+            let s1 = own_metadata(&app, "ice").await.1["current-snapshot-id"].as_i64().unwrap();
+            sleep3().await;
+            let before_ms = crate::log::now_ms();
+            sleep3().await;
+            crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {s1}) ORDER BY a")).await.unwrap(), "1\n2");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({before_ms})) ORDER BY a")).await.unwrap(), "1\n2");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice AT (OFFSET => 0)").await.unwrap(), "0");
+            run_sql(&app, &node, &format!("INSERT INTO ice SELECT a, b FROM ice AT (VERSION => {s1})")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM ice ORDER BY a").await.unwrap(), "1\n2");
+            let e = run_sql(&app, &node, &format!("RESTORE TABLE ice TO VERSION AS OF {s1}")).await.expect_err("RESTORE of an own table");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("RESTORE: not yet"), "{e:#}");
+            run_sql(&app, &node, "ALTER TABLE ice RENAME TO ice2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice2 AT (VERSION => {s1}) ORDER BY a")).await.unwrap(), "1\n2");
+            run_sql(&app, &node, "DROP TABLE ice2").await.unwrap();
+            let e = run_sql(&app, &node, &format!("SELECT count(*) FROM ice2 AT (VERSION => {s1})")).await.expect_err("dropped");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            run_sql(&app, &node, "UNDROP TABLE ice2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice2 AT (VERSION => {s1})")).await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_made_again_under_its_name_has_no_past_before_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            let s_old = own_metadata(&app, "ice").await.1["current-snapshot-id"].as_i64().unwrap();
+            sleep3().await;
+            let old_ms = crate::log::now_ms();
+            sleep3().await;
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({old_ms}))")).await.unwrap(), "1");
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (9, 'n')").await.unwrap();
+            let (path, m) = own_metadata(&app, "ice").await;
+            assert!(path.starts_with("data/ice__2/metadata/"), "{path}");
+            let s_new = m["current-snapshot-id"].as_i64().unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {s_new})")).await.unwrap(), "9");
+            let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({old_ms}))")).await.expect_err("a time before it was made");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("was made at version"), "{e:#}");
+            let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (VERSION => {s_old})")).await.expect_err("the old table's snapshot");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("no snapshot {s_old}")), "{e:#}");
+            // (Pondra's own, copied: tools/history_check.py:327-332 "AT before the table was made: refused by name"; past.rs:77-80)
+            run_sql(&app, &node, "CREATE TABLE p (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO p VALUES (1)").await.unwrap();
+            sleep3().await;
+            let p_ms = crate::log::now_ms();
+            sleep3().await;
+            run_sql(&app, &node, "DROP TABLE p").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE p (a INT)").await.unwrap();
+            let e = run_sql(&app, &node, &format!("SELECT * FROM p AT (TIMESTAMP => to_timestamp_millis({p_ms}))")).await.expect_err("a Pondra table's time before it was made");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("was made at version"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_refuses_a_snapshot_it_doesnt_have() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
+            let s = own_metadata(&app, "ice").await.1["current-snapshot-id"].as_i64().unwrap();
+            let missing = if s == 1 { 2 } else { 1 };
+            let e = run_sql(&app, &node, &format!("SELECT * FROM ice AT (VERSION => {missing})")).await.expect_err("no such snapshot");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("ice AT (…): no snapshot {missing}")), "{e:#}");
+            let e = run_sql(&app, &node, "SELECT * FROM ice AT (TIMESTAMP => to_timestamp_millis(0))").await.expect_err("a time before it was made");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            assert!(format!("{e:#}").contains("was made at version"), "{e:#}");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM ice AT (VERSION => {s})")).await.unwrap(), "1");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
