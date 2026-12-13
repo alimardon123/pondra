@@ -12939,7 +12939,16 @@ mod tests {
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
             let folder = own_metadata(&app, "ice").await.0.split("/metadata/").next().unwrap().to_string();
             let upkeep = || crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, None, false, &app.lock);
-            let let_go = || async { sleep3().await; crate::tier::expire(&app.lake, 0).await.unwrap() }; // (R3: what it let go is garbage, deleted past the grace, 0 here)
+            // (R3: what it let go is garbage, deleted past the grace, 0 here. A round tiers first, as the node's do: the statements' history
+            // rows wait in the log until then, and hold its floor, and with it every table's garbage, `tier::expire_with`)
+            // (twice: a retention round reads the log's floor its round before set, `floors`, so the second sees the first's)
+            let let_go = || async {
+                sleep3().await;
+                app.tier_all(0).await.unwrap();
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+                sleep3().await;
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+            };
             let mut counts = vec![];
             for i in 0..50 {
                 crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await.unwrap();
