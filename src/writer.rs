@@ -155,7 +155,8 @@ pub async fn audited<T, E>(app: &App, who: &Principal, door: &str, table: &str, 
 /// Pondra's own: a replace's staged table is made here by the node its statement runs on, a follower too
 /// (`replace::replacing_with`), under the name its job gives it (`sys::staged`), and by no other. A caller that isn't the
 /// cluster's own (`cluster` false: a user's sign-in) is refused a protected database's table (`protect::check_table`),
-/// since it may add columns to one.
+/// since it may add columns to one. A spec that names no format takes its schema's or database's default (`write::with_default_format`),
+/// unless the cluster's own sent it (`cluster`: a follower's, as SQL's CREATE resolved it).
 #[cfg(feature = "doors")]
 pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> Result<serde_json::Value> {
     let staged = crate::sys::staged_for(name).is_some_and(|t| serde_json::from_str::<serde_json::Value>(body).ok().and_then(|s| s["made_by"].as_str().map(|job| crate::sys::staged(t, job) == name)).unwrap_or(false));
@@ -166,7 +167,11 @@ pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> R
         crate::protect::check_table(&app.lake, name).await?; // (it may add columns to a project's table)
     }
     let _guard = app.lock.lock().await;
-    crate::write::create_table(&app.lake, name, body).await
+    let body = match cluster {
+        true => body.to_string(),
+        false => crate::write::with_default_format(&app.lake, name, body).await?,
+    };
+    crate::write::create_table(&app.lake, name, &body).await
 }
 
 /// A task made from its JSON (`tasks::Task`: `{"source", "target", "sql"}`) for `scope`, its SQL expanded as `scope` reads

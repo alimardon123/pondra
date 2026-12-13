@@ -185,7 +185,13 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
-    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, shown, file_format, off, table_format) = match serde_json::from_str(spec)? {
+    let parsed: TableSpec = serde_json::from_str(spec)?;
+    if let TableSpec::Full { table_format: Some(f), .. } = &parsed {
+        if f != "pondra" {
+            kept_refusal(name, f, &parsed, lake).await?; // (every door's spec: SQL's CREATE asked it already, the HTTP door's hasn't)
+        }
+    }
+    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, shown, file_format, off, table_format) = match parsed {
         TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![], None),
         TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format),
     };
@@ -1232,7 +1238,11 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
     }
     // (what the statement declares, read from its AST alone: `rules/create.rs`, refused in the order a node always has)
     let d = crate::rules::create::declared(c)?;
-    let table_format = kept_format(c, &d, from).await?; // (I11b, I9c)
+    if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
+        columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
+    }
+    let mut spec = j!({"columns": columns, "key": d.key, "merge": d.merge, "publish": d.list("publish"), "cluster_by": d.list("cluster_by"), "ttl": d.options.get("ttl"), "partition_by": d.options.get("partition_by"), "order_by": d.options.get("order_by"), "not_null": d.not_null, "defaults": d.defaults, "checks": d.checks, "expect": d.expect, "retention": d.options.get("retention"), "file_format": d.options.get("file_format"), "identity": d.identity, "constraints": d.constraints, "enums": enums, "sql_types": sql_types}); // (what `kept_refusal` reads of it)
+    let table_format = kept_format(c, &d, &spec, from).await?; // (I11b, I9c)
     if !d.expect.is_empty() && !c.temporary {
         // (asked here too: a leader from before would take the definition without them, and its writes past them)
         crate::format::require(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
@@ -1240,10 +1250,6 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
     if !c.temporary && d.constraints.iter().any(|k| k.on.is_some()) {
         crate::constraints::links_format(from).await?; // (asked here too: a leader from before would keep them unchecked)
     }
-    if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
-        columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
-    }
-    let mut spec = j!({"columns": columns, "key": d.key, "merge": d.merge, "publish": d.list("publish"), "cluster_by": d.list("cluster_by"), "ttl": d.options.get("ttl"), "partition_by": d.options.get("partition_by"), "order_by": d.options.get("order_by"), "not_null": d.not_null, "defaults": d.defaults, "checks": d.checks, "expect": d.expect, "retention": d.options.get("retention"), "file_format": d.options.get("file_format"), "identity": d.identity, "constraints": d.constraints, "enums": enums, "sql_types": sql_types});
     if let Some(f) = table_format {
         spec["table_format"] = f.into();
     }
@@ -1253,7 +1259,7 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
 /// The format the table `c` makes is kept in, when not Pondra's (I11b, I9c): USING's (`layout.rs`: `WITH (table_format = …)`),
 /// else the resolver's (`set::table_format`: session, schema, database, node), but a table that is there keeps its own unless
 /// OR REPLACE makes it again. A temporary table is the session's, Pondra's: never resolved. Refused by `kept_refused`.
-async fn kept_format(c: &ast::CreateTable, d: &crate::rules::create::Declared, from: &Lake) -> Result<Option<String>> {
+async fn kept_format(c: &ast::CreateTable, d: &crate::rules::create::Declared, spec: &Value, from: &Lake) -> Result<Option<String>> {
     let using = d.options.get("table_format").map(|f| crate::set::table_format_named(f)).transpose()?;
     if c.temporary {
         if let Some(f) = using.filter(|f| f != "pondra") {
@@ -1279,37 +1285,76 @@ async fn kept_format(c: &ast::CreateTable, d: &crate::rules::create::Declared, f
     if format == "pondra" {
         return Ok(None);
     }
-    kept_refused(c, d, &format, &target).await?;
+    kept_refused(c, spec, &format, &target).await?;
     Ok(Some(format))
 }
 
+/// A spec sent over HTTP that names no format takes its schema's or database's default, as SQL's CREATE does in `kept_format`
+/// (I11b over HTTP: a table that is there keeps its own, a staged one is Pondra's, and a spec naming `table_format`, even
+/// "pondra", is as sent). The spec as it is, or with `table_format` set.
+#[cfg(feature = "doors")]
+pub(crate) async fn with_default_format(lake: &Lake, name: &str, spec: &str) -> Result<String> {
+    let parsed: Value = serde_json::from_str(spec)?;
+    if parsed.get("table_format").is_some() || crate::sys::staged_for(name).is_some() {
+        return Ok(spec.to_string());
+    }
+    let name = crate::ddl::new_name(lake, name).await?;
+    if lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
+        return Ok(spec.to_string());
+    }
+    let (format, _) = crate::set::table_format(lake, crate::text::split(&name).0).await?;
+    if format == "pondra" {
+        return Ok(spec.to_string());
+    }
+    let mut v = if parsed.is_array() { j!({"columns": parsed}) } else { parsed };
+    v["table_format"] = format.into();
+    Ok(v.to_string())
+}
+
 /// Why `c` can't make a table `format` keeps yet, in one ordered list (I9c), in `TableMeta::kept_elsewhere`'s words (0A000);
-/// then the lake's format is raised, asked here too: a leader from before would make the table Pondra's own.
-async fn kept_refused(c: &ast::CreateTable, d: &crate::rules::create::Declared, format: &str, target: &Lake) -> Result<()> {
-    let opt = |k: &str| d.options.get(k).is_some_and(|v| !v.trim().is_empty());
+/// then the lake's format is raised, asked here too: a leader from before would make the table Pondra's own. `spec` is the
+/// statement's definition as `spec_planned` built it: the rows of `kept_refusal` are asked of it.
+async fn kept_refused(c: &ast::CreateTable, spec: &Value, format: &str, target: &Lake) -> Result<()> {
     let why = [
         (c.or_replace, "CREATE OR REPLACE isn't taken on it yet"),
         (crate::txn::open(), "it isn't made in a transaction yet: CREATE it outside BEGIN … COMMIT"),
-        (!d.key.is_empty(), "a PRIMARY KEY, and the upserts it keeps, isn't taken on it yet"),
-        (!d.merge.is_empty() || opt("merge"), "a merge table isn't taken on it yet"),
-        (!d.checks.is_empty(), "a CHECK isn't taken on it yet"),
-        (!d.expect.is_empty(), "an EXPECT or ON VIOLATION DROP ROW check isn't taken on it yet"),
-        (d.constraints.iter().any(|k| k.enforced || k.on.is_some()), "a UNIQUE or FOREIGN KEY Pondra enforces isn't taken on it yet (NOT ENFORCED is)"),
-        (!d.defaults.is_empty(), "a column's DEFAULT isn't taken on it yet"),
-        (!d.identity.is_empty(), "an identity column isn't taken on it yet"),
-        (!d.not_null.is_empty(), "NOT NULL isn't taken on it yet"),
-        (opt("ttl"), "TTL isn't taken on it yet"),
-        (opt("order_by"), "SEQUENCE BY isn't taken on it yet"),
-        (d.options.get("file_format").is_some_and(|f| !f.trim().eq_ignore_ascii_case("parquet")), "its files are Parquet: file_format isn't taken on it"),
-        (opt("publish"), "other engines read its own metadata: publish isn't taken on it"),
     ];
     if let Some((_, what)) = why.iter().find(|(refused, _)| *refused) {
         return Err(TableMeta::kept_elsewhere(&object(&c.name), format, what));
     }
-    if crate::branch::is_clone(target).await? {
-        return Err(TableMeta::kept_elsewhere(&object(&c.name), format, "a branch's tables are its base's: CREATE it in the base"));
-    }
+    kept_refusal(&object(&c.name), format, &serde_json::from_value(spec.clone())?, target).await?;
     own_tables(target).await
+}
+
+/// Why a table `format` keeps can't be made yet, in one ordered list (I9c), in `TableMeta::kept_elsewhere`'s words (0A000).
+/// Asked by SQL's CREATE (`kept_refused`) and by the leader of every spec (`table_def_as`), so the HTTP door refuses what
+/// SQL refuses (12-13 audit M2).
+async fn kept_refusal(name: &str, format: &str, spec: &TableSpec, target: &Lake) -> Result<()> {
+    let text = |o: &Option<String>| o.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let why = match spec {
+        TableSpec::Columns(_) => vec![],
+        TableSpec::Full { key, merge, checks, expect, constraints, defaults, identity, not_null, ttl, order_by, file_format, publish, .. } => vec![
+            (!key.is_empty(), "a PRIMARY KEY, and the upserts it keeps, isn't taken on it yet"),
+            (!merge.is_empty(), "a merge table isn't taken on it yet"),
+            (!checks.is_empty(), "a CHECK isn't taken on it yet"),
+            (!expect.is_empty(), "an EXPECT or ON VIOLATION DROP ROW check isn't taken on it yet"),
+            (constraints.iter().any(|k| k.enforced || k.on.is_some()), "a UNIQUE or FOREIGN KEY Pondra enforces isn't taken on it yet (NOT ENFORCED is)"),
+            (!defaults.is_empty(), "a column's DEFAULT isn't taken on it yet"),
+            (!identity.is_empty(), "an identity column isn't taken on it yet"),
+            (!not_null.is_empty(), "NOT NULL isn't taken on it yet"),
+            (text(ttl), "TTL isn't taken on it yet"),
+            (text(order_by), "SEQUENCE BY isn't taken on it yet"),
+            (file_format.as_deref().is_some_and(|f| !f.trim().eq_ignore_ascii_case("parquet")), "its files are Parquet: file_format isn't taken on it"),
+            (publish.as_deref().is_some_and(|p| !p.is_empty()), "other engines read its own metadata: publish isn't taken on it"),
+        ],
+    };
+    if let Some((_, what)) = why.iter().find(|(refused, _)| *refused) {
+        return Err(TableMeta::kept_elsewhere(name, format, what));
+    }
+    if crate::branch::is_clone(target).await? {
+        return Err(TableMeta::kept_elsewhere(name, format, "a branch's tables are its base's: CREATE it in the base"));
+    }
+    Ok(())
 }
 
 /// Create a table (or change it: a spec sent again) from any node: the leader does it.

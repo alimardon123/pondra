@@ -12548,6 +12548,72 @@ mod tests {
         .await
     }
 
+    /// M2 (12-13 audit): the HTTP door refuses a table spec naming USING iceberg what SQL's CREATE refuses, in the same words.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_spec_over_http_is_refused_what_create_using_iceberg_refuses_in_the_same_words() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in [
+                "CREATE TABLE r (a INT PRIMARY KEY) USING iceberg",
+                "CREATE TABLE r (k INT PRIMARY KEY, v BIGINT MERGE sum) USING iceberg",
+                "CREATE TABLE r (a INT CHECK (a > 0)) USING iceberg",
+                "CREATE TABLE r (a INT, EXPECT (a < 100)) USING iceberg",
+                "CREATE TABLE r (a INT UNIQUE) USING iceberg",
+                "CREATE TABLE r (a INT DEFAULT 1) USING iceberg",
+                "CREATE TABLE r (id BIGINT GENERATED ALWAYS AS IDENTITY) USING iceberg",
+                "CREATE TABLE r (a INT NOT NULL) USING iceberg",
+                "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
+                "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
+                "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
+            ] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                let what = format!("{e:#}");
+                let what = what.split_once("USING iceberg): ").map(|(_, w)| w.to_string()).unwrap_or_else(|| panic!("{sql}: {what}"));
+                // (the same statement without USING: its spec names no format, so nothing is refused for it, and HTTP is asked)
+                let bare = sql.replace(" USING iceberg", "");
+                let c = crate::write::parse(&bare).unwrap();
+                let crate::write::Stmt::Create(c) = c else { panic!("{bare}: not a CREATE TABLE") };
+                let mut spec: serde_json::Value = serde_json::from_str(&crate::write::create_spec(&c, &app.lake, false, &node.scope).await.unwrap()).unwrap();
+                spec["table_format"] = "iceberg".into();
+                let e = crate::writer::define_table(&app, "r", &spec.to_string(), false).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains("r's versions are kept by iceberg"), "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains(&what), "{sql}: {e:#}");
+            }
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("r")).await.unwrap().is_none());
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::OWN_TABLES);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// I11b over HTTP: a spec that names no format takes its schema's default format, as SQL's CREATE does; one that names
+    /// `pondra`, a table that is there, or a cluster's own spec keeps what it names.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_spec_over_http_takes_its_schemas_default_table_format_as_create_does() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s WITH (default_table_format = 'iceberg')").await.unwrap();
+            crate::writer::define_table(&app, "s.h", r#"[["a", "Int64"]]"#, false).await.unwrap();
+            assert_eq!(kept_as(&app, "s.h").await.as_deref(), Some("iceberg"));
+            let e = crate::writer::define_table(&app, "s.k", r#"{"columns": [["id", "Int64"]], "key": ["id"]}"#, false).await.expect_err("a key");
+            assert!(format!("{e:#}").contains("kept by iceberg"), "{e:#}");
+            crate::writer::define_table(&app, "s.p", r#"{"columns": [["a", "Int64"]], "table_format": "pondra"}"#, false).await.unwrap();
+            assert_eq!(kept_as(&app, "s.p").await, None);
+            crate::writer::define_table(&app, "s.c", r#"[["a", "Int64"]]"#, true).await.unwrap();
+            assert_eq!(kept_as(&app, "s.c").await, None);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// An own table's pointer moves (I9d, `App::record_pointer`): only from the metadata its entry names, once per job, and only
     /// to a metadata file in its own folder; a plain table has none to move.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
