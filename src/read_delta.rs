@@ -228,6 +228,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     first: None,
     given: None,
     upkeep: None,
+    hint: None,
     registered: None,
 };
 

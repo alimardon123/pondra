@@ -190,6 +190,11 @@ pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> R
     }
     if !cluster {
         crate::protect::check_table(&app.lake, name).await?; // (it may add columns to a project's table)
+        // (a table made on another engine's metadata is checked where its statement is planned, and its leader takes the check as said:
+        // made by SQL's CREATE alone, on a node, C2)
+        if serde_json::from_str::<serde_json::Value>(body).ok().is_some_and(|s| !s["registered"].is_null()) {
+            return Err(crate::codes::coded("0A000", format!("POST /tables/{name} makes no table on another engine's metadata: CREATE TABLE {name} USING iceberg FROM '…' does, as the Iceberg REST catalog's register")));
+        }
     }
     let _guard = app.lock.lock().await;
     let body = match cluster {

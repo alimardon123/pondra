@@ -60,6 +60,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     first: Some(crate::iceberg::first),
     given: Some(|lake, name, meta, made| Box::pin(crate::iceberg::given(lake, name, meta, made))),
     upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
+    hint: Some(crate::iceberg::version_hint),
     registered: Some(|lake, name, given| Box::pin(registered(lake, name, given))),
 };
 
@@ -470,10 +471,12 @@ async fn snapshot_objects(lake: &Lake, folder: &str, s: &Value) -> Result<Vec<St
 /// '…'`, the REST door's register), `given` as its URL or lake-relative: a metadata file of a folder under `data/`, the folder one part as
 /// every table's is (the orphan pass lists `data/` a part deep), the file's `location` that folder, Iceberg's format v2 (an own table's, in
 /// 1.0), its columns of types a read takes, and every snapshot it has (each one a read `AT` may ask) naming its manifest list and manifests
-/// in the folder's `metadata/` and files in the folder that an own table takes (`file_taken`), each manifest read once. A file not named as
+/// in the folder's `metadata/` and files in the folder that an own table takes (`file_taken`) and that are there (one listing: the orphan pass
+/// sweeps a folder of no table's files once they are a day old, so the refusal says to register within a day), each manifest read once. A file not named as
 /// Pondra's writers name the next (`00003-….metadata.json`, as `commit_file` and the upkeep count them: a Hadoop catalog's `v3.metadata.json`)
-/// is copied to one so named, of its number, and the entry points at the copy. Refused by name (0A000; a file that isn't there, 58P01). Another
-/// table of the folder is the caller's to refuse (`write::kept_registered`), under the lake's lock.
+/// gets a copy so named, of its number, which the entry points at. Refused by name (0A000; a file that isn't there, 58P01). Nothing is
+/// written: it runs where the statement is planned, outside the lake's lock, and the leader writes the copy once nothing refused it, and
+/// refuses another table of the folder (`write::kept_registered`).
 async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table_formats::Registered> {
     use std::collections::HashSet;
     let said = |why: String| crate::codes::coded("0A000", format!("CREATE TABLE {name} USING iceberg FROM '{given}': {why}"));
@@ -516,7 +519,7 @@ async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table
     if let Some((r, _)) = meta["refs"].as_object().into_iter().flatten().find(|(_, v)| v["snapshot-id"].as_i64().is_none_or(|i| !ids.contains(&i))) {
         return Err(said(format!("its ref {r} names a snapshot it doesn't have")));
     }
-    let mut read: HashSet<String> = HashSet::new();
+    let (mut read, mut files): (HashSet<String>, std::collections::BTreeSet<String>) = Default::default();
     for s in &snaps {
         let list = ours(&s["manifest-list"], &metadata, "a manifest list outside its folder's metadata/")?;
         for m in crate::avro::records(&lake.object(&list).await?)? {
@@ -526,22 +529,28 @@ async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table
             }
             for e in own_manifest(lake, &at).await?.iter() {
                 let d = &e["data_file"];
-                ours(&d["file_path"], &root, "a file outside its folder: an own table's files are in it")?;
+                files.insert(ours(&d["file_path"], &root, "a file outside its folder: an own table's files are in it")?);
                 file_taken(name, d).map_err(said)?;
             }
         }
     }
+    // (one listing of its folder: the orphan pass sweeps the files of a folder under data/ that is no table's once they are a day old)
+    let listed: Vec<object_store::ObjectMeta> = futures::TryStreamExt::try_collect(lake.store.list(Some(&object_store::path::Path::from(&root[..root.len() - 1])))).await?;
+    let there: HashSet<String> = listed.into_iter().map(|o| o.location.to_string()).collect();
+    if let Some(gone) = files.iter().find(|f| !there.contains(&object_store::path::Path::from(f.as_str()).to_string())) {
+        return Err(crate::codes::coded("58P01", format!("CREATE TABLE {name} USING iceberg FROM '{given}': its file {gone} isn't there: the files of a folder under data/ that no table has are swept once they are a day old (its metadata/ stays), so register a table within a day of its engine writing it, or write it outside data/ and ATTACH it")));
+    }
     let numbered = file.split_once('-').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let pointer = match numbered {
-        true => path,
+        true => path.clone(),
         false => {
+            // (a stem with no number, `abc.metadata.json`, is 00000: the next is 00001 whatever its history, which only names the files)
             let n: u64 = file.strip_prefix('v').and_then(|f| f.strip_suffix(".metadata.json")).and_then(|n| n.parse().ok()).unwrap_or(0);
-            let copy = format!("{metadata}{n:05}-{}.metadata.json", uuid::Uuid::new_v4());
-            lake.put(&copy, bytes).await?;
-            copy
+            format!("{metadata}{n:05}-{}.metadata.json", uuid::Uuid::new_v4())
         }
     };
-    Ok(crate::table_formats::Registered { pointer, folder, columns })
+    let hash = crate::text::hex(&crate::text::sha256(&bytes));
+    Ok(crate::table_formats::Registered { file: path, hash, pointer, folder, columns })
 }
 
 /// Whether an own table takes a file a manifest names (its `data_file`), as an engine wrote it: Parquet data files and deletes by position.
@@ -571,6 +580,15 @@ pub(crate) async fn own_manifest(lake: &Lake, path: &str) -> Result<Arc<Vec<Valu
     Ok(e)
 }
 
+/// The metadata file a version hint names: a file name as it is (`.metadata.json`, `.gz`), else a stem (`00001-{uuid}`, as own
+/// tables' hints name theirs), with `.metadata.json` added.
+fn hinted_file(hint: &str) -> String {
+    match hint.ends_with(".metadata.json") || hint.ends_with(".metadata.json.gz") {
+        true => hint.to_string(),
+        false => format!("{hint}.metadata.json"),
+    }
+}
+
 /// The metadata file: the one named, the one `version` names, the one `version-hint.text` names,
 /// or the newest in `metadata/`.
 pub async fn metadata(lake: &Lake, url: &str, version: Option<&str>, scope: &crate::rights::Scope) -> Result<(String, Value)> {
@@ -593,7 +611,7 @@ pub async fn metadata(lake: &Lake, url: &str, version: Option<&str>, scope: &cra
             match hint.trim().parse::<i64>() {
                 Ok(v) => Some(v),
                 Err(_) => {
-                    let at = format!("{url}/metadata/{}", hint.trim());
+                    let at = format!("{url}/metadata/{}", hinted_file(hint.trim()));
                     crate::ext::check_url(lake, &at, scope).await?; // (the hint names a file, which may be anywhere: `..`, or a whole URL in it)
                     return read(at).await;
                 }
@@ -719,5 +737,17 @@ fn in_bounds(delete: &Value, path: &str) -> bool {
     match (text(&delete["lower_bounds"]), text(&delete["upper_bounds"])) {
         (Some(lo), Some(hi)) => lo.as_str() <= path && path <= hi.as_str(),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hinted_file;
+
+    #[test]
+    fn a_hint_holding_a_stem_reads_that_metadata_file() {
+        assert_eq!(hinted_file("00001-6f1c"), "00001-6f1c.metadata.json");
+        assert_eq!(hinted_file("00002-6f1c.metadata.json"), "00002-6f1c.metadata.json");
+        assert_eq!(hinted_file("00002-6f1c.metadata.json.gz"), "00002-6f1c.metadata.json.gz");
     }
 }

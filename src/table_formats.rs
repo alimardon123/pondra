@@ -88,21 +88,92 @@ pub struct TableFormat {
     /// A table it keeps kept up (I9g, `tier::own_upkeep`, hourly): its snapshots past what `Keep` keeps let go, as its next metadata
     /// file, and what only they named. None: it keeps none of the lake's tables (Delta's come in 1.1).
     pub upkeep: Option<for<'a> fn(&'a Lake, &'a str, &'a TableMeta, Keep) -> BoxFuture<'a, Result<Upkept>>>,
+    /// The version hint of a table it keeps (`hint_own`): the file in its folder that names its current metadata, and the name it
+    /// says (`hint_of`). None: it keeps none (Delta's come in 1.1).
+    pub hint: Option<fn(&TableMeta, &str) -> Option<(String, String)>>,
     /// A table it keeps made on a metadata file another engine wrote in the lake (C2: `CREATE TABLE t USING x FROM '…'`, the REST
     /// door's register), of the table's name and the file as given (a URL, or lake-relative): the file checked, and what the entry
     /// takes of it (`Registered`). None: this build registers none (Delta's come in 1.1).
     pub registered: Option<for<'a> fn(&'a Lake, &'a str, &'a str) -> BoxFuture<'a, Result<Registered>>>,
 }
 
-/// What an own table registered on another engine's metadata file takes of it (C2, `TableFormat::registered`).
-#[derive(Debug, PartialEq)]
+/// The version hint of own table `table` as its entry names its metadata now (`TableFormat::hint`), None when the format keeps none
+/// or its metadata isn't in its folder.
+pub(crate) fn hint_of(meta: &TableMeta, table: &str) -> Option<(String, String)> {
+    let format = named(meta.kept_by()?)?;
+    (format.hint?)(meta, table)
+}
+
+/// Writes own table `table`'s version hint after a move of its pointer committed (on the leader), in a task no commit waits on:
+/// the bucket's PUT, and the entry read again after it (`put_hint`). A move by an old leader still in flight after a leader change
+/// is accepted: the next move writes it again.
+pub(crate) fn hint_own(lake: &Lake, table: &str) {
+    let (lake, table) = (lake.arc(), table.to_string());
+    crate::spawns::untracked(async move {
+        if let Err(e) = put_hint(&lake, &table).await {
+            eprintln!("{table}: its version hint not written: {e:#}");
+        }
+    });
+}
+
+/// The hint of own table `table` as its entry names it now (`hint_of`).
+async fn hint_now(lake: &Lake, table: &str) -> anyhow::Result<Option<(String, String)>> {
+    Ok(lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?.and_then(|m| hint_of(&m, table)))
+}
+
+/// What `hint_own` writes: the hint as the entry names it, then the entry read again, and the hint written again while the entry
+/// names another file (at most three times). An entry gone meanwhile deletes the hint just written: a DROP's purge can't see a write
+/// made after its sweep (`tier::own_folder_gone` deletes only what was written by the drop's end).
+async fn put_hint(lake: &Lake, table: &str) -> anyhow::Result<()> {
+    use object_store::{path::Path, ObjectStoreExt};
+    let mut written: Option<String> = None;
+    for _ in 0..3 {
+        let Some((path, stem)) = hint_now(lake, table).await? else { break };
+        lake.store.put(&Path::from(path.as_str()), stem.clone().into_bytes().into()).await?; // (only a hint)
+        match hint_now(lake, table).await? {
+            Some((p, s)) if p == path && s == stem => return Ok(()),
+            Some(_) => {}
+            None => {
+                lake.delete(&path).await;
+                return Ok(());
+            }
+        }
+        written = Some(path);
+    }
+    if let Some(path) = written {
+        if hint_now(lake, table).await?.is_none() {
+            lake.delete(&path).await;
+        }
+    }
+    Ok(())
+}
+
+/// What an own table registered on another engine's metadata file takes of it (C2, `TableFormat::registered`): checked where the
+/// statement is planned, outside the lake's lock, and carried in its definition (`write::TableSpec`), whose leader reads the file once
+/// more to find it the same (`hash`) before it writes anything (`write::kept_registered`).
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Registered {
-    /// The metadata file its entry points at, lake-relative: the one given, or a copy of it named as Pondra's writers name theirs.
+    /// The metadata file given, lake-relative.
+    pub file: String,
+    /// Its bytes' SHA-256, in hex.
+    pub hash: String,
+    /// The metadata file its entry points at, lake-relative, in its folder's `metadata/`: `file`, or the path of a copy of it named as
+    /// Pondra's writers name theirs, which the leader writes once nothing refused it.
     pub pointer: String,
     /// Its folder under `data/` (one part, as every table's), which no other table may have.
     pub folder: String,
     /// Its columns, as its record keeps them (a name and the type a read of the metadata gives it).
     pub columns: Vec<(String, String)>,
+}
+
+impl Registered {
+    /// Its `file` and `pointer` are metadata files of its folder (`folder` one part under `data/`), as the check made them: so a
+    /// definition naming others is refused by the leader too, whoever sent it.
+    pub fn in_its_folder(&self) -> bool {
+        let at = format!("data/{}/metadata/", self.folder);
+        let shaped = |p: &str| p.strip_prefix(&at).is_some_and(|f| !f.contains('/') && f.ends_with(".metadata.json")) && !crate::lake_files::leaves(p);
+        !self.folder.is_empty() && !self.folder.contains('/') && shaped(&self.file) && shaped(&self.pointer)
+    }
 }
 
 /// What an own table's upkeep keeps (I9g, `TableFormat::upkeep`), in ms: its snapshots current at or after `snapshots_from`, and its
@@ -509,9 +580,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, registered: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, registered: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, registered: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);

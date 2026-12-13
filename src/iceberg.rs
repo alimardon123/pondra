@@ -656,6 +656,17 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
     Ok(())
 }
 
+/// Own table `name`'s version hint as its entry names its metadata (`TableFormat::hint`): the hint file (`version-hint.text` in the
+/// folder's metadata, which readers that take a folder read: DuckDB refuses one without it, ours takes the highest-numbered file, which
+/// can be an orphan of a lost move) and the stem of the file it names (`00001-{uuid}`, which readers append `.metadata.json` to). None
+/// when its metadata isn't in its folder.
+pub(crate) fn version_hint(meta: &TableMeta, name: &str) -> Option<(String, String)> {
+    let at = meta.ext.as_ref()?.urls.first()?;
+    let dir = metadata_dir(meta.folder(name));
+    let stem = at.strip_prefix(&format!("{dir}/"))?.strip_suffix(".metadata.json")?;
+    (!stem.contains('/')).then(|| (format!("{dir}/version-hint.text"), stem.to_string()))
+}
+
 /// The Iceberg manifests version `k` (a sequence number) listed, from the state alone: those named now that were written
 /// by then, and those let go of since (`dropped`), in their paths' order.
 fn named_at(st: &Published, k: u64) -> Vec<&Avro> {
