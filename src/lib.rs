@@ -302,6 +302,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod jobs; // (J1: one turn and one backoff for background jobs)
 #[cfg(feature = "lake")] use pondra_base::requests; // (the bucket requests a statement makes: `store::Counted` counts them)
 #[cfg(feature = "lake")] mod node_metrics;
+#[cfg(feature = "lake")] mod telemetry; // (OpenTelemetry: the metrics section pushed to the collector the operator names, `OTEL_*`)
 #[cfg(feature = "lake")] mod each_node; // (a list read now, `pondra.metrics`: every member's rows, rst1204/N1)
 #[cfg(feature = "doors")] pub mod library;
 #[cfg(feature = "lake")] mod pages;
@@ -418,6 +419,8 @@ pub(crate) fn built_in() -> &'static registry::Built {
         &write_outside::OUTSIDE_WRITES,
         #[cfg(feature = "lake")]
         &kafka_client::KAFKA,
+        #[cfg(feature = "lake")]
+        &telemetry::TELEMETRY,
         #[cfg(feature = "lake")]
         &sharing_client::SHARING,
         #[cfg(feature = "lake")]
