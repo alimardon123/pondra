@@ -2907,8 +2907,8 @@ impl Lake {
         if let Some(wake) = engine().and_then(|e| e.wake) {
             wake(); // (the memory watch, `oom::wake`)
         }
-        for (_, opens) in &crate::registry::get().section::<OpenHooks>().0 {
-            opens(&lake).await?; // (a branch's bases, so its files listed there are read: ADR-047)
+        for (_, opens) in crate::registry::get().find::<OpenHooks>().map_or(&[][..], |h| &h.0[..]) {
+            opens(&lake).await?; // (a branch's bases, so its files listed there are read: ADR-047; none in a registry without the engine)
         }
         if let Some(writes) = lake.cat.unstarted.lock().unwrap().take() {
             let (weak, n) = (Arc::downgrade(&lake), lake.node.clone());
