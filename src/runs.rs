@@ -1129,7 +1129,7 @@ pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
             return Ok(all.clone());
         }
     }
-    let all = Arc::new(lake.cat.scan::<Task>("j/", "j0").await?.into_iter().map(|(k, t)| (k[2..].to_string(), t)).collect::<Vec<_>>());
+    let all = Arc::new(TASKS.all(&lake.cat).await?);
     if let Some(v) = version {
         *kept.tasks.lock().unwrap() = Some((v, all.clone()));
     }
@@ -1630,7 +1630,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         ("dropped_by", text(&|d| Some(d.by.clone()).filter(|b| !b.is_empty()))),
         ("undrop", text(&|d| Some(crate::undrop::statement(&d.kind, &d.name)))),
     ])?;
-    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::apply::table(lake).await?)?)])
+    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::applies::table(lake).await?)?)])
 }
 
 /// `pondra.runs` as `scope` reads it (12-10 audit M4): a whole scope, every row. Else a view's runs (`view.…`) only where it
@@ -1646,14 +1646,14 @@ pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionConte
     }
     use datafusion::functions::unicode::expr_fn::{strpos, substr};
     let (mut views, mut tasks): (Vec<datafusion::prelude::Expr>, Vec<datafusion::prelude::Expr>) = (vec![], vec![]);
-    for (k, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        if scope.sees(Object::Table(&k[2..])) {
-            views.push(lit(crate::views::job_id(&k[2..], &v).to_string()));
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        if scope.sees(Object::Table(&name)) {
+            views.push(lit(crate::views::job_id(&name, &v).to_string()));
         }
     }
-    for (k, task) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+    for (name, task) in crate::tasks::STREAMS.all(&lake.cat).await? {
         if scope.sees(Object::Table(&task.target)) {
-            tasks.push(lit(k[2..].to_string()));
+            tasks.push(lit(name));
         }
     }
     let mut shown = col("kind").is_null().or(col("kind").in_list(vec![lit("call"), lit("task")], false));

@@ -1387,6 +1387,67 @@ async fn a_query_spreads_only_over_the_members_that_run_its_release() {
     }
 }
 
+/// A plain EXPLAIN says where its query would run, and why, after DataFusion's two plans (E1): on a cluster, `where`, then
+/// `guard` or `stage n` rows. Forced, it says it spreads over the three members, and its run does; `?spread=0` and a table too
+/// small say they stay here, and their runs spread nothing (their history's `nodes` is NULL).
+#[tokio::test(start_paused = true)]
+async fn a_plain_explain_says_where_its_query_would_run_and_its_run_agrees() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
+        }
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let q = "SELECT count(*) AS n, sum(k) AS s FROM t WHERE v < 5";
+        let said = |answer: &[u8]| -> Vec<(String, String)> {
+            let answer: serde_json::Value = serde_json::from_slice(answer).unwrap_or_else(|e| panic!("seed {seed}: {e}: {}", String::from_utf8_lossy(answer)));
+            rows(&answer).iter().map(|r| (r["plan_type"].as_str().unwrap().to_string(), r["plan"].as_str().unwrap().to_string())).collect()
+        };
+        // (forced: where it would spread, the stages of a gather, and its run spreads over the three)
+        let (status, answer) = c.ask(0, "POST", "/sql?spread=1", format!("EXPLAIN {q}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+        let shown = said(&answer);
+        let types: Vec<&str> = shown.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(types[..2], ["logical_plan", "physical_plan"], "seed {seed}: {shown:#?}");
+        let place = |name: &str| shown.iter().find(|r| r.0 == name).map(|r| r.1.clone()).unwrap_or_else(|| panic!("seed {seed}: no {name} row: {shown:#?}"));
+        assert!(place("where").starts_with("spread over 3 nodes: ?spread=1"), "seed {seed}: {shown:#?}");
+        let stage1 = place("stage 1");
+        assert!(stage1.contains("each of 3 members") && stage1.contains("rows to: the coordinator (here)"), "seed {seed}: {stage1}");
+        let (status, ran) = c.ask(0, "POST", "/sql?spread=1", format!("{q} -- e1 forced").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&ran));
+        let on = || async {
+            let a = c.sql(0, "SELECT nodes FROM pondra.history WHERE statement LIKE '%e1 forced%' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL").await.ok()?;
+            rows(&a).first()?["nodes"].as_i64()
+        };
+        c.until("the forced query's history", Duration::from_secs(30), || async { on().await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(on().await, Some(3), "seed {seed}: its run spread over the three, as EXPLAIN said");
+        // (`?spread=0`, and a table too small: each says where it stays, and its run spreads nothing)
+        for (path, tag, stays) in [("/sql?spread=0", "e1 off", "here: ?spread=0"), ("/sql", "e1 small", "here: t is too small (")] {
+            let (status, answer) = c.ask(0, "POST", path, format!("EXPLAIN {q}").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&answer));
+            let shown = said(&answer);
+            assert_eq!(shown.len(), 3, "seed {seed}: its where row only, after the two plans: {shown:#?}");
+            assert!(shown[2].0 == "where" && shown[2].1.starts_with(stays), "seed {seed}: {shown:#?}");
+            let (status, _) = c.ask(0, "POST", path, format!("{q} -- {tag}").into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}");
+            let run = || async {
+                let a = c.sql(0, &format!("SELECT nodes FROM pondra.history WHERE statement LIKE '%{tag}%' AND statement NOT LIKE '%pondra.history%'")).await.ok()?;
+                rows(&a).first().cloned()
+            };
+            c.until(&format!("{tag}: its history"), Duration::from_secs(30), || async { run().await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert!(run().await.is_some_and(|r| r["nodes"].is_null()), "seed {seed}: {tag} spread nothing");
+        }
+    }
+}
+
 /// EXPLAIN ANALYZE of a spread join (step 11.2): it runs spread, as the join alone does, and answers the coordinator's
 /// finish ("Plan with Metrics"), then what each member's part of each step ran, steps in order, members in order, each
 /// exchange with its rows, bytes and wait per sender. The bytes every step read, summed over its senders and members,
@@ -1706,7 +1767,12 @@ async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer, its kept buckets written to disk meanwhile");
         let while_it_ran = covered.load(Relaxed);
         // (the coordinator let its job go with the answer; the others keep theirs for a step run again until their sweep,
-        // nothing reading them now: what they still hold in memory is written whole, before a byte of anything else)
+        // nothing reading them once their steps and takes have let go: what they still hold in memory is written whole,
+        // before a byte of anything else. A step's rows may still be held a moment after its last bytes reached the
+        // coordinator, and a bucket read now keeps its rows (`Spill::put_down`), so the line gives the ask to its other
+        // caches: a look at that moment failed on CI once (12-13, #1680). A tenth of a second of the paused clock lets
+        // every task that holds them run to its end first: tokio advances it only once nothing else is ready)
+        tokio::time::sleep(Duration::from_millis(100)).await;
         for m in 1..3 {
             let (kept, hot_before) = (shuffle(m), hot[m].held());
             if kept == 0 {

@@ -49,7 +49,7 @@ pub async fn sources(app: &crate::app::App, sql: &str, scope: &crate::rights::Sc
     let temps = crate::temp::views(sql).into_iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     let views = crate::query::stored_views(&app.lake, &temps, false, scope).await?;
     let text = views.iter().fold(temps, |t, (_, s)| format!("{t} {s}"));
-    let tables = app.lake.cat.scan::<crate::store::TableMeta>("t/", "t0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|t| crate::text::mentions(&text, t)).collect();
+    let tables = crate::store::TABLES.all(&app.lake.cat).await?.into_iter().map(|(t, _)| t).filter(|t| crate::text::mentions(&text, t)).collect();
     let others = app.lake.attached.read().unwrap().iter().map(|(n, _)| n.clone()).filter(|n| crate::text::mentions(&text, n)).collect();
     Ok(Sources { tables, others })
 }
