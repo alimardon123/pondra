@@ -11897,6 +11897,112 @@ mod tests {
         .await;
     }
 
+    /// M7 (audit 12-13): `pondra.health`'s key rows are worked out for only the tables a query's `table_name` filter names.
+    /// The provider takes the filter (`Inexact`), `keys` asks for those tables' facts alone, and the rows it gives for them
+    /// are the ones the unfiltered rows give.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_works_out_the_keys_of_the_tables_it_names() {
+        use datafusion::arrow::array::{AsArray, RecordBatch};
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE ka (x BIGINT, CONSTRAINT ka_x UNIQUE (x) NOT ENFORCED)", "CREATE TABLE kb (x BIGINT, CONSTRAINT kb_x UNIQUE (x) NOT ENFORCED)"] {
+                Box::pin(crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let keys_of = |bs: &[RecordBatch]| -> Vec<(String, String)> {
+                bs.iter().flat_map(|b| {
+                    let (t, n) = (b.column_by_name("table_name").unwrap().as_string::<i32>().clone(), b.column_by_name("name").unwrap().as_string::<i32>().clone());
+                    (0..b.num_rows()).map(move |i| (t.value(i).to_string(), n.value(i).to_string())).collect::<Vec<_>>()
+                }).collect()
+            };
+            let state = crate::query::session_for(&app.lake, "", "", None, &node.scope).await.unwrap().state();
+            let wanted = std::collections::HashSet::from(["ka".to_string()]);
+            let (only, asked) = crate::health::keys(&app.lake, &state, None, &node.scope, Some(&wanted)).await.unwrap();
+            assert_eq!(asked, ["ka"], "only the named table's facts are read");
+            let (every, asked_all) = crate::health::keys(&app.lake, &state, None, &node.scope, None).await.unwrap();
+            assert_eq!(asked_all, ["ka", "kb"], "no filter: every table's");
+            let want: Vec<(String, String)> = keys_of(&[every]).into_iter().filter(|(t, _)| t == "ka").collect();
+            assert_eq!(keys_of(&[only.clone()]), want, "the rows for ka are the ones the unfiltered keys give");
+            assert_eq!(keys_of(&[only]), [("ka".to_string(), "ka_x".to_string())]);
+            // (the plan of one table's health: the filter reaches the keys' scan, which reads what it names)
+            let plan = app.query("EXPLAIN SELECT fact, name FROM pondra.health WHERE table_name = 'ka'", None, &node.scope).await.unwrap();
+            eprintln!("HEALTH PLAN {:?}", plan.iter().map(|b| b.num_rows()).sum::<usize>());
+            for b in &plan { for r in 0..b.num_rows() { for c in 0..b.num_columns() { eprintln!("PLAN {}", datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap()); } } }
+        })
+        .await;
+    }
+
+    /// L2 (audit 12-13): a sweep counts at most one key fact when it can, and the next one starts after the last it reached,
+    /// wrapping round. A fact that moves each round is not always the first one counted: the fact after it, which waits,
+    /// is counted the round after.
+    #[test]
+    fn the_key_counts_start_after_the_last_one_reached() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(key_order_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn key_order_steps() {
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::util::display::array_value_to_string;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            // (the key facts counted so far, as `table count` rows of pondra$monitors)
+            let counted = || {
+                let (lake, scope) = (lake.clone(), node.scope.clone());
+                async move {
+                    let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
+                    let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
+                    ctx.register_table("kept", crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()).unwrap();
+                    let mut out = vec![];
+                    let batches: Vec<RecordBatch> = ctx.sql("SELECT table_name, count(*) AS n FROM kept WHERE fact IS NOT NULL GROUP BY table_name ORDER BY table_name").await.unwrap().collect().await.unwrap();
+                    for b in batches {
+                        for r in 0..b.num_rows() {
+                            out.push(format!("{} {}", array_value_to_string(b.column(0), r).unwrap(), array_value_to_string(b.column(1), r).unwrap()));
+                        }
+                    }
+                    out
+                }
+            };
+            let write = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { Box::pin(crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let sweep = || Box::pin(crate::monitors::sweep_most(app.clone(), 1));
+            crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
+            for sql in ["CREATE TABLE ka (x BIGINT, CONSTRAINT ka_x UNIQUE (x) NOT ENFORCED)", "CREATE TABLE kb (x BIGINT, CONSTRAINT kb_x UNIQUE (x) NOT ENFORCED)", "CREATE TABLE kc (x BIGINT, CONSTRAINT kc_x UNIQUE (x) NOT ENFORCED)", "INSERT INTO ka VALUES (1)", "INSERT INTO kb VALUES (1)", "INSERT INTO kc VALUES (1)"] {
+                write(sql).await;
+            }
+            Box::pin(app.tier_all(0)).await.unwrap();
+            for _ in 0..3 {
+                sweep().await.unwrap();
+            }
+            assert_eq!(counted().await, ["ka 1", "kb 1", "kc 1"], "one key fact a sweep: each counted within three");
+            sweep().await.unwrap();
+            assert_eq!(counted().await, ["ka 1", "kb 1", "kc 1"], "nothing moved: nothing counted again");
+            // (ka and kc move: the last one reached was kc, so the sweep wraps round to ka; then ka moves again, and the one
+            // after it, kc, which waited, is counted next)
+            write("INSERT INTO ka VALUES (2)").await;
+            write("INSERT INTO kc VALUES (2)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            sweep().await.unwrap();
+            assert_eq!(counted().await, ["ka 2", "kb 1", "kc 1"], "ka, which moved first, counted");
+            write("INSERT INTO ka VALUES (3)").await;
+            Box::pin(app.tier_all(0)).await.unwrap();
+            sweep().await.unwrap();
+            assert_eq!(counted().await, ["ka 2", "kb 1", "kc 2"], "ka moved again, but the sweep goes on to kc, which waited");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     async fn run_log_texts(app: &crate::app::App, sql: &str) -> anyhow::Result<Vec<Option<String>>> {
         use datafusion::arrow::array::{Array, StringArray};
         let mut out = vec![];

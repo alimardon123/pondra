@@ -64,6 +64,8 @@ pub(crate) struct Kept {
     marks: Mutex<Option<Marks>>,
     holders: Mutex<Option<BTreeSet<String>>>,
     views: Mutex<Option<(u64, Objects)>>,
+    reached: Mutex<Option<(String, String)>>, // (the last key fact a sweep reached: the next one starts after it, L2)
+    warned: Mutex<HashMap<(String, String), u64>>, // (each key fact whose count failed, at the version its error was logged for)
     producer: String,
     seq: AtomicU64,
 }
@@ -71,20 +73,23 @@ pub(crate) struct Kept {
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "monitors";
     const ABOUT: &'static str = "the version of each table and key fact its monitors' sweep kept last in pondra$monitors, the tables with a key fact to count, and the producer its rows go in under";
-    fn make() -> Self { Kept { marks: Mutex::new(None), holders: Mutex::new(None), views: Mutex::new(None), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
+    fn make() -> Self { Kept { marks: Mutex::new(None), holders: Mutex::new(None), views: Mutex::new(None), reached: Mutex::new(None), warned: Mutex::new(HashMap::new()), producer: format!("{}-{}", TABLE.trim_start_matches("pondra$"), crate::runs::new_id()), seq: AtomicU64::new(0) } }
 }
 
 /// One sweep: the newest version of each table looked at (`FULL`) whose record tells one newer than the one kept last. A
 /// failure keeps nothing, and the next sweep looks at every table and reads which versions were kept from the rows again.
-async fn sweep(app: crate::app::App) -> Result<()> {
-    let done = Box::pin(sweep_tables(&app)).await;
+async fn sweep(app: crate::app::App) -> Result<()> { sweep_most(app, usize::MAX).await }
+
+/// `sweep`, counting at most `most` key facts (the tests': one a sweep, to see the next one start after it).
+pub(crate) async fn sweep_most(app: crate::app::App, most: usize) -> Result<()> {
+    let done = Box::pin(sweep_tables(&app, most)).await;
     if done.is_err() {
         app.lake.cat.missed(KIND.name); // (what the failed sweep took isn't looked at again: the next one looks at every table)
     }
     done
 }
 
-async fn sweep_tables(app: &crate::app::App) -> Result<()> {
+async fn sweep_tables(app: &crate::app::App, most: usize) -> Result<()> {
     let lake = &app.lake;
     let kept = lake.state::<Kept>()?;
     let taken = kept.marks.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -120,7 +125,7 @@ async fn sweep_tables(app: &crate::app::App) -> Result<()> {
         rows.extend(of);
         marks.insert(name.clone(), version);
     }
-    let keys = Box::pin(count_keys(lake, &kept, &holders, &mut counted)).await?;
+    let keys = Box::pin(count_keys(lake, &kept, &holders, &mut counted, most)).await?;
     let mut batches = vec![];
     if !rows.is_empty() {
         batches.push(kept_batch(&rows, None)?);
@@ -160,8 +165,11 @@ struct Counted {
 }
 
 /// The key facts of `holders` (tables) and of the stored views whose version moved since they were counted (`counted`,
-/// which it moves on), each counted as the node reads it, while `KEY_BUDGET` lasts.
-async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>) -> Result<Vec<Counted>> {
+/// which it moves on), each counted as the node reads it, while `KEY_BUDGET` lasts and at most `most` of them. They are
+/// taken in one order from the one after the last key fact the previous sweep reached (`Kept::reached`), wrapping round,
+/// so a fact that comes late in the order is counted too (L2). A count that fails is logged once per version, and counted
+/// again at the next one.
+async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>, most: usize) -> Result<Vec<Counted>> {
     let mut objects: Objects = vec![];
     for name in holders {
         objects.extend(crate::facts::key_facts_in(lake, name).await?.map(|facts| (name.clone(), facts, None)));
@@ -182,29 +190,49 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
     };
     objects.extend(views.iter().cloned());
     *kept.views.lock().unwrap_or_else(|e| e.into_inner()) = Some((rest, views));
-    let (deadline, mut out) = (crate::clock::Instant::now() + KEY_BUDGET, vec![]);
+    // (each fact not counted at its version yet, in one order, from the one after the last one reached)
+    let mut work: Vec<(String, Constraint, u64)> = vec![];
     for (object, facts, read) in objects {
         let own = Box::pin(version_of(lake, &object, read.as_deref())).await?;
-        for c in facts.iter().filter(|c| countable(c)) {
+        for c in facts.into_iter().filter(countable) {
             let version = match &c.references {
                 Some((parent, _)) => own.max(Box::pin(version_of(lake, parent, None)).await?),
                 None => own,
             };
-            let key = (object.clone(), c.name.clone());
-            if counted.get(&key).is_some_and(|&k| version <= k) {
+            if counted.get(&(object.clone(), c.name.clone())).is_some_and(|&k| version <= k) {
                 continue; // (counted at this version already)
             }
-            if deadline.duration_since(crate::clock::Instant::now()) < KEY_CAP { // (saturating: zero once past it, here and in the page's clock)
-                return Ok(out); // (the rest wait for the next sweep)
-            }
-            let rows = match tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, c, lake.visible()))).await {
-                Ok(Ok(Some(n))) => Some(n),
-                Ok(Ok(None) | Err(_)) => continue, // (a fact with no columns, or one that can't be read now, its parent gone: nothing said)
-                Err(_) => None,
-            };
-            counted.insert(key, version);
-            out.push(Counted { object: object.clone(), fact: c.name.clone(), version, at: crate::clock::wall_us() as i64, rows });
+            work.push((object.clone(), c, version));
         }
+    }
+    work.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
+    let after = kept.reached.lock().unwrap_or_else(|e| e.into_inner()).clone(); // (read, and let go, before any await)
+    let start = after.map_or(0, |(o, f)| work.partition_point(|w| (w.0.as_str(), w.1.name.as_str()) <= (o.as_str(), f.as_str())));
+    work.rotate_left(start);
+    let (deadline, mut out, mut reached) = (crate::clock::Instant::now() + KEY_BUDGET, vec![], None);
+    for (object, c, version) in work {
+        if out.len() >= most || deadline.duration_since(crate::clock::Instant::now()) < KEY_CAP { // (saturating: zero once past it, here and in the page's clock)
+            break; // (the rest wait for the next sweep, from the one reached last)
+        }
+        let key = (object.clone(), c.name.clone());
+        reached = Some(key.clone());
+        let rows = match tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, &c, lake.visible()))).await {
+            Ok(Ok(Some(n))) => Some(n),
+            Ok(Ok(None)) => continue, // (a fact with no columns: nothing said)
+            Ok(Err(e)) => {
+                // (no note column in the monitors' rows to keep it in: logged, and counted again once the version moves or the next sweep, as it is new)
+                if kept.warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), version) != Some(version) {
+                    eprintln!("key fact {} of {object}: its count failed: {e:#}", c.name);
+                }
+                continue;
+            }
+            Err(_) => None,
+        };
+        counted.insert(key, version);
+        out.push(Counted { object: object.clone(), fact: c.name.clone(), version, at: crate::clock::wall_us() as i64, rows });
+    }
+    if let Some(key) = reached {
+        *kept.reached.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     }
     Ok(out)
 }
