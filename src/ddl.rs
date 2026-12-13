@@ -704,6 +704,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 ensure!(if_not_exists, "schema {name} already exists");
                 return Ok(j!({"schema": name, "unchanged": true}));
             }
+            own_default(lake, &defaults).await?;
             lake.cat.commit(vec![(schema_key(&name), json(&Schema { created_ms: crate::log::now_ms(), defaults, ..Default::default() }))], &[]).await?;
             Ok(j!({"schema": name}))
         }
@@ -1801,7 +1802,7 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         let i: crate::index::Index = serde_json::from_slice(value).ok()?;
         r.table(&i.table, "indexes");
     } else if entry.starts_with("sh/") {
-        let s: SharedTables = serde_json::from_slice(value).ok()?;
+        let s: crate::shares::Share = serde_json::from_slice(value).ok()?;
         for t in &s.tables {
             r.table(&t.table, "shares");
         }
@@ -1809,19 +1810,6 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         return None;
     }
     Some(r)
-}
-
-/// A share's record as `read_by` needs it: the tables it hands out (`shares::Share`'s, read here without naming `shares`, since
-/// the layers floors allow `ddl` no more uses of it than main has).
-#[derive(Deserialize)]
-struct SharedTables {
-    #[serde(default)]
-    tables: Vec<SharedTable>,
-}
-
-#[derive(Deserialize)]
-struct SharedTable {
-    table: String, // as the catalog names it
 }
 
 /// A table's constraints as `read_by` needs them: its links name the parents it reads.
@@ -3243,6 +3231,14 @@ pub(crate) const DEFAULT_KEY: &str = "binding";
 /// a map of the two keys' values (not to be confused with `DEFAULT_KEY`): read by `set::table_format`.
 pub(crate) const FORMAT_DEFAULTS_KEY: &str = "defaults";
 
+/// A default_table_format other than Pondra's, stored (I11b): the lake is raised first (`format::OWN_TABLES`).
+async fn own_default(lake: &Lake, set: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    match set.get("default_table_format").map(String::as_str) {
+        None | Some("pondra" | "default") => Ok(()),
+        Some(_) => crate::format::require(lake, crate::format::OWN_TABLES, "a default_table_format other than pondra").await,
+    }
+}
+
 /// `ALTER SCHEMA s SET (…)` and `RESET (…)` of a schema's default format (`set.rs`): run by the leader under the lake lock, as
 /// `about::schema` changes a schema's meaning. public has no record of its own, so its defaults are the database's.
 async fn schema_defaults(lake: &Lake, name: &str, set: std::collections::BTreeMap<String, String>, reset: Vec<String>) -> Result<Value> {
@@ -3253,6 +3249,7 @@ async fn schema_defaults(lake: &Lake, name: &str, set: std::collections::BTreeMa
     let Some(mut s) = lake.cat.get::<Schema>(&key).await? else {
         return Err(crate::codes::coded("3F000", no_schema(name)));
     };
+    own_default(lake, &set).await?;
     s.defaults.extend(set);
     for k in &reset {
         s.defaults.remove(k);
@@ -3267,6 +3264,7 @@ async fn database_defaults(lake: &Lake, database: &str, set: std::collections::B
     let here = lake_name(lake);
     ensure!(database == here, "this is the database {here}: ALTER DATABASE {database} SET (…) is run on {database}");
     let mut defaults = lake.cat.get::<std::collections::BTreeMap<String, String>>(FORMAT_DEFAULTS_KEY).await?.unwrap_or_default();
+    own_default(lake, &set).await?;
     defaults.extend(set);
     for k in &reset {
         defaults.remove(k);

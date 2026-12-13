@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 static CREATE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^\s*CREATE\s+(OR\s+REPLACE\s+)?((GLOBAL|LOCAL)\s+)?((TEMP|TEMPORARY|UNLOGGED|TRANSIENT)\s+)?TABLE\b").expect("a regex"));
-static WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(PARTITION|PARTITIONED|CLUSTER|SEQUENCE|TTL|MERGE)\b").expect("a regex"));
+static WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(PARTITION|PARTITIONED|CLUSTER|SEQUENCE|TTL|MERGE|USING)\b").expect("a regex"));
 static ALTER: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?is)^\s*ALTER\s+TABLE\s+(IF\s+EXISTS\s+)?([\w."-]+)\s+(?:(?:MODIFY|SET)\s+)?(TTL|SEQUENCE\s+BY)\s+(.+?)\s*;?\s*$"#).expect("a regex")
 });
@@ -80,7 +80,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
         head = close;
     }
     // After them, up to the query (`AS …`) or the end: each clause runs to the next one.
-    const STARTS: [(&str, Option<&str>); 6] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("WITH", None)];
+    const STARTS: [(&str, Option<&str>); 7] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("USING", None), ("WITH", None)];
     let starts = |k: usize| STARTS.iter().find(|(a, b)| is(k, a) && b.is_none_or(|b| is(k + 1, b)) && (*a != "WITH" || matches!(solid.get(k + 1).map(|t| &t.token), Some(Token::LParen)))).map(|(a, _)| *a);
     let (mut depth, mut found): (i32, Vec<(&str, usize)>) = (0, vec![]);
     let mut end = solid.len();
@@ -125,6 +125,13 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
             "CLUSTER" => add("cluster_by", exprs(body(2))?.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))?,
             "SEQUENCE" => add("order_by", column(&expr(body(2))?, "SEQUENCE BY")?)?,
             "TTL" => add("ttl", ttl(&expr(body(1))?)?)?,
+            "USING" => {
+                // (the format the table is kept in, I9c: `USING iceberg`, Spark's words; kept.rs refused the formats not made here)
+                let f = body(1).trim();
+                let (first, rest) = f.split_once(char::is_whitespace).map_or((f, ""), |(a, b)| (a, b.trim()));
+                ensure!(!first.is_empty() && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && rest.is_empty(), "CREATE TABLE … USING {first}: {rest} isn't taken here (a table's format is one word; its files stay in the lake)");
+                add("table_format", first.to_ascii_lowercase())?;
+            }
             _ => kept_with.extend(entries(&solid, *k + 1, &text)),
         }
         cut.push((solid[*k].start, if stop > *k { solid[stop - 1].end } else { solid[*k].start }));
@@ -303,5 +310,14 @@ mod tests {
         assert!(clauses("CREATE TABLE t (a INT, ts TIMESTAMP) PARTITION BY a WITH (partition_by = 'a')").is_err());
         assert!(clauses("CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP) TTL ts").is_err());
         assert!(clauses("CREATE TABLE t (id INT PRIMARY KEY, ts TIMESTAMP) TTL ts + INTERVAL '1 month'").is_err());
+    }
+
+    #[test]
+    fn using_is_the_table_format_option() {
+        assert_eq!(with("CREATE TABLE t (a INT) USING iceberg"), "CREATE TABLE t (a INT) WITH (table_format = 'iceberg')");
+        assert_eq!(with("CREATE TABLE t USING Iceberg PARTITION BY a AS SELECT 1 AS a"), "CREATE TABLE t WITH (table_format = 'iceberg', partition_by = 'a') AS SELECT 1 AS a");
+        // (a join's USING is no table format: it comes after AS)
+        assert_eq!(with("CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)"), "CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)");
+        assert!(clauses("CREATE TABLE t (a INT) USING iceberg COMMENT 'x'").is_err());
     }
 }
