@@ -1175,12 +1175,20 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     }.await;
     // (its way: from a walk of its plan and what it reads of its source, kept from each change, by key or run whole, and
     // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
-    let seen = crate::rules_of_change::Source {
+    let mut seen = crate::rules_of_change::Source {
         name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
         joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
         ticks: moves.words(lag_secs).is_some(),
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
+    // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until
+    // then it runs whole at each tick, as it did before #1651, and CREATE says so; 12-13 audit L11)
+    let waits = seen.ticks && crate::rerun::over_joins(&plan) && crate::rules_of_change::fits_by_key(&plan, &seen)
+        && !crate::format::reached(lake, crate::format::JOINED_KEYS).await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    seen.ticks &= !waits;
+    if let Some(words) = moves.words(lag_secs).filter(|_| waits) {
+        crate::routines::heard(crate::answer::Notice::notice(format!("{name} reads more than one table: it is worked out by key at each tick ({words}) once every node runs a release that knows the lake's format {}; until then its whole query runs again at each tick. Make it again then to work it out by key", crate::format::JOINED_KEYS)));
+    }
     let way = crate::rules_of_change::way(&plan, &seen);
     let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
     // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
@@ -1217,7 +1225,9 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
             false => {
                 // (12-11 audit L4: no key to work out by, so each tick reruns the whole query and compares its rows: said at
                 // CREATE, not only in EXPLAIN and pondra.flows)
-                crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                if !waits {
+                    crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                }
                 (Rule::Whole, format!("{words}: the whole query is run again at each tick"))
             }
         };

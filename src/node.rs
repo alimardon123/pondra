@@ -7885,11 +7885,11 @@ mod tests {
         .await
     }
 
-    /// J8 piece 2 (P7): a GROUP BY over joins kept by key (one that moves at ticks) waits for every node to know its format
-    /// (`format::JOINED_KEYS`): a node from before runs its ticks as windows over a join, and refuses each. One that moves
-    /// with every commit is made whole and doesn't wait.
+    /// J8 piece 2 (P7), 12-13 audit L11: a GROUP BY over joins kept by key (one that moves at ticks) needs every node to know its
+    /// format (`format::JOINED_KEYS`): a node from before runs its ticks as windows over a join, and refuses each. Until then it
+    /// runs whole at each tick, and CREATE says so. One that moves with every commit is made whole and doesn't wait.
     #[tokio::test]
-    async fn a_group_by_over_joins_kept_by_key_waits_for_every_node_to_know_its_format() {
+    async fn a_group_by_over_joins_at_ticks_runs_whole_until_every_node_knows_its_format() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
@@ -7898,15 +7898,19 @@ mod tests {
             }
             const AT_TICKS: &str = "CREATE MATERIALIZED VIEW jm SCHEDULE '1 day' AS SELECT c.seg, median(o.amt) AS m FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg";
             crate::format::as_if_a_node_knew(&lake, crate::format::JOINED_KEYS - 1);
-            let e = run_sql(&app, &node, AT_TICKS).await.unwrap_err();
-            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
-            assert!(format!("{e:#}").contains(&format!("format {}", crate::format::JOINED_KEYS)), "{e:#}");
+            let (ran, heard) = crate::routines::with_notices(run_sql(&app, &node, AT_TICKS)).await;
+            ran.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().any(|n| n.text.contains(&format!("format {}", crate::format::JOINED_KEYS))), "{heard:?}");
+            assert!(heard.iter().all(|n| !n.text.contains("has no key to work out by")), "{heard:?}");
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("jm")).await.unwrap().unwrap();
+            assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some()), "jm runs whole");
             run_sql(&app, &node, "CREATE MATERIALIZED VIEW jw AS SELECT c.seg, median(o.amt) AS m FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg").await
                 .unwrap_or_else(|e| panic!("with every commit: {e:#}"));
             let v: crate::views::View = lake.cat.get(&crate::views::view_key("jw")).await.unwrap().unwrap();
             assert!(v.rerun.as_ref().is_some_and(|r| r.full.is_some()), "jw runs whole");
             assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::JOINED_KEYS, "and the lake stays where that node reads it");
             crate::format::as_if_a_node_knew(&lake, crate::format::JOINED_KEYS);
+            run_sql(&app, &node, "DROP MATERIALIZED VIEW jm").await.unwrap_or_else(|e| panic!("{e:#}"));
             run_sql(&app, &node, AT_TICKS).await.unwrap_or_else(|e| panic!("{e:#}"));
             by_key_over_joins(&lake, "jm").await;
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::JOINED_KEYS, "every node knows it: kept by key");
@@ -12360,6 +12364,58 @@ mod tests {
             crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
+    }
+
+    /// 12-13 audit L13 (item 2): a REPEATABLE READ transaction reads an own table as it is now, not as of its snapshot, and says
+    /// so; a READ COMMITTED one says nothing about it.
+    #[tokio::test]
+    async fn a_repeatable_read_transaction_says_it_reads_an_own_table_as_it_is_now() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let (ran, heard) = crate::routines::with_notices(run_sql(&app, &node, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM ice; COMMIT")).await;
+            ran.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().any(|n| n.text.contains("ice's versions are kept by iceberg") && n.text.contains("as it is now")), "{heard:?}");
+            let (ran, heard) = crate::routines::with_notices(run_sql(&app, &node, "BEGIN; SELECT count(*) FROM ice; COMMIT")).await;
+            ran.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().all(|n| !n.text.contains("kept by iceberg")), "{heard:?}");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// 12-13 audit L11: a branch starts at its base's format, as its entries are written for it. A node from before that format
+    /// refuses the make, until every node knows it.
+    #[tokio::test]
+    async fn a_branch_starts_at_its_bases_format_or_waits_for_every_node_to_know_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            crate::format::require(&app.lake, crate::format::JOINED_KEYS, "a test's base").await.unwrap();
+            let at = crate::format::of(&app.lake.cat).await.unwrap().format;
+            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
+            let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
+            assert!(crate::format::of(&branch.cat).await.unwrap().format >= at);
+            let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
+            let branch2 = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+            crate::format::as_if_a_node_knew(&branch2, at - 1);
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let err = crate::branch::make(&branch2, made, &crate::rights::Scope::everything()).await.unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("format {at}")), "{err:#}");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     }
 
     /// A moved metadata pointer is read at once, and each metadata file is read once and remembered by its path (a table's
