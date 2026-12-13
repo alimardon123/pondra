@@ -2469,9 +2469,10 @@ pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Op
 enum Split { Whole, Done(Option<Changed>) }
 
 /// A big run's touched keys split by key range over the members that work runs (`Ranges` over the alike members but the
-/// leader, those of them that offer what its functions need (`spmd::offering`), dealt once for the whole run, so a member that joins or leaves meanwhile can't split one key two ways): each
-/// other member's keys handed to it (`views::fanned`), this member's own and every part not worked out there worked out
-/// here in one go, and the parts unioned into the one `Changed` the leader commits. `Split::Whole` when the run doesn't split:
+/// leader that offer what its functions need, `spmd::offering`, dealt once for the whole run, so a member that joins or
+/// leaves meanwhile can't split one key two ways): each other member's keys handed to it (`views::fanned`), this member's
+/// own and every part not worked out there worked out here in one go, and the parts unioned into the one `Changed` the
+/// leader commits. `Split::Whole` when the run doesn't split:
 /// fewer keys than the line (`split_line`), or fewer than two members to split over.
 async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], why: &str) -> Result<Split> {
     let n: usize = keys.iter().map(|b| b.num_rows()).sum();

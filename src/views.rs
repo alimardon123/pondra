@@ -2068,11 +2068,10 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
     });
 }
 
-/// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`), of those that offer what its
-/// functions need (`spmd::offering`: none, and it runs here, where a function this member lacks is refused by name), that
-/// takes it, else None
-/// and the caller runs it here once a slot of its own is free (the leader also takes every write and commit, so its
-/// members go first). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
+/// Where the leader's run `a` of a view whose text is `sql` goes: the next live member of its release that offers what its
+/// functions need (`spmd::offering`) in turn (`Kept::next`) that takes it, else None and the caller runs it here once a slot
+/// of its own is free (the leader also takes every write and commit, so its members go first; with no member offering what
+/// a function needs, its run here refuses it by name). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
 /// passed by, and so is one past `bound` (`Kept::bound`) that no longer beats (it left the live members); one that
 /// still beats is waited for, up to `WAITS` bounds, since a run started over elsewhere does its work again (L7's
 /// Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was started over on another, and ended last). Any
