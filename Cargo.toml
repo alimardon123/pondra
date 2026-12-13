@@ -48,7 +48,8 @@ vortex = ["lake", "pondra-catalog/vortex"]
 
 [workspace]
 members = ["base", "platform", "catalog", "capi", "launcher"] # (pondra-base, the base floor: `base/`; pondra-platform, the platform floor: `platform/`, the native machine's implementations of base's traits; pondra-catalog, the catalog floor: `catalog/`, the store, the log and the key-value catalog; pondra_lib, the C ABI, and the launcher that loads it: `cargo build --workspace` builds them with the program, into one folder; a plain build at the root builds the program alone)
-# (a plain `cargo test --lib` or `cargo build` at the root covers the base crate too: CI runs those, and the base floor's tests are part of them)
+# (a plain `cargo test --lib` or `cargo build` at the root covers the floors' crates too; CI's unit tests run a crate below the root
+# only when a change reaches it: tools/crates.py)
 default-members = [".", "base", "platform", "catalog"]
 exclude = ["web"] # (the page form's module: a workspace of its own for wasm32, built by tools/web_build.sh)
 
