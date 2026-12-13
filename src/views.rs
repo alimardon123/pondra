@@ -3242,7 +3242,7 @@ impl Streamed {
         // (a row view of the tables it joins carries its source rows' ids, as `written` writes them: M18c)
         let spread_files = match by_source(&v, &meta) {
             true => None,
-            false => spread(app, &name, &v, upto, &node).await,
+            false => spread(app, &name, &v, upto, &node).await?,
         };
         let (files, failed, rejected) = match spread_files {
             Some(files) => (files, vec![], vec![]), // (no expectations: `spread` takes only a view without them)
@@ -3338,25 +3338,31 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
 /// `upto`), where that writes what `written` would here: a view without row ids or expectations, whose query reads its
 /// source as of `upto` (`spread_text`). None: it is written here (one node, a plan that doesn't split or wouldn't pay,
 /// a text that can't be rewritten, or a spread that failed, which is logged: what it wrote is no commit's, the sweep's).
-async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Option<Vec<crate::store::DataFile>> {
+async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Result<Option<Vec<crate::store::DataFile>>> {
     if v.ids || !v.expect.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let text = crate::sys::planned(&spread_text(&v.sql, &v.source, upto)?).ok()?.into_owned(); // (it names `_version`: read with the system columns)
-    let over = crate::spmd::Over::of(&*app.members);
+    let Some(sql) = spread_text(&v.sql, &v.source, upto) else { return Ok(None) };
+    let text = match crate::sys::planned(&sql) {
+        Ok(text) => text.into_owned(), // (it names `_version`: read with the system columns)
+        Err(_) => return Ok(None),
+    };
+    // (refused by name, before any work, where a function it calls needs a fact this member lacks: the view's run fails, as its
+    // statement would)
+    let over = crate::spmd::Over::of(&*app.members, &app.lake, &text, None).await?;
     // (not `write::settled`'s: a view's table has no links, so no self-reference to check over the nodes' rows)
     let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, None, Some(upto), node);
     // (spread where it pays, as an INSERT … SELECT is; a test's however small: `harness.py fills`' `fill_spread`)
     let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
     let out = if forced { crate::spmd::SPREAD.scope(true, insert).await } else { insert.await };
-    match out {
+    Ok(match out {
         Ok(Some(w)) => Some(w.files), // (a view's table has no checks of its own: its expectations are the view's, and `spread` takes none)
         Ok(None) => None,
         Err(e) => {
             eprintln!("filling {name} across the nodes failed, filling it from here: {e:#}");
             None
         }
-    }
+    })
 }
 
 /// A view's query (`sql`) as a text every node runs (`spread`): each reference to its source read as

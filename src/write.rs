@@ -3218,7 +3218,8 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     }
     // (COPY … TO reads the lake and writes no lake: a reader may export, as Postgres's read-only transactions allow it)
     if let Stmt::CopyTo(query, to, options) = &stmt {
-        return Box::pin(crate::copy::copy_to(&app.lake, query, to, options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope)).await; // (files outside the lake: from here, or every node its share)
+        let over = Box::pin(crate::spmd::Over::of(&*app.members, &app.lake, query, None)).await?;
+        return Box::pin(crate::copy::copy_to(&app.lake, query, to, options, &over, app.members.me(), &by.scope)).await; // (files outside the lake: from here, or every node its share)
     }
     let named = job.is_some(); // (a job a client sent: its retry may be a duplicate already committed)
     let (lake, job) = (&app.lake, job.unwrap_or_else(crate::log::auto_job));
@@ -3234,7 +3235,8 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         return crate::files::undrop(&app.lake, path, &by.name).await; // (the lake's files: a writer's, and a `.py` an admin's, `rights::asks`)
     }
     if let Some((query, to, options)) = crate::ext::view_write(&app.lake, &stmt, &by.scope).await? {
-        let out = Box::pin(crate::copy::copy_to(&app.lake, &query, &to, &options, &crate::spmd::Over::of(&*app.members), app.members.me(), &by.scope)).await?; // (a view of a folder: a new file in it)
+        let over = Box::pin(crate::spmd::Over::of(&*app.members, &app.lake, &query, None)).await?;
+        let out = Box::pin(crate::copy::copy_to(&app.lake, &query, &to, &options, &over, app.members.me(), &by.scope)).await?; // (a view of a folder: a new file in it)
         return Ok(j!({"rows": out["copied"]}));
     }
     // A joined page's query INSERT is staged (`stage_insert`): its rows are written here as the page's own files, and its node writes
@@ -3631,7 +3633,8 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
     if recorded(&app.lake, job).await? {
         return Ok(Some(None));
     }
-    match crate::spmd::insert(&app.lake, &crate::spmd::Over::of(&*app.members), app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
+    let over = crate::spmd::Over::of(&*app.members, &app.lake, &query, None).await?;
+    match crate::spmd::insert(&app.lake, &over, app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
         Ok(Some(mut written)) => {
             settled(&app.lake, table, &mut written).await?;
             let Written { columns, files, checked } = written;

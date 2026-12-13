@@ -126,6 +126,7 @@ async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     if let (true, Some(node)) = (members.is_leader(), crate::cluster::of(&app)) {
         s["releases"] = j!(node.releases()); // (each live node's: a rolling upgrade's progress)
     }
+    s["offers"] = crate::format::offers_json(&members.offers()); // (each live node's facts that its members may lack: `needs`)
     s["row_locks"] = j!(crate::locks::count(&app.lake)); // (ADR-067 §3: the row locks this lake's leader holds now)
     if let Some(seq) = &app.seq {
         s["untiered_rows"] = j!(app.lake.backlog.load(std::sync::atomic::Ordering::Relaxed));
@@ -139,7 +140,7 @@ async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     if who.is_none_or(|w| w.0.role == crate::auth::Role::None) {
         // (the cluster's names and addresses are a signed-in caller's; the rest is a probe's)
         if let Some(o) = s.as_object_mut() {
-            for k in ["lake", "leader", "nodes", "releases"] {
+            for k in ["lake", "leader", "nodes", "releases", "offers"] {
                 o.remove(k);
             }
         }
@@ -165,7 +166,7 @@ struct BeatParams {
     from: String,
 }
 
-async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum::http::HeaderMap) -> Result<([(&'static str, String); 1], Json<(u64, Vec<String>)>), Response> {
+async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum::http::HeaderMap) -> Result<([(&'static str, String); 2], Json<(u64, Vec<String>)>), Response> {
     // Test hook: followers listed in the file $PONDRA_DROP_BEATS get no answer (a broken link to the leader).
     let dropped = crate::env::get("PONDRA_DROP_BEATS").map(|f| std::fs::read_to_string(f).unwrap_or_default()).unwrap_or_default();
     if dropped.lines().any(|a| a == p.from) {
@@ -174,9 +175,10 @@ async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum
     let cut_off = || (StatusCode::SERVICE_UNAVAILABLE, [(crate::cluster::CUT_OFF_HEADER, "1")]).into_response(); // (its followers take over at once)
     let Some(node) = crate::cluster::of(&app) else { return Err(StatusCode::NOT_FOUND.into_response()) };
     let _ = crate::readings::heard(&app.lake, &p.from, &headers); // (the oldest of its running statements: their files stay)
-    let answer = node.beat(p.from, crate::format::said(&headers)).ok_or_else(cut_off)?;
-    // (each live member's release beside them, in a header: a follower spreads its queries over the ones that say its own)
-    Ok(([(crate::format::RELEASES_HEADER, serde_json::to_string(&node.releases()).unwrap_or_default())], Json(answer)))
+    let answer = node.beat(p.from, crate::format::said(&headers), crate::format::offers_said(&headers)).ok_or_else(cut_off)?;
+    // (each live member's release beside them, in a header: a follower spreads its queries over the ones that say its own; and
+    // each one's offers, which a follower's placement reads)
+    Ok(([(crate::format::RELEASES_HEADER, serde_json::to_string(&node.releases()).unwrap_or_default()), (crate::format::OFFERS_OF_HEADER, serde_json::to_string(&crate::format::offers_json(&node.offers())).unwrap_or_default())], Json(answer)))
 }
 
 /// What a read-only node, which doesn't beat, says of its running statements (`readings::heard`).
