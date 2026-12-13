@@ -13756,9 +13756,18 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT a FROM ice ORDER BY a").await.unwrap(), "1\n2\n3");
             let e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
             assert!(!e.garbage.is_empty() && e.past_from.is_some());
-            sleep3().await;
-            crate::tier::expire(&app.lake, 0).await.unwrap();
-            let e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+            // (a statement that answered still holds the files let go since it began until its session's last task drops it,
+            // `readings`: under load a moment after its answer, so expiry is asked again until it lets go)
+            let mut e = e;
+            for _ in 0..50 {
+                sleep3().await;
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+                e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
+                if e.garbage.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             assert!(e.garbage.is_empty(), "{:?}", e.garbage);
             let parquets = under(&app, &folder).await.iter().filter(|p| p.ends_with(".parquet")).count();
             assert_eq!(parquets, 3, "every row's file is live: the one snapshot's list names the three manifests");
