@@ -10708,6 +10708,18 @@ mod tests {
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| e.context(sql.to_string()))
     }
 
+    /// `in_session`'s statement, through the same `statement::run_rows`, answered as `run_sql` answers (one line per row, the
+    /// columns joined by spaces).
+    async fn in_session_rows(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<String> {
+        if let Some(at) = crate::temp::sessions(&app.lake) {
+            at.with(session, false, |_| Ok(()))?;
+        }
+        let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+        let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+        let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows).join("\n")) };
+        crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map_err(|e| e.context(sql.to_string()))
+    }
+
     /// The run of each row left out (`pondra$rejects`' `run`), in the order `findings` reads them.
     async fn left_out_runs(app: &crate::app::App) -> Vec<String> {
         let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
@@ -13095,7 +13107,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
             run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x')").await.unwrap();
-            for sql in ["UPDATE ice SET b = 'y'", "DELETE FROM ice WHERE a = 1", "BEGIN; INSERT INTO ice VALUES (2, 'y'); COMMIT", "BEGIN; TRUNCATE ice; COMMIT", "INSERT INTO ice VALUES (2, 'y') RETURNING a"] {
+            for sql in ["UPDATE ice SET b = 'y'", "DELETE FROM ice WHERE a = 1", "BEGIN; TRUNCATE ice; COMMIT", "INSERT INTO ice VALUES (2, 'y') RETURNING a"] {
                 let e = run_sql(&app, &node, sql).await.expect_err(sql);
                 assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
                 assert!(format!("{e:#}").contains("kept by iceberg"), "{sql}: {e:#}");
@@ -13844,6 +13856,247 @@ mod tests {
             crate::tier::own_upkeeps(&app.lake, &app.lock, 0).await;
             assert!(under(&app, &folder).await.contains(&format!("{folder}/data/pondra-lost3.parquet")), "a folder looked at today is not again");
             app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    // (I9t: INSERT into an own Iceberg table inside BEGIN … COMMIT)
+    /// `in_session` in the session `t`, panicking with the statement.
+    async fn own_s(app: &crate::app::App, sql: &str) {
+        Box::pin(in_session(app, "t", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    }
+
+    /// `in_session_rows` in the session `t`, panicking with the statement.
+    async fn own_rows(app: &crate::app::App, sql: &str) -> String {
+        Box::pin(in_session_rows(app, "t", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    }
+
+    /// A statement outside any transaction, as the node runs it.
+    async fn own_out(app: &crate::app::App, sql: &str) -> String {
+        run_sql(app, &crate::auth::Principal::node(), sql).await.unwrap()
+    }
+
+    /// An INSERT into an own Iceberg table in a transaction is read by it, and its pointer moves once, at COMMIT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_inserts_in_a_transaction_are_read_by_it_and_land_at_its_commit_in_one_move() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            own_out(&app, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await;
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let dir = p0.rsplit_once('/').unwrap().0.to_string();
+            own_s(&app, "BEGIN").await;
+            own_s(&app, "INSERT INTO ice VALUES (1, 'x')").await;
+            own_s(&app, "INSERT INTO ice (b, a) VALUES ('y', 2)").await;
+            assert_eq!(own_rows(&app, "SELECT a, b FROM ice ORDER BY a").await, "1 x\n2 y");
+            own_s(&app, "INSERT INTO ice SELECT a + 10, b FROM ice").await;
+            assert_eq!(own_rows(&app, "SELECT count(*) FROM ice").await, "4");
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice").await, "0");
+            assert_eq!(own_metadata(&app, "ice").await.0, p0, "no statement of the transaction moved the pointer");
+            own_s(&app, "COMMIT").await;
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice").await, "4");
+            assert_eq!(own_out(&app, "SELECT b FROM ice WHERE a = 12").await, "y");
+            let (p3, m3) = own_metadata(&app, "ice").await;
+            assert!(p3.starts_with(&format!("{dir}/00003-")), "{p3}");
+            let snaps = m3["snapshots"].as_array().unwrap();
+            assert_eq!(snaps.len(), 3, "{m3}");
+            for w in snaps.windows(2) {
+                assert_eq!(w[1]["parent-snapshot-id"], w[0]["snapshot-id"], "{m3}");
+            }
+            assert_eq!(m3["current-snapshot-id"], snaps[2]["snapshot-id"], "{m3}");
+            let log = m3["metadata-log"].as_array().unwrap();
+            assert_eq!(log.len(), 3, "{m3}");
+            assert_eq!(log[0]["metadata-file"].as_str(), Some(app.lake.full(&p0).as_str()));
+            assert!(log[1]["metadata-file"].as_str().unwrap().contains("/00001-"), "{m3}");
+            assert!(log[2]["metadata-file"].as_str().unwrap().contains("/00002-"), "{m3}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A rolled-back INSERT leaves the pointer where it was, and a savepoint keeps what came before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_inserts_rolled_back_leave_its_pointer_and_a_savepoint_keeps_what_came_before() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let dir = p0.rsplit_once('/').unwrap().0.to_string();
+            let before = under(&app, &dir).await.len();
+            own_s(&app, "BEGIN").await;
+            own_s(&app, "INSERT INTO ice VALUES (1)").await;
+            assert_eq!(own_rows(&app, "SELECT count(*) FROM ice").await, "1");
+            own_s(&app, "ROLLBACK").await;
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice").await, "0");
+            assert_eq!(own_metadata(&app, "ice").await.0, p0);
+            assert!(under(&app, &dir).await.len() > before, "its staged files stay, named by no chain: the orphan pass's");
+            own_s(&app, "BEGIN").await;
+            own_s(&app, "INSERT INTO ice VALUES (1)").await;
+            own_s(&app, "SAVEPOINT s1").await;
+            own_s(&app, "INSERT INTO ice VALUES (2)").await;
+            assert_eq!(own_rows(&app, "SELECT count(*) FROM ice").await, "2");
+            own_s(&app, "ROLLBACK TO SAVEPOINT s1").await;
+            assert_eq!(own_rows(&app, "SELECT count(*) FROM ice").await, "1");
+            own_s(&app, "INSERT INTO ice VALUES (3)").await;
+            own_s(&app, "COMMIT").await;
+            assert_eq!(own_out(&app, "SELECT a FROM ice ORDER BY a").await, "1\n3");
+            let (_, m) = own_metadata(&app, "ice").await;
+            assert_eq!(m["snapshots"].as_array().unwrap().len(), 2, "{m}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A transaction's writes to an own Iceberg table and to a Pondra table land together at its COMMIT, and read each other before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transaction_writing_own_iceberg_tables_and_a_pondra_table_commits_them_together() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
+            own_out(&app, "CREATE TABLE ice2 (a INT) USING iceberg").await;
+            own_out(&app, "CREATE TABLE p (a INT)").await;
+            own_s(&app, "BEGIN").await;
+            own_s(&app, "INSERT INTO p VALUES (1), (2)").await;
+            own_s(&app, "INSERT INTO ice SELECT a FROM p").await;
+            own_s(&app, "INSERT INTO ice2 VALUES (7)").await;
+            assert_eq!(own_rows(&app, "SELECT count(*) FROM ice").await, "2", "it read the transaction's rows of p");
+            for t in ["p", "ice", "ice2"] {
+                assert_eq!(own_out(&app, &format!("SELECT count(*) FROM {t}")).await, "0", "{t} before COMMIT");
+            }
+            own_s(&app, "COMMIT").await;
+            assert_eq!(own_out(&app, "SELECT count(*) FROM p").await, "2");
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice").await, "2");
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice2").await, "1");
+            assert_eq!(own_out(&app, "SELECT a FROM ice ORDER BY a").await, "1\n2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An own table whose pointer another write moved while a transaction ran refuses its COMMIT with 40001, and nothing lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_pointer_moved_while_a_transaction_ran_refuses_its_commit_and_nothing_lands() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
+            own_out(&app, "CREATE TABLE p (a INT)").await;
+            own_s(&app, "BEGIN").await;
+            own_s(&app, "INSERT INTO ice VALUES (1)").await;
+            own_s(&app, "INSERT INTO p VALUES (1)").await;
+            own_out(&app, "INSERT INTO ice VALUES (9)").await;
+            let (moved, _) = own_metadata(&app, "ice").await;
+            let e = Box::pin(in_session(&app, "t", "COMMIT")).await.expect_err("its pointer moved");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(format!("{e:#}").contains("moved its metadata"), "{e:#}");
+            assert_eq!(own_out(&app, "SELECT a FROM ice").await, "9");
+            assert_eq!(own_out(&app, "SELECT count(*) FROM p").await, "0", "p's rows went with the refused COMMIT");
+            assert_eq!(own_metadata(&app, "ice").await.0, moved);
+            own_s(&app, "BEGIN").await;
+            own_s(&app, "INSERT INTO ice VALUES (1)").await;
+            own_s(&app, "INSERT INTO p VALUES (1)").await;
+            own_s(&app, "COMMIT").await;
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice").await, "2");
+            assert_eq!(own_out(&app, "SELECT count(*) FROM p").await, "1");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// What an own Iceberg table still refuses in a transaction is refused by name, and the transaction's writes to it are undone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_an_own_iceberg_table_still_refuses_in_a_transaction_is_refused_by_name() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let cases: [(Option<&str>, &str, &str); 8] = [
+                (None, "TRUNCATE ice", "a TRUNCATE of it in a transaction"),
+                (None, "DELETE FROM ice", "a TRUNCATE of it in a transaction"),
+                (None, "UPDATE ice SET a = 2", "only an INSERT into it"),
+                (None, "DELETE FROM ice WHERE a = 1", "only an INSERT into it"),
+                (None, "INSERT INTO ice VALUES (2) RETURNING a", "kept by iceberg"),
+                (Some("INSERT INTO ice VALUES (1)"), "ALTER TABLE ice ADD COLUMN c INT", "writes pending in this transaction"),
+                (Some("INSERT INTO ice VALUES (1)"), "ALTER TABLE ice RENAME TO ice3", "writes pending in this transaction"),
+                (None, "CREATE TABLE r USING iceberg AS SELECT 1 AS a", "kept by iceberg"),
+            ];
+            for (first, sql, words) in cases {
+                own_s(&app, "BEGIN").await;
+                if let Some(first) = first {
+                    own_s(&app, first).await;
+                }
+                let e = Box::pin(in_session(&app, "t", sql)).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains(words), "{sql}: {e:#}");
+                own_s(&app, "ROLLBACK").await;
+            }
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice").await, "0");
+            assert_eq!(own_metadata(&app, "ice").await.0, p0);
+            assert!(run_sql(&app, &crate::auth::Principal::node(), "SELECT count(*) FROM ice3").await.is_err(), "the RENAME never ran");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A COMMIT sent again moves an own table's pointer once and answers duplicate; a COMMIT from a pointer that moved is 40001.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_sent_again_moves_an_own_tables_pointer_once_and_a_stale_one_is_refused() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let dir = p0.rsplit_once('/').unwrap().0.to_string();
+            let body = app.lake.object(&p0).await.unwrap();
+            let a = format!("{dir}/00001-sent.metadata.json");
+            let b = format!("{dir}/00001-late.metadata.json");
+            let c3 = format!("{dir}/00002-one.metadata.json");
+            let d4 = format!("{dir}/00002-two.metadata.json");
+            for path in [&a, &b, &c3, &d4] {
+                app.lake.put(path, body.clone()).await.unwrap();
+            }
+            // (a COMMIT as a follower sends it over HTTP: its own table's pointer moves from `from` to `to`, under its job)
+            let sent = |id: &str, from: &str, to: &str| -> crate::txn::Commit {
+                serde_json::from_value(serde_json::json!({"id": id, "tables": [], "own": [{"table": "ice", "job": format!("txn:{id}"), "from": from, "to": to}]})).unwrap()
+            };
+            let commit = |c: crate::txn::Commit| crate::txn::commit_here(&app.lake, app.seq.as_ref().expect("the leader's sequencer"), &app.lock, c);
+            assert_eq!(commit(sent("r1", &p0, &a)).await.unwrap()["committed"], true);
+            assert_eq!(own_metadata(&app, "ice").await.0, a);
+            let again = commit(sent("r1", &p0, &a)).await.unwrap();
+            assert_eq!(again["duplicate"], true, "{again}");
+            assert_eq!(own_metadata(&app, "ice").await.0, a);
+            let e = commit(sent("r2", &p0, &b)).await.expect_err("from a pointer that moved");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert_eq!(own_metadata(&app, "ice").await.0, a);
+            // (two COMMITs from `a` at once, as two followers' reach the leader: one moves the pointer, the other is refused)
+            let (x, y) = tokio::join!(commit(sent("r3", &a, &c3)), commit(sent("r4", &a, &d4)));
+            let winner = match (&x, &y) {
+                (Ok(v), Err(e)) if v["committed"] == true && crate::codes::of(e) == "40001" => c3.clone(),
+                (Err(e), Ok(v)) if v["committed"] == true && crate::codes::of(e) == "40001" => d4.clone(),
+                _ => panic!("one COMMIT should move the pointer and the other be 40001: {x:?} / {y:?}"),
+            };
+            assert_eq!(own_metadata(&app, "ice").await.0, winner);
+            // (the first COMMIT sent once more, its pointer moved on since: a duplicate, not 40001)
+            let late = commit(sent("r1", &p0, &a)).await.unwrap();
+            assert_eq!(late["duplicate"], true, "{late}");
+            assert_eq!(own_metadata(&app, "ice").await.0, winner);
+            assert_eq!(own_out(&app, "SELECT count(*) FROM ice").await, "0", "the copies' metadata has no snapshot");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())

@@ -228,9 +228,11 @@ pub struct Writer {
     #[allow(clippy::type_complexity)]
     pub copy_table: for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, datafusion::prelude::DataFrame, &'a str, &'a str, bool, bool, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
     /// An own table's write (I9d, `write_outside::own`): an INSERT's rows (`query`, into the columns the list names), or none in
-    /// place of its rows (`query` None: TRUNCATE), as its next snapshot, whose metadata the leader then points its entry at.
+    /// place of its rows (`query` None: TRUNCATE), as its next snapshot, whose metadata the leader then points its entry at. With a
+    /// base (I9t: in a transaction, the metadata its last INSERT wrote, else its entry's), on top of that one, the pointer left where
+    /// it is: the answer names the file it put (`staged`), which the transaction's COMMIT moves the pointer to.
     #[allow(clippy::type_complexity)]
-    pub own: for<'a> fn(&'a crate::app::App, &'a str, Option<Vec<String>>, Option<&'a str>, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
+    pub own: for<'a> fn(&'a crate::app::App, &'a str, Option<Vec<String>>, Option<&'a str>, &'a str, &'a crate::rights::Scope, Option<&'a str>) -> BoxFuture<'a, Result<serde_json::Value>>,
 }
 
 /// The registry's writer of other engines' tables: one, or none.
