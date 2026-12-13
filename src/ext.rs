@@ -795,9 +795,21 @@ impl crate::keep_load::Source for Asking<'_> {
     }
 }
 
+/// A table as another engine's log says it at a version (`read_delta`): its columns (name and type), the names of its
+/// renamed columns, and its files. A node makes its own table from it (`table_meta`).
+pub struct Found {
+    /// (physical name, the files' type), as `TableMeta::made` takes them.
+    pub columns: Vec<(String, String)>,
+    pub names: BTreeMap<String, String>,
+    /// A column's type as SQL reads it, where its files hold another: a mapped table's struct, its fields under their
+    /// physical names in the files (`Col::sql_type`).
+    pub logical_types: BTreeMap<String, String>,
+    pub files: Vec<DataFile>,
+}
+
 /// A table read from another engine's log, as a node's table (its columns, names and files; the rest is the
 /// catalog's own and empty).
-pub(crate) fn table_meta(found: crate::read_delta::Found) -> TableMeta {
+pub(crate) fn table_meta(found: Found) -> TableMeta {
     { let mut entry = TableMeta::made(crate::store::Made { columns: found.columns, names: found.names, logical_types: found.logical_types, ..Default::default() }); entry.files = found.files; entry }
 }
 
