@@ -13100,6 +13100,8 @@ mod tests {
             let dir = p0.rsplit_once('/').unwrap().0.to_string();
             run_sql(&app, &node, "INSERT INTO ice VALUES (1), (2)").await.unwrap();
             app.lake.put(&format!("{dir}/00099-rogue.metadata.json"), serde_json::to_vec(&m0).unwrap()).await.unwrap();
+            hint_settles(&app, "ice").await; // (its own hint, written after the INSERT, then put over)
+            app.lake.delete(&format!("{dir}/version-hint.text")).await;
             app.lake.put(&format!("{dir}/version-hint.text"), "99").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
             run_sql(&app, &node, "INSERT INTO ice VALUES (3)").await.unwrap();
@@ -13370,25 +13372,26 @@ mod tests {
         .await
     }
 
-    /// `ALTER TABLE … SET USING iceberg` of a table published as Iceberg before: its hint names its own metadata, not the published
-    /// `v{n}` the folder had (`ddl::give_out` writes it after its commit).
+    /// `ALTER TABLE … SET USING iceberg` of a table whose folder holds the `version-hint.text` a publish as Iceberg left (a published
+    /// table is refused it: `kept_refusal`): its hint, put over that one, names its own metadata, not the published `v{n}`
+    /// (`ddl::give_out` writes it after its commit).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_given_out_to_iceberg_hints_its_own_metadata_not_its_published_version() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
-            run_sql(&app, &node, "ALTER TABLE t SET (publish = 'iceberg')").await.unwrap();
             run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
             app.tier_all(0).await.unwrap();
-            crate::outside::publish_all(&app.lake).await.unwrap();
             let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().expect("its entry");
-            let published = String::from_utf8(app.lake.object(&format!("data/{}/metadata/version-hint.text", m.folder("t"))).await.unwrap().to_vec()).unwrap();
-            assert!(published.trim().parse::<u64>().is_ok(), "published as Iceberg: {published}");
+            let published = format!("data/{}/metadata/version-hint.text", m.folder("t"));
+            app.lake.put(&published, "1").await.unwrap(); // (as a publish's v1 left it)
             run_sql(&app, &node, "ALTER TABLE t SET USING iceberg").await.unwrap();
             let hint = hint_settles(&app, "t").await;
             let (pointer, _) = own_metadata(&app, "t").await;
-            assert_eq!(hint, pointer.rsplit('/').next().unwrap().trim_end_matches(".metadata.json"), "{pointer}");
+            let stem = pointer.rsplit('/').next().unwrap().trim_end_matches(".metadata.json");
+            assert_eq!(hint, stem, "{pointer}");
+            assert_eq!(&app.lake.object(&published).await.unwrap()[..], stem.as_bytes(), "the published version's hint is the one put over: {pointer}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
