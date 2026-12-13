@@ -388,8 +388,7 @@ pub(crate) struct Ended<'a> {
 /// A statement's span, finished and queued (`Tracing::queued`): a SERVER span named by its first word, upper case. Its text
 /// and an error's message are never sent (either may hold data: the database conventions leave the text opt-in).
 pub(crate) fn statement_ended(lake: &Lake, begun: Begun, sql: &str, ended: Ended) {
-    let word = crate::text::first_word(sql).to_uppercase();
-    let word = if word.is_empty() { "STATEMENT".to_string() } else { word };
+    let word = crate::text::first_words(sql, 1).into_iter().next().unwrap_or_else(|| "STATEMENT".to_string()); // (upper case)
     let mut attributes = vec![
         kv("db.system.name", "pondra".into()),
         kv("db.namespace", crate::ddl::lake_name(lake)),
