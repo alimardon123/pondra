@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Never slower (step 11's exit): a view kept from the change is never slower than its query run whole.
+
+Six shapes (agg, seg, bykey, lj, top, win) are each made as a view and beside a twin that always runs whole
+(`{name}_w`: its query wrapped as SELECT * FROM (...) AS w LIMIT 1000000000). Both are SCHEDULE '1 day', so only
+REFRESH moves them. Five changes (ticks) go to the lake, and after each one every shape is refreshed, view first and
+then its twin. Per refresh: the bytes and GETs the node read from the bucket (a local sim's counters, exact) and the
+run's time (pondra.runs' started..ended on the node's clock).
+
+  PONDRA_BIN=/path/to/pondra python3 tools/bench/never_slower.py [--orders 200000] [--customers 20000]
+                                                                [--port 7700] [--out ns.json]
+
+Verdict per (tick, shape): `ok` when view bytes <= twin bytes × 1.1 + 64 KiB and view ms <= twin ms × 1.2 + 50, else
+`SLOWER`. A run with no row is `NO ROW`. A count (or, for top, row) mismatch against the twin is a `FAIL` line.
+Times on a shared container are indicative; bytes and GETs are exact. The thresholds are not to be tuned to a result.
+
+Exit: 2 when a `_w` twin is not kept whole, 1 on any FAIL, else 0.
+"""
+import argparse, http.client, json, os, subprocess, sys, time, uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import harness
+
+SHAPES = [
+    ("agg", "SELECT c_id, count(*) AS n, sum(amt) AS s FROM o GROUP BY c_id"),
+    ("seg", "SELECT c.seg, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg"),
+    ("bykey", "SELECT o.c_id, c.seg, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY o.c_id, c.seg"),
+    ("lj", "SELECT o.c_id, max(c.seg) AS seg, count(*) AS n FROM o LEFT JOIN c ON o.c_id = c.c_id GROUP BY o.c_id"),
+    ("top", "SELECT o_id, amt FROM o ORDER BY amt DESC, o_id LIMIT 10"),
+    ("win", "SELECT o_id, c_id, ts, sum(amt) OVER (PARTITION BY c_id ORDER BY ts RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) AS s FROM o"),
+]
+EXPECTED_VIEW_REFRESH = {name: ("full" if name == "top" else "by key") for name, _ in SHAPES}  # (top is kept from the change, whole by design)
+
+A = None  # parsed args
+
+
+def stats(sim_port):
+    c = http.client.HTTPConnection("127.0.0.1", sim_port, timeout=10)
+    c.request("GET", "/__sim/stats")
+    return json.loads(c.getresponse().read())
+
+
+def rows(port, q):
+    """A SELECT's rows as a list of dicts (keyed by column name)."""
+    a = harness.mcp_dicts(harness.sql(port, q))
+    return a["rows"] if isinstance(a, dict) and "rows" in a else a
+
+
+def refresh(port, sim_port, name):
+    """REFRESH the view, and say what it read from the bucket and how long its run took (the node's own line in pondra.runs)."""
+    s0 = stats(sim_port)
+    t0 = int(time.time() * 1000)
+    harness.sql(port, f"REFRESH MATERIALIZED VIEW {name}")
+    s1 = stats(sim_port)
+    box = {}
+
+    def fresh():
+        r = rows(port, f"SELECT epoch_ms(started) AS s, epoch_ms(ended) AS e, why FROM pondra.runs "
+                       f"WHERE routine = '{name}' AND started_by = 'asked' ORDER BY started DESC LIMIT 1")
+        if r and r[0]["s"] is not None and r[0]["s"] >= t0 and r[0]["e"] is not None:
+            box["r"] = r[0]
+            return True
+        return False
+
+    harness.until(fresh, True, 10)  # (rows are written in batches: wait for this run's row)
+    r = box.get("r")
+    return {"ms": r["e"] - r["s"] if r else None, "why": r["why"] if r else None,
+            "bytes": s1.get("bytes", 0) - s0.get("bytes", 0), "gets": s1.get("GET", 0) - s0.get("GET", 0)}
+
+
+def check(port, name):
+    """The view's answer against its twin's: the count, and for top the rows in order. A list of mismatches."""
+    bad = []
+    n1 = rows(port, f"SELECT count(*) AS n FROM {name}")[0]["n"]
+    n2 = rows(port, f"SELECT count(*) AS n FROM {name}_w")[0]["n"]
+    if n1 != n2:
+        bad.append(f"count {n1} vs twin {n2}")
+    if name == "top":
+        q = "SELECT * FROM {} ORDER BY amt DESC, o_id"
+        if rows(port, q.format(name)) != rows(port, q.format(name + "_w")):
+            bad.append("rows differ from the twin")
+    return bad
+
+
+def verdict(v, t):
+    if v["ms"] is None or t["ms"] is None:
+        return "NO ROW"
+    ok = v["bytes"] <= t["bytes"] * 1.1 + 64 * 1024 and v["ms"] <= t["ms"] * 1.2 + 50
+    return "ok" if ok else "SLOWER"
+
+
+def ticks(orders, customers):
+    """The five changes, in order: (label, statements). A CHECKPOINT after a bulk insert puts its rows in files."""
+    n5 = int(orders * 1.5)
+    return [
+        ("1 insert 1 row", ["INSERT INTO o VALUES (900000001, 7, 5, TIMESTAMP '2026-01-03 00:00:00')"]),
+        ("2 insert 200 rows", ["INSERT INTO o SELECT 900001000 + value, value % 50, value % 97, TIMESTAMP '2026-02-01' + value * INTERVAL '1 minute' FROM range(0, 200)",
+                               "CHECKPOINT"]),
+        ("3 update c", ["UPDATE c SET seg = 'z' WHERE c_id < 5"]),
+        ("4 delete c_id 100-119", ["DELETE FROM o WHERE c_id BETWEEN 100 AND 119"]),
+        (f"5 insert {n5} rows", [f"INSERT INTO o SELECT 1000000000 + value, value % {customers}, value % 97, "
+                                 f"TIMESTAMP '2026-03-01' + value * INTERVAL '1 minute' FROM range(0, {n5})", "CHECKPOINT"]),
+    ]
+
+
+def load(port, orders, customers):
+    harness.sql(port, "CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT, ts TIMESTAMP)")
+    harness.sql(port, "CREATE TABLE c (c_id BIGINT PRIMARY KEY, seg VARCHAR)")
+    for i in range(4):  # four equal inserts, a checkpoint after each
+        lo, hi = orders * i // 4, orders * (i + 1) // 4
+        harness.sql(port, f"INSERT INTO o SELECT value, value % {customers}, value % 97, "
+                          f"TIMESTAMP '2026-01-01' + value * INTERVAL '1 minute' FROM range({lo}, {hi})")
+        harness.sql(port, "CHECKPOINT")
+    harness.sql(port, f"INSERT INTO c SELECT value, CASE value % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END "
+                      f"FROM range(0, {customers})")
+    harness.sql(port, "CHECKPOINT")
+
+
+def main():
+    global A
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default=harness.BIN, help="the pondra binary (default: PONDRA_BIN)")
+    ap.add_argument("--port", type=int, default=7700)
+    ap.add_argument("--orders", type=int, default=200000)
+    ap.add_argument("--customers", type=int, default=20000)
+    ap.add_argument("--out", default=None, help="also write the rows as JSON to this path")
+    A = ap.parse_args()
+    sim_port = A.port + 50
+
+    import boto3
+    sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(HERE), "sim_r2.py"), "--port", str(sim_port), "--zero",
+                            "--mbps", "100000"],  # (--mbps: sim_r2 counts a GET's bytes only on its paced path; this rate never waits)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    node = None
+    try:
+        s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{sim_port}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+        for _ in range(100):
+            try:
+                s3.create_bucket(Bucket="lakes")
+                break
+            except Exception:
+                time.sleep(0.1)
+        # (PONDRA_CACHE_GB=0: its default is the disk's room, up to 80%, so it is turned off by giving it 0)
+        env = {"AWS_ENDPOINT": f"http://127.0.0.1:{sim_port}", "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s",
+               "AWS_REGION": "us-east-1", "AWS_ALLOW_HTTP": "true", "PONDRA_HOT_GB": "0", "PONDRA_MEMORY_CACHE_MB": "0",
+               "PONDRA_CACHE_GB": "0"}
+        lake = f"s3://lakes/ns-{uuid.uuid4().hex[:8]}"
+        node = harness.Node(lake, A.port, env=env, bin=A.bin).start()
+        port = A.port
+
+        load(port, A.orders, A.customers)
+        for name, query in SHAPES:
+            harness.sql(port, f"CREATE MATERIALIZED VIEW {name} SCHEDULE '1 day' AS {query}")
+            harness.sql(port, f"CREATE MATERIALIZED VIEW {name}_w SCHEDULE '1 day' AS SELECT * FROM ({query}) AS w LIMIT 1000000000")
+
+        flows = rows(port, "SELECT name, refresh, reason FROM pondra.flows")
+        print("pondra.flows:")
+        for f in flows:
+            print(f"  {f['name']} | {f['refresh']} | {f['reason']}")
+        flow_of = {f["name"]: f for f in flows}
+        not_whole = [n for n in flow_of if n.endswith("_w") and flow_of[n]["refresh"] != "full"]
+        for n in not_whole:
+            print(f"FAIL twin {n} says {flow_of[n]['refresh']}, not full")
+        for name, _ in SHAPES:
+            got = flow_of.get(name, {}).get("refresh")
+            if got != EXPECTED_VIEW_REFRESH[name]:
+                print(f"NOTE {name} says {got}; expected {EXPECTED_VIEW_REFRESH[name]} (reported, still measured)")
+        if not_whole:
+            sys.exit(2)
+
+        # Noise: what the node does on its own, idle, per second.
+        a0 = stats(sim_port)
+        time.sleep(3)
+        a1 = stats(sim_port)
+        idle_bytes = (a1.get("bytes", 0) - a0.get("bytes", 0)) / 3
+        idle_gets = (a1.get("GET", 0) - a0.get("GET", 0)) / 3
+        idle = f"idle on its own: {idle_bytes:.0f} bytes/s, {idle_gets:.2f} GETs/s (3 s)"
+
+        out_rows, fails = [], []
+        for label, statements in ticks(A.orders, A.customers):
+            for stmt in statements:
+                harness.sql(port, stmt)
+            time.sleep(1)
+            for name, _ in SHAPES:
+                v = refresh(port, sim_port, name)
+                t = refresh(port, sim_port, name + "_w")
+                bad = check(port, name)
+                if bad:
+                    fails.append(f"FAIL tick {label}, shape {name}: " + "; ".join(bad))
+                why = v["why"] or flow_of.get(name, {}).get("reason") or ""
+                out_rows.append({"tick": label, "shape": name, "why": why[:60], "view_ms": v["ms"], "twin_ms": t["ms"],
+                                 "view_bytes": v["bytes"], "twin_bytes": t["bytes"], "view_gets": v["gets"], "twin_gets": t["gets"],
+                                 "verdict": verdict(v, t), "count_check": "FAIL" if bad else "ok"})
+
+        def ms(x):
+            return "-" if x is None else str(x)
+
+        lines = ["| tick | shape | why | view ms | twin ms | view MB | twin MB | view GETs | twin GETs | verdict |",
+                 "|---|---|---|---|---|---|---|---|---|---|"]
+        for r in out_rows:
+            lines.append(f"| {r['tick']} | {r['shape']} | {r['why'].replace('|', '/')} | {ms(r['view_ms'])} | {ms(r['twin_ms'])} | "
+                         f"{r['view_bytes'] / 1e6:.3f} | {r['twin_bytes'] / 1e6:.3f} | {r['view_gets']} | {r['twin_gets']} | {r['verdict']} |")
+        ok = sum(r["verdict"] == "ok" for r in out_rows)
+        slower = sum(r["verdict"] == "SLOWER" for r in out_rows)
+        norow = sum(r["verdict"] == "NO ROW" for r in out_rows)
+        print(idle)
+        print("\n".join(lines))
+        for f in fails:
+            print(f)
+        print(f"\nSummary: {ok} ok, {slower} SLOWER, {norow} NO ROW, {len(fails)} FAIL (of {len(out_rows)} rows)")
+        if A.out:
+            with open(A.out, "w") as fh:
+                json.dump({"idle": {"bytes_per_s": idle_bytes, "gets_per_s": idle_gets}, "flows": flows, "rows": out_rows,
+                           "fails": fails}, fh, indent=1)
+        sys.exit(1 if fails else 0)
+    finally:
+        if node is not None:
+            node.kill()
+        sim.kill()
+
+
+if __name__ == "__main__":
+    main()
