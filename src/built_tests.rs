@@ -1,4 +1,4 @@
-//! The base floor's tests that read the whole build's registry: the passes, languages, answer formats and settings that
+//! The base and catalog floors' tests that read the whole build's registry: the passes, languages, answer formats and settings that
 //! the floors above base fill. Base's own test binary links no program, so they run in the program's (redesign step 16).
 
 mod answer {
@@ -617,3 +617,1526 @@ mod passes {
     }
 }
 
+
+#[cfg(test)]
+mod column_types {
+    use crate::column_types::*;
+    use datafusion::arrow::array::ArrayRef;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    /// The build's types: Postgres's held as text, each marked on a field and read back from it, its metadata kept.
+    #[test]
+    fn the_builds_types_mark_a_field_and_read_back() {
+        for name in ["uuid", "json", "jsonb", "inet", "file"] {
+            let t = named(name).unwrap_or_else(|| panic!("{name}: an entry"));
+            let field = Field::new("c", (t.storage)(&[]), true).with_metadata([("x".to_string(), "y".to_string())].into());
+            let marked = mark(field, t);
+            assert_eq!(of(&marked).map(|t| t.name), Some(name));
+            assert_eq!(marked.metadata().get("x").map(String::as_str), Some("y"), "{name}: its other metadata kept");
+            assert_eq!(marked.metadata().get(EXTENSION).map(String::as_str), Some(t.extension), "{name}: its Arrow extension name");
+        }
+        assert_eq!(named("json").map(|t| t.extension), Some("arrow.json"));
+        assert!(named("varchar(3)").is_none() && of(&Field::new("c", DataType::Utf8, true)).is_none());
+        assert_eq!((stored("inet"), stored("uuid"), stored("varchar(3)")), (Some(DataType::FixedSizeBinary(inet::WIDTH as i32)), None, None));
+    }
+
+    /// A write's schema marks the columns whose storage isn't text, and text given for one is read as its type; any other
+    /// column, or a value that isn't text, is the write's own cast's.
+    #[test]
+    fn text_written_into_a_typed_column_is_read_as_its_type() {
+        use datafusion::arrow::array::{Array, AsArray, Int32Array, StringArray};
+        let schema = Arc::new(Schema::new(vec![Field::new("ip", DataType::FixedSizeBinary(inet::WIDTH as i32), true), Field::new("u", DataType::Utf8, true)]));
+        let held = |n: &str| match n { "ip" => Some("inet"), "u" => Some("uuid"), _ => None };
+        let marked = parsing(schema.clone(), held);
+        assert_eq!((of(marked.field(0)).map(|t| t.name), of(marked.field(1)).map(|t| t.name)), (Some("inet"), None));
+        assert!(Arc::ptr_eq(&parsing(schema.clone(), |_| None), &schema), "none marked: the same schema");
+        let text: ArrayRef = Arc::new(StringArray::from(vec![Some("10.0.0.1"), None]));
+        let read = parsed(&text, marked.field(0)).expect("text for an inet").expect("an address");
+        assert_eq!((read.data_type(), read.is_null(1)), (&DataType::FixedSizeBinary(inet::WIDTH as i32), true));
+        assert_eq!(show_of(marked.field(0)).expect("inet shows")(&read).unwrap().as_string::<i32>().value(0), "10.0.0.1");
+        assert!(parsed(&text, marked.field(1)).is_none() && parsed(&(Arc::new(Int32Array::from(vec![1])) as ArrayRef), marked.field(0)).is_none());
+        let refused = parsed(&(Arc::new(StringArray::from(vec!["10.0.0.256"])) as ArrayRef), marked.field(0)).unwrap().unwrap_err();
+        assert_eq!(crate::codes::of(&refused), "22P02");
+    }
+}
+
+#[cfg(test)]
+mod file_formats {
+    use crate::file_formats::*;
+    use datafusion::arrow::datatypes::{Schema};
+    use std::sync::Arc;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::ScalarValue;
+    use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field};
+
+    /// The engine's default is Parquet's entry, from the registry, and a file written through it reads back with its rows,
+    /// its columns' ranges and sizes.
+    #[test]
+    fn parquet_is_the_default_and_its_file_keeps_ranges() {
+        let f = default();
+        assert_eq!((f.name(), f.ending()), ("parquet", "parquet"));
+        assert!(named("parquet").is_some() && named("lance").is_none());
+        assert_eq!(named("vortex").is_some(), cfg!(feature = "vortex"), "Vortex's entry: only in a build with its feature");
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
+        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![Some(3), None, Some(-2)])), Arc::new(StringArray::from(vec!["b", "a", "c"]))];
+        let mut w = f.writer(schema.clone(), &[]).unwrap();
+        w.write(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap();
+        assert!(w.bytes() > 0);
+        let done = w.finish().unwrap();
+        assert_eq!(done.stats.range(&schema, "i"), Some((ScalarValue::Int64(Some(-2)), ScalarValue::Int64(Some(3)))));
+        assert_eq!(done.stats.range(&schema, "s"), Some((ScalarValue::from("a"), ScalarValue::from("c"))));
+        assert!(done.stats.sizes().contains_key("s") && !done.stats.sizes().contains_key("i"));
+        let read = datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(done.bytes)).unwrap().build().unwrap();
+        assert_eq!(read.map(|b| b.unwrap().num_rows()).sum::<usize>(), 3);
+    }
+}
+
+#[cfg(test)]
+mod format {
+    use crate::format::*;
+    use crate::store::{Lake};
+    use anyhow::Result;
+    use crate::store::{json, table_key, TableMeta};
+
+    /// What this process holds of a lake's format is the lake's own (invariant 301): a lake made here says so, and a
+    /// folder's lake made before, opened beside it, doesn't, so a form alone moves the first on and leaves the second as a
+    /// release before left it (11-07 audit L2). Under one static for the process, the second was taken for one made here.
+    #[tokio::test]
+    async fn a_lake_made_here_says_so_and_one_made_before_beside_it_doesnt() -> Result<()> {
+        let dir = |n: &str| std::env::temp_dir().join(format!("pondra-made-{n}-{}", uuid::Uuid::new_v4()));
+        let (before, here) = (dir("before"), dir("here"));
+        let (b, h) = (before.to_str().expect("a path"), here.to_str().expect("a path"));
+        let old = Lake::open(b, true, false, crate::node_state::NodeState::unhosted()).await?;
+        old.cat.commit(vec![(KEY.into(), serde_json::to_vec(&Stamp { format: 5, by: "0.80.0".into() })?)], &[]).await?; // (as 0.80 left it)
+        old.cat.close().await?;
+        drop(old);
+        let new = Lake::open(h, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let old = Lake::open(b, true, false, crate::node_state::NodeState::unhosted()).await?;
+        assert!(made(&new) && !made(&old));
+        // (a fixed-size list's size: kept in the lake made here before its format is committed, not in the other)
+        assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
+        alone(&new).await?;
+        alone(&old).await?;
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (TOLD, 5), "the lake made here moves on, the other stays");
+        for (lake, d) in [(new, here), (old, before)] {
+            lake.cat.close().await?;
+            let _ = std::fs::remove_dir_all(d);
+        }
+        Ok(())
+    }
+
+    /// A lake's commit streams count for its own format alone (invariant 301): a node of format 5 streaming one lake holds
+    /// back that lake's raise (`raise`), not a lake beside it, and it counts no more once its stream ends. Under one static
+    /// for the node, a follower of either lake held back both.
+    #[tokio::test]
+    async fn a_lakes_commit_streams_are_its_own() -> Result<()> {
+        let dir = |n: &str| std::env::temp_dir().join(format!("pondra-streams-{n}-{}", uuid::Uuid::new_v4()));
+        let (one, two) = (dir("one"), dir("two"));
+        let a = Lake::open(one.to_str().expect("a path"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let b = Lake::open(two.to_str().expect("a path"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let (old, newer) = (Streamed::to(&a, 5), Streamed::to(&a, 7));
+        assert_eq!((a.format.streamed(), b.format.streamed()), (Some(5), None), "a's streams are a's alone");
+        drop(old);
+        assert_eq!(a.format.streamed(), Some(7), "an ended stream counts no more");
+        drop(newer);
+        assert_eq!(a.format.streamed(), None);
+        for (lake, d) in [(a, one), (b, two)] {
+            lake.cat.close().await?;
+            let _ = std::fs::remove_dir_all(d);
+        }
+        Ok(())
+    }
+
+    /// Format 6 is one small commit: a format-5 lake's entries stay in their shape and answer as before, and each becomes
+    /// its list at its next write (`Catalog::write`), as does an entry made in format 5's shape after it.
+    #[tokio::test]
+    async fn format_6_turns_each_entry_into_its_list_at_its_next_write() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-lists-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        lake.cat.commit(vec![(KEY.into(), serde_json::to_vec(&Stamp { format: 5, by: "0.80.0".into() })?)], &[]).await?;
+        let entry = |i: usize| {
+            let mut t = TableMeta::with_columns((0..8).map(|c| (format!("c{c}"), if c % 2 == 0 { "Int64" } else { "Utf8" }.to_string())).collect());
+            t.rename_column("c1", "renamed");
+            t.drop_column("c2");
+            t.set_not_null("c0", true);
+            t.set_default("c3", Some(format!("'{i}'")));
+            t.set_order(vec!["c7".into()]);
+            t
+        };
+        // (one entry read as its list, from another lake: below format 6 it is written as format 5's fields too)
+        let mut puts: Vec<_> = (0..300).map(|i| (table_key(&format!("t{i}")), json(&entry(i)))).collect();
+        puts[299].1 = json(&entry(299).as_list());
+        lake.cat.commit(puts, &[]).await?;
+        let shapes = |raw: &std::collections::BTreeMap<String, bytes::Bytes>| raw.values().filter(|v| v.starts_with(br#"{"list":"#)).count();
+        let at5 = lake.cat.scan_raw("t/", "t0").await?;
+        assert!(at5.len() == 300 && at5.values().all(|v| v.starts_with(br#"{"columns":"#)), "below format 6, each as 0.80 wrote it");
+        let mut t3: TableMeta = serde_json::from_slice(&at5[&table_key("t3")])?;
+        t3.set_default("c5", Some("'y'".into())); // (a write of an entry read in format 5's shape, below format 6)
+        lake.cat.commit(vec![(table_key("t3"), json(&t3))], &[]).await?;
+        assert!(lake.cat.get_raw(&table_key("t3")).await?.is_some_and(|v| v.starts_with(br#"{"columns":"#)), "and written in it again");
+        set(&lake, LISTS).await?;
+        assert_eq!(of(&lake.cat).await?.format, LISTS);
+        let raised = lake.cat.scan_raw("t/", "t0").await?;
+        assert_eq!(shapes(&raised), 0, "the raise sets the format alone");
+        let again = |k: &str| -> Result<TableMeta> { Ok(serde_json::from_slice(&raised[k])?) };
+        let mut t7 = again(&table_key("t7"))?;
+        t7.set_not_null("c4", true); // (a write of an entry read in format 5's shape, after the raise)
+        lake.cat.commit(vec![(table_key("t7"), json(&t7)), (table_key("made"), json(&entry(0)))], &[]).await?;
+        let after = lake.cat.scan_raw("t/", "t0").await?;
+        assert_eq!(shapes(&after), 2, "the entry written, and the one made: each its list");
+        assert!(after[&table_key("t7")].starts_with(br#"{"list":"#) && after[&table_key("made")].starts_with(br#"{"list":"#));
+        for (k, v) in &after {
+            let (t, was): (TableMeta, TableMeta) = match k.as_str() {
+                "t/t7" => (serde_json::from_slice(v)?, t7.clone()),
+                "t/t3" => (serde_json::from_slice(v)?, t3.clone()),
+                _ => (serde_json::from_slice(v)?, entry(k[3..].parse().unwrap_or(0))),
+            };
+            assert_eq!((t.sql_columns(), t.column_list(), t.logical().list()), (was.sql_columns(), was.column_list(), was.logical().list()), "{k}: as before");
+        }
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod log {
+    use crate::log::*;
+    use crate::store::*;
+    use crate::log::Part;
+    use anyhow::{Result};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{oneshot};
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+
+    /// The tests' clock: a commit runs at the time its test set with `at`.
+    fn clock() -> u64 { NOW.with(|n| n.get()) }
+
+    thread_local! {
+        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn at(ms: u64) { NOW.with(|n| n.set(ms)); }
+
+    fn duplicate(o: &Outcome) -> bool { matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.duplicate)) }
+
+    async fn fresh() -> Result<(std::path::PathBuf, Arc<Lake>)> {
+        let dir = std::env::temp_dir().join(format!("pondra-marks-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        Ok((dir, lake))
+    }
+
+    async fn done(lake: Arc<Lake>, dir: std::path::PathBuf) -> Result<()> {
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    async fn mark(lake: &Lake, producer: &str) -> Option<u64> { lake.cat.get::<u64>(&producer_key(producer)).await.expect("a read") }
+
+    async fn expiry(lake: &Lake, due: u64, producer: &str) -> Option<u64> { lake.cat.get::<u64>(&expiry_key(due, producer)).await.expect("a read") }
+
+    /// A sequencer on `lake`, started at `now` as a leader starts.
+    struct Seq {
+        lake: Arc<Lake>,
+        next: u64,
+        block: u64,
+        producers: Producers,
+        sequences: crate::sequencer::Held,
+        held: Held,
+        written: Written,
+        ms: Arc<Mutex<Vec<f64>>>,
+    }
+
+    impl Seq {
+        async fn start(lake: &Arc<Lake>, now: u64) -> Result<Seq> {
+            at(now);
+            let producers = Producers::start(lake, clock).await?;
+            Ok(Seq { lake: lake.clone(), next: 1, block: 1, producers, sequences: Default::default(), held: Default::default(), written: Default::default(), ms: Default::default() })
+        }
+
+        /// One commit at `now`: each of `marks` is a producer's batch with no rows, at its seq.
+        async fn send(&mut self, now: u64, marks: &[(&str, u64)]) -> Outcome { self.send_as(now, marks, false).await }
+
+        /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
+        async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
+            at(now);
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None }), placed: None, rules: None }).collect();
+            let (reply, answer) = oneshot::channel();
+            let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
+            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
+            answer.await.expect("its answer")
+        }
+
+        /// One commit of `f`, at the clock as it is.
+        async fn commit(&mut self, f: Flush) -> Outcome {
+            let (reply, answer) = oneshot::channel();
+            let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
+            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(f, reply)], &self.ms, slot).await.expect("a commit");
+            answer.await.expect("its answer")
+        }
+
+        /// The marks' upkeep at `now`, as the sequencer runs it between commits (`tend`), and the records it wrote.
+        async fn tend(&mut self, now: u64) -> u64 {
+            at(now);
+            let before = self.lake.node.metrics.catalog_writes.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(durable) = tend(&self.lake, &mut self.producers).await.expect("an upkeep commit") {
+                durable.await.expect("committed");
+            }
+            self.lake.node.metrics.catalog_writes.load(std::sync::atomic::Ordering::Relaxed) - before
+        }
+    }
+
+    /// A table with a FOREIGN KEY checked on writes (`on` set), as an ALTER TABLE … ADD CONSTRAINT leaves it, whose rule is `id`.
+    fn linked(id: &str) -> TableMeta {
+        let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
+        m
+    }
+
+    /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
+    fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
+        let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
+    }
+
+    #[test]
+    fn commits_call_the_hooks_the_registry_has() {
+        assert_eq!(hooks().iter().map(|h| h.name).collect::<Vec<_>>(), ["views"], "the engine adds the views' hook, and nothing else adds one yet");
+        let twice = crate::registry::BuiltIn { name: "twice", requires: &[], register: |r| {
+            let hooks = r.section_mut::<CommitHooks>();
+            hooks.add(crate::log::hooks()[0]); // (the views', as the engine added it)
+            hooks.add(crate::log::hooks()[0]);
+        } };
+        let built = std::panic::catch_unwind(|| crate::registry::Registry::build(&[&twice]));
+        let why = built.err().and_then(|e| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+        assert!(why.contains("commit hooks section: views twice"), "{why}");
+    }
+
+    /// Two lakes in one process keep their forgets apart: a producer forgotten by one lake's view drop is not the other's.
+    #[tokio::test]
+    async fn a_forget_is_its_lakes_alone() -> Result<()> {
+        let open = || async { crate::store::Lake::open(&format!("memory://forget-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await };
+        let (a, b) = (open().await?, open().await?);
+        forget_producers(&a, ["job:x".to_string()]);
+        assert_eq!(a.log.forgotten.lock().unwrap().as_slice(), ["job:x"]);
+        assert!(b.log.forgotten.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    /// A RENAME's or a DROP's hold (`Sequencer::hold`) is answered once the flushes before it are committed, and makes no
+    /// commit of its own when nothing else is in its batch: it made one, and dbt sends two RENAMEs and a DROP a model.
+    #[tokio::test]
+    async fn a_hold_alone_writes_no_commit() -> Result<()> {
+        let lake = crate::store::Lake::open(&format!("memory://hold-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        seq.number().await?;
+        let (n, at) = (lake.cat.get::<u64>("n").await?, lake.cat.committed());
+        drop(seq.hold(&["t".to_string()]).await?);
+        assert_eq!((lake.cat.get::<u64>("n").await?, lake.cat.committed()), (n, at), "no commit");
+        let before = seq.enqueue(Flush { reserve: 1, ..Default::default() }).await?;
+        let mut before = std::pin::pin!(before);
+        drop(seq.hold(&["t".to_string()]).await?);
+        assert!(futures::poll!(before.as_mut()).is_ready(), "the flush before the hold is answered first");
+        assert!(lake.cat.committed() > at, "and committed");
+        Ok(())
+    }
+
+    /// A door's producer's sequence is the table's, as it was made (`mark_name`): another table, or one dropped and made
+    /// again under the name, starts it over, where its batches were taken for the old table's retries and lost (12-01 GCP
+    /// benchmark). A table made before keeps the lake's marks, by name alone (a batch sent again across an upgrade is the
+    /// duplicate it was), and the node's own producers keep their names whatever the table.
+    #[tokio::test]
+    async fn a_doors_producer_starts_over_in_a_table_made_again() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let made = |marks: Option<&str>| {
+            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+            m.marks = marks.map(String::from);
+            (table_key("t"), json(&m))
+        };
+        lake.cat.commit(vec![made(Some("one"))], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(!duplicate(&s.send_as(1, &[("bench", 1), ("bench", 2)], true).await));
+        assert!(duplicate(&s.send_as(2, &[("bench", 2)], true).await), "a retry");
+        assert_eq!((mark(&lake, "@one/bench").await, mark(&lake, "bench").await), (Some(2), None));
+        lake.cat.commit(vec![made(Some("two"))], &[]).await?; // (dropped and made again)
+        assert!(!duplicate(&s.send_as(3, &[("bench", 1)], true).await), "the new table's first batch");
+        assert!(duplicate(&s.send_as(4, &[("bench", 1)], true).await));
+        assert_eq!(mark(&lake, "@two/bench").await, Some(1));
+        lake.cat.commit(vec![made(None)], &[]).await?; // (a table made before 12-01)
+        assert!(!duplicate(&s.send_as(5, &[("bench", 1)], true).await));
+        assert!(duplicate(&s.send_as(6, &[("bench", 1)], true).await));
+        assert_eq!(mark(&lake, "bench").await, Some(1), "the lake's, by its name");
+        lake.cat.commit(vec![made(Some("three"))], &[]).await?;
+        assert!(duplicate(&s.send(7, &[("bench", 1)]).await), "the node's own producer: its name, whatever the table");
+        done(lake, dir).await
+    }
+
+    /// Step 9 Q1: an append's derived rows (`Append::also`) are packed after every append's part, so part i is still append
+    /// i (`send` takes a retried append out by its part's index); a flush whose first append is a duplicate goes back naming
+    /// that index alone, and its derived rows leave the flush with it.
+    #[tokio::test]
+    async fn an_appends_derived_rows_follow_every_append_and_go_with_a_duplicate() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let counts = "pondra$expectations"; // (`views::EXPECTED`)
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
+        let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
+        let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
+        assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(matches!(s.commit(pack(&lake, &[append("a", 1)]).await?).await, Outcome::Acks(_)));
+        match s.commit(pack(&lake, &[append("a", 1), append("b", 2)]).await?).await {
+            Outcome::Retry(r) => assert_eq!(r.iter().map(|(i, a)| (*i, a.duplicate)).collect::<Vec<_>>(), [(0, true)]),
+            _ => panic!("a flush with derived rows and a duplicate goes back to be packed again"),
+        }
+        assert!(matches!(s.commit(pack(&lake, &[append("b", 2)]).await?).await, Outcome::Acks(_)), "the rest, packed again");
+        done(lake, dir).await
+    }
+
+    /// A part checked against rules the table has no longer is refused as stale and not committed; a node from before the
+    /// field (`None`), the leader's checked flush, and another table's part in the same flush all commit.
+    #[tokio::test]
+    async fn a_part_checked_against_other_rules_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&linked("k1")))], &[]).await?;
+        lake.cat.commit(vec![(table_key("u"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(matches!(s.commit(pack(&lake, &[one_row("t", "fresh", Some(vec!["k1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "checked against the table's rules: committed");
+        assert_eq!(mark(&lake, "fresh").await, Some(1));
+        match s.commit(pack(&lake, &[one_row("t", "old", Some(vec![])), one_row("u", "other", Some(vec![]))]).await?).await {
+            Outcome::Acks(a) => assert_eq!(a.iter().map(|a| (a.stale, a.duplicate)).collect::<Vec<_>>(), [(true, false), (false, false)]),
+            _ => panic!("a flush with a stale part is answered per part"),
+        }
+        assert_eq!(mark(&lake, "old").await, None, "the stale rows are not committed");
+        assert_eq!(mark(&lake, "other").await, Some(1), "another table's part in the same flush commits");
+        assert!(matches!(s.commit(pack(&lake, &[one_row("t", "before", None)]).await?).await, Outcome::Acks(a) if !a[0].stale), "None: a node from before the field, not checked");
+        assert_eq!(mark(&lake, "before").await, Some(1));
+        let mut f = pack(&lake, &[one_row("t", "leader", Some(vec![]))]).await?;
+        f.checked = true;
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a leader's checked flush is not checked again here");
+        assert_eq!(mark(&lake, "leader").await, Some(1));
+        let mut derived = one_row("t", "derived", Some(vec![]));
+        derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
+        // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so
+        // the derived rows never commit without their append, whichever step refuses them)
+        assert!(matches!(s.commit(pack(&lake, &[derived]).await?).await, Outcome::Retry(_)), "a flush with a derived part and a stale append goes back to be packed again");
+        assert_eq!(mark(&lake, "derived").await, None);
+        done(lake, dir).await
+    }
+
+    /// Audit 12-09 M3: rows made for one table (`Src::for_table`, its `TableMeta::marks`) go into no other that took its name
+    /// since (`Ack::gone`, not committed, its producer's mark stays); the table they were made for takes them, and so does
+    /// whichever table has the name when they name none (a node from before).
+    #[tokio::test]
+    async fn rows_made_for_a_table_go_into_no_other_under_its_name() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let made = |marks: &str| {
+            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+            m.marks = Some(marks.into());
+            (table_key("t"), json(&m))
+        };
+        lake.cat.commit(vec![made("one")], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let batch = |src: Src| {
+            let mut a = one_row("t", "task:x", None);
+            a.src = src;
+            a
+        };
+        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from) };
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
+        assert_eq!(mark(&lake, "task:x").await, Some(1));
+        lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)
+        match s.commit(pack(&lake, &[batch(src(2, Some(1), Some("one")))]).await?).await {
+            Outcome::Acks(a) => assert!(a[0].gone, "made for the table renamed away: not taken into the new one"),
+            _ => panic!("a flush whose part is gone is answered per part"),
+        }
+        assert_eq!(mark(&lake, "task:x").await, Some(1), "its mark does not move");
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(2, Some(1), Some("two")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for the new table: committed");
+        assert_eq!(mark(&lake, "task:x").await, Some(2));
+        assert!(matches!(s.commit(pack(&lake, &[batch(src(3, Some(2), None))]).await?).await, Outcome::Acks(a) if !a[0].gone), "no table named: whichever has the name");
+        assert_eq!(mark(&lake, "task:x").await, Some(3));
+        done(lake, dir).await
+    }
+
+    /// A part for a table GROUP BY views joined after the node packed it (it was not `looked_up` then), or for a keyed table views
+    /// kept from each change followed meanwhile (`taken_back`: an INSERT's, a loader's or a change's rows alike), is stale in an
+    /// unchecked flush and not committed; the same rows in the leader's checked flush commit.
+    #[tokio::test]
+    async fn a_part_packed_before_a_table_was_joined_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        for (t, flag) in [("j", (|m: &mut TableMeta| m.looked_up = true) as fn(&mut TableMeta)), ("k", |m| m.taken_back = true)] {
+            let mut flagged = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+            flag(&mut flagged);
+            lake.cat.commit(vec![(table_key(t), json(&flagged))], &[]).await?;
+        }
+        let mut s = Seq::start(&lake, 0).await?;
+        for t in ["j", "k"] {
+            let early = format!("early-{t}");
+            match s.commit(pack(&lake, &[one_row(t, &early, None)]).await?).await {
+                Outcome::Acks(a) => assert_eq!(a.iter().map(|a| a.stale).collect::<Vec<_>>(), [true], "{t}"),
+                _ => panic!("a flush with a stale part is answered per part"),
+            }
+            assert_eq!(mark(&lake, &early).await, None, "{t}: the rows packed before the flag are not committed");
+            let mut f = pack(&lake, &[one_row(t, &early, None)]).await?;
+            f.checked = true;
+            assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "{t}: the leader's checked flush commits");
+            assert_eq!(mark(&lake, &early).await, Some(1));
+        }
+        done(lake, dir).await
+    }
+
+    /// A mark goes at its window's end (its commit plus `kept_ms`), and only then: its key is what says when.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mark_goes_once_its_window_is_up() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(!duplicate(&s.send(0, &[("sql:auto-py-a-1", 1)]).await));
+        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-a-1").await, Some(1), "its expiry key, due its window from its commit");
+        s.tend(retry_ms() - 1).await;
+        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, Some(1), "not due yet");
+        s.send(retry_ms(), &[("kafka:k", 2)]).await;
+        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, Some(1), "due, but a commit takes only its own marks");
+        s.tend(retry_ms()).await;
+        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, None, "due: gone, in the upkeep's commit");
+        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-a-1").await, None, "and its key with it");
+        assert!(!duplicate(&s.send(retry_ms() + 1, &[("sql:auto-py-a-1", 1)]).await), "past its window a resend is taken as new");
+        done(lake, dir).await
+    }
+
+    /// A producer committed again keeps its mark until its last commit's window: the earlier key goes at its
+    /// own time, and only the later one takes the mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_producer_committed_again_keeps_its_mark_to_the_last_window() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.send(0, &[("sql:auto-py-b-1", 1)]).await;
+        s.send(100_000, &[("sql:auto-py-b-1", 2)]).await;
+        s.tend(retry_ms() + 5_000).await;
+        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-b-1").await, None, "the first key went");
+        assert_eq!(mark(&lake, "sql:auto-py-b-1").await, Some(2), "the mark stays");
+        s.tend(100_000 + retry_ms() - 1).await;
+        assert_eq!(mark(&lake, "sql:auto-py-b-1").await, Some(2), "its last window is not up");
+        s.tend(100_000 + retry_ms()).await;
+        assert_eq!(mark(&lake, "sql:auto-py-b-1").await, None, "its last window is up");
+        done(lake, dir).await
+    }
+
+    /// A commit writes its own marks' records only, however many others are due: those go in the upkeep's commit of its
+    /// own (`tend`), which a user's statement doesn't wait on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_writes_only_its_own_marks_while_others_are_due() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.tend(0).await; // (the old marks' pass: none here)
+        for i in 0..200 {
+            let producer = format!("sql:auto-py-{i}");
+            s.send(i, &[(producer.as_str(), 1)]).await;
+        }
+        let writes = || lake.node.metrics.catalog_writes.load(std::sync::atomic::Ordering::Relaxed);
+        let before = writes();
+        s.send(retry_ms() + 200, &[("sql:auto-py-x", 1)]).await;
+        let one = writes() - before;
+        assert!(one < 10, "a commit wrote {one} records with 200 marks due");
+        assert_eq!(mark(&lake, "sql:auto-py-0").await, Some(1), "due, and still there");
+        let tended = s.tend(retry_ms() + 200).await;
+        assert!(tended >= 400, "the upkeep took the 200 marks and their keys: {tended} records");
+        assert_eq!((mark(&lake, "sql:auto-py-0").await, mark(&lake, "sql:auto-py-199").await), (None, None));
+        assert_eq!(mark(&lake, "sql:auto-py-x").await, Some(1), "not due yet");
+        done(lake, dir).await
+    }
+
+    /// Inside its window a resend of a committed batch is a duplicate: the mark is still there to say so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resend_inside_the_window_is_a_duplicate() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.send(0, &[("sql:auto-py-c-1", 1)]).await;
+        assert!(duplicate(&s.send(retry_ms() / 2, &[("sql:auto-py-c-1", 1)]).await));
+        done(lake, dir).await
+    }
+
+    /// A write whose answer is lost is resent by a client that set `retry_secs` to 300 three minutes on, and it is
+    /// applied once: its id says its last resend time (S, its first send at 1 s plus 300 s), so its mark is kept to S
+    /// plus the window. Past that, a resend is taken as new (no client sends it then). An older client's id, with no
+    /// deadline, keeps the short window only, so the same resend finds no mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resend_three_minutes_on_is_applied_once_with_the_clients_deadline() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let job = "sql:auto-until301-py-abc-1";
+        assert!(!duplicate(&s.send(1_000, &[(job, 1)]).await), "the first attempt commits; its answer is lost");
+        assert!(duplicate(&s.send(180_000, &[(job, 1)]).await), "resent at 3 minutes: a duplicate, applied once");
+        assert_eq!(mark(&lake, job).await, Some(1), "still kept: the deadline is 301 s");
+        assert!(duplicate(&s.send(301_000 + retry_ms() - 1, &[(job, 1)]).await), "inside the window after the deadline");
+        s.tend(301_000 + retry_ms()).await; // (the upkeep at the mark's due time settles it: then it is gone)
+        assert!(!duplicate(&s.send(301_000 + retry_ms() + 1_000, &[(job, 1)]).await), "past it, no client sends it: taken as new");
+        let older = "sql:auto-py-old-1";
+        assert!(!duplicate(&s.send(400_000, &[(older, 1)]).await));
+        s.tend(400_000 + retry_ms()).await;
+        assert!(!duplicate(&s.send(580_000, &[(older, 1)]).await), "an id with no deadline keeps the short window only");
+        done(lake, dir).await
+    }
+
+    /// A mark whose `kept_ms` is 0 (a Kafka producer, say) is kept for good, as every mark was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mark_kept_for_good_stays() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.send(0, &[("kafka:k", 1)]).await;
+        s.send(10_000_000, &[("kafka:z", 1)]).await;
+        s.tend(10_000_000).await;
+        assert_eq!(mark(&lake, "kafka:k").await, Some(1));
+        assert_eq!(expiry(&lake, 0, "kafka:k").await, None, "no expiry key");
+        assert!(duplicate(&s.send(10_000_001, &[("kafka:k", 1)]).await), "still a duplicate, long after");
+        done(lake, dir).await
+    }
+
+    /// A new sequencer expires nothing in its first retry window, though a key an earlier leader wrote is due.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_expires_in_a_new_sequencers_first_window() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(producer_key("sql:auto-py-old"), json(&1u64)), (expiry_key(100_000, "sql:auto-py-old"), json(&1u64))], &[]).await?;
+        let mut s = Seq::start(&lake, 50_000).await?;
+        s.tend(100_500).await;
+        assert_eq!(mark(&lake, "sql:auto-py-old").await, Some(1), "due, but inside this sequencer's first window");
+        s.tend(50_000 + retry_ms() - 1).await;
+        assert_eq!(mark(&lake, "sql:auto-py-old").await, Some(1), "still inside it");
+        s.tend(50_000 + retry_ms()).await;
+        assert_eq!(mark(&lake, "sql:auto-py-old").await, None, "past it, the due mark goes");
+        done(lake, dir).await
+    }
+
+    /// A lake nobody writes to gets no commit of its sequencer's: the old marks' pass that found nothing leaves its state
+    /// to the first commit (a backup's first run takes a place that holds only a new lake's keys, `backup::own`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lake_nobody_writes_to_gets_no_upkeep_commit() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        assert_eq!(s.tend(0).await, 0, "the pass found nothing");
+        assert_eq!(s.tend(retry_ms() + 1).await, 0, "nor is anything due");
+        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, None, "nothing written");
+        s.send(retry_ms() + 2, &[("sql:auto-py-a-1", 1)]).await;
+        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")), "the first commit carries the pass's state");
+        let mut again = Seq::start(&lake, retry_ms() + 3).await?; // (a new leader: the pass is done)
+        assert_eq!(again.tend(retry_ms() + 3).await, 0, "the mark isn't keyed a second time");
+        done(lake, dir).await
+    }
+
+    /// A backup's lake (`frozen`) takes no commit of its sequencer's, so its upkeep writes nothing, its marks due or not,
+    /// and isn't due again for a minute: no write refused over and over, no loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_backups_upkeep_writes_nothing() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.tend(0).await;
+        s.send(1, &[("sql:auto-py-a-1", 1)]).await;
+        lake.cat.frozen.store(true, std::sync::atomic::Ordering::Relaxed);
+        let now = retry_ms() + 10;
+        assert_eq!(s.tend(now).await, 0, "nothing written");
+        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, Some(1), "the due mark stays");
+        assert!(s.producers.wait(now, true).is_some_and(|ms| ms >= RECHECK), "a look again in a minute: {:?}", s.producers.wait(now, true));
+        done(lake, dir).await
+    }
+
+    /// The old marks' pass: marks written before this code get expiry keys in the first upkeep commit that runs it,
+    /// once, and then it is done for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_old_marks_pass_keys_each_mark_once() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(producer_key("sql:auto-py-a-1"), json(&1u64)), (producer_key("sql:nightly"), json(&3u64)), (producer_key("kafka:k"), json(&1u64))], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.tend(0).await;
+        assert_eq!(expiry(&lake, retry_ms(), "sql:auto-py-a-1").await, Some(1), "a retry-window mark, due its window from the pass");
+        assert_eq!(expiry(&lake, crate::store::retention_ms(), "sql:nightly").await, Some(3), "a named job's mark, due the named window");
+        assert_eq!(expiry(&lake, retry_ms(), "kafka:k").await, None, "kept for good: no key");
+        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")), "the pass is finished");
+        assert_eq!(s.tend(1).await, 0, "a finished pass writes nothing more");
+        assert_eq!(lake.cat.tallies().map(|t| t.1), Some(2));
+        s.tend(retry_ms()).await;
+        assert_eq!(mark(&lake, "sql:auto-py-a-1").await, None, "its key is due: the mark goes");
+        assert_eq!(mark(&lake, "sql:nightly").await, Some(3), "a named job's mark stays for its window");
+        done(lake, dir).await
+    }
+
+    /// The gauges (`Catalog::tallies`) are the scan's counts after commits, expiries and a restart: the overlay counts its keys
+    /// as they change, so a scrape reads two numbers and no range is scanned under the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gauges_are_the_scans_counts_after_commits_and_expiries() -> Result<()> {
+        // (marks: `p/` keys, expiries: `g/` keys before the old marks' marker, counted as a scan counts them)
+        async fn scanned(lake: &Lake) -> Result<Option<(usize, usize)>> {
+            let marks = lake.cat.scan_first("p/", "p0", usize::MAX).await?.len();
+            let expiries = lake.cat.scan_first(EXPIRY, "g/~", usize::MAX).await?.len();
+            Ok(Some((marks, expiries)))
+        }
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.tend(0).await; // (the old marks' pass, as a sequencer's start runs it: none yet)
+        s.send(0, &[("sql:auto-py-a-1", 1), ("kafka:k", 1)]).await;
+        s.send(10, &[("sql:auto-py-b-1", 1)]).await;
+        s.send(20, &[("sql:auto-py-a-1", 2)]).await; // (a's next mark: its first expiry stays until it is due)
+        lake.cat.commit(vec![(producer_key("emit:v"), json(&1u64))], &[]).await?; // (a view's progress: a `p/` key too)
+        assert_eq!(lake.cat.tallies(), Some((4, 3)), "four marks, three expiries");
+        assert_eq!(lake.cat.tallies(), scanned(&lake).await?);
+        s.tend(120_010).await; // (due: a's first expiry, whose seq is gone, and b's, which goes with b's mark)
+        assert_eq!(lake.cat.tallies(), Some((3, 1)));
+        assert_eq!(lake.cat.tallies(), scanned(&lake).await?);
+        s.tend(200_000).await; // (a's last expiry is due: its mark goes)
+        assert_eq!(lake.cat.tallies(), Some((2, 0)));
+        assert_eq!(lake.cat.tallies(), scanned(&lake).await?);
+        drop(s);
+        lake.cat.close().await?;
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?; // (a restart as the leader counts what the catalog holds)
+        assert_eq!(lake.cat.tallies(), scanned(&lake).await?, "after a restart");
+        done(lake, dir).await
+    }
+
+    /// The pass takes `PER_COMMIT` keys an upkeep commit, its cursor in the marker, and a new leader resumes from it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_old_marks_pass_takes_ten_thousand_a_commit_and_resumes() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit((0..=PER_COMMIT).map(|i| (producer_key(&format!("sql:auto-py-py-{i:05}")), json(&1u64))).collect(), &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        s.tend(0).await;
+        assert_eq!(lake.cat.tallies().map(|t| t.1), Some(PER_COMMIT), "the first 10 000 keyed by one upkeep commit");
+        assert_ne!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")), "not finished yet");
+        let mut s = Seq::start(&lake, 1).await?; // (a new leader: the cursor is in the catalog)
+        s.tend(1).await;
+        assert_eq!(lake.cat.tallies().map(|t| t.1), Some(PER_COMMIT + 1), "the rest keyed, each once");
+        assert_eq!(lake.cat.get::<serde_json::Value>(OLD_MARKS).await?, Some(serde_json::json!("Done")));
+        done(lake, dir).await
+    }
+
+    /// A leader's start counts the rows still to tier (`lake.backlog`, which backpressure waits on): each table's rows in
+    /// the log after its own mark, read from its entry's mark alone. A table with no entry (dropped) counts none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leaders_start_counts_each_tables_rows_after_its_mark() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let entry = |tiered: u64| {
+            let mut m = TableMeta::default();
+            m.tiered = tiered;
+            json(&m)
+        };
+        let seg = |parts: &[(&str, u64)]| json(&Segment { path: "x".into(), parts: parts.iter().map(|(t, rows)| (t.to_string(), vec![(0, 1, *rows)])).collect(), ts_ms: 1, ..Default::default() });
+        let puts = vec![
+            (table_key("a"), entry(2)), // (its files hold the log to segment 2)
+            (table_key("b"), entry(0)),
+            (seg_key(1), seg(&[("a", 10)])),
+            (seg_key(2), seg(&[("a", 5), ("b", 7), ("gone", 100)])),
+            (seg_key(3), seg(&[("b", 3)])),
+            (seg_key(4), seg(&[("a", 2)])),
+            ("n".to_string(), json(&5u64)),
+        ];
+        lake.cat.commit(puts, &[]).await?;
+        let marks: Vec<u64> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(_, m)| m.tiered).collect();
+        assert_eq!(marks, [2, 0], "the entries' marks, parsed whole");
+        let leads = Sequencer::start(lake.clone(), None).await?;
+        assert_eq!(lake.backlog.load(Ordering::Relaxed), 2 + 7 + 3, "a's after segment 2, all of b's, none of the dropped table's");
+        drop(leads);
+        done(lake, dir).await
+    }
+}
+
+#[cfg(test)]
+mod manifest {
+
+    /// A file a write puts in isn't sealed before its commit stamps it (`stamps::stamp` reads no manifest), so each sealed
+    /// file carries the commit that put it in; a record not stamped yet seals as before.
+    #[tokio::test]
+    async fn a_file_is_sealed_once_its_commit_has_stamped_it() -> anyhow::Result<()> {
+        use crate::store::{DataFile, Made, TableMeta};
+        let lake = crate::store::Lake::open(&format!("memory://seal-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let file = |n: usize, since: u64| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 1, bytes: 10, ord: n as u64, since, ..Default::default() };
+        for stamped in [5, 0] {
+            let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+            meta.stamped = stamped;
+            meta.files = (0..crate::manifest::INLINE).map(|n| file(n, stamped)).chain((crate::manifest::INLINE..crate::manifest::INLINE + 100).map(|n| file(n, 0))).collect();
+            let told: std::collections::BTreeSet<u64> = crate::manifest::to_seal(&meta).iter().map(|f| f.ord).collect();
+            let all: std::collections::BTreeSet<u64> = meta.files.iter().map(|f| f.ord).collect();
+            assert!(crate::manifest::seal(&lake, &format!("t{stamped}"), &mut meta).await?);
+            let inline: Vec<u64> = meta.files.iter().map(|f| f.ord).collect();
+            assert_eq!(told, all.difference(&inline.iter().copied().collect()).copied().collect(), "to_seal tells what seal takes (12-07 audit L1)");
+            match stamped {
+                0 => assert_eq!(inline, (crate::manifest::INLINE + 100 - crate::manifest::SEAL..crate::manifest::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the newest SEAL"),
+                _ => assert_eq!(inline, (crate::manifest::INLINE..crate::manifest::INLINE + 100).map(|n| n as u64).collect::<Vec<_>>(), "the new ones, all of them"),
+            }
+        }
+        Ok(())
+    }
+
+    /// A merge whose round seals in the same write (`tier::tidy`): its merged file takes an old file's place in the order,
+    /// yet stays inline till its commit has stamped it, so an earlier version doesn't hold it beside the files it replaced
+    /// (daily audit 12-06 H1: a share read at a past version counted the merged rows twice).
+    #[tokio::test]
+    async fn a_merge_sealed_in_its_round_is_not_in_the_versions_before_it() -> anyhow::Result<()> {
+        use crate::store::{json, table_key, DataFile, Made, TableMeta};
+        let lake = crate::store::Lake::open(&format!("memory://merge-seal-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::format::alone(&lake).await?; // (format 17: every entry stamped)
+        let file = |n: usize| DataFile { path: format!("data/t/data/f{n}.parquet"), rows: 2, bytes: 10, ord: n as u64, ..Default::default() };
+        let commit = async |meta: &TableMeta| -> anyhow::Result<TableMeta> {
+            lake.cat.commit(vec![(table_key("t"), json(meta))], &[]).await?;
+            Ok((*lake.table_meta_if("t").await?.expect("there")).clone())
+        };
+        let mut meta = TableMeta::made(Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        meta.files = (0..crate::manifest::INLINE + 40).map(file).collect();
+        let mut meta = commit(&meta).await?;
+        let first = meta.at;
+        // (the two oldest merged into one that takes the first's place in the order, then sealed in the same write)
+        let gone: Vec<DataFile> = meta.files.drain(..2).collect();
+        meta.discard(&gone);
+        meta.files.push(DataFile { path: "data/t/data/merged.parquet".into(), rows: 4, ord: 0, ..file(0) });
+        assert!(crate::manifest::seal(&lake, "t", &mut meta).await?);
+        let meta = commit(&meta).await?;
+        let mut held: Vec<String> = crate::stamps::files_at(&meta, first).expect("told").map(|f| f.path.clone()).collect();
+        for m in crate::manifest::list(&lake, &meta).await? {
+            held.extend(crate::manifest::files(&lake, &m).await?.into_iter().filter(|f| crate::stamps::held_at(f, first)).map(|f| f.path));
+        }
+        held.sort();
+        let mut want: Vec<String> = (0..crate::manifest::INLINE + 40).map(|n| file(n).path).collect();
+        want.sort();
+        assert_eq!(held, want, "the first version's files: not the merged one");
+        Ok(())
+    }
+
+    /// A lake's manifests are its own (`Lake::manifests`): the same path in two lakes of one process reads each lake's object,
+    /// and what one lake reads is kept in its cache alone. (They were the node's, keyed by path alone: a second lake with an
+    /// object at the same path read the first one's.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_same_path_in_two_lakes_reads_each_lakes_own_object() -> anyhow::Result<()> {
+        use crate::ledger::Charged;
+        let dirs = [0, 1].map(|_| std::env::temp_dir().join(format!("pondra-manifests-{}", uuid::Uuid::new_v4())));
+        let a = crate::store::Lake::open(dirs[0].to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let b = crate::store::Lake::open(dirs[1].to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let path = "tables/t/list-of-a-test.zst";
+        for (lake, words) in [(&a, "a's"), (&b, "b's")] {
+            lake.put(path, zstd::encode_all(words.as_bytes(), 3)?).await?;
+        }
+        assert_eq!(crate::manifest::object(&a, path).await?.as_slice(), b"a's");
+        assert!(a.manifests.held() > 0 && b.manifests.held() == 0, "a's read is kept in a's cache alone");
+        assert_eq!(crate::manifest::object(&b, path).await?.as_slice(), b"b's", "b reads its own object at the same path");
+        for (lake, dir) in [a, b].into_iter().zip(&dirs) {
+            lake.cat.close().await?;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod partition {
+    use crate::partition::*;
+    use datafusion::arrow::array::{ArrayRef, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType};
+    use std::sync::Arc;
+    use datafusion::arrow::array::{StringArray};
+
+    #[test]
+    fn reads_every_form() {
+        let s = Spec::parse("day(ts), bucket(16, id), truncate(3, \"Name\"), region").unwrap();
+        assert_eq!(s.fields.iter().map(text_of).collect::<Vec<_>>(), ["day(ts)", "bucket(16, id)", "truncate(3, Name)", "region"]);
+        assert_eq!(s.columns(), ["ts", "id", "Name", "region"]);
+        let cols = |t: &str| vec![("ts".to_string(), "Timestamp(Microsecond, None)".to_string()), ("id".to_string(), "Int64".to_string()), ("Name".to_string(), t.to_string()), ("region".to_string(), "Utf8".to_string())];
+        s.check(&cols("Utf8")).unwrap();
+        assert!(s.check(&cols("Float64")).is_err(), "truncate of a float");
+        assert!(Spec::parse("bucket(0, id)").is_err() && Spec::parse("bucket(id)").is_err() && Spec::parse("week(ts)").is_err() && Spec::parse("day(ts").is_err());
+        assert!(Spec::parse("id, id").unwrap().check(&cols("Utf8")).is_err(), "a field twice");
+        assert!(Spec::parse("day(id)").unwrap().check(&cols("Utf8")).is_err(), "day of a number");
+        let file = crate::column_types::stored("file").map(|t| crate::answer::type_name(&t)).expect("FILE's struct");
+        assert!(Spec::parse("Name").unwrap().check(&cols(&file)).is_err(), "a FILE's struct names no part");
+    }
+
+    /// An INET column's part is its address as the type shows it, never its bytes cast to text (which Arrow refuses).
+    #[tokio::test]
+    async fn an_inet_column_splits_by_its_address() {
+        use datafusion::arrow::datatypes::{Field as F, Schema};
+        let field = crate::column_types::mark(F::new("ip", DataType::FixedSizeBinary(crate::column_types::inet::WIDTH as i32), true), &crate::column_types::INET);
+        let text: ArrayRef = Arc::new(StringArray::from(vec![Some("10.0.0.1"), Some("2001:db8::1"), None, Some("10.0.0.1")]));
+        let ip = crate::column_types::parsed(&text, &field).expect("a type with parse").unwrap();
+        let b = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![ip]).unwrap();
+        let parts = split("ip", vec![b]).await.unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>();
+        assert_eq!(parts, [("10.0.0.1".into(), 2), ("2001:db8::1".into(), 1), ("null".into(), 1)]);
+    }
+}
+
+#[cfg(test)]
+mod pins {
+    use crate::pins::*;
+
+    #[test]
+    fn the_oldest_reader_of_any_kind_holds_and_none_holds_nothing() {
+        assert_eq!(span([None, None]), None);
+        assert_eq!(span([Some((5, 9)), None, Some((3, 7))]), Some((3, 9)));
+        let names: Vec<_> = crate::registry::get().section::<Pins>().names().collect();
+        for kind in ["branches", "tasks", "views run again", #[cfg(feature = "doors")] "consumer groups"] {
+            assert!(names.contains(&kind), "{kind} are a kind of reader: {names:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod records {
+    use crate::records::*;
+    use crate::registry::{Section};
+
+    #[test]
+    fn this_builds_prefixes_are_one_owners_each() {
+        let r = crate::registry::get();
+        assert!(Prefixes::check(r.section::<Prefixes>(), r).is_ok());
+        for (key, owner) in [("t/orders", "kind table"), ("q/eu", "kind view, external table"), ("s/00000000000000000001", "store"), ("c", "store"), ("pn/7", "branch"), ("ex/geo/cells", "records"), ("dep/t/q/v", "ddl")] {
+            assert_eq!(crate::records::owner(key).as_deref(), Some(owner), "{key}");
+        }
+        assert_eq!(crate::records::owner("cx"), None, "a single key covers only itself");
+        assert_eq!(of_extension("geo"), "ex/geo/");
+        assert!(rows(r).iter().any(|row| row["prefix"] == "fd/" && row["owner"] == "feeds"));
+    }
+
+    #[test]
+    fn the_rights_are_marked_by_their_owners() {
+        let r = crate::registry::get();
+        let mut marked = r.section::<Rights>().0.clone();
+        marked.sort();
+        assert_eq!(marked, ["ip/", "tg/", "u/", "z/auth", "z/protect", "z/signed"], "users and roles, identity providers, tags (which rules on tagged columns read), the lake's keys, its protection and its signed mark");
+        let rights = r.section::<Rights>();
+        for (key, moves) in [("u/ann", true), ("ip/acme", true), ("z/auth", true), ("z/signed", true), ("tg/at", true), ("z/protect", true), ("z/authx", false), ("t/orders", false), ("c", false)] {
+            assert_eq!(rights.moves(key), moves, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kinds_records_are_read_and_written_one_way() {
+        assert_eq!(end("t/"), "t0");
+        assert_eq!(crate::store::TABLES.name_of("t/a.b"), Some("a.b"));
+        assert_eq!(crate::store::TABLES.name_of("v/a"), None);
+        assert_eq!(crate::kinds::kind("table").unwrap().prefix, crate::store::TABLES.prefix);
+        let lake = crate::store::Lake::open(&format!("memory://records-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
+        let (ka, va) = crate::store::TABLES.put("a", &crate::store::TableMeta::default());
+        let (kb, vb) = crate::store::TABLES.put("b", &crate::store::TableMeta::default());
+        lake.cat.commit(vec![(ka, va), (kb, vb)], &[]).await.expect("a commit in memory");
+        assert!(crate::store::TABLES.get(&lake.cat, "a").await.expect("a read").is_some());
+        let names: Vec<String> = crate::store::TABLES.all(&lake.cat).await.expect("a scan").into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+}
+
+#[cfg(test)]
+mod replica {
+    use crate::store::{Delta, Lake};
+    use std::sync::{Arc};
+    use crate::replica::{recover, ReplicaLog};
+
+    /// A new leader reads what it recovered at once: the log segments the old leader's followers held are under its read
+    /// mark (`Lake::visible`) as `recover` ends, as a follower's commit puts them there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_leader_reads_what_it_recovered() -> anyhow::Result<()> {
+        let url = format!("memory://recovered-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let (at, n, before) = (lake.cat.committed(), lake.cat.get::<u64>("n").await?.unwrap_or(1), lake.visible());
+        let held = ReplicaLog::open(std::env::temp_dir().join(format!("pondra-recovered-{}", uuid::Uuid::new_v4().simple())))?;
+        for i in 1..=3 {
+            held.hold(6, &Arc::new(Delta { id: at + i, puts: vec![("n".into(), serde_json::to_vec(&(n + i))?.into())], deletes: vec![] }))?;
+        }
+        assert_eq!(recover(&lake, "me", 7, Some(&held)).await?, 3, "the three commits the bucket lacked");
+        assert_eq!(lake.visible(), before + 3, "their log segments are read at once");
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod store {
+    use crate::store::*;
+    use anyhow::{Result};
+    use bytes::Bytes;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use object_store::{ObjectStore};
+    use crate::kv::{self, Kv, Written};
+    use std::collections::{BTreeMap};
+    use std::sync::atomic::{Ordering::Relaxed};
+    use std::sync::{Arc};
+    use crate::clock::Instant;
+    use std::time::Duration;
+
+    /// Format 5's fields as 0.80 wrote them, `columns` first and always, each other one only when it holds anything: what
+    /// `Record` writes from the list, without making the fields.
+
+    /// The engine gives every lake its sessions and the memory watch (`EngineHooks`), and Delta and Iceberg say which of
+    /// a lake's files they publish (`Published`): the catalog names none of them.
+    #[test]
+    fn the_engine_and_the_extensions_give_a_lake_what_it_doesnt_name() {
+        let e = engine().expect("the engine registers its hooks");
+        assert!(e.session.is_some() && e.on_a_page.is_some() && e.roots.is_some() && e.wake.is_some());
+        assert!(published("data/t/_delta_log/00000000000000000000.json"), "Delta's log");
+        assert!(published("data/t/metadata/v1.metadata.json"), "Iceberg's metadata");
+        assert!(!published("data/t/part-0.parquet") && !published("files/notes.csv") && !published("log/00000000000000000001"));
+    }
+
+    /// A commit that changes who may do what moves the rights version (`moves_rights`): users, roles, grants and tokens,
+    /// identity providers, the lake's keys and its signed mark, put or deleted, and a change of tags (`about::TAGGED`). A
+    /// table's rows or entry don't.
+    #[test]
+    fn rights_move_with_users_providers_and_keys() {
+        let d = |puts: &[&str], deletes: &[&str]| Delta { id: 9, puts: puts.iter().map(|k| (k.to_string(), Bytes::new())).collect(), deletes: deletes.iter().map(|k| k.to_string()).collect() };
+        for (puts, deletes, moves) in [
+            (&["u/ann", "c"][..], &[][..], true),
+            (&["c"], &["u/ann"], true),
+            (&["ip/acme", "c"], &[], true),
+            (&["z/auth"], &[], true),
+            (&["z/signed"], &[], true),
+            (&["t/orders", "d/3", "s/3", "c", "n"], &[], false),
+            (&["c"], &["p/sql:1"], false),
+            (&["e/stripe", "v/u_view"], &[], false),
+            (&["t/orders", "tg/at"], &[], true),
+        ] {
+            assert_eq!(moves_rights(crate::registry::get().find::<crate::records::Rights>(), &d(puts, deletes)), moves, "{puts:?} {deletes:?}");
+        }
+    }
+
+    /// Whoever follows the rights (`rights_changed`) is told of a commit that moves them once it is applied, with the
+    /// version it moved them to; a commit that moves none tells nobody (a stream that goes on wakes for a revoke, not for
+    /// every write: `rights::follow_until`, step 6 piece 4).
+    #[tokio::test]
+    async fn a_commit_that_moves_the_rights_tells_whoever_follows_them() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-rights-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let mut moved = lake.cat.rights_changed();
+        assert_eq!(*moved.borrow(), lake.cat.rights_version(), "the version as it opened");
+        assert!(!moved.has_changed()?, "nothing moved since it asked");
+        lake.cat.commit(vec![("t/x".into(), b"1".to_vec())], &[]).await?;
+        assert!(!moved.has_changed()?, "a table's entry moves no rights");
+        lake.cat.commit(vec![("u/ann".into(), b"{}".to_vec())], &[]).await?;
+        assert!(moved.has_changed()?, "a user's record does");
+        assert_eq!(*moved.borrow_and_update(), lake.cat.rights_version());
+        assert_eq!(lake.cat.rights_version(), lake.cat.committed(), "to the commit that moved them");
+        lake.cat.commit(vec![], &["u/ann".to_string()]).await?;
+        assert!(moved.has_changed()?, "and so does its delete");
+        drop(lake);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A follower that missed commits in its stream moves its rights, and wakes whoever follows them, only once its view
+    /// has passed the gap: a REVOKE among the missed commits is in place before a stream signs in again (11-30 audit M3:
+    /// it was woken at once, signed in again on the old grants, and stamped with the new version).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gap_in_the_stream_tells_the_rights_once_the_view_has_passed_it() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-gap-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(vec![("t/x".into(), b"1".to_vec())], &[]).await?;
+        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        let moved = reader.cat.rights_changed();
+        let before = reader.cat.rights_version();
+        // Two commits that move rights; the reader's stream brings only the second.
+        writer.cat.commit(vec![("u/ann".into(), b"{}".to_vec())], &[]).await?;
+        writer.cat.commit(vec![("u/bob".into(), b"{}".to_vec())], &[]).await?;
+        let n = writer.cat.committed();
+        reader.cat.apply(&Delta { id: n, puts: vec![("u/bob".into(), Bytes::from_static(b"{}")), ("c".into(), Bytes::from(json(&n)))], deletes: vec![] });
+        assert!(!moved.has_changed()?, "nobody is told while the commit before {n} is not readable here");
+        assert_eq!(reader.cat.rights_version(), before, "the rights stay where they were");
+        writer.cat.checkpoint().await?;
+        let since = Instant::now();
+        while reader.cat.view_now().await? < n - 1 {
+            anyhow::ensure!(since.elapsed() < Duration::from_secs(10), "the reader's view never passed the gap");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        reader.cat.refresh().await?;
+        assert!(moved.has_changed()?, "told once the view has passed the gap");
+        assert_eq!(reader.cat.rights_version(), n, "to the last commit that moved them");
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The segments a table's read looks at (`segments_naming`, step 5 piece 10): among 200 of another table's since its
+    /// mark, its own one alone, at one record read; its new one once written again; every one where none are known (commits
+    /// that never arrived); on a follower, every one before its seed, after it none of its seed's or the streamed ones naming
+    /// another table; on a leader just started, none of its catalog's naming another (`Touched::log_from`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tables_read_skips_the_segments_naming_it_not() -> Result<()> {
+        // (the segments read, by number, and the catalog records it took)
+        async fn naming(lake: &Lake, table: &str, after: u64) -> (Vec<u64>, u64) {
+            let reads = || lake.node.metrics.catalog_reads.load(Relaxed);
+            let before = reads();
+            let got = lake.cat.segments_naming(table, after, "s0").await.unwrap();
+            (got.iter().map(|(k, _)| k[2..].parse().unwrap()).collect(), reads() - before)
+        }
+        let put = |n: u64, table: &str| {
+            let seg = Segment { parts: BTreeMap::from([(table.to_string(), vec![(0, 0, 1)])]), ..Default::default() };
+            vec![(seg_key(n), json(&seg)), ("n".to_string(), json(&(n + 1)))]
+        };
+        let dir = std::env::temp_dir().join(format!("pondra-naming-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(put(1, "a"), &[]).await?;
+        for n in 2..=201 {
+            writer.cat.commit(put(n, "b"), &[]).await?;
+        }
+        assert_eq!(naming(&writer, "a", 0).await, (vec![1], 1), "a's one segment, not b's 200 after it");
+        assert_eq!(naming(&writer, "a", 1).await, (vec![], 0), "none after a's last");
+        assert_eq!(naming(&writer, "b", 0).await.0, (1..=201).collect::<Vec<u64>>(), "b's last is the log's newest: every one");
+        assert_eq!(naming(&writer, "c", 0).await, (vec![], 0), "a table no segment names");
+        writer.cat.commit(put(202, "a"), &[]).await?;
+        writer.cat.commit(put(203, "b"), &[]).await?;
+        assert_eq!(naming(&writer, "a", 201).await, (vec![202], 1), "a written again: its new one");
+        writer.cat.touched.lock().unwrap().all(writer.cat.committed()); // (as after commits that never arrived)
+        assert_eq!(naming(&writer, "a", 0).await.0.len(), 203, "none known: every one");
+
+        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(naming(&reader, "a", 0).await.0.len(), 203, "a follower knows none before its seed: every one");
+        assert_eq!(naming(&reader, "a", 202).await, (vec![], 0), "its seed's segments, each noted: none after a's last names it");
+        assert_eq!(naming(&reader, "b", 202).await, (vec![203], 1), "b's last, from its seed");
+        let n = writer.cat.committed() + 1;
+        let streamed = put(204, "b").into_iter().map(|(k, v)| (k, Bytes::from(v))).chain([("c".to_string(), Bytes::from(json(&n)))]).collect();
+        reader.cat.apply(&Delta { id: n, puts: streamed, deletes: vec![] });
+        assert_eq!(naming(&reader, "a", 203).await, (vec![], 0), "the streamed one names b, not a");
+        assert_eq!(naming(&reader, "b", 203).await.0, vec![204], "and b reads it");
+        let whole = |keys: &[&str]| keys.iter().map(|k| (k.to_string(), Bytes::new())).collect::<BTreeMap<String, Bytes>>();
+        assert_eq!(last_segment(&whole(&["c", &seg_key(7), &seg_key(9), "t/a"]), 1), 9, "a segment past its \"n\" (put without it)");
+        assert_eq!(last_segment(&whole(&["c", &seg_key(7)]), 12), 11, "its \"n\" past its last segment (a commit's numbers)");
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        let again = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(naming(&again, "a", 202).await, (vec![], 0), "a leader's start notes every segment its catalog holds");
+        assert_eq!(naming(&again, "b", 202).await, (vec![203], 1), "and b's last");
+        again.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A kept answer's stamp (`seen`, `still`) holds until what it read changes: a commit to another table, a table's rows
+    /// where it read only the entry, or a quiet commit where it read the rows, keeps it; a view, a table's entry, or a commit
+    /// that never arrived (the gap) doesn't.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamp_holds_until_what_it_read_changes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-stamp-{}", uuid::Uuid::new_v4()));
+        let seg = |table: &str| json(&Segment { parts: BTreeMap::from([(table.to_string(), vec![(0, 0, 1)])]), ..Default::default() });
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(vec![("t/a".into(), b"1".to_vec())], &[]).await?;
+        let at = writer.cat.version().expect("a leader's version");
+        let (rows, entry) = (writer.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version"), writer.cat.seen(["a".to_string()], Part::Entries, at).expect("read at its version"));
+        assert!(writer.cat.still(&rows) && writer.cat.still(&entry), "as made");
+        writer.cat.commit(vec![("s/3".into(), seg("b"))], &[]).await?;
+        assert!(writer.cat.still(&rows), "a segment for b changes nothing a read of a sees");
+        writer.cat.commit(vec![("s/4".into(), seg("a"))], &[]).await?;
+        assert!(!writer.cat.still(&rows), "a segment for a changes its rows");
+        assert!(writer.cat.still(&entry), "and not its entry");
+        writer.cat.commit(vec![("t/a".into(), b"2".to_vec())], &[]).await?;
+        assert!(!writer.cat.still(&entry), "a table's entry does");
+        let at = writer.cat.version().expect("a leader's version");
+        let fresh = writer.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version");
+        writer.cat.commit(vec![("q/v".into(), b"{}".to_vec())], &[]).await?;
+        assert!(!writer.cat.still(&fresh), "a view's record changes what a read may see");
+        let at = writer.cat.version().expect("a leader's version");
+        writer.cat.commit(vec![("s/5".into(), seg("a"))], &[]).await?;
+        assert!(writer.cat.seen(["a".to_string()], Part::Rows, at).is_none(), "a commit to a after the version it was made at: not kept");
+        // A quiet commit (a round's marks moved, a segment let go: tier.rs) puts a's entry and changes no rows a read sees.
+        let at = writer.cat.version().expect("a leader's version");
+        let (rows, entry) = (writer.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version"), writer.cat.seen(["a".to_string()], Part::Entries, at).expect("read at its version"));
+        writer.cat.commit(vec![("t/a".into(), b"3".to_vec()), (QUIET.into(), json(&true))], &["s/5".into()]).await?;
+        assert!(writer.cat.still(&rows), "a quiet commit keeps what read a's rows");
+        assert!(!writer.cat.still(&entry), "and not what read its entry");
+        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        let at = reader.cat.version().expect("a streamed reader holds the whole catalog");
+        let kept = reader.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version");
+        // A commit that never arrived: what it changed is unknown, so nothing read before it is kept.
+        let n = writer.cat.committed();
+        reader.cat.apply(&Delta { id: n + 2, puts: vec![("c".into(), Bytes::from(json(&(n + 2))))], deletes: vec![] });
+        assert!(!reader.cat.still(&kept), "a gap in the stream keeps nothing");
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `scan_first` is the first keys of a range, in key order, and `count` counts the range as the catalog holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_first_takes_the_first_keys_of_a_range() -> Result<()> {
+        // (a lake opened to write: its commits are applied by `Lake::open`'s `commits`, which a bare
+        // `Catalog::writer` never starts, so its `commit` would wait for ever)
+        let dir = std::env::temp_dir().join(format!("pondra-scan-first-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        lake.cat.commit((0..5u8).map(|i| (format!("g/{i}"), vec![i])).chain([("h/x".to_string(), vec![9])]).collect(), &[]).await?;
+        let first: Vec<String> = lake.cat.scan_first("g/", "g0", 3).await?.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(first, ["g/0", "g/1", "g/2"]);
+        assert_eq!(lake.cat.scan_first("g/", "g0", 99).await?.len(), 5);
+        assert_eq!(lake.cat.tallies().map(|t| t.1), Some(5), "five expiries; `h/x` is neither");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `scan_page` pages a range by the keys `keep` allows: nothing lost or doubled, the keys it refuses between the pages
+    /// don't stop it, and every page reads the one commit (on a memory lake, which the overlay answers).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_page_pages_a_range_past_the_keys_it_refuses() -> Result<()> {
+        let url = format!("memory://scan-page-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        lake.cat.commit((0..12u8).map(|i| (format!("g/{i:02}"), vec![i])).collect(), &[]).await?;
+        let may = |k: &str| !matches!(k, "g/03" | "g/04" | "g/05" | "g/10");
+        let (mut got, mut from, mut ats) = (Vec::new(), "g/".to_string(), Vec::new());
+        loop {
+            let (page, at) = lake.cat.scan_page(&from, "g0", 3, may).await?;
+            ats.push(at);
+            let Some(last) = page.last().map(|(k, _)| k.clone()) else { break };
+            from = format!("{last}\0"); // (the next key past this page's last)
+            got.extend(page.into_iter().map(|(k, _)| k));
+        }
+        assert_eq!(got, ["g/00", "g/01", "g/02", "g/06", "g/07", "g/08", "g/09", "g/11"], "the kept keys, once each, in order");
+        assert!(ats.iter().all(|&a| a == lake.cat.committed()) && ats.len() == 4, "three pages and the empty one, all as of the one commit");
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// `moved_since`: a commit outside the range doesn't move a read of it since an earlier commit, and one inside does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moved_since_sees_a_commit_in_the_range_and_not_one_outside() -> Result<()> {
+        let url = format!("memory://moved-since-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        lake.cat.commit(vec![("g/1".to_string(), vec![1])], &[]).await?;
+        let since = lake.cat.committed();
+        lake.cat.commit(vec![("h/x".to_string(), vec![2])], &[]).await?;
+        let all = |_: &str| true;
+        let mid = lake.cat.committed();
+        assert!(!lake.cat.moved_since("g/", "g0", since, mid, all), "a commit outside the range doesn't move it");
+        lake.cat.commit(vec![("g/2".to_string(), vec![3])], &[]).await?;
+        let now = lake.cat.committed();
+        assert!(lake.cat.moved_since("g/", "g0", since, now, all), "a commit inside it does");
+        assert!(lake.cat.moved_since("g/", "g0", now, since, all), "read the other way round too");
+        assert!(!lake.cat.moved_since("g/", "g0", since, mid, all), "one past both reads is in neither");
+        assert!(!lake.cat.moved_since("g/", "g0", since, now, |k: &str| k != "g/2"), "one the reader may not see doesn't");
+        assert!(lake.cat.moved_since("x/", "x0", now, now + 2, all), "commits `recent` doesn't hold can't be told apart");
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// Two lakes a node opens share its one budget for query memory (`ledger::Ledger`): each lake's pool is its share of
+    /// it, and each lake's `memory` reads the line and what every lake holds on it. Another node's lake has a budget of its
+    /// own, on the same process's root (`ledger::Root`), which counts both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_lakes_of_a_node_share_its_one_line_for_queries() -> Result<()> {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+        let dirs = [0, 1, 2].map(|_| std::env::temp_dir().join(format!("pondra-ledger-{}", uuid::Uuid::new_v4())));
+        let node = crate::node_state::NodeState::unhosted();
+        let a = Lake::open(dirs[0].to_str().unwrap(), true, false, node.clone()).await?;
+        let b = Lake::open(dirs[1].to_str().unwrap(), true, false, node.clone()).await?;
+        let other = Lake::open(dirs[2].to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let ledger = |l: &Lake| l.rt.memory_pool.downcast_ref::<crate::ledger::LakePool>().expect("a lake's pool is its share of the line").ledger().clone();
+        assert!(Arc::ptr_eq(&ledger(&a), &ledger(&b)), "one budget for both");
+        assert!(Arc::ptr_eq(node.line.get().expect("made with the node's first lake"), &ledger(&a)), "the node's");
+        assert!(!Arc::ptr_eq(&ledger(&a), &ledger(&other)) && Arc::ptr_eq(ledger(&a).root(), ledger(&other).root()), "another node's: its own, on the one root");
+        let held = MemoryConsumer::new("a test's").register(&a.rt.memory_pool);
+        held.try_grow(1 << 20)?;
+        assert_eq!(b.memory(), (1 << 20, memory_limit()), "a's reservation counts on the budget b reads");
+        assert_eq!(b.rt.memory_pool.reserved(), 0, "and not in b's own pool");
+        assert_eq!(other.memory().0, 0, "nor on the other node's budget");
+        assert!(ledger(&other).root().reserved() >= 1 << 20, "but on the root (other tests' lakes may hold some of it meanwhile)");
+        drop(held);
+        for (lake, dir) in [a, b, other].into_iter().zip(&dirs) {
+            lake.cat.close().await?;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    /// What sizes itself by the queries' memory goes by its node's, not the process's (11-09 audit M9): a lake of a node
+    /// given 0.25 GB reads that line, its sessions carry it (`env::NodeMemory`) in its partitions, and its `string_agg`
+    /// refuses a group of 10 MB, past an eighth of a partition's share of it, which the process's memory would hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lake_goes_by_its_nodes_memory_not_the_processes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-node-memory-{}", uuid::Uuid::new_v4()));
+        let node = crate::node_state::NodeState::starting(crate::lifecycle::unhosted(), crate::settings::Values::of(&[("PONDRA_MEMORY_GB", "0.25")]));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, node.clone()).await?;
+        assert_eq!((node_memory(&node), lake.memory().1), (1 << 28, 1 << 28), "the node's own line");
+        let ctx = lake.session();
+        assert_eq!(crate::env::node_memory_of(ctx.state_ref().read().config(), || 0), 1 << 28, "its sessions carry it");
+        assert_eq!((lake.partitions(), ctx.state_ref().read().config().target_partitions()), (partitions_of(1 << 28), partitions_of(1 << 28)));
+        let long = "SELECT length(string_agg(repeat('x', 1000), ',')) AS n FROM generate_series(1, 10000)";
+        let e = match ctx.sql(long).await { Ok(df) => df.collect().await.map(|_| ()), Err(e) => Err(e) }.expect_err("a group past the node's cap").to_string();
+        assert!(e.contains("one group's string_agg passed"), "{e}");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A lake a process opens to write (a backup taken in it: `backup::take_here`) is let go with its
+    /// last handle: the loops `Lake::open` starts hold it weakly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lake_opened_to_write_goes_with_its_last_handle() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-dropped-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        lake.cat.commit(vec![("t/a".into(), b"1".to_vec())], &[]).await?;
+        lake.cat.close().await?;
+        let gone = Arc::downgrade(&lake);
+        drop(lake);
+        for _ in 0..100 {
+            if gone.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(gone.upgrade().is_none(), "the lake is still held");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A joined page's reader (`open_on`): its catalog is the kv it is given (a node's, over `kv::remote`), and its tables
+    /// are listed from that. Here the kv holds a folder lake's catalog as the writer sees it, and the folder is the files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_on_lists_the_tables_of_the_catalog_it_is_given() -> Result<()> {
+        /// A catalog that holds what it was given and takes no writes, as a node's catalog reads to a joined page.
+        struct Given(BTreeMap<String, Bytes>);
+        #[async_trait::async_trait]
+        impl Kv for Given {
+            async fn get(&self, key: &str, _: bool) -> Result<Option<Bytes>, kv::Error> {
+                Ok(self.0.get(key).cloned())
+            }
+            async fn scan(&self, range: std::ops::Range<Vec<u8>>, _: bool) -> Result<BTreeMap<String, Bytes>, kv::Error> {
+                Ok(self.0.iter().filter(|(k, _)| range.contains(&k.as_bytes().to_vec())).map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            fn is_writer(&self) -> bool {
+                false
+            }
+            async fn write(&self, _: &[(String, Bytes)], _: &[String]) -> Result<Arc<dyn Written>, kv::Error> {
+                Err(kv::Error::new(false, "a joined page's catalog takes no writes"))
+            }
+            async fn checkpoint(&self) -> Result<(), kv::Error> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), kv::Error> {
+                Ok(())
+            }
+        }
+        impl crate::ledger::Charged for Given {
+            fn held(&self) -> usize {
+                0
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("pondra-joined-{}", uuid::Uuid::new_v4()));
+        let folder = dir.to_str().unwrap().to_string();
+        let writer = Lake::open(&folder, true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let copied = writer.cat.kv.scan(b"".to_vec()..vec![0xff], false).await?;
+        assert!(copied.contains_key(&table_key("t")), "the writer's catalog holds its table");
+
+        let reader = Lake::open_on(&folder, false, Arc::new(Given(copied)), crate::node_state::NodeState::unhosted()).await?;
+        let tables = reader.cat.scan::<TableMeta>("t/", "t0").await?;
+        assert_eq!(tables.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec![table_key("t").as_str()]);
+
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A leader's snapshot of its catalog (`Catalog::snapshot`, `kv::snapshot`) holds what a read of the whole store finds
+    /// at its commit, byte for byte: entries flushed, in the WAL, changed and deleted, inline data too. A reader trusts it
+    /// while its term is the latest and nothing was written after it, and not once a commit or a newer term is there. One
+    /// is written only when the catalog changed, and the newest two are kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_holds_the_whole_catalog_and_is_trusted_only_while_nothing_is_newer() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-snapshot-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let commit = |puts: Vec<(&str, &str)>, deletes: &[&str]| {
+            let puts = puts.into_iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+            let deletes: Vec<String> = deletes.iter().map(|k| k.to_string()).collect();
+            let writer = writer.clone();
+            async move {
+                writer.cat.commit(puts, &deletes).await?;
+                writer.cat.wait_durable(writer.cat.committed()).await; // (in the bucket: nothing in flight)
+                anyhow::Ok(())
+            }
+        };
+        let many: Vec<(String, String)> = (0..400).map(|i| (format!("t/s{i:04}"), format!("{{\"i\":{i}}}"))).collect();
+        commit(many.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(), &[]).await?;
+        writer.cat.checkpoint().await?; // (some flushed, the rest in the WAL)
+        commit(vec![("t/s0001", "{\"i\":-1}"), ("d/00000000000000000009", "\u{1}inline")], &["t/s0002"]).await?;
+        assert!(writer.cat.snapshot(7).await?, "the leader's first");
+        assert!(!writer.cat.snapshot(7).await?, "nothing changed since");
+        let store = writer.store.clone();
+        let opened = |term: u64| crate::kv::snapshot::opened(&store, Box::pin(async move { Some(term) }), |mark| crate::kv::slate::written_after(store.clone(), mark));
+        let all = || b"".to_vec()..vec![0xff];
+        let whole = writer.cat.kv.scan_whole(all()).await?;
+        assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));
+        let read = opened(7).await.expect("trusted: nothing newer");
+        assert_eq!(read.scan(all(), false).await?, whole, "what a whole read finds, byte for byte");
+        assert_eq!(read.get("t/s0001", false).await?.as_deref(), Some(&b"{\"i\":-1}"[..]));
+        assert!(opened(8).await.is_none(), "a newer term");
+        commit(vec![("t/later", "{}")], &[]).await?;
+        assert!(opened(7).await.is_none(), "a commit after it");
+        for round in 0..2 {
+            commit(vec![("t/round", if round == 0 { "0" } else { "1" })], &[]).await?;
+            assert!(writer.cat.snapshot(7).await?, "round {round}: changed");
+        }
+        let kept: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
+        assert_eq!(kept.len(), 2, "the newest two: {kept:?}");
+        let read = opened(7).await.expect("the newest");
+        assert_eq!(read.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "as it stands now");
+        writer.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A read of the whole catalog (`Kv::scan_whole`: a node's catalog in memory as it starts) reads in large pieces,
+    /// several at a time, and finds what a plain scan finds: over several flushed files, with entries changed and
+    /// deleted in later ones, on the writer and on a follower that seeds from it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_read_finds_what_a_scan_finds() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-whole-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let value = |i: usize, round: usize| format!("{{\"round\":{round},\"pad\":\"{}\"}}", "x".repeat(700 + i % 300)).into_bytes();
+        let mut model = BTreeMap::new(); // (what the entries should be)
+        for round in 0..4 {
+            // (each round a flushed file of its own: the later ones change a third of the entries and delete a tenth)
+            let puts: Vec<_> = (0..3000).filter(|i| round == 0 || i % 3 == round % 3).map(|i| (format!("t/w{i:05}"), value(i, round))).collect();
+            let deletes: Vec<String> = (0..3000).filter(|i| round > 0 && i % 10 == round).map(|i| format!("t/w{i:05}")).collect();
+            model.extend(puts.iter().map(|(k, v)| (k.clone(), Bytes::from(v.clone()))));
+            for k in &deletes {
+                model.remove(k);
+            }
+            writer.cat.commit(puts, &deletes).await?;
+            writer.cat.checkpoint().await?;
+        }
+        let ours = |all: BTreeMap<String, Bytes>| all.into_iter().filter(|(k, _)| k.starts_with("t/w")).collect::<BTreeMap<_, _>>();
+        let all = || b"".to_vec()..vec![0xff];
+        let scanned = writer.cat.kv.scan(all(), false).await?;
+        assert_eq!(writer.cat.kv.scan_whole(all()).await?, scanned, "the writer's whole read");
+        let entries = ours(scanned);
+        assert_eq!(entries, model, "each entry as its last change left it");
+
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        assert!(reader.cat.mirror.load(Relaxed), "a streamed reader holds the whole catalog once it opens");
+        let viewed = reader.cat.kv.scan(all(), false).await?;
+        assert_eq!(reader.cat.kv.scan_whole(all()).await?, viewed, "the follower's whole read");
+        let seeded: BTreeMap<String, Bytes> = reader.cat.overlay.lock().unwrap().iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect();
+        assert_eq!(seeded, viewed.into_iter().filter(|(k, _)| !k.starts_with("d/")).collect::<BTreeMap<_, _>>(), "what the follower seeded is its view");
+        assert_eq!(ours(seeded), entries, "and the writer's entries");
+
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A leader makes its catalog hooks' records whole from its catalog in memory (`keep_records`, `entries_under`): what
+    /// it reads there is what its store holds, every write before included, and the records it keeps are those the
+    /// store's entries make, a record no entry makes any more gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leader_keeps_its_records_from_its_catalog_in_memory() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-kept-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let hooks = catalog_hooks();
+        assert!(!hooks.is_empty(), "the engine's folder records (`ddl::folder_hook`)");
+        let entry = |i: usize| serde_json::json!({"folder": format!("f{}", i % 700), "shares": if i % 5 == 0 { vec![format!("s{i}")] } else { vec![] }}).to_string().into_bytes();
+        for round in 0..3 {
+            // (each round a flushed file of its own: the later ones move a third of the tables and drop an eleventh)
+            let mut puts: Vec<_> = (0..2000).filter(|i| round == 0 || i % 3 == round).map(|i| (format!("t/k{i:05}"), entry(i + round))).collect();
+            let deletes: Vec<String> = (0..2000).filter(|i| round > 0 && i % 11 == round).map(|i| format!("t/k{i:05}")).collect();
+            if round == 0 { // (views and tasks: the records of who reads what, `ddl::depends_hook`)
+                puts.extend((0..2000).map(|i| (format!("q/s{i:05}"), serde_json::json!({"sql": format!("SELECT * FROM t{i:05}")}).to_string().into_bytes())));
+                puts.push(("v/mv".to_string(), br#"{"source": "t00001", "sql": "SELECT * FROM t00001 JOIN public.t00002 ON 1 = 1"}"#.to_vec()));
+                puts.push(("k/feed".to_string(), br#"{"source": "t00003", "target": "feed", "sql": "SELECT * FROM t00003"}"#.to_vec()));
+            }
+            if round == 1 {
+                puts.push(("dt/gone/7".to_string(), br#"{"meta": {"folder": "kept"}, "deleted": {}}"#.to_vec())); // (a dropped table, kept)
+                puts.extend(hooks.iter().map(|h| (format!("{}stale/t/old", h.records), b"\"own\"".to_vec()))); // (no entry makes it now)
+            }
+            lake.cat.commit(puts, &deletes).await?;
+            lake.cat.checkpoint().await?;
+        }
+        let next = *lake.cat.order.lock().await;
+        lake.cat.durable.subscribe().wait_for(|d| *d + 1 >= next).await?; // (a write is acknowledged a moment before `durable` says so)
+        for p in hooks.iter().flat_map(|h| h.reads.iter().copied().chain([h.records])) {
+            assert!(lake.cat.in_memory(p, next), "{p}: a leader reads it in memory, every write before in it");
+            assert_eq!(lake.cat.entries_under(p, next).await?, lake.cat.kv.scan_whole(range_of(p)).await?, "{p}: in memory as in the store");
+        }
+        assert!(!lake.cat.in_memory("d/", next), "inline data isn't in a leader's memory");
+        assert!(!lake.cat.in_memory("t/", next + 1), "nor a write it hasn't committed");
+
+        lake.cat.keep_records().await?;
+        for h in hooks {
+            let mut want = BTreeMap::new();
+            for p in h.reads {
+                for (k, v) in lake.cat.kv.scan(range_of(p), false).await? {
+                    want.extend((h.derive)(&k, &v));
+                }
+            }
+            let kept: BTreeMap<String, Vec<u8>> = lake.cat.kv.scan(range_of(h.records), false).await?.into_iter().map(|(k, v)| (k, v.to_vec())).collect();
+            assert!(want.len() > 1500, "{}: {} records", h.name, want.len());
+            assert_eq!(kept, want, "{}: the records the store's entries make", h.name);
+        }
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A listed segment's inline rows can reach a reader a moment late, while its view is behind the
+    /// commit number it has streamed (a new writer opening the lake): the read waits for them. A writer's
+    /// miss is an error at once (`Catalog::inline`; a reader's after 10 s, which no test waits out).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listed_segment_waits_for_its_inline_rows() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let dir = std::env::temp_dir().join(format!("pondra-inline-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        writer.cat.commit(vec![("t/x".into(), b"1".to_vec())], &[]).await?;
+        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
+        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
+        assert!(reader.cat.mirror.load(Relaxed), "a streamed reader holds the whole catalog once it opens");
+
+        // The next commit, streamed to the reader with its segment and inline rows.
+        let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef)])?;
+        let ipc = crate::log::encode_ipc(&[batch])?;
+        let n = writer.cat.committed() + 1;
+        let seg = Segment { parts: BTreeMap::from([("t".to_string(), vec![(0, ipc.len() as u64, 3)])]), ..Default::default() };
+        let streamed = vec![
+            (seg_key(n), Bytes::from(json(&seg))),
+            (data_key(n), Bytes::from(ipc.clone())),
+            ("n".to_string(), Bytes::from(json(&(n + 1)))),
+            ("c".to_string(), Bytes::from(json(&n))),
+        ];
+        reader.cat.apply(&Delta { id: n, puts: streamed, deletes: vec![] });
+
+        // Commit n reaches the writer's next flush without its inline rows, so the reader's view takes
+        // its commit number and not the rows.
+        writer.cat.commit(vec![("t/y".into(), b"2".to_vec())], &[]).await?;
+        writer.cat.checkpoint().await?;
+        let since = Instant::now();
+        while reader.cat.view_now().await? < n {
+            anyhow::ensure!(since.elapsed() < Duration::from_secs(10), "the reader's view never reached commit {n}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        reader.cat.refresh().await?; // (the streamed copy of `d/n` goes: the view has its commit)
+        assert!(reader.cat.get_raw(&data_key(n)).await?.is_none(), "the view holds no inline rows of commit {n} yet");
+
+        // The rows land 300 ms later. The read below starts first, so it has to wait for them.
+        let late = writer.clone();
+        let before = Instant::now();
+        let landing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            late.cat.commit(vec![(data_key(n), ipc.clone())], &[]).await?;
+            late.cat.checkpoint().await
+        });
+        let rows = reader.segment_rows(n, &seg, "t").await?;
+        assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 3, "the segment's rows, once they arrive");
+        assert!(before.elapsed() >= Duration::from_millis(300), "the read answered before its rows were written");
+        landing.await??;
+
+        // A writer has the whole catalog: its miss is an error at once.
+        let quick = Instant::now();
+        let miss = writer.cat.inline(&data_key(999_999)).await.unwrap_err();
+        assert_eq!(miss.to_string(), "missing inline segment 999999");
+        assert!(quick.elapsed() < Duration::from_secs(1), "a writer's miss waited");
+
+        reader.cat.close().await?;
+        writer.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

@@ -366,7 +366,7 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
         Some(names) => {
             let mut topics = Vec::with_capacity(names.len());
             for n in names {
-                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some(); // (as produce and fetch find it)
+                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some_and(|m| m.kept_by().is_none()); // (as produce and fetch find it; another format's table is no topic)
                 topics.push((n, there));
             }
             topics
@@ -595,7 +595,7 @@ async fn produce(app: &App, who: &crate::auth::Principal, ver: i16, r: &mut Rd) 
     for _ in 0..r.len()? {
         let name = r.str()?;
         let meta = app.lake.cat.meta(&table_key(&name)).await?; // (the stored entry: its JSON fields are SQL's names too, ADR-022)
-        let rules = meta.as_ref().map(|m| m.rules());
+        let rules = meta.as_ref().map(|m| crate::writer::door_rules(&name, m));
         let not_yours = format!("this {} may not write {name}", if who.scope.whole() { "token" } else { "user" });
         let may = crate::writer::may(Some(who), &crate::auth::catalog_name(&name), None, false).map_err(|e| e.to_string()); // (the row doors' one check)
         let mut parts = vec![];
@@ -1309,7 +1309,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal,
         let (visible, first) = (app.lake.visible(), oldest(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
         for (name, parts) in &req.topics {
-            let meta = app.lake.cat.meta(&table_key(name)).await?;
+            let meta = app.lake.cat.meta(&table_key(name)).await?.filter(|m| m.kept_by().is_none()); // (another format keeps its versions: no topic)
             let mut out = vec![];
             for &(index, offset, limit) in parts {
                 // An offset before the oldest segment still kept reads from that one: its rows went

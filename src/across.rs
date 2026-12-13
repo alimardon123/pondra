@@ -14,7 +14,8 @@
 //! disagree with what a join is allowed.
 
 use crate::codes::coded;
-use crate::measures::{self, Definition};
+use crate::measure_views::Definition;
+use crate::measures;
 use crate::text;
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, TableFactor};

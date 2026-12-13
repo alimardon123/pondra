@@ -1,0 +1,1047 @@
+//! The catalog's key-value store on a node: SlateDB. The leader's writer and a follower's reader of the bucket, their
+//! block caches, and the upkeep (the compactor and the garbage collector) that runs beside the writer once the node
+//! serves. The only file that names SlateDB; `kv.rs` says what the catalog needs of any store.
+use super::{Error, Kv, Written};
+use crate::store::Store;
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use slatedb::config::{CompactionWorkerOptions, CompactorOptions, DbReaderOptions, DurabilityLevel, FlushOptions, FlushType, GarbageCollectorDirectoryOptions, GarbageCollectorOptions, ObjectStoreCacheOptions, ReadOptions, ScanOptions, Settings};
+use slatedb::{Db, DbReader, DbReaderMode, ErrorKind, WriteBatch, WriteHandle};
+use slatedb_common::clock::{SystemClock, SystemClockTicker};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+impl From<slatedb::Error> for Error {
+    fn from(e: slatedb::Error) -> Self {
+        match e.kind() {
+            ErrorKind::Closed(slatedb::CloseReason::Fenced) => Error::fenced(e),
+            ErrorKind::Closed(_) => Error::new(true, e),
+            _ => Error::new(false, e),
+        }
+    }
+}
+
+/// SlateDB, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error says it
+/// "detected newer DB client".
+pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, fenced: "newer DB client" };
+
+fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move { Ok(Arc::new(Writer::open(store, &lake, cache_dir, local, node).await?) as Arc<dyn Kv>) })
+}
+
+fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+    Box::pin(async move {
+        // (a reader of one view, which never polls, reads the catalog's snapshot when the bucket shows nothing newer: four
+        // requests, two after two, where SlateDB's open is about 25, mostly one after another)
+        if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
+            let latest = Box::pin(async { crate::terms::newest(&store).await.ok().flatten() });
+            if let Some(kv) = super::snapshot::opened(&store, latest, |mark| written_after(store.clone(), mark)).await {
+                return Ok(kv);
+            }
+        }
+        Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>)
+    })
+}
+
+/// The catalog's WAL: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
+const WAL: &str = "catalog/wal";
+
+/// Did anyone write to the catalog after WAL file `mark`: a commit, or a writer's open? One listing, from the file after.
+pub fn written_after(store: Store, mark: u64) -> BoxFuture<'static, Result<bool, Error>> {
+    Box::pin(async move {
+        use futures::StreamExt;
+        let after = object_store::path::Path::from(format!("{WAL}/{mark:020}.sst"));
+        match store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &after).next().await {
+            None => Ok(false),
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(Error::new(false, e)),
+        }
+    })
+}
+
+/// The level-0 files a flush waits at, and past which a one-off writer compacts before it lets go (`Kv::crowded`): half.
+const L0_MOST: usize = 64;
+const CROWDED: usize = L0_MOST / 2;
+
+/// The leader's SlateDB writer, with its upkeep: `close` stops the upkeep first, then the writer.
+pub(crate) struct Writer {
+    db: Db,
+    upkeep: Upkeep,
+    blocks: [Blocks; 2],
+    wal: Arc<WholeWal>,
+    flush_now: bool, // a local lake's writer: each write's WAL flushed at once (`write`)
+    node: Arc<crate::node_state::NodeState>, // whose: its flushes and upkeep are on its list, and end with it (its `serving` says the upkeep may start)
+    tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
+}
+
+/// A follower's view of the bucket: SlateDB's reader, which follows the manifest and never writes.
+pub(crate) struct Reader {
+    r: DbReader,
+    blocks: [Blocks; 2],
+    wal: Arc<WholeWal>,
+    tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
+}
+
+impl Writer {
+    /// The catalog as its leader opens it: the bucket's `catalog` database for writing, with its block caches and its
+    /// compactor and garbage collector, started once the node serves, each ticking on the bucket's time of the lake at
+    /// `lake` (`At::bucket_us`). `local`: a folder, where each write's WAL is flushed at once.
+    pub(crate) async fn open(store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Writer, Error> {
+        let life = node.life.clone();
+        // Poll object storage rarely when idle (that's an idle writer's request bill), but often
+        // enough that compaction keeps up with the checkpoints. A one-off writer (a guest that leads) lives for
+        // its statement, and runs the compactor only when it tidies (`App::tidy_one_off`, a CHECKPOINT), and waits
+        // for it: there each of a compaction's steps (scheduled, picked up by the worker, committed) is looked for
+        // every 100 ms, not every 5 s, 5 s and 1 s, so a tidy takes about a second, not 20 (a few dozen more
+        // requests, once in 32 writes).
+        let compactor_options = Some(match life.one_off() {
+            true => {
+                let soon = Duration::from_millis(100);
+                let worker = CompactionWorkerOptions { compactions_poll_interval: soon, heartbeat_interval: Duration::from_secs(1), ..Default::default() };
+                CompactorOptions { poll_interval: soon, commit_compacted_interval: soon, worker: Some(worker), ..Default::default() }
+            }
+            false => CompactorOptions { poll_interval: Duration::from_secs(5), ..Default::default() },
+        });
+        // Every commit is a write-ahead-log object: clear those, and the old manifests and compaction
+        // records, every minute once a minute old, not SlateDB's every 10 minutes — thousands would sit
+        // in the bucket. (On a bucket that is one more LIST a minute for the compaction records.)
+        // (What a reader's checkpoint still needs stays.)
+        // On a local disk, where listing costs nothing, the WAL goes every 5 s and the compactor's
+        // replaced files a minute on, not five: a minute of WAL is a file per commit (100 MB at 400
+        // commits a second), and a disk they filled had no room to flush the catalog, so nothing
+        // could ever clear it. (A follower reads the files of a manifest it polled a second ago at most: `store::FOLLOWER_POLL`.)
+        let every = |interval: Duration, min_age: Duration| Some(GarbageCollectorDirectoryOptions { interval: Some(interval), min_age, dry_run: false });
+        let (gc, s) = (crate::env::secs_given("PONDRA_GC_SECS"), Duration::from_secs);
+        let (wal, secs) = (gc.unwrap_or(s(if local { 5 } else { 60 })), gc.unwrap_or(s(60)));
+        let compacted = if local { every(s(10), s(60)) } else { GarbageCollectorOptions::default().compacted_options };
+        let garbage_collector_options = Some(GarbageCollectorOptions { wal_options: every(wal, wal), manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() });
+        // (the compactor and the garbage collector start once the node serves: their first reads
+        // were most of a cold start's, C5; `upkeep`)
+        let settings = Settings { garbage_collector_options: None, flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(10), l0_sst_size_bytes: 16 << 20, l0_max_ssts: L0_MOST, l0_max_ssts_per_key: 32, max_unflushed_bytes: 64 << 20, compactor_options: None, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
+        // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
+        let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
+        let (cache, blocks) = caches();
+        let wal = WholeWal::over(store.clone());
+        let db = Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
+        wal.publish(db.manifest().id());
+        wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
+        // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
+        let upkeep = upkeep(wal.clone() as Store, lake, compactor_options.unwrap_or_default(), garbage_collector_options.unwrap_or_default(), local, &node);
+        Ok(Writer { db, upkeep, blocks, wal, flush_now: local, node, tasks: tokio::runtime::Handle::current() })
+    }
+}
+
+impl Reader {
+    /// The catalog as a follower or a reader opens it: the bucket's `catalog` database, followed as it changes every
+    /// `poll`. `streamed`: the leader's commit stream lays its changes over this view, so the view skips the WAL.
+    pub(crate) async fn open(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> Result<Reader, Error> {
+        let opts = DbReaderOptions { manifest_poll_interval: poll, skip_wal_replay: streamed, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
+        // FollowLatest writes nothing, so readers work with read-only bucket credentials.
+        let (cache, blocks) = caches();
+        let wal = WholeWal::over(store);
+        let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
+        Ok(Reader { r, blocks, wal, tasks: tokio::runtime::Handle::current() })
+    }
+}
+
+// The writer's reads and writes are the leader's: `remote` picks what the bucket holds over the memtable too.
+#[async_trait::async_trait]
+impl Kv for Writer {
+    async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error> {
+        Ok(match remote {
+            true => self.db.get_with_options(key, &ReadOptions::new().with_durability_filter(DurabilityLevel::Remote)).await?,
+            false => self.db.get(key).await?,
+        })
+    }
+
+    async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
+        let it = match remote {
+            true => self.db.scan_with_options(range, &ScanOptions::new().with_durability_filter(DurabilityLevel::Remote)).await?,
+            false => self.db.scan(range).await?,
+        };
+        collect(it).await
+    }
+
+    async fn scan_whole(&self, range: std::ops::Range<Vec<u8>>) -> Result<BTreeMap<String, Bytes>, Error> {
+        collect(self.db.scan_with_options(range, &whole()).await?).await
+    }
+
+    fn is_writer(&self) -> bool {
+        true
+    }
+
+    fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.wal.published.subscribe())
+    }
+
+    async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
+        // (the values are shared, not copied: `put_bytes`; a key is copied, as `put` copies it)
+        let mut batch = WriteBatch::new();
+        for (k, v) in puts {
+            batch.put_bytes(Bytes::copy_from_slice(k.as_bytes()), v.clone());
+        }
+        for k in deletes {
+            batch.delete(k);
+        }
+        let handle: Arc<dyn Written> = Arc::new(guarded(self.db.write(batch)).await?);
+        if self.flush_now {
+            // (its WAL written now, not at the next tick of `flush_interval`: a commit waited about a
+            // millisecond for it. On a disk a write is a file whichever way; a bucket keeps the tick,
+            // which lets writes made together share one PUT.)
+            let db = self.db.clone();
+            self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
+        }
+        Ok(handle)
+    }
+
+    async fn checkpoint(&self) -> Result<(), Error> {
+        guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
+    }
+
+    fn crowded(&self) -> bool {
+        self.db.manifest().l0().len() >= CROWDED
+    }
+
+    async fn compact(&self, below: usize, cap: Duration) -> Result<(), Error> {
+        self.node.serving.send_replace(true); // (the upkeep starts now: `upkeep`)
+        let deadline = tokio::time::Instant::now() + cap;
+        while tokio::time::Instant::now() < deadline {
+            guarded(self.db.refresh_manifest()).await?; // (the compactor's work is in the manifest it wrote)
+            if self.db.manifest().l0().len() < below {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    async fn collect(&self) {
+        (self.upkeep.1)().await;
+    }
+
+    async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> {
+        // (the last WAL file this writer wrote, its fence at least: every write made is in it or before it, and nothing
+        // after the turn is let go is)
+        let Some(mark) = self.wal.last() else { return Ok(None) };
+        let still = guarded(self.db.snapshot()).await?;
+        let store = self.wal.store.clone();
+        Ok(Some(Box::pin(async move {
+            let all = collect(still.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await?;
+            super::snapshot::write(&store, super::snapshot::Name { c, term, mark }, &all).await
+        })))
+    }
+
+    async fn close(&self) -> Result<(), Error> {
+        if ended(&self.tasks).await {
+            return Err(stopped_unclosed()); // (nothing to stop or flush: its tasks are gone, and SlateDB's close would wait for them forever)
+        }
+        self.upkeep.stop().await;
+        Ok(guarded(self.db.close()).await?)
+    }
+}
+
+impl crate::ledger::Charged for Writer {
+    fn held(&self) -> usize {
+        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held()
+    }
+}
+
+// A follower's reads are its view of the bucket, plain: everything in it is in the bucket already, so `remote` changes nothing.
+#[async_trait::async_trait]
+impl Kv for Reader {
+    async fn get(&self, key: &str, _remote: bool) -> Result<Option<Bytes>, Error> {
+        Ok(self.r.get(key).await?)
+    }
+
+    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
+        collect(self.r.scan(range).await?).await
+    }
+
+    async fn scan_whole(&self, range: std::ops::Range<Vec<u8>>) -> Result<BTreeMap<String, Bytes>, Error> {
+        collect(self.r.scan_with_options(range, &whole()).await?).await
+    }
+
+    fn is_writer(&self) -> bool {
+        false
+    }
+
+    fn heard(&self, at: Option<u64>) {
+        self.wal.hear(at)
+    }
+
+    async fn write(&self, _puts: &[(String, Bytes)], _deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
+        Err(Error::new(false, "read-only node"))
+    }
+
+    async fn checkpoint(&self) -> Result<(), Error> {
+        Err(Error::new(false, "read-only node"))
+    }
+
+    async fn close(&self) -> Result<(), Error> {
+        if ended(&self.tasks).await {
+            return Err(stopped_unclosed());
+        }
+        Ok(guarded(self.r.close()).await?)
+    }
+}
+
+impl crate::ledger::Charged for Reader {
+    fn held(&self) -> usize {
+        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held()
+    }
+}
+
+impl Written for WriteHandle {
+    fn durable(&self) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move { guarded(self.await_durable()).await })
+    }
+}
+
+/// How a read of most of the catalog reads (`Kv::scan_whole`): a megabyte a request, four requests in flight, where a
+/// plain scan reads a block a request (4 KB), one at a time. Block by block, at 20,000 tables a follower took 1.7 s to
+/// start and a leader 2.8 s; this way 0.2 s and 0.4 s (redesign step 5, piece 12). Each file the read merges holds four
+/// pieces in flight at most.
+/// A call of the writer's that sends to SlateDB's tasks, its panic on their closed channel taken for what it is: the
+/// tasks ended without a close (their runtime dropped under them, as a test's is at its end while a job's run on the
+/// queries' runtime still writes), so the store is gone: an error to its caller, and not a closed one (`Error::closed`
+/// is a fence, which a writer restarts for: no newer writer is there, and a test's process would run again). SlateDB 0.16
+/// panics there (`SafeSender`: "a lifecycle ordering bug"), and a panic in the node's own work stops its process: #1480's
+/// unit tests ended so, mid-run, 12-09. Any other panic unwinds on.
+async fn guarded<T>(call: impl std::future::Future<Output = Result<T, slatedb::Error>>) -> Result<T, Error> {
+    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(call)).await {
+        Ok(r) => Ok(r?),
+        Err(p) if crate::spawns::said(&*p).contains(CLOSED_SEND) => Err(stopped_unclosed()),
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// SlateDB's words for a send to its tasks once they are gone with no close said (`guarded`).
+const CLOSED_SEND: &str = "Failed to send message to unbounded channel";
+
+/// Has the runtime the store's tasks run on ended under them, with no close (`guarded`'s case)? A task spawned on an ended
+/// runtime is cancelled at once. SlateDB's close then never returns (it waits for a result its dropped tasks never write),
+/// so a close asks this first.
+async fn ended(tasks: &tokio::runtime::Handle) -> bool {
+    tasks.spawn(async {}).await.is_err_and(|e| e.is_cancelled())
+}
+
+/// The error of a store whose tasks ended with no close (`guarded`, `ended`): not a closed one, which is a fence.
+fn stopped_unclosed() -> Error {
+    Error::new(false, "the catalog's store stopped without being closed (the runtime its tasks ran on ended)")
+}
+
+fn whole() -> ScanOptions {
+    const AHEAD: usize = 1 << 20;
+    const IN_FLIGHT: usize = 4;
+    ScanOptions::new().with_read_ahead_bytes(AHEAD).with_max_fetch_tasks(IN_FLIGHT)
+}
+
+/// All entries of a scan. The opening of the scan is SlateDB's error as it is (a closed store says so); an error
+/// while iterating is never taken for a fence: it stays an error, as it was before the store was behind a trait.
+async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>, Error> {
+    let mut all = BTreeMap::new();
+    while let Some(kv) = it.next().await.map_err(|e| Error::new(false, e))? {
+        all.insert(String::from_utf8(kv.key.to_vec()).map_err(|e| Error::new(false, e))?, kv.value);
+    }
+    Ok(all)
+}
+
+/// The catalog's store as SlateDB reads it, where the size of a write-ahead-log file is asked for with a read of all of
+/// it, and the reads of its parts that follow are answered from that. SlateDB reads a WAL file it replays in five calls,
+/// one after another: its size, its footer, its info, its index, its blocks; and its own object cache leaves the WAL
+/// out. So a new leader's replay (and a reader's) waited five round trips a file, four files at a time: 11-30, in the
+/// sim with the bucket 50 ms away, about 2 s of a 7.7 s takeover, for 29 files of a steady load. Read whole, a file is
+/// one round trip. SlateDB writes each WAL file once and never changes it, so what is kept is the file; the size itself
+/// is always asked of the bucket (a file the collector deleted is gone, not kept). Kept: files of `WHOLE_FILE` at most,
+/// `WHOLE_KEPT` bytes in all, each for `WHOLE_FOR`; a bigger file is read as SlateDB asks. Its bytes are the catalog's
+/// (`Charged::held`).
+///
+/// It also carries what the leader's stream says of the catalog's manifests (`Told`), and, on the leader, the newest
+/// manifest written (`published`).
+#[derive(Debug)]
+struct WholeWal {
+    store: Store,
+    kept: Mutex<std::collections::VecDeque<Kept>>,
+    last: std::sync::atomic::AtomicU64, // the last WAL file written through it (0: none), the catalog's snapshot's mark (`Kv::snapshot`)
+    told: Told,
+    own: Arc<Own>,
+    published: tokio::sync::watch::Sender<u64>,
+}
+
+/// A follower's reader polls the bucket every `store::FOLLOWER_POLL` for the manifest after its newest, and reads SlateDB's
+/// GC boundary (`gc/manifest.boundary`) beside it: two GETs a second a follower, idle or not, most of an idle 3-node lake's
+/// requests (12-02: 4.5 of 8.7 a second). While the leader's stream is up it says which manifest is the newest (`at`,
+/// `Kv::heard`), so the next one's GET is answered here, not found, and the boundary as the bucket last answered it
+/// (`boundary`: its copy, or not found), until a newer manifest is published (`checked`: the newest when it was last
+/// asked). Only the manifest right after `at` is answered so: one the reader is past is asked of the bucket.
+#[derive(Debug, Default)]
+struct Told {
+    live: std::sync::atomic::AtomicBool,
+    at: std::sync::atomic::AtomicU64,
+    checked: std::sync::atomic::AtomicU64,
+    boundary: Mutex<Option<Option<(object_store::ObjectMeta, object_store::Attributes, Bytes)>>>,
+}
+
+/// A leader's catalog writes every manifest, compactions file and GC boundary of it through one `WholeWal`: its writer,
+/// compactor and collector (`upkeep`). SlateDB polls them all the same when idle: the file after the newest manifest and
+/// compactions file, and the boundary beside each (12-02 in the sim: 46 of a lone leader's 82 reads in 30 s idle). While
+/// `on`, those are answered here: the file after the newest not found, a boundary as the bucket last answered it, each
+/// until `ASK_EVERY` after the bucket last said so, so that a newer leader's files show within it. That only notices
+/// sooner: every manifest and compactions file is written only if absent, so a deposed leader's stale view can lose a
+/// compaction, never commit one. A write of any of them lets go of the boundaries held (`writes`), so the check SlateDB
+/// makes after its own write reads the bucket, and a read under way while one was written keeps nothing. A file a LIST
+/// shows is never answered as missing (`listed`): SlateDB reads the last file it lists and lists again while that read
+/// says not found, so answering one a follower wrote (its reader's checkpoints) as missing spun it for up to `ASK_EVERY`.
+#[derive(Debug, Default)]
+struct Own {
+    on: std::sync::atomic::AtomicBool,
+    newest: Mutex<[Option<(u64, Option<crate::clock::Instant>)>; 2]>, // by kind (`numbered`): the newest, and when the next was seen missing
+    boundaries: Mutex<std::collections::HashMap<object_store::path::Path, (crate::clock::Instant, Option<(object_store::ObjectMeta, object_store::Attributes, Bytes)>)>>,
+    writes: std::sync::atomic::AtomicU64,
+}
+
+const ASK_EVERY: Duration = Duration::from_secs(30); // a leader's answers from `Own` are this old at most
+
+impl Own {
+    /// File `id` of `kind` is in the bucket.
+    fn found(&self, kind: usize, id: u64) {
+        let mut newest = self.newest.lock().unwrap();
+        if newest[kind].is_none_or(|(n, _)| n < id) {
+            newest[kind] = Some((id, None));
+        }
+    }
+
+    /// File `id` of `kind` is not: if it is the one after the newest, that is the newest, as of now.
+    fn missing(&self, kind: usize, id: u64) {
+        let mut newest = self.newest.lock().unwrap();
+        match newest[kind] {
+            Some((n, _)) if n + 1 != id => {}
+            _ if id > 0 => newest[kind] = Some((id - 1, Some(crate::clock::now()))),
+            _ => {}
+        }
+    }
+
+    /// This process wrote file `id` of `kind`: none after it was there.
+    fn wrote(&self, kind: usize, id: u64) {
+        let mut newest = self.newest.lock().unwrap();
+        if newest[kind].is_none_or(|(n, _)| n <= id) {
+            newest[kind] = Some((id, Some(crate::clock::now())));
+        }
+    }
+
+    /// A LIST showed this object: a numbered file listed is found, so its GET, which SlateDB makes of the last file it
+    /// lists, is asked of the bucket (a follower's reader writes manifests too, its checkpoints).
+    fn listed(&self, m: &object_store::ObjectMeta) {
+        if let Some((kind, id)) = numbered(&m.location) {
+            self.found(kind, id)
+        }
+    }
+
+    fn listing(self: &Arc<Self>, listed: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        let own = self.clone();
+        futures::StreamExt::boxed(futures::StreamExt::inspect(listed, move |m| if let Ok(m) = m { own.listed(m) }))
+    }
+
+    /// Its answer to a GET, if it has one (`Own`).
+    fn answer(&self, at: &object_store::path::Path, opts: &object_store::GetOptions) -> Option<object_store::Result<object_store::GetResult>> {
+        if !self.on.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let (path, source) = (at.to_string(), "this leader wrote the newest".into());
+        if let Some((kind, id)) = numbered(at) {
+            let next = matches!(self.newest.lock().unwrap()[kind], Some((n, Some(when))) if id == n + 1 && when.elapsed() < ASK_EVERY);
+            return (next && plain(opts) && !opts.head && opts.range.is_none()).then_some(Err(object_store::Error::NotFound { path, source }));
+        }
+        if !gc_boundary(at) || !entire(opts) {
+            return None;
+        }
+        let held = self.boundaries.lock().unwrap().get(at).filter(|(when, _)| when.elapsed() < ASK_EVERY).map(|(_, held)| held.clone())?;
+        match (held, opts.if_none_match.as_ref()) {
+            (Some((meta, attributes, bytes)), None) => Some(Ok(answer(meta, attributes, bytes))),
+            (None, None) => Some(Err(object_store::Error::NotFound { path, source })),
+            (Some((meta, ..)), Some(tag)) if meta.e_tag.as_ref() == Some(tag) => Some(Err(object_store::Error::NotModified { path, source })),
+            _ => None,
+        }
+    }
+}
+
+/// One of SlateDB's numbered files of the catalog: a manifest (kind 0) or a compactions file (1), and its id.
+fn numbered(at: &object_store::path::Path) -> Option<(usize, u64)> {
+    let at = at.as_ref();
+    let (dir, file) = at.rsplit_once('/').unwrap_or(("", at));
+    let (kind, ending) = match dir.rsplit('/').next()? {
+        "manifest" => (0, ".manifest"),
+        "compactions" => (1, ".compactions"),
+        _ => return None,
+    };
+    Some((kind, file.strip_suffix(ending)?.parse().ok()?))
+}
+
+/// One of SlateDB's GC boundaries: `…/gc/<name>.boundary`.
+fn gc_boundary(at: &object_store::path::Path) -> bool {
+    at.as_ref().ends_with(".boundary") && at.as_ref().rsplit('/').nth(1) == Some("gc")
+}
+
+/// A whole object's answer to a GET, from its parts.
+fn answer(meta: object_store::ObjectMeta, attributes: object_store::Attributes, bytes: Bytes) -> object_store::GetResult {
+    use futures::StreamExt;
+    let range = 0..meta.size;
+    let payload = object_store::GetResultPayload::Stream(futures::stream::once(async move { Ok(bytes) }).boxed());
+    object_store::GetResult { payload, meta, range, attributes, extensions: Default::default() }
+}
+
+/// A GET of all of an object, as it is now: no condition, range or version, and not a HEAD.
+fn plain(opts: &object_store::GetOptions) -> bool {
+    opts.if_match.is_none() && opts.if_none_match.is_none() && opts.if_modified_since.is_none() && opts.if_unmodified_since.is_none() && opts.version.is_none()
+}
+
+/// A GET of all of an object as it is now, or unless its etag is still one it names: no other condition, range or
+/// version, and not a HEAD.
+fn entire(opts: &object_store::GetOptions) -> bool {
+    !opts.head && opts.range.is_none() && opts.if_match.is_none() && opts.if_modified_since.is_none() && opts.if_unmodified_since.is_none() && opts.version.is_none()
+}
+
+/// SlateDB's GC boundary of the catalog's manifests.
+fn boundary(at: &object_store::path::Path) -> bool {
+    at.as_ref().ends_with("gc/manifest.boundary")
+}
+
+/// A WAL file read whole (`WholeWal`).
+#[derive(Debug)]
+struct Kept {
+    at: object_store::path::Path,
+    meta: object_store::ObjectMeta,
+    attributes: object_store::Attributes,
+    bytes: Bytes,
+    when: crate::clock::Instant,
+}
+
+const WHOLE_FILE: u64 = 1 << 20; // a WAL file read whole at most this big (`WholeWal`)…
+const WHOLE_KEPT: usize = 8 << 20; // …those kept, this many bytes at most…
+const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a replay reads a file's parts within a second
+
+impl WholeWal {
+    fn over(store: Store) -> Arc<WholeWal> {
+        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default(), told: Told::default(), own: Arc::default(), published: tokio::sync::watch::Sender::new(0) })
+    }
+
+    /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.
+    fn manifest(at: &object_store::path::Path) -> Option<u64> {
+        numbered(at).filter(|&(kind, _)| kind == 0).map(|(_, id)| id)
+    }
+
+    /// A GET the leader's stream already answered (`Told`), and its answer.
+    fn told(&self, at: &object_store::path::Path, opts: &object_store::GetOptions) -> Option<object_store::Result<object_store::GetResult>> {
+        use std::sync::atomic::Ordering::Acquire;
+        let t = &self.told;
+        let heard = t.at.load(Acquire);
+        if !t.live.load(Acquire) || heard == 0 {
+            return None;
+        }
+        let (path, source) = (at.to_string(), "the leader's stream says so".into());
+        if let Some(id) = WholeWal::manifest(at) {
+            return (id == heard + 1).then_some(Err(object_store::Error::NotFound { path, source }));
+        }
+        if !boundary(at) || opts.head || opts.range.is_some() || t.checked.load(Acquire) != heard {
+            return None;
+        }
+        match (t.boundary.lock().unwrap().clone()?, plain(opts)) {
+            (Some((meta, attributes, bytes)), true) => Some(Ok(answer(meta, attributes, bytes))),
+            (None, true) => Some(Err(object_store::Error::NotFound { path, source })),
+            (Some((meta, ..)), false) => (opts.if_none_match.is_some() && opts.if_none_match == meta.e_tag && opts.if_match.is_none() && opts.version.is_none()).then_some(Err(object_store::Error::NotModified { path, source })),
+            (None, false) => None,
+        }
+    }
+
+    /// What the leader's stream says (`Told`; None: it is down).
+    fn hear(&self, at: Option<u64>) {
+        use std::sync::atomic::Ordering::Release;
+        if let Some(at) = at {
+            self.told.at.store(at, Release);
+        }
+        self.told.live.store(at.is_some(), Release);
+    }
+
+    /// A manifest is in the bucket: the newest, if no newer one is (`Kv::published`).
+    fn publish(&self, id: u64) {
+        self.published.send_if_modified(|newest| (id > *newest).then(|| *newest = id).is_some());
+    }
+
+    /// What the bucket answered to a read of GC boundary `at`, begun when the newest manifest heard was `heard` and
+    /// `writes` files had been written (`Own`): Some, the boundary or none; None, not modified since etag `tag`. Kept for a
+    /// follower as of `heard` (`Told`, the manifests' boundary), and for a leader unless one of its files was written since.
+    fn seen(&self, at: &object_store::path::Path, heard: u64, writes: u64, held: Option<Option<(object_store::ObjectMeta, object_store::Attributes, Bytes)>>, tag: Option<&String>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let same = |copy: &Option<(object_store::ObjectMeta, object_store::Attributes, Bytes)>| matches!(copy, Some((meta, ..)) if tag.is_some() && meta.e_tag.as_ref() == tag);
+        if boundary(at) {
+            let mut copy = self.told.boundary.lock().unwrap();
+            let current = match &held {
+                Some(held) => {
+                    *copy = Some(held.clone());
+                    true
+                }
+                None => copy.as_ref().is_some_and(|copy| same(copy)),
+            };
+            if current {
+                self.told.checked.store(heard, Release);
+            }
+        }
+        let mut own = self.own.boundaries.lock().unwrap();
+        if self.own.writes.load(Acquire) != writes {
+            return; // (one of its files written meanwhile: the answer may be older than the bucket now)
+        }
+        match held {
+            Some(held) => {
+                own.insert(at.clone(), (crate::clock::now(), held));
+            }
+            None => {
+                if let Some((when, _)) = own.get_mut(at).filter(|(_, copy)| same(copy)) {
+                    *when = crate::clock::now();
+                }
+            }
+        }
+    }
+
+    /// One of SlateDB's WAL files: `…/wal/<id>.sst`.
+    fn wal(at: &object_store::path::Path) -> bool {
+        let at = at.as_ref();
+        at.ends_with(".sst") && at.rsplit('/').nth(1) == Some("wal")
+    }
+
+    /// The number of the last WAL file written through it, once one is.
+    fn last(&self) -> Option<u64> {
+        Some(self.last.load(std::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
+    }
+
+    /// The bytes kept.
+    fn held(&self) -> usize {
+        self.kept.lock().unwrap().iter().map(|k| k.bytes.len()).sum()
+    }
+
+    /// The file at `at`, if it was read whole within `WHOLE_FOR` (an older one is let go).
+    fn kept(&self, at: &object_store::path::Path) -> Option<(object_store::ObjectMeta, object_store::Attributes, Bytes)> {
+        let mut kept = self.kept.lock().unwrap();
+        kept.retain(|k| k.when.elapsed() < WHOLE_FOR);
+        kept.iter().find(|k| k.at == *at).map(|k| (k.meta.clone(), k.attributes.clone(), k.bytes.clone()))
+    }
+
+    fn keep(&self, at: &object_store::path::Path, meta: object_store::ObjectMeta, attributes: object_store::Attributes, bytes: Bytes) {
+        let mut kept = self.kept.lock().unwrap();
+        kept.retain(|k| k.at != *at && k.when.elapsed() < WHOLE_FOR);
+        kept.push_back(Kept { at: at.clone(), meta, attributes, bytes, when: crate::clock::now() });
+        while kept.iter().map(|k| k.bytes.len()).sum::<usize>() > WHOLE_KEPT {
+            kept.pop_front();
+        }
+    }
+}
+
+impl std::fmt::Display for WholeWal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.store.fmt(f) }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for WholeWal {
+    async fn get_opts(&self, at: &object_store::path::Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        use futures::StreamExt;
+        if let Some(told) = self.told(at, &opts) {
+            return told;
+        }
+        if let Some(own) = self.own.answer(at, &opts) {
+            return own;
+        }
+        if let Some((kind, id)) = numbered(at) {
+            let got = self.store.get_opts(at, opts).await;
+            match &got {
+                Ok(_) => self.own.found(kind, id),
+                Err(object_store::Error::NotFound { .. }) => self.own.missing(kind, id),
+                Err(_) => {}
+            }
+            return got;
+        }
+        if gc_boundary(at) && entire(&opts) {
+            let (heard, tag, writes) = (self.told.at.load(std::sync::atomic::Ordering::Acquire), opts.if_none_match.clone(), self.own.writes.load(std::sync::atomic::Ordering::Acquire));
+            return match self.store.get_opts(at, opts).await {
+                Ok(got) => {
+                    let (meta, attributes) = (got.meta.clone(), got.attributes.clone());
+                    let bytes = got.bytes().await?;
+                    self.seen(at, heard, writes, Some(Some((meta.clone(), attributes.clone(), bytes.clone()))), tag.as_ref());
+                    Ok(answer(meta, attributes, bytes))
+                }
+                Err(object_store::Error::NotFound { path, source }) => {
+                    self.seen(at, heard, writes, Some(None), tag.as_ref());
+                    Err(object_store::Error::NotFound { path, source })
+                }
+                Err(object_store::Error::NotModified { path, source }) => {
+                    self.seen(at, heard, writes, None, tag.as_ref());
+                    Err(object_store::Error::NotModified { path, source })
+                }
+                Err(e) => Err(e),
+            };
+        }
+        if !plain(&opts) || !WholeWal::wal(at) {
+            return self.store.get_opts(at, opts).await;
+        }
+        if !opts.head {
+            // (a part of a file read whole, or as asked)
+            let Some((meta, attributes, bytes)) = self.kept(at) else { return self.store.get_opts(at, opts).await };
+            let range = match opts.range.as_ref().map(|r| r.as_range(meta.size)) {
+                None => 0..meta.size,
+                Some(Ok(range)) => range,
+                Some(Err(_)) => return self.store.get_opts(at, opts).await, // (the bucket's own answer to a range past the end)
+            };
+            let part = bytes.slice(range.start as usize..range.end as usize);
+            let payload = object_store::GetResultPayload::Stream(futures::stream::once(async move { Ok(part) }).boxed());
+            return Ok(object_store::GetResult { payload, meta, range, attributes, extensions: Default::default() });
+        }
+        // Its size: the whole file in its place (a bigger one, its answer's meta, with the rest left unread).
+        let whole = self.store.get_opts(at, object_store::GetOptions { extensions: opts.extensions, ..Default::default() }).await?;
+        let (meta, attributes, extensions) = (whole.meta.clone(), whole.attributes.clone(), whole.extensions.clone());
+        if meta.size <= WHOLE_FILE {
+            self.keep(at, meta.clone(), attributes.clone(), whole.bytes().await?);
+        }
+        let payload = object_store::GetResultPayload::Stream(futures::stream::empty().boxed());
+        Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions })
+    }
+    async fn put_opts(&self, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        let put = self.store.put_opts(at, body, opts).await;
+        if numbered(at).is_some() || gc_boundary(at) {
+            // (written or not, the boundaries held may be older than the bucket's now: `Own`)
+            self.own.writes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.own.boundaries.lock().unwrap().clear();
+        }
+        match (&put, numbered(at)) {
+            (Ok(_), Some((kind, id))) => self.own.wrote(kind, id),
+            (Err(object_store::Error::AlreadyExists { .. }), Some((kind, id))) => self.own.found(kind, id),
+            _ => {}
+        }
+        let put = put?;
+        // (counted once it is in the bucket: before SlateDB says the writes in it are durable)
+        if let Some(n) = WholeWal::wal(at).then(|| at.filename()?.strip_suffix(".sst")?.parse::<u64>().ok()).flatten() {
+            self.last.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(id) = WholeWal::manifest(at) {
+            self.publish(id);
+        }
+        Ok(put)
+    }
+    async fn put_multipart_opts(&self, at: &object_store::path::Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.store.put_multipart_opts(at, opts).await
+    }
+    fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.store.delete_stream(at)
+    }
+    // (a file listed is found: `Own`)
+    fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.own.listing(self.store.list(prefix))
+    }
+    // (forwarded: the store's own offset, not the trait's default that lists everything)
+    fn list_with_offset(&self, prefix: Option<&object_store::path::Path>, offset: &object_store::path::Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.own.listing(self.store.list_with_offset(prefix, offset))
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+        let listed = self.store.list_with_delimiter(prefix).await?;
+        listed.objects.iter().for_each(|m| self.own.listed(m));
+        Ok(listed)
+    }
+    async fn copy_opts(&self, from: &object_store::path::Path, to: &object_store::path::Path, opts: object_store::CopyOptions) -> object_store::Result<()> {
+        self.store.copy_opts(from, to, opts).await
+    }
+}
+
+/// The catalog's own object cache: on the SSD tier beside the lake's objects when there is one (`cache_dir`), and none
+/// without it (SlateDB caches nothing with no root folder). Its folder is scanned once, when the catalog opens, not every
+/// hour too: SlateDB's hourly scan outlives the database it was opened with, and holds the cache's open files (up to a
+/// thousand) with it, so a process that opened lakes again and again ran out of files (the nightly sim, from 11-23).
+/// What this process writes to the cache it counts as it writes; the scan only finds what another process left there.
+fn object_cache(cache_dir: Option<PathBuf>) -> ObjectStoreCacheOptions {
+    ObjectStoreCacheOptions { root_folder: cache_dir, max_cache_size_bytes: Some(2 << 30), cache_on_flush: true, cache_on_compaction: true, scan_interval: None, ..Default::default() }
+}
+
+/// The catalog's blocks kept in memory: 32 MB of data and 32 MB of indexes and filters. SlateDB's
+/// own default is 512 and 128 MB, and the leader put every block it flushed in it, so a node under
+/// steady writes grew by the catalog's size until it held 640 MB for a cache it hardly reads:
+/// everything committed is in the overlay (`mirror`), and an inline segment's rows are read once
+/// and kept decoded (`Lake::tail`).
+/// The caches are moka's, as SlateDB's own are, but they say what they hold (`Kv::cached`), so
+/// a node's own memory doesn't count them (`tools/soak.py`).
+fn caches() -> (Arc<dyn slatedb::db_cache::DbCache>, [Blocks; 2]) {
+    let (data, meta) = (Blocks::new(32), Blocks::new(32));
+    let cache = slatedb::db_cache::SplitCache::new().with_block_cache(Some(Arc::new(data.clone()))).with_meta_cache(Some(Arc::new(meta.clone()))).build();
+    (Arc::new(cache), [data, meta])
+}
+
+/// One of the catalog's block caches (`caches`): SlateDB's `MokaCache`, whose weight it can say.
+#[derive(Clone)]
+pub(crate) struct Blocks(moka::future::Cache<slatedb::db_cache::CachedKey, slatedb::db_cache::CachedEntry>);
+
+impl Blocks {
+    fn new(mb: u64) -> Self {
+        Blocks(moka::future::Cache::builder().weigher(|_, v: &slatedb::db_cache::CachedEntry| v.size() as u32).max_capacity(mb << 20).build())
+    }
+
+    /// The bytes it holds now.
+    fn weighted_size(&self) -> usize {
+        self.0.weighted_size() as usize
+    }
+}
+
+#[async_trait::async_trait]
+impl slatedb::db_cache::DbCache for Blocks {
+    async fn get_block(&self, key: &slatedb::db_cache::CachedKey) -> Result<Option<slatedb::db_cache::CachedEntry>, slatedb::Error> { Ok(self.0.get(key).await) }
+    async fn get_index(&self, key: &slatedb::db_cache::CachedKey) -> Result<Option<slatedb::db_cache::CachedEntry>, slatedb::Error> { Ok(self.0.get(key).await) }
+    async fn get_filter(&self, key: &slatedb::db_cache::CachedKey) -> Result<Option<slatedb::db_cache::CachedEntry>, slatedb::Error> { Ok(self.0.get(key).await) }
+    async fn get_stats(&self, key: &slatedb::db_cache::CachedKey) -> Result<Option<slatedb::db_cache::CachedEntry>, slatedb::Error> { Ok(self.0.get(key).await) }
+    async fn insert(&self, key: slatedb::db_cache::CachedKey, value: slatedb::db_cache::CachedEntry) { self.0.insert(key, value).await }
+    async fn remove(&self, key: &slatedb::db_cache::CachedKey) { self.0.remove(key).await; }
+    fn entry_count(&self) -> u64 { self.0.entry_count() }
+}
+
+/// SlateDB's clock: its own (`DefaultSystemClock`: the wall at its start, moved on by tokio's clock), but the wall read
+/// from the core's (`clock::wall_us`). On a node that is the machine's, as SlateDB's own; in the sim, whose members share
+/// one paused clock, a catalog opened later doesn't tick behind the ticks one opened earlier left in the bucket (SlateDB
+/// refuses a tick behind its last: a new leader's sequencer failed so, again and again). A leader's catalog, its compactor
+/// and its collector start from the lake's bucket's time as the node reckons it (`At::bucket_us`): its machine's, unless
+/// its term claim found that more than `terms::OFF_MS` off the bucket's, where a new leader's catalog ticked behind the
+/// last leader's (the same refusal, on clocks set apart).
+#[derive(Debug)]
+struct Clock {
+    start: chrono::DateTime<chrono::Utc>,
+    at: crate::clock::Instant,
+}
+
+impl Clock {
+    /// Starting at `wall_us` (microseconds since the epoch), moved on by the core's clock.
+    fn started(wall_us: u64) -> Arc<dyn SystemClock> {
+        Arc::new(Clock { start: chrono::DateTime::from_timestamp_micros(wall_us as i64).unwrap_or_default(), at: crate::clock::now() })
+    }
+}
+
+impl SystemClock for Clock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> { self.start + crate::clock::now().duration_since(self.at) }
+
+    fn sleep<'a>(&'a self, d: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> { Box::pin(tokio::time::sleep(d)) }
+
+    fn ticker<'a>(&'a self, d: Duration) -> SystemClockTicker<'a> { SystemClockTicker::new(self, d) }
+}
+
+/// The catalog's compactor and garbage collector, as SlateDB runs them beside a writer, started
+/// once the node serves (or after 10 s: a `pondra sql` writer never does), so a cold start waits
+/// for neither (C5). A failure in either stops the node, as one in the writer would.
+fn upkeep(store: Store, lake: &str, compactor: CompactorOptions, gc: GarbageCollectorOptions, local: bool, node: &Arc<crate::node_state::NodeState>) -> Upkeep {
+    let compactor = slatedb::CompactorBuilder::new("catalog", store.clone()).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_options(compactor).build();
+    let gc = slatedb::GarbageCollectorBuilder::new("catalog", store.clone()).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_options(gc).build();
+    let (c, g, once) = (compactor.clone(), gc.clone(), gc.clone());
+    let once: Once = Arc::new(move || {
+        let gc = once.clone();
+        Box::pin(async move { gc.run_gc_once().await })
+    });
+    let (life, here, mut serving) = (node.life.clone(), node.clone(), node.serving.subscribe());
+    let started = node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+        let _ = tokio::time::timeout(Duration::from_secs(10), serving.wait_for(|s| *s)).await;
+        if local {
+            here.tasks.spawn_node(crate::spawns::Vital::Own, unpin(store));
+        }
+        // (`try_join`, not `join`: the collector never ends, so `join` waited for it and never saw the compactor stop.
+        // The first failure of either one ends the wait here, and it takes the failure path below)
+        if let Err(e) = tokio::try_join!(c.run(), g.run()) {
+            // (a compactor fenced by a newer leader's is this node's step down, not a failure: it restarts and rejoins
+            // as a follower, as a fenced write does. Stopping there left a stale leader that woke gone: harness `fence`)
+            let e = crate::store::fatal(e.into(), &*life);
+            life.stop(format!("the catalog's compactor or garbage collector failed: {e}"));
+        }
+    });
+    // (SlateDB doesn't export the collector's type, so how the two stop is kept as a future to run)
+    let stop = Box::pin(async move {
+        let _ = tokio::join!(compactor.stop(), gc.stop());
+    });
+    Upkeep(Mutex::new(Some((started, stop))), once)
+}
+
+/// The garbage collector run once (`Kv::collect`), kept as a function since SlateDB doesn't export its type.
+type Once = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// The upkeep, kept so a close can stop it. SlateDB runs the compactor and the collector
+/// in tasks of their own, which outlive the future that started them: stopped only with that
+/// future, they went on polling a closed lake (or one opened again) for the life of the process.
+struct Upkeep(Mutex<Option<(tokio::task::JoinHandle<()>, BoxFuture<'static, ()>)>>, Once);
+
+impl Upkeep {
+    /// Stops it, once: the task that starts the two first (so neither starts after this), then both.
+    async fn stop(&self) {
+        let taken = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some((started, stop)) = taken {
+            started.abort();
+            let _ = started.await;
+            stop.await;
+        }
+    }
+}
+
+/// SlateDB's compactor pins the files each compaction replaces with a checkpoint for 15 minutes
+/// (for a scan still reading them), whatever the collector is told: under a stream of small
+/// commits that is a GB of a local disk, and a small disk it filled stayed full that long. On a
+/// local disk every node polls its view at least every second and a scan takes far less than a minute, so
+/// such a checkpoint (unnamed, 15 minutes) goes a minute on; the collector then takes its files.
+async fn unpin(store: Store) {
+    let admin = slatedb::admin::Admin::builder("catalog", store).build();
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let Ok(checkpoints) = admin.list_checkpoints(None).await else { continue };
+        let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64).unwrap_or_default();
+        for c in checkpoints {
+            let compactor = c.name.is_none() && c.expire_time.is_some_and(|e| e - c.create_time >= chrono::Duration::minutes(15));
+            if compactor && now - c.create_time > chrono::Duration::minutes(1) {
+                let _ = admin.delete_checkpoint(c.id).await;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A catalog whose SlateDB tasks ended without a close (their runtime dropped under them, as a test's is at its end
+    /// while a job's run on the queries' runtime still writes) refuses a write with an error, not a panic: SlateDB panics
+    /// on its closed channel, and that panic in the node's own work stopped #1480's unit tests mid-run (12-09). Not a closed
+    /// error either: that is a fence, which a writer restarts for. Its close answers with the same error, where SlateDB's
+    /// close waits for its gone tasks forever.
+    #[test]
+    fn a_catalog_whose_tasks_ended_unclosed_refuses_a_write() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let gone = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let w = gone.block_on(async { Writer::open(store, "memory://t", None, false, crate::node_state::NodeState::unhosted()).await }).unwrap();
+        gone.block_on(async { w.write(&[("before".into(), Bytes::from_static(b"v"))], &[]).await }).expect("written while its tasks run");
+        drop(gone); // (its tasks with it, and no close)
+        let here = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        here.block_on(async move {
+            let wrote = tokio::time::timeout(Duration::from_secs(10), w.write(&[("after".into(), Bytes::from_static(b"v"))], &[])).await.expect("an answer, not a wait");
+            let e = wrote.err().expect("refused");
+            assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
+            // (12-10 audit L9: its close answers too, with the same error, where SlateDB's close waited for its gone tasks forever)
+            let closed = tokio::time::timeout(Duration::from_secs(10), w.close()).await.expect("an answer, not a wait");
+            let e = closed.err().expect("refused");
+            assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
+            drop(w);
+        });
+    }
+
+    /// A leader answers SlateDB's idle polls from what it wrote and last read (`Own`): the file after the newest manifest or
+    /// compactions file not found, a GC boundary as the bucket last said, each for 30 s at most, and a boundary afresh once
+    /// one of those files is written. Each step changes the bucket behind its back, so an answer of its own shows as the
+    /// older one. A reader (not `on`) asks the bucket every time.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_answers_its_idle_polls_from_what_it_wrote_and_asks_again_within_30_s() -> anyhow::Result<()> {
+        use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutPayload};
+        let bucket: Store = Arc::new(object_store::memory::InMemory::new());
+        let wal = WholeWal::over(bucket.clone());
+        wal.own.on.store(true, std::sync::atomic::Ordering::Release);
+        let path = |p: &str| object_store::path::Path::from(format!("catalog/{p}"));
+        let file = |n: u64| path(&format!("manifest/{n:020}.manifest"));
+        let behind = |p: object_store::path::Path, v: &'static [u8]| {
+            let bucket = bucket.clone();
+            async move { bucket.put(&p, PutPayload::from_static(v)).await.unwrap().e_tag }
+        };
+        let missing = |r: object_store::Result<object_store::GetResult>| matches!(r, Err(object_store::Error::NotFound { .. }));
+        assert!(missing(wal.get(&file(2)).await), "manifest 2 isn't there yet (the bucket says)");
+        behind(file(2), b"m2").await;
+        assert!(missing(wal.get(&file(2)).await), "the bucket said so just now: its own answer");
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(wal.get(&file(2)).await?.bytes().await?, "m2", "30 s on, it asks the bucket again");
+        wal.put_opts(&file(3), PutPayload::from_static(b"m3"), object_store::PutMode::Create.into()).await?;
+        behind(file(4), b"m4").await;
+        assert!(missing(wal.get(&file(4)).await), "it wrote manifest 3 itself: none after it, for now");
+        // A file listed is in the bucket, whoever wrote it (a follower's checkpoint): SlateDB reads the newest listed, and
+        // reads again while it is missing, so an answer of its own spun on LIST for up to 30 s (harness flows, 12-03).
+        let listed: Vec<_> = futures::TryStreamExt::try_collect(wal.list(Some(&path("manifest")))).await?;
+        assert_eq!(listed.last().map(|m| m.location.clone()), Some(file(4)));
+        assert_eq!(wal.get(&file(4)).await?.bytes().await?, "m4", "listed: read from the bucket");
+        behind(file(6), b"m6").await;
+        let offset: Vec<_> = futures::TryStreamExt::try_collect(wal.list_with_offset(Some(&path("manifest")), &file(4))).await?;
+        assert_eq!(offset.last().map(|m| m.location.clone()), Some(file(6)));
+        assert_eq!(wal.get(&file(6)).await?.bytes().await?, "m6", "listed from an offset: read from the bucket");
+        let fence = path("gc/compactions.boundary");
+        let e1 = behind(fence.clone(), b"1").await;
+        assert_eq!(wal.get(&fence).await?.bytes().await?, "1", "the bucket's boundary");
+        let e2 = behind(fence.clone(), b"2").await;
+        assert_eq!(wal.get(&fence).await?.bytes().await?, "1", "its copy of it");
+        let unless = |tag: &Option<String>| GetOptions { if_none_match: tag.clone(), ..Default::default() };
+        assert!(matches!(wal.get_opts(&fence, unless(&e1)).await, Err(object_store::Error::NotModified { .. })), "its copy, not modified");
+        wal.put_opts(&path("compactions/00000000000000000005.compactions"), PutPayload::from_static(b"c5"), object_store::PutMode::Create.into()).await?;
+        assert_eq!(wal.get_opts(&fence, unless(&e1)).await?.bytes().await?, "2", "a file of its own written: the bucket's boundary again");
+        assert!(matches!(wal.get_opts(&fence, unless(&e2)).await, Err(object_store::Error::NotModified { .. })), "…and its copy of that");
+        let reader = WholeWal::over(bucket.clone());
+        assert!(missing(reader.get(&file(5)).await));
+        behind(file(5), b"m5").await;
+        assert_eq!(reader.get(&file(5)).await?.bytes().await?, "m5", "a reader asks the bucket every time");
+        Ok(())
+    }
+
+    /// A follower's copy of the GC boundary holds while the bucket says it is unchanged. SlateDB asks for the boundary with
+    /// the etag of its last answer once it has one, so a copy kept only from plain GETs was never asked again after the
+    /// first newer manifest: every poll read the bucket. Each step changes the bucket behind the copy's back, so an answer
+    /// from the copy shows as the older one.
+    #[tokio::test]
+    async fn a_followers_boundary_copy_holds_while_the_bucket_says_it_is_unchanged() -> anyhow::Result<()> {
+        use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutPayload};
+        let bucket: Store = Arc::new(object_store::memory::InMemory::new());
+        let (wal, at) = (WholeWal::over(bucket.clone()), object_store::path::Path::from("catalog/gc/manifest.boundary"));
+        let unless = |tag: &Option<String>| GetOptions { if_none_match: tag.clone(), ..Default::default() };
+        let put = |n: &'static [u8]| {
+            let (bucket, at) = (bucket.clone(), at.clone());
+            async move { bucket.put(&at, PutPayload::from_static(n)).await.unwrap().e_tag }
+        };
+        let e3 = put(b"3").await;
+        wal.hear(Some(5));
+        assert_eq!(wal.get_opts(&at, GetOptions::default()).await?.bytes().await?, "3", "read of the bucket");
+        let e4 = put(b"4").await;
+        assert!(matches!(wal.get_opts(&at, unless(&e3)).await, Err(object_store::Error::NotModified { .. })), "manifest 5 still the newest: the copy answers");
+        wal.hear(Some(6));
+        assert_eq!(wal.get_opts(&at, unless(&e3)).await?.bytes().await?, "4", "a newer manifest: the bucket answers");
+        wal.hear(Some(7));
+        assert!(matches!(wal.get_opts(&at, unless(&e4)).await, Err(object_store::Error::NotModified { .. })), "the bucket's own not modified");
+        put(b"5").await;
+        assert!(matches!(wal.get_opts(&at, unless(&e4)).await, Err(object_store::Error::NotModified { .. })), "its copy, as of manifest 7, answers");
+        wal.hear(None);
+        assert_eq!(wal.get_opts(&at, unless(&e4)).await?.bytes().await?, "5", "the stream down: the bucket answers");
+        Ok(())
+    }
+
+    /// The files of the catalog's object cache that this process holds open (`/proc/self/fd`).
+    fn open_under(dir: &std::path::Path) -> usize {
+        let fds = std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten();
+        fds.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(dir))).count()
+    }
+
+    /// A catalog closed lets go of its object cache's files. SlateDB's rescan of the cache folder (every hour) outlived
+    /// the database it was opened with and held its open files with it, so a process that opened lakes again and again
+    /// (the library form, the sim's guests) kept a few more files each time, until it could open none (the nightly sim).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_catalog_keeps_none_of_its_cache_files_open() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-cache-files-{}", uuid::Uuid::new_v4()));
+        let (bucket, cache) = (dir.join("bucket"), dir.join("cache"));
+        std::fs::create_dir_all(&bucket)?;
+        let store: Store = Arc::new(crate::store::Local(object_store::local::LocalFileSystem::new_with_prefix(&bucket)?));
+        let mut held = vec![];
+        for round in 0..3 {
+            let w = Writer::open(store.clone(), "memory://t", Some(cache.clone()), false, crate::node_state::NodeState::unhosted()).await?;
+            w.write(&[(format!("k/{round}"), Bytes::from_static(b"v"))], &[]).await?.durable().await?;
+            w.checkpoint().await?; // (into a file of the catalog's, which the cache keeps)
+            w.close().await?;
+            let r = Reader::open(store.clone(), false, Some(cache.clone()), Duration::from_secs(1)).await?;
+            assert_eq!(r.scan(b"k/".to_vec()..b"k0".to_vec(), false).await?.len(), round + 1, "round {round}: what was written is read");
+            held.push(open_under(&cache)); // (the reader's files, before it closes)
+            r.close().await?;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while open_under(&cache) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(held.iter().any(|&n| n > 0), "the readers read through the cache, holding {held:?} of its files");
+        assert_eq!(open_under(&cache), 0, "closed, the catalogs hold none of the cache's files (open while reading: {held:?})");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

@@ -1,0 +1,8 @@
++346_422
+
+The catalog floor as its own crate, pondra-catalog (#1681, redesign step 16's catalog cut): the same code, with a crate
+boundary between the catalog and the engine. As with the base cut (2026-12-08-base-crate.txt), the bytes are most likely
+the generic instances that each crate makes for itself, about 0.5% of the module; step 16's lean pass measures them
+function by function and trims them. Measured on CI: this pull request with main merged (de8fc53c5) made the module
+70,090,927 wasm bytes, against main's 69,744,505 (+346,422); at ed13b8210, 70,083,619 against main's 69,737,023
+(b106b370, +346,596). Room added on the owner's go-ahead (12-13, on a card).

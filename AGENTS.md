@@ -442,7 +442,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
 1. **A read never goes back in time.** A follower combines its catalog view with streamed commits
    only when it can prove the result is a prefix of the lake: it reads its view's commit number
    before *and* after the data, decides under the overlay lock, and pins what it needs so pruning
-   can't drop it mid-read (`Catalog::scan`, `refresh`, `apply` in `src/store.rs`).
+   can't drop it mid-read (`Catalog::scan`, `refresh`, `apply` in `catalog/src/store.rs`).
 2. **"How far can I read" comes from the same view as the read** (`Lake::visible`), never from the
    `hwm` watch (which only wakes readers and may be ahead on a follower). A task that reads
    `(done, hwm]` while its view can't see all of it would commit progress past rows it never read.
@@ -1706,7 +1706,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    check is off (its two analyses of a CASE's nullability disagree; the rows are the same).
    `harness.py friendly`'s last five checks fail without them.
 227. **Every kind of object is one registry entry, and its comments live apart from it** (`objects.rs`,
-   ADR-049): a new kind adds a `KINDS` entry (and a lister in `FAMILIES` for a new family), never a
+   ADR-049): a new kind adds a `KINDS` entry (and, for a new family, a lister in `Listers`, registered by the extension that owns it), never a
    listing of its own; `pondra.objects`, `SHOW CREATE`, `COMMENT ON` and `GET /kinds` read the
    registry. A comment is `cm/{family}/{name}` (a column's by its stored name), moved by a rename and
    removed by a drop in `objects::follow`, which `ddl::apply` calls. `SHOW CREATE` of every kind, run

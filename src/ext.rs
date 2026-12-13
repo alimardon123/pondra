@@ -10,6 +10,7 @@
 //! and each column's range — which the query engine, the pruning and the spreading treat as any
 //! append table's files (with no log).
 use crate::store::{json, DataFile, Lake, TableMeta};
+use crate::records::Of;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use datafusion::datasource::listing::ListingTableUrl;
@@ -35,6 +36,11 @@ tokio::task_local! {
     /// parsed once. The next statement lists again: a file changed under its name is read as it is now, never by an
     /// old size.
     static LISTED: std::cell::RefCell<Statement>;
+    /// An own table's folder, lake-relative (`data/<folder>/`), while `table_formats::current` reads its metadata (I9b), and while its
+    /// writer puts its files (I9d, `write_outside::Way::kept`, never around a query it plans). The lake's own files under it need no
+    /// secret of the caller's (the session checks its SELECT). Only those paths set it: `iceberg_scan('<lake>/data/t/')`
+    /// is checked as any URL is.
+    static KEPT_FOLDER: String;
 }
 
 /// A statement's listing (`LISTED`).
@@ -49,6 +55,17 @@ struct Statement {
 pub async fn scope<F: std::future::Future>(owner: bool, f: F) -> F::Output {
     OWNER.scope(owner, listing(f)).await
 }
+
+/// Run `f` reading an own table's metadata in `folder` (`data/<folder>/`, `KEPT_FOLDER`): the URLs it may read are that folder's
+/// (`kept_file`), and any other is refused before the owner's shortcut.
+pub(crate) fn in_kept_folder<F: std::future::Future>(folder: String, f: F) -> impl std::future::Future<Output = F::Output> { KEPT_FOLDER.scope(folder, f) }
+
+/// Is `u` a file under the folder `KEPT_FOLDER` names (while an own table's metadata is read)? False when none is set.
+fn kept_file(lake: &Lake, u: &str) -> bool { KEPT_FOLDER.try_with(|d| lake.inside(u).is_some_and(|p| p.starts_with(d.as_str()))).unwrap_or(false) }
+
+/// `u`'s path in the lake when it is under the folder `KEPT_FOLDER` names: an own table's file, written by the lake's own client
+/// while it is written (I9d, `write_outside::put_new`). None when no folder is set, or `u` is outside it.
+pub(crate) fn kept_path(lake: &Lake, u: &str) -> Option<String> { KEPT_FOLDER.try_with(|d| lake.inside(u).filter(|p| p.starts_with(d.as_str()))).ok().flatten() }
 
 /// Run `f`, a statement sent to the lake at `url` (`ROOT`): `audit::statement` runs every door's so.
 pub async fn rooted<F: std::future::Future>(url: &str, f: F) -> F::Output {
@@ -279,7 +296,12 @@ pub fn local(lake: &Lake, table: &str) -> bool {
 /// A table by name: this lake's, or the files an `ext:` name reads (checked: see `check`).
 pub async fn meta(lake: &Lake, table: &str, scope: &crate::rights::Scope) -> Result<Option<TableMeta>> {
     if !is(table) {
-        return lake.cat.meta(&crate::store::table_key(table)).await.map(|m| m.map(Arc::unwrap_or_clone));
+        // (a catalog entry: an own table's metadata is read as its current metadata lists it, `table_formats::current`)
+        let Some(m) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(None) };
+        if m.kept_by().is_some() {
+            return Ok(Some(Arc::unwrap_or_clone(crate::table_formats::current(lake, table, &m, scope).await?)));
+        }
+        return Ok(Some(Arc::unwrap_or_clone(m)));
     }
     let spec = for_caller(lake, spec(table).context("not a table of files")?)?;
     check(lake, &spec, scope).await?;
@@ -379,10 +401,16 @@ pub async fn check_url(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> 
 /// asks, with the secrets read once. A file under the location a catalog vouched for (`catalogs::scoped`) needs none.
 pub async fn check_urls(lake: &Lake, urls: &[&str], scope: &crate::rights::Scope) -> Result<()> {
     urls.iter().try_for_each(|u| off_page(u))?; // (as `check` does: before anything is listed, for the owner too)
+    if KEPT_FOLDER.try_with(|_| ()).is_ok() {
+        // (before any shortcut: what the resolver caches for an own table never depends on who resolved it first)
+        if let Some(u) = urls.iter().find(|u| !kept_file(lake, u)) {
+            return Err(crate::codes::coded("0A000", format!("{u} is outside the folder of the table whose metadata names it")));
+        }
+    }
     if reads_any_url() {
         return Ok(());
     }
-    let asked: Vec<&str> = urls.iter().copied().filter(|u| !own_file(lake, u) && crate::catalogs::scoped(u).is_none()).collect();
+    let asked: Vec<&str> = urls.iter().copied().filter(|u| !own_file(lake, u) && !kept_file(lake, u) && crate::catalogs::scoped(u).is_none()).collect();
     if asked.is_empty() {
         return Ok(());
     }
@@ -722,7 +750,7 @@ pub async fn store(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Resu
     store_following(lake, url, scope, true).await
 }
 
-/// `store`, a web address's redirects followed or not. An extension's read of a web address (`pondra:files`, `extension::Caller`)
+/// `store`, a web address's redirects followed or not. An extension's read of a web address (`pondra:files`, `ext_host::call::Caller`)
 /// follows none (audit 12-08 M3): its grant names the place it reads, and a redirect could lead anywhere, with the secret
 /// covering the URL. Its web address's store is made for the read alone, with that secret as `register` chooses it, and
 /// never registered: SQL's own reads keep theirs.
@@ -767,9 +795,21 @@ impl crate::keep_load::Source for Asking<'_> {
     }
 }
 
+/// A table as another engine's log says it at a version (`read_delta`): its columns (name and type), the names of its
+/// renamed columns, and its files. A node makes its own table from it (`table_meta`).
+pub struct Found {
+    /// (physical name, the files' type), as `TableMeta::made` takes them.
+    pub columns: Vec<(String, String)>,
+    pub names: BTreeMap<String, String>,
+    /// A column's type as SQL reads it, where its files hold another: a mapped table's struct, its fields under their
+    /// physical names in the files (`Col::sql_type`).
+    pub logical_types: BTreeMap<String, String>,
+    pub files: Vec<DataFile>,
+}
+
 /// A table read from another engine's log, as a node's table (its columns, names and files; the rest is the
 /// catalog's own and empty).
-pub(crate) fn table_meta(found: crate::read_delta::Found) -> TableMeta {
+pub(crate) fn table_meta(found: Found) -> TableMeta {
     { let mut entry = TableMeta::made(crate::store::Made { columns: found.columns, names: found.names, logical_types: found.logical_types, ..Default::default() }); entry.files = found.files; entry }
 }
 
@@ -1230,7 +1270,9 @@ pub struct Secret {
     pub lent: bool, // (a key a branch was lent to read its base with: `reach_base` alone, never a statement: ADR-058)
 }
 
-pub(crate) fn secret_key(name: &str) -> String { format!("e/{name}") }
+/// A credential sealed in the lake (`Secret`), by name: handed to a procedure, never shown.
+pub(crate) const SECRETS: Of<Secret> = Of::new("e/");
+pub(crate) fn secret_key(name: &str) -> String { SECRETS.key(name) }
 
 /// Each type's settings (DuckDB's names), and the URL schemes it serves.
 fn kind(t: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {
@@ -1747,9 +1789,9 @@ pub async fn drop(lake: &Lake, name: &str, if_exists: bool, purge: bool) -> Resu
 /// The lake's secrets, and the session's temporary ones (which win, by name).
 pub async fn list(lake: &Lake) -> Result<Vec<(String, Secret)>> {
     let mut all: Vec<(String, Secret)> = crate::temp::secrets();
-    for (k, s) in lake.cat.scan::<Secret>("e/", "e0").await? {
-        if !all.iter().any(|(n, _)| *n == k[2..]) {
-            all.push((k[2..].to_string(), s));
+    for (name, s) in SECRETS.all(&lake.cat).await? {
+        if !all.iter().any(|(n, _)| *n == name) {
+            all.push((name, s));
         }
     }
     Ok(all)
@@ -1899,7 +1941,7 @@ pub fn rewrapped(wrapped: &str) -> Result<Option<String>> {
 /// previous one still set), its values untouched. How many were.
 pub async fn rewrap(lake: &Lake) -> Result<usize> {
     let mut puts = vec![];
-    for (k, mut s) in lake.cat.scan::<Secret>("e/", "e0").await? {
+    for (name, mut s) in SECRETS.all(&lake.cat).await? {
         match s.key.clone() {
             Some(w) => match rewrapped(&w)? {
                 Some(again) => s.key = Some(again),
@@ -1907,11 +1949,11 @@ pub async fn rewrap(lake: &Lake) -> Result<usize> {
             },
             None => {
                 // (sealed by the master key itself, before round 29: sealed again, with a key of its own)
-                let plain = masters()?.iter().find_map(|m| open_with(m, &s.sealed)).with_context(|| format!("secret {}", &k[2..]))?;
+                let plain = masters()?.iter().find_map(|m| open_with(m, &s.sealed)).with_context(|| format!("secret {name}"))?;
                 (s.sealed, s.key) = { let (a, b) = seal_new(&plain)?; (a, Some(b)) };
             }
         }
-        puts.push((k, json(&s)));
+        puts.push(SECRETS.put(&name, &s));
     }
     let n = puts.len();
     if n > 0 {

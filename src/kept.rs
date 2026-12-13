@@ -5,8 +5,9 @@
 //! extension that takes its words in 1.1 replaces its refusal. A pipeline's STEP, PARALLEL and WAIT FOR are refused
 //! where a statement starts: here, and in a script before any of it runs (`script.rs`, with its line). A statement that
 //! starts with no entry's first word is not read further, and a query pays nothing.
-//! The names kept free for later (`CREATE TABLE … USING x`, `HALFVEC(n)` and the other AI types) are refused here too, by name, and only a
-//! statement that spells one of them is tokenised. The list also holds what Postgres has and Pondra doesn't yet: advisory
+//! The names kept free for later (`HALFVEC(n)` and the other AI types) are refused here too, by name, and only a
+//! statement that spells one of them is tokenised. `CREATE TABLE … USING x` is refused by name too, except for `USING iceberg`
+//! and `USING pondra` (taken: layout.rs), and `USING delta` is refused naming 1.1. The list also holds what Postgres has and Pondra doesn't yet: advisory
 //! locks, and LISTEN, UNLISTEN and NOTIFY. Migration tools send those first, so the answer says what to write instead. A
 //! function is looked for anywhere in a statement, but only one that spells `advisory`, `pg_notify` or a name of `FUNCTIONS`
 //! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`): refused where one is called or made, and as the name
@@ -17,8 +18,15 @@ use crate::registry::BuiltIn;
 use crate::text::contains_ci;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
-/// What a table's `USING x` says, where a table is made; `{}` is the format named.
-const USING: &str = "CREATE TABLE … USING {}: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)";
+/// What a table's `USING x` says, where a table is made in a format not taken here (`using_refused`): when tables kept in it
+/// come, as planned (11-09): Delta in 1.1, any other format with extensions (1.2).
+fn using_said(format: &str) -> String {
+    let when = match format.to_lowercase().as_str() {
+        "delta" => "tables kept as Delta come in 1.1",
+        _ => "tables kept in another format come with extensions (1.2)",
+    };
+    format!("CREATE TABLE … USING {format}: {when}; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)")
+}
 /// The types kept free for after 1.0 (ADR-051), each a word written before `(`, and what it says: a vector is VECTOR(n)
 /// (`friendly::vector`: FLOAT[n]) and a tensor FLOAT[] until then. 1.1 gives them their meaning without changing what
 /// anything meant (designs/ai-data-plan.md).
@@ -160,8 +168,8 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
         return None;
     }
     let tokens = crate::text::tokens(sql)?.solid_tokens();
-    if let Some(format) = table_using(&tokens) {
-        return Some(USING.replace("{}", &format));
+    if let Some(why) = table_using(&tokens).and_then(|f| using_refused(&f)) {
+        return Some(why);
     }
     let typed = |i: usize| matches!(tokens.get(i + 1), Some(Token::LParen)) && !names_a_relation(&tokens, i);
     (0..tokens.len()).filter(|&i| typed(i)).find_map(|i| TYPES.iter().find(|t| is_word(&tokens[i], t.name))).map(|t| t.said())
@@ -249,6 +257,14 @@ fn table_using(tokens: &[Token]) -> Option<String> {
         }
     }
     None
+}
+
+/// What a table's `USING x` is refused with; None for a format a table is made in here (`layout.rs` takes it).
+fn using_refused(format: &str) -> Option<String> {
+    match format.to_ascii_lowercase().as_str() {
+        "pondra" | "iceberg" => None,
+        _ => Some(using_said(format)),
+    }
 }
 
 /// Is `t` the unquoted word `name`, in any case.
@@ -450,11 +466,17 @@ mod tests {
     /// refused by name, with the words that say when they come. `VECTOR(n)` is a type now (FLOAT[n]), not refused here.
     #[test]
     fn names_the_types_kept_free() {
-        let using = "CREATE TABLE … USING delta: tables kept in another format come with extensions (1.2)";
-        assert!(refusal("CREATE TABLE t (id INT, name VARCHAR) USING delta").unwrap().starts_with(using));
+        // (when each format comes: Delta in 1.1, any other with extensions in 1.2; Iceberg and Pondra are taken, layout.rs)
+        assert!(refusal("CREATE TABLE t (id INT, name VARCHAR) USING delta").unwrap().starts_with("CREATE TABLE … USING delta: tables kept as Delta come in 1.1;"));
+        assert!(refusal("CREATE TABLE t (id INT) USING lance").unwrap().starts_with("CREATE TABLE … USING lance: tables kept in another format come with extensions (1.2);"));
+        assert!(refusal("CREATE TABLE t (id INT) USING ICEBERG").is_none());
         assert!(refusal("create or replace table if not exists t (a int) using Lance").unwrap().starts_with("CREATE TABLE … USING Lance: tables kept"));
         assert!(refusal("CREATE TABLE t USING parquet AS SELECT 1 AS a").unwrap().starts_with("CREATE TABLE … USING parquet: tables kept"));
-        assert!(refusal("CREATE TABLE t (a INT) USING delta").unwrap().ends_with("published as Delta or Iceberg with WITH (publish = …)"));
+        assert!(refusal("CREATE TABLE t (a INT) USING lance").unwrap().ends_with("published as Delta or Iceberg with WITH (publish = …)"));
+        assert!(refusal("CREATE TABLE t (a INT) USING delta").unwrap().starts_with("CREATE TABLE … USING delta: tables kept as Delta come in 1.1"));
+        for sql in ["CREATE TABLE t (a INT) USING iceberg", "create table t (a int) using Pondra", "CREATE TABLE t USING iceberg AS SELECT 1 AS a"] {
+            assert!(refusal(sql).is_none(), "{sql}: a format a table is made in here");
+        }
         for sql in ["CREATE TABLE t (id INT, v VECTOR(3))", "ALTER TABLE t ADD COLUMN v VECTOR(3)", "SELECT CAST(x AS VECTOR(3)) FROM t"] {
             assert!(refusal(sql).is_none(), "{sql}: VECTOR(n) is a type (FLOAT[n])");
         }

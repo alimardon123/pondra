@@ -1,6 +1,6 @@
 //! Protected databases (ADR-058, step 3). `ALTER DATABASE db SET (protected = true)` marks a database
 //! whose project objects change only through an apply: what a project's last finished apply declared
-//! (`apply::declared`) is refused by name, unless an apply is making it (`APPLYING`). Rows, people
+//! (`applies::declared`) is refused by name, unless an apply is making it (`APPLYING`). Rows, people
 //! and objects no project declared stay as they were, in the project's schema too. A branch isn't
 //! protected: its `z/` keys are never copied (`branch::make`). Lifting it is an admin's statement,
 //! written to `pondra.audit` (class `role`) and shown in `pondra.databases` until it is set again.
@@ -115,7 +115,7 @@ fn touched(stmt: &Stmt) -> Vec<Touch> {
     match stmt {
         Stmt::Create(c) if c.temporary => vec![], // (a session's: `temp.rs`)
         Stmt::Create(c) => vec![Touch::Object(crate::text::object(&c.name))],
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, _) | Stmt::AddKey(t, _) => vec![Touch::Object(t.clone())],
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![Touch::Object(t.clone())],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_touches).collect(),
         Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Truncate(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) => vec![],
     }
@@ -152,6 +152,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         // (none of these is a project's: `apply::head` refuses the kinds a project can't declare)
         Ddl::CreateSchema { .. } | Ddl::CreateDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Apply { .. } | Ddl::ExecuteTask { .. } | Ddl::RefreshView { .. }
         | Ddl::RunLog | Ddl::AuditLog | Ddl::HistoryLog | Ddl::MonitorsLog | Ddl::Fed { .. } | Ddl::Shares(_) | Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::Protect { .. } | Ddl::Binding { .. }
+        | Ddl::SchemaDefaults { .. } | Ddl::DatabaseDefaults { .. }
         | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. } | Ddl::Backup(_) => vec![], // (a backup reads the database; a restore makes a new one)
     }
 }
@@ -204,7 +205,7 @@ async fn check_object(lake: &Lake, name: &str) -> Result<()> {
     if !protected(target).await? {
         return Ok(());
     }
-    let owned = owner(&crate::apply::declared(target).await?, |k, n| !matches!(k, "schema" | "role" | "grant") && n == local);
+    let owned = owner(&crate::applies::declared(target).await?, |k, n| !matches!(k, "schema" | "role" | "grant") && n == local);
     refuse(owned, &db)
 }
 
@@ -214,7 +215,7 @@ async fn check_schema(lake: &Lake, schema: &str) -> Result<()> {
         return Ok(());
     }
     let inside = format!("{schema}.");
-    let owned = owner(&crate::apply::declared(lake).await?, |k, n| (k == "schema" && n == schema) || (!matches!(k, "role" | "grant") && n.starts_with(&inside)));
+    let owned = owner(&crate::applies::declared(lake).await?, |k, n| (k == "schema" && n == schema) || (!matches!(k, "role" | "grant") && n.starts_with(&inside)));
     refuse(owned, &ddl::lake_name(lake))
 }
 
@@ -222,7 +223,7 @@ async fn check_roles(lake: &Lake, roles: &[String]) -> Result<()> {
     if !protected(lake).await? {
         return Ok(());
     }
-    let declared = crate::apply::declared(lake).await?;
+    let declared = crate::applies::declared(lake).await?;
     for role in roles {
         refuse(owner(&declared, |k, n| makes_role(k, n, role)), &ddl::lake_name(lake))?;
     }
@@ -252,7 +253,7 @@ fn attached_as(lake: &Lake, name: &str) -> Option<Arc<Lake>> {
 /// The first declared key that `mine` says is a project's own, with its project's name.
 fn owner(declared: &BTreeMap<String, String>, mine: impl Fn(&str, &str) -> bool) -> Option<(String, String)> {
     declared.iter().find(|(k, _)| {
-        let (kind, name) = crate::apply::split_key(k.as_str());
+        let (kind, name) = crate::applies::split_key(k.as_str());
         mine(kind, name)
     }).map(|(k, p)| (k.clone(), p.clone()))
 }

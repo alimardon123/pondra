@@ -347,7 +347,7 @@ fn create_database(w: &mut Words) -> Result<Stmt> {
 /// lake held in memory moves there, and goes on there (`memory.rs`). `ALTER DATABASE b SET (protected = true | false)`:
 /// a database's protection (ADR-058: `protect.rs`).
 fn alter_database(w: &mut Words) -> Result<Stmt> {
-    formed("ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding)", w, |w| {
+    formed("ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format)", w, |w| {
         w.expect_all(&["alter", "database"])?;
         let database = database(w)?;
         if w.is("refresh") {
@@ -357,16 +357,37 @@ fn alter_database(w: &mut Words) -> Result<Stmt> {
         }
         if w.is("reset") {
             w.expect_sym('(')?;
-            w.expect("binding")?;
+            if w.is("binding") {
+                w.expect_sym(')')?;
+                w.done()?;
+                return Ok(Stmt::Ddl(vec![Ddl::Binding { database, binding: None }]));
+            }
+            // (a database's default format: its keys, each one the two `set` takes; refused by name otherwise)
+            let keys = w.names()?;
             w.expect_sym(')')?;
             w.done()?;
-            return Ok(Stmt::Ddl(vec![Ddl::Binding { database, binding: None }]));
+            return Ok(match keys.iter().try_for_each(|k| crate::set::format_key(k)) {
+                Ok(()) => Stmt::Ddl(vec![Ddl::DatabaseDefaults { database, set: Default::default(), reset: keys }]),
+                Err(e) => Stmt::of_error(&e, format!("{e:#}")),
+            });
         }
         w.expect("set")?;
         if w.is("location") {
             let to = w.string()?;
             w.done()?;
             return Ok(Stmt::Ddl(vec![Ddl::SetLocation { database, to }]));
+        }
+        // (a list whose first key is a format default: `about::options` reads it, each value checked as it is set)
+        let mut look = w.clone();
+        if look.expect_sym('(').is_ok() && look.peek_word().is_some_and(|k| crate::set::is_format_default(&k)) {
+            let kept = crate::about::options(w.rest())?.into_iter().map(|(k, v)| {
+                let value = crate::write::option_text(&v);
+                crate::set::format_default(&k, &value).map(|value| (k, value))
+            }).collect::<Result<std::collections::BTreeMap<String, String>>>();
+            return Ok(match kept {
+                Ok(set) => Stmt::Ddl(vec![Ddl::DatabaseDefaults { database, set, reset: vec![] }]),
+                Err(e) => Stmt::of_error(&e, format!("{e:#}")),
+            });
         }
         w.expect_sym('(')?;
         if w.is("binding") {

@@ -455,6 +455,7 @@ pub const CORE: &[Setting] = &[
     test("PONDRA_SIM_TRIPS", Switch, No),
     test("PONDRA_SPLIT_KEYS", Int, No),
     test("PONDRA_TEST_AUTOCOMMIT_PAUSE_MS", Ms, No),
+    test("PONDRA_TEST_EVERY_SECS", Int, No),
     test("PONDRA_TEST_FILL_PAUSE_MS", Ms, No),
     test("PONDRA_TEST_FILL_SPREAD", Switch, No),
     test("PONDRA_TEST_FORMAT", Int, No),
@@ -506,7 +507,7 @@ impl Settings {
 
 /// What checks a setting of one of a lake's installed extensions as a session sets it (`SET h3.resolution = 9`, step 15-4),
 /// which the frozen registry can't hold: a lake's extensions are its own records, and one process serves several lakes.
-/// The extension host gives it (`extension::EXT_HOST`); a build without one has none, and such a name is refused as any
+/// The installed extensions give it (`extension::INSTALLED_EXTENSIONS`); a build without one has none, and such a name is refused as any
 /// name with a dot no setting has (`set.rs`).
 #[derive(Default)]
 pub struct Installed(Option<Check>);
