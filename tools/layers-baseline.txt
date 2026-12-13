@@ -15,7 +15,6 @@ crypto -> wasm32  4
 cursors -> pg_types  2
 ddl -> apply  1
 ddl -> matches  2
-ddl -> shares  7
 delta -> write_outside  1
 engine -> pattern  1
 engine -> pg_bytea  1
@@ -55,7 +54,6 @@ machine -> wasm32  2
 memory_lake -> wasm32  10
 net -> wasm32  11
 node -> wasm32  1
-objects -> shares  7
 once -> matches  1
 once -> pattern  1
 oom -> wasm32  5
@@ -96,6 +94,7 @@ server -> tls  11
 server -> udf  4
 service -> unsafe  2
 shares -> crypto  1
+sharing -> shares
 sharing -> tls  2
 sharing_client -> read_delta  1
 spawns -> wasm32  8
@@ -108,7 +107,6 @@ terms -> wasm32  1
 types -> pg_casts  1
 udf -> wasm32  4
 users -> crypto  16
-users -> shares  1
 vars -> workspace  1
 vend -> crypto  1
 views -> matches  4
@@ -121,7 +119,6 @@ write -> crypto  1
 write -> iceberg  2
 write -> pattern  1
 write -> pg_types  1
-write -> shares  1
 write_outside -> avro  3
 write_outside -> catalogs  1
 write_outside -> delta  3

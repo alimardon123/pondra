@@ -14,7 +14,7 @@ use crate::byte_range;
 use crate::objects::SharedVersion;
 use crate::statement::App;
 use crate::shares::{Share, Shared};
-use crate::sharing_client::endpoint;
+use crate::shares::endpoint;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::{request::Parts, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex};
 // ---------------------------------------------------------------- where it is
 
 /// This node's address as where recipients reach the lake's door, unless `PONDRA_SHARING_URL` names another
-/// (`sharing_client::endpoint`).
+/// (`shares::endpoint`).
 pub fn set_endpoint(lake: &crate::statement::Lake, addr: &str) {
-    if let Ok(at) = lake.state::<crate::sharing_client::Endpoint>() {
+    if let Ok(at) = lake.state::<crate::shares::Endpoint>() {
         let _ = at.0.set(crate::tls::url(&format!("{}/delta-sharing", addr.trim_end_matches('/'))));
     }
 }
