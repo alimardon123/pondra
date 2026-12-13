@@ -6,7 +6,7 @@
 //! - the history's (`pondra.history`): a statement that read one object and wrote another (`INSERT … SELECT`, `MERGE`,
 //!   `CREATE TABLE … AS`), an edge per object read and table written and user, `how` = `query`, with the user, the last
 //!   time, how many statements and the version the last one read;
-//! - a view's measures (`measures::Definition`): a measure defined from another, `how` = `measure`, the two named in
+//! - a view's measures (`measure_views::Definition`): a measure defined from another, `how` = `measure`, the two named in
 //!   `source_column` and `target_column`, so the metric tree never drifts from its definitions (Trellis T5).
 //!
 //! A row is shown where its asker may see both ends, as `pondra.depends` shows them; the history's are the asker's own
