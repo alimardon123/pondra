@@ -154,8 +154,9 @@ export class Expr {
 
   cast(dtype) { return new Expr(castSql(this.sql, sqlType(dtype)), this.name); }
 
+  /** In a list of values (none: false), or in a frame's rows: `IN (its query)`, as Python's `is_in`. */
   isIn(values) {
-    if (values instanceof Frame) throw new Error("isIn takes a list of values here: a frame's values are a join or a semi join");
+    if (values instanceof Frame) return new Expr(`(${this.sql} IN (${values._sqlNow("isIn")}))`, this.name);
     return values.length ? new Expr(`(${this.sql} IN (${values.map((v) => literal(v)).join(", ")}))`, this.name) : lit(false).alias(this.name);
   }
 
@@ -484,6 +485,15 @@ function fillKind(v) {
 
 // ---------------------------------------------------------------- frames
 
+/** `query` with `steps` (`name AS (…)`) as its CTEs: first in its own WITH where it has one. */
+function stepped(query, steps) {
+  if (!steps.length) return query;
+  const ours = steps.join(",\n     ");
+  const m = WITH_START.exec(query);
+  if (m) return `WITH ${m[1] || ""}${ours},\n     ${query.slice(m[0].length)}`; // (SQL with a WITH of its own: ours go first in it)
+  return `WITH ${ours}\n${query}`;
+}
+
 /** A query that hasn't run yet, over a lake. `await frame.sql()` is its statement. */
 export class Frame {
   /**
@@ -512,12 +522,18 @@ export class Frame {
   /** The one SQL statement this frame is: each step a CTE. */
   async sql() {
     const query = await this._query;
-    if (!this._ctes.size) return query;
-    const steps = await Promise.all([...this._ctes].map(async ([name, q]) => `${name} AS (${await q})`));
-    const ours = steps.join(",\n     ");
-    const m = WITH_START.exec(query);
-    if (m) return `WITH ${m[1] || ""}${ours},\n     ${query.slice(m[0].length)}`; // (SQL with a WITH of its own: ours go first in it)
-    return `WITH ${ours}\n${query}`;
+    return stepped(query, await Promise.all([...this._ctes].map(async ([name, q]) => `${name} AS (${await q})`)));
+  }
+
+  /** The statement this frame is, as text now, for an expression that holds it (`isIn`: an expression's SQL is text).
+   * Refused by name where a part of it is still to come from the node (a step that asked for the columns) or it has
+   * parameters (an expression carries none). */
+  _sqlNow(what) {
+    if (Object.keys(this._params).length) throw new Error(`${what} takes a frame without parameters: its SQL goes inside an expression, which carries none`);
+    if ([this._query, ...this._ctes.values()].some(isPromise)) {
+      throw new Error(`${what} takes a frame whose SQL is known now, and this one's waits on the node (a step that reads its columns): await frame.sql() first and write the IN with sqlExpr`);
+    }
+    return stepped(this._query, [...this._ctes].map(([name, q]) => `${name} AS (${q})`));
   }
 
   /** Is this a statement rather than a query (`EXPLAIN …`, `SHOW …`)? It runs as it is. */

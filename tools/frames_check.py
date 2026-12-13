@@ -125,6 +125,8 @@ def pipelines():
         lambda o, u, q: o.select("id", pl.when(pl.col("qty") > 6).then(pl.lit("big")).when(pl.col("qty") > 2).then(pl.lit("mid")).otherwise(pl.lit("small")).alias("size")))
     add("is_in, is_between, is_null, fill_null", lambda c, o, u, q: o.select("id", col("item").is_in(["tea", "bun"]).alias("a"), col("price").is_between(5, 10).alias("b"), col("qty").is_null().alias("c"), col("qty").fill_null(-1).alias("d")),
         lambda o, u, q: o.select("id", pl.col("item").is_in(["tea", "bun"]).alias("a"), pl.col("price").is_between(5, 10).alias("b"), pl.col("qty").is_null().alias("c"), pl.col("qty").fill_null(-1).alias("d")))
+    add("is_in a frame: IN (its query)", lambda c, o, u, q: o.filter(col("user").is_in(u.filter(col("tier") == "gold").select("user"))).select("id", "user"),
+        lambda o, u, q: o.filter(pl.col("user").is_in(u.filter(pl.col("tier") == "gold").select("user").collect().to_series())).select("id", "user"))
     add("fill_null over the frame, drop_nulls", lambda c, o, u, q: o.fill_null(0).drop_nulls("region"),
         lambda o, u, q: o.fill_null(0).drop_nulls("region"))
     add("str: case, contains, starts_with, len, slice, replace_all", lambda c, o, u, q: o.select("id", col("item").str.to_uppercase().alias("up"), col("item").str.contains("ea").alias("ea"),
@@ -434,6 +436,9 @@ def keeps(con):
         "group_by(maintain_order=True): refused by name": refused(lambda: o.group_by("user", maintain_order=True))
             == "group_by(maintain_order=True): groups come in no particular order here; sort the result by its keys (.sort(...))",
         "group_by(maintain_order=False): as it always was": o.group_by("user", maintain_order=False).len().select(pondra.len()).item() == 40,
+        # (is_in's frame goes inside an expression, which binds no $name: one with parameters is refused, as JavaScript's isIn)
+        "is_in(a frame with parameters): refused by name": refused(lambda: pondra.col("user").is_in(con.sql("SELECT $n AS v", n=2)))
+            == "is_in takes a frame without parameters: its SQL goes inside an expression, which carries none",
     }
     # (keep='any' with maintain_order on a sorted frame has no Polars answer to compare with: one row per user,
     # the first of each in the sort, in the sort's order)
