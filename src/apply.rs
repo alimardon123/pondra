@@ -519,7 +519,8 @@ pub(crate) struct Current {
 /// right is checked before (`applier`, `shows_code`, `clones_of`).
 fn held() -> crate::rights::Scope { crate::rights::Scope::everything() }
 
-/// Every object of the lake a project could declare, by its key, as the statement that makes it.
+/// Every object of the lake a project could declare, by its key, as the statement that makes it. An own table (CREATE TABLE … USING iceberg,
+/// I9e) is the project's too, as SHOW CREATE writes it (`USING iceberg`): nothing here reads its files.
 pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
     let mut out = BTreeMap::new();
     for mut o in crate::objects::made(lake, &held()).await? {
@@ -532,11 +533,11 @@ pub(crate) async fn current(lake: &Lake) -> Result<BTreeMap<String, Current>> {
         let Some(kind) = Kind::of(word) else { continue }; // (users, databases, shares…: not a project's)
         let name = o.local();
         let (meta, shape) = match (o.kind, o.entry.as_deref()) {
-            ("table", Some(entry)) if entry.ext.is_none() && entry.outside.is_none() => {
+            ("table", Some(entry)) if entry.outside.is_none() && (entry.ext.is_none() || entry.kept_by().is_some()) => {
                 let shape = Shape { folder: entry.folder(&name).to_string(), columns: entry.live().map(|(s, n, _)| (s.to_string(), n.to_string())).collect() };
                 (Some(entry.logical()), Some(shape))
             }
-            ("table", _) => continue, // (an external or outside table is the files', not the project's)
+            ("table", _) => continue, // (an external or outside table is the files', not the project's; an own one is: I9e)
             _ => (None, None),
         };
         out.insert(key(kind, &name), Current { sql, meta, shape });
@@ -1026,7 +1027,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
         set.push(format!("partition_by = {}", text(partition.as_deref().unwrap_or(""))));
     }
     let publish = opts.get("publish").filter(|v| !v.is_null()).map(list).unwrap_or_else(crate::store::default_publish);
-    if publish != m.publish {
+    if m.kept_by().is_none() && publish != m.publish {
         set.push(format!("publish = {}", text(&publish.join(","))));
     }
     let cluster = list(&opts["cluster_by"]);
@@ -1048,6 +1049,10 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     }
     if !set.is_empty() {
         sql.push(format!("ALTER TABLE {} SET ({})", quoted(&d.name), set.join(", ")));
+    }
+    if let (Some(f), false) = (m.kept_by(), sql.is_empty()) {
+        // (an own table's definition is its format's: ALTER and SET refuse it (`write::table_def_as`), so the plan says so first, I9e)
+        return Err(TableMeta::kept_elsewhere(&d.name, f, &format!("an apply would change its definition ({}): change it in a migration once ALTER is taken on it", sql.join("; "))));
     }
     Ok(sql)
 }
