@@ -12583,6 +12583,15 @@ mod tests {
             let e = run_sql(&app, &node, "CREATE TABLE r (a INT) USING delta").await.expect_err("a Delta table");
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
             assert!(format!("{e:#}").contains("tables kept as Delta come in 1.1"), "{e:#}");
+            for sql in ["ALTER TABLE r SET USING iceberg LOCATION DEFAULT", "ALTER TABLE IF EXISTS r SET USING iceberg LOCATION '@lake2/sales'"] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains("moving a table's files to another place comes in 1.1"), "{sql}: {e:#}");
+            }
+            // (the plain form is not those words: L1's I12 runs it, and until it lands main answers as it does)
+            if let Err(e) = run_sql(&app, &node, "ALTER TABLE r SET USING iceberg").await {
+                assert!(!format!("{e:#}").contains("moving a table's files"), "the plain form: {e:#}");
+            }
             let e = in_session(&app, "s1", "CREATE TEMPORARY TABLE tt (a INT) USING iceberg").await.expect_err("a temporary table");
             assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
             crate::format::as_if_a_node_knew(&lake, crate::format::OWN_TABLES);
