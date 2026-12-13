@@ -924,6 +924,61 @@ mod tests {
         (app, marks)
     }
 
+    /// A view's runs and a statement's spread go only to the members that offer what its functions need (`spmd::offering`,
+    /// `Over::of`): a member without Python is passed by, a statement calling a Python function is refused where this member
+    /// lacks it, and a statement that calls none spreads over every live member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_or_statement_goes_only_to_the_members_that_offer_what_its_functions_need() {
+        use crate::needs::Need;
+        struct Three { me: String, term: crate::terms::Term, offers: std::collections::BTreeMap<String, Vec<Need>> }
+        impl crate::members::Members for Three {
+            fn me(&self) -> &str { &self.me }
+            fn leader(&self) -> &crate::terms::Term { &self.term }
+            fn reader(&self) -> bool { false }
+            fn nodes(&self) -> Vec<String> { vec!["a".into(), "b".into(), "c".into()] }
+            fn offers(&self) -> std::collections::BTreeMap<String, Vec<Need>> { self.offers.clone() }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        fn names(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
+        let term = || crate::terms::Term { n: 1, addr: "a".into(), lock: String::new(), bell: false };
+        let python_on_b = std::collections::BTreeMap::from([("b".to_string(), vec![Need::Python])]);
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (k BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE python AS 'return x'").await.unwrap();
+            let m = Three { me: "a".into(), term: term(), offers: python_on_b.clone() };
+            let python_f = "SELECT f(k) FROM t";
+            // (a statement calling f needs Python: only b offers it, and c lacks it)
+            let (nodes, needs, lacked) = crate::spmd::offering(&m, &app.lake, python_f, None, names(&["b", "c"])).await.unwrap();
+            assert_eq!(nodes, names(&["b"]));
+            assert_eq!(needs.len(), 1);
+            assert_eq!(needs[0].1, Need::Python);
+            assert_eq!(lacked, Some(Need::Python));
+            // (a statement calling no function that needs a fact goes to every member given)
+            let (nodes, needs, lacked) = crate::spmd::offering(&m, &app.lake, "SELECT k FROM t", None, names(&["b", "c"])).await.unwrap();
+            assert_eq!((nodes, needs.len(), lacked), (names(&["b", "c"]), 0, None));
+            // (this member's own facts: this test's process has no Python, so a is passed by, and its statement is refused here)
+            assert!(!app.lake.node.reported().contains(&Need::Python));
+            let (nodes, ..) = crate::spmd::offering(&m, &app.lake, python_f, None, names(&["a", "b"])).await.unwrap();
+            assert_eq!(nodes, names(&["b"]));
+            let refused = crate::spmd::Over::of(&m, &app.lake, python_f, None).await.err().expect("refused");
+            assert!(format!("{refused:#}").contains("which this node doesn't have"), "{refused:#}");
+            // (no live member offers Python: refused by name too, and no member is left to run it)
+            let none = Three { me: "a".into(), term: term(), offers: Default::default() };
+            let refused = crate::spmd::Over::of(&none, &app.lake, python_f, None).await.err().expect("refused");
+            assert!(format!("{refused:#}").contains("which none of this lake's live members has"), "{refused:#}");
+            let (nodes, ..) = crate::spmd::offering(&none, &app.lake, python_f, None, names(&["b", "c"])).await.unwrap();
+            assert!(nodes.is_empty());
+            // (a statement calling no such function spreads over every live member)
+            let over = crate::spmd::Over::of(&m, &app.lake, "SELECT k FROM t", None).await.unwrap();
+            assert_eq!((over.nodes, over.for_needs, over.need), (names(&["a", "b", "c"]), 0, None));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await;
+    }
+
     /// A table made here, then turned by hand into one whose versions Iceberg keeps (I9: what `CREATE TABLE … USING iceberg`
     /// will make): its entry points at a metadata file in its folder, with no files of its own and `publish` as given. The
     /// folder (`data/{folder}`) is returned, for objects a test puts there.

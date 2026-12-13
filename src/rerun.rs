@@ -2012,7 +2012,7 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
     if now > 0 && done.is_none_or(|d| d < now) && r.versions.is_none() {
         // (`at`: a commit after the one `now` is in, which the member's reads take in first)
         let away = crate::views::Away::rerun(view, v, lake.cat.committed(), done, now, turn.due);
-        if let Some(ran) = crate::views::placed(app, &away, crate::views::run_bound(turn.took)).await? {
+        if let Some(ran) = crate::views::placed(app, &away, &v.sql, crate::views::run_bound(turn.took)).await? {
             turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
             return match ran.changed {
                 Some(c) => commit_away(lake, seq, &app.lock, view, job, r, done, now, c, &turn.waited).await,
@@ -2469,7 +2469,7 @@ pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Op
 enum Split { Whole, Done(Option<Changed>) }
 
 /// A big run's touched keys split by key range over the members that work runs (`Ranges` over the alike members but the
-/// leader, dealt once for the whole run, so a member that joins or leaves meanwhile can't split one key two ways): each
+/// leader, those of them that offer what its functions need (`spmd::offering`), dealt once for the whole run, so a member that joins or leaves meanwhile can't split one key two ways): each
 /// other member's keys handed to it (`views::fanned`), this member's own and every part not worked out there worked out
 /// here in one go, and the parts unioned into the one `Changed` the leader commits. `Split::Whole` when the run doesn't split:
 /// fewer keys than the line (`split_line`), or fewer than two members to split over.
@@ -2480,7 +2480,9 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     }
     let me = app.members.me();
     let leader = app.members.leader().addr.clone();
-    let over: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
+    // (and of those, the ones that offer what its functions need, `spmd::offering`: a member without it can't work out its part)
+    let alike: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
+    let (over, ..) = crate::spmd::offering(&*app.members, &app.lake, &v.sql, None, alike).await?;
     if over.len() < 2 || !over.iter().any(|m| m == me) {
         return Ok(Split::Whole);
     }
