@@ -924,6 +924,61 @@ mod tests {
         (app, marks)
     }
 
+    /// A view's runs and a statement's spread go only to the members that offer what its functions need (`spmd::offering`,
+    /// `Over::of`): a member without Python is passed by, a statement calling a Python function is refused where this member
+    /// lacks it, and a statement that calls none spreads over every live member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_or_statement_goes_only_to_the_members_that_offer_what_its_functions_need() {
+        use crate::needs::Need;
+        struct Three { me: String, term: crate::terms::Term, offers: std::collections::BTreeMap<String, Vec<Need>> }
+        impl crate::members::Members for Three {
+            fn me(&self) -> &str { &self.me }
+            fn leader(&self) -> &crate::terms::Term { &self.term }
+            fn reader(&self) -> bool { false }
+            fn nodes(&self) -> Vec<String> { vec!["a".into(), "b".into(), "c".into()] }
+            fn offers(&self) -> std::collections::BTreeMap<String, Vec<Need>> { self.offers.clone() }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        fn names(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
+        let term = || crate::terms::Term { n: 1, addr: "a".into(), lock: String::new(), bell: false };
+        let python_on_b = std::collections::BTreeMap::from([("b".to_string(), vec![Need::Python])]);
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (k BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE python AS 'return x'").await.unwrap();
+            let m = Three { me: "a".into(), term: term(), offers: python_on_b.clone() };
+            let python_f = "SELECT f(k) FROM t";
+            // (a statement calling f needs Python: only b offers it, and c lacks it)
+            let (nodes, needs, lacked) = crate::spmd::offering(&m, &app.lake, python_f, None, names(&["b", "c"])).await.unwrap();
+            assert_eq!(nodes, names(&["b"]));
+            assert_eq!(needs.len(), 1);
+            assert_eq!(needs[0].1, Need::Python);
+            assert_eq!(lacked, Some(Need::Python));
+            // (a statement calling no function that needs a fact goes to every member given)
+            let (nodes, needs, lacked) = crate::spmd::offering(&m, &app.lake, "SELECT k FROM t", None, names(&["b", "c"])).await.unwrap();
+            assert_eq!((nodes, needs.len(), lacked), (names(&["b", "c"]), 0, None));
+            // (this member's own facts: this test's process has no Python, so a is passed by, and its statement is refused here)
+            assert!(!app.lake.node.reported().contains(&Need::Python));
+            let (nodes, ..) = crate::spmd::offering(&m, &app.lake, python_f, None, names(&["a", "b"])).await.unwrap();
+            assert_eq!(nodes, names(&["b"]));
+            let refused = crate::spmd::Over::of(&m, &app.lake, python_f, None).await.err().expect("refused");
+            assert!(format!("{refused:#}").contains("which this node doesn't have"), "{refused:#}");
+            // (no live member offers Python: refused by name too, and no member is left to run it)
+            let none = Three { me: "a".into(), term: term(), offers: Default::default() };
+            let refused = crate::spmd::Over::of(&none, &app.lake, python_f, None).await.err().expect("refused");
+            assert!(format!("{refused:#}").contains("which none of this lake's live members has"), "{refused:#}");
+            let (nodes, ..) = crate::spmd::offering(&none, &app.lake, python_f, None, names(&["b", "c"])).await.unwrap();
+            assert!(nodes.is_empty());
+            // (a statement calling no such function spreads over every live member)
+            let over = crate::spmd::Over::of(&m, &app.lake, "SELECT k FROM t", None).await.unwrap();
+            assert_eq!((over.nodes, over.for_needs, over.need), (names(&["a", "b", "c"]), 0, None));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await;
+    }
+
     /// A table made here, then turned by hand into one whose versions Iceberg keeps (I9: what `CREATE TABLE … USING iceberg`
     /// will make): its entry points at a metadata file in its folder, with no files of its own and `publish` as given. The
     /// folder (`data/{folder}`) is returned, for objects a test puts there.
@@ -8939,6 +8994,14 @@ mod tests {
             let long = |a: i64, b: i64| Some((datafusion::common::ScalarValue::Int64(Some(a)), datafusion::common::ScalarValue::Int64(Some(b))));
             let at = |w: &crate::rerun::Weighed, t: &str| w.tables.iter().position(|n| n == t).unwrap();
             let c_id = |w: &crate::rerun::Weighed, t: &str, stage: usize| w.spans[stage][at(w, t)].as_ref().and_then(|s| s.get("c_id"));
+            // (its rules decide, not a busy runner's clock: `slower` and the weighing gate would answer first)
+            let way = |name: &'static str| {
+                let lake = &lake;
+                async move {
+                    crate::rerun::forget_timings(lake, name);
+                    way_of(lake, name).await
+                }
+            };
             // (1: an order for c8, in the log alone: stage 1 says nothing of it, stage 2 spans it as its rows do, from the
             // tail this node keeps of o, read through it first)
             run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
@@ -8954,7 +9017,8 @@ mod tests {
             assert!(kept().is_none());
             let unkept = weighed_bound(&lake, "jb", "an order in the log, its tail not kept").await;
             assert_eq!((&unkept.spans, unkept.reads, unkept.logged), (&w.spans, w.reads, w.logged));
-            assert_eq!(way_of(&lake, "jb").await.0, "keys", "jb: its log's one row read");
+            let (kind, why) = way("jb").await;
+            assert_eq!(kind, "keys", "jb: its log's one row read ({why})");
             refresh("an order in the log").await;
             app.tier_all(0).await.unwrap();
             // (2: an order for c20 in a file of its own: stage 1 is tight, the log unread)
@@ -8963,7 +9027,8 @@ mod tests {
             let w = weighed_bound(&lake, "jb", "an order in a file of its own").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 2), w.logged), (long(20, 20), long(20, 20), 0));
             assert_eq!(w.reads[0], w.reads[2], "stage 1: tight");
-            assert_eq!(way_of(&lake, "jb").await.0, "keys");
+            let (kind, why) = way("jb").await;
+            assert_eq!(kind, "keys", "jb: its own file's one row read ({why})");
             refresh("an order in a file of its own").await;
             // (3: an order for c1,000,000 before jb's last run, one for c9 after, filed together by one tier round: the
             // file's span is much wider than the change's, and meets every band of c. Stage 2 spans the change's share of it
@@ -8976,7 +9041,7 @@ mod tests {
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (long(9, 1_000_000), long(9, 9), long(9, 9), 1));
             assert_eq!(w.reads[1], w.reads[2], "stage 2: tight");
             assert!(w.reads[0].0 > w.reads[2].0, "stage 1: wide, {:?}", w.reads);
-            let (kind, why) = way_of(&lake, "jb").await;
+            let (kind, why) = way("jb").await;
             assert_eq!(kind, "keys", "jb: the filed segment's one row read ({why})");
             refresh("a wide file").await;
             // (4: an order with no customer: its rows give c_id no span, nor do the records)
