@@ -32,6 +32,46 @@
    "words": "a temporary function is a session's",
    "owner": "L6",
    "why": "Flight SQL has no session: a temporary function is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP FUNCTION by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE TEMP SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE TEMPORARY SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE OR REPLACE TEMP SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE OR REPLACE TEMPORARY SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "DROP TEMPORARY SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses DROP TEMPORARY SECRET by name (55000)."
   }
  ]
 }

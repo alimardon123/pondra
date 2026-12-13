@@ -35829,8 +35829,8 @@ finally {{ await db.close?.(); }}"""
             return via[door](script)
         except Exception as e:
             return "error: " + str(e)[:160]
-    def named(stmts, i, j):  # (the statements of one example with its names: door i's, row j's)
-        return [s.replace("{n}", f"g{i}{j}") for s in stmts]
+    def named(stmts, i, j, again=""):  # (the statements of one example with its names: door i's, row j's; `again` marks a script run again alone)
+        return [s.replace("{n}", f"g{i}{j}{again}") for s in stmts]
     gen_matrix, gen_passed, gen_total = {}, 0, 0
     for r in refused_rows:
         script = [r.get("example")] if r.get("example") else [r["statement"].replace("…", "d_x")]
@@ -35849,6 +35849,7 @@ finally {{ await db.close?.(); }}"""
             stmts += named(r.get("example").split(";\n"), i, j) + [marker(j)]
         got = run(door, stmts)
         if not isinstance(got, list):
+            print(f"generated rows: {door}'s one-process run answered {str(got)[:300]!r}: each script runs alone", file=sys.stderr)
             return None
         segments, cur, k = [], [], 0
         for ans in got:
@@ -35873,8 +35874,8 @@ finally {{ await db.close?.(); }}"""
                 got = reference
             elif batches.get(door) is not None:
                 got = batches[door][j]
-            else:
-                got = run(door, named(r.get("example").split(";\n"), i, j))
+            else:  # (a batched door whose one-process run failed: its objects of the batch are there, so each script runs under names of its own)
+                got = run(door, named(r.get("example").split(";\n"), i, j, "r" if door in batches else ""))
             row[door] = cell_of(r["statement"], door, reference, got)
         gen_matrix[r["statement"]] = row
         gen_passed += all(v in ("ok", "listed") for v in row.values())
