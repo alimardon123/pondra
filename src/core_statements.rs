@@ -28,12 +28,12 @@ pub static CORE_STATEMENTS: crate::registry::BuiltIn = crate::registry::BuiltIn 
 };
 
 const fn entry(words: &'static [&'static str], read: fn(&mut Words) -> Result<Stmt>, about: &'static str) -> Statement {
-    Statement { words, read: Read::Core(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, extension: CORE }
+    Statement { words, read: Read::Core(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, example: &[], extension: CORE }
 }
 
 /// An entry of a family read from sqlparser's tree (`Read::Tree`).
 const fn tree(words: &'static [&'static str], read: fn(&datafusion::sql::sqlparser::ast::Statement) -> Result<Stmt>, about: &'static str) -> Statement {
-    Statement { words, read: Read::Tree(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, extension: CORE }
+    Statement { words, read: Read::Tree(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, example: &[], extension: CORE }
 }
 
 /// The core's statements refused by their words, with what to write instead: entries of the refusals section, so every
