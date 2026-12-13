@@ -1805,6 +1805,11 @@ pub static MATCH_RECOGNIZE: crate::registry::BuiltIn = crate::registry::BuiltIn 
         r.section_mut::<crate::front::Trees>().add(crate::pattern::tree_pass());
         #[cfg(feature = "lake")] // (what a lake keeps for its matches views: `matches::Kept`)
         r.section_mut::<crate::lake_state::Registered>().add::<crate::matches::Kept>();
+        #[cfg(feature = "lake")] // (the match_recognize part's hooks, for the lake's views: `matches::MATCHING`)
+        r.section_mut::<crate::views::Matchings>().set(&crate::matches::MATCHING);
+        r.section_mut::<crate::engine::Rewords>().0.push(crate::pattern::reworded);
+        #[cfg(feature = "lake")] // (a view's text as written, MATCH_RECOGNIZE's rewrite taken back last: `views::shown`)
+        r.section_mut::<crate::views::TakenBack>().add(20, crate::pattern::shown);
     },
 };
 
