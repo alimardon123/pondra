@@ -2623,7 +2623,7 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
             p.pointer.to = to;
             p.meta = meta;
         }
-        None if !staged => t.kept.own.push(Pointed { pointer: crate::adopt::Pointer { table: name.to_string(), job: made_by(id), from: base, to }, meta, since: Instant::now() }),
+        None if !staged => t.kept.own.push(Pointed { pointer: crate::adopt::Pointer { table: name.to_string(), job: made_by(id), from: base, to, columns: vec![] }, meta, since: Instant::now() }),
         _ => return Err(raced()),
     }
     t.used = Instant::now();

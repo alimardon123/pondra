@@ -2530,26 +2530,39 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     })
 }
 
-/// Leader, under the lake's lock: an own table's pointer moved to the metadata its writer wrote (I9d, `adopt::Pointer`), in one
-/// commit with its job's mark (`adopt::file`). `{"moved": p}` when its entry names another file than `from` by now (the writer
-/// commits again on top of `p`), `{"duplicate": true, "at": p}` when the job's move is in already, else `{"committed": true}`.
-pub async fn record_pointer(lake: &Lake, seq: &Sequencer, p: crate::adopt::Pointer) -> Result<Value> {
-    let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
-    let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()) else {
-        return Err(crate::codes::coded("0A000", format!("{}: not a table this lake keeps in Iceberg", p.table)));
-    };
-    if recorded(lake, &p.job).await? {
-        return Ok(j!({"duplicate": true, "at": now})); // (the job's move is in: its snapshot is on the chain `at` heads)
+/// Leader, under the lake's lock: own tables' pointers moved to the metadata their writers wrote (I9d, `adopt::Pointer`; several
+/// at once: a REST transaction's, I9 piece 10), in one commit with their jobs' marks (`adopt::file`), all or none, each with the
+/// columns its metadata adds. `{"moved": p}` when an entry names another file than its `from` by now (the writer commits again
+/// on top of `p`), `{"duplicate": true, "at": p}` when a job's move is in already, else `{"committed": true}`.
+pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::Pointer>) -> Result<Value> {
+    let mut commits = vec![];
+    let (n, mut done, mut first) = (ps.len(), 0, None);
+    for p in ps {
+        let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
+        let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()).cloned() else {
+            return Err(crate::codes::coded("0A000", format!("{}: not a table this lake keeps in Iceberg", p.table)));
+        };
+        first.get_or_insert(now.clone());
+        if recorded(lake, &p.job).await? {
+            done += 1; // (this job's move is in: its snapshot is on the chain `now` heads)
+            continue;
+        }
+        if now != p.from {
+            return Ok(j!({"moved": now}));
+        }
+        let folder = format!("data/{}/metadata/", meta.folder(&p.table));
+        ensure!(p.to.starts_with(&folder) && p.to.ends_with(".metadata.json") && !crate::lake_files::leaves(&p.to), "{}: {} isn't a metadata file in its folder", p.table, p.to);
+        commits.push(crate::adopt::FileCommit { table: p.table, job: p.job, pointer: Some((p.from, p.to)), columns: p.columns, ..Default::default() });
     }
-    if *now != p.from {
-        return Ok(j!({"moved": now}));
+    // (a batch is one commit: all of its moves in, or none; some in and others not is another commit's)
+    match done {
+        0 => {}
+        d if d == n => return Ok(j!({"duplicate": true, "at": first})),
+        _ => return Err(crate::codes::coded("40001", "could not serialize the commit: some of its tables' moves are in already and others aren't, so it isn't the one that went in. Run it again")),
     }
-    let folder = format!("data/{}/metadata/", meta.folder(&p.table));
-    ensure!(p.to.starts_with(&folder) && p.to.ends_with(".metadata.json") && !crate::lake_files::leaves(&p.to), "{}: {} isn't a metadata file in its folder", p.table, p.to);
-    let commit = crate::adopt::FileCommit { table: p.table.clone(), job: p.job.clone(), pointer: Some((p.from, p.to)), ..Default::default() };
-    Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
+    Ok(match crate::adopt::file(lake, seq, &commits).await? {
         Some(_) => j!({"committed": true}),
-        None => j!({"duplicate": true, "at": now}),
+        None => j!({"duplicate": true, "at": first}),
     })
 }
 
@@ -3709,7 +3722,7 @@ pub enum Request {
     Ddl(crate::ddl::Ddl, Option<String>), // (the job it was sent with, if any: `once_mark`; None: sent without one)
     Change(String, String, crate::change::Sent), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't
     Iceberg(Vec<crate::iceberg::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
-    Pointer(crate::adopt::Pointer), // an own table's metadata pointer moved (I9d): checked and committed by the leader
+    Pointer(Vec<crate::adopt::Pointer>), // own tables' metadata pointers moved (I9d; several: a REST transaction's): checked and committed by the leader
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
 }
 

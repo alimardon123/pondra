@@ -980,6 +980,14 @@ fn fields(meta: &TableMeta) -> Option<Vec<Value>> {
     list.sql().filter(|c| !meta.marker(&c.stored)).map(|c| Some(json!({"id": c.id, "name": c.name, "required": meta.key.contains(&c.stored), "type": kind(c.id, &c.dtype)?}))).collect()
 }
 
+/// A column type's Iceberg primitive type (`fields`' own), if it has one: none for a list or a struct (an own table's
+/// column added through SQL, `iceberg_own::add_columns`).
+#[cfg_attr(not(test), allow(dead_code))] // (`iceberg_own::add_columns`' own, till SQL calls it)
+pub(crate) fn primitive(t: &str) -> Option<String> {
+    let f = fields(&TableMeta::with_columns(vec![("x".into(), t.into())]))?;
+    f.first()?["type"].as_str().map(String::from)
+}
+
 // ---------------------------------------------------------------- Avro, just what manifests need
 
 /// Avro's zig-zag varint (both `int` and `long`).
@@ -1152,6 +1160,11 @@ pub(crate) fn staged_folder(lake: &Lake, folder: &str) -> Result<()> {
 
 /// A table's current version, as the catalog answers it (`metadata-location`, `metadata`).
 pub(crate) async fn loaded(lake: &Lake, table: &str) -> Result<Value> {
+    if let Some(meta) = lake.table_meta_if(table).await?.filter(|m| crate::iceberg_own::is_own(m)) {
+        let mut out = crate::iceberg_own::loaded(lake, table, &meta).await?; // (an own table: the metadata its entry points at, I9 piece 10)
+        commented(lake, table, &mut out).await?;
+        return Ok(out);
+    }
     let mut out = match lake.table_meta_if(table).await?.filter(|m| told(m)) {
         Some(meta) => {
             anyhow::ensure!(meta.publish.iter().any(|f| f == "iceberg"), "not published"); // (another engine commits to a published table)
@@ -1216,6 +1229,9 @@ fn built(lake: &Lake, table: &str, meta: &TableMeta, st: &Published) -> Option<V
 /// look up the snapshot they started from in it: one let go of would fail the try. A table served from its record lists the
 /// versions before its current one only when the client loads them all (`history`: not `snapshots=refs`).
 pub(crate) async fn served(lake: &Lake, table: &str, retain_ms: u64, history: bool) -> Result<Value> {
+    if let Some(meta) = lake.table_meta_if(table).await?.filter(|m| crate::iceberg_own::is_own(m)) {
+        return crate::iceberg_own::loaded(lake, table, &meta).await; // (an own table's snapshots are its metadata's, I9 piece 10)
+    }
     if !is_published(lake, table).await? || lake.table_meta_if(table).await?.is_some_and(|m| told(&m)) {
         let mut out = derived(lake, table, true, history).await?.context("no such table")?.1;
         commented(lake, table, &mut out).await?;
@@ -1305,7 +1321,7 @@ impl std::error::Error for Unserved {}
 
 /// Whether the REST catalog lists table `name` (its `schema.table`) from its record: not one a statement still stages
 /// (`sys::staged_for`), and one it serves (`unserved`). Its listing asks this, so the door uses no more than the catalog.
-pub(crate) fn served_from_record(name: &str, meta: &TableMeta) -> bool { crate::sys::staged_for(name).is_none() && unserved(meta).is_none() }
+pub(crate) fn served_from_record(name: &str, meta: &TableMeta) -> bool { crate::sys::staged_for(name).is_none() && (unserved(meta).is_none() || crate::iceberg_own::is_own(meta)) }
 
 /// The shown tables of `schema` that the catalog serves from their records (daily audit 12-06 M10). Each is read by its own
 /// key from the catalog's parsed entries (`Catalog::meta`, 16 at a time), so a listing reads the tables it shows, not the
@@ -1793,6 +1809,9 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
         return Err(bad(format!("an incremental scan of {table} (start-snapshot-id): plan the scan of each snapshot instead")));
     }
     let scan = Scan { snapshot: asked["snapshot-id"].as_i64(), filter: asked["filter"].clone(), case: asked["case-sensitive"].as_bool().unwrap_or(true) };
+    if let Some(answer) = scan.own(lake, table, &Span::default(), true).await? {
+        return Ok(answer);
+    }
     if let Some(answer) = scan.told(lake, table, &Span::default(), true).await? {
         return Ok(answer);
     }
@@ -1806,6 +1825,9 @@ pub(crate) async fn plan(lake: &Lake, table: &str, asked: &Value) -> Result<Valu
 /// token says it, and the page's tasks.
 pub(crate) async fn fetched(lake: &Lake, table: &str, token: &str) -> Result<Value, Refusal> {
     let next: Next = crate::avro::unhex(token).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| refused(404, "NoSuchPlanTaskException", format!("no plan task {token}")))?;
+    if let Some(answer) = next.scan.own(lake, table, &next.span(), false).await? {
+        return Ok(answer);
+    }
     if let Some(answer) = next.scan.told(lake, table, &next.span(), false).await? {
         return Ok(answer);
     }
@@ -1886,6 +1908,39 @@ fn failed(e: anyhow::Error) -> Refusal { refused(500, "ServiceFailureException",
 
 impl Scan {
     fn filter(&self) -> Option<&Value> { Some(&self.filter).filter(|f| !f.is_null()) }
+
+    /// The scan of an own table (I9 piece 10): the snapshot asked, or main's, of the metadata its entry points at, picked as
+    /// a read at it picks one (`read_iceberg::snapshot`, `snapshot_from_id`: `table_formats::as_of`'s), and the tasks its
+    /// manifests list (`from_manifests`, kept as a version's are: `Versions`). None: not an own table.
+    async fn own(&self, lake: &Lake, table: &str, span: &Span, first: bool) -> Result<Option<Value>, Refusal> {
+        let Some(meta) = lake.table_meta_if(table).await.map_err(failed)?.filter(|m| crate::iceberg_own::is_own(m)) else { return Ok(None) };
+        let (_, m) = crate::iceberg_own::current(lake, table, &meta).await.map_err(failed)?;
+        let options = self.snapshot.map(|id| BTreeMap::from([("snapshot_from_id".to_string(), id.to_string())])).unwrap_or_default();
+        let snapshot = crate::read_iceberg::snapshot(&m, &options).map_err(|e| bad(format!("{table}: {}", crate::ext::said(&e))))?;
+        let Some(snapshot) = snapshot else {
+            return Ok(Some(paged(&[], &[], self, PAGE, first))); // (no snapshot yet: no rows)
+        };
+        let folder = format!("data/{}/metadata/", meta.folder(table));
+        let uri = snapshot["manifest-list"].as_str().unwrap_or_default();
+        let list = lake.inside(uri).filter(|p| p.starts_with(&folder) && !crate::lake_files::leaves(p)).ok_or_else(|| failed(anyhow::anyhow!("{table}: its snapshot's manifest list {uri} isn't in its folder")))?;
+        let scan = Scan { snapshot: snapshot["snapshot-id"].as_i64(), ..self.clone() }; // (its pages' tokens name the snapshot planned)
+        let versions = lake.state::<Versions>().map_err(failed)?;
+        let lock = || versions.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = lock().get(&list).cloned();
+        let files = match kept {
+            Some(files) => files,
+            None => {
+                let mut tasks = from_manifests(lake, &Layout::of(&meta), &lake.object(&list).await.map_err(failed)?).await.map_err(failed)?;
+                tasks.sort_unstable_by(|a, b| path_of(a).cmp(path_of(b)));
+                let files = Arc::new(Files::Listed(tasks));
+                let weight = files.weight();
+                let left = lock().put(list, files.clone(), weight);
+                drop(left); // (after letting go of the lock)
+                files
+            }
+        };
+        page_of(lake, &meta, &files, &scan, span, PAGE, first).map(Some).map_err(failed)
+    }
 
     /// The scan of a table served from its record whose stamps tell the version asked (the current one when none is):
     /// its files from the record alone (`past_of`), kept by the version, the Iceberg objects a load makes of it neither made
@@ -2695,6 +2750,35 @@ async fn incoming(lake: &Lake, meta: &TableMeta, files: &[DataFile]) -> Result<(
     Ok((ctx, format!("SELECT {} FROM __incoming", columns.join(", "))))
 }
 
+/// Is `key` a table property Pondra writes itself (`written-by`, and `pondra.*`)? An engine's commit doesn't set it: refused
+/// by name on an own table (`iceberg_own::taken`), passed over on a published one (`iceberg_rest::properties_sql`).
+pub(crate) fn pondras_property(key: &str) -> bool { key == "written-by" || key.starts_with("pondra.") }
+
+/// The lock an engine's change of `table`'s definition through the REST door holds on the leader, the cluster over
+/// (`iceberg_rest::update`, audit 12-13 L8): its requirements are checked against the table as it is once this is held.
+/// Let go however the change ends; its lease ends it if the node goes. A wait past `wait` is 55P03.
+#[cfg(feature = "doors")]
+pub(crate) struct Defining(Option<crate::locks::Place>);
+
+#[cfg(feature = "doors")]
+pub(crate) async fn defining(app: &crate::app::App, lake: &Lake, table: &str, wait: std::time::Duration) -> Result<Defining> {
+    let owner = format!("iceberg-define-{}", uuid::Uuid::new_v4());
+    let key = [format!("{}{sep}{table}{sep}definition", lake.url, sep = crate::txn::KEY_SEP)];
+    let leader = app.seq.is_none().then(|| (app.members.leader().addr.clone(), Arc::downgrade(&app.lake.node)));
+    let held = Defining(Some((Arc::downgrade(&app.lake), leader, owner.clone()))); // (let go even if the take fails: its place in the queue)
+    crate::locks::take_on(app, &owner, &key, Some(wait), None).await?;
+    Ok(held)
+}
+
+#[cfg(feature = "doors")]
+impl Drop for Defining {
+    fn drop(&mut self) {
+        if let Some(place) = self.0.take() {
+            crate::locks::release_place(place);
+        }
+    }
+}
+
 /// Other engines' commits, recorded as one by the leader of `lake` (`record`): this node's lake's through its own
 /// (`App::record_iceberg`), an attached lake's sent to that lake's leader (`write::send`). The REST catalog's commits
 /// (`iceberg_rest::commit`).
@@ -2757,7 +2841,7 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             (Some(w), _) => (w.files.clone(), w.findings(&meta)?), // (copied through the table's checks: what they found, with them)
             (None, _) => (vec![], vec![]),
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None, columns: vec![] });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;

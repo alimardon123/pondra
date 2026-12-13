@@ -1366,8 +1366,9 @@ pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>, 
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
         let rows = Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
+        let wrote = rows.num_rows() as u64; // (its tag's count, whatever `MAX_ROWS` sends: `pg::counted`)
         let (rows, _) = crate::app::cut(vec![rows], who.scope.max_rows().filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
-        return Ok(Answer::rows(rows).kinded(kind, None));
+        return Ok(Answer::rows(rows).kinded(kind, Some(wrote)));
     }
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_run(who.role, &stmt)?;
