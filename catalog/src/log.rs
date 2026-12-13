@@ -1027,7 +1027,7 @@ pub fn expiry_key(due: u64, producer: &str) -> String { format!("{EXPIRY}{due:02
 
 /// A mark the leader commits by itself, outside the sequencer (a statement's DDL's: `write::apply_once`):
 /// seq 1, with the expiry key `keyed` gives a sequenced one's, so `settle` lets it go after its window.
-pub(crate) fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
+pub fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
     let mut puts = vec![(producer_key(producer), json(&1u64))];
     let kept = kept_ms(producer, now);
     if kept > 0 {
