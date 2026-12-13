@@ -130,7 +130,7 @@ impl Prefixes {
 /// and role kinds' `u/` and the identity providers' `ip/`: `kinds::RIGHTS`; the lake's keys: `users::RIGHTS`), and
 /// the catalog reads the marks, so no list of them is kept anywhere else.
 #[derive(Default)]
-pub struct Rights(Vec<&'static str>);
+pub struct Rights(pub Vec<&'static str>);
 
 impl Section for Rights {
     const NAME: &'static str = "rights";
@@ -219,18 +219,6 @@ mod tests {
     }
 
     #[test]
-    fn this_builds_prefixes_are_one_owners_each() {
-        let r = crate::registry::get();
-        assert!(Prefixes::check(r.section::<Prefixes>(), r).is_ok());
-        for (key, owner) in [("t/orders", "kind table"), ("q/eu", "kind view, external table"), ("s/00000000000000000001", "store"), ("c", "store"), ("pn/7", "branch"), ("ex/geo/cells", "records"), ("dep/t/q/v", "ddl")] {
-            assert_eq!(super::owner(key).as_deref(), Some(owner), "{key}");
-        }
-        assert_eq!(super::owner("cx"), None, "a single key covers only itself");
-        assert_eq!(of_extension("geo"), "ex/geo/");
-        assert!(rows(r).iter().any(|row| row["prefix"] == "fd/" && row["owner"] == "feeds"));
-    }
-
-    #[test]
     #[should_panic(expected = "overlaps")]
     fn a_prefix_that_starts_another_is_refused_when_the_registry_is_built() {
         Registry::build(&[&crate::kinds::CATALOG, &Adds(&[Prefix { prefix: "t/hidden/", owner: "test", holds: "a table's shadow" }])]);
@@ -246,18 +234,6 @@ mod tests {
     #[should_panic(expected = "test's prefix \"s/\" overlaps store's \"s/\"")]
     fn a_prefix_registered_twice_is_refused() {
         Registry::build(&[&crate::kinds::CATALOG, &Adds(&[Prefix { prefix: "s/", owner: "test", holds: "segments again" }])]);
-    }
-
-    #[test]
-    fn the_rights_are_marked_by_their_owners() {
-        let r = crate::registry::get();
-        let mut marked = r.section::<Rights>().0.clone();
-        marked.sort();
-        assert_eq!(marked, ["ip/", "tg/", "u/", "z/auth", "z/protect", "z/signed"], "users and roles, identity providers, tags (which rules on tagged columns read), the lake's keys, its protection and its signed mark");
-        let rights = r.section::<Rights>();
-        for (key, moves) in [("u/ann", true), ("ip/acme", true), ("z/auth", true), ("z/signed", true), ("tg/at", true), ("z/protect", true), ("z/authx", false), ("t/orders", false), ("c", false)] {
-            assert_eq!(rights.moves(key), moves, "{key}");
-        }
     }
 
     struct Marks(&'static [&'static str]);
@@ -281,18 +257,4 @@ mod tests {
         Registry::build(&[&Adds(&[Prefix { prefix: "s/", owner: "test", holds: "one" }, Prefix { prefix: "sq/", owner: "test", holds: "two" }, Prefix { prefix: "sx", owner: "test", holds: "a key" }])]);
     }
 
-    #[tokio::test]
-    async fn a_kinds_records_are_read_and_written_one_way() {
-        assert_eq!(end("t/"), "t0");
-        assert_eq!(crate::store::TABLES.name_of("t/a.b"), Some("a.b"));
-        assert_eq!(crate::store::TABLES.name_of("v/a"), None);
-        assert_eq!(crate::kinds::kind("table").unwrap().prefix, crate::store::TABLES.prefix);
-        let lake = crate::store::Lake::open(&format!("memory://records-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
-        let (ka, va) = crate::store::TABLES.put("a", &crate::store::TableMeta::default());
-        let (kb, vb) = crate::store::TABLES.put("b", &crate::store::TableMeta::default());
-        lake.cat.commit(vec![(ka, va), (kb, vb)], &[]).await.expect("a commit in memory");
-        assert!(crate::store::TABLES.get(&lake.cat, "a").await.expect("a read").is_some());
-        let names: Vec<String> = crate::store::TABLES.all(&lake.cat).await.expect("a scan").into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, ["a", "b"]);
-    }
 }

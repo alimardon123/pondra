@@ -29,6 +29,7 @@ const WRITER: crate::table_formats::Writer = crate::table_formats::Writer {
     insert: |lake, table, name, names, query, job, scope| Box::pin(insert(lake, table, name, names, query, job, scope)),
     columns: |lake, target, scope| Box::pin(columns(lake, target, scope)),
     copy_table: |lake, ctx, df, to, format, append, overwrite, job, scope| Box::pin(copy_table(lake, ctx, df, to, format, append, overwrite, job, scope)),
+    own: |app, name, names, query, job, scope| Box::pin(own(app, name, names, query, job, scope)),
 };
 
 const FILE_BYTES: usize = 128 << 20; // (a file this big is closed, and another started)
@@ -55,6 +56,8 @@ pub async fn insert(lake: &Lake, table: &str, name: &str, names: Option<Vec<Stri
 pub enum Rows {
     Planned(datafusion::prelude::DataFrame),
     Insert { name: String, names: Option<Vec<String>>, query: String },
+    /// None: TRUNCATE's (an own table's snapshot of no files, I9d).
+    Nothing,
 }
 
 impl Rows {
@@ -62,6 +65,7 @@ impl Rows {
     async fn frame(self, lake: &Lake, columns: &[String], scope: &crate::rights::Scope) -> Result<datafusion::prelude::DataFrame> {
         let (name, names, query) = match self {
             Rows::Planned(df) => return Ok(df),
+            Rows::Nothing => bail!("no rows to plan: a TRUNCATE writes none"),
             Rows::Insert { name, names, query } => (name, names, query),
         };
         let query = match names {
@@ -159,7 +163,7 @@ async fn delta(lake: &Lake, root: &str, rows: Rows, job: &str, replace: bool, sc
             None => f,
         }
     }).collect();
-    let fit = Fit::new(&df, &target, columns.iter().map(|(_, _, t)| t.clone()).collect(), columns.iter().map(|(_, l, _)| not_null.contains(l).then(|| l.clone())).collect(), root)?; // (said by its logical name)
+    let fit = Fit::new(&df, &target, columns.iter().map(|(_, _, t)| t.clone()).collect(), columns.iter().map(|(_, l, _)| not_null.contains(l).then(|| l.clone())).collect(), root, None)?; // (said by its logical name)
     let partition_at: Vec<usize> = partitions.iter().map(|p| target.iter().position(|f| f.name() == p).expect("a partition column")).collect();
     let file_fields: Vec<Field> = target.iter().enumerate().filter(|(i, _)| !partition_at.contains(i)).map(|(_, f)| f.clone()).collect();
     let parts = |b: &RecordBatch| -> Result<Vec<Part>> {
@@ -468,19 +472,21 @@ async fn finish(lake: &Lake, root: &str, folder: &str, w: ArrowWriter<Vec<u8>>, 
 /// in a column the table's format says is NOT NULL (Delta's `nullable: false`, Iceberg's `required`) is refused with 23502,
 /// as a lake table refuses it. These are `rules::shape`'s steps for a table whose rules are its format's: it has no DEFAULT
 /// (Delta's column defaults are a writer feature not written here, and Iceberg v2 has none) and no CHECK (a Delta table
-/// with one is refused by name, `delta_writable`).
+/// with one is refused by name, `delta_writable`). An own table's rows also meet its held types and enum labels, as a lake
+/// table's do (`rules` is its rules; `None` for another engine's table, which has none here).
 pub struct Fit {
     target: SchemaRef,
     cast: Vec<DataType>, // (each column's type as SQL reads it: the target's, but for a mapped Delta table's struct names)
     not_null: Vec<Option<String>>, // (a NOT NULL column's name, as SQL names it)
     table: String,
+    rules: Option<Arc<crate::rules::Table>>, // (an own table's: its held types and enum labels; another engine's table has none here)
 }
 
 impl Fit {
-    fn new(df: &datafusion::prelude::DataFrame, target: &[Field], cast: Vec<DataType>, not_null: Vec<Option<String>>, table: &str) -> Result<Fit> {
+    fn new(df: &datafusion::prelude::DataFrame, target: &[Field], cast: Vec<DataType>, not_null: Vec<Option<String>>, table: &str, rules: Option<Arc<crate::rules::Table>>) -> Result<Fit> {
         let have = df.schema().fields().len();
         ensure!(have == target.len(), "INSERT into {table}: the query gives {have} columns, the table has {} ({})", target.len(), target.iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(", "));
-        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string() })
+        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string(), rules })
     }
 
     fn fit(&self, b: RecordBatch) -> Result<RecordBatch> {
@@ -488,7 +494,12 @@ impl Fit {
         if let Some(name) = cols.iter().zip(&self.not_null).find_map(|(c, n)| n.as_ref().filter(|_| c.null_count() > 0)) {
             return Err(crate::codes::coded("23502", format!("{}: column {name} is NOT NULL, and a row gives it no value", self.table)));
         }
-        Ok(RecordBatch::try_new(self.target.clone(), cols)?)
+        let b = RecordBatch::try_new(self.target.clone(), cols)?;
+        match &self.rules {
+            // (an own table's rows meet its held types and enum labels as a lake table's do: `rules::logged`, 12-13 audit M1)
+            Some(t) => crate::rules::logged(t, &self.table, b),
+            None => Ok(b),
+        }
     }
 }
 
@@ -500,6 +511,15 @@ fn delta_not_null(metadata: &Value) -> Result<std::collections::HashSet<String>>
 
 /// Write an object only if nothing is there: false if something is (another writer won).
 pub async fn put_new(lake: &Lake, url: &str, body: Vec<u8>, scope: &crate::rights::Scope) -> Result<bool> {
+    if let Some(path) = crate::ext::kept_path(lake, url) {
+        // (an own table's file, I9d: the lake's own client writes the lake, create-only as `Lake::put` is: a name another writer
+        // took first answers false, as the bucket's below does, and the writer redoes on top of it; L3's #1683 review)
+        return match lake.put(&path, body).await {
+            Ok(()) => Ok(true),
+            Err(e) if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. })) => Ok(false),
+            Err(e) => Err(e.context(format!("writing {url}"))),
+        };
+    }
     let (store, path) = crate::ext::store(lake, url, scope).await?;
     let opts = object_store_df::PutOptions { mode: object_store_df::PutMode::Create, ..Default::default() };
     match store.put_opts(&path, body.into(), opts).await {
@@ -518,30 +538,127 @@ pub async fn put_new(lake: &Lake, url: &str, body: Vec<u8>, scope: &crate::right
 pub async fn iceberg(lake: &Lake, spec: &crate::ext_names::Spec, rows: Rows, job: &str, replace: bool, scope: &crate::rights::Scope) -> Result<Value> {
     let url = spec.urls[0].trim_end_matches('/');
     let (at, meta, d) = crate::read_iceberg::current(lake, url, &spec.options, scope).await?;
-    crate::catalogs::within(d, written(lake, spec, rows, job, replace, at, meta, scope)).await
+    crate::catalogs::within(d, written(lake, &Way::Outside(spec), rows, job, replace, at, meta, scope)).await
+}
+
+/// Where `written` commits a table's next metadata: another engine's table (`spec`: its REST catalog's commit when it names a
+/// `namespace`, else the next file in its folder, put if absent), or an own table (I9d): the next file in its folder, which
+/// the leader's catalog then points at (`Own::point`).
+enum Way<'a> {
+    Outside(&'a crate::ext_names::Spec),
+    Own(&'a Own<'a>),
+}
+
+impl Way<'_> {
+    /// The table as a message names it: its URL, or an own table's name.
+    fn url(&self) -> &str {
+        match self {
+            Way::Outside(spec) => spec.urls[0].trim_end_matches('/'),
+            Way::Own(o) => o.table,
+        }
+    }
+
+    /// `f` run where an own table's folder is trusted (`ext::in_kept_folder`): only around the folder's own puts and reads,
+    /// never around the INSERT's query, whose sources are checked as any reader's (R2). Another engine's table: `f` as it is.
+    fn kept<F: std::future::Future>(&self, f: F) -> impl std::future::Future<Output = F::Output> {
+        match self {
+            Way::Own(o) => futures::future::Either::Left(crate::ext::in_kept_folder(o.folder.clone(), f)),
+            Way::Outside(_) => futures::future::Either::Right(f),
+        }
+    }
+}
+
+/// An own table being written (I9d): the node's app (the leader is asked through it), its name, its folder in the lake
+/// (`data/{folder}/`, trusted while its files are put: `Way::kept`) and that folder's URL (its metadata's `location`).
+struct Own<'a> {
+    app: &'a crate::app::App,
+    table: &'a str,
+    folder: String,
+    location: String,
+    rules: Arc<crate::rules::Table>, // (the table's held types and enum labels, as its entry makes them: `TableMeta::to_rules`)
+}
+
+impl Own<'_> {
+    /// The metadata at `pointer` (lake-relative), and its URL as the next metadata's `metadata-log` names it.
+    async fn read(&self, pointer: &str) -> Result<(String, Value)> {
+        let bytes = self.app.lake.object(pointer).await.with_context(|| format!("{}: reading its metadata {pointer}", self.table))?;
+        Ok((self.app.lake.full(pointer), serde_json::from_slice(&bytes)?))
+    }
+
+    /// The pointer moved from the metadata at `at` to `to`, the file `commit_file` put after it (both full URLs): the leader's
+    /// answer (`App::record_pointer`).
+    async fn point(&self, at: &str, to: &str, job: &str) -> Result<Value> {
+        let lake = &self.app.lake;
+        let inside = |u: &str| lake.inside(u).with_context(|| format!("{}: its metadata {u} isn't in the lake", self.table));
+        let (from, to) = (inside(at)?, inside(to)?);
+        crate::store::maybe_crash("after_own_metadata_put", &lake.node); // (the sim's: a member gone between its metadata and its pointer)
+        self.app.record_pointer(crate::adopt::Pointer { table: self.table.to_string(), job: job.to_string(), from, to }).await
+    }
+}
+
+/// An own table's write (I9d, `table_formats::Writer::own`): an INSERT's rows into `name` (the columns `names` lists), or none
+/// in place of its rows (`query` None: TRUNCATE), as its next snapshot on top of the metadata its entry points at. Its files and
+/// metadata go into its folder (`put_new` under `Way::kept`); the leader moves the pointer, or says where another write moved
+/// it, on top of which `written` commits again.
+pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, query: Option<&str>, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+    let lake = &app.lake;
+    let entry = lake.cat.meta(&crate::store::table_key(name)).await?.with_context(|| format!("no table {name}"))?;
+    let (Some(format), Some(pointer)) = (entry.kept_by(), entry.ext.as_ref().and_then(|s| s.urls.first())) else {
+        return Err(crate::codes::coded("0A000", format!("{name}: not a table this lake keeps in another format")));
+    };
+    crate::table_formats::may(name, format, crate::table_formats::Ability::Insert)?; // (TRUNCATE too: its snapshot is this writer's replace, as COPY … TO's OVERWRITE)
+    let folder = format!("data/{}", entry.folder(name));
+    let o = Own { app, table: name, folder: format!("{folder}/"), location: lake.full(&folder), rules: Arc::new(entry.to_rules()?) };
+    let way = Way::Own(&o);
+    let (at, current) = way.kept(o.read(pointer)).await?;
+    // (TRUNCATE answers the rows it removed: the replaced snapshot's, R7)
+    let rows = match query {
+        Some(q) => Rows::Insert { name: name.to_string(), names, query: q.to_string() },
+        None => Rows::Nothing,
+    };
+    written(lake, &way, rows, job, query.is_none(), at, current, scope).await
+}
+
+/// The metadata after `meta` (read at `at`) with `snap` its current snapshot: a folder's next file's, and an own table's.
+fn next_metadata(meta: &Value, at: &str, snap: &Value) -> Value {
+    let (id, now) = (snap["snapshot-id"].clone(), snap["timestamp-ms"].clone());
+    let mut next = meta.clone();
+    next["last-sequence-number"] = snap["sequence-number"].clone();
+    next["last-updated-ms"] = now.clone();
+    next["current-snapshot-id"] = id.clone();
+    push(&mut next, "snapshots", snap.clone());
+    push(&mut next, "snapshot-log", json!({"snapshot-id": id, "timestamp-ms": now}));
+    push(&mut next, "metadata-log", json!({"metadata-file": at, "timestamp-ms": meta["last-updated-ms"]}));
+    next["refs"]["main"] = json!({"snapshot-id": id, "type": "branch"});
+    next
 }
 
 /// Write a table's files and commit their snapshot, on top of its current metadata (`at`, `meta`),
 /// as often as another writer's commit makes it wait. Run where the catalog's credentials for the
-/// table's location are in scope (`iceberg`).
+/// table's location are in scope (`iceberg`). Committed where `way` says.
 #[allow(clippy::too_many_arguments)]
-async fn written(lake: &Lake, spec: &crate::ext_names::Spec, rows: Rows, job: &str, replace: bool, mut at: String, mut meta: Value, scope: &crate::rights::Scope) -> Result<Value> {
-    let url = spec.urls[0].trim_end_matches('/');
-    let rest = spec.options.contains_key("namespace");
+async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: bool, mut at: String, mut meta: Value, scope: &crate::rights::Scope) -> Result<Value> {
+    let url = way.url();
     if let Some(s) = done(&meta, job) {
         return Ok(iceberg_duplicate(s));
     }
     let format = meta["format-version"].as_i64().unwrap_or(1);
     ensure!(format == 2, "{url}: Iceberg format v{format} tables aren't written yet (v2 are)");
     let location = meta["location"].as_str().context("a table without its location")?.trim_end_matches('/').to_string();
-    // (named by the table's metadata, wherever it likes: written only where the caller may write, as its files are read)
-    crate::ext::check_urls(lake, &[format!("{location}/data/").as_str(), format!("{location}/metadata/").as_str()], scope).await?;
+    match way {
+        // (named by the table's metadata, wherever it likes: written only where the caller may write, as its files are read)
+        Way::Outside(_) => crate::ext::check_urls(lake, &[format!("{location}/data/").as_str(), format!("{location}/metadata/").as_str()], scope).await?,
+        // (an own table's: its own folder, whatever its metadata says)
+        Way::Own(o) => ensure!(location == o.location, "{url}: its metadata's location {location} isn't its folder {}", o.location),
+    }
     let (schema_json, columns) = crate::read_iceberg::schema_of(&meta)?;
-    let df = rows.frame(lake, &columns.iter().map(|(n, ..)| n.clone()).collect::<Vec<_>>(), scope).await?;
+    let df = match rows {
+        Rows::Nothing => None, // (TRUNCATE's: no rows, so no files, I9d)
+        rows => Some(rows.frame(lake, &columns.iter().map(|(n, ..)| n.clone()).collect::<Vec<_>>(), scope).await?),
+    };
     let required: Vec<Option<String>> = columns.iter().map(|(n, ..)| schema_json["fields"].as_array().into_iter().flatten().any(|f| f["name"] == n.as_str() && f["required"] == true).then(|| n.clone())).collect();
     // (a required column is written as Parquet's required, as Iceberg's writers write it: `Fit` has refused any NULL in it)
     let target: Vec<Field> = columns.iter().zip(&required).map(|((n, id, t), r)| Field::new(n, t.clone(), r.is_none()).with_metadata([("PARQUET:field_id".to_string(), id.to_string())].into())).collect();
-    let fit = Fit::new(&df, &target, target.iter().map(|f| f.data_type().clone()).collect(), required, url)?;
     let spec_id = meta["default-spec-id"].as_i64().unwrap_or(0);
     let pspec = meta["partition-specs"].as_array().into_iter().flatten().find(|s| s["spec-id"].as_i64() == Some(spec_id)).cloned().unwrap_or(json!({"fields": []}));
     let fields: Vec<(String, usize, String, DataType)> = pspec["fields"].as_array().into_iter().flatten().map(|f| {
@@ -563,10 +680,20 @@ async fn written(lake: &Lake, spec: &crate::ext_names::Spec, rows: Rows, job: &s
         Ok(groups.into_iter().map(|(folder, (rows, values))| Part { folder, rows: UInt32Array::from(rows), values }).collect())
     };
     let keep: Vec<usize> = (0..target.len()).collect();
-    let written = write_files(lake, &location, "data/", df, &fit, Arc::new(Schema::new(target.clone())), &keep, &parts, scope).await?;
+    let written = match df {
+        Some(df) => {
+            let rules = match way {
+                Way::Own(o) => Some(o.rules.clone()),
+                Way::Outside(_) => None,
+            };
+            let fit = Fit::new(&df, &target, target.iter().map(|f| f.data_type().clone()).collect(), required, url, rules)?;
+            way.kept(write_files(lake, &location, "data/", df, &fit, Arc::new(Schema::new(target.clone())), &keep, &parts, scope)).await?
+        }
+        None => vec![],
+    };
     let rows: u64 = written.iter().map(|w| w.rows).sum();
     let ids: HashMap<&str, i64> = columns.iter().map(|(n, id, _)| (n.as_str(), *id)).collect();
-    let wrote_for = (meta["current-schema-id"].clone(), spec_id); // (the schema and spec the files are written by)
+    let wrote_for = (meta["table-uuid"].clone(), meta["current-schema-id"].clone(), spec_id); // (the table, schema and spec the files are written by, R5)
     loop {
         let snapshot_id = (uuid::Uuid::new_v4().as_u64_pair().0 >> 1) as i64;
         let seq = meta["last-sequence-number"].as_i64().unwrap_or(0) + 1;
@@ -589,15 +716,15 @@ async fn written(lake: &Lake, spec: &crate::ext_names::Spec, rows: Rows, job: &s
         let manifest = crate::avro::write(&crate::iceberg::entry_schema_with(partition_avro.clone()), &avro_meta, &entries)?;
         let manifest_path = format!("{location}/metadata/{}-m0.avro", uuid::Uuid::new_v4());
         let manifest_len = manifest.len();
-        ensure!(put_new(lake, &manifest_path, manifest, scope).await?, "{manifest_path} is there already");
+        ensure!(way.kept(put_new(lake, &manifest_path, manifest, scope)).await?, "{manifest_path} is there already");
         // The manifest list: the current snapshot's manifests, and the new one.
         let current = meta["current-snapshot-id"].as_i64().filter(|id| *id >= 0);
         let snapshot = |id: i64| meta["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"].as_i64() == Some(id)).cloned();
         let mut list = match current.and_then(snapshot).filter(|_| !replace) {
             Some(s) => {
                 let list = s["manifest-list"].as_str().context("a snapshot without its manifest list")?;
-                crate::ext::check_url(lake, list, scope).await?; // (named by the table's metadata, wherever it likes: the caller's to read, as `read_iceberg` asks)
-                crate::avro::records(&crate::reach::get(&crate::ext::Asking { lake, scope }, list).await?)?
+                way.kept(crate::ext::check_url(lake, list, scope)).await?; // (named by the table's metadata, wherever it likes: the caller's to read, as `read_iceberg` asks)
+                crate::avro::records(&way.kept(crate::reach::get(&crate::ext::Asking { lake, scope }, list)).await?)?
             }
             None => vec![],
         };
@@ -608,37 +735,58 @@ async fn written(lake: &Lake, spec: &crate::ext_names::Spec, rows: Rows, job: &s
         let list_meta = [("snapshot-id", snapshot_id.to_string()), ("parent-snapshot-id", current.map_or("null".into(), |c| c.to_string())), ("sequence-number", seq.to_string()), ("format-version", "2".into())];
         let list_body = crate::avro::write(&list_schema, &list_meta, &list)?;
         let list_path = format!("{location}/metadata/snap-{snapshot_id}-1-{}.avro", uuid::Uuid::new_v4());
-        ensure!(put_new(lake, &list_path, list_body, scope).await?, "{list_path} is there already");
+        ensure!(way.kept(put_new(lake, &list_path, list_body, scope)).await?, "{list_path} is there already");
         let total = |k: &str, add: u64| -> String { (current.and_then(snapshot).filter(|_| !replace).and_then(|s| s["summary"][k].as_str().and_then(|v| v.parse::<u64>().ok())).unwrap_or(0) + add).to_string() };
+        let operation = if !replace { "append" } else if written.is_empty() { "delete" } else { "overwrite" }; // (a replace of no files is a delete, deviation 8)
         let snap = json!({"snapshot-id": snapshot_id, "parent-snapshot-id": current, "sequence-number": seq, "timestamp-ms": now, "manifest-list": list_path,
-                          "schema-id": meta["current-schema-id"], "summary": {"operation": if replace { "overwrite" } else { "append" }, "added-data-files": written.len().to_string(), "added-records": rows.to_string(),
+                          "schema-id": meta["current-schema-id"], "summary": {"operation": operation, "added-data-files": written.len().to_string(), "added-records": rows.to_string(),
                           "added-files-size": written.iter().map(|w| w.bytes).sum::<u64>().to_string(), "total-records": total("total-records", rows),
                           "total-data-files": total("total-data-files", written.len() as u64), "pondra.job": job}});
-        let committed = match rest {
-            true => crate::read_iceberg::rest_commit(lake, url, &spec.options, current, &snap, scope).await?,
-            false => {
-                let mut next = meta.clone();
-                next["last-sequence-number"] = json!(seq);
-                next["last-updated-ms"] = json!(now);
-                next["current-snapshot-id"] = json!(snapshot_id);
-                push(&mut next, "snapshots", snap.clone());
-                push(&mut next, "snapshot-log", json!({"snapshot-id": snapshot_id, "timestamp-ms": now}));
-                push(&mut next, "metadata-log", json!({"metadata-file": at, "timestamp-ms": meta["last-updated-ms"]}));
-                next["refs"]["main"] = json!({"snapshot-id": snapshot_id, "type": "branch"});
-                crate::read_iceberg::commit_file(lake, url, &at, &next, scope).await?
-            }
+        // (None: committed. Some: another writer's came first; an own table's pointer is named where it is now)
+        let lost: Option<String> = match way {
+            Way::Outside(spec) if spec.options.contains_key("namespace") => (!crate::read_iceberg::rest_commit(lake, url, &spec.options, current, &snap, scope).await?).then(String::new),
+            _ => match (way, way.kept(crate::read_iceberg::commit_file(lake, url, &at, &next_metadata(&meta, &at, &snap), scope)).await?) {
+                (_, None) => Some(String::new()), // (another writer's next file is there: read where the table is now)
+                (Way::Outside(_), Some(_)) => None,
+                (Way::Own(o), Some(to)) => {
+                    let out = o.point(&at, &to, job).await?;
+                    if let Some(head) = out["at"].as_str().filter(|_| out["duplicate"] == true) {
+                        // (this job's move landed meanwhile, from another run of it: its snapshot, as `done` answers a retry)
+                        let (_, m) = way.kept(o.read(head)).await?;
+                        return Ok(done(&m, job).map_or_else(|| json!({"duplicate": true}), iceberg_duplicate));
+                    }
+                    out["moved"].as_str().map(str::to_string)
+                }
+            },
         };
-        if committed {
+        let Some(moved) = lost else {
+            // (an own table's TRUNCATE, its one replace (`own`), answers the rows it removed: those of the snapshot this commit
+            // replaced, the one it was made on, read again after another writer's commit, R7; 12-13 audit L13)
+            let rows = match way {
+                Way::Own(_) if replace => current.and_then(snapshot).and_then(|s| s["summary"]["total-records"].as_str()?.parse::<u64>().ok()).unwrap_or(0),
+                _ => rows,
+            };
             return Ok(json!({"rows": rows, "snapshot": snapshot_id}));
-        }
+        };
         // Another writer committed first: on top of theirs (our files stay; the lists are new), unless it changed what we
         // wrote for (the files' columns and partitions are the schema's and spec's we read), as a Delta table's INSERT is.
-        (at, meta, _) = crate::read_iceberg::current(lake, url, &spec.options, scope).await?;
+        (at, meta) = match way {
+            Way::Outside(spec) => {
+                let (a, m, _) = crate::read_iceberg::current(lake, url, &spec.options, scope).await?;
+                (a, m)
+            }
+            Way::Own(o) if !moved.is_empty() => way.kept(o.read(&moved)).await?,
+            Way::Own(o) => {
+                let m = o.app.lake.cat.meta(&crate::store::table_key(o.table)).await?.with_context(|| format!("no table {}", o.table))?;
+                let head = m.ext.as_ref().and_then(|s| s.urls.first()).cloned().with_context(|| format!("{}: no metadata pointer", o.table))?;
+                way.kept(o.read(&head)).await? // (another file was put after `at`, unnamed yet: read where the entry points now)
+            }
+        };
         if let Some(s) = done(&meta, job) {
             return Ok(iceberg_duplicate(s));
         }
-        ensure!((meta["current-schema-id"].clone(), meta["default-spec-id"].as_i64().unwrap_or(0)) == wrote_for,
-                "{url}: the table's schema or partitioning changed while this INSERT wrote: run it again");
+        ensure!((meta["table-uuid"].clone(), meta["current-schema-id"].clone(), meta["default-spec-id"].as_i64().unwrap_or(0)) == wrote_for,
+                "{url}: the table was made again, or its schema or partitioning changed, while this INSERT wrote: run it again");
     }
 }
 

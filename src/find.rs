@@ -194,7 +194,7 @@ async fn view_parts(session: Option<&datafusion::execution::session_state::Sessi
         (None, false) => stored.iter().flat_map(|v| v.about.keys()).map(|c| (c.clone(), None)).collect(), // (unplanned: those that say what they mean)
     };
     let measures: HashMap<String, String> = match &stored {
-        Some(v) => crate::measures::listed(&v.sql).into_iter().collect(), // (a view's measures are parts of their own, with their expressions)
+        Some(v) => crate::measure_views::listed(&v.sql).into_iter().collect(), // (a view's measures are parts of their own, with their expressions)
         None => HashMap::new(),
     };
     let columns = columns.into_iter().filter(|(name, _)| partial.is_none_or(|cols| cols.contains(name)));
@@ -401,7 +401,7 @@ pub(crate) fn said(about: Option<&crate::store::About>, key: &str) -> Option<Str
 }
 
 /// `pondra.find('words' [, kind => 'k'])` where SQL comes in: each call becomes its rows, as a
-/// subquery of VALUES (as `vars::parameters_in` does for `pondra.parameters`). The catalog is read
+/// subquery of VALUES (as `workspace::parameters_in` does for `pondra.parameters`). The catalog is read
 /// once for all the calls in a statement.
 pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<String> {
     if !sql.to_lowercase().contains("pondra.find") || keeps_calls(sql) {

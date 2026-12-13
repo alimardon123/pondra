@@ -21,12 +21,12 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scope_check import code, load, notes  # noqa: E402
-from layers import SOURCES, SRC  # noqa: E402  (the crates' source folders, once)
+from layers import SOURCES, SRC, CATALOG_SRC  # noqa: E402  (the crates' source folders, once)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE = os.path.join(ROOT, "tools", "scans-baseline.txt")
 SCAN = re.compile(r"\bcat\s*\.\s*scan\s*\(|\.scan\s*::\s*<")
-OWN = os.path.join(SRC, "records.rs")  # (the one way: its own scans are its own)
+OWN = os.path.join(CATALOG_SRC, "records.rs")  # (the one way: its own scans are its own)
 
 
 def counts():

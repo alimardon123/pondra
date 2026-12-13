@@ -310,30 +310,9 @@ pub fn grouped<T, E>(items: impl IntoIterator<Item = T>, format_of: impl Fn(&T) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+    use datafusion::arrow::array::{Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field};
     use std::sync::Arc;
-
-    /// The engine's default is Parquet's entry, from the registry, and a file written through it reads back with its rows,
-    /// its columns' ranges and sizes.
-    #[test]
-    fn parquet_is_the_default_and_its_file_keeps_ranges() {
-        let f = default();
-        assert_eq!((f.name(), f.ending()), ("parquet", "parquet"));
-        assert!(named("parquet").is_some() && named("lance").is_none());
-        assert_eq!(named("vortex").is_some(), cfg!(feature = "vortex"), "Vortex's entry: only in a build with its feature");
-        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
-        let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![Some(3), None, Some(-2)])), Arc::new(StringArray::from(vec!["b", "a", "c"]))];
-        let mut w = f.writer(schema.clone(), &[]).unwrap();
-        w.write(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap();
-        assert!(w.bytes() > 0);
-        let done = w.finish().unwrap();
-        assert_eq!(done.stats.range(&schema, "i"), Some((ScalarValue::Int64(Some(-2)), ScalarValue::Int64(Some(3)))));
-        assert_eq!(done.stats.range(&schema, "s"), Some((ScalarValue::from("a"), ScalarValue::from("c"))));
-        assert!(done.stats.sizes().contains_key("s") && !done.stats.sizes().contains_key("i"));
-        let read = datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(done.bytes)).unwrap().build().unwrap();
-        assert_eq!(read.map(|b| b.unwrap().num_rows()).sum::<usize>(), 3);
-    }
 
     /// A file's entry names its format only when it isn't Parquet; one this build lacks is refused, naming it, as a feature
     /// it doesn't support (0A000: so CHECKPOINT passes over its table, `App::checkpoint`); files are

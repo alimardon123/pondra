@@ -1599,8 +1599,8 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         by: String,
     }
     let mut gone: Vec<Gone> = crate::ddl::dropped(lake).await?.into_iter().map(|(name, d)| Gone {
-        rows: Some(d.meta.files.iter().map(|f| f.rows).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.rows)),
-        bytes: Some(d.meta.files.iter().map(|f| f.bytes).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.bytes)),
+        rows: d.meta.kept_by().is_none().then(|| d.meta.files.iter().map(|f| f.rows).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.rows)), // (an own table's: its format's, unknown here)
+        bytes: d.meta.kept_by().is_none().then(|| d.meta.files.iter().map(|f| f.bytes).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.bytes)),
         kind: "table".into(), at_ms: d.at_ms, until: d.at_ms + d.keep_ms, by: d.by, name,
     }).collect();
     // (a database's own record keeps only its attachment here: its folder's mark is what lists it, `undrop::LAKE_MARK`)
@@ -1630,7 +1630,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         ("dropped_by", text(&|d| Some(d.by.clone()).filter(|b| !b.is_empty()))),
         ("undrop", text(&|d| Some(crate::undrop::statement(&d.kind, &d.name)))),
     ])?;
-    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::apply::table(lake).await?)?)])
+    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::applies::table(lake).await?)?)])
 }
 
 /// `pondra.runs` as `scope` reads it (12-10 audit M4): a whole scope, every row. Else a view's runs (`view.…`) only where it

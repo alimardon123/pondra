@@ -1,6 +1,6 @@
 //! Protected databases (ADR-058, step 3). `ALTER DATABASE db SET (protected = true)` marks a database
 //! whose project objects change only through an apply: what a project's last finished apply declared
-//! (`apply::declared`) is refused by name, unless an apply is making it (`APPLYING`). Rows, people
+//! (`applies::declared`) is refused by name, unless an apply is making it (`APPLYING`). Rows, people
 //! and objects no project declared stay as they were, in the project's schema too. A branch isn't
 //! protected: its `z/` keys are never copied (`branch::make`). Lifting it is an admin's statement,
 //! written to `pondra.audit` (class `role`) and shown in `pondra.databases` until it is set again.
@@ -205,7 +205,7 @@ async fn check_object(lake: &Lake, name: &str) -> Result<()> {
     if !protected(target).await? {
         return Ok(());
     }
-    let owned = owner(&crate::apply::declared(target).await?, |k, n| !matches!(k, "schema" | "role" | "grant") && n == local);
+    let owned = owner(&crate::applies::declared(target).await?, |k, n| !matches!(k, "schema" | "role" | "grant") && n == local);
     refuse(owned, &db)
 }
 
@@ -215,7 +215,7 @@ async fn check_schema(lake: &Lake, schema: &str) -> Result<()> {
         return Ok(());
     }
     let inside = format!("{schema}.");
-    let owned = owner(&crate::apply::declared(lake).await?, |k, n| (k == "schema" && n == schema) || (!matches!(k, "role" | "grant") && n.starts_with(&inside)));
+    let owned = owner(&crate::applies::declared(lake).await?, |k, n| (k == "schema" && n == schema) || (!matches!(k, "role" | "grant") && n.starts_with(&inside)));
     refuse(owned, &ddl::lake_name(lake))
 }
 
@@ -223,7 +223,7 @@ async fn check_roles(lake: &Lake, roles: &[String]) -> Result<()> {
     if !protected(lake).await? {
         return Ok(());
     }
-    let declared = crate::apply::declared(lake).await?;
+    let declared = crate::applies::declared(lake).await?;
     for role in roles {
         refuse(owner(&declared, |k, n| makes_role(k, n, role)), &ddl::lake_name(lake))?;
     }
@@ -253,7 +253,7 @@ fn attached_as(lake: &Lake, name: &str) -> Option<Arc<Lake>> {
 /// The first declared key that `mine` says is a project's own, with its project's name.
 fn owner(declared: &BTreeMap<String, String>, mine: impl Fn(&str, &str) -> bool) -> Option<(String, String)> {
     declared.iter().find(|(k, _)| {
-        let (kind, name) = crate::apply::split_key(k.as_str());
+        let (kind, name) = crate::applies::split_key(k.as_str());
         mine(kind, name)
     }).map(|(k, p)| (k.clone(), p.clone()))
 }

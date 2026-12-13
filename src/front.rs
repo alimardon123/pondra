@@ -5,7 +5,7 @@
 use crate::codes::Places;
 use crate::ext_names::Attached;
 use crate::expander::{Kind, Routine};
-use crate::measures::Definition;
+use crate::measure_views::Definition;
 use anyhow::Result;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::DataFrame;
@@ -175,7 +175,7 @@ pub struct Facts<'f> {
     /// The file formats the lake's installed extensions add (`Host::formats`).
     pub formats: Vec<crate::ext_names::FormatAdded>,
     pub measure_views: Arc<HashMap<String, Arc<Definition>>>,
-    /// The text names a measure, or a view with measures (`measures::wanted`), or the fallback dialect read `AS MEASURE`.
+    /// The text names a measure, or a view with measures (`Semantic::wanted`), or the fallback dialect read `AS MEASURE`.
     pub measured: bool,
     /// The tree was read only by the fallback dialect, or as FROM first: it is printed whatever the passes do.
     pub read_apart: bool,
@@ -330,7 +330,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
         })
     };
     let measure_views = Host::measure_views(host, sql).await?;
-    let measured = crate::measures::wanted(sql, &measure_views); // (a view with measures read, or a measure named)
+    let measured = crate::measure_views::Semantics::get().is_some_and(|s| (s.wanted)(sql, &measure_views)); // (a view with measures read, or a measure named)
     let mut wants = passes.wants(sql);
     if !expands && !from_first && !measured && !wants.any()? { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
         return as_written();
@@ -349,7 +349,7 @@ pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMa
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
     let expands = expands || (read_apart && crate::past_names::read_at(&stmts));
     // (a view's `sum(x) AS MEASURE revenue`, which the fallback dialect reads as an alias, ADR-065 §3: `measures::passes`)
-    let measured = measured || (read_apart && crate::measures::marked(&stmts));
+    let measured = measured || (read_apart && crate::measure_views::marked(&stmts));
     // (Postgres's grouping where generic groups otherwise, `grouping.rs`: here, on the tree whichever dialect read, so a
     // page, FROM first and every door group alike, 11-10 audit H3; a node's door grouped text generic reads already)
     let grouped = crate::grouping::wanted(sql) && crate::grouping::regroup(&mut stmts);

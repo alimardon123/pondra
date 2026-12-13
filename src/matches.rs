@@ -8,7 +8,7 @@ use crate::log::{Append, Outcome, Sequencer, Src};
 use crate::query::{over_ctx, session_for, table_ref};
 use crate::store::*;
 use crate::text::{ROW_ID, VERSION};
-use crate::views::{Options, View, EXPECTED};
+use crate::views::{Matches, Options, View, EXPECTED};
 use crate::codes::coded;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StructArray};
@@ -20,41 +20,8 @@ use datafusion::dataframe::DataFrame;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::{ident, lit, SessionContext};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-
-/// The state of a view made from a MATCH_RECOGNIZE with EMIT FINAL: the id of this view (one made again under the name is
-/// another), the time column the watermark follows and its lateness and idle time, P (the most rows a PREV reaches back),
-/// the PARTITION BY columns, whether the pattern has WITHIN, and the query in open mode (`inner`) and over the matches
-/// (`outer`, None when there is nothing to do over them).
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Matches {
-    pub id: String,
-    pub time: String,
-    pub lateness_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_secs: Option<u64>,
-    pub look: u64,
-    pub part: Vec<String>,
-    pub within: bool,
-    pub inner: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outer: Option<String>,
-}
-
-fn held_of(name: &str) -> String { format!("{name}$held") }
-
-fn resume_of(name: &str) -> String { format!("{name}$resume") }
-
-/// The producers a matches view's rows and progress are written under by its id (`views::job_id`; what goes when it is dropped or
-/// detached): its matches, its held rows, its resume rows and its late rows. (The state tables are keyed: their deletes are rows of theirs.)
-pub fn producers(job: &str) -> Vec<String> {
-    ["", "$held", "$resume", "$late"].iter().map(|p| format!("match:{job}{p}")).collect()
-}
-
-/// The state tables a matches view keeps besides its own: its held rows and its resume rows.
-pub fn tables(name: &str) -> Vec<String> { vec![held_of(name), resume_of(name)] }
 
 /// `CREATE MATERIALIZED VIEW v AS SELECT … MATCH_RECOGNIZE (…) EMIT FINAL`, as `once::create` hands it over: the query
 /// without EMIT FINAL. Makes the view, `{v}$held` and `{v}$resume` in one commit.
@@ -66,7 +33,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         return Ok(()); // (asked again as it is: a notebook cell run twice)
     }
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");
-    let (held, resume) = (held_of(name), resume_of(name));
+    let (held, resume) = (Matches::held_of(name), Matches::resume_of(name));
     for t in [&held, &resume] {
         ensure!(lake.cat.get::<TableMeta>(&table_key(t)).await?.is_none(), "table {t} already exists");
     }
@@ -296,6 +263,17 @@ pub(crate) fn forget(lake: &Lake, views: &[(String, View)]) {
     memo.cuts.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| live.contains(k));
 }
 
+/// The match_recognize part's hooks (`views::Matching`): what the lake does with a MATCH_RECOGNIZE view. A CONST, as `ext_host.rs`'s
+/// `HOST` is (`per_node_check` refuses a static of a type it doesn't know).
+pub(crate) const MATCHING: crate::views::Matching = crate::views::Matching {
+    wanted: crate::pattern::wanted,
+    under_emit_final: crate::pattern::under_emit_final,
+    register: crate::matcher::register,
+    create: |lake, name, sql, o, scope| Box::pin(create(lake, name, sql, o, scope)),
+    run: |lake, seq, lock, view, v, m| Box::pin(run(lake, seq, lock, view, v, m)),
+    forget,
+};
+
 /// A catch-up's steps run back to back for this long, then go on next round, so the leader's other views emit too.
 const STEPS_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -310,17 +288,17 @@ fn most_held() -> u64 { crate::env::value::<u64>("PONDRA_MATCH_HELD_ROWS").max(1
 /// One run of a matches view (leader only, `views::emit_all`): steps of about `most_rows()` new rows each, back to back
 /// for `STEPS_FOR` while a step has more to do. `Ran` when its steps committed (whether they did is the producers' marks':
 /// a step that finds nothing new commits nothing and leaves them as they were), else `Nothing`.
-pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<crate::runs::Did> {
+pub async fn run(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<crate::runs::Did> {
     let marks = || async move {
         let mut marks = vec![];
-        for p in producers(crate::views::job_id(view, v)) {
+        for p in Matches::producers(crate::views::job_id(view, v)) {
             marks.push(lake.cat.get::<u64>(&producer_key(&p)).await?);
         }
         anyhow::Ok(marks)
     };
     let before = marks().await?;
     let started = crate::clock::Instant::now(); // (a page's clock too: std's Instant has none there)
-    while step(lake, _log, seq, lock, view, v, m).await? && started.elapsed() < STEPS_FOR {}
+    while step(lake, seq, lock, view, v, m).await? && started.elapsed() < STEPS_FOR {}
     Ok(match marks().await? != before {
         true => crate::runs::Did::Ran,
         false => crate::runs::Did::Nothing,
@@ -331,7 +309,7 @@ pub async fn run(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock
 /// touches, run with their held rows; the matches the matcher decides, and each key's markers; and the writes of every
 /// producer in one flush, under the lake's lock. A step that finds nothing new commits nothing. Returns whether a next step
 /// should follow at once: the time this one decided up to is short of the watermark.
-async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<bool> {
+async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::LakeLock>, view: &str, v: &View, m: &Matches) -> Result<bool> {
     let producer = format!("match:{}", crate::views::job_id(view, v));
     let late_producer = format!("{producer}$late");
     let w0: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
@@ -341,7 +319,7 @@ async fn step(lake: &Lake, _log: &crate::log::Log, seq: &Arc<Sequencer>, lock: &
     }
     let at = lake.visible();
     let at0: u64 = lake.cat.get(&producer_key(&late_producer)).await?.unwrap_or(0);
-    let (held_name, resume_name) = (held_of(view), resume_of(view));
+    let (held_name, resume_name) = (Matches::held_of(view), Matches::resume_of(view));
     let src: TableMeta = table_meta(lake, &v.source).await?.logical();
     let held_meta: Arc<TableMeta> = Arc::new(table_meta(lake, &held_name).await?);
     let resume_meta: Arc<TableMeta> = Arc::new(table_meta(lake, &resume_name).await?);
@@ -1081,8 +1059,8 @@ mod tests {
             assert_eq!(resume.key, ["symbol"]);
             assert_eq!(resume.columns().map(|(c, _)| c).collect::<Vec<_>>(), ["symbol", "k", "m", "due", "_deleted"]);
             assert!(lake.cat.get::<TableMeta>(&table_key(EXPECTED)).await?.is_some());
-            assert_eq!(producers("dips"), ["match:dips", "match:dips$held", "match:dips$resume", "match:dips$late"].map(String::from));
-            assert_eq!(tables("dips"), ["dips$held", "dips$resume"].map(String::from));
+            assert_eq!(Matches::producers("dips"), ["match:dips", "match:dips$held", "match:dips$resume", "match:dips$late"].map(String::from));
+            assert_eq!(Matches::tables("dips"), ["dips$held", "dips$resume"].map(String::from));
 
             // No PARTITION BY: one key, held by a column that is always true.
             create(&lake, "all", &TICKER.replace("PARTITION BY symbol ", ""), options(), &crate::auth::Principal::node().scope).await?;
