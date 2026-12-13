@@ -286,6 +286,7 @@ console extensions:console door
 delta extensions:delta
 read_delta extensions:delta
 iceberg extensions:iceberg
+iceberg_own extensions:iceberg
 iceberg_rest extensions:iceberg door
 read_iceberg extensions:iceberg
 avro extensions:iceberg

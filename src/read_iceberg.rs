@@ -115,6 +115,99 @@ pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: 
     Ok(Some(format!("{dir}{file}")))
 }
 
+/// `commit_file` of the metadata after `meta` (read at `at`) with `snap` made its current snapshot (`next_metadata`): a folder's
+/// next file, and an own table's (I9d).
+pub async fn commit_snapshot(lake: &Lake, url: &str, at: &str, meta: &Value, snap: &Value, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    let updates = [serde_json::json!({"action": "add-snapshot", "snapshot": snap}), serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snap["snapshot-id"]})];
+    let next = next_metadata(meta, at, &updates, snap["timestamp-ms"].as_i64().unwrap_or(0)).map_err(anyhow::Error::msg)?;
+    commit_file(lake, url, at, &next, scope).await
+}
+
+/// The metadata after `meta` (read at `at`) with Iceberg's commit `updates` applied in order, at `now` (ms): one function for
+/// every writer of a metadata file (`commit_snapshot`, and an own table's commit through the REST door, `iceberg_own`).
+/// add-snapshot, set-snapshot-ref (main, a branch), add-schema, set-current-schema (-1: the schema added last),
+/// set-properties and remove-properties; the file read at `at` joins the metadata log. Any other update is the caller's to
+/// refuse first: it is refused here too, by its name.
+pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Result<Value, String> {
+    use serde_json::json;
+    let mut next = meta.clone();
+    let mut added_schema = None;
+    for u in updates {
+        match u["action"].as_str().unwrap_or_default() {
+            "add-snapshot" => {
+                let snap = &u["snapshot"];
+                next["last-sequence-number"] = snap["sequence-number"].clone();
+                push(&mut next, "snapshots", snap.clone());
+            }
+            "set-snapshot-ref" if u["ref-name"] == "main" && u["type"] == "branch" => {
+                let id = u["snapshot-id"].clone();
+                let at_ms = next["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"] == id).map_or(json!(now), |s| s["timestamp-ms"].clone());
+                next["current-snapshot-id"] = id.clone();
+                next["refs"]["main"] = json!({"snapshot-id": id, "type": "branch"});
+                push(&mut next, "snapshot-log", json!({"snapshot-id": id, "timestamp-ms": at_ms}));
+            }
+            "add-schema" => {
+                let mut schema = u["schema"].clone();
+                let id = match schema["schema-id"].as_i64().filter(|id| *id >= 0) {
+                    Some(id) => id,
+                    None => next["schemas"].as_array().into_iter().flatten().filter_map(|s| s["schema-id"].as_i64()).max().map_or(0, |m| m + 1),
+                };
+                schema["schema-id"] = json!(id);
+                next["last-column-id"] = json!(highest_id(&schema["fields"]).max(next["last-column-id"].as_i64().unwrap_or(0)));
+                push(&mut next, "schemas", schema);
+                added_schema = Some(id);
+            }
+            "set-current-schema" => {
+                let id = match u["schema-id"].as_i64() {
+                    Some(-1) => added_schema.ok_or("set-current-schema -1 with no schema added before it")?,
+                    Some(id) => id,
+                    None => return Err("set-current-schema without its schema-id".into()),
+                };
+                if !next["schemas"].as_array().into_iter().flatten().any(|s| s["schema-id"].as_i64() == Some(id)) {
+                    return Err(format!("set-current-schema {id}: no such schema"));
+                }
+                next["current-schema-id"] = json!(id);
+            }
+            "set-properties" => {
+                for (k, v) in u["updates"].as_object().into_iter().flatten() {
+                    next["properties"][k] = v.clone();
+                }
+            }
+            "remove-properties" => {
+                for k in u["removals"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(p) = next["properties"].as_object_mut() {
+                        p.remove(k);
+                    }
+                }
+            }
+            a => return Err(format!("{a}: not an update this writer applies")),
+        }
+    }
+    push(&mut next, "metadata-log", json!({"metadata-file": at, "timestamp-ms": meta["last-updated-ms"]}));
+    next["last-updated-ms"] = json!(now);
+    Ok(next)
+}
+
+/// The highest field id in `fields`, nested ones (a struct's, a list's element, a map's key and value) too.
+pub fn highest_id(fields: &Value) -> i64 {
+    fn of_type(t: &Value) -> i64 {
+        if !t.is_object() {
+            return 0; // (a primitive's name, or no type: nothing nested)
+        }
+        let own = [&t["element-id"], &t["key-id"], &t["value-id"]].into_iter().filter_map(Value::as_i64).max().unwrap_or(0);
+        let inner = [&t["element"], &t["key"], &t["value"]].into_iter().map(of_type).max().unwrap_or(0);
+        own.max(inner).max(highest_id(&t["fields"]))
+    }
+    fields.as_array().into_iter().flatten().map(|f| f["id"].as_i64().unwrap_or(0).max(of_type(&f["type"]))).max().unwrap_or(0)
+}
+
+fn push(v: &mut Value, key: &str, item: Value) {
+    match v[key].as_array_mut() {
+        Some(a) => a.push(item),
+        None => v[key] = serde_json::json!([item]),
+    }
+}
+
 /// Commit a snapshot through a REST catalog, asserting the one it follows. False: another
 /// writer's came first.
 pub async fn rest_commit(lake: &Lake, url: &str, options: &BTreeMap<String, String>, after: Option<i64>, snapshot: &Value, scope: &crate::rights::Scope) -> Result<bool> {
@@ -297,7 +390,7 @@ fn current_schema(meta: &Value) -> Option<Value> {
 }
 
 /// The snapshot to read: current, or the one asked for by id or time.
-fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Result<Option<Value>> {
+pub(crate) fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Result<Option<Value>> {
     let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
     if let Some(id) = options.get("snapshot_from_id") {
         let id: i64 = id.parse().with_context(|| format!("snapshot_from_id is a number, not {id}"))?;

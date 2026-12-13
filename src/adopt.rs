@@ -210,6 +210,10 @@ pub struct Pointer {
     pub job: String,
     pub from: String,
     pub to: String,
+    /// The columns the metadata at `to` adds to its schema, (name, type) as the record types them: appended to the entry's in
+    /// the same commit (I9 piece 10, `iceberg_own::add_columns`), so its reads see every field the metadata has.
+    #[serde(default)]
+    pub columns: Vec<(String, String)>,
 }
 
 /// One table's part of a file commit (`file`): the files it puts in, the files it takes out, and
@@ -234,6 +238,8 @@ pub struct FileCommit {
     /// An own table's metadata pointer moved, (from, to) (I9d, `Pointer`): its entry's `ext.urls[0]`, checked to be `from` under
     /// the lake's lock and set to `to` in this commit, which adds, removes and deletes no file.
     pub pointer: Option<(String, String)>,
+    /// …and the columns its new metadata adds, (name, type), appended to the entry after the pointer's check (`Pointer::columns`).
+    pub columns: Vec<(String, String)>,
 }
 
 impl FileCommit {
@@ -277,6 +283,13 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
                     Some(at) if *at == *from => *at = to.clone(),
                     _ => return Err(crate::codes::coded("40001", format!("could not serialize the write into {}: its metadata moved from {from} while it was written. Run it again", c.table))),
                 }
+            }
+            anyhow::ensure!(c.columns.is_empty() || c.pointer.is_some(), "{}: columns added with no metadata of theirs", c.table);
+            for (name, dtype) in &c.columns {
+                if meta.live().any(|(_, n, _)| n == name) {
+                    return Err(crate::codes::coded("42701", format!("column {name} of {} exists", c.table)));
+                }
+                meta.add_column(name, dtype, None, None);
             }
             if !c.added.is_empty() {
                 crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
