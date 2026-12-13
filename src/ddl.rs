@@ -4298,7 +4298,7 @@ pub(crate) async fn materialized_entry(lake: &Lake, name: &str) -> Result<Option
 pub(crate) fn view_tables(entry: &str, view: &crate::views::View) -> Vec<String> {
     let mut tables = vec![entry.to_string()];
     tables.extend(crate::views::kept_table(entry, view)); // (what it keeps once)
-    tables.extend(view.matches.iter().flat_map(|_| crate::matches::tables(entry)));
+    tables.extend(view.matches.iter().flat_map(|_| crate::views::Matches::tables(entry)));
     tables
 }
 
@@ -4708,7 +4708,7 @@ async fn detach_view(lake: &Lake, name: &str) -> Result<Value> {
     let producers = crate::views::producers(job);
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     if view.matches.is_some() {
-        gone.extend(crate::matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
+        gone.extend(crate::views::Matches::tables(name).iter().map(|t| table_key(t))); // (a MATCH_RECOGNIZE's held and resume rows: its table stays)
     }
     gone.extend(crate::rules::whole::tables_of(&view.expect)); // (its checks go with the view: its table keeps none)
     lake.cat.commit(crate::views::unlooked(lake, name, &view).await?, &gone).await?;
