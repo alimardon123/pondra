@@ -200,6 +200,10 @@ pub struct Writer {
     pub columns: for<'a> fn(&'a Lake, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<Vec<String>>>,
     #[allow(clippy::type_complexity)]
     pub copy_table: for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, datafusion::prelude::DataFrame, &'a str, &'a str, bool, bool, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
+    /// An own table's write (I9d, `write_outside::own`): an INSERT's rows (`query`, into the columns the list names), or none in
+    /// place of its rows (`query` None: TRUNCATE), as its next snapshot, whose metadata the leader then points its entry at.
+    #[allow(clippy::type_complexity)]
+    pub own: for<'a> fn(&'a crate::app::App, &'a str, Option<Vec<String>>, Option<&'a str>, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
 }
 
 /// The registry's writer of other engines' tables: one, or none.
