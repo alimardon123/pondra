@@ -194,9 +194,12 @@ impl Listed {
 
 /// Every table and view of this lake and the lakes attached to it, lake by lake, as `scope` may see them (the asker's, or
 /// a planning session's: `query::session_for`).
-pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<Listed>> {
+pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<Listed>> { listed_in(lake, scope, true).await }
+
+/// The listing of this lake's tables and views, and (`attached`) of the lakes attached to it that `scope` may use.
+pub async fn listed_in(lake: &Lake, scope: &crate::rights::Scope, attached: bool) -> Result<Vec<Listed>> {
     let mut all = vec![];
-    let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
+    let attached: Vec<(String, Arc<Lake>)> = if attached { lake.attached.read().unwrap().clone() } else { vec![] };
     for (catalog, l) in std::iter::once((lake_name(lake), lake.arc())).chain(attached) {
         if catalog != lake_name(lake) && crate::users::across(lake, &l, &catalog, scope).await.is_err() {
             continue; // (another database that signs in on its own: not even its tables' names)
@@ -216,21 +219,20 @@ pub async fn listed_for(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec
             materialized.insert(k[2..].to_string(), sql);
         }
         materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
-        for (k, m) in l.cat.scan::<TableMeta>("t/", "t0").await? {
-            let name = &k[2..];
-            if crate::sys::hidden(name) {
+        for (name, m) in crate::store::TABLES.all(&l.cat).await? {
+            if crate::sys::hidden(&name) {
                 continue;
             }
-            let (schema, table) = split(name);
-            let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
+            let (schema, table) = split(&name);
+            let found = materialized.get(&name).or_else(|| materialized.get(&crate::once::open(&name)));
             let kind = if found.is_some() { "materialized view" } else { "table" };
             let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
             let m = Arc::new(m);
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(name).cloned(), columns_about: Default::default(), own: m.about.clone() });
+            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(&name).cloned(), columns_about: Default::default(), own: m.about.clone() });
         }
-        for (k, v) in l.cat.scan::<StoredView>("q/", "q0").await? {
-            let (schema, view) = split(&k[2..]);
-            let about = about.get(&k[2..]).cloned();
+        for (name, v) in QUERIES.all(&l.cat).await? {
+            let (schema, view) = split(&name);
+            let about = about.get(&name).cloned();
             all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
         }
     }
@@ -1800,7 +1802,7 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         let i: crate::index::Index = serde_json::from_slice(value).ok()?;
         r.table(&i.table, "indexes");
     } else if entry.starts_with("sh/") {
-        let s: SharedTables = serde_json::from_slice(value).ok()?;
+        let s: crate::shares::Share = serde_json::from_slice(value).ok()?;
         for t in &s.tables {
             r.table(&t.table, "shares");
         }
@@ -1808,19 +1810,6 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
         return None;
     }
     Some(r)
-}
-
-/// A share's record as `read_by` needs it: the tables it hands out (`shares::Share`'s, read here without naming `shares`, since
-/// the layers floors allow `ddl` no more uses of it than main has).
-#[derive(Deserialize)]
-struct SharedTables {
-    #[serde(default)]
-    tables: Vec<SharedTable>,
-}
-
-#[derive(Deserialize)]
-struct SharedTable {
-    table: String, // as the catalog names it
 }
 
 /// A table's constraints as `read_by` needs them: its links name the parents it reads.
@@ -2566,11 +2555,10 @@ pub enum Use {
 /// The tables that use each folder under `data/`, and how: the live tables, and the dropped ones kept to be undropped.
 pub async fn folder_users(lake: &Lake) -> Result<std::collections::BTreeMap<String, Vec<(String, Use)>>> {
     let mut users: std::collections::BTreeMap<String, Vec<(String, Use)>> = Default::default();
-    for (k, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = &k[2..];
-        users.entry(m.folder(name).to_string()).or_default().push((name.to_string(), Use::Own));
+    for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
+        users.entry(m.folder(&name).to_string()).or_default().push((name.clone(), Use::Own));
         for folder in m.shares {
-            users.entry(folder).or_default().push((name.to_string(), Use::Shares));
+            users.entry(folder).or_default().push((name.clone(), Use::Shares));
         }
     }
     for (n, d) in dropped(lake).await? {
@@ -2673,7 +2661,7 @@ pub(crate) async fn schema_objects(lake: &Lake, name: &str) -> Result<(Vec<Strin
     let views: Vec<String> = lake.cat.scan::<Value>("v/", "v0").await?.into_iter().chain(lake.cat.scan::<Value>("q/", "q0").await?)
         .filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
     let routines: Vec<String> = lake.cat.scan::<Value>("r/", "r0").await?.into_iter().filter(|(k, _)| inside(k, 2)).map(|(k, _)| k[2..].to_string()).collect();
-    let tables: Vec<String> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(k, _)| inside(k, 2) && !crate::sys::hidden(k)).map(|(k, _)| k[2..].to_string()).collect();
+    let tables: Vec<String> = crate::store::TABLES.all(&lake.cat).await?.into_iter().map(|(t, _)| t).filter(|t| inside(t, 0) && !crate::sys::hidden(t)).collect();
     Ok((views, routines, tables))
 }
 
@@ -3946,25 +3934,25 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
 /// A plain view that says `*` keeps nothing: it lists the columns in their new order, as it lists a column added, so it
 /// is no reader itself; what reads that view so is one in turn. They keep reading as they did: `keep_readers`.
 async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let (views, plain, tasks) = (lake.cat.scan::<crate::views::View>("v/", "v0").await?, lake.cat.scan::<StoredView>("q/", "q0").await?, lake.cat.scan::<crate::tasks::Task>("k/", "k0").await?);
+    let (views, plain, tasks) = (crate::views::VIEWS.all(&lake.cat).await?, QUERIES.all(&lake.cat).await?, crate::tasks::STREAMS.all(&lake.cat).await?);
     let (mut out, mut by, mut asked, mut follow): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (vec![], vec![], vec![], vec![name.to_string()]);
     while let Some(t) = follow.pop() {
         if asked.contains(&t) {
             continue;
         }
-        for (k, v) in &views {
-            if (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && crate::rules::alter::by_position(&v.sql) && !out.contains(&k[2..].to_string()) {
-                out.push(k[2..].to_string());
+        for (view, v) in &views {
+            if (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && crate::rules::alter::by_position(&v.sql) && !out.contains(view) {
+                out.push(view.clone());
             }
         }
-        for (k, v) in &plain {
+        for (name, v) in &plain {
             if reads(lake, &v.sql, &t) && crate::rules::alter::by_position(&v.sql) {
-                follow.push(k[2..].to_string()); // (it follows the new order: what reads it so is asked too)
+                follow.push(name.clone()); // (it follows the new order: what reads it so is asked too)
             }
         }
-        for (k, task) in &tasks {
-            if (task.target == t || (task.source == t && crate::rules::alter::by_position(&task.sql))) && !by.contains(&k[2..].to_string()) {
-                by.push(k[2..].to_string());
+        for (name, task) in &tasks {
+            if (task.target == t || (task.source == t && crate::rules::alter::by_position(&task.sql))) && !by.contains(name) {
+                by.push(name.clone());
             }
         }
         asked.push(t);

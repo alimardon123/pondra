@@ -50,3 +50,5 @@ three: a catalog view of every object, a comment on any object, and the statemen
   them to the registry).
 - The console's Data tree and its "Script as" can read `pondra.objects` instead of a listing per kind.
 - `pondra.tables`, `SHOW …` and `/objects` stay as they are. They answer what tools already read.
+
+Later (step 5 piece 3): each family's lister is an entry of the `Listers` section, registered by the extension whose kind it is, and `apply`'s current reads the listing for its lake (`Form::Made`) rather than its own scans.

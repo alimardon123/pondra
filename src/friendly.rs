@@ -3339,7 +3339,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                     Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: x, data_type, array, format } => {
                         *e = Expr::Cast { kind: CastKind::TryCast, expr: x.clone(), data_type: data_type.clone(), array: *array, format: format.clone() };
                     }
-                    x => *e = grouped(expr(&format!("pondra_try(NULL, __tried -> ({x}))"))?),
+                    x => *e = grouped(expr(&format!("pondra_try(NULL, __tried -> ({}))", crate::text::print(x)))?), // (as the front reads it back: a literal holding '' keeps its value)
                 },
                 // (DuckDB's `arg_max(arg, val)` (max_by, argmax; and the min's): the arg at the greatest val, the rows with a NULL
                 // arg or val left out; `arg_max_null` keeps a NULL arg, `arg_max_nulls_last` a NULL val too, sorted last. With an
@@ -5718,6 +5718,10 @@ mod tests {
         let t = call("TRY(100 / x)").unwrap();
         assert!(t.contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
         assert!(lambdas(&format!("SELECT {t} AS b FROM t")).unwrap().to_string().contains("pondra_try(NULL, __tried -> (100 / x))"), "{t}");
+        // (a literal holding '' keeps its value through the rewrite, as `text::print` writes it: 12-11 audit M2)
+        let q = call("TRY('it''s' || x)").unwrap();
+        let inner = q.split_once("__tried -> (").map(|(_, i)| i.trim_end_matches(')')).unwrap_or_default();
+        assert_eq!(expr(inner).unwrap(), expr("'it''s' || x").unwrap(), "{q}");
     }
 
     #[test]
