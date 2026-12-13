@@ -1326,8 +1326,8 @@ mod tests {
         let stmt = |sql: &str| super::schema_formats(read(sql).unwrap()).map_err(|e| format!("{e:#}"));
         assert!(matches!(stmt("ALTER SCHEMA s SET (default_file_format = 'PARQUET')"), Ok(crate::write::Stmt::Ddl(d)) if matches!(&d[0], crate::ddl::Ddl::SchemaDefaults { name, set, reset } if name == "s" && set["default_file_format"] == "parquet" && reset.is_empty())));
         assert!(matches!(stmt("ALTER SCHEMA s RESET (default_file_format)"), Ok(crate::write::Stmt::Ddl(d)) if matches!(&d[0], crate::ddl::Ddl::SchemaDefaults { set, reset, .. } if set.is_empty() && reset == &["default_file_format".to_string()])));
-        let e = stmt("ALTER SCHEMA s SET (default_table_format = 'iceberg')").err().expect("a refusal");
-        assert!(e.contains("Iceberg tables come in 1.0"), "{e}");
+        let e = stmt("ALTER SCHEMA s SET (default_table_format = 'delta')").err().expect("a refusal");
+        assert!(e.contains("Delta tables come in 1.1"), "{e}");
         let e = stmt("ALTER SCHEMA s SET (label = 'x', default_table_format = 'pondra')").err().expect("a refusal");
         assert!(e.starts_with("label is what s means and default_table_format its new tables' format: change them in two statements"), "{e}");
     }
