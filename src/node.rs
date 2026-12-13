@@ -960,6 +960,14 @@ mod tests {
         (pointer, v)
     }
 
+    /// Every kept drop of `name` past its time (`dt/{name}/…` kept for none): the next `tier::expire` lets it go.
+    async fn drop_past_its_time(app: &crate::app::App, name: &str) {
+        let kept = app.lake.cat.scan::<crate::ddl::Dropped>(&format!("dt/{name}/"), &format!("dt/{name}0")).await.unwrap();
+        assert!(!kept.is_empty(), "{name}'s drop is kept");
+        let puts = kept.into_iter().map(|(k, mut d)| { d.keep_ms = 0; (k, crate::store::json(&d)) }).collect();
+        app.lake.cat.commit(puts, &[]).await.unwrap();
+    }
+
     /// An own table over rows added in batches: `CREATE TABLE {name} (id BIGINT, v TEXT)`, published as Iceberg, then a metadata
     /// file per batch (`version-hint.text` names the newest). Its entry is turned into an own table at the FIRST version (its
     /// files and its publish list cleared). Returns its folder (`data/{f}`) and its metadata files, oldest first.
@@ -12662,6 +12670,14 @@ mod tests {
             let p2 = own_metadata(&app, "ice2").await.0;
             crate::ext::scope(true, run_sql(&app, &node, &format!("INSERT INTO ice SELECT a, b FROM iceberg_scan('{}')", app.lake.full(&p2)))).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "6");
+            // (rows from files outside the lake, the node's owner's: planned outside the table's folder, written inside it; L3's #1683 review)
+            let outside = std::env::temp_dir().join(format!("pondra-i9d-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let csv = outside.join("rows.csv");
+            std::fs::write(&csv, "a,b\n8,r\n").unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("INSERT INTO ice SELECT a, b FROM read_csv('{}')", csv.display()))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT b FROM ice WHERE a = 8").await.unwrap(), "r");
+            std::fs::remove_dir_all(&outside).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
@@ -12796,6 +12812,214 @@ mod tests {
             crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
+    }
+
+    // (I9e: DROP, UNDROP, RENAME and PURGE of an own Iceberg table; its folder goes whole when its drop expires)
+    /// DROP keeps an own table's folder as it is, its rows_in_files unknown; UNDROP brings it back with its pointer and folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_dropped_comes_back_with_its_pointer_and_its_folder() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x'), (2, 'y')").await.unwrap();
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let folder = p0.split("/metadata/").next().unwrap().to_string();
+            let before = under(&app, &folder).await;
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            assert!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.is_err(), "dropped");
+            assert_eq!(under(&app, &folder).await, before, "nothing is deleted at the drop");
+            assert_eq!(run_sql(&app, &node, "SELECT rows_in_files IS NULL AND bytes_in_files IS NULL FROM pondra.dropped WHERE name = 'ice'").await.unwrap(), "true");
+            run_sql(&app, &node, "CREATE TABLE ice (a INT)").await.unwrap();
+            let e = run_sql(&app, &node, "UNDROP TABLE ice").await.expect_err("the name is taken");
+            assert_eq!(crate::codes::of(&e), "42P07", "{e:#}");
+            run_sql(&app, &node, "ALTER TABLE ice RENAME TO other").await.unwrap();
+            let other = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("other")).await.unwrap().expect("its entry");
+            assert_eq!(other.folder.as_deref(), Some("ice__2"));
+            run_sql(&app, &node, "UNDROP TABLE ice").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
+            assert_eq!(own_metadata(&app, "ice").await.0, p0);
+            assert!(run_sql(&app, &node, "SHOW CREATE TABLE ice").await.unwrap().contains("USING iceberg"));
+            run_sql(&app, &node, "INSERT INTO ice VALUES (3, 'z')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
+            assert!(own_metadata(&app, "ice").await.0.starts_with(&format!("{folder}/metadata/00002-")));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A dropped own table's folder stays while its drop is kept (the sweep doesn't take it, a new table of the name takes another)
+    /// and goes whole when the drop expires; a Pondra table's files stay until the sweep, and so does an external table's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_folder_stays_while_its_drop_is_kept_and_goes_whole_when_it_expires() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x'), (2, 'y')").await.unwrap();
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let folder = p0.split("/metadata/").next().unwrap().to_string();
+            run_sql(&app, &node, "CREATE TABLE plain (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO plain VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE plain").await.unwrap();
+            let (ice_objects, plain_objects) = (under(&app, &folder).await, under(&app, "data/plain").await);
+            assert!(ice_objects.len() >= 5, "{ice_objects:?}");
+            assert!(ice_objects.iter().any(|p| p.ends_with(".parquet")), "{ice_objects:?}");
+            assert!(ice_objects.iter().any(|p| p.ends_with(".metadata.json")), "{ice_objects:?}");
+            assert!(!plain_objects.is_empty(), "plain's rows went to a file");
+            // (the sweep before expiry: an object a day old that no entry lists goes; the kept folder's stay)
+            object_store::ObjectStoreExt::put(&app.lake.store, &object_store::path::Path::from("data/nobody/g.parquet"), bytes::Bytes::from_static(b"x").into()).await.unwrap();
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            crate::tier::expire(&app.lake, 0).await.unwrap(); // (the sweep runs once an hour: first)
+            app.tier_all(0).await.unwrap();
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
+            assert_eq!(under(&app, &folder).await, ice_objects, "the kept folder survives the tiering and the sweep");
+            assert!(under(&app, "data/nobody").await.is_empty(), "a folder no table holds is swept: the sweep ran");
+            drop_past_its_time(&app, "ice").await;
+            drop_past_its_time(&app, "plain").await;
+            let e = run_sql(&app, &node, "UNDROP TABLE ice").await.expect_err("its drop is past its time");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (7)").await.unwrap();
+            assert!(own_metadata(&app, "ice").await.0.starts_with("data/ice__2/metadata/"), "the expired drop still keeps ice's folder");
+            let sibling = under(&app, "data/ice__2").await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(under(&app, &folder).await.is_empty(), "the folder goes whole: {:?}", under(&app, &folder).await);
+            assert_eq!(under(&app, "data/ice__2").await, sibling, "a sibling folder is untouched (a path segment, not a prefix)");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
+            let dropped: Vec<String> = crate::ddl::dropped(&app.lake).await.unwrap().into_iter().map(|(n, _)| n).collect();
+            assert!(!dropped.iter().any(|n| n == "ice" || n == "plain"), "{dropped:?}");
+            assert_eq!(under(&app, "data/plain").await, plain_objects, "a Pondra table's files wait for the sweep, not its drop's expiry");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An external table's files stay through its drop and the drop's expiry (its `dk/` record only goes).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_external_tables_files_stay_through_its_drop_and_the_drops_expiry() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let dir = std::env::temp_dir().join(format!("pondra-i9e-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let csv = dir.join("e.csv");
+            std::fs::write(&csv, "a,b\n1,x\n").unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("CREATE EXTERNAL TABLE ext STORED AS CSV LOCATION '{}' OPTIONS ('format.has_header' 'true')", csv.display()))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, "DROP TABLE ext")).await.unwrap(); // (wrapped in the owner's scope as the CREATE is)
+            let kept = app.lake.cat.scan::<crate::undrop::Kept>(crate::undrop::PREFIX, "dk0").await.unwrap();
+            assert!(kept.iter().any(|(k, _)| k.contains("/ext/")), "{:?}", kept.iter().map(|(k, _)| k).collect::<Vec<_>>());
+            let puts = kept.into_iter().map(|(k, mut d)| { d.at_ms = 0; (k, crate::store::json(&d)) }).collect();
+            app.lake.cat.commit(puts, &[]).await.unwrap();
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(csv.exists(), "an external table's file is never deleted by the drop's expiry");
+            assert!(!crate::undrop::all(&app.lake).await.unwrap().iter().any(|(n, _)| n == "ext"), "its drop expired");
+            std::fs::remove_dir_all(&dir).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// RENAME of an own table keeps its pointer, folder, grants and inserts (no code: the rename moves the whole entry).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_renamed_keeps_its_pointer_folder_and_grants_and_takes_inserts() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1, 'x'), (2, 'y')").await.unwrap();
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let folder = p0.split("/metadata/").next().unwrap().to_string();
+            run_sql(&app, &node, "CREATE USER ann PASSWORD 'ann-password-1'").await.unwrap();
+            run_sql(&app, &node, "GRANT SELECT, INSERT ON ice TO ann").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE ice RENAME TO ice2").await.unwrap();
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap(); // (made after the rename: it reads the grants the rename moved)
+            assert_eq!(own_metadata(&app, "ice2").await.0, p0);
+            let ice2 = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice2")).await.unwrap().expect("its entry");
+            assert_eq!(ice2.folder.as_deref(), Some("ice"));
+            assert!(run_sql(&app, &node, "SHOW CREATE TABLE ice2").await.unwrap().contains("USING iceberg"));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice2").await.unwrap(), "2");
+            assert_eq!(run_sql(&app, &ann, "SELECT count(*) FROM ice2").await.unwrap(), "2");
+            run_sql(&app, &ann, "INSERT INTO ice2 VALUES (3, 'z')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice2").await.unwrap(), "3");
+            assert!(own_metadata(&app, "ice2").await.0.starts_with(&format!("{folder}/metadata/00002-")));
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            assert!(own_metadata(&app, "ice").await.0.starts_with("data/ice__2/metadata/"), "the renamed table keeps ice's folder");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// PURGE of an own table isn't undropped, and its folder goes at the next round (`set_aside` keeps it for none).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_purged_isnt_undropped_and_its_folder_goes_at_the_next_round() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let (p0, _) = own_metadata(&app, "ice").await;
+            let folder = p0.split("/metadata/").next().unwrap().to_string();
+            run_sql(&app, &node, "DROP TABLE ice PURGE").await.unwrap();
+            assert!(!under(&app, &folder).await.is_empty(), "nothing is deleted inside the DROP");
+            let e = run_sql(&app, &node, "UNDROP TABLE ice").await.expect_err("purged");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(under(&app, &folder).await.is_empty(), "its folder goes at the next round: {:?}", under(&app, &folder).await);
+            let dropped: Vec<String> = crate::ddl::dropped(&app.lake).await.unwrap().into_iter().map(|(n, _)| n).collect();
+            assert!(!dropped.iter().any(|n| n == "ice"), "{dropped:?}");
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            assert!(own_metadata(&app, "ice").await.0.starts_with("data/ice/metadata/"), "the folder is free again");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An own table is the project's in apply and export: listed, planned as unchanged, and an ALTER of it refused in the plan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_table_is_the_projects_table_in_apply_and_export() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            let now = crate::apply::current(&app.lake).await.unwrap();
+            let c = now.get("table ice").expect("an own table is the project's");
+            assert!(c.sql.contains("USING iceberg"), "{}", c.sql);
+            assert_eq!(c.shape.as_ref().map(|s| s.folder.as_str()), Some("ice"));
+            let exported = crate::apply::export(&app.lake).await.unwrap();
+            assert!(exported["objects/ice.sql"].contains("USING iceberg"), "{:?}", exported.keys().collect::<Vec<_>>());
+            let toml = ("pondra.toml".to_string(), "[project]\nname = \"sales\"\n".to_string());
+            let ask = |sql: &str| crate::apply::Ask { files: [toml.clone(), ("objects/ice.sql".to_string(), format!("{sql};\n"))].into(), ..Default::default() };
+            let scope = crate::rights::Scope::everything();
+            let same = crate::apply::plan(&app.lake, &crate::apply::project(&ask(&c.sql)).unwrap(), false, false, &scope).await.unwrap();
+            assert!(same.refused.is_empty(), "{:?}", same.refused);
+            assert!(!same.steps.iter().any(|s| s.name == "ice"), "{:?}", same.steps.iter().map(|s| (&s.mark, &s.name)).collect::<Vec<_>>());
+            let more = crate::apply::plan(&app.lake, &crate::apply::project(&ask("CREATE TABLE ice (a INT, b TEXT, c INT) USING iceberg")).unwrap(), false, false, &scope).await.unwrap();
+            assert!(!more.steps.iter().any(|s| s.name == "ice"), "{:?}", more.steps.iter().map(|s| (&s.mark, &s.name)).collect::<Vec<_>>());
+            assert!(more.refused.iter().any(|r| r.contains("kept by iceberg")), "{:?}", more.refused);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     }
 
     /// apply's `current` as it was before the listing (step 5 piece 3), verbatim from origin/main: its seven scans and the
