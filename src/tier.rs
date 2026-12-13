@@ -1681,6 +1681,7 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
     let at = crate::log::now_ms();
     entry.garbage.extend(up.gone.iter().map(|p| (p.clone(), at)));
     lake.cat.commit(vec![(key, json(&entry))], &[]).await?;
+    crate::table_formats::hint_own(lake, name);
     Ok(true)
 }
 
@@ -1702,6 +1703,9 @@ async fn own_orphans(lake: &Lake, name: &str, named: &std::collections::HashSet<
     let pinned = held.map_or(0, |p| p.1) as i64;
     // (as the store lists a path)
     let mut named: std::collections::HashSet<String> = named.iter().chain(entry.garbage.iter().map(|(p, _)| p)).map(|p| Path::from(p.as_str()).to_string()).collect();
+    if let Some((hint, _)) = crate::table_formats::hint_of(&entry, name) {
+        named.insert(Path::from(hint).to_string()); // (the hint readers of the folder read: `table_formats::hint_own`)
+    }
     // (I12b) What the table had before ALTER TABLE … SET USING gave it to its format, kept aside while a moment before reads it (`ddl::give_out`,
     // `past::table`), and what those it took the place of had (`in_place_of`): named while kept, as the orphan sweep names a kept drop's
     // (`in_use`). Once one expires, what only it named goes here a day on.

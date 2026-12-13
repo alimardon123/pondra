@@ -449,6 +449,9 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     }
     puts.push((table_key(name), json(&meta)));
     lake.cat.commit(puts, &[]).await?;
+    if fresh && meta.kept_by().is_some() {
+        crate::table_formats::hint_own(lake, name); // (its first metadata is named now: `kept_first`)
+    }
     published(lake, &meta, &readers).await?; // (an empty table is there for other engines at once: they may append to it, ADR-028)
     if !readers.is_empty() {
         out["readers"] = j!(readers);
@@ -2537,6 +2540,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
 pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::Pointer>) -> Result<Value> {
     let mut commits = vec![];
     let (n, mut done, mut first) = (ps.len(), 0, None);
+    let names: Vec<String> = ps.iter().map(|p| p.table.clone()).collect(); // (for each table's hint, below)
     for p in ps {
         let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
         let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()).cloned() else {
@@ -2560,7 +2564,11 @@ pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::
         d if d == n => return Ok(j!({"duplicate": true, "at": first})),
         _ => return Err(crate::codes::coded("40001", "could not serialize the commit: some of its tables' moves are in already and others aren't, so it isn't the one that went in. Run it again")),
     }
-    Ok(match crate::adopt::file(lake, seq, &commits).await? {
+    let out = crate::adopt::file(lake, seq, &commits).await?;
+    for name in &names {
+        crate::table_formats::hint_own(lake, name); // (the moves are in, or were: a duplicate heals a hint a crash lost)
+    }
+    Ok(match out {
         Some(_) => j!({"committed": true}),
         None => j!({"duplicate": true, "at": first}),
     })
