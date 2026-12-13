@@ -947,6 +947,11 @@ mod tests {
         app.lake.put(&format!("{folder}/metadata/00001-x.metadata.json"), body).await.unwrap();
     }
 
+    /// The format another than Pondra's that keeps table `name` (None: Pondra's own).
+    async fn kept_as(app: &crate::app::App, name: &str) -> Option<String> {
+        app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().expect("its entry").kept_by().map(String::from)
+    }
+
     /// An own table over rows added in batches: `CREATE TABLE {name} (id BIGINT, v TEXT)`, published as Iceberg, then a metadata
     /// file per batch (`version-hint.text` names the newest). Its entry is turned into an own table at the FIRST version (its
     /// files and its publish list cleared). Returns its folder (`data/{f}`) and its metadata files, oldest first.
@@ -5093,9 +5098,9 @@ mod tests {
             assert_eq!(table_format(&app.lake, "s").await.unwrap(), ("pondra".to_string(), Source::Schema), "the schema's own");
             let e = run_sql(&app, &node, "CREATE SCHEMA s2 WITH (nope = 1)").await.expect_err("a key it doesn't take");
             assert_eq!(crate::codes::of(&e), "42601", "{e:#}");
-            let e = run_sql(&app, &node, "ALTER SCHEMA s SET (default_table_format = 'iceberg')").await.expect_err("a format that comes later");
+            let e = run_sql(&app, &node, "ALTER SCHEMA s SET (default_table_format = 'delta')").await.expect_err("a format that comes later");
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
-            assert!(format!("{e:#}").contains("Iceberg tables come in 1.0"), "{e:#}");
+            assert!(format!("{e:#}").contains("Delta tables come in 1.1"), "{e:#}");
             let e = run_sql(&app, &node, "ALTER SCHEMA s SET (label = 'x', default_table_format = 'pondra')").await.expect_err("a meaning and a default in one list");
             assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("two statements"), "{e:#}");
             run_sql(&app, &node, "ALTER SCHEMA s SET (label = 'Sales')").await.expect("a meaning alone is the schema's own, as before");
@@ -12397,6 +12402,132 @@ mod tests {
             }
             point_at(&app, "ice", &ice_versions[0]).await;
             assert_eq!(run_sql(&app, &ann, "SELECT count(*) FROM ice").await.unwrap(), "1", "its own again");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// I9c: `CREATE TABLE … USING iceberg` makes the table's first metadata, its entry pointing at it, the lake raised to
+    /// format 29 first; a node from before refuses it, and the table reads empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_made_using_iceberg_is_its_first_metadata_and_reads_empty() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            const MAKE: &str = "CREATE TABLE ice (a INT, b TEXT) USING iceberg";
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::OWN_TABLES);
+            crate::format::as_if_a_node_knew(&lake, crate::format::OWN_TABLES - 1);
+            let e = run_sql(&app, &node, MAKE).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("format {}", crate::format::OWN_TABLES)), "{e:#}");
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().is_none());
+            crate::format::as_if_a_node_knew(&lake, crate::format::OWN_TABLES);
+            run_sql(&app, &node, MAKE).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::OWN_TABLES);
+            let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().expect("its entry");
+            assert_eq!(m.kept_by(), Some("iceberg"));
+            let uuid = crate::table_formats::outside_id(&lake.url, "ice", m.made, "iceberg");
+            let pointer = format!("data/{}/metadata/00000-{uuid}.metadata.json", m.folder("ice"));
+            assert_eq!(m.ext.as_ref().unwrap().urls[0], pointer);
+            let v: serde_json::Value = serde_json::from_slice(&lake.object(&pointer).await.unwrap()).unwrap();
+            assert_eq!(v["format-version"], 2);
+            assert_eq!(v["current-snapshot-id"], -1);
+            assert_eq!(v["table-uuid"], uuid.as_str());
+            let names: Vec<&str> = v["schemas"][0]["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+            assert_eq!(names, ["a", "b"]);
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
+            assert!(run_sql(&app, &node, "SHOW CREATE TABLE ice").await.unwrap().contains("USING iceberg"));
+            let described = run_sql(&app, &node, "DESCRIBE ice").await.unwrap();
+            assert!(described.lines().any(|l| l.starts_with("a ")) && described.lines().any(|l| l.starts_with("b ")), "{described}");
+            run_sql(&app, &node, "CREATE TABLE own (a INT) USING pondra").await.unwrap();
+            assert_eq!(kept_as(&app, "own").await, None);
+            assert!(!run_sql(&app, &node, "SHOW CREATE TABLE own").await.unwrap().contains("USING"));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// I9c: what a CREATE TABLE … USING iceberg can't yet make (its metadata doesn't hold it, or it is a transaction, a temporary
+    /// table, a CLONE or a replace) is refused (0A000) before the lake is raised, and makes no table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_using_iceberg_refuses_what_its_metadata_doesnt_hold_yet() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            for sql in [
+                "CREATE TABLE r (a INT PRIMARY KEY) USING iceberg",
+                "CREATE TABLE r (k INT PRIMARY KEY, v BIGINT MERGE sum) USING iceberg",
+                "CREATE TABLE r (a INT CHECK (a > 0)) USING iceberg",
+                "CREATE TABLE r (a INT, EXPECT (a < 100)) USING iceberg",
+                "CREATE TABLE r (a INT UNIQUE) USING iceberg",
+                "CREATE TABLE r (a INT DEFAULT 1) USING iceberg",
+                "CREATE TABLE r (id BIGINT GENERATED ALWAYS AS IDENTITY) USING iceberg",
+                "CREATE TABLE r (a INT NOT NULL) USING iceberg",
+                "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg TTL ts + INTERVAL '1 hour'",
+                "CREATE TABLE r (a INT, ts TIMESTAMP) USING iceberg SEQUENCE BY ts",
+                "CREATE TABLE r (a INT) USING iceberg WITH (file_format = 'vortex')",
+                "CREATE TABLE r (a INT) USING iceberg WITH (publish = 'delta')",
+                "CREATE TABLE r USING iceberg AS SELECT 1 AS a",
+                "CREATE OR REPLACE TABLE r (a INT) USING iceberg",
+                "BEGIN; CREATE TABLE r (a INT) USING iceberg; COMMIT",
+            ] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains("kept by iceberg"), "{sql}: {e:#}");
+            }
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("r")).await.unwrap().is_none());
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::OWN_TABLES);
+            let e = run_sql(&app, &node, "CREATE TABLE r (a INT) USING delta").await.expect_err("a Delta table");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("tables kept as Delta come in 1.1"), "{e:#}");
+            let e = in_session(&app, "s1", "CREATE TEMPORARY TABLE tt (a INT) USING iceberg").await.expect_err("a temporary table");
+            assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
+            crate::format::as_if_a_node_knew(&lake, crate::format::OWN_TABLES);
+            run_sql(&app, &node, "CREATE TABLE ice (id BIGINT) USING iceberg").await.unwrap();
+            let e = run_sql(&app, &node, "CREATE TABLE c CLONE ice").await.expect_err("a clone of an own table");
+            assert!(format!("{e:#}").contains("ice's versions are kept by iceberg"), "{e:#}");
+            let e = run_sql(&app, &node, "CREATE OR REPLACE TABLE ice (id BIGINT)").await.expect_err("a replace of an own table");
+            assert!(format!("{e:#}").contains("ice's versions are kept by iceberg"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// I9c: a default_table_format of iceberg makes a plain CREATE TABLE an own table, but no temporary table or view; a table
+    /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_default_table_format_of_iceberg_makes_a_plain_create_iceberg_s_but_no_temporary_table_or_view() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let here = crate::ddl::lake_name(&app.lake);
+            run_sql(&app, &node, "CREATE SCHEMA s WITH (default_table_format = 'iceberg')").await.unwrap();
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::OWN_TABLES);
+            run_sql(&app, &node, "CREATE TABLE s.t (a INT)").await.unwrap();
+            assert_eq!(kept_as(&app, "s.t").await.as_deref(), Some("iceberg"));
+            run_sql(&app, &node, "CREATE TABLE s.p (a INT) USING pondra").await.unwrap();
+            assert_eq!(kept_as(&app, "s.p").await, None);
+            run_sql(&app, &node, "CREATE VIEW s.v AS SELECT 1 AS a").await.unwrap();
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("s.v")).await.unwrap().is_none());
+            let e = run_sql(&app, &node, "CREATE TABLE s.k (id INT PRIMARY KEY)").await.expect_err("a key");
+            assert!(format!("{e:#}").contains("kept by iceberg"), "{e:#}");
+            let e = run_sql(&app, &node, "CREATE TABLE s.c AS SELECT 1 AS a").await.expect_err("a CREATE … AS");
+            assert!(format!("{e:#}").contains("(I9d)"), "{e:#}");
+            run_sql(&app, &node, "ALTER SCHEMA s RESET (default_table_format)").await.unwrap();
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (default_table_format = 'iceberg')")).await.unwrap();
+            in_session(&app, "s1", "CREATE TEMP TABLE tt (a INT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE d (a INT)").await.unwrap();
+            assert_eq!(kept_as(&app, "d").await.as_deref(), Some("iceberg"));
+            run_sql(&app, &node, "BEGIN; CREATE TABLE IF NOT EXISTS s.p (a INT); COMMIT").await.unwrap();
+            let e = run_sql(&app, &node, "CREATE OR ALTER TABLE s.p (a INT) USING iceberg").await.expect_err("a format change");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("CREATE doesn't change a table's format"), "{e:#}");
+            run_sql(&app, &node, &format!("ALTER DATABASE {here} RESET (default_table_format)")).await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE e (a INT)").await.unwrap();
+            assert_eq!(kept_as(&app, "e").await, None);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
