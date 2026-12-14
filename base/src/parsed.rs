@@ -22,10 +22,16 @@ pub const SHORT: usize = 64 << 10;
 /// (0.6 MB of tokens and tree), a dense 1.1 MB VALUES 825K (186 MB: L6's review of #1765).
 pub const MOST_TOKENS: usize = 64 << 10;
 
+/// The most expressions a tree past `SHORT` is kept with as its print's parse (`keep`) when nothing tokenized the print (the
+/// front's text, an upsert's rows): 32K `Expr`s of 328 B, about 10 MB, as `MOST_TOKENS` bounds a text that was tokenized. A
+/// walk counts them and stops past it, so a dense tree costs no more than the bound to look at (L6's, 12-14).
+pub const MOST_EXPRESSIONS: usize = 32 << 10;
+
 /// Whether the running statement keeps `sql`'s parse for its looks: a text up to `SHORT` always; one up to `LONGEST` once its
-/// tokens are kept (`text::tokens` keeps them when they are at most `MOST_TOKENS`), asked of its context only, never tokenized
-/// here; a longer or denser one never. What is kept is kept per statement in flight (its context), for its life.
-pub fn keeps(sql: &str) -> bool { sql.len() <= SHORT || (sql.len() <= LONGEST && crate::text::kept_tokens(sql)) }
+/// tokens are kept (`text::tokens` keeps them when they are at most `MOST_TOKENS`) or its tree is (`keep`, when it has at most
+/// `MOST_EXPRESSIONS`), asked of its context only, never tokenized or parsed here; a longer or denser one never. What is kept
+/// is kept per statement in flight (its context), for its life.
+pub fn keeps(sql: &str) -> bool { sql.len() <= SHORT || (sql.len() <= LONGEST && (crate::text::kept_tokens(sql) || already(sql).is_some())) }
 
 type Parsed = crate::context::Parsed;
 
@@ -190,14 +196,32 @@ pub fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
 
 /// `stmts` kept as `sql`'s parse, for a tree that `sql` is its text of (`text::text_kept`): a look or the engine that then
 /// asks for `sql`'s parse takes them, and the text is not parsed again. It parses back to the same statements (sqlparser's
-/// `Display`). Under the one-parse check (`checked`) each tree kept is held to the text's own parse here, and the one the
-/// engine plans from to DataFusion's parse of the text too (`engine::datafusions_parse`).
+/// `Display`). A text `keeps` doesn't take yet (past `SHORT`, and nothing tokenized it: a print) is kept by its tree's size,
+/// at most `MOST_EXPRESSIONS`, up to `LONGEST`. Under the one-parse check (`checked`) each tree kept is held to the text's own
+/// parse here, and the one the engine plans from to DataFusion's parse of the text too (`engine::datafusions_parse`).
 pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
-    if !keeps(sql) {
+    if !keeps(sql) && !(sql.len() <= LONGEST && small(&stmts)) {
         return;
     }
-    held(sql, &stmts);
+    if checked() {
+        holds(sql, &stmts);
+    }
     crate::context::keep(sql, stmts);
+}
+
+/// Whether `stmts` hold at most `MOST_EXPRESSIONS` expressions, counted by a walk that stops past it.
+fn small(stmts: &[Statement]) -> bool {
+    let mut left = MOST_EXPRESSIONS;
+    stmts.iter().all(|s| {
+        crate::walk::visit_expressions(s, |_| match left.checked_sub(1) {
+            Some(l) => {
+                left = l;
+                ControlFlow::Continue(())
+            }
+            None => ControlFlow::Break(()),
+        })
+        .is_continue()
+    })
 }
 
 /// Under the one-parse check (`checked`), that `stmts` is `sql`'s own parse: a tree kept as its text's (`keep`), or handed
@@ -205,10 +229,15 @@ pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
 /// A text the statement doesn't keep (`keeps`) is neither kept nor held.
 pub(crate) fn held(sql: &str, stmts: &[Statement]) {
     if checked() && keeps(sql) {
-        let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
-        // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
-        assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
+        holds(sql, stmts);
     }
+}
+
+/// That `stmts` is `sql`'s own parse (`held`, `keep`).
+fn holds(sql: &str, stmts: &[Statement]) {
+    let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
+    // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
+    assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
 }
 
 /// Whether the front's trees are checked against the parse of their text (`keep`, `engine::datafusions_parse`):
@@ -258,6 +287,25 @@ mod tests {
             assert!(!keeps(&dense));
             assert!(!Arc::ptr_eq(&shared(&dense), &shared(&dense)), "and its parse");
             assert_eq!(generic(&dense), Parser::parse_sql(&GenericDialect {}, &dense).map(signed_all), "parsed as it parses");
+        });
+    }
+
+    /// A long print of a tree nothing tokenized (the front's text, an upsert's rows) is kept by the tree's size: its looks then
+    /// take the tree, where they parsed the print each time; a dense tree's print is parsed each time, as before.
+    #[test]
+    fn a_long_print_is_kept_by_its_trees_size() {
+        let strings = format!("INSERT INTO t VALUES {}", (0..100).map(|i| format!("({i}, '{}')", "x".repeat(2000))).collect::<Vec<_>>().join(", "));
+        let dense = format!("INSERT INTO t VALUES {}", (0..40_000).map(|i| format!("({i},{i})")).collect::<Vec<_>>().join(","));
+        let tree = |t: &str| Parser::parse_sql(&GenericDialect {}, t).map(signed_all).unwrap();
+        crate::context::sync_scope(|| {
+            assert!(!keeps(&strings), "a print: nothing tokenized it");
+            keep(&strings, tree(&strings));
+            assert!(keeps(&strings) && already(&strings).is_some(), "200 expressions: kept");
+            assert!(Arc::ptr_eq(&shared(&strings), &shared(&strings)), "its looks take the tree");
+            assert!(!refuses(&strings));
+            keep(&dense, tree(&dense));
+            assert!(!keeps(&dense) && already(&dense).is_none(), "80,000 expressions: not kept");
+            assert!(!Arc::ptr_eq(&shared(&dense), &shared(&dense)), "parsed each time");
         });
     }
 
