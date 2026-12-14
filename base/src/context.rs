@@ -46,6 +46,9 @@ pub struct Context {
     within: Option<Arc<Context>>,
     /// The caller's trace, as the request sent it (`scope_traced`): its statement's span is a child of this one's span.
     parent: Option<Traceparent>,
+    /// The span of the statement running here, as its tracer keeps it (`telemetry::Open`): its plan carries it to the tasks
+    /// that run it (`span`).
+    span: Option<Handed>,
     /// Each text it was parsed as, with its parse: the most recent last.
     parses: Ring<Parsed>,
     /// Each text it was tokenized as, with its tokens.
@@ -55,8 +58,8 @@ pub struct Context {
     handed: Mutex<Vec<(String, Handed)>>,
 }
 
-/// A thing the front hands the plan (`hand`).
-pub(crate) type Handed = Arc<dyn std::any::Any + Send + Sync>;
+/// A thing the front hands the plan (`hand`), or a statement's span (`scope_span`).
+pub type Handed = Arc<dyn std::any::Any + Send + Sync>;
 
 impl Context {
     /// A context for a statement about to run, on its own (a prepared statement's).
@@ -124,6 +127,19 @@ pub fn scope<F: Future>(go: F) -> impl Future<Output = F::Output> { THIS.scope(C
 /// or none valid), which the statement's span and those of the statements it runs inside take (`traceparent`).
 pub fn scope_traced<F: Future>(parent: Option<Traceparent>, go: F) -> impl Future<Output = F::Output> {
     THIS.scope(Arc::new(Context { within: current(), parent, ..Default::default() }), go)
+}
+
+/// `go` run with `span` as its statement's open span (`span`); with None, `go` as it is, in no context of its own.
+pub fn scope_span<F: Future>(span: Option<Handed>, go: F) -> impl Future<Output = F::Output> {
+    match span {
+        Some(span) => futures::future::Either::Left(THIS.scope(Arc::new(Context { within: current(), span: Some(span), ..Default::default() }), go)),
+        None => futures::future::Either::Right(go),
+    }
+}
+
+/// The open span of the statement running here, or of one it runs inside (`scope_span`).
+pub fn span() -> Option<Handed> {
+    current()?.chain().find_map(|c| c.span.clone())
 }
 
 /// The caller's trace for the statement running here: its own, else the first of the statements it runs inside that has one
@@ -275,6 +291,21 @@ mod tests {
         assert!(Traceparent::parse("").is_none());
         let later = Traceparent::parse("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-what-comes-next").expect("a later version is read by its first four fields");
         assert_eq!(hex(&later.trace), "0af7651916cd43dd8448eb211c80319c");
+    }
+
+    /// `scope_span` gives its statement the span it is given, which a statement inside it finds too; with None it adds no
+    /// layer, and outside any statement there is none.
+    #[test]
+    fn a_statement_span_is_found_inside_it_and_not_outside() {
+        let x: Handed = Arc::new(7u32);
+        let found = || span().and_then(|s| s.downcast::<u32>().ok()).map(|s| *s);
+        futures::executor::block_on(scope_span(Some(x.clone()), async {
+            assert_eq!(found(), Some(7), "the statement's own");
+            scope(async { assert_eq!(found(), Some(7), "a statement inside it finds it") }).await;
+            scope_span(None, async { assert_eq!(found(), Some(7), "None adds no layer") }).await;
+        }));
+        futures::executor::block_on(scope_span(None, async { assert!(span().is_none()) }));
+        assert!(span().is_none(), "outside any statement, none");
     }
 
     #[test]

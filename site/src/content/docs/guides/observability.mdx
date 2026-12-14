@@ -347,13 +347,18 @@ background job's run that did work. Nothing is sent unless an endpoint is set. T
 (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, as it is), else to the base URL's `/v1/traces`, with the headers and the resource the
 metrics have.
 
+{/* spans */}
 | Span | Kind | Made for | Attributes |
 |---|---|---|---|
 | the statement's first word, upper case (`SELECT`, `INSERT`) | server | each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own | `db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE |
 | `pondra.job` followed by the job's kind | internal | each background job's run that failed or took 10 ms or more, but the telemetry push's own. A run that finds nothing to do takes far less, and an idle node makes about ten a second | `pondra.job` (the kind) |
+| `chat` or `embeddings`, then the model's name (`chat llama3.2`) | client | each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span | `gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, or `unreached`) |
+{/* /spans */}
 
 A span whose statement failed has the status error. Neither the statement's text nor an error's message is sent: the text is
 opt-in in the database conventions, and an error can quote data.
+
+A model call's span has the status error when its call failed, and its prompt and the model's answer are never sent, like a statement's text.
 
 A request can name its trace. Its statement's span then belongs to the caller's trace and is a child of the caller's span.
 The caller sends a W3C `traceparent` in the `traceparent` header at HTTP, in `_meta.traceparent` of an MCP `tools/call`, and

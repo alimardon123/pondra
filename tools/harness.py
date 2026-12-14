@@ -15598,7 +15598,8 @@ def telemetry_traces(a, d, small, fport, spans_posts):
     """The spans of `telemetry` (its node a, the sampler's d, the small queue's e): each statement's span joins the trace its
     caller named (HTTP's header, MCP's `_meta`, Flight's metadata) under that parent; an untraced statement starts its own
     trace with no parent; a failed statement's span has its SQLSTATE and the error status; no span from d; e's queue counts
-    its drops and answers every statement. Returns its checks."""
+    its drops and answers every statement; a model call (ai_complete, ai_embed) in a traced statement is a client span under
+    that statement's span, with the usage the stub endpoint reports. Returns its checks."""
     import pyarrow.flight as fl
     checks = {}
     def spans_of(g):
@@ -15632,6 +15633,20 @@ def telemetry_traces(a, d, small, fport, spans_posts):
     checks["a failing statement's span: db.response.status_code 42P01 and status 2"] = until(lambda: bool(found(
         lambda s: attr(s, "db.response.status_code") == "42P01" and s.get("status", {}).get("code") == 2)), True, 25)
     sql(a.port, "SELECT 11 AS untraced")
+    tp_ai = ("3af7651916cd43dd8448eb211c80319f", "e7ad6b7169203334")
+    tp_emb = ("4af7651916cd43dd8448eb211c80319a", "f7ad6b7169203335")
+    call(a.port, "POST", "/sql", b"SELECT ai_complete(x) AS a FROM (VALUES ('hi')) t(x)", headers={"traceparent": f"00-{tp_ai[0]}-{tp_ai[1]}-01"})
+    call(a.port, "POST", "/sql", b"SELECT ai_embed(x) AS e FROM (VALUES ('hi')) t(x)", headers={"traceparent": f"00-{tp_emb[0]}-{tp_emb[1]}-01"})
+    def statement_ids(tp):  # the SELECT spans of the caller's trace that are children of the caller's span
+        return {s["spanId"] for s in found(lambda s: s["traceId"] == tp[0] and s.get("parentSpanId") == tp[1] and s["name"] == "SELECT")}
+    def model_call(tp, name, **attrs):  # a client span named `name` in the trace, a child of its statement's span, with `attrs`
+        ids = statement_ids(tp)
+        return found(lambda s: s["traceId"] == tp[0] and s["name"] == name and s.get("kind") == 3 and s.get("parentSpanId") in ids
+                     and all(attr(s, k) == v for k, v in attrs.items()))
+    checks["ai_complete in a traced statement: its model call is a client span named chat llama3.2, a child of the statement's span, with 5 input and 7 output tokens and the response model stub-model"] = until(
+        lambda: bool(model_call(tp_ai, "chat llama3.2", **{"gen_ai.usage.input_tokens": "5", "gen_ai.usage.output_tokens": "7", "gen_ai.response.model": "stub-model"})), True, 25)
+    checks["ai_embed in a traced statement: its model call is a client span named embeddings nomic-embed-text, a child of the statement's span, with 3 input tokens"] = until(
+        lambda: bool(model_call(tp_emb, "embeddings nomic-embed-text", **{"gen_ai.usage.input_tokens": "3"})), True, 25)
     checks["a statement with no traceparent starts its own trace: no parent, a 32-digit trace"] = until(lambda: bool(found(
         lambda s: "parentSpanId" not in s and len(s["traceId"]) == 32 and s["traceId"] not in (tp_http[0], tp_mcp[0], tp_flight[0]) and attr(s, "pondra.door") == "http")), True, 25)
     sql(d.port, "SELECT 1 AS sampled_off")
@@ -15684,8 +15699,34 @@ def telemetry():
     def resource(g):
         return {a["key"]: a["value"]["stringValue"] for a in g["json"]["resourceMetrics"][0]["resource"]["attributes"]}
     checks, info = {}, {"exceptions": []}
+    class Model(http.server.BaseHTTPRequestHandler):  # a stub OpenAI-compatible endpoint: a chat reply and an embeddings reply
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if self.path == "/v1/chat/completions":
+                out = {"model": "stub-model", "choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}
+            elif self.path == "/v1/embeddings":
+                out = {"model": "stub-embed", "data": [{"index": i, "embedding": [0.1, 0.2]} for i, _ in enumerate(body["input"])], "usage": {"prompt_tokens": 3}}
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    ai_port = free_port(A.port + 80)  # (the stub endpoint node a's ai_complete and ai_embed call: PONDRA_AI_URL)
+    ai_srv = http.server.ThreadingHTTPServer(("127.0.0.1", ai_port), Model)
+    threading.Thread(target=ai_srv.serve_forever, daemon=True).start()
     A_env = {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_METRIC_EXPORT_INTERVAL": "1000", "OTEL_EXPORTER_OTLP_HEADERS": "x-key=abc%20d",
-             "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=test", "OTEL_SERVICE_NAME": "pondra", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": ""}
+             "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=test", "OTEL_SERVICE_NAME": "pondra", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "",
+             "PONDRA_AI_URL": f"http://127.0.0.1:{ai_port}/v1"}
     # (an empty value is no value: nothing of the environment's OTEL_* is read by mistake)
     none = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "", "OTEL_SERVICE_NAME": "other-service"}
     fport = free_port(A.port + 60)  # (a's Flight port: its statements' spans through the metadata `traceparent`)
@@ -15738,6 +15779,7 @@ def telemetry():
         for n in (a, b, c, d, small):
             n.stop()
         recv.shutdown()
+        ai_srv.shutdown()
     ok = all(v is True for v in checks.values()) and not info["exceptions"]
     print(json.dumps({"telemetry": checks, "ok": ok, "info": info}, indent=1, default=str))
     if not ok:
