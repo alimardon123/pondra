@@ -19,7 +19,7 @@ use crate::pg_text::{interval_text, time_text};
 
 /// Parameter `raw` (None: NULL) of type `t` as the value a client sends `POST /sql` for it (`routines::Request::params`),
 /// so the run binds it as it binds that one, typed in the plan where it can (`routines::typed`): NULL `null`; a text
-/// (`Read::Text`: a string type, JSON, an enum, a UUID, UNKNOWN's non-number, or any type with no literal of its own
+/// (`Read::Text`: a string type, JSON, a jsonb as jsonb writes it, an enum, a UUID, UNKNOWN's non-number, or any type with no literal of its own
 /// here, an integer or a boolean the door reads itself) a JSON string, which binds as the same
 /// untyped `'…'` its literal is; any other its literal as an expression, `{"sql": …}` (a float's CAST, `DATE '…'`, a
 /// number bare). Read as text or, binary, by its type (`text_of`).
@@ -64,6 +64,8 @@ fn read(t: &Type, text: &str) -> anyhow::Result<Read> {
         Type::TIMESTAMPTZ => Read::Sql(format!("TIMESTAMPTZ '{}'", instant_of(text).ok_or_else(|| bad("timestamp with time zone", "22007"))?.format("%Y-%m-%dT%H:%M:%S%.fZ"))),
         Type::FLOAT4 | Type::FLOAT8 => Read::Sql(float_literal(text, t)?),
         Type::UUID => Read::Text(uuid::Uuid::parse_str(text).map_err(|_| bad("uuid", "22P02"))?.hyphenated().to_string()),
+        // (as jsonb writes it, which a jsonb column holds and its string is read as (`pg_trace`); one that isn't JSON refused here)
+        Type::JSONB => Read::Text(crate::pg_json_make::jsonb_text(text).map_err(anyhow::Error::from)?),
         // (read here, so a bad one is refused at its Bind in Postgres's words; sent on as the INET it is, typed where nothing beside it says)
         Type::INET => Read::Sql(format!("CAST('{}' AS INET)", crate::column_types::inet::text(&crate::column_types::inet::bytes(text)?))),
         Type::INTERVAL => {
@@ -626,7 +628,8 @@ mod tests {
         assert_eq!(par(Type::BPCHAR, "it's"), "it's");
         assert_eq!(par(Type::NAME, "it's"), "it's");
         assert_eq!(par(Type::JSON, "{\"a\": 1}"), "{\"a\": 1}");
-        assert_eq!(par(Type::JSONB, "{\"a\": 1}"), "{\"a\": 1}");
+        assert_eq!(par(Type::JSONB, "{ \"b\" : 1, \"a\":2 }"), "{\"a\": 2, \"b\": 1}");
+        assert_eq!(crate::codes::of(&param(&Type::JSONB, Some(b"{nope"), false).unwrap_err()), "22P02");
         let mood = Type::new("mood".into(), 90001, postgres_types::Kind::Enum(vec!["ok".into()]), "public".into());
         assert_eq!(par(mood, "ok"), "ok");
         assert_eq!(par(Type::UUID, "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
