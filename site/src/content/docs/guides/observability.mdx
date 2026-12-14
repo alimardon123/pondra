@@ -230,7 +230,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes) that failed; a rising count is a stall to look at |
 | `pondra_background_run_seconds_total` | counter | the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
 | `pondra_background_runs_total` | counter | background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
-| `pondra_background_seconds_total` | counter | time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE |
+| `pondra_background_seconds_total` | counter | time its merges, compactions and key counts ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later ones waited it out), by kind; see PONDRA_BACKGROUND_SHARE |
 | `pondra_bucket_turns` | gauge | requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter) |
 | `pondra_bucket_turns_most` | gauge | the most requests it had at once there so far |
 | `pondra_cache_bytes` | gauge | what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index, a shuffle's buckets kept in memory for a step run again |
@@ -347,13 +347,19 @@ background job's run that did work. Nothing is sent unless an endpoint is set. T
 (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, as it is), else to the base URL's `/v1/traces`, with the headers and the resource the
 metrics have.
 
+{/* spans */}
 | Span | Kind | Made for | Attributes |
 |---|---|---|---|
 | the statement's first word, upper case (`SELECT`, `INSERT`) | server | each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own | `db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE |
 | `pondra.job` followed by the job's kind | internal | each background job's run that failed or took 10 ms or more, but the telemetry push's own. A run that finds nothing to do takes far less, and an idle node makes about ten a second | `pondra.job` (the kind) |
+| `chat` or `embeddings`, then the model's name (`chat llama3.2`) | client | each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span. A query spread across nodes makes none: its steps run on the session's own options, not the statement's | `gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, `unreached` when the request never reached the endpoint, else `_OTHER`) |
+{/* /spans */}
 
 A span whose statement failed has the status error. Neither the statement's text nor an error's message is sent: the text is
 opt-in in the database conventions, and an error can quote data.
+
+A model call's span has the status error when its call failed. Its prompt and the model's answer are never sent, as a
+statement's text is not.
 
 A request can name its trace. Its statement's span then belongs to the caller's trace and is a child of the caller's span.
 The caller sends a W3C `traceparent` in the `traceparent` header at HTTP, in `_meta.traceparent` of an MCP `tools/call`, and
