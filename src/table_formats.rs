@@ -194,7 +194,7 @@ pub struct Keep {
 /// one before it went (its past is whole from then: the entry's `past_from`). `gone`: what only what it let go named (lake-relative,
 /// in its folder), the entry's garbage once it points at `to` (deleted past the lake's grace, `tier::own_point`). `named`: when asked (`Keep::named`) or when it wrote, every object its kept
 /// chain names (lake-relative, in its folder): `to` or its current metadata, the past metadata its log keeps, its kept snapshots'
-/// lists, their manifests and the files those name.
+/// lists, their manifests and the files those name, and their statistics files.
 #[derive(Debug, Default)]
 pub struct Upkept {
     pub to: Option<String>,
