@@ -810,6 +810,23 @@ pub fn data_type(t: &str) -> Result<ast::DataType> {
 /// A parameter's value as SQL: JSON's strings, numbers, booleans, null and lists as literals;
 /// `{"sql": "DATE '2026-09-27'"}` as the expression it is.
 pub fn literal(v: &Value) -> Result<Expr> {
+    // (a plain value's literal made as its parse would make it, with no parse: a statement's every value is one, each run)
+    let plain = |v: ast::Value| Ok(Expr::Value(v.into()));
+    let digits = |s: &str| s.bytes().next().is_some_and(|b| b.is_ascii_digit()) && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') && s.bytes().filter(|b| *b == b'.').count() < 2;
+    match v {
+        Value::Null => return plain(ast::Value::Null),
+        Value::Bool(b) => return plain(ast::Value::Boolean(*b)),
+        Value::String(s) => return plain(ast::Value::SingleQuotedString(s.clone())),
+        Value::Number(n) => match n.to_string() {
+            n if digits(&n) => return plain(ast::Value::Number(n, false)),
+            _ => {} // (a negative one, an exponent's: parsed, `-5` a unary minus)
+        },
+        Value::Object(o) => match o.get("sql").and_then(Value::as_str) {
+            Some(sql) if digits(sql) => return plain(ast::Value::Number(sql.to_string(), false)), // (an untyped number the Postgres door read)
+            _ => {}
+        },
+        Value::Array(_) => {}
+    }
     parse_expr(&match v {
         Value::Null => "NULL".into(),
         Value::Bool(b) => b.to_string().to_uppercase(),
@@ -2392,9 +2409,13 @@ mod tests {
             ("3".to_string(), serde_json::json!({"sql": "1 + 2"})),
             ("4".to_string(), serde_json::json!({"sql": "(-4.5)"})),
             ("5".to_string(), serde_json::json!(7)),
+            ("6".to_string(), serde_json::json!({"sql": "12.5"})),
+            ("7".to_string(), serde_json::json!(null)),
+            ("8".to_string(), serde_json::json!(true)),
+            ("9".to_string(), serde_json::json!("it's \\n")),
         ]);
-        let bound = bind("UPDATE t SET n = n - $2 * $3 WHERE k = $1 AND m = $5 AND f = $4", &given).unwrap();
-        let reads = "UPDATE t SET n = n - (-5) * (1 + 2) WHERE k = 'a' AND m = 7 AND f = (-4.5)";
+        let bound = bind("UPDATE t SET n = n - $2 * $3 WHERE k = $1 AND m = $5 AND f = $4 AND g = $6 AND h IS NOT DISTINCT FROM $7 AND b = $8 AND s = $9", &given).unwrap();
+        let reads = "UPDATE t SET n = n - (-5) * (1 + 2) WHERE k = 'a' AND m = 7 AND f = (-4.5) AND g = 12.5 AND h IS NOT DISTINCT FROM NULL AND b = true AND s = 'it''s \\n'";
         assert_eq!(crate::parsed::generic(&bound), crate::parsed::generic(reads), "bound as {bound}");
     }
 
