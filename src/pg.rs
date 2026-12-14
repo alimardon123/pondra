@@ -2145,12 +2145,21 @@ fn values_of(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<Value
     Ok(values)
 }
 
-/// `sql` with `$1`, `$2`… replaced by `values` (`values_of`), each as its SQL literal (`pg_values::written`), by their places in
-/// the text: for what reads its literals in the text before any run binds a value (a Describe's plan, a COPY's query, a
-/// read of Postgres's catalog, whose rewrite reads them: `pg_said`).
+/// Does `sql` read its literals in its text before any run binds a value: a COPY's query (`Copy::of`), a read of Postgres's
+/// catalog, whose rewrite reads them (`pg_said`)? A Bind's values go into such a text by their places (`bound`).
+fn reads_literals(sql: &str) -> bool { Copy::of(sql).is_some() || crate::pg_catalog::wanted(sql) }
+
+/// `sql` with `$1`, `$2`… replaced by `values` (`values_of`), for what plans or reads a text with no values beside it (a
+/// Describe's plan, an empty answer's columns, a COPY's query, a read of Postgres's catalog): by its tree, as its Execute's
+/// run binds them (`routines::bind_given`: a `$1` in a string or a comment is no value's); by their places in the text, each
+/// as its SQL literal (`pg_values::written`), for a text that reads its literals (`reads_literals`: its shape is what is
+/// read, so it is kept) or that its tree can't bind.
 fn bound(sql: &str, values: &Values) -> String {
-    let literals: Vec<String> = (1..=values.len()).map(|i| values.get(&i.to_string()).map_or_else(|| "NULL".into(), crate::pg_values::written)).collect();
-    crate::pg_values::substitute(sql, &literals)
+    let by_tree = (!reads_literals(sql)).then(|| crate::routines::bind_given(sql, values).ok()).flatten().filter(|b| b != sql);
+    by_tree.unwrap_or_else(|| {
+        let literals: Vec<String> = (1..=values.len()).map(|i| values.get(&i.to_string()).map_or_else(|| "NULL".into(), crate::pg_values::written)).collect();
+        crate::pg_values::substitute(sql, &literals)
+    })
 }
 
 fn list<T: ToString>(v: Option<Vec<Option<T>>>) -> Option<String> {
@@ -2389,7 +2398,7 @@ impl ExtendedQueryHandler for Backend {
         // (its values go to the run as its request's (`piped`), which binds them typed in its plan or into its text by its
         // tree; a COPY's query and a read of Postgres's catalog read their literals in their text (`Copy::of`, `pg_said`'s
         // rewrite), so theirs are written into it first, `bound`)
-        let written = portal.parameter_len() > 0 && (Copy::of(&statement.sql).is_some() || crate::pg_catalog::wanted(&statement.sql));
+        let written = portal.parameter_len() > 0 && reads_literals(&statement.sql);
         let run = Box::pin(async {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
             let values = values_of(portal, inferred)?;
@@ -2451,20 +2460,20 @@ impl ExtendedQueryHandler for Backend {
         if let Some(fields) = statement.kept(&portal.result_column_format) {
             return Ok(DescribePortalResponse::new(fields));
         }
-        let mut sent = statement.sql.clone(); // (what the history says it ran: the statement with its values, once bound)
+        // (the history says the statement as its Parse sent it, its values apart, as an Execute's line does: `caught`)
         let who = match self.signed().await {
             Ok(who) => who,
-            Err(e) => return self.noted(&sent, Err(e)).await,
+            Err(e) => return self.noted(&statement.sql, Err(e)).await,
         };
         let described = Box::pin(async {
             let inferred = self.types(statement, false).await;
-            sent = bound(&statement.sql, &values_of(portal, inferred)?);
+            let sent = bound(&statement.sql, &values_of(portal, inferred)?);
             let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &portal.result_column_format).await?;
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
         });
         let out = crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (as whoever signed in, as above)
-        self.noted(&sent, out).await
+        self.noted(&statement.sql, out).await
     }
 }
 
