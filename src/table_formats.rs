@@ -91,6 +91,10 @@ pub struct TableFormat {
     /// The version hint of a table it keeps (`hint_own`): the file in its folder that names its current metadata, and the name it
     /// says (`hint_of`). None: it keeps none (Delta's come in 1.1).
     pub hint: Option<fn(&TableMeta, &str) -> Option<(String, String)>>,
+    /// A table it keeps made on a metadata file another engine wrote in the lake (C2: `CREATE TABLE t USING x FROM '…'`, the REST
+    /// door's register), of the table's name and the file as given (a URL, or lake-relative): the file checked, and what the entry
+    /// takes of it (`Registered`). None: this build registers none (Delta's come in 1.1).
+    pub registered: Option<for<'a> fn(&'a Lake, &'a str, &'a str) -> BoxFuture<'a, Result<Registered>>>,
 }
 
 /// The version hint of own table `table` as its entry names its metadata now (`TableFormat::hint`), None when the format keeps none
@@ -142,6 +146,34 @@ async fn put_hint(lake: &Lake, table: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// What an own table registered on another engine's metadata file takes of it (C2, `TableFormat::registered`): checked where the
+/// statement is planned, outside the lake's lock, and carried in its definition (`write::TableSpec`), whose leader reads the file once
+/// more to find it the same (`hash`) before it writes anything (`write::kept_registered`).
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Registered {
+    /// The metadata file given, lake-relative.
+    pub file: String,
+    /// Its bytes' SHA-256, in hex.
+    pub hash: String,
+    /// The metadata file its entry points at, lake-relative, in its folder's `metadata/`: `file`, or the path of a copy of it named as
+    /// Pondra's writers name theirs, which the leader writes once nothing refused it.
+    pub pointer: String,
+    /// Its folder under `data/` (one part, as every table's), which no other table may have.
+    pub folder: String,
+    /// Its columns, as its record keeps them (a name and the type a read of the metadata gives it).
+    pub columns: Vec<(String, String)>,
+}
+
+impl Registered {
+    /// Its `file` and `pointer` are metadata files of its folder (`folder` one part under `data/`), as the check made them: so a
+    /// definition naming others is refused by the leader too, whoever sent it.
+    pub fn in_its_folder(&self) -> bool {
+        let at = format!("data/{}/metadata/", self.folder);
+        let shaped = |p: &str| p.strip_prefix(&at).is_some_and(|f| !f.contains('/') && f.ends_with(".metadata.json")) && !crate::lake_files::leaves(p);
+        !self.folder.is_empty() && !self.folder.contains('/') && shaped(&self.file) && shaped(&self.pointer)
+    }
 }
 
 /// What an own table's upkeep keeps (I9g, `TableFormat::upkeep`), in ms: its snapshots current at or after `snapshots_from`, and its
@@ -548,9 +580,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);

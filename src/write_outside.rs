@@ -643,7 +643,8 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
         // (named by the table's metadata, wherever it likes: written only where the caller may write, as its files are read)
         Way::Outside(_) => crate::ext::check_urls(lake, &[format!("{location}/data/").as_str(), format!("{location}/metadata/").as_str()], scope).await?,
         // (an own table's: its own folder, whatever its metadata says)
-        Way::Own(o) => ensure!(location == o.location, "{url}: its metadata's location {location} isn't its folder {}", o.location),
+        // (as the lake reads a URI: an engine's `file:///…` or `s3a://…` names the folder `o.location` names as `/…` or `s3://…`, C2)
+        Way::Own(o) => ensure!(lake.inside(&location).as_deref() == Some(o.folder.trim_end_matches('/')), "{url}: its metadata's location {location} isn't its folder {}", o.location),
     }
     let (schema_json, columns) = crate::read_iceberg::schema_of(&meta)?;
     let df = match rows {

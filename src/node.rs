@@ -12962,6 +12962,103 @@ mod tests {
         .await
     }
 
+    /// C2: a table another engine wrote in the lake is made an own table on its metadata file (`CREATE TABLE t USING iceberg FROM '…'`,
+    /// as the REST door's register makes it): its columns and rows the file's, its entry pointing at it and keeping its folder; a Hadoop
+    /// catalog's `v7.metadata.json` copied to `00007-….metadata.json`, as Pondra's writers name the next, its version hint naming that;
+    /// Pondra's INSERT goes on top. Refused by name: a file outside the lake, not a folder's metadata file, not there, Iceberg v1, a location
+    /// elsewhere, a manifest list outside its folder, a data file swept, columns of its own, no USING iceberg, a folder another table has (no copy left
+    /// behind), a name that is there; by the leader, a definition whose file changed since its check (40001) or names another folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_another_engine_wrote_in_the_lake_is_registered_on_its_metadata_file() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            // (an engine's table in data/ev/: one made here, its entry then taken out of the catalog, its files left as they are)
+            run_sql(&app, &node, "CREATE TABLE ev (id BIGINT, name TEXT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ev VALUES (1, 'a'), (2, 'b')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ev VALUES (3, 'c')").await.unwrap();
+            let (pointer, v) = own_metadata(&app, "ev").await;
+            lake.cat.commit(vec![], &[crate::store::table_key("ev")]).await.unwrap();
+            let put = |path: &'static str, v: &serde_json::Value| {
+                let (lake, bytes) = (lake.clone(), serde_json::to_vec(v).unwrap());
+                async move { lake.put(path, bytes).await.unwrap() }
+            };
+            let hadoop = "data/ev/metadata/v7.metadata.json";
+            put(hadoop, &v).await;
+            let mut old = v.clone();
+            old["format-version"] = 1.into();
+            put("data/ev/metadata/00050-v1.metadata.json", &old).await;
+            let mut moved = v.clone();
+            moved["location"] = lake.full("data/elsewhere").into();
+            put("data/ev/metadata/00051-moved.metadata.json", &moved).await;
+            let mut other = v.clone();
+            other["location"] = lake.full("data/other").into();
+            put("data/other/metadata/00001-other.metadata.json", &other).await;
+            let refused = |sql: String, code: &'static str, words: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let e = run_sql(&app, &node, &sql).await.expect_err(&sql);
+                    assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+                    assert!(format!("{e:#}").contains(words), "{sql}: {e:#}");
+                }
+            };
+            let from = |path: &str| format!("CREATE TABLE r USING iceberg FROM '{path}'");
+            refused(from("file:///elsewhere/data/x/metadata/00001-a.metadata.json"), "0A000", "ATTACH 'url' AS name (TYPE iceberg)").await;
+            refused(from("data/ev/v1.metadata.json"), "0A000", "isn't the metadata file of a table's folder").await;
+            refused(from("data/a/b/metadata/00001-x.metadata.json"), "0A000", "its folder one name").await;
+            refused(from("data/ev/metadata/00099-none.metadata.json"), "58P01", "there is no file").await;
+            refused(from("data/ev/metadata/00050-v1.metadata.json"), "0A000", "Iceberg format v1: an own table is v2").await;
+            refused(from("data/ev/metadata/00051-moved.metadata.json"), "0A000", "isn't its folder").await;
+            refused(from("data/other/metadata/00001-other.metadata.json"), "0A000", "a manifest list outside its folder's metadata/").await;
+            refused(format!("CREATE TABLE r (a INT) USING iceberg FROM '{pointer}'"), "42601", "takes its columns from that file").await;
+            refused(format!("CREATE TABLE r USING pondra FROM '{pointer}'"), "0A000", "USING iceberg FROM").await;
+            // (a table whose data files the orphan pass swept before it was registered: its refusal says to register within a day)
+            run_sql(&app, &node, "CREATE TABLE swept (id BIGINT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO swept VALUES (1)").await.unwrap();
+            let (swept, _) = own_metadata(&app, "swept").await;
+            lake.cat.commit(vec![], &[crate::store::table_key("swept")]).await.unwrap();
+            for f in under(&app, "data/swept").await.into_iter().filter(|f| !f.contains("/metadata/")) {
+                lake.delete(&f).await;
+            }
+            refused(from(&swept), "58P01", "register a table within a day of its engine writing it").await;
+            assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("r")).await.unwrap().is_none(), "nothing made");
+            // (the leader takes a definition's check as its statement made it, once its file reads the same: a file changed since is 40001,
+            // a pointer outside its folder refused)
+            let columns = serde_json::json!([["id", "Int64"], ["name", "Utf8"]]);
+            let spec = |hash: &str, pointer: &str| serde_json::json!({"columns": columns, "table_format": "iceberg", "registered": {"file": pointer, "hash": hash, "pointer": pointer, "folder": "ev", "columns": columns}}).to_string();
+            let e = crate::write::create_table(&lake, "forged", &spec("00", &pointer)).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            let hash = crate::text::hex(&crate::text::sha256(&lake.object(&pointer).await.unwrap()));
+            let e = crate::write::create_table(&lake, "forged", &spec(&hash, "data/other/metadata/00001-other.metadata.json")).await.unwrap_err();
+            assert!(format!("{e:#}").contains("its folder's metadata files"), "{e:#}");
+            // (taken: its rows, its columns, its folder, its pointer the copy named as Pondra's writers name theirs)
+            run_sql(&app, &node, &format!("CREATE TABLE ev2 USING iceberg FROM '{hadoop}'")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*), sum(id) FROM ev2").await.unwrap(), "3 6");
+            let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ev2")).await.unwrap().expect("its entry");
+            assert_eq!((m.kept_by(), m.folder("ev2")), (Some("iceberg"), "ev"));
+            let at = m.ext.as_ref().unwrap().urls[0].clone();
+            assert!(at.starts_with("data/ev/metadata/00007-") && at.ends_with(".metadata.json"), "{at}");
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&lake.object(&at).await.unwrap()).unwrap(), v, "a copy of the file given");
+            let stem = at.rsplit('/').next().unwrap().trim_end_matches(".metadata.json").to_string();
+            assert_eq!(hint_settles(&app, "ev2").await, stem, "its version hint names its pointer");
+            let described = run_sql(&app, &node, "DESCRIBE ev2").await.unwrap();
+            assert!(described.lines().any(|l| l.starts_with("id ")) && described.lines().any(|l| l.starts_with("name ")), "{described}");
+            run_sql(&app, &node, "INSERT INTO ev2 VALUES (4, 'd')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*), sum(id) FROM ev2").await.unwrap(), "4 10");
+            assert!(own_metadata(&app, "ev2").await.0.starts_with("data/ev/metadata/00008-"));
+            // (its folder is its own now, and its name is there)
+            let files = under(&app, "data/ev/metadata").await.len();
+            refused(format!("CREATE TABLE ev3 USING iceberg FROM '{hadoop}'"), "0A000", "its folder data/ev/ is ev2's").await;
+            assert_eq!(under(&app, "data/ev/metadata").await.len(), files, "a register refused leaves no copy behind");
+            refused(format!("CREATE TABLE ev2 USING iceberg FROM '{pointer}'"), "42P07", "already exists").await;
+            run_sql(&app, &node, &format!("CREATE TABLE IF NOT EXISTS ev2 USING iceberg FROM '{pointer}'")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ev2").await.unwrap(), "4");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: what a CREATE TABLE … USING iceberg can't yet make (its metadata doesn't hold it, or it is a transaction, a temporary
     /// table, a CLONE or a replace) is refused (0A000) before the lake is raised, and makes no table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

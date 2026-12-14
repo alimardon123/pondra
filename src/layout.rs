@@ -83,7 +83,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
         head = close;
     }
     // After them, up to the query (`AS …`) or the end: each clause runs to the next one.
-    const STARTS: [(&str, Option<&str>); 7] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("USING", None), ("WITH", None)];
+    const STARTS: [(&str, Option<&str>); 8] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("USING", None), ("FROM", None), ("WITH", None)];
     let starts = |k: usize| STARTS.iter().find(|(a, b)| is(k, a) && b.is_none_or(|b| is(k + 1, b)) && (*a != "WITH" || matches!(solid.get(k + 1).map(|t| &t.token), Some(Token::LParen)))).map(|(a, _)| *a);
     let (mut depth, mut found): (i32, Vec<(&str, usize)>) = (0, vec![]);
     let mut end = solid.len();
@@ -129,6 +129,11 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
             "SEQUENCE" => add("order_by", column(&expr(body(2))?, "SEQUENCE BY")?)?,
             "TTL" => add("ttl", ttl(&expr(body(1))?)?)?,
             "USING" => add("table_format", format_word(body(1), "CREATE TABLE … USING")?)?, // (the format the table is kept in, I9c: `USING iceberg`, Spark's words; kept.rs refused the formats not made here)
+            // (C2: the metadata file another engine wrote in the lake that the table is made on, `USING iceberg FROM '…'`: one quoted path)
+            "FROM" => match solid.get(k + 1).map(|t| &t.token) {
+                Some(Token::SingleQuotedString(path)) if k + 2 == stop => add("metadata", path.clone())?,
+                _ => anyhow::bail!("CREATE TABLE … USING iceberg FROM: the metadata file it is made on, quoted: FROM 'data/t/metadata/00001-….metadata.json'"),
+            },
             _ => kept_with.extend(entries(&solid, *k + 1, &text)),
         }
         cut.push((solid[*k].start, if stop > *k { solid[stop - 1].end } else { solid[*k].start }));
@@ -321,6 +326,12 @@ mod tests {
     fn using_is_the_table_format_option() {
         assert_eq!(with("CREATE TABLE t (a INT) USING iceberg"), "CREATE TABLE t (a INT) WITH (table_format = 'iceberg')");
         assert_eq!(with("CREATE TABLE t USING Iceberg PARTITION BY a AS SELECT 1 AS a"), "CREATE TABLE t WITH (table_format = 'iceberg', partition_by = 'a') AS SELECT 1 AS a");
+        // (C2: FROM the metadata file the table is made on)
+        assert_eq!(with("CREATE TABLE t USING iceberg FROM 'data/t/metadata/v1.metadata.json'"), "CREATE TABLE t WITH (table_format = 'iceberg', metadata = 'data/t/metadata/v1.metadata.json')");
+        assert_eq!(with("CREATE TABLE IF NOT EXISTS s.t USING iceberg FROM 's3://b/l/data/t/metadata/it''s.metadata.json';"), "CREATE TABLE IF NOT EXISTS s.t WITH (table_format = 'iceberg', metadata = 's3://b/l/data/t/metadata/it''s.metadata.json') ;");
+        assert!(clauses("CREATE TABLE t USING iceberg FROM data").is_err());
+        assert!(clauses("CREATE TABLE t USING iceberg FROM 'a' 'b'").is_err());
+        assert_eq!(with("CREATE TABLE t USING iceberg AS SELECT * FROM a"), "CREATE TABLE t WITH (table_format = 'iceberg') AS SELECT * FROM a");
         // (a join's USING is no table format: it comes after AS)
         assert_eq!(with("CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)"), "CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)");
         assert!(clauses("CREATE TABLE t (a INT) USING iceberg COMMENT 'x'").is_err());
