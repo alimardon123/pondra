@@ -7043,6 +7043,90 @@ mod tests {
         .await
     }
 
+    /// A workspace file that says what it uses (A3, `file_uses.rs`): a skill's front matter names a table, a view's measure and
+    /// a name the lake has none of. Its save says that last one back; `pondra.lineage` lists the file downstream of the table
+    /// and of the measure (in `source_column`); a DROP and a rename of the table are refused naming the file (2BP01) until it
+    /// is saved again without it; and once the file is deleted, its rows are gone.
+    #[tokio::test]
+    async fn a_workspace_file_that_says_what_it_uses_is_downstream_of_it_and_holds_back_its_drop() {
+        use datafusion::arrow::array::{Array, RecordBatch};
+        use datafusion::arrow::util::display::array_value_to_string;
+        fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
+            batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await
+                }
+            };
+            let refused = |e: anyhow::Error| (crate::codes::of(&e), format!("{e:#}"));
+            run("CREATE TABLE orders (x BIGINT)").await.unwrap();
+            run("CREATE TABLE other (x BIGINT)").await.unwrap();
+            run("CREATE VIEW sales AS SELECT x, sum(x) AS MEASURE revenue FROM orders").await.unwrap();
+            let skill = |uses: &str| bytes::Bytes::from(format!("---\nname: revenue\ndescription: Explain revenue.\nmetadata:\n  uses: \"{uses}\"\n---\n# Revenue\n"));
+            let path = "files/skills/revenue/SKILL.md";
+            let put = |body: bytes::Bytes, version: Option<String>| {
+                let (lake, node) = (lake.clone(), node.clone());
+                async move { crate::files::put(&lake, path, version.as_deref(), body, &node).await.unwrap() }
+            };
+            let said = put(skill("sales.revenue, Other, nothing_here"), None).await;
+            let said: serde_json::Value = serde_json::from_slice(&said.body).unwrap();
+            assert_eq!(said["unknown_uses"], serde_json::json!(["nothing_here"]), "a name the lake has no object of, said back: {said}");
+            let lineage = || {
+                let lake = lake.clone();
+                async move {
+                    let ctx = datafusion::prelude::SessionContext::new();
+                    ctx.register_table("lineage", Box::pin(crate::lineage::table(&lake, &ctx, None, &crate::auth::Principal::node().scope)).await.unwrap()).unwrap();
+                    rows_of(&ctx.sql("SELECT source, source_kind, source_column, target, target_kind, how FROM lineage WHERE how = 'file' ORDER BY source").await.unwrap().collect().await.unwrap())
+                }
+            };
+            assert_eq!(Box::pin(lineage()).await, [format!("other table - {path} file file"), format!("sales view revenue {path} file file")]);
+            let (code, said) = refused(run("DROP TABLE other").await.unwrap_err());
+            assert!(code == "2BP01" && said.contains(&format!("other is named in the uses of file {path}: take other out of the files' uses")), "{code} {said}");
+            let (code, said) = refused(run("ALTER TABLE other RENAME TO another").await.unwrap_err());
+            assert!(code == "2BP01" && said.contains(&format!("other is named in the uses of file {path}, whose text a rename doesn't change")), "{code} {said}");
+            let (code, said) = refused(run("DROP VIEW sales").await.unwrap_err());
+            assert!(code == "2BP01" && said.contains(&format!("sales is named in the uses of file {path}")), "a measure's view, held back too: {code} {said}");
+            // (CASCADE, taken apart by `statement::run` as a door runs it: it drops the views that read orders, never the file)
+            let req = crate::routines::Request { sql: "DROP TABLE orders CASCADE".to_string(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let e = match crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await {
+                Ok(ran) => match crate::statement::whole(ran).await {
+                    Ok(_) => panic!("DROP TABLE orders CASCADE: refused for the file that uses sales"),
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            let (code, said) = refused(e);
+            assert!(code == "2BP01" && said.contains(&format!("sales is named in the uses of file {path}, which DROP … CASCADE never drops")), "{code} {said}");
+            run("ALTER TABLE other ADD COLUMN y BIGINT").await.unwrap(); // (a file uses a table, not its columns)
+            let version = lake.version(path).await.unwrap();
+            put(skill("sales.revenue"), Some(version)).await;
+            assert_eq!(Box::pin(lineage()).await, [format!("sales view revenue {path} file file")], "saved again without other");
+            // (a save's uses reaching the leader late: written only for the file's version now, with no clock)
+            let other = || vec![crate::file_uses::Used { name: "other".into(), measure: None, written: "other".into() }];
+            let late = crate::file_uses::carry_out(&lake, path, other(), "a version before".into()).await.unwrap();
+            assert_eq!(late["kept"], false, "the file saved again since: nothing written, {late}");
+            assert_eq!(Box::pin(lineage()).await, [format!("sales view revenue {path} file file")], "the newer save's uses stay");
+            let last = lake.version(path).await.unwrap();
+            run("DROP TABLE other").await.unwrap();
+            crate::files::remove(&lake, path, "node").await.unwrap();
+            assert!(Box::pin(lineage()).await.is_empty(), "the file deleted: its rows gone");
+            crate::file_uses::carry_out(&lake, path, other(), last).await.unwrap();
+            assert!(Box::pin(lineage()).await.is_empty(), "a save older than the delete brings no uses back");
+            run("DROP VIEW sales").await.unwrap();
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// `pondra.usage` (step 12) counts each table's and view's statements in the history: reads by how many users, the last,
     /// the top readers, writes and the last; one nobody used has a row of 0s. A failed statement counts for nothing. A user
     /// granted SELECT on `t` and `copy_t` sees those two, counted from her own statements, as `pondra.history` shows her.

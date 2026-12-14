@@ -253,6 +253,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod health; // (`pondra.health` and MCP's `health`: a row per fact of each table now, step 12)
 #[cfg(feature = "lake")] mod anomalies; // (`pondra.anomalies`: what looks unusual about each table now, step 12)
 #[cfg(feature = "lake")] mod seasonal; // (the one built-in seasonal detector `pondra.anomalies` finds with)
+#[cfg(feature = "lake")] mod file_uses; // (what a workspace file says it uses: a skill, prompt or notebook as a lineage node, A3)
 #[cfg(feature = "lake")] mod lineage; // (`pondra.lineage`: the edges the catalog, the history and the measures record, step 12)
 #[cfg(feature = "lake")] mod column_lineage; // (the columns each column's values come from: tags that follow the data, Q3)
 #[cfg(feature = "lake")] mod iceberg;

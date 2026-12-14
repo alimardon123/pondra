@@ -200,8 +200,15 @@ pub async fn put(lake: &Lake, path: &str, if_match: Option<&str>, body: bytes::B
             if let Err(e) = keep(lake, &path, &body, &by.name).await {
                 eprintln!("{path}: saved, but not kept as a version: {e:#}");
             }
+            let mut said = serde_json::json!({"path": path, "bytes": bytes, "version": version});
+            // (what it says it uses, kept after the file: `file_uses.rs`. A name that is no table, view or measure is said back)
+            match crate::file_uses::saved(lake, &path, &body, &version).await {
+                Ok(unknown) if !unknown.is_empty() => said["unknown_uses"] = serde_json::json!(unknown),
+                Ok(_) => {}
+                Err(e) => eprintln!("{path}: saved, but what it says it uses not kept: {e:#}"),
+            }
             let etag = Some(version.clone()); // (the version written, as GET's `etag`: the next save's `If-Match`)
-            Ok(Filed { etag, ..Filed::json(serde_json::json!({"path": path, "bytes": bytes, "version": version})) })
+            Ok(Filed { etag, ..Filed::json(said) })
         }
         Err(e) if e.is::<Changed>() => Ok(Filed::text(412, lake_files::changed(&path))),
         Err(e) if expect.is_none() && format!("{e:#}").contains("already exists") => Ok(Filed::text(409, lake_files::there_already(&path))),
@@ -249,6 +256,7 @@ pub async fn restore(lake: &Lake, path: &str, q: &std::collections::HashMap<Stri
         }
     };
     keep(lake, &path, &bytes, &by.name).await?;
+    crate::file_uses::saved_quietly(lake, &path, &bytes, &now).await;
     Ok(Filed::json(serde_json::json!({"path": path, "version": now, "restored": id})))
 }
 
@@ -262,6 +270,7 @@ pub async fn remove(lake: &Lake, path: &str, by: &str) -> anyhow::Result<Filed> 
             if let Err(e) = note_deleted(lake, &path, by).await {
                 eprintln!("{path}: deleted, but when and by whom not noted: {e:#}"); // (UNDROP FILE still brings it back)
             }
+            crate::file_uses::removed(lake, &path).await;
             Ok(Filed::json(serde_json::json!({"removed": path})))
         }
         Err(e) if e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) => {
@@ -496,6 +505,9 @@ pub async fn undrop(lake: &Lake, path: &str, by: &str) -> anyhow::Result<serde_j
         done => done?,
     }
     keep(lake, &path, &bytes, by).await?;
+    if let Ok(now) = lake.version(&path).await {
+        crate::file_uses::saved_quietly(lake, &path, &bytes, &now).await; // (the version the put wrote, as `put` reads it)
+    }
     use object_store::ObjectStoreExt;
     match lake.store.delete(&object_store::path::Path::from(format!("{}{}", noted_at(&path), newest.id))).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => {}

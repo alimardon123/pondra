@@ -144,6 +144,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::Unless { then, .. } => ddl_touches(then),
         Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => object(name),
         Ddl::Object(crate::objects::Op::Comment { .. }) | Ddl::About(_) | Ddl::Question(_) => vec![], // (a comment, what a column means, or a question it answers, changes no object's definition)
+        Ddl::Uses { .. } => vec![], // (a workspace file's save: its uses are its text, no object's definition)
         Ddl::DropSchema { name, .. } => vec![Touch::Schema(name.clone())],
         Ddl::Refresh { database, .. } => vec![Touch::Database(database.clone(), "refreshed")],
         Ddl::SetLocation { database, .. } => vec![Touch::Database(Some(database.clone()), "moved")],
