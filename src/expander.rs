@@ -11,6 +11,9 @@ use std::sync::LazyLock;
 /// A function or a procedure, as the catalog keeps it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Routine {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub kind: Kind,
     pub params: Vec<Param>,
     #[serde(default, skip_serializing_if = "String::is_empty")]

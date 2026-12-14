@@ -47,6 +47,9 @@ pub fn endpoint(lake: &Lake) -> String {
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Share {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub id: String,
     #[serde(default)]
     pub tables: Vec<Shared>,
@@ -71,6 +74,9 @@ pub struct Shared {
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Recipient {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub id: String,
     pub hash: String, // its token's SHA-256 (hex): the token is shown once, in its profile
     pub created_ms: u64,

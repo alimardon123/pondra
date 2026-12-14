@@ -28,6 +28,9 @@ const NOTICE: &str = "nothing is built for it: every file keeps its columns' ran
 /// An index as the catalog keeps it: its expressions over stored column names, quoted.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Index {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub table: String,
     pub keys: Vec<Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

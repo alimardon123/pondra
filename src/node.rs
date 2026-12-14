@@ -5304,6 +5304,58 @@ mod tests {
         .await
     }
 
+    /// Every kind's object keeps one lasting id whatever it is called (the governance design's seam, `store::ObjectId`): the
+    /// catalog's write gives it at CREATE (a table's is its marks); writes, ALTER, CREATE OR REPLACE, a rename and DROP then
+    /// UNDROP keep it; a table cloned in the database is a new object with its own. A view and a connection, an extension's
+    /// kind, by the same rule.
+    #[tokio::test]
+    async fn an_object_keeps_one_id_whatever_it_is_called() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let id = |key: String| {
+                let lake = lake.clone();
+                async move { lake.cat.get_raw(&key).await.unwrap().and_then(|v| crate::store::carried_id(&v).map(str::to_string)) }
+            };
+            run("CREATE TABLE t (x BIGINT)").await;
+            let t = id("t/t".into()).await.expect("a table made has an id");
+            let meta = lake.cat.get::<crate::store::TableMeta>("t/t").await.unwrap().unwrap();
+            assert_eq!(meta.marks.as_deref(), Some(t.as_str()), "a new table's id is its marks");
+            run("INSERT INTO t VALUES (1)").await;
+            run("ALTER TABLE t ADD COLUMN y BIGINT").await;
+            assert_eq!(id("t/t".into()).await, Some(t.clone()), "kept by its writes and an ALTER");
+            run("ALTER TABLE t RENAME TO u").await;
+            assert_eq!(id("t/u".into()).await, Some(t.clone()), "kept by a rename");
+            run("CREATE OR REPLACE TABLE u (x BIGINT)").await;
+            assert_eq!(id("t/u".into()).await, Some(t.clone()), "kept by CREATE OR REPLACE: the same object, written anew");
+            run("DROP TABLE u").await;
+            run("UNDROP TABLE u").await;
+            assert_eq!(id("t/u".into()).await, Some(t.clone()), "kept by DROP and UNDROP");
+            run("CREATE TABLE c CLONE u").await;
+            let c = id("t/c".into()).await.expect("a clone has an id");
+            assert_ne!(c, t, "a table cloned in the database is a new object");
+            run("CREATE VIEW v AS SELECT x FROM c").await;
+            let v = id("q/v".into()).await.expect("a view made has an id");
+            run("CREATE OR REPLACE VIEW v AS SELECT x + 1 AS x FROM c").await;
+            assert_eq!(id("q/v".into()).await, Some(v.clone()), "kept by CREATE OR REPLACE VIEW");
+            run("ALTER VIEW v RENAME TO w").await;
+            assert_eq!(id("q/w".into()).await, Some(v.clone()), "kept by a view's rename");
+            run("CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming')").await;
+            let k = id(crate::connections::key("drop_zone")).await.expect("a connection made has an id");
+            run("ALTER CONNECTION drop_zone SET (url = 's3://bucket/other')").await;
+            run("ALTER CONNECTION drop_zone RENAME TO landing").await;
+            assert_eq!(id(crate::connections::key("landing")).await, Some(k.clone()), "kept by a connection's ALTER and rename");
+            assert!([&t, &c, &v].iter().all(|o| **o != k), "one id per object");
+            marks.abort();
+        })
+        .await
+    }
+
     /// One statement's answer on `app` as `texts` gives it (one line per row, the columns joined by spaces).
     async fn run_sql(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> anyhow::Result<String> {
         let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };

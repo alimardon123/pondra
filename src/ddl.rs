@@ -50,6 +50,9 @@ pub fn query_key(v: &str) -> String { QUERIES.key(v) }
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Schema {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub created_ms: u64,
     /// What the schema means (`ALTER SCHEMA s SET (instructions = …)`, `about.rs`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -65,6 +68,9 @@ pub struct Schema {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct StoredView {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub sql: String,
     /// Made by CREATE EXTERNAL TABLE (a view of files): DROP TABLE drops it too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -91,6 +97,9 @@ pub fn attachment_key(n: &str) -> String { format!("a/{n}") }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Attachment {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub dir: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool, // (a lake on another server, read with a read-only key: ADR-058)
@@ -2203,6 +2212,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
         m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
+        m.object_id = Default::default(); // (a new object: the write gives it its own id, from its new marks)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
             // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,

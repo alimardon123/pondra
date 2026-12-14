@@ -40,6 +40,9 @@ tokio::task_local! {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct View {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub source: String, // the first table in FROM: the stream the view follows
     pub sql: String,
     #[serde(default)]

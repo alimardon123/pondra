@@ -84,6 +84,9 @@ impl ConnectionType {
 /// A connection as the catalog keeps it (`cn/<name>`): its type and its options, the secret's name among them.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Definition {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     #[serde(rename = "type")]
     pub ty: String,
     pub options: BTreeMap<String, Value>,

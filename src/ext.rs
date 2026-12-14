@@ -1278,6 +1278,9 @@ impl Tokens {
 /// sealed before round 29 has no key of its own: the master key sealed it.)
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Secret {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub kind: String,
     pub scope: Option<String>,
     pub sealed: String, // base64 (nonce, AES-256-GCM ciphertext) of its values, as JSON

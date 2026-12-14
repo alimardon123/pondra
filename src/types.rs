@@ -38,6 +38,9 @@ pub fn key(name: &str) -> String { format!("ty/{name}") }
 /// A type as the catalog keeps it: its labels, in order.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Type {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub labels: Vec<String>,
 }
 

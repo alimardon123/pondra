@@ -678,6 +678,9 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
 /// A statement run on a schedule, as the catalog keeps it (`j/`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Task {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     /// When it runs (empty for a task that runs `after` others).
     pub schedule: String,
     pub sql: String,

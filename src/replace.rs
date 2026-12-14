@@ -398,6 +398,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         m.made = Some((at, now));
         m.past_from = (!crate::tier::upsert(m)).then_some((at, now)); // (a keyed one's begins at its first round: `tier::keeps_past`)
         m.in_place_of = aside.clone(); // (its past before `made` is the old one's, while that is kept: `past::table`)
+        if let Some(o) = old.as_ref().filter(|o| !o.object_id.is_empty()) {
+            m.object_id = o.object_id.clone(); // (the same object, written anew: its lineage goes on, as a view's replace keeps it)
+        }
         if !abouts.is_empty() {
             m.listed_now(); // (what its columns mean is held in the list alone)
         }
