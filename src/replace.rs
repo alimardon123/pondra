@@ -525,7 +525,8 @@ mod tests {
     /// gives its marks, the id the catalog's write would have given it.
     #[test]
     fn a_replace_carries_the_old_tables_id_else_its_marks() {
-        let mut old = TableMeta { marks: Some("old-marks".into()), ..Default::default() };
+        let mut old = TableMeta::default();
+        old.marks = Some("old-marks".into());
         assert_eq!(carried(&old).map(|id| id.0), Some("old-marks".into()), "from before ids: its marks");
         old.object_id = crate::store::ObjectId("its-id".into());
         assert_eq!(carried(&old).map(|id| id.0), Some("its-id".into()), "its own, where it has one");

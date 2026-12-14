@@ -6028,12 +6028,12 @@ pub(crate) mod tests {
         let put = |k: &str, v: &str| (k.to_string(), Bytes::from(v.to_string()));
         let id_for = |old: Option<&[u8]>, puts: &[(String, Bytes)], seed: Option<&str>| id_for(old, puts, &mut Carried::default(), seed);
         let old = br#"{"object_id":"old","type":"s3"}"#;
-        let alone = [put("cn/a", r#"{"type":"gcs"}"#)];
+        let alone = [put("sq/a", r#"{"type":"gcs"}"#)]; // (a core kind's entries: the catalog's own tests register no others)
         assert_eq!(id_for(Some(old), &alone, None), "old", "an ALTER or a replace keeps it");
-        let renamed = [put("cn/b", r#"{"object_id":"old","type":"s3"}"#), put("cn/a", r#"{"type":"gcs"}"#)];
+        let renamed = [put("sq/b", r#"{"object_id":"old","type":"s3"}"#), put("sq/a", r#"{"type":"gcs"}"#)];
         let new = id_for(Some(old), &renamed, None);
-        assert!(new != "old" && new.len() == 32, "the old one moved to cn/b: a new object of the name gets its own ({new})");
-        let aside = [put("dt/a/7", r#"{"meta":{"object_id":"old"}}"#), put("cn/a", r#"{"type":"gcs"}"#)];
+        assert!(new != "old" && new.len() == 32, "the old one moved to sq/b: a new object of the name gets its own ({new})");
+        let aside = [put("dt/a/7", r#"{"meta":{"object_id":"old"}}"#), put("sq/a", r#"{"type":"gcs"}"#)];
         assert_eq!(id_for(Some(old), &aside, None), "old", "what isn't a kind's entry (a dropped one kept aside) moves nothing");
         assert_eq!(id_for(None, &alone, Some("marks1")), "marks1", "a table made takes its marks");
         assert_eq!(id_for(Some(br#"{"folder":"t"}"#), &alone, Some("marks1")), "marks1", "an entry from before ids takes its marks");
@@ -6041,7 +6041,7 @@ pub(crate) mod tests {
         assert_ne!(id_for(None, &cloned, Some("marks1")), "marks1", "a seed another entry carries is no seed");
         let fresh = id_for(None, &alone, None);
         assert!(fresh.len() == 32 && fresh != id_for(None, &alone, None), "else a new one each time");
-        let (two, mut carried) = ([put("cn/a", r#"{"type":"gcs"}"#), put("cn/b", r#"{"type":"gcs"}"#)], Carried::default());
+        let (two, mut carried) = ([put("sq/a", r#"{"type":"gcs"}"#), put("sq/b", r#"{"type":"gcs"}"#)], Carried::default());
         let first = super::id_for(Some(old), &two, &mut carried, None);
         assert_eq!(first, "old");
         assert_ne!(super::id_for(Some(old), &two, &mut carried, None), first, "no two entries of a write get one id");
