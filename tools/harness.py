@@ -14738,6 +14738,13 @@ def max_rows():
     except Exception as e:
         pg_returned["error"] = str(e)[:300]
     pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    try:  # (several statements in one simple query: pgwire writes their answers, each told its own count, `pg::Retag`)
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        pg_returned["several"] = pc.pgconn.exec_(b"SELECT 1; INSERT INTO u SELECT id FROM t RETURNING id").command_status.decode()  # (libpq's last answer's)
+        pc.close()
+    except Exception as e:
+        pg_returned["several error"] = str(e)[:300]
     fl_returned = {}  # (the 12-13 audit M6's Flight half: an update's count is the rows written, `statement::run_count`)
     try:
         as_(boss, "DELETE FROM u")
@@ -14768,8 +14775,8 @@ def max_rows():
     checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
         all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
             and r["count"] == [{"n": 10}] for r in returned.values())
-    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), all 10 inserted"] = \
-        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] \
+    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), alone or after another statement in one query, all 10 inserted"] = \
+        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] and pg_returned.get("several") == "INSERT 0 10" \
         and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
     checks["...and over Flight SQL: INSERT … RETURNING as an update counts the 10 rows it wrote, not the 3 it may send (`statement::run_count`), all 10 inserted"] = \
         fl_returned.get("update count") == 10 and fl_returned["count"] == [{"n": 10}]
@@ -34633,7 +34640,7 @@ def cursors():
 
     def portal_parts(query, max_rows):
         """The extended protocol by hand: a portal executed with max_rows answers that many rows and
-        PortalSuspended, and the rest on the next Execute. Returns the messages' types and the rows' values."""
+        PortalSuspended, and the rest on the next Execute. Returns the messages' types, the rows' values and the tags."""
         s = socket.create_connection(("127.0.0.1", pg))
         def recv(n):
             buf = b""
@@ -34678,7 +34685,7 @@ def cursors():
                     row.append(b[pos:pos + size].decode())
                     pos += max(size, 0)
                 values.append(row[0])
-        return [t for t, _ in got], values
+        return [t for t, _ in got], values, [b[:-1].decode() for t, b in got if t == "C"]
 
     try:
         sql(A.port, "CREATE TABLE big (id BIGINT, v DOUBLE)")
@@ -34923,9 +34930,16 @@ def cursors():
             t.join(60)
             checks["a cancelled statement fails its transaction: the next statement is 25P02"] = out.get("sqlstate") == "57014" and first_error(cx, "SELECT 1") == "25P02"
         # A portal executed with max_rows = 2: PortalSuspended after each part, the rest on the next Execute.
-        types, values = portal_parts("SELECT id FROM big ORDER BY id LIMIT 5", 2)
+        types, values, tags = portal_parts("SELECT id FROM big ORDER BY id LIMIT 5", 2)
         checks["max_rows: a portal executed with max_rows = 2 gets PortalSuspended after each part, then the rest"] = types.count("s") == 2 and values == ["1", "2", "3", "4", "5"] and "C" in types
         info["max_rows_types"] = "".join(types)
+        # A writing portal read 2 rows an Execute (JDBC's fetchSize over INSERT … RETURNING): its tag says the 5 rows it
+        # wrote, as Postgres's does, not the 1 its last part sent (12-13 audit M6, `pg::Retag`)
+        sql(A.port, "CREATE TABLE ret (id BIGINT)")
+        types, values, tags = portal_parts("INSERT INTO ret SELECT id FROM big WHERE id <= 5 RETURNING id", 2)
+        info["a writing portal"] = ["".join(types), tags]
+        checks["a writing portal read 2 rows an Execute is tagged with the rows it wrote (INSERT 0 5), not the 1 its last part sent"] = \
+            types.count("s") == 2 and sorted(values) == ["1", "2", "3", "4", "5"] and tags == ["INSERT 0 5"]
 
         # Inside a transaction DECLARE reads the transaction's own writes, and nobody else's until COMMIT.
         sql(A.port, "CREATE TABLE own (id BIGINT)")

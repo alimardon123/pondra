@@ -75,7 +75,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -138,6 +138,7 @@ struct Backend {
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
+    in_turn: std::sync::Mutex<std::collections::VecDeque<Option<String>>>, // (the tags of a simple query's answers pgwire writes in turn: `Retag::InTurn`)
 }
 
 /// What a statement drops of the statements the protocol prepared (a Parse's), as Postgres's does.
@@ -1938,10 +1939,37 @@ impl CopyHandler for Backend {
 struct Corked<'a, C> {
     c: &'a mut C,
     now: bool, // (a COPY began: write as asked from here)
+    retag: Option<Retag<'a>>,
 }
 
 impl<'a, C> Corked<'a, C> {
-    fn new(c: &'a mut C) -> Self { Corked { c, now: false } }
+    fn new(c: &'a mut C) -> Self { Corked { c, now: false, retag: None } }
+
+    /// One that writes as asked, as a simple query's answers are, ended by its ReadyForQuery's flush: only retagged.
+    fn writing(c: &'a mut C) -> Self { Corked { c, now: true, retag: None } }
+
+    /// Each CommandComplete pgwire writes told `retag`'s count, where it has one.
+    fn retag(self, retag: Retag<'a>) -> Self { Corked { retag: Some(retag), ..self } }
+}
+
+/// Where a CommandComplete pgwire writes for an answer is told the count of its own (`own_tag`) instead of the rows it sent:
+/// a write's RETURNING cut by `MAX_ROWS`, or read a few rows an Execute, sent fewer than it wrote (12-13 audit M6).
+#[derive(Clone, Copy)]
+enum Retag<'a> {
+    /// A simple query's several answers, which pgwire writes in turn once they have all run: one each, in order (`do_query`).
+    InTurn(&'a std::sync::Mutex<std::collections::VecDeque<Option<String>>>),
+    /// A portal read a few rows an Execute: its End's, once its last part is sent (`Backend::late`: only an answer this
+    /// Execute ended has one by then, the others' Ends written and let go at their own).
+    Ended(&'a std::sync::Mutex<Vec<crate::answer::Ended>>),
+}
+
+impl Retag<'_> {
+    fn tag(self) -> Option<String> {
+        match self {
+            Retag::InTurn(tags) => tags.lock().unwrap_or_else(|e| e.into_inner()).pop_front().flatten(),
+            Retag::Ended(late) => late.lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|e| own_tag(e.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?)),
+        }
+    }
 }
 
 impl<C: Sink<PgWireBackendMessage> + Unpin> Sink<PgWireBackendMessage> for Corked<'_, C> {
@@ -1949,9 +1977,14 @@ impl<C: Sink<PgWireBackendMessage> + Unpin> Sink<PgWireBackendMessage> for Corke
     fn poll_ready(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         std::pin::Pin::new(&mut *self.c).poll_ready(cx)
     }
-    fn start_send(mut self: std::pin::Pin<&mut Self>, item: PgWireBackendMessage) -> Result<(), Self::Error> {
+    fn start_send(mut self: std::pin::Pin<&mut Self>, mut item: PgWireBackendMessage) -> Result<(), Self::Error> {
         if matches!(item, PgWireBackendMessage::CopyInResponse(_) | PgWireBackendMessage::CopyOutResponse(_) | PgWireBackendMessage::CopyBothResponse(_)) {
             self.now = true;
+        }
+        if let (PgWireBackendMessage::CommandComplete(done), Some(retag)) = (&mut item, self.retag) {
+            if let Some(tag) = retag.tag() {
+                done.tag = tag;
+            }
         }
         std::pin::Pin::new(&mut *self.c).start_send(item)
     }
@@ -2127,7 +2160,8 @@ impl SimpleQueryHandler for Backend {
     {
         // (pgwire writes the answer's rows inside this call, so the drain counts the call until they are written)
         let _busy = self.app.lake.node.drain.busy();
-        let out = self._on_query(client, query).await;
+        self.in_turn.lock().unwrap().clear(); // (a query that failed before it set its own: none of its tags)
+        let out = self._on_query(&mut Corked::writing(client).retag(Retag::InTurn(&self.in_turn)), query).await;
         self.forgotten(client.portal_store());
         self.cancelled(&out);
         out
@@ -2146,8 +2180,9 @@ impl SimpleQueryHandler for Backend {
         }
         // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
         // makes it, written here, as one with a count of its own is (`counted`); each of several is collected, as before
-        // answers streamed, and its tag counts the rows sent)
+        // answers streamed, and its tag is told its own count as pgwire writes it, `Retag::InTurn`)
         let streams = statements.len() == 1;
+        let mut tags = std::collections::VecDeque::new();
         for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
             let one = Box::pin(async {
                 let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
@@ -2167,9 +2202,16 @@ impl SimpleQueryHandler for Backend {
                     let n = rows_out(client, &mut rows, ended).await?;
                     client.feed(PgWireBackendMessage::CommandComplete(Tag::new(rows.command_tag()).with_rows(n).into())).await?;
                 }
-                r => out.push(r),
+                r => {
+                    if matches!(r, Response::Query(_) | Response::Execution(_) | Response::TransactionStart(_) | Response::TransactionEnd(_)) {
+                        let ended = self.ended.lock().unwrap().take().filter(|_| matches!(r, Response::Query(_))); // (a collected answer's own count, `response`)
+                        tags.push_back(ended.and_then(|e| own_tag(e.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?))); // (one for each CommandComplete pgwire writes)
+                    }
+                    out.push(r)
+                }
             }
         }
+        *self.in_turn.lock().unwrap() = tags;
         Ok(out)
     }
 }
@@ -2199,13 +2241,17 @@ where
 /// The count a rows answer's tag carries: the rows sent, but a write's own where its End has one (`Status::rows`), a
 /// RETURNING's rows written, of which `MAX_ROWS` may have sent fewer. psycopg's and JDBC's rowcount is the tag's, and it
 /// says what the write did, as in Postgres. (An answer pgwire writes itself, one of several statements in a simple query
-/// or a portal read a few rows an Execute, counts the rows sent.)
+/// or a portal read a few rows an Execute, is told the same count as it is written: `Retag`, `own_tag`.)
 fn counted(status: &crate::answer::Status, sent: usize) -> usize {
     match (rows_tag(status.kind.as_ref()), status.rows) {
         (Some(_), Some(n)) => n as usize,
         _ => sent,
     }
 }
+
+/// A rows answer's whole tag where its End counts rows of its own (`counted`), as `INSERT 0 10`: None where the rows sent
+/// are its count.
+fn own_tag(status: &crate::answer::Status) -> Option<String> { Some(format!("{} {}", rows_tag(status.kind.as_ref())?, status.rows?)) }
 
 /// A notice as Postgres sends it, with its own severity and code.
 fn notice(n: crate::answer::Notice) -> PgWireBackendMessage { PgWireBackendMessage::NoticeResponse(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text).into()) }
@@ -2227,7 +2273,7 @@ impl ExtendedQueryHandler for Backend {
     {
         // (pgwire writes the rows this Execute sends inside this call, so the drain counts the call until they are written)
         let _busy = self.app.lake.node.drain.busy();
-        let out = self._on_execute(&mut Corked::new(client), message).await;
+        let out = self._on_execute(&mut Corked::new(client).retag(Retag::Ended(&self.late)), message).await;
         // (what a statement said after its rows, once a portal read a few at a time has sent its last, `do_query`; one whose
         // portal went before its end, its rows' stream with it, is let go)
         let said: Vec<crate::answer::Notice> = {
@@ -2341,7 +2387,8 @@ impl ExtendedQueryHandler for Backend {
                     Ok(Response::Execution(Tag::new(rows.command_tag()).with_rows(n)))
                 }
                 // (a portal read a few rows an Execute, JDBC's fetchSize: pgwire writes them, across Executes, and what its
-                // statement said after them is written once they are all sent, `on_execute`: 12-01 audit L8)
+                // statement said after them is written once they are all sent, `on_execute`: 12-01 audit L8; its tag is
+                // told its own count then, `Retag::Ended`)
                 out @ Response::Query(_) => {
                     self.late.lock().unwrap().extend(ended);
                     Ok(out)
@@ -3017,6 +3064,31 @@ mod tests {
         assert_eq!(counted(&at("INSERT", None), 3), 3);
         assert_eq!(counted(&at("SELECT", Some(10)), 3), 3);
         assert_eq!(counted(&Default::default(), 3), 3);
+    }
+
+    /// pgwire tags an answer it writes with the rows it sent: a counted one's CommandComplete is told its own (`Retag`), in
+    /// turn for a simple query's several answers, and by its End for a portal read a few rows an Execute, once its last
+    /// part is sent; every other tag stays (12-13 audit M6).
+    #[tokio::test]
+    async fn an_answer_pgwire_writes_is_tagged_with_the_rows_its_write_wrote() {
+        use futures::SinkExt;
+        let done = |t: &str| PgWireBackendMessage::CommandComplete(Tag::new(t).into());
+        let tags = |sent: &[PgWireBackendMessage]| sent.iter().filter_map(|m| match m { PgWireBackendMessage::CommandComplete(c) => Some(c.tag.clone()), _ => None }).collect::<Vec<_>>();
+        let in_turn = std::sync::Mutex::new(std::collections::VecDeque::from([None, Some("INSERT 0 10".to_string())]));
+        let mut sent = vec![];
+        let mut c = Corked::writing(&mut sent).retag(Retag::InTurn(&in_turn));
+        for t in ["BEGIN", "INSERT 0 3", "SELECT 2"] {
+            c.feed(done(t)).await.unwrap();
+        }
+        assert_eq!(tags(&sent), ["BEGIN", "INSERT 0 10", "SELECT 2"], "the second of three told its own; one past the queue's stays");
+        let (suspended, ended) = (crate::answer::Ended::default(), crate::answer::Ended::default());
+        let late = std::sync::Mutex::new(vec![suspended, ended.clone()]);
+        let mut sent = vec![];
+        let mut c = Corked::new(&mut sent).retag(Retag::Ended(&late));
+        c.feed(done("SELECT 4")).await.unwrap();
+        *ended.lock().unwrap() = Some(crate::answer::Status { kind: Some(Kind::new("INSERT")), rows: Some(10), ..Default::default() });
+        c.feed(done("INSERT 0 1")).await.unwrap();
+        assert_eq!(tags(&sent), ["SELECT 4", "INSERT 0 10"], "a portal's last part: its End's 10, not the 1 row that part sent");
     }
 
     /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here (COMMIT PREPARED,
