@@ -3838,7 +3838,7 @@ pub enum Request {
     Table(String, String),
     Ddl(crate::ddl::Ddl, Option<String>), // (the job it was sent with, if any: `once_mark`; None: sent without one)
     Change(String, String, crate::change::Sent), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't
-    Iceberg(Vec<crate::iceberg::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
+    Iceberg(Vec<crate::adopt::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
     Pointer(Vec<crate::adopt::Pointer>), // own tables' metadata pointers moved (I9d; several: a REST transaction's): checked and committed by the leader
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
 }
@@ -3940,7 +3940,7 @@ pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeL
         Request::Txn(c) => crate::txn::commit_here(lake, seq, lock, c).await, // (it takes the lock)
         Request::Iceberg(c) => {
             let _guard = lock.lock().await;
-            crate::iceberg::record(lake, seq, c, &[String::new()], "", 60_000).await // (a leader answering through the bucket: --retain-secs' default)
+            crate::adopt::record(lake, seq, c, &[String::new()], "", 60_000).await // (a leader answering through the bucket: --retain-secs' default)
         }
         Request::Pointer(p) => {
             let _guard = lock.lock().await;
