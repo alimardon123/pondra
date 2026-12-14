@@ -1287,6 +1287,21 @@ mod tests {
             let kept: Vec<(i64, String, u64)> = rows(&from_commits.added).into_iter().filter(|(id, v, _)| !replaced.contains(&(*id, v.clone()))).collect();
             assert_eq!(rows(&frame.collect().await.unwrap()), kept, "by version: the rows its commits wrote that the table holds, with their commit");
             assert_eq!(ids(rows(&taken.expect("the update's old version").collect().await.unwrap())), replaced, "and the one they took away");
+            // (a range whose rows are in the file its commit added, an INSERT … SELECT's: read by version, which fetches only the
+            // columns a run's plan reads of it, where the commit's read takes the file whole; the same rows, with their commit)
+            let fourth = app.lake.visible();
+            crate::write::on_node(&app, crate::write::parse("INSERT INTO t SELECT 1000 + value, 'f' FROM range(0, 50)").unwrap(), None, &node).await.unwrap();
+            let filed = crate::jobs::Input::commits("t", fourth, app.lake.visible());
+            assert!(!crate::jobs::few(&app.lake, &filed).await.unwrap(), "an INSERT … SELECT's file: read by version");
+            let from_commits = crate::jobs::wrote(&app.lake, &filed).await.unwrap();
+            assert_eq!(rows(&from_commits.added).len(), 50, "its file's rows");
+            let (frame, taken) = crate::jobs::change(&app.lake, &filed).await.unwrap();
+            assert_eq!(rows(&frame.collect().await.unwrap()), rows(&from_commits.added), "by version: the rows its file holds, with their commit");
+            let gone = match taken {
+                Some(t) => rows(&t.collect().await.unwrap()),
+                None => vec![],
+            };
+            assert!(gone.is_empty(), "nothing taken away: {gone:?}");
         })
         .await
     }

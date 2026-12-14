@@ -507,29 +507,36 @@ pub(crate) async fn change(lake: &crate::store::Lake, input: &Input) -> anyhow::
 /// segment is read to know). One round of fetches (`query::tail_segments` asks 32 at a time), and the rows held in
 /// memory at once. Past either, the table's own files are read by version (`scanned`), as a view's run always did: a
 /// long lag or a suspended view (2,000 one-row commits, tiered: from the commits 113-468 bucket reads and 124-130 ms a
-/// run, by version 2-3 and 37-40 ms; L1's check of 12-10), or a range too big to hold.
+/// run, by version 2-3 and 37-40 ms; L1's check of 12-10), or a range too big to hold. So is a range whose rows are
+/// mostly in the files its commits added (an INSERT … SELECT's): a commit's read takes each of its files whole, every
+/// column, where a read by version takes only the columns the run's plan reads (a view of two columns kept from the
+/// change of a 300,000-row INSERT read 4.11 MB from the commit, against 3.38 MB for its query run whole: 12-14).
 const SEGMENTS: usize = 32;
 const BYTES: u64 = 64 << 20;
 
-/// Is `input`'s range within `change`'s line (`SEGMENTS`, `BYTES`)?
+/// Is `input`'s range within `change`'s line (`SEGMENTS`, `BYTES`), with no more of its bytes in the files its commits
+/// added than in the log's rows?
 pub(crate) async fn few(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<bool> {
     let Input { table, after, upto, by: By::Commits } = input;
     let begins = lake.cat.meta(&crate::store::table_key(table)).await?.map_or(0, |m| m.begins()); // (the log before it was made is another table's)
     let deleted = crate::sys::deleted(table);
-    let (mut segments, mut bytes) = (0, 0);
+    let (mut segments, mut bytes, mut logged, mut filed) = (0, 0, 0, 0);
     for (_, seg) in lake.cat.segments(&crate::store::seg_key((*after).max(begins) + 1), &crate::store::seg_key(upto + 1)).await? {
-        let parts = [table, &deleted].into_iter().filter_map(|t| seg.parts.get(t.as_str())).flatten().map(|&(_, len, _)| len);
-        let files = seg.files.get(table.as_str()).into_iter().flat_map(|f| f.added.iter().chain(&f.removed).chain(f.deleted.iter().map(|(d, _)| d))).map(|d| d.bytes);
-        if !seg.parts.contains_key(table.as_str()) && !seg.parts.contains_key(&deleted) && !seg.files.contains_key(table.as_str()) {
+        let parts: u64 = [table, &deleted].into_iter().filter_map(|t| seg.parts.get(t.as_str())).flatten().map(|&(_, len, _)| len).sum();
+        let files = seg.files.get(table.as_str());
+        let added: u64 = files.into_iter().flat_map(|f| &f.added).map(|d| d.bytes).sum();
+        let out: u64 = files.into_iter().flat_map(|f| f.removed.iter().chain(f.deleted.iter().map(|(d, _)| d))).map(|d| d.bytes).sum();
+        if !seg.parts.contains_key(table.as_str()) && !seg.parts.contains_key(&deleted) && files.is_none() {
             continue;
         }
         segments += 1;
-        bytes += parts.chain(files).sum::<u64>();
+        bytes += parts + added + out;
+        (logged, filed) = (logged + parts, filed + added);
         if segments > SEGMENTS || bytes > BYTES {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(filed <= logged) // (mostly in files its commits added: by version, the plan's columns of them alone)
 }
 
 /// `change` read from the table's files by version, `_version` in (after, upto] (a commit's rows are those it wrote), with the
