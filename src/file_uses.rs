@@ -1,11 +1,13 @@
-//! What a workspace file says it uses (step 12, A3): a skill, a prompt or a notebook names the tables, views and measures it
-//! depends on, so `pondra.lineage` shows it downstream of them, and a DROP or a rename of one names the file as a view's
-//! would. No new object: the file is the workspace's own (ADR-033), and the names are in its text.
+//! What a workspace file says it uses (step 12, A3): a skill, a prompt or a notebook lists the tables, views and measures it
+//! depends on as its `upstream`, so `pondra.lineage` shows it downstream of them, and a DROP or a rename of one names the
+//! file as a view's would. No new object: the file is the workspace's own (ADR-033), and the names are in its text. The key
+//! is `upstream`, the word the governance design's lineage keys use (`upstream`/`downstream`, after the redesign).
 //!
-//! - A Markdown file says it in its front matter, a YAML block between `---` lines at its very top: `uses: [sales.revenue,
-//!   sales.orders]`, or `uses: sales.revenue, sales.orders`. An Agent Skill's `SKILL.md` takes only the spec's keys there, so
-//!   it says it in the spec's `metadata` map instead, whose values are text: `metadata: {uses: "sales.revenue, sales.orders"}`.
-//! - A notebook says it in its own metadata: `{"metadata": {"pondra": {"uses": ["sales.revenue"]}}}`.
+//! - A Markdown file says it in its front matter, a YAML block between `---` lines at its very top: `upstream:
+//!   [sales.revenue, sales.orders]`, or `upstream: sales.revenue, sales.orders`. An Agent Skill's `SKILL.md` takes only the
+//!   spec's keys there, so it says it in the spec's `metadata` map instead, whose values are text: `metadata: {upstream:
+//!   "sales.revenue, sales.orders"}`.
+//! - A notebook says it in its own metadata: `{"metadata": {"pondra": {"upstream": ["sales.revenue"]}}}`.
 //!
 //! Each name is a table or a view (`orders`, `sales.orders`), or a view's measure (`sales.revenue`: the measure `revenue` of
 //! view `sales`). The longest start of a name that is a table or view of the lake is the object, and one more part is a
@@ -63,7 +65,7 @@ pub(crate) fn declared(path: &str, text: &str) -> Vec<String> {
     let found = if lower.ends_with(".md") || lower.ends_with(".markdown") {
         front_matter(text).map_or(vec![], |y| from_yaml(&y))
     } else if lower.ends_with(".ipynb") {
-        serde_json::from_str::<J>(text).ok().map_or(vec![], |j| j.pointer("/metadata/pondra/uses").map_or(vec![], from_json))
+        serde_json::from_str::<J>(text).ok().map_or(vec![], |j| j.pointer("/metadata/pondra/upstream").map_or(vec![], from_json))
     } else {
         vec![]
     };
@@ -88,9 +90,12 @@ fn front_matter(text: &str) -> Option<Y> {
     None // (never closed: not front matter)
 }
 
-/// `uses` of a front matter's mapping, else its `metadata`'s.
+/// The file's key: what it lists upstream of it.
+const KEY: &str = "upstream";
+
+/// `upstream` of a front matter's mapping, else its `metadata`'s.
 fn from_yaml(y: &Y) -> Vec<String> {
-    let uses = y.get("uses").or_else(|| y.get("metadata").and_then(|m| m.get("uses")));
+    let uses = y.get(KEY).or_else(|| y.get("metadata").and_then(|m| m.get(KEY)));
     match uses {
         Some(Y::String(s)) => s.split(',').map(str::to_string).collect(),
         Some(Y::Sequence(items)) => items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
@@ -98,7 +103,7 @@ fn from_yaml(y: &Y) -> Vec<String> {
     }
 }
 
-/// A notebook's `uses`: a list of names, or one text of them separated by commas.
+/// A notebook's `upstream`: a list of names, or one text of them separated by commas.
 fn from_json(j: &J) -> Vec<String> {
     match j {
         J::String(s) => s.split(',').map(str::to_string).collect(),
@@ -246,21 +251,22 @@ mod tests {
 
     #[test]
     fn a_markdown_file_says_what_it_uses_in_its_front_matter() {
-        let skill = "---\nname: revenue-report\ndescription: Explain revenue.\nuses: [sales.revenue, sales.orders]\n---\n# Revenue\n";
+        let skill = "---\nname: revenue-report\ndescription: Explain revenue.\nupstream: [sales.revenue, sales.orders]\n---\n# Revenue\n";
         assert_eq!(declared("files/skills/revenue/SKILL.md", skill), ["sales.revenue", "sales.orders"]);
-        let listed = "---\nuses: sales.revenue,  orders , sales.revenue\n---\n";
+        let listed = "---\nupstream: sales.revenue,  orders , sales.revenue\n---\n";
         assert_eq!(declared("files/prompts/weekly.md", listed), ["sales.revenue", "orders"]);
-        let spec = "---\nname: revenue-report\ndescription: Explain revenue.\nmetadata:\n  uses: \"sales.revenue, orders\"\n---\n";
+        let spec = "---\nname: revenue-report\ndescription: Explain revenue.\nmetadata:\n  upstream: \"sales.revenue, orders\"\n---\n";
         assert_eq!(declared("files/skills/revenue/SKILL.md", spec), ["sales.revenue", "orders"]);
-        let bom = "\u{feff}---\r\nuses: [orders]\r\n...\r\ntext";
+        let bom = "\u{feff}---\r\nupstream: [orders]\r\n...\r\ntext";
         assert_eq!(declared("files/p.markdown", bom), ["orders"]);
         // (none: no front matter, one never closed, one past the first line, YAML that won't parse, another kind of file)
         for (path, text) in [
-            ("files/a.md", "# Revenue\nuses: [orders]\n"),
-            ("files/a.md", "---\nuses: [orders]\n"),
-            ("files/a.md", "\n---\nuses: [orders]\n---\n"),
-            ("files/a.md", "---\nuses: [orders\n---\n"),
-            ("files/a.sql", "---\nuses: [orders]\n---\n"),
+            ("files/a.md", "# Revenue\nupstream: [orders]\n"),
+            ("files/a.md", "---\nupstream: [orders]\n"),
+            ("files/a.md", "\n---\nupstream: [orders]\n---\n"),
+            ("files/a.md", "---\nupstream: [orders\n---\n"),
+            ("files/a.sql", "---\nupstream: [orders]\n---\n"),
+            ("files/a.md", "---\nuses: [orders]\n---\n"), // (the key before it was `upstream`: nothing)
         ] {
             assert!(declared(path, text).is_empty(), "{path}: {text:?}");
         }
@@ -268,10 +274,11 @@ mod tests {
 
     #[test]
     fn a_notebook_says_what_it_uses_in_its_metadata() {
-        let nb = r#"{"cells": [], "metadata": {"pondra": {"uses": ["sales.revenue", "orders"]}, "kernelspec": {}}, "nbformat": 4}"#;
+        let nb = r#"{"cells": [], "metadata": {"pondra": {"upstream": ["sales.revenue", "orders"]}, "kernelspec": {}}, "nbformat": 4}"#;
         assert_eq!(declared("files/notebooks/weekly.ipynb", nb), ["sales.revenue", "orders"]);
-        assert_eq!(declared("files/n.IPYNB", r#"{"metadata": {"pondra": {"uses": "orders, sales.revenue"}}}"#), ["orders", "sales.revenue"]);
-        assert!(declared("files/n.ipynb", r#"{"metadata": {"uses": ["orders"]}}"#).is_empty()); // (Pondra's key is under its own name)
+        assert_eq!(declared("files/n.IPYNB", r#"{"metadata": {"pondra": {"upstream": "orders, sales.revenue"}}}"#), ["orders", "sales.revenue"]);
+        assert!(declared("files/n.ipynb", r#"{"metadata": {"upstream": ["orders"]}}"#).is_empty()); // (Pondra's key is under its own name)
+        assert!(declared("files/n.ipynb", r#"{"metadata": {"pondra": {"uses": ["orders"]}}}"#).is_empty(), "the old key reads nothing");
         assert!(declared("files/n.ipynb", "not json").is_empty());
     }
 

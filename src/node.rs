@@ -7207,7 +7207,7 @@ mod tests {
             run("CREATE TABLE orders (x BIGINT)").await.unwrap();
             run("CREATE TABLE other (x BIGINT)").await.unwrap();
             run("CREATE VIEW sales AS SELECT x, sum(x) AS MEASURE revenue FROM orders").await.unwrap();
-            let skill = |uses: &str| bytes::Bytes::from(format!("---\nname: revenue\ndescription: Explain revenue.\nmetadata:\n  uses: \"{uses}\"\n---\n# Revenue\n"));
+            let skill = |uses: &str| bytes::Bytes::from(format!("---\nname: revenue\ndescription: Explain revenue.\nmetadata:\n  upstream: \"{uses}\"\n---\n# Revenue\n"));
             let path = "files/skills/revenue/SKILL.md";
             let put = |body: bytes::Bytes, version: Option<String>| {
                 let (lake, node) = (lake.clone(), node.clone());
@@ -7215,7 +7215,7 @@ mod tests {
             };
             let said = put(skill("sales.revenue, Other, nothing_here"), None).await;
             let said: serde_json::Value = serde_json::from_slice(&said.body).unwrap();
-            assert_eq!(said["unknown_uses"], serde_json::json!(["nothing_here"]), "a name the lake has no object of, said back: {said}");
+            assert_eq!(said["unknown_upstream"], serde_json::json!(["nothing_here"]), "a name the lake has no object of, said back: {said}");
             let lineage = || {
                 let lake = lake.clone();
                 async move {
@@ -7226,11 +7226,11 @@ mod tests {
             };
             assert_eq!(Box::pin(lineage()).await, [format!("other table - {path} file file"), format!("sales view revenue {path} file file")]);
             let (code, said) = refused(run("DROP TABLE other").await.unwrap_err());
-            assert!(code == "2BP01" && said.contains(&format!("other is named in the uses of file {path}: take other out of the files' uses")), "{code} {said}");
+            assert!(code == "2BP01" && said.contains(&format!("other is listed in the upstream of file {path}: take other out of the files' upstream")), "{code} {said}");
             let (code, said) = refused(run("ALTER TABLE other RENAME TO another").await.unwrap_err());
-            assert!(code == "2BP01" && said.contains(&format!("other is named in the uses of file {path}, whose text a rename doesn't change")), "{code} {said}");
+            assert!(code == "2BP01" && said.contains(&format!("other is listed in the upstream of file {path}, whose text a rename doesn't change")), "{code} {said}");
             let (code, said) = refused(run("DROP VIEW sales").await.unwrap_err());
-            assert!(code == "2BP01" && said.contains(&format!("sales is named in the uses of file {path}")), "a measure's view, held back too: {code} {said}");
+            assert!(code == "2BP01" && said.contains(&format!("sales is listed in the upstream of file {path}")), "a measure's view, held back too: {code} {said}");
             // (CASCADE, taken apart by `statement::run` as a door runs it: it drops the views that read orders, never the file)
             let req = crate::routines::Request { sql: "DROP TABLE orders CASCADE".to_string(), ..Default::default() };
             let who = crate::routines::Who::signed(node.clone(), node.role, false);
@@ -7242,7 +7242,7 @@ mod tests {
                 Err(e) => e,
             };
             let (code, said) = refused(e);
-            assert!(code == "2BP01" && said.contains(&format!("sales is named in the uses of file {path}, which DROP … CASCADE never drops")), "{code} {said}");
+            assert!(code == "2BP01" && said.contains(&format!("sales is listed in the upstream of file {path}, which DROP … CASCADE never drops")), "{code} {said}");
             run("ALTER TABLE other ADD COLUMN y BIGINT").await.unwrap(); // (a file uses a table, not its columns)
             let version = lake.version(path).await.unwrap();
             put(skill("sales.revenue"), Some(version)).await;

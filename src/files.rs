@@ -203,7 +203,7 @@ pub async fn put(lake: &Lake, path: &str, if_match: Option<&str>, body: bytes::B
             let mut said = serde_json::json!({"path": path, "bytes": bytes, "version": version});
             // (what it says it uses, kept after the file: `file_uses.rs`. A name that is no table, view or measure is said back)
             match crate::file_uses::saved(lake, &path, &body, &version).await {
-                Ok(unknown) if !unknown.is_empty() => said["unknown_uses"] = serde_json::json!(unknown),
+                Ok(unknown) if !unknown.is_empty() => said["unknown_upstream"] = serde_json::json!(unknown),
                 Ok(_) => {}
                 Err(e) => eprintln!("{path}: saved, but what it says it uses not kept: {e:#}"),
             }
