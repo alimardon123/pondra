@@ -2084,7 +2084,12 @@ pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: b
     let mut puts = vec![];
     let mut aside = None;
     if kept || meta.kept_by().is_some() {
-        let at_ms = crate::log::now_ms();
+        let mut at_ms = crate::log::now_ms();
+        // (a name set aside twice in one millisecond, a replace and then a drop: the second takes the next, else its put
+        // would take the first's key, and that copy would be gone with nothing said)
+        while lake.cat.get_raw(&format!("dt/{name}/{at_ms:020}")).await?.is_some() {
+            at_ms += 1;
+        }
         let keep_ms = if kept { meta.retention_secs.map_or(KEEP_MS, |s| s * 1000) } else { 0 }; // (I9e: an own table purged)
         let deleted = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted(name))).await?;
         let key = format!("dt/{name}/{at_ms:020}");
