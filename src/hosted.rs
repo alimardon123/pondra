@@ -1,9 +1,9 @@
 //! What the hosts give the floors below (redesign step 5, piece 8g): the platform's implementations, which only a host may
 //! name. Every form is a host of this crate's (the program, the library, the page), so each registers them alike here.
-//! - The buckets a lake's store opens (`buckets::Buckets`): the clouds' clients, each request a turn of its bucket's
-//!   budget (`budget.rs`, C5), with a secret's settings when its reach names one (`ext::build`); a node's door
-//!   (`pondra://`, `served.rs`); a branch's base's share of its bucket's turns; DataFusion's reader of a lake in memory
-//!   (`bridge.rs`).
+//! - The buckets a lake's store opens (`buckets::Buckets`): a machine's folders (`folders.rs`: a lake's, and a lake in
+//!   memory's spill folder), the clouds' clients, each request a turn of its bucket's budget (`budget.rs`, C5), with a
+//!   secret's settings when its reach names one (`ext::build`); a node's door (`pondra://`, `served.rs`); a branch's base's
+//!   share of its bucket's turns; DataFusion's reader of a lake in memory (`bridge.rs`).
 //! - The dial a node calls the others with (`calls::Dials`): HTTP between nodes, or a page's (`dial.rs`), and a joined page's
 //!   dial to its node (`dial::joined`, with the page's own sign-in).
 //! - The process's allocator's counts and purge (`machine::Allocator`): jemalloc's on Linux with glibc (`jemalloc.rs`).
@@ -22,9 +22,11 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| {
         let b = r.section_mut::<crate::buckets::Buckets>();
         b.open = Some(bucket);
-        #[cfg(feature = "doors")] // (a page reads no lake through a node's door: it joins the node instead)
+        #[cfg(feature = "doors")] // (a page reads no lake through a node's door: it joins the node instead; and it has no folder)
         {
             b.served = Some(|at| Arc::new(crate::served_store::Served::new(at)) as Store);
+            b.folder = Some(crate::folders::folder);
+            b.spill = Some(crate::folders::spill);
         }
         b.share = Some(crate::budget::share);
         b.answered = Some(crate::budget::answered);

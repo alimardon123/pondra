@@ -52,7 +52,7 @@ pub mod table_record;
 #[cfg(feature = "lake")] pub mod connections;
 
 /// The catalog's own unit tests link no program: their extensions are base's settings and dial, the catalog's kinds,
-/// and DataFusion's reader of a lake in memory as the hosts register it (`hosted.rs`).
+/// and DataFusion's reader of a lake in memory and a machine's folders as the hosts register them (`hosted.rs`).
 #[cfg(all(test, feature = "lake"))]
 mod built_in {
     use pondra_base::registry::{BuiltIn, Built};
@@ -67,10 +67,16 @@ mod built_in {
         &BUILT
     }
 
-    /// DataFusion's reader of a lake in memory: the catalog's own bridge, as `hosted.rs` registers it.
+    /// DataFusion's reader of a lake in memory (the catalog's own bridge) and a machine's folders (the platform's), as `hosted.rs`
+    /// registers them.
     static READER: BuiltIn = BuiltIn {
         name: "catalog_tests",
         requires: &[],
-        register: |r| r.section_mut::<pondra_base::buckets::Buckets>().reader = Some(|s| std::sync::Arc::new(crate::bridge::Bridge(s)) as std::sync::Arc<dyn object_store_df::ObjectStore>),
+        register: |r| {
+            let b = r.section_mut::<pondra_base::buckets::Buckets>();
+            b.reader = Some(|s| std::sync::Arc::new(crate::bridge::Bridge(s)) as std::sync::Arc<dyn object_store_df::ObjectStore>);
+            b.folder = Some(pondra_platform::folders::folder); // (a machine's folders, as `hosted.rs` installs them)
+            b.spill = Some(pondra_platform::folders::spill);
+        },
     };
 }

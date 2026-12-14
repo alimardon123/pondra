@@ -181,6 +181,7 @@ use pondra_catalog::table_record;
 // Feature `server`, on by default; every module the node is made of is one of these.
 #[cfg(feature = "doors")] pub mod cli;
 #[cfg(feature = "doors")] use pondra_platform::os; // (the native machine: the program's and a library's process install it)
+#[cfg(feature = "doors")] pub use pondra_platform::folders; // (a machine's folders: `hosted.rs` installs them)
 #[cfg(feature = "lake")] mod adopt;
 #[cfg(feature = "lake")] mod agent;
 #[cfg(feature = "lake")] mod app;

@@ -4454,6 +4454,7 @@ dependencies = [
  "object_store 0.14.2",
  "parquet",
  "pondra-base",
+ "pondra-platform",
  "pondra-tokio-web",
  "reqwest",
  "serde",

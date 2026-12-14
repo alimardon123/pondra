@@ -29,7 +29,6 @@ kv -> wasm32  5
 lib -> unsafe  1
 lib -> wasm32  1
 machine -> wasm32  2
-memory_lake -> wasm32  10
 net -> wasm32  11
 node -> wasm32  1
 os -> unsafe  3
@@ -56,7 +55,6 @@ spawns -> wasm32  8
 sso -> crypto  6
 sso_flow -> crypto  2
 sso_flow -> tls  1
-store -> wasm32  7
 udf -> wasm32  4
 users -> crypto  16
 vend -> crypto  1
