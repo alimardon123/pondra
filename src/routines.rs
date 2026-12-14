@@ -287,8 +287,13 @@ fn options(p: &mut Parser, o: &mut Options) -> Result<()> {
 pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool) -> Result<Value> {
     let r = spelled(r)?;
     let name = crate::ddl::new_name(lake, name).await?;
-    if let Some(p) = own_procedure(crate::text::split(&name).1) {
-        ensure!(r.kind != Kind::Procedure, "{name}: {}", p.reserved);
+    let short = crate::text::split(&name).1;
+    match own_procedure(short) {
+        Some(p) => ensure!(r.kind != Kind::Procedure, "{name}: {}", p.reserved),
+        None if r.kind == Kind::Procedure && KEPT.iter().any(|names| names.contains(&own_name(short).as_str())) => {
+            return Err(crate::registry::left_out(&format!("CREATE PROCEDURE {name}: {short} is the name of Pondra's own procedure in the project part")));
+        }
+        None => {}
     }
     clash(lake, &name, &r).await?;
     if let Some(old) = lake.cat.get::<Routine>(&key(&name)).await? {
@@ -1907,7 +1912,7 @@ impl Pythons {
 /// One of Pondra's own procedures, which an extension adds, called by its name with or without `pondra.`, in any case
 /// (`CALL run(…)`, `CALL pondra.apply(…)`, `CALL git_commit(…)`): `apply::PROJECT` adds the project extension's.
 pub struct OwnProcedure {
-    /// Its names, lower-case, without `pondra.`.
+    /// Its names, lower-case, without `pondra.`: kept here too (`RUN_NAMES` and the rest), so a build without its part keeps them.
     pub names: &'static [&'static str],
     /// What a `CREATE PROCEDURE` under one of its names is told, after "<name>: ".
     pub reserved: &'static str,
@@ -1941,17 +1946,30 @@ impl OwnProcedures {
     pub fn add(&mut self, p: &'static OwnProcedure) { self.0.push(p) }
 }
 
+/// The names of the project extension's own procedures (`apply::PROJECT`): `workspace::RUN`'s, `apply::PROCEDURES`' and
+/// `git::PROCEDURES`' (`OwnProcedure::names`, from here). A user's procedure takes none of them in a build without it either
+/// (`create`), so a build with it finds none of them taken (12-13 audit L10).
+pub const RUN_NAMES: &[&str] = &["run"];
+pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture"];
+pub const GIT_NAMES: &[&str] = &["git_checkout", "git_status", "git_commit", "git_pull", "git_pull_request"];
+const KEPT: [&[&str]; 3] = [RUN_NAMES, PROJECT_NAMES, GIT_NAMES];
+
+/// `name` as an own procedure's names are kept: lower-case, without `pondra.`.
+fn own_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("pondra.").map(str::to_string).unwrap_or(lower)
+}
+
 /// The build's own procedure called `name` (`pondra.` before it or not, any case), if an extension adds one.
 fn own_procedure(name: &str) -> Option<&'static OwnProcedure> {
-    let lower = name.to_ascii_lowercase();
-    let short = lower.strip_prefix("pondra.").unwrap_or(&lower);
-    crate::registry::get().find::<OwnProcedures>()?.0.iter().copied().find(|p| p.names.contains(&short))
+    let short = own_name(name);
+    crate::registry::get().find::<OwnProcedures>()?.0.iter().copied().find(|p| p.names.contains(&short.as_str()))
 }
 
 /// Python, ready to run `what` (as its refusal names it: `the Python procedure p`), or why not: this build leaves Python
 /// out, or this node was started without `--python`.
 pub fn python_for(what: &str) -> Result<&'static Python> {
-    let p = Pythons::get().ok_or_else(|| crate::codes::coded("0A000", format!("{what} needs Python, which this build leaves out: the full build has it")))?;
+    let p = Pythons::get().ok_or_else(|| crate::registry::left_out(&format!("{what} needs Python")))?;
     (p.ready)(what)?;
     Ok(p)
 }
