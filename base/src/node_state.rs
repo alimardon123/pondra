@@ -293,8 +293,6 @@ pub struct Drain {
     pub hurried: AtomicBool,
     // (the doors besides HTTP's that close with it, Flight's, counted while each serves)
     pub others: Arc<AtomicUsize>,
-    // (the client statements the doors run, by when each began, counted until it ends: `asked`)
-    asked: Arc<Mutex<std::collections::BTreeMap<crate::clock::Instant, usize>>>,
     // (set by `drain::drain` before anything else: a restart waiting to follow a new leader doesn't run the binary again)
     stopping: AtomicBool,
     // (set by `cluster::Cluster::before_following`: this node waits to restart to follow a newer term)
@@ -305,7 +303,7 @@ pub struct Drain {
 
 impl Default for Drain {
     fn default() -> Drain {
-        Drain { draining: AtomicBool::new(false), in_flight: Default::default(), door: tokio::sync::watch::channel(Door::Unopened).0, started: Mutex::new(None), took: AtomicBool::new(false), hurried: AtomicBool::new(false), others: Default::default(), asked: Default::default(), stopping: AtomicBool::new(false), following: AtomicBool::new(false), parts: Idle::default() }
+        Drain { draining: AtomicBool::new(false), in_flight: Default::default(), door: tokio::sync::watch::channel(Door::Unopened).0, started: Mutex::new(None), took: AtomicBool::new(false), hurried: AtomicBool::new(false), others: Default::default(), stopping: AtomicBool::new(false), following: AtomicBool::new(false), parts: Idle::default() }
     }
 }
 
@@ -377,20 +375,6 @@ impl Drain {
         }
     }
 
-    /// A client's statement began here (`audit::statement`, `audit::Held`): counted until the guard drops. What
-    /// `cluster::Cluster::yields` reads: a busy follower lets an idle one claim the next term, so its statement isn't cut by
-    /// the claimer's restart.
-    pub fn asked(&self) -> Asked {
-        let at = crate::clock::Instant::now();
-        *self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(at).or_default() += 1;
-        Asked(self.asked.clone(), at)
-    }
-
-    /// How long the oldest client statement here has run (None: none runs).
-    pub fn oldest_asked(&self) -> Option<std::time::Duration> {
-        self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().next().map(|at| at.elapsed())
-    }
-
     /// The drain of a stop began (`drain::drain`, before anything else). A restart waiting to follow a new leader
     /// (`cluster::Cluster::before_following`) then doesn't run the binary again under the stop. (`draining` can't tell:
     /// that restart begins the drain too.)
@@ -436,21 +420,6 @@ impl Drain {
     /// The stream, ended once the door starts closing. A stream that never ends by itself (a commit feed, a watch, a live
     /// query's lines) would hold a graceful close for its whole bound; its client reconnects, as it does when a node goes.
     pub fn endless<S: Stream + Send + 'static>(&self, s: S) -> impl Stream<Item = S::Item> + Send { s.take_until(self.closing()) }
-}
-
-/// A client's statement counted in its node's `Drain::asked`, from its start until it drops.
-pub struct Asked(Arc<Mutex<std::collections::BTreeMap<crate::clock::Instant, usize>>>, crate::clock::Instant);
-
-impl Drop for Asked {
-    fn drop(&mut self) {
-        let mut asked = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(n) = asked.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                asked.remove(&self.1);
-            }
-        }
-    }
 }
 
 /// A request's place in its node's count of requests in flight (`Drain::busy`): None for one that came once the drain
@@ -629,25 +598,5 @@ mod tests {
         assert_eq!(plain.drain.parts(), 1, "a part that came before a drain counts");
         assert!(plain.drain.part().is_none(), "a part after a plain drain doesn't");
         drop(before);
-    }
-
-    /// A statement counted by `Drain::asked` is the oldest while it runs: two at one instant count twice, and none is told
-    /// once both end.
-    #[tokio::test(start_paused = true)]
-    async fn the_oldest_client_statement_is_told() {
-        let node = NodeState::unhosted();
-        let d = &node.drain;
-        assert_eq!(d.oldest_asked(), None);
-        let first = d.asked();
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        assert!(d.oldest_asked().is_some_and(|s| s >= std::time::Duration::from_secs(2)));
-        let (a, b) = (d.asked(), d.asked());
-        assert_eq!(d.asked.lock().unwrap().values().copied().collect::<Vec<_>>(), vec![1, 2], "one at each instant, the two at one");
-        drop(first);
-        assert!(d.oldest_asked().is_some_and(|s| s < std::time::Duration::from_secs(1)), "the oldest is now the two");
-        drop(a);
-        assert_eq!(d.asked.lock().unwrap().values().copied().collect::<Vec<_>>(), vec![1]);
-        drop(b);
-        assert_eq!(d.oldest_asked(), None);
     }
 }

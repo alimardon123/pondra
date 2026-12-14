@@ -118,7 +118,10 @@ pub(crate) const KIND: jobs::Kind = jobs::Kind {
 
 /// What the push keeps for its lake (`lake_state.rs`): when it last pushed, and when its counters began (the node's start,
 /// `NodeState::began_wall_us`, read once so that every push gives a counter the same start time: a collector takes a
-/// new one for a reset).
+/// new one for a reset). Per lake, never per process: a folder of lakes runs each database as a node of its own
+/// (`dbserver.rs`), each pushing as its own instance with a queue of its own, as each OpenTelemetry SDK has its own batch
+/// processor; so the process's entries (`Metric::process`) come once for each database, under its `pondra.lake` (12-14
+/// audit L11; one exporter for the whole process would be a process static, which per_node_check refuses).
 pub(crate) struct Pushed {
     last: Mutex<Option<crate::clock::Instant>>,
     began: OnceLock<u64>,
@@ -432,11 +435,14 @@ pub(crate) struct Begun {
     pub start_ns: u64,
 }
 
-/// A statement's span begins, if tracing is on and its trace is sampled: it joins the caller's trace (`context::traceparent`),
-/// else begins one. None when no traces endpoint is set (then nothing is done beyond one state lookup) or the sampler drops it.
-pub(crate) fn begin(lake: &Lake) -> Option<Begun> {
+/// A statement's span begins, if tracing is on and its trace is sampled: it joins the caller's trace, else begins one. The
+/// caller's traceparent is the door's own (`context::traceparent`, a header), else the one `sql` names in a sqlcommenter
+/// comment at its end (`Traceparent::commented`: the Postgres port's way to take one). None when no traces endpoint is set
+/// (then nothing is done beyond one state lookup) or the sampler drops it.
+pub(crate) fn begin(lake: &Lake, sql: &str) -> Option<Begun> {
     let pushed = lake.state::<Pushed>().ok()?;
-    begin_with(pushed.traces.as_ref()?, crate::context::traceparent()) // (the caller's traceparent looked for only when tracing is on)
+    let tracing = pushed.traces.as_ref()?; // (the caller's traceparent looked for only when tracing is on)
+    begin_with(tracing, crate::context::traceparent().or_else(|| Traceparent::commented(sql)))
 }
 
 /// A job run's span begins: a trace of its own, never a caller's (`begin`, for a run no statement asked for).

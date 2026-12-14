@@ -149,8 +149,8 @@ async fn a_leaders_death_drops_no_query_a_member_is_running() {
 }
 
 /// A leader's death cuts no long statement on a member that follows the new leader (`cluster::Cluster::before_following`).
-/// Member 1 runs a client's statement, held here as a request's two marks (`Drain::busy`, counted in flight, and
-/// `Drain::asked`, a client statement's start), from before the leader, member 0, is killed. Member 1 is busy, so it
+/// Member 1 runs a client's statement, held here as a request's two marks (`Drain::busy`, counted in flight, and its
+/// reading of the lake from its start, `readings.rs`), from before the leader, member 0, is killed. Member 1 is busy, so it
 /// yields `cluster::YIELD` and idle member 2 claims the next term; member 1 follows it, and waits: 30 s past the rejoin's
 /// 10 s it has not restarted, and the new leader has not listed it. Once the statement ends it restarts and rejoins. The
 /// new leader's materialized view counts each row once (member 1's job runner started nothing while it waited). With
@@ -180,7 +180,7 @@ async fn a_follower_keeps_its_statement_through_a_leaders_death(seed: u64, wait:
     c.sql(0, "INSERT INTO t SELECT i, i % 7 FROM generate_series(0, 3999) AS s(i)").await.unwrap();
     c.sql(0, "CREATE MATERIALIZED VIEW tg AS SELECT k % 10 AS g, count(*) AS n FROM t GROUP BY 1").await.unwrap();
     let before = c.node(1).expect("member 1 runs");
-    let held = (before.drain.busy(), before.drain.asked()); // (a client's statement, running on member 1)
+    let held = (before.drain.busy(), c.reading(1).expect("member 1 serves")); // (a client's statement, running on member 1)
     tokio::time::sleep(Duration::from_secs(2)).await; // (past `cluster::BUSY`)
     c.kill(0);
     let killed = crate::clock::Instant::now();
@@ -211,6 +211,45 @@ async fn a_follower_keeps_its_statement_through_a_leaders_death(seed: u64, wait:
     let want = c.sql(2, "SELECT k % 10 AS g, count(*) AS n FROM t GROUP BY 1 ORDER BY 1").await.unwrap();
     let got = || async { c.sql(2, "SELECT g, n FROM tg ORDER BY g").await.ok() };
     c.until("the view counts each group once", Duration::from_secs(60), || async { got().await.as_ref() == Some(&want) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+}
+
+/// A new leader deletes no file let go of before its members can have said what they read (`readings::unheard`, 12-12 audit
+/// L4): the leader, member 0, is killed, and the member that leads next (its term came after a node's: `cluster::Cluster::
+/// after_a_node`) truncates `t`, whose files nothing reads. Its retention rounds within `UNHEARD` of its start (a lease, a round
+/// of reports, the slack) keep them, though the lake keeps no file past its grace (0 here); past it, they go.
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_deletes_no_file_before_its_members_can_have_said_what_they_read() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.set_start(|s| (s.tier_secs, s.retain_secs) = (1.0, 0));
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears all three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t SELECT i FROM generate_series(0, 999) AS s(i)").await.unwrap();
+        c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+        let files = || async { c.bucket().paths("lake/data/t").await.into_iter().filter(|p| p.ends_with(".parquet")).collect::<Vec<_>>() };
+        let before = files().await;
+        assert!(!before.is_empty(), "seed {seed}: t has files");
+        c.kill(0);
+        let cluster = &c;
+        let leads = move |m: usize| async move { cluster.role(m).await.as_deref() == Some("leader") };
+        c.until("a member leads the next term", Duration::from_secs(60), || async { leads(1).await || leads(2).await }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let l = if leads(1).await { 1 } else { 2 };
+        c.until("the new leader truncates t", Duration::from_secs(10), || async { c.sql(l, "TRUNCATE t").await.is_ok() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        tokio::time::sleep(Duration::from_secs(10)).await; // (past the 10 s between two retention rounds, `App::retain`)
+        c.ask(l, "POST", "/tier", vec![]).await.unwrap();
+        let kept = files().await;
+        assert!(before.iter().all(|p| kept.contains(p)), "seed {seed}: a file t let go of went before its members could have said what they read: {before:?} {kept:?}");
+        c.until("past it, they go", Duration::from_secs(60), || async {
+            let _ = c.ask(l, "POST", "/tier", vec![]).await;
+            let now = files().await;
+            !before.iter().any(|p| now.contains(p))
+        })
+        .await
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
 }
 
 /// A leader's death cuts no spread part on a member that follows the new leader (`Drain::part`, `cluster::Cluster::before_following`).

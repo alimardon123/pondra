@@ -1587,7 +1587,7 @@ pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value>
 /// `ALTER TABLE t SET USING format` (I12a; `layout::clauses` writes it `SET (table_format = 'format')`, which is taken as said too): the
 /// format that keeps `t`'s versions from now on. Pondra's on a Pondra table changes nothing; a format not made here is refused as CREATE …
 /// USING refuses it (`kept::using_refused`); Pondra's on an own table (its take-in) isn't taken yet. Another: the leader gives it out
-/// (`ddl::give_out`, through `ddl_now`: under the lake's lock, which refuses the rest by name), never in a transaction (its DDL runs at
+/// (`ddl::give_out`, through `ddl_now`: its purge and its commit under the lake's lock, which refuses the rest by name), never in a transaction (its DDL runs at
 /// once, and its ROLLBACK wouldn't take this back).
 async fn set_using(app: &crate::app::App, table: &str, options: &[(String, String)]) -> Result<Value> {
     let [(_, said)] = options else {
@@ -3274,15 +3274,68 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
+        // (an ALTER of a table the Iceberg REST door can define: one change of it at a time. Boxed, and asked of ALTERs alone:
+        // every other statement's future stays as it was)
+        let altered = altered(&stmt);
+        let defining = match altered.is_empty() {
+            true => None,
+            false => Some(Box::pin(defining(app, altered)).await?),
+        };
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
         // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
         // rolls back, notes nothing. A CREATE TABLE … AS's once its table is there: Q3)
         let fed = crate::column_lineage::write_of(&stmt).or_else(|| crate::column_lineage::made_by(&stmt));
-        let out = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?;
+        // (each arm's future made in place: one held in a local beside its await would keep a second ~270 KB slot in every
+        // write's future. An ALTER's boxed, under the lock it holds, whose own statements take it not again)
+        let out = match &defining {
+            Some(held) => held.covering(Box::pin(crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)))).await?,
+            None => crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?,
+        };
         if let Some(w) = fed.and_then(|w| crate::txn::fed_at_commit(w, &by.scope)) {
             Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
         }
         Ok(out)
+    })
+}
+
+/// The tables an ALTER changes the definition of (its columns, options, key or name), as written: none for any other statement.
+fn altered(stmt: &Stmt) -> Vec<&str> {
+    match stmt {
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.as_str()],
+        Stmt::Ddl(ds) => ds.iter().flat_map(|d| match d {
+            crate::ddl::Ddl::AlterColumn { table, .. } => vec![table.as_str()],
+            crate::ddl::Ddl::RenameTable { name, .. } => vec![name.as_str()],
+            crate::ddl::Ddl::Swap { name, with } => vec![name.as_str(), with.as_str()],
+            _ => vec![],
+        }).collect(),
+        _ => vec![],
+    }
+}
+
+/// Can an engine change `meta`'s definition through the Iceberg REST door: a table published to Iceberg, or one Iceberg keeps?
+/// Such a change and a statement's change of it hold the table's definition lock (`defining`, `iceberg::defining`). Read in
+/// this node's catalog: a follower that hasn't yet seen a moment-old `SET (publish = 'iceberg')` takes no lock for that change.
+pub(crate) fn door_defines(meta: &TableMeta) -> bool { meta.publish.iter().any(|f| f == "iceberg") || meta.kept_by() == Some("iceberg") }
+
+/// The definition locks of `tables` (as written) that the Iceberg REST door can define too (`door_defines`), so a
+/// change of them here and an engine's change through the door run one after the other, each checked against the table as
+/// the other left it (`locks::definition`, 12-13 audit L8). Taken where the change starts, before the lake's lock, as the
+/// door takes them; in a transaction they are its own, till its end. Waited for within the session's `lock_timeout` (10 s
+/// when it has none): past it, 55P03 naming them. A name that resolves to no table takes none: the change says why.
+pub(crate) async fn defining(app: &crate::app::App, tables: Vec<&str>) -> Result<crate::locks::Definition> {
+    let (mut keys, mut named) = (vec![], vec![]);
+    for t in tables {
+        let Ok((other, name)) = crate::ddl::resolve(&app.lake, t).await else { continue };
+        let lake = other.unwrap_or_else(|| app.lake.clone());
+        if lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some_and(|m| door_defines(&m)) {
+            keys.push(crate::locks::definition_key(&lake, &name));
+            named.push(name);
+        }
+    }
+    let wait = crate::locks::lock_wait().unwrap_or(std::time::Duration::from_secs(10));
+    crate::locks::definition(app, keys, wait).await.map_err(|e| match crate::codes::of(&e) {
+        "55P03" => crate::codes::coded("55P03", format!("{}: another change of its definition held it for {wait:?} (an engine's commit through the Iceberg REST door, or another ALTER of it): run this one again", named.join(", "))),
+        _ => e,
     })
 }
 
@@ -4413,8 +4466,16 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
 
 /// A statement's DDL carried out once per job: a resend with the job the mark `once_mark` names finds it, and answers as a
 /// duplicate. The mark is the commit right after the DDL's last, under the same lock, before the answer leaves: a failed
-/// `apply` writes none. HTTP, the inbox and `lead` all take this lock, so two copies in flight run one after the other.
+/// `apply` writes none. HTTP, the inbox and `lead` all take this lock, so two copies in flight run one after the other. A give-out
+/// takes it itself, for its purge and its commit (`ddl::give_out`), and a resend of one finds the table given. The DDL and
+/// its mark are two commits, back to back under the lock (12-13 audit L1, kept so): a leader that dies between them runs a
+/// resend again, which then answers what that DDL answers twice (CREATE: 42P07; DROP: no table, unless one of its name was
+/// made in between, which it drops), as before #1674. A mark riding the DDL's own commit would have to ride its last, which
+/// only `apply` knows; one on its first would answer a resend of a DDL half done "duplicate", which is worse.
 pub(crate) async fn apply_once(lake: &Lake, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
+    if let crate::ddl::Ddl::GiveOut { name, format } = &d {
+        return crate::ddl::give_out(lake, lock, name, format).await; // (it takes the lock for its purge and its commit: `ddl::give_out`)
+    }
     let _guard = lock.lock().await;
     let mark = once_mark(job, &d);
     if let Some(p) = &mark {

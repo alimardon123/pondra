@@ -503,9 +503,9 @@ pub async fn release(store: &Store, n: u64, claims: &Claims) {
 /// ours alone, so no other user can take a lock away (and make a live leader look gone): `scratch::own_dir`.
 /// Its base is the temp folder, never the spill folder: every process on the machine must find the
 /// same one (invariant 370). None: the claims go on without locks, and the mark decides.
-/// A page (wasm32) has no temp folder (`temp_dir` panics there), so there are none.
+/// A platform with no disk (a page: `Scratch::disk`) has no temp folder (`temp_dir` panics there), so there are none.
 pub fn lock_dir() -> Option<PathBuf> {
-    if cfg!(target_arch = "wasm32") {
+    if !crate::scratch::process().disk() {
         return None;
     }
     crate::scratch::own_dir(&std::env::temp_dir(), "pondra-terms").ok()

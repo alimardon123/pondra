@@ -196,6 +196,12 @@ pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> R
             return Err(crate::codes::coded("0A000", format!("POST /tables/{name} makes no table on another engine's metadata: CREATE TABLE {name} USING iceberg FROM '…' does, as the Iceberg REST catalog's register")));
         }
     }
+    // (a client's: it may add columns to a table the Iceberg REST door can define, so it takes the table's definition lock
+    // first, as an ALTER does, `write::defining`; the cluster's own call is a statement's, which took it where it ran)
+    let _defining = match cluster {
+        true => None,
+        false => Some(crate::write::defining(app, vec![name]).await?),
+    };
     let _guard = app.lock.lock().await;
     let body = match cluster {
         true => body.to_string(),

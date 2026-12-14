@@ -1450,7 +1450,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    a session's making and DataFusion's planning need more there than Linux's main thread lets on.
    Tokio's workers get 8 MB too (`thread_stack_size`): at its 2 MB, the dist build's
    "procedures calling procedures stop 16 deep" (`harness.py procedures`) overflowed one and
-   killed the node (CI, PR #2); 4 MB passed.
+   killed the node (CI, PR #2); 4 MB passed. A debug build's get 64 MB (`spawns::runtime`): its async
+   frames don't overlap, and the write path's took the 8 MB (three node tests overflowed, 12-11).
 196. **Spark SQL is turned into Pondra's where SQL comes in, and nowhere else** (`sparksql::inline`,
    from `routines::expand` and `routines::bind`): `spark_sql('…')` in a FROM becomes a subquery in
    Pondra's SQL (Spark's grammar read by `SparkSqlDialect`; `"text"`, `DIV`, `<=>`, `!`, `RLIKE`,

@@ -38,7 +38,6 @@ use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock, Mutex};
-use crate::text::text;
 use crate::expander::{columns_of, names, Kind, Routine};
 use crate::expander::{arguments, is_query, params, parse_expr, parse_query, query_text, scalar_body, values_apart, Options, Param, VALUES_SUB};
 
@@ -287,8 +286,13 @@ fn options(p: &mut Parser, o: &mut Options) -> Result<()> {
 pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool) -> Result<Value> {
     let r = spelled(r)?;
     let name = crate::ddl::new_name(lake, name).await?;
-    if let Some(p) = own_procedure(crate::text::split(&name).1) {
-        ensure!(r.kind != Kind::Procedure, "{name}: {}", p.reserved);
+    let short = crate::text::split(&name).1;
+    match own_procedure(short) {
+        Some(p) => ensure!(r.kind != Kind::Procedure, "{name}: {}", p.reserved),
+        None if r.kind == Kind::Procedure && KEPT.iter().any(|names| names.contains(&own_name(short).as_str())) => {
+            return Err(crate::registry::left_out(&format!("CREATE PROCEDURE {name}: {short} is the name of Pondra's own procedure in the project part")));
+        }
+        None => {}
     }
     clash(lake, &name, &r).await?;
     if let Some(old) = lake.cat.get::<Routine>(&key(&name)).await? {
@@ -511,16 +515,7 @@ pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, vi
 /// `prepare`'s text, and where a place in its plan stands in `sql` (E1, `codes::Places`): nothing bound, the path and
 /// the front as they leave it (`path::door_placed`, `front::Expanded::sent`), and no `current_*` written in.
 pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, Places)> {
-    let sql = input;
-    let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
-    let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
-    let sql = match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
-        false => sql.to_string(),
-        true => match bind_as(sql, &values, numbered) {
-            Err(_) if !crate::vars::uses(sql) => sql.to_string(), // (text sqlparser can't read, using no variable: as it is)
-            out => out?,
-        },
-    };
+    let sql = bind_given(input, params)?;
     let bound = Places::of(&sql, input);
     let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
@@ -695,6 +690,21 @@ pub fn bind(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind
 /// `bind`, but Postgres's `$1`, `$2` left for whoever binds them (the Postgres port's protocol).
 pub fn bind_named(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind_as(sql, params, false) }
 
+/// `sql` with `params`, and the variables there are, bound into its text by its tree (`bind_as`), as a script's statement is
+/// bound before it runs: `$1` only when numbered values are given (else a PREPARE's own). Text whose bind fails and that uses
+/// no `$name` (unreadable, or a numbered value missing): as it is, for its run to say.
+pub(crate) fn bind_given(sql: &str, params: &HashMap<String, Value>) -> Result<String> {
+    let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
+    let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
+    Ok(match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
+        false => sql.to_string(),
+        true => match bind_as(sql, &values, numbered) {
+            Err(_) if !crate::vars::uses(sql) => sql.to_string(), // (text sqlparser can't read, using no variable: as it is)
+            out => out?,
+        },
+    })
+}
+
 fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result<String> {
     let getvariable = crate::vars::calls_getvariable(sql);
     if !sql.contains('$') && !getvariable || makes_code(sql) {
@@ -754,7 +764,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     if !missing.is_empty() {
         return Err(unbound(&missing, None));
     }
-    Ok(text(&stmts))
+    Ok(crate::text::text_kept(stmts))
 }
 
 /// A select's columns that use a parameter or a variable, and have no name, named as written
@@ -1913,7 +1923,7 @@ impl Pythons {
 /// One of Pondra's own procedures, which an extension adds, called by its name with or without `pondra.`, in any case
 /// (`CALL run(…)`, `CALL pondra.apply(…)`, `CALL git_commit(…)`): `apply::PROJECT` adds the project extension's.
 pub struct OwnProcedure {
-    /// Its names, lower-case, without `pondra.`.
+    /// Its names, lower-case, without `pondra.`: kept here too (`RUN_NAMES` and the rest), so a build without its part keeps them.
     pub names: &'static [&'static str],
     /// What a `CREATE PROCEDURE` under one of its names is told, after "<name>: ".
     pub reserved: &'static str,
@@ -1947,17 +1957,30 @@ impl OwnProcedures {
     pub fn add(&mut self, p: &'static OwnProcedure) { self.0.push(p) }
 }
 
+/// The names of the project extension's own procedures (`apply::PROJECT`): `workspace::RUN`'s, `apply::PROCEDURES`' and
+/// `git::PROCEDURES`' (`OwnProcedure::names`, from here). A user's procedure takes none of them in a build without it either
+/// (`create`), so a build with it finds none of them taken (12-13 audit L10).
+pub const RUN_NAMES: &[&str] = &["run"];
+pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture"];
+pub const GIT_NAMES: &[&str] = &["git_checkout", "git_status", "git_commit", "git_pull", "git_pull_request"];
+const KEPT: [&[&str]; 3] = [RUN_NAMES, PROJECT_NAMES, GIT_NAMES];
+
+/// `name` as an own procedure's names are kept: lower-case, without `pondra.`.
+fn own_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("pondra.").map(str::to_string).unwrap_or(lower)
+}
+
 /// The build's own procedure called `name` (`pondra.` before it or not, any case), if an extension adds one.
 fn own_procedure(name: &str) -> Option<&'static OwnProcedure> {
-    let lower = name.to_ascii_lowercase();
-    let short = lower.strip_prefix("pondra.").unwrap_or(&lower);
-    crate::registry::get().find::<OwnProcedures>()?.0.iter().copied().find(|p| p.names.contains(&short))
+    let short = own_name(name);
+    crate::registry::get().find::<OwnProcedures>()?.0.iter().copied().find(|p| p.names.contains(&short.as_str()))
 }
 
 /// Python, ready to run `what` (as its refusal names it: `the Python procedure p`), or why not: this build leaves Python
 /// out, or this node was started without `--python`.
 pub fn python_for(what: &str) -> Result<&'static Python> {
-    let p = Pythons::get().ok_or_else(|| crate::codes::coded("0A000", format!("{what} needs Python, which this build leaves out: the full build has it")))?;
+    let p = Pythons::get().ok_or_else(|| crate::registry::left_out(&format!("{what} needs Python")))?;
     (p.ready)(what)?;
     Ok(p)
 }
@@ -2063,6 +2086,18 @@ mod tests {
     use super::*;
     use crate::expander::named_apart;
     use crate::text::args;
+
+    /// Every own procedure an extension adds keeps its names in one of `KEPT`'s lists, so a build without its part refuses a
+    /// user's procedure under them too (`create`): one added later with a list of its own would leave a lean build free to
+    /// take its names, and a swap to the full build would find them taken (12-13 audit L10).
+    #[test]
+    fn every_own_procedures_names_are_kept_for_a_build_without_its_part() {
+        let own = &crate::registry::get().find::<OwnProcedures>().expect("the project part's own procedures").0;
+        assert!(!own.is_empty());
+        for p in own {
+            assert!(KEPT.contains(&p.names), "{:?}: keep its names in routines' KEPT", p.names);
+        }
+    }
 
     /// A parameter bound typed is the constant its literal plans to (`typed`), the value the same parameter bound into the
     /// text is planned to, for each kind of JSON value: a number as DataFusion reads one (an integer, else a decimal as

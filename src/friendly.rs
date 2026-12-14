@@ -26,6 +26,7 @@
 //! the answers in the same order (`Asks`).
 use crate::expander::grouped; // (a call written as an expression: in parentheses inside an operator)
 use crate::refusals::{Named, RefusedName};
+use crate::text::ident;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::*;
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
@@ -485,20 +486,7 @@ fn power_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> 
     power_next(p)?;
     p.next_token();
     p.next_token();
-    Some(p.parse_subexpr(POWER).map(|right| Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(POWER_MARK)]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(left.clone())), FunctionArg::Unnamed(FunctionArgExpr::Expr(right))],
-            clauses: vec![],
-        }),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: vec![],
-    })))
+    Some(p.parse_subexpr(POWER).map(|right| crate::text::function(POWER_MARK, vec![left.clone(), right])))
 }
 
 /// The name `power_read` gives a power until `powers` settles it: a sign before one is its base's (`-2 ** 2` is 4, as in
@@ -557,13 +545,15 @@ fn in_list_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
     in_list_next(p)?;
     let not = p.parse_keyword(Keyword::NOT);
     p.next_token(); // (the IN that `in_list_next` saw)
-    Some(p.parse_subexpr(IN_LIST).map(|list| {
-        let found = templated("array_has($_1, $_2)", &[list, left.clone()]);
-        match not {
-            true => Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(Expr::Nested(Box::new(found))) },
-            false => found,
-        }
-    }))
+    Some(p.parse_subexpr(IN_LIST).map(|list| negated(not, templated("array_has($_1, $_2)", &[list, left.clone()]))))
+}
+
+/// `found`, under NOT when `not` (`Expr::Nested`, as NOT's own is read): `[NOT] IN [list]`'s and `[NOT] GLOB`'s.
+fn negated(not: bool, found: Expr) -> Expr {
+    match not {
+        true => Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(Expr::Nested(Box::new(found))) },
+        false => found,
+    }
 }
 
 /// DuckDB's `GLOB`, which binds as LIKE does: `Precedence::Like`, 19 (`prec_value` in dialect/mod.rs).
@@ -585,11 +575,7 @@ fn glob_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
         let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(glob), .. }) = &pattern else {
             return Err(ParserError::ParserError("GLOB takes its pattern as a literal here: write regexp_like(x, '^…$')".into()));
         };
-        let found = templated("regexp_like($_1, $_2)", &[left.clone(), Expr::value(Value::SingleQuotedString(glob_regex(glob)))]);
-        Ok(match not {
-            true => Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(Expr::Nested(Box::new(found))) },
-            false => found,
-        })
+        Ok(negated(not, templated("regexp_like($_1, $_2)", &[left.clone(), Expr::value(Value::SingleQuotedString(glob_regex(glob)))])))
     }))
 }
 
@@ -1413,21 +1399,8 @@ fn excluding(mut f: Function, mode: &str) -> Result<Function, ParserError> {
         FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Expr::value(Value::Number("1".into(), false)),
         _ => return Err(ParserError::ParserError(format!("EXCLUDE {}: {}'s first argument is named; write it as the first one, unnamed", mode.to_uppercase(), f.name))),
     };
-    let mark = Function {
-        name: ObjectName::from(vec![Ident::new("pondra_excluding")]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(x)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(Value::SingleQuotedString(mode.into()))))],
-            clauses: vec![],
-        }),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: vec![],
-    };
-    *first = FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(mark)));
+    let mark = crate::text::function("pondra_excluding", vec![x, Expr::value(Value::SingleQuotedString(mode.into()))]);
+    *first = FunctionArg::Unnamed(FunctionArgExpr::Expr(mark));
     Ok(f)
 }
 
@@ -1905,14 +1878,13 @@ fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(Control
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
 /// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
 fn distinct_aliases(s: &mut Select) {
-    let named = |id: &Ident| if id.quote_style.is_some() { id.value.clone() } else { id.value.to_lowercase() };
     let names: Vec<Option<(String, bool)>> = s
         .projection
         .iter()
         .map(|i| match i {
-            SelectItem::ExprWithAlias { alias, .. } => Some((named(alias), true)),
-            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some((named(id), false)),
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (named(id), false)),
+            SelectItem::ExprWithAlias { alias, .. } => Some((ident(alias), true)),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some((ident(id), false)),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (ident(id), false)),
             _ => None,
         })
         .collect();
@@ -1963,11 +1935,10 @@ fn names_twice(stmt: &Statement) -> Result<()> {
 /// A SELECT item's output name, as `distinct_aliases` reads it: its AS, or a bare column's name (the last part); a quoted
 /// name as written, any other in lower case. None for any other item (`*`, an expression, which the planner names).
 fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
-    let named = |id: &Ident| if id.quote_style.is_some() { id.value.clone() } else { id.value.to_lowercase() };
     match i {
-        SelectItem::ExprWithAlias { alias, expr } => Some((named(alias), expr)),
-        SelectItem::UnnamedExpr(e @ Expr::Identifier(id)) => Some((named(id), e)),
-        SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (named(id), e)),
+        SelectItem::ExprWithAlias { alias, expr } => Some((ident(alias), expr)),
+        SelectItem::UnnamedExpr(e @ Expr::Identifier(id)) => Some((ident(id), e)),
+        SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (ident(id), e)),
         _ => None,
     }
 }
@@ -2016,12 +1987,11 @@ pub(crate) fn planned_twice<'a>(names: impl IntoIterator<Item = &'a str>) -> Res
 /// The output names a query gives twice, seeing through `*` and `s.*` over a subquery or a CTE that gives a name twice.
 /// `ctes` are the CTEs in scope, with the names each gives twice; the query's own are added to them.
 fn twice_seen(q: &Query, ctes: &[(String, Vec<String>)]) -> Vec<String> {
-    let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
     let mut ctes = ctes.to_vec();
     for c in q.with.iter().flat_map(|w| &w.cte_tables) {
         // (a CTE with a column list is renamed, so it gives nothing; it still hides an outer CTE of the same name)
         let names = if c.alias.columns.is_empty() { twice_seen(&c.query, &ctes) } else { Vec::new() };
-        ctes.push((lower(&c.alias.name), names));
+        ctes.push((ident(&c.alias.name), names));
     }
     let Some(s) = naming_select(q) else { return vec![] };
     let mut out = twice_items(s);
@@ -2040,7 +2010,7 @@ fn twice_seen(q: &Query, ctes: &[(String, Vec<String>)]) -> Vec<String> {
         let picked: Vec<&Vec<String>> = match item {
             SelectItem::Wildcard(_) => rels.iter().map(|(_, names)| names).collect(),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
-                let Some(qualifier) = n.0.last().and_then(|p| p.as_ident()).map(lower) else { continue };
+                let Some(qualifier) = n.0.last().and_then(|p| p.as_ident()).map(ident) else { continue };
                 rels.iter().filter(|(by, _)| by.as_ref() == Some(&qualifier)).map(|(_, names)| names).collect()
             }
             _ => continue,
@@ -2057,15 +2027,14 @@ fn twice_seen(q: &Query, ctes: &[(String, Vec<String>)]) -> Vec<String> {
 /// The names a FROM relation gives twice, with the name its references qualify it by (a subquery's alias, or a CTE's alias or
 /// its own name), pushed to `out`; a nested join's relations are their own. Only a subquery or a CTE gives any.
 fn relations_twice(r: &TableFactor, ctes: &[(String, Vec<String>)], out: &mut Vec<(Option<String>, Vec<String>)>) {
-    let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
     let (by, names) = match r {
         TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
-            (alias.as_ref().map(|a| lower(&a.name)), twice_seen(subquery, ctes))
+            (alias.as_ref().map(|a| ident(&a.name)), twice_seen(subquery, ctes))
         }
         TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
-            let Some(called) = name.0[0].as_ident().map(lower) else { return };
+            let Some(called) = name.0[0].as_ident().map(ident) else { return };
             let Some(names) = ctes.iter().rev().find(|(c, _)| *c == called).map(|(_, n)| n.clone()) else { return };
-            (Some(alias.as_ref().map_or(called, |a| lower(&a.name))), names)
+            (Some(alias.as_ref().map_or(called, |a| ident(&a.name))), names)
         }
         TableFactor::NestedJoin { table_with_joins, .. } => {
             for inner in std::iter::once(&table_with_joins.relation).chain(table_with_joins.joins.iter().map(|j| &j.relation)) {
@@ -2089,15 +2058,14 @@ impl Twice {
     /// The names each item of a SELECT's FROM gives twice, by the name a reference qualifies them with: a subquery's
     /// alias, or a CTE's alias or its own name.
     fn froms(&self, s: &Select) -> Vec<(Option<String>, Vec<String>)> {
-        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
         let mut out = Vec::new();
         for r in s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
             let (alias, names) = match r {
-                TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => (alias.as_ref().map(|a| lower(&a.name)), twice(subquery)),
+                TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => (alias.as_ref().map(|a| ident(&a.name)), twice(subquery)),
                 TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
-                    let Some(called) = name.0[0].as_ident().map(lower) else { continue };
+                    let Some(called) = name.0[0].as_ident().map(ident) else { continue };
                     let Some(names) = self.ctes.iter().rev().flatten().find(|(c, _)| *c == called).map(|(_, n)| n.clone()) else { continue };
-                    (Some(alias.as_ref().map_or(called, |a| lower(&a.name))), names)
+                    (Some(alias.as_ref().map_or(called, |a| ident(&a.name))), names)
                 }
                 _ => continue,
             };
@@ -2113,15 +2081,14 @@ impl Visitor for Twice {
     type Break = anyhow::Error;
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<anyhow::Error> {
-        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
-        let ctes = q.with.iter().flat_map(|w| &w.cte_tables).filter(|c| c.alias.columns.is_empty()).map(|c| (lower(&c.alias.name), twice(&c.query)));
+        let ctes = q.with.iter().flat_map(|w| &w.cte_tables).filter(|c| c.alias.columns.is_empty()).map(|c| (ident(&c.alias.name), twice(&c.query)));
         self.ctes.push(ctes.filter(|(_, n)| !n.is_empty()).collect());
         // (ORDER BY a name two items have that are not one expression)
         if let (Some(s), Some(OrderBy { kind: OrderByKind::Expressions(by), .. })) = (naming_select(q), &q.order_by) {
             let items: Vec<(String, &Expr)> = s.projection.iter().filter_map(item_name).collect();
             for o in by {
                 let Expr::Identifier(id) = &o.expr else { continue };
-                let name = if id.quote_style.is_some() { id.value.clone() } else { id.value.to_lowercase() };
+                let name = ident(id);
                 let mut given = items.iter().filter(|(n, _)| *n == name).map(|(_, e)| *e);
                 if let Some(first) = given.next() {
                     if given.any(|e| e != first) {
@@ -2143,14 +2110,13 @@ impl Visitor for Twice {
         if froms.is_empty() {
             return ControlFlow::Continue(());
         }
-        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
         let ambiguous = |name: &str| crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous"));
         // (a USING that names it)
         for j in s.from.iter().flat_map(|t| &t.joins) {
             let (JoinOperator::Join(JoinConstraint::Using(names)) | JoinOperator::Inner(JoinConstraint::Using(names)) | JoinOperator::Left(JoinConstraint::Using(names))
             | JoinOperator::LeftOuter(JoinConstraint::Using(names)) | JoinOperator::Right(JoinConstraint::Using(names)) | JoinOperator::RightOuter(JoinConstraint::Using(names))
             | JoinOperator::FullOuter(JoinConstraint::Using(names))) = &j.join_operator else { continue };
-            for n in names.iter().filter_map(|n| n.0.last()?.as_ident().map(lower)) {
+            for n in names.iter().filter_map(|n| n.0.last()?.as_ident().map(ident)) {
                 if froms.iter().any(|(_, twice)| twice.contains(&n)) {
                     return ControlFlow::Break(ambiguous(&n).into());
                 }
@@ -2220,11 +2186,10 @@ impl Visitor for Reads<'_> {
         if self.depth > 0 {
             return ControlFlow::Continue(());
         }
-        let lower = |i: &Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
         let (by, name) = match e {
             Expr::Identifier(id) if self.params.contains(&id.value.to_lowercase()) => return ControlFlow::Continue(()),
-            Expr::Identifier(id) => (None, lower(id)),
-            Expr::CompoundIdentifier(ids) if ids.len() == 2 => (Some(lower(&ids[0])), lower(&ids[1])),
+            Expr::Identifier(id) => (None, ident(id)),
+            Expr::CompoundIdentifier(ids) if ids.len() == 2 => (Some(ident(&ids[0])), ident(&ids[1])),
             _ => return ControlFlow::Continue(()),
         };
         if self.froms.iter().any(|(alias, twice)| twice.contains(&name) && (by.is_none() || by == *alias)) {
@@ -2983,18 +2948,11 @@ fn array_agg_limit(f: &mut Function) -> Option<String> {
     Some(format!("array_slice({}, 1, {})", crate::text::print(&*f), Printed(&n)))
 }
 
-/// A string literal's text.
 /// A list of text literals, `['a', 'b']` or the `make_array('a', 'b')` it is written as: the texts, or None.
 fn literal_texts(e: &Expr) -> Option<Vec<String>> {
     let items: Vec<&Expr> = match e {
         Expr::Array(a) => a.elem.iter().collect(),
-        Expr::Function(f) if function_name(f) == "make_array" => match &f.args {
-            FunctionArguments::List(l) => l.args.iter().map(|x| match x {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
-                _ => None,
-            }).collect::<Option<Vec<_>>>()?,
-            _ => return None,
-        },
+        Expr::Function(f) if function_name(f) == "make_array" => Some(args(f)).filter(|a| matches!(&f.args, FunctionArguments::List(l) if l.args.len() == a.len()))?, // (each argument a plain one)
         _ => return None,
     };
     items.into_iter().map(|i| string_of(i).map(str::to_string)).collect()
@@ -3518,22 +3476,7 @@ fn arrays(s: &mut Statement) {
 }
 
 /// `make_array(elem, …)`: the call an array literal stands for (`make_array()` when it is empty).
-fn make_array(elem: Vec<Expr>) -> Expr {
-    Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new("make_array")]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: elem.into_iter().map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e))).collect(),
-            clauses: vec![],
-        }),
-        filter: None,
-        null_treatment: None,
-        over: None,
-        within_group: vec![],
-    })
-}
+fn make_array(elem: Vec<Expr>) -> Expr { crate::text::function("make_array", elem) }
 
 /// A JSON path (`$.a.b[0]`, `$."a b"`, or a pointer `/a/0`) as json_get's keys.
 pub(crate) fn json_path(path: &str) -> Result<Vec<String>> {
@@ -4720,13 +4663,13 @@ pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<dataf
 fn fields_of_params(e: &mut Expr) {
     let Expr::Lambda(l) = e else { return };
     let names: Vec<String> = match &l.params {
-        OneOrManyWithParens::One(p) => vec![crate::text::ident(&p.name)],
-        OneOrManyWithParens::Many(ps) => ps.iter().map(|p| crate::text::ident(&p.name)).collect(),
+        OneOrManyWithParens::One(p) => vec![ident(&p.name)],
+        OneOrManyWithParens::Many(ps) => ps.iter().map(|p| ident(&p.name)).collect(),
     };
     let _ = crate::walk::visit_expressions_mut(&mut *l.body, |e| {
         if let Expr::CompoundIdentifier(ids) = e {
-            if ids.len() > 1 && names.contains(&crate::text::ident(&ids[0])) {
-                let field = |id: &Ident| AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(crate::text::ident(id))) });
+            if ids.len() > 1 && names.contains(&ident(&ids[0])) {
+                let field = |id: &Ident| AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(ident(id))) });
                 *e = Expr::CompoundFieldAccess { root: Box::new(Expr::Identifier(ids[0].clone())), access_chain: ids[1..].iter().map(field).collect() };
             }
         }
@@ -4748,12 +4691,12 @@ fn indexed(f: &Function) -> Option<Expr> {
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(list)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Lambda(lambda)))] = l.args.as_slice() else { return None };
     let OneOrManyWithParens::Many(params) = &lambda.params else { return None };
     let [x, i] = params.as_slice() else { return None };
-    let (x, i) = (crate::text::ident(&x.name), crate::text::ident(&i.name));
+    let (x, i) = (ident(&x.name), ident(&i.name));
     let mut body = (*lambda.body).clone();
     let named_again = crate::walk::visit_expressions(&body, |e| match e {
         Expr::Lambda(inner) => match &inner.params {
-            OneOrManyWithParens::One(p) => [p].into_iter().any(|p| [&x, &i].contains(&&crate::text::ident(&p.name))),
-            OneOrManyWithParens::Many(ps) => ps.iter().any(|p| [&x, &i].contains(&&crate::text::ident(&p.name))),
+            OneOrManyWithParens::One(p) => [p].into_iter().any(|p| [&x, &i].contains(&&ident(&p.name))),
+            OneOrManyWithParens::Many(ps) => ps.iter().any(|p| [&x, &i].contains(&&ident(&p.name))),
         }
         .then_some(ControlFlow::Break(()))
         .unwrap_or(ControlFlow::Continue(())),
@@ -4769,9 +4712,9 @@ fn indexed(f: &Function) -> Option<Expr> {
     };
     let _ = crate::walk::visit_expressions_mut(&mut body, |e| {
         let read = match e {
-            Expr::Identifier(id) if crate::text::ident(id) == x => Some(field("1")),
-            Expr::Identifier(id) if crate::text::ident(id) == i => Some(field("2")),
-            Expr::CompoundIdentifier(ids) if ids.len() > 1 && crate::text::ident(&ids[0]) == x => Some(Expr::CompoundFieldAccess {
+            Expr::Identifier(id) if ident(id) == x => Some(field("1")),
+            Expr::Identifier(id) if ident(id) == i => Some(field("2")),
+            Expr::CompoundIdentifier(ids) if ids.len() > 1 && ident(&ids[0]) == x => Some(Expr::CompoundFieldAccess {
                 root: Box::new(field("1")),
                 access_chain: ids[1..].iter().map(|id| AccessExpr::Dot(Expr::Identifier(id.clone()))).collect(),
             }),

@@ -85,10 +85,11 @@ pub fn listing<F: std::future::Future>(f: F) -> impl std::future::Future<Output 
 
 pub(crate) fn owner() -> bool { OWNER.try_with(|o| *o).unwrap_or(false) }
 
-/// May this caller read a URL no secret covers? The program that started the node, with the node's own credentials; and on a
-/// page, anyone, since what its browser's fetch may read is any script's of the page: the browser is its fence (a page has
-/// no paths of a machine: its relative names are its lake's files, `for_caller`). `check`, `check_urls` and `check_files` ask it.
-fn reads_any_url() -> bool { owner() || cfg!(target_arch = "wasm32") }
+/// May this caller read a URL no secret covers? The program that started the node, with the node's own credentials; and where
+/// the platform's own rules fence what a read reaches (a page's, `Net::reads_fenced`), anyone, since what its browser's fetch
+/// may read is any script's of the page: the browser is its fence (a page has no paths of a machine: its relative names are its
+/// lake's files, `for_caller`). `check`, `check_urls` and `check_files` ask it.
+fn reads_any_url() -> bool { owner() || crate::net::process().reads_fenced() }
 
 /// Is a place on this machine's own disk (no scheme, or `file://`), rather than a bucket or a server's (`s3://`, `https://`,
 /// `kafka://`)? A client may name only the places its secrets reach: a folder here is the node's owner's (`owner`). A scheme
@@ -111,7 +112,7 @@ pub(crate) fn owners_only(place: &str, words: String) -> Result<()> {
 /// Only a page's tab reads its own blob (`blob_with`, wasm32), so nothing off the page may read one, and no secret covers one.
 /// On a page there is nothing to refuse.
 fn off_page(u: &str) -> Result<()> {
-    ensure!(!(cfg!(not(target_arch = "wasm32")) && is_blob(u)), crate::codes::coded("0A000", format!("{u}: a blob: URL is a browser tab's own file: only that tab's page reads it")));
+    ensure!(!(BLOB.get().is_none() && is_blob(u)), crate::codes::coded("0A000", format!("{u}: a blob: URL is a browser tab's own file: only that tab's page reads it")));
     Ok(())
 }
 
@@ -733,17 +734,13 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
 /// A blob URL's store, registered under `blob://` bare, which every blob's stand-in (`ext_names::stand_in`) is read through.
 /// Nothing is listed, covered or unsealed for it, and the store is not wrapped in `CachedStore` (which keeps ranges up to
 /// 512 MB, a second copy of a file the tab holds already): `bridge::Bridge` offers it to DataFusion, uncached. Off the page
-/// it is refused (`off_page`).
-#[cfg(target_arch = "wasm32")]
+/// it is refused by name (`off_page`): no page gave a store there (`blob_with`).
 async fn register_blob(lake: &Lake, url: &str) -> Result<()> {
+    off_page(url)?;
     let store = BLOB.get().with_context(|| format!("{url}: no blob store is set for this page"))?;
     lake.rt.register_object_store(&url::Url::parse("blob://")?, Arc::new(crate::bridge::Bridge(store.clone())));
     Ok(())
 }
-
-/// Off the page a blob URL is refused by name (`off_page`), before any store is looked for.
-#[cfg(not(target_arch = "wasm32"))]
-async fn register_blob(_: &Lake, url: &str) -> Result<()> { off_page(url) }
 
 /// The store `url` is read through (made as `register` makes it), and its path there.
 pub async fn store(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Result<(Arc<dyn object_store_df::ObjectStore>, object_store_df::path::Path)> {
@@ -854,12 +851,10 @@ pub(crate) enum For {
 }
 
 /// A page's store of its blob URLs, the tab's own files (web/'s `fetch.rs`, `Blob`): one store for every blob, since a blob's
-/// stand-in names its URL (`ext_names::blob_of`). Set once per module.
-#[cfg(target_arch = "wasm32")]
+/// stand-in names its URL (`ext_names::blob_of`). Set once per module; off the page none is, and a blob URL is refused.
 static BLOB: std::sync::OnceLock<Arc<dyn object_store::ObjectStore>> = std::sync::OnceLock::new();
 
 /// Gives a page the store its blob URLs are read through (`register_blob`). Set once per module; a later call changes nothing.
-#[cfg(target_arch = "wasm32")]
 pub fn blob_with(store: Arc<dyn object_store::ObjectStore>) {
     let _ = BLOB.set(store);
 }
@@ -1081,8 +1076,10 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
     }
     // An AWS catalog (Glue, S3 Tables) is signed with a TYPE s3 secret's keys, and its endpoint is AWS's
     // for its region unless one is given (which also checks the type).
-    if let Some(c) = Catalogs::get() {
-        (c.aws_attach)(lake, &mut options, url, scope).await?;
+    match (Catalogs::get(), options.get("endpoint_type").cloned()) {
+        (Some(c), _) => (c.aws_attach)(lake, &mut options, url, scope).await?,
+        (None, Some(t)) => return Err(crate::registry::left_out(&format!("ATTACH … (ENDPOINT_TYPE {t}) needs Iceberg's catalogs"))),
+        (None, None) => {} // (a REST catalog's ATTACH is the same without it: its reads say what they need)
     }
     ensure!(!lake.attached.read().unwrap().iter().any(|(n, _)| n == name) && name != crate::ddl::lake_name(lake), "{name} is a lake's name here: attach under another name");
     // A REST catalog is reached with the secret whose scope covers it (never one named anywhere else).
