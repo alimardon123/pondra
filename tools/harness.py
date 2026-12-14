@@ -14686,9 +14686,10 @@ def max_rows():
         as_(boss, "DELETE FROM u")
         conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW})
         try:
-            st = conn.cursor().adbc_statement
-            st.set_sql_query("INSERT INTO u SELECT id FROM t RETURNING id")
-            fl_returned["update count"] = st.execute_update()
+            cur = conn.cursor()  # (held: a cursor let go closes its statement)
+            cur.adbc_statement.set_sql_query("INSERT INTO u SELECT id FROM t RETURNING id")
+            fl_returned["update count"] = cur.adbc_statement.execute_update()
+            cur.close()
         finally:
             conn.close()
     except Exception as e:
