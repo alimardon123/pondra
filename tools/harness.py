@@ -14684,7 +14684,7 @@ def max_rows():
     fl_returned = {}  # (the 12-13 audit M6's Flight half: an update's count is the rows written, `statement::run_count`)
     try:
         as_(boss, "DELETE FROM u")
-        conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW})
+        conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW}, autocommit=True)  # (else ADBC opens a transaction, rolled back at close)
         try:
             cur = conn.cursor()  # (held: a cursor let go closes its statement)
             cur.adbc_statement.set_sql_query("INSERT INTO u SELECT id FROM t RETURNING id")
