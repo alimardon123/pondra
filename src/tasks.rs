@@ -317,12 +317,12 @@ mod tests {
     fn a_task_renamed_moves_its_source_target_and_sql_and_keeps_the_rest() {
         let t = Task {
             source: "ev".into(), target: "ev_out".into(), sql: "SELECT * FROM ev".into(), key: vec!["id".into()], shards: 2,
-            shard_by: Some("id".into()), columns: Some(vec!["id".into(), "n".into()]),
+            shard_by: Some("id".into()), columns: Some(vec!["id".into(), "n".into()]), made: Some(7),
         };
         let names = |n: &str| match n { "ev" => "ev2".to_string(), "ev_out" => "ev_out2".to_string(), other => other.to_string() };
         let r = t.tables_renamed(&|s| Some(s.replace("FROM ev", "FROM ev2")), &names).expect("renamed");
         assert_eq!((r.source.as_str(), r.target.as_str(), r.sql.as_str()), ("ev2", "ev_out2", "SELECT * FROM ev2"));
-        assert!(r.key == t.key && r.shards == 2 && r.shard_by == t.shard_by && r.columns == t.columns);
+        assert!(r.key == t.key && r.shards == 2 && r.shard_by == t.shard_by && r.columns == t.columns && r.made == Some(7), "the commit it was made after too");
         assert!(t.tables_renamed(&|_| None, &names).is_none(), "a sql that can't be edited refuses the task");
         assert_eq!(t.source, "ev", "the task it came from is not changed");
     }
