@@ -124,14 +124,15 @@ pub async fn whole(answer: Option<crate::answer::Answer>) -> Result<crate::answe
 
 /// A write a door answers with how many rows it wrote (Flight SQL's update, and a write sent as its query: DB-API's
 /// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the count it said; for a write with RETURNING, which says
-/// none, the rows it returned. A CALL says none either, and its rows are its own: 0.
+/// none, the rows it wrote (`Status::rows`: `MAX_ROWS` may have sent fewer, 12-13 audit M6, as Postgres's tag counts
+/// them, `pg::counted`), else the rows it returned. A CALL says none either, and its rows are its own: 0.
 #[cfg(feature = "doors")]
 pub async fn run_count(app: &App, req: Request, how: How<'_>, who: Who) -> Result<i64> {
     let returning = crate::returning::of(&req.sql).is_some();
     let done = whole(run(app, req, how, who, Takes::Rows).await?).await?;
     Ok(match done.status.said {
         Some(v) => v["rows"].as_i64().unwrap_or(0),
-        None if returning => done.rows.iter().map(|b| b.num_rows() as i64).sum(),
+        None if returning => done.status.rows.map_or_else(|| done.rows.iter().map(|b| b.num_rows() as i64).sum(), |n| n as i64),
         None => 0,
     })
 }
