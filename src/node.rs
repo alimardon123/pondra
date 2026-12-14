@@ -13458,7 +13458,7 @@ mod tests {
     }
 
     /// Concurrent INSERTs into an own Iceberg table each land in their own snapshot on one chain, and a job sent twice lands once
-    /// (I9d: the leader moves the pointer on top of each other's, `write_outside::written`).
+    /// (I9d: the leader moves the pointer on top of each other's, `write_iceberg::written`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_inserts_into_an_own_iceberg_table_all_land_and_a_job_lands_once() {
         crate::auth::as_node(async {
@@ -13540,7 +13540,7 @@ mod tests {
     }
 
     /// A TRUNCATE of an own Iceberg table that read the snapshot before another write's commit answers the rows of the snapshot it
-    /// replaced, the one its commit was made on (12-13 audit L13, `write_outside::written`).
+    /// replaced, the one its commit was made on (12-13 audit L13, `write_iceberg::written`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_truncate_of_an_own_iceberg_table_answers_the_rows_of_the_snapshot_it_replaced() {
         crate::auth::as_node(async {

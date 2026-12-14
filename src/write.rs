@@ -3353,18 +3353,18 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         }
     }
     // An own table's INSERT or TRUNCATE (I9d): its next snapshot, written from here, its pointer moved by the leader
-    // (`table_formats::Writer::own`). What it doesn't take yet is refused in `TableMeta::kept_elsewhere`'s words.
+    // (`write_outside::own`). What it doesn't take yet is refused in `TableMeta::kept_elsewhere`'s words.
     if let Some(o) = own_target(app, &stmt).await? {
         if let Some(what) = own_refused(app, &o.table, o.query.is_some(), by) {
             return Err(TableMeta::kept_elsewhere(&o.table, &o.format, what));
         }
-        return (crate::table_formats::writer()?.own)(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope, None).await;
+        return crate::write_outside::own(app, &o.table, o.names, o.query.as_deref(), &job, &by.scope, None).await;
     }
     let stmt = match stmt {
         Stmt::InsertInto(t, names, query) => match crate::ext::outside_target(&app.lake, &t).await? {
-            // (another engine's table: its writer places the list in the schema it writes by, `table_formats::Writer`; a guest's,
+            // (another engine's table: its writer places the list in the schema it writes by, `write_outside::columns`; a guest's,
             // sent through the inbox, is placed here: the columns the list leaves out are NULL, as its format keeps no DEFAULT)
-            Some(target) if inbox => Stmt::Insert(t.clone(), crate::rules::rows::rows_for(&t, &(crate::table_formats::writer()?.columns)(&app.lake, &target, &by.scope).await?, &names, &query, &|_| None, &by.scope)?),
+            Some(target) if inbox => Stmt::Insert(t.clone(), crate::rules::rows::rows_for(&t, &crate::write_outside::columns(&app.lake, &target, &by.scope).await?, &names, &query, &|_| None, &by.scope)?),
             Some(_) => Stmt::InsertInto(t, names, query),
             None => Stmt::Insert(t.clone(), whole_rows(&app.lake, &t, &names, &query, &by.scope).await?),
         },
@@ -3410,7 +3410,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             Stmt::InsertInto(_, names, query) => (Some(names.clone()), query),
             _ => return Err(crate::table_formats::may(&stmt.table(), &crate::ext_names::spec(&target).map(|s| s.format).unwrap_or_default(), asks(&stmt)).err().unwrap_or_else(|| anyhow::anyhow!("{}: another engine's table", stmt.table()))),
         };
-        return (crate::table_formats::writer()?.insert)(lake, &target, &stmt.table(), names, query, &job, &by.scope).await;
+        return crate::write_outside::insert(lake, &target, &stmt.table(), names, query, &job, &by.scope).await;
     }
     // (an UPDATE's, DELETE's or MERGE's target reaches here named as its files already: it read
     // "no table" with a quoted path)
