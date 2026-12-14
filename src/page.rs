@@ -5,7 +5,6 @@
 //! anything (`node_part`, B5, H6), and the node's part runs in the request's session.
 //! `web/` wraps it for a browser.
 
-#[cfg(target_arch = "wasm32")]
 pub use crate::ext::blob_with; // (a page gives its store of its blob URLs: its own files; of a web origin, its `Net`'s: `net::Net::web`)
 use crate::request_body;
 use anyhow::Context;

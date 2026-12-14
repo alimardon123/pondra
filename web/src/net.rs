@@ -20,6 +20,10 @@ impl pondra::net::Net for Browser {
     fn web(&self, _: pondra::net::Policy, origin: &str) -> Option<Arc<dyn object_store::ObjectStore>> {
         Some(Arc::new(crate::fetch::Fetch::new(origin)))
     }
+
+    fn reads_fenced(&self) -> bool {
+        true // (what the browser's fetch reads is what any script of the page may: the browser is the fence)
+    }
 }
 
 /// Installs the page's `Net` as the process's (`net::install`): the first install stays, so a later one changes nothing.

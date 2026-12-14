@@ -82,6 +82,9 @@ const SASL_AUTHENTICATE: i16 = 36;
 // Kafka error codes
 const OFFSET_OUT_OF_RANGE: i16 = 1;
 const UNKNOWN_TOPIC: i16 = 3;
+/// A table another format keeps its versions of (`TableMeta::kept_by`): its rows go through no log, so it is no topic
+/// and has no offsets. Not retried, where a client waits for an unknown topic as if it were being made (12-13 audit L12).
+const INVALID_TOPIC: i16 = 17;
 const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 const UNSUPPORTED_VERSION: i16 = 35;
 const OUT_OF_ORDER_SEQUENCE: i16 = 45;
@@ -358,15 +361,20 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
     // (every topic the client `knows`, by any privilege on its table: not `ddl::listed_for`'s, which lists what it may
     // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table. Topics
     // named are looked up, all are listed by their keys: every entry was parsed for each request, 25 ms for one topic at
-    // 10,000 tables.)
+    // 10,000 tables. So the listing names a table another format keeps too, which only its entry tells; asked by name, it
+    // is INVALID_TOPIC, as a fetch of it is.)
     let shown = |t: &str| !crate::sys::hidden(t) && who.scope.knows(t);
-    let topics: Vec<(String, bool)> = match asked {
-        None => app.lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).filter(|t| shown(t)).map(|t| (t, true)).collect(),
+    let topics: Vec<(String, i16)> = match asked {
+        None => app.lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).filter(|t| shown(t)).map(|t| (t, 0)).collect(),
         Some(names) => {
             let mut topics = Vec::with_capacity(names.len());
             for n in names {
-                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some_and(|m| m.kept_by().is_none()); // (as produce and fetch find it; another format's table is no topic)
-                topics.push((n, there));
+                let code = match app.lake.cat.meta(&table_key(&n)).await? {
+                    Some(m) if shown(&n) && m.kept_by().is_some() => INVALID_TOPIC, // (as a fetch finds it)
+                    Some(_) if shown(&n) => 0,
+                    _ => UNKNOWN_TOPIC,
+                };
+                topics.push((n, code));
             }
             topics
         }
@@ -388,12 +396,12 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
     }
     w.put_i32(me.id); // controller
     w.put_i32(topics.len() as i32);
-    for (name, exists) in topics {
-        w.put_i16(if exists { 0 } else { UNKNOWN_TOPIC });
+    for (name, code) in topics {
+        w.put_i16(code);
         put_str(&mut w, &name);
         w.put_i8(0); // internal
-        w.put_i32(exists as i32); // one partition, led by this node
-        if exists {
+        w.put_i32((code == 0) as i32); // one partition, led by this node
+        if code == 0 {
             w.put_i16(0);
             w.put_i32(0);
             w.put_i32(me.id);
@@ -1183,7 +1191,11 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
                 t => crate::log::ord(after_time(app, t).await?.max(begins), 0),
             };
             w.put_i32(index);
-            w.put_i16(if exists && index == 0 { 0 } else { UNKNOWN_TOPIC });
+            w.put_i16(match &meta {
+                _ if !exists || index != 0 => UNKNOWN_TOPIC,
+                Some(m) if m.kept_by().is_some() => INVALID_TOPIC, // (no offsets: `metadata`)
+                _ => 0,
+            });
             w.put_i64(-1); // timestamp
             w.put_i64(offset as i64);
             if ver >= 4 {
@@ -1308,7 +1320,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal,
         let (visible, first) = (app.lake.visible(), oldest(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
         for (name, parts) in &req.topics {
-            let meta = app.lake.cat.meta(&table_key(name)).await?.filter(|m| m.kept_by().is_none()); // (another format keeps its versions: no topic)
+            let meta = app.lake.cat.meta(&table_key(name)).await?;
             let mut out = vec![];
             for &(index, offset, limit) in parts {
                 // An offset before the oldest segment still kept reads from that one: its rows went
@@ -1317,6 +1329,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal,
                 let (offset, end) = (offset.max(crate::log::ord(first, 0)), crate::log::ord(visible + 1, 0));
                 let (error, records) = match &meta {
                     Some(_) if !who.scope.knows(&crate::auth::catalog_name(name)) => (UNKNOWN_TOPIC, vec![]), // (as one that isn't there: `metadata`)
+                    Some(m) if m.kept_by().is_some() => (INVALID_TOPIC, vec![]),
                     Some(_) if crate::rights::may(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).is_err() => (TOPIC_AUTHORIZATION_FAILED, vec![]),
                     Some(_) if index == 0 && offset <= end && moved_now => (0, vec![]),
                     Some(meta) if index == 0 && offset <= end => (0, step(app, name, meta, offset, visible, limit.min(budget), &mut held).await?),
@@ -1964,6 +1977,7 @@ async fn offset_commit(app: &App, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
             r.nstr()?; // metadata
             let code = match (&meta, error) {
                 (_, e) if e != 0 => e,
+                (Some(meta), _) if meta.kept_by().is_some() => INVALID_TOPIC, // (no topic: `metadata`)
                 (Some(meta), _) if index == 0 && offset >= 0 => {
                     let src = Src { producer: offsets_key(&group, &name), seq: offset as u64 + 1, prev: None, door: false, for_table: None };
                     match app.log()?.append(name.clone(), src, RecordBatch::new_empty(schema(&meta.logical_columns())?)).await {

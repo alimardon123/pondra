@@ -291,8 +291,14 @@ pub async fn expand<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<Stri
     Ok(expand_front(host, sql, views).await?.text)
 }
 
-/// The front:
-pub async fn expand_front<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<String, String>) -> Result<Expanded> {
+/// The front. (Boxed where it is made, step 16: one copy of its body for each host, not one in each codegen unit that awaits
+/// it.)
+pub fn expand_front<'a, H: Host + 'static>(host: &'a H, sql: &'a str, views: &'a HashMap<String, String>) -> BoxFuture<'a, Result<Expanded>> {
+    Box::pin(expand_front_body(host, sql, views))
+}
+
+/// The front, as `expand_front`'s box polls it:
+async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashMap<String, String>) -> Result<Expanded> {
     // (the registry's passes, each where its trigger is in the text, `passes.rs`: first the refusals, by name and with what
     // to write (1.1's statements, `kept.rs`; another database's, `dialect_stmts.rs`; MATCH_RECOGNIZE's SUBSET, `pattern.rs`))
     let (passes, input) = (crate::passes::get(), sql);

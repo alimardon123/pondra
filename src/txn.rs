@@ -2622,6 +2622,7 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
         crate::write::raised(&app.lake, crate::format::OWN_TXNS, "an own table's INSERT in a transaction", "run the first such transaction through the leader").await?;
     }
     let base = entry.ext.as_ref().and_then(|s| s.urls.first()).cloned().with_context(|| format!("{name}: no metadata pointer"))?;
+    let since = Instant::now(); // (before its files are written: `STAGED_FOR` counts from the first one)
     let out = crate::write_outside::own(app, name, names, Some(query.as_str()), &crate::log::auto_job(), &by.scope, Some(base.as_str())).await?;
     let to = out["staged"].as_str().with_context(|| format!("{name}: its INSERT staged no metadata"))?.to_string();
     let rows = out["rows"].as_u64().unwrap_or(0);
@@ -2646,7 +2647,7 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
             p.pointer.to = to;
             p.meta = meta;
         }
-        None if !staged => t.kept.own.push(Pointed { pointer: crate::adopt::Pointer { table: name.to_string(), job: made_by(id), from: base, to, columns: vec![], rows: None }, meta, since: Instant::now() }),
+        None if !staged => t.kept.own.push(Pointed { pointer: crate::adopt::Pointer { table: name.to_string(), job: made_by(id), from: base, to, columns: vec![], rows: None }, meta, since }),
         _ => return Err(raced()),
     }
     t.used = Instant::now();

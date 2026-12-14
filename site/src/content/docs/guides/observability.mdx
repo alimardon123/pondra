@@ -306,7 +306,11 @@ attributes of `OTEL_RESOURCE_ATTRIBUTES`, whose values are percent-decoded as th
 over that list's, except `service.name`: it is `OTEL_SERVICE_NAME` when that is set, else the list's, else `pondra`.
 The node looks at the clock every 10 seconds and pushes once the export interval has passed since its last push, so
 with the default a collector gets a push a minute. A node that serves several lakes pushes for each lake, told apart by
-`pondra.lake`, as `GET /metrics` answers for each: the node-wide entries come once in each lake's push. The push goes out with the
+`pondra.lake`, as `GET /metrics` answers for each: the node-wide entries come once in each lake's push. A
+[folder of lakes](/pondra/guides/server/) runs each database it has started as a node of its own in one process, and each
+pushes as its own instance, so the process's own entries (`pondra_resident_bytes`, `pondra_queries_running`,
+`pondra_queries_waiting`, `pondra_bucket_turns`, `pondra_bucket_turns_most`, `pondra_ai_requests_total`) come once for
+each of them: read those by their largest value across `pondra.lake`, not their sum. The push goes out with the
 system's certificates and proxy settings, and never with the node's tokens.
 
 A collector that refuses a push, or can't be reached, does not stop the node. The failure counts in
@@ -363,8 +367,9 @@ statement's text is not.
 
 A request can name its trace. Its statement's span then belongs to the caller's trace and is a child of the caller's span.
 The caller sends a W3C `traceparent` in the `traceparent` header at HTTP, in `_meta.traceparent` of an MCP `tools/call`, and
-as the `traceparent` gRPC metadata of an Arrow Flight call. A statement without one starts its own trace, as does every
-statement of the Postgres port, which takes no `traceparent` yet.
+as the `traceparent` gRPC metadata of an Arrow Flight call. A statement can also name it in a comment at its end, as
+sqlcommenter writes it: `SELECT … /*traceparent='00-…-01'*/`. That is how the Postgres port takes one. A request's own
+traceparent wins over the comment. A statement with neither starts its own trace.
 
 `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` decide which traces are kept. A parent-based sampler follows the caller's
 sampling flag where there is a caller. A trace that is not kept makes no span at all.
@@ -372,7 +377,8 @@ sampling flag where there is a caller. A trace that is not kept makes no span at
 The finished spans wait in a queue of `OTEL_BSP_MAX_QUEUE_SIZE` (2048 by default), and each push, every 10 seconds, sends
 what is queued, at most `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` spans (512) a POST. Once that many wait, the push runs at once, so a burst of statements
 is sent as it comes. A statement never waits for the queue. A span that finds the queue full is dropped, and so is a batch whose
-send failed; both are counted in `pondra_spans_dropped_total`.
+send failed; both are counted in `pondra_spans_dropped_total`. Each lake has its queue, so a folder of lakes holds up to that
+many spans for each database it has started.
 
 ## The state of a node: GET /stats
 
