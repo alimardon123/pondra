@@ -310,6 +310,7 @@ async fn marks(lake: &Lake) -> Result<Marks> {
         }
     }
     // (the last key fact written: the newest `at` of the fact rows, as the sweep reached it, L2)
+    // (the newest `at` is the wall clock's: two leaders with skewed clocks may pick an older fact as the last reached; harmless, the rotation only starts elsewhere)
     for b in crate::engine::sql(&ctx, "SELECT table_name, fact FROM __kept WHERE fact IS NOT NULL AND at IS NOT NULL ORDER BY at DESC LIMIT 1").await?.collect().await? {
         let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8); // (text is read as views)
         let (names, facts) = (text(0)?, text(1)?);
