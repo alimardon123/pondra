@@ -127,7 +127,13 @@ fn reached(o: &Object, here: &str) -> Vec<Vec<String>> {
 
 /// `o`'s rows: its own, its parts' and the tables it reads; asked for one `part`, that part's rows first, then its
 /// object's own and the tables it reads.
-async fn object_rows(lake: &Lake, o: &Object, part: Option<&String>, all: &[Object], scope: &crate::rights::Scope) -> Result<Vec<Row>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn object_rows<'a>(lake: &'a Lake, o: &'a Object, part: Option<&'a String>, all: &'a [Object], scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Vec<Row>>> {
+    Box::pin(object_rows_body(lake, o, part, all, scope))
+}
+
+/// `object_rows`'s body, as its box polls it.
+async fn object_rows_body(lake: &Lake, o: &Object, part: Option<&String>, all: &[Object], scope: &crate::rights::Scope) -> Result<Vec<Row>> {
     let lakes: HashMap<String, Arc<Lake>> = crate::objects::lakes(lake, scope).await.into_iter().collect();
     let Some(l) = lakes.get(&o.lake) else { bail!("pondra.describe: the lake {} is not attached here", o.lake) };
     let pieces = crate::find::parts(lake, std::slice::from_ref(o), scope).await?;

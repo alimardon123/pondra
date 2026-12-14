@@ -1076,8 +1076,10 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
     }
     // An AWS catalog (Glue, S3 Tables) is signed with a TYPE s3 secret's keys, and its endpoint is AWS's
     // for its region unless one is given (which also checks the type).
-    if let Some(c) = Catalogs::get() {
-        (c.aws_attach)(lake, &mut options, url, scope).await?;
+    match (Catalogs::get(), options.get("endpoint_type").cloned()) {
+        (Some(c), _) => (c.aws_attach)(lake, &mut options, url, scope).await?,
+        (None, Some(t)) => return Err(crate::registry::left_out(&format!("ATTACH … (ENDPOINT_TYPE {t}) needs Iceberg's catalogs"))),
+        (None, None) => {} // (a REST catalog's ATTACH is the same without it: its reads say what they need)
     }
     ensure!(!lake.attached.read().unwrap().iter().any(|(n, _)| n == name) && name != crate::ddl::lake_name(lake), "{name} is a lake's name here: attach under another name");
     // A REST catalog is reached with the secret whose scope covers it (never one named anywhere else).

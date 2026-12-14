@@ -337,6 +337,13 @@ impl Cluster {
 
     /// Member `m`'s node as it runs now, if it is up.
     pub fn node(&self, m: usize) -> Option<Arc<crate::node_state::NodeState>> { lock(&self.members[m].node).upgrade() }
+
+    /// A reading of member `m`'s lake, as a statement running there holds it from its start (`readings.rs`): its node is
+    /// busy once it has run a second (`cluster::Cluster::yields`). None while the member doesn't serve.
+    pub fn reading(&self, m: usize) -> Option<crate::readings::Reading> {
+        let pg = lock(&self.members[m].running).as_ref()?.pg.clone()?;
+        Some(pg.lake().state::<crate::readings::Readings>().ok()?.begin())
+    }
 }
 
 impl Drop for Cluster {

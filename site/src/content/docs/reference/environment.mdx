@@ -234,9 +234,11 @@ of it needs the same admin token, and the node that serves the store is the one 
 ## OpenTelemetry
 
 A node pushes its metrics to an OpenTelemetry collector when `OTEL_EXPORTER_OTLP_ENDPOINT` or
-`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set, and reads `OTEL_EXPORTER_OTLP_HEADERS`,
-`OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/json` only),
-`OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` as the standard names them.
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set, and sends its spans there too (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or the base
+URL's `/v1/traces`). It reads `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_TIMEOUT`,
+`OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` (`http/json`
+only), `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_BSP_MAX_QUEUE_SIZE`,
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` as the standard names them.
 They have no flag and no `PONDRA_` name. What each does, and their defaults:
 [OpenTelemetry](/pondra/guides/observability/#opentelemetry).
 

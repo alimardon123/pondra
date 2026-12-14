@@ -1779,6 +1779,11 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
 /// - 0 for the rest: views', tasks', Kafka's and `/append`'s producers, and the records of COPY INTO files
 ///   (`job:load:`) and of Iceberg snapshots (`job:iceberg:`), which their own code keeps or expires.
 ///
+/// An own Iceberg table's commit through the REST door (`job:rest:{uuid}:…`, `iceberg_own::job_of`) takes the retry
+/// window: an engine commits every few seconds, and its retry once the commit is in is answered from the table's metadata
+/// (its snapshots there), or is another change (the metadata it was asked on moved). One its caller named
+/// (`job:rest:{uuid}:job:{job}`) is kept as that job is.
+///
 /// The retry window was checked against the paths that send each kind again, not taken on trust:
 /// - an `auto-` id is resent only by its client's own retries (the clients' `retry_secs`, python/pondra/client.py,
 ///   js/index.js), by a fenced `pondra sql` starting over with its job (write.rs ~2299, `PONDRA_JOB` is passed on),
@@ -1808,6 +1813,9 @@ pub fn kept_ms(producer: &str, now: u64) -> u64 {
     }
     if producer.starts_with("job:load:") || producer.starts_with("job:iceberg:") {
         return 0;
+    }
+    if let Some(rest) = producer.strip_prefix("job:rest:") {
+        return rest.split_once(':').and_then(|(_, r)| r.strip_prefix("job:")).map_or_else(retry_ms, named);
     }
     if let Some(job) = producer.strip_prefix("job:") {
         return named(job);
@@ -2744,7 +2752,13 @@ impl Lake {
     }
 
     /// `open_polled` and `open_on`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's store.
-    async fn open_with(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
+        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, node))
+    }
+
+    /// `open_with`'s body, as its box polls it.
+    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         let (url, store, bucket) = open_store(url, Some(&node.reaches))?;
         // (what the lake reads and writes, counted into its node's metrics: `Counted`)
         let (store, bucket) = (counted(store, &node.metrics), bucket.map(|(root, whole)| (root, counted(whole, &node.metrics))));
@@ -2816,7 +2830,7 @@ impl Lake {
             wake(); // (the memory watch, `oom::wake`)
         }
         for (_, opens) in crate::registry::get().find::<OpenHooks>().map_or(&[][..], |h| &h.0[..]) {
-            opens(&lake).await?; // (a branch's bases, so its files listed there are read: ADR-047; none in a registry without the engine)
+            opens(&lake).await?; // (a branch's bases, so its files listed there are read: ADR-047; none in a registry without the engine, the catalog's own tests', which open no branch: silent by design, as every build has the engine)
         }
         if let Some(writes) = lake.cat.unstarted.lock().unwrap().take() {
             let (weak, n) = (Arc::downgrade(&lake), lake.node.clone());
@@ -4981,7 +4995,13 @@ impl Catalog {
     }
 
     /// Write puts and deletes atomically and wait until committed (see `Lake::commits`).
-    pub async fn commit(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<()> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    pub fn commit<'a>(&'a self, puts: Vec<(String, Vec<u8>)>, deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(self.commit_body(puts, deletes))
+    }
+
+    /// `commit`'s body, as its box polls it.
+    async fn commit_body(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<()> {
         Ok(self.write(puts, deletes).await?.await?)
     }
 

@@ -228,7 +228,13 @@ impl Drop for Beside {
 impl Node {
     /// Everything `pondra serve` did before it served, then the HTTP door served on a task of its own.
     /// `held` takes what this start takes (the term, then the lake), so a stop during the start gives it back.
-    pub(crate) async fn start(o: Options, held: Arc<Held>) -> anyhow::Result<Node> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    pub(crate) fn start(o: Options, held: Arc<Held>) -> futures::future::BoxFuture<'static, anyhow::Result<Node>> {
+        Box::pin(Self::start_body(o, held))
+    }
+
+    /// `start`'s body, as its box polls it.
+    async fn start_body(o: Options, held: Arc<Held>) -> anyhow::Result<Node> {
         let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given } = o;
         // (a guest answers one program's statements and ends: none of the loops and doors a node that lives keeps, so
         // every `lives` below keeps them for a node that lives only)
@@ -345,6 +351,9 @@ impl Node {
             lake => lake?,
         };
         let _ = held.lake.set(lake.clone()); // (a stop from here on makes the lake durable first: `Held::stop`)
+        if lives && cluster.after_a_node() {
+            crate::readings::unheard(&lake); // (the term before's members may still read files it would let go of)
+        }
         if lives {
             sharing::set_endpoint(&lake, &addr); // (where a recipient's profile points: `sharing.rs`)
         }
@@ -379,7 +388,7 @@ impl Node {
         }
         if let Some(pg_addr) = pg {
             let a = app.clone();
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, pg_addr).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, pg_addr, crate::tls::pg(), crate::tls::listening()).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
         }
         if let Some(kafka_addr) = kafka {
             let advertise = kafka::advertised(&kafka_addr, &addr, kafka_advertise.clone())?; // (the address clients are told: `--kafka-advertise`, else the host of `--addr` with this port; a database's node has no `kafka`)
@@ -403,7 +412,7 @@ impl Node {
             let down = Arc::new(std::sync::atomic::AtomicBool::new(false)); // (is the leader's commit stream down: the mirror says, a reader's watch reads)
             if lives {
                 let weak = Arc::downgrade(&lake); // (its running statements, said to the leader: their files stay, `readings.rs`)
-                let said: crate::cluster::Said = Arc::new(move || weak.upgrade().map(|l| crate::readings::said(&l)).unwrap_or_default());
+                let said: crate::cluster::Said = Arc::new(move || weak.upgrade().and_then(|l| crate::readings::said(&l)));
                 match reader {
                     false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), crate::log::heard(&lake.log), said, &here),
                     true => cluster.clone().watch_leader(store, streamed, down.clone(), said, &here), // a reader never votes or leads
@@ -431,7 +440,7 @@ impl Node {
             true => Some(tls::Doors::bind(&listen, tls::Door::Http, &here.tasks, crate::auth::Door).await?.for_node(here.clone())), // (TLS too: `tls.rs`)
             false => None,
         };
-        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone()))); // (its host hands it the connections: `Node::pg`)
+        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening()))); // (its host hands it the connections: `Node::pg`)
         let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
         let kafka_door = match (routed, &kafka_advertise) {

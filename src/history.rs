@@ -54,6 +54,11 @@ pub struct Note {
     pub(crate) columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
 }
 
+impl Note {
+    /// The rows the statement answered with, when it said how many (its span's `db.response.returned_rows`).
+    pub fn rows(&self) -> Option<u64> { self.rows }
+}
+
 /// What a write wrote, as `touched` keeps it: the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes
 /// (as the statement names it), and whether that table is only written (`pure`: an INSERT's or a CREATE's), so not
 /// counted among what it read.

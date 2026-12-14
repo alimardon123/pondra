@@ -661,7 +661,13 @@ pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &cra
     crate::views::LOCKED.scope(true, run_locked(lake, seq, sql, job, scope)).await // (its views' reworks: `views::derive`)
 }
 
-async fn run_locked(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, job: &'a str, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(run_locked_body(lake, seq, sql, job, scope))
+}
+
+/// `run_locked`'s body, as its box polls it.
+async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
     let stmt = crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?;
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
@@ -1381,7 +1387,13 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 
 /// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
-pub async fn queue_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], puts: &'a [(String, Vec<u8>)], deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<tokio::sync::oneshot::Receiver<Outcome>>> {
+    Box::pin(queue_defining_body(lake, seq, pending, defined, puts, deletes))
+}
+
+/// `queue_defining`'s body, as its box polls it.
+async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;
@@ -1683,7 +1695,13 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
 /// out (another engine's copy-on-write `DELETE`, `UPDATE`, `MERGE`, overwrite: ADR-029 §7) and the
 /// rows they deleted by position (its merge-on-read ones: §4) — as those commits' old versions:
 /// `_version` and `_updated_at` the commit's.
-pub async fn taken_out(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Result<Vec<RecordBatch>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn taken_out<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
+    Box::pin(taken_out_body(lake, table, after, upto))
+}
+
+/// `taken_out`'s body, as its box polls it.
+async fn taken_out_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Result<Vec<RecordBatch>> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1));
     let mut out = vec![];
     for (key, seg) in lake.cat.segments_naming(table, after, &end).await? {

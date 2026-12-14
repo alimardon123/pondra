@@ -129,7 +129,13 @@ pub fn own(full: impl Fn(&str) -> String, files: &[&crate::data_file::DataFile],
 /// Another engine's files (`files`, of one table) read as `schema` says: its columns in its
 /// order, matched by field id where `table` gives them, partition values from each file's place,
 /// deleted rows left out.
-pub async fn read(ctx: &datafusion::prelude::SessionContext, files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>) -> Result<datafusion::prelude::DataFrame> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn read<'a>(ctx: &'a datafusion::prelude::SessionContext, files: &'a [&'a crate::data_file::DataFile], schema: &'a SchemaRef, table: Option<&'a Table>) -> futures::future::BoxFuture<'a, Result<datafusion::prelude::DataFrame>> {
+    Box::pin(read_body(ctx, files, schema, table))
+}
+
+/// `read`'s body, as its box polls it.
+async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>) -> Result<datafusion::prelude::DataFrame> {
     use datafusion::prelude::{cast, ident};
     let first = files.first().context("no files")?;
     let url = url_of(&first.path)?;

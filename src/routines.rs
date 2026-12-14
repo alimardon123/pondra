@@ -287,8 +287,13 @@ fn options(p: &mut Parser, o: &mut Options) -> Result<()> {
 pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool) -> Result<Value> {
     let r = spelled(r)?;
     let name = crate::ddl::new_name(lake, name).await?;
-    if let Some(p) = own_procedure(crate::text::split(&name).1) {
-        ensure!(r.kind != Kind::Procedure, "{name}: {}", p.reserved);
+    let short = crate::text::split(&name).1;
+    match own_procedure(short) {
+        Some(p) => ensure!(r.kind != Kind::Procedure, "{name}: {}", p.reserved),
+        None if r.kind == Kind::Procedure && KEPT.iter().any(|names| names.contains(&own_name(short).as_str())) => {
+            return Err(crate::registry::left_out(&format!("CREATE PROCEDURE {name}: {short} is the name of Pondra's own procedure in the project part")));
+        }
+        None => {}
     }
     clash(lake, &name, &r).await?;
     if let Some(old) = lake.cat.get::<Routine>(&key(&name)).await? {
@@ -959,7 +964,13 @@ fn found(e: &Expr) -> ControlFlow<()> {
 pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { Ok(expand_front(lake, sql, scope).await?.text) }
 
 /// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
-pub(crate) async fn expand_front(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn expand_front<'a>(lake: &'a Lake, input: &'a str, scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<crate::front::Expanded>> {
+    Box::pin(expand_front_body(lake, input, scope))
+}
+
+/// `expand_front`'s body, as its box polls it.
+async fn expand_front_body(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
     let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new()).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
     let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
@@ -1282,7 +1293,13 @@ pub(crate) fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Ki
 /// One statement's outcome. `door`: its answer is the one its door is sent, which `MAX_ROWS` cuts (`app::cut`), a query's
 /// as a RETURNING's or a writing WITH's; a writing WITH's own parts (`with_writes::steps`) are read whole, as the parts after
 /// them read their rows.
-pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn one_of<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<String>, door: bool) -> futures::future::BoxFuture<'a, Result<Answer>> {
+    Box::pin(one_of_body(app, sql, who, job, door))
+}
+
+/// `one_of`'s body, as its box polls it.
+async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {
@@ -1607,7 +1624,7 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
         }
-        last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true)).await?);
+        last = Some(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true).await?);
     }
     last.context("no statement to run")
 }
@@ -1901,7 +1918,7 @@ impl Pythons {
 /// One of Pondra's own procedures, which an extension adds, called by its name with or without `pondra.`, in any case
 /// (`CALL run(…)`, `CALL pondra.apply(…)`, `CALL git_commit(…)`): `apply::PROJECT` adds the project extension's.
 pub struct OwnProcedure {
-    /// Its names, lower-case, without `pondra.`.
+    /// Its names, lower-case, without `pondra.`: kept here too (`RUN_NAMES` and the rest), so a build without its part keeps them.
     pub names: &'static [&'static str],
     /// What a `CREATE PROCEDURE` under one of its names is told, after "<name>: ".
     pub reserved: &'static str,
@@ -1935,17 +1952,30 @@ impl OwnProcedures {
     pub fn add(&mut self, p: &'static OwnProcedure) { self.0.push(p) }
 }
 
+/// The names of the project extension's own procedures (`apply::PROJECT`): `workspace::RUN`'s, `apply::PROCEDURES`' and
+/// `git::PROCEDURES`' (`OwnProcedure::names`, from here). A user's procedure takes none of them in a build without it either
+/// (`create`), so a build with it finds none of them taken (12-13 audit L10).
+pub const RUN_NAMES: &[&str] = &["run"];
+pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture"];
+pub const GIT_NAMES: &[&str] = &["git_checkout", "git_status", "git_commit", "git_pull", "git_pull_request"];
+const KEPT: [&[&str]; 3] = [RUN_NAMES, PROJECT_NAMES, GIT_NAMES];
+
+/// `name` as an own procedure's names are kept: lower-case, without `pondra.`.
+fn own_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("pondra.").map(str::to_string).unwrap_or(lower)
+}
+
 /// The build's own procedure called `name` (`pondra.` before it or not, any case), if an extension adds one.
 fn own_procedure(name: &str) -> Option<&'static OwnProcedure> {
-    let lower = name.to_ascii_lowercase();
-    let short = lower.strip_prefix("pondra.").unwrap_or(&lower);
-    crate::registry::get().find::<OwnProcedures>()?.0.iter().copied().find(|p| p.names.contains(&short))
+    let short = own_name(name);
+    crate::registry::get().find::<OwnProcedures>()?.0.iter().copied().find(|p| p.names.contains(&short.as_str()))
 }
 
 /// Python, ready to run `what` (as its refusal names it: `the Python procedure p`), or why not: this build leaves Python
 /// out, or this node was started without `--python`.
 pub fn python_for(what: &str) -> Result<&'static Python> {
-    let p = Pythons::get().ok_or_else(|| crate::codes::coded("0A000", format!("{what} needs Python, which this build leaves out: the full build has it")))?;
+    let p = Pythons::get().ok_or_else(|| crate::registry::left_out(&format!("{what} needs Python")))?;
     (p.ready)(what)?;
     Ok(p)
 }
@@ -2051,6 +2081,18 @@ mod tests {
     use super::*;
     use crate::expander::named_apart;
     use crate::text::args;
+
+    /// Every own procedure an extension adds keeps its names in one of `KEPT`'s lists, so a build without its part refuses a
+    /// user's procedure under them too (`create`): one added later with a list of its own would leave a lean build free to
+    /// take its names, and a swap to the full build would find them taken (12-13 audit L10).
+    #[test]
+    fn every_own_procedures_names_are_kept_for_a_build_without_its_part() {
+        let own = &crate::registry::get().find::<OwnProcedures>().expect("the project part's own procedures").0;
+        assert!(!own.is_empty());
+        for p in own {
+            assert!(KEPT.contains(&p.names), "{:?}: keep its names in routines' KEPT", p.names);
+        }
+    }
 
     /// A parameter bound typed is the constant its literal plans to (`typed`), the value the same parameter bound into the
     /// text is planned to, for each kind of JSON value: a number as DataFusion reads one (an integer, else a decimal as

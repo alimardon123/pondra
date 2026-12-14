@@ -119,6 +119,16 @@ static REFUSED: &[Refused] = &[
     kept(&["NOTIFY"], LISTEN),
 ];
 
+/// `ALTER TABLE … SET USING` (`set_using_said`: the moving forms) and `SET ACCESS METHOD` (`set_access_said`: a format no table
+/// is kept in). The reader is layout's (`layout::set_using`); the plain forms run. A lake build only: the formats it checks are the lake's.
+#[cfg(feature = "lake")]
+static SET_USING: &[Refused] = &[
+    Refused { words: &["ALTER", "TABLE", "*", "SET", "USING"], says: Says::Read(set_using_said, "ALTER TABLE t SET USING iceberg LOCATION DEFAULT"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["ALTER", "TABLE", "IF", "EXISTS", "*", "SET", "USING"], says: Says::Read(set_using_said, "ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2'"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["ALTER", "TABLE", "*", "SET", "ACCESS", "METHOD"], says: Says::Read(set_access_said, "ALTER TABLE t SET ACCESS METHOD lance"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["ALTER", "TABLE", "IF", "EXISTS", "*", "SET", "ACCESS", "METHOD"], says: Says::Read(set_access_said, "ALTER TABLE IF EXISTS t SET ACCESS METHOD lance"), code: "0A000", extension: EXTENSION },
+];
+
 /// The extension this module's refused entries are of.
 const EXTENSION: &str = "kept";
 
@@ -133,6 +143,10 @@ pub static KEPT: BuiltIn = BuiltIn {
     requires: &[],
     register: |r| {
         for e in REFUSED {
+            r.section_mut::<Refusals>().add(e);
+        }
+        #[cfg(feature = "lake")]
+        for e in SET_USING {
             r.section_mut::<Refusals>().add(e);
         }
         for n in TYPES.iter().chain(FUNCTIONS) {
@@ -265,6 +279,31 @@ pub(crate) fn using_refused(said: &str, format: &str) -> Option<String> {
     match format.to_ascii_lowercase().as_str() {
         "pondra" | "iceberg" => None,
         _ => Some(using_said(said, format)),
+    }
+}
+
+/// What moving a table's files says (`LOCATION DEFAULT` or `LOCATION '@place'`): it comes in 1.1, as `MOVE FILES`. Also the
+/// backstop's answer in `layout::clauses`.
+pub(crate) const MOVING: &str = "ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are";
+
+/// What `ALTER TABLE … SET USING` says (`SET_USING`): moving the files is 1.1's, and the plain form is not refused here (None: main
+/// runs it, or refuses its format in its own words). A statement `layout::set_using` can't read is None too, so the reader raises
+/// its syntax error (42601) rather than this list's 0A000.
+#[cfg(feature = "lake")]
+fn set_using_said(sql: &str) -> Option<String> {
+    match crate::layout::set_using(sql) {
+        Ok(Some(crate::layout::SetUsing { location: crate::layout::Location::Here, .. })) | Ok(None) | Err(_) => None,
+        Ok(Some(_)) => Some(MOVING.to_string()),
+    }
+}
+
+/// What `ALTER TABLE … SET ACCESS METHOD` says (`SET_USING`): the access method's format a table can't be kept in is refused as
+/// `USING` refuses it, with the statement's words. `heap` is Pondra's, and a statement the reader can't read is None (42601).
+#[cfg(feature = "lake")]
+fn set_access_said(sql: &str) -> Option<String> {
+    match crate::layout::set_using(sql) {
+        Ok(Some(crate::layout::SetUsing { format, .. })) => using_refused("ALTER TABLE … SET ACCESS METHOD", &format),
+        Ok(None) | Err(_) => None,
     }
 }
 
@@ -586,5 +625,22 @@ mod tests {
         assert!(spark_function("spark_lcase", false).is_some(), "a rule's name a Spark SQL view keeps");
         assert_eq!(spark_function("pmod", true), None);
         assert_eq!(spark_function("length", false), None);
+    }
+
+    /// The moving forms are refused by name, with what comes in 1.1; the plain form is not refused here (L1's I12 runs it, and
+    /// until it lands main answers as it does), nor is `SET ACCESS METHOD heap`.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn refuses_the_moving_forms_by_name() {
+        for sql in ["ALTER TABLE t SET USING iceberg LOCATION DEFAULT", "ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2/sales'", "alter table t set using pondra location '@lake2'"] {
+            assert_eq!(refusal(sql).as_deref(), Some(MOVING), "{sql}");
+        }
+        for sql in ["ALTER TABLE t SET USING iceberg", "ALTER TABLE IF EXISTS t SET USING pondra", "ALTER TABLE t SET ACCESS METHOD heap"] {
+            assert!(refusal(sql).is_none(), "{sql}: the plain form is not this entry's");
+        }
+        // (a form the reader can't read is None here: layout's reader raises it, 42601, in its words)
+        assert_eq!(refusal("ALTER TABLE t SET USING iceberg LOCATION 'plain/path'"), None);
+        assert_eq!(refusal("ALTER TABLE t SET USING iceberg LOCATION"), None);
+        assert!(refusal("ALTER TABLE t SET ACCESS METHOD lance").unwrap().starts_with("ALTER TABLE … SET ACCESS METHOD lance: tables kept"));
     }
 }

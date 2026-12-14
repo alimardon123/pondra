@@ -11,11 +11,10 @@ crypto -> wasm32  4
 ext -> crypto  8
 fetch -> unsafe  5
 fetch -> wasm32  15
-flight -> tls  4
+flight -> tls  3
 git -> crypto  1
 hot -> unsafe  3
 jemalloc -> unsafe  4
-kafka -> sso  1
 kafka -> tls  3
 kafka_client -> crypto  7
 kafka_client -> wasm32  2
@@ -26,8 +25,6 @@ machine -> wasm32  2
 net -> wasm32  11
 node -> wasm32  1
 os -> unsafe  3
-pg -> sso  3
-pg -> tls  6
 python -> unsafe  1
 python -> wasm32  13
 registry -> unsafe  2
@@ -35,7 +32,7 @@ runs -> crypto  2
 scratch -> unsafe  5
 server -> apply  5
 server -> python  9
-server -> tls  11
+server -> tls  8
 server -> udf  4
 service -> unsafe  2
 shares -> crypto  1

@@ -208,43 +208,105 @@ pub async fn listed_in(lake: &Lake, scope: &crate::rights::Scope, attached: bool
         // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there)
         let about: std::collections::HashMap<String, String> =
             l.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
-        let mut materialized: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for (k, v) in l.cat.scan::<Value>("v/", "v0").await? {
-            let sql = crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default());
-            // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
-            // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
-            // attached lake's record this build can't read still lists, as a view keeping none)
-            let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
-            materialized.extend(kept.map(|kept| (kept, sql.clone())));
-            materialized.insert(k[2..].to_string(), sql);
-        }
-        materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
+        let materialized = materialized_in(&l).await?;
         for (name, m) in crate::store::TABLES.all(&l.cat).await? {
             if crate::sys::hidden(&name) {
                 continue;
             }
             let (schema, table) = split(&name);
-            let found = materialized.get(&name).or_else(|| materialized.get(&crate::once::open(&name)));
-            let kind = if found.is_some() { "materialized view" } else { "table" };
-            let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
-            let m = Arc::new(m);
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(&name).cloned(), columns_about: Default::default(), own: m.about.clone() });
+            all.push(table_item(&catalog, schema, table, &name, Arc::new(m), &materialized, about.get(&name).cloned(), scope));
         }
         for (name, v) in QUERIES.all(&l.cat).await? {
             let (schema, view) = split(&name);
-            let about = about.get(&name).cloned();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
+            all.push(view_item(&catalog, schema, view, &v, about.get(&name).cloned(), scope));
         }
     }
     if !scope.whole() {
         let here = lake_name(lake);
         all.retain_mut(|o| match seen(scope, (o.lake != here).then_some(o.lake.as_str()), &o.schema, &o.name) {
             Some(s) => {
-                (o.shown, o.whole, o.filtered) = (s.shown, s.whole, s.filtered);
+                seen_on(o, &s);
                 true
             }
             None => false,
         });
+    }
+    Ok(all)
+}
+
+/// A table's item in a listing (`listed_in`, `listed_named`): `kind` is `materialized view` when `materialized` keeps it,
+/// its SQL where the asker may see code, and what it means (`about`) as `COMMENT ON TABLE` says it.
+fn table_item(here: &str, schema: &str, table: &str, name: &str, m: Arc<TableMeta>, materialized: &std::collections::HashMap<String, String>, about: Option<String>, scope: &crate::rights::Scope) -> Listed {
+    let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
+    let kind = if found.is_some() { "materialized view" } else { "table" };
+    let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
+    Listed { lake: here.into(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about, columns_about: Default::default(), own: m.about.clone() }
+}
+
+/// A view's item in a listing (`listed_in`, `listed_named`): `external table` for a view of files, else `view`; its SQL
+/// where the asker may see code; its columns' and its own meaning.
+fn view_item(here: &str, schema: &str, table: &str, v: &StoredView, about: Option<String>, scope: &crate::rights::Scope) -> Listed {
+    Listed { lake: here.into(), schema: schema.into(), name: table.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about.clone(), own: v.own.clone() }
+}
+
+/// Sets `item`'s `shown`, `whole` and `filtered` to what `s` says the asker sees of it (`seen`).
+fn seen_on(item: &mut Listed, s: &Seen) { (item.shown, item.whole, item.filtered) = (s.shown.clone(), s.whole, s.filtered); }
+
+/// The materialized views of `l` by name, and their kept tables (a window view's `_final`, an EMIT FINAL view's groups, a
+/// once view's `into`, and the kept views of other kinds), each with the SQL that keeps it: what `listed_in` tells a table is one.
+async fn materialized_in(l: &Lake) -> Result<std::collections::HashMap<String, String>> {
+    let mut materialized: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (k, v) in l.cat.scan::<Value>("v/", "v0").await? {
+        let sql = crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default());
+        // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
+        // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
+        // attached lake's record this build can't read still lists, as a view keeping none)
+        let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
+        materialized.extend(kept.map(|kept| (kept, sql.clone())));
+        materialized.insert(k[2..].to_string(), sql);
+    }
+    materialized.extend(crate::objects::kept_views(l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
+    Ok(materialized)
+}
+
+/// `listed_for`, or the items of this lake for the names `wanted` lists (None: every one). A name is looked up on its own:
+/// its table's record and its view's, its comment and its rights (`seen`), so a query that names one table reads that table's
+/// records alone (`materialized_in` still reads the views' records, a kept table's name being in its view's). Gives what
+/// `listed_for` gives for those names: the same items, as parity is tested.
+pub async fn listed_named(lake: &Lake, scope: &crate::rights::Scope, wanted: Option<&std::collections::HashSet<String>>) -> Result<Vec<Listed>> {
+    let Some(wanted) = wanted else { return listed_for(lake, scope).await };
+    let mut names: Vec<&String> = wanted.iter().collect();
+    names.sort();
+    let mut all = vec![];
+    if names.is_empty() {
+        return Ok(all); // (no name, nothing listed: no `IN ()` either)
+    }
+    let (here, materialized) = (lake_name(lake), materialized_in(lake).await?);
+    for name in names {
+        let (schema, table) = split(name);
+        let rights = match scope.whole() {
+            true => None,
+            false => match seen(scope, None, schema, table) {
+                Some(s) => Some(s),
+                None => continue, // (none of it is the asker's to see)
+            },
+        };
+        let about = lake.cat.get::<String>(&format!("cm/relation/{name}")).await?;
+        let mut items = vec![];
+        if !crate::sys::hidden(name) {
+            if let Some(m) = lake.cat.meta(&crate::store::table_key(name)).await? {
+                items.push(table_item(&here, schema, table, name, m, &materialized, about.clone(), scope));
+            }
+        }
+        if let Some(v) = lake.cat.get::<StoredView>(&query_key(name)).await? {
+            items.push(view_item(&here, schema, table, &v, about, scope));
+        }
+        for mut o in items {
+            if let Some(s) = &rights {
+                seen_on(&mut o, s);
+            }
+            all.push(o);
+        }
     }
     Ok(all)
 }
@@ -554,7 +616,14 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
 /// Leader: carry one out (under the lake's lock). Comments follow what it renames, and go with
 /// what it drops (`objects::follow`). `by`: its asker, whom a new definition's query is planned for (a view's, a
 /// materialized view's, a task's); what the lake keeps already (the views a column's move reads) plans as the node's own.
-pub async fn apply(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16; and
+/// what calls it back, `objects::Alter`, needs a future the compiler can see is `Send`, which a recursive one isn't.)
+pub fn apply<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(apply_body(lake, d, by))
+}
+
+/// `apply`'s body, as its box polls it.
+async fn apply_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
     let moves = crate::objects::moves(&d);
     let out = carry_out(lake, d, by).await?;
     if moves {
@@ -564,11 +633,13 @@ pub async fn apply(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
     Ok(out)
 }
 
-/// `apply`, boxed, for what calls it back (`objects::Alter`): its type says the future is `Send`, which the compiler can't
-/// prove of a recursive one.
-fn apply_boxed<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { Box::pin(apply(lake, d, by)) }
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn carry_out<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(carry_out_body(lake, d, by))
+}
 
-async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
+/// `carry_out`'s body, as its box polls it.
+async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
     if let Some((what, name)) = in_another(lake, &d) {
         let db = name.split('.').next().unwrap_or_default();
         return Err(crate::codes::coded("0A000", format!("{what} {name}: {db} is an attached lake, whose tables, views and routines are made, dropped and changed from a node of that lake (from here, its rows are written and its tables made with CREATE TABLE)")));
@@ -625,7 +696,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             if there {
                 return Ok(j!({"name": name, "exists": true}));
             }
-            Box::pin(apply(lake, *then, by)).await
+            apply(lake, *then, by).await
         }
         Ddl::Replacing { name, mut then } => {
             let here = new_name(lake, &name).await?;
@@ -646,7 +717,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 before = Before::of(lake, &here).await?;
                 drop_view(lake, &here, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
             }
-            let made = match Box::pin(apply(lake, *then, by)).await {
+            let made = match apply(lake, *then, by).await {
                 Ok(made) => made,
                 Err(e) => return Err(match before {
                     Some(b) => b.back(lake, &here, by, e).await,
@@ -683,7 +754,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
                 true => place_materialized_column(lake, &name, &column, &place).await,
             }
         }
-        Ddl::Object(op) => crate::objects::apply(lake, op, &by.scope, &|d| apply_boxed(lake, d, by)).await,
+        Ddl::Object(op) => crate::objects::apply(lake, op, &by.scope, &|d| apply(lake, d, by)).await,
         Ddl::Entry { words, tree, .. } => crate::statements::carry_out(lake, &words, tree).await,
         Ddl::Sequence(c) => crate::seq::apply(lake, c).await,
         Ddl::Index(c) => crate::index::apply(lake, c).await,
@@ -839,7 +910,7 @@ async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
             if has_catalog(&full(&dir)?, Some(&lake.node.reaches)).await? {
                 ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name})");
             }
-            let mut out = Box::pin(apply(lake, Ddl::Attach { name, dir, read_only: false, endpoint: None }, by)).await?;
+            let mut out = apply(lake, Ddl::Attach { name, dir, read_only: false, endpoint: None }, by).await?;
             if let Some(n) = gone {
                 out["notice"] = n.into();
             }
@@ -1554,7 +1625,13 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
 /// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped. The leader decides it
 /// here, under the lake's lock: a follower may not see the table yet, and another statement's table under the name stays.
 /// `with`: the tables the same drop also drops (a DROP SCHEMA's, a transaction's), whose links to it go too (`droppable`).
-pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String]) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn drop_table<'a>(lake: &'a Lake, name: &'a str, if_exists: bool, purge: bool, made_by: Option<&'a str>, with: &'a [String]) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(drop_table_body(lake, name, if_exists, purge, made_by, with))
+}
+
+/// `drop_table`'s body, as its box polls it.
+async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String]) -> Result<Value> {
     if let Some(job) = made_by {
         if lake.cat.get::<TableMeta>(&table_key(name)).await?.and_then(|m| m.made_by).as_deref() != Some(job) {
             return Ok(j!({"table": name, "dropped": false, "kept": true}));
@@ -2122,7 +2199,13 @@ pub(crate) async fn still(lake: &Lake, tables: &[String]) -> Result<crate::log::
 }
 
 /// Send `tables`' rows in the log to files, up to its end now.
-async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn to_files<'a>(lake: &'a Lake, tables: &'a [String]) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(to_files_body(lake, tables))
+}
+
+/// `to_files`'s body, as its box polls it.
+async fn to_files_body(lake: &Lake, tables: &[String]) -> Result<()> {
     for t in tables {
         crate::tier::all_to_files(lake, t, lake.visible(), &["here".to_string()], "here").await?;
     }
@@ -2209,6 +2292,9 @@ async fn given_refused(lake: &Lake, name: &str, meta: &TableMeta, format: &str) 
             true => format!("{what}, nor is MERGE INTO, which would change its rows by key"),
             false => what.to_string(),
         }));
+    }
+    if let Some(what) = crate::write::column_not_taken(meta) {
+        return Err(refused(&what)); // (CREATE's words, 12-14 audit M2)
     }
     if crate::branch::is_clone(lake).await? {
         return Err(refused("a branch's tables are its base's: ALTER it in the base")); // (R1: the give-out's own words; CREATE keeps its own)
@@ -2678,7 +2764,13 @@ pub enum Use {
 }
 
 /// The tables that use each folder under `data/`, and how: the live tables, and the dropped ones kept to be undropped.
-pub async fn folder_users(lake: &Lake) -> Result<std::collections::BTreeMap<String, Vec<(String, Use)>>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn folder_users<'a>(lake: &'a Lake) -> futures::future::BoxFuture<'a, Result<std::collections::BTreeMap<String, Vec<(String, Use)>>>> {
+    Box::pin(folder_users_body(lake))
+}
+
+/// `folder_users`'s body, as its box polls it.
+async fn folder_users_body(lake: &Lake) -> Result<std::collections::BTreeMap<String, Vec<(String, Use)>>> {
     let mut users: std::collections::BTreeMap<String, Vec<(String, Use)>> = Default::default();
     for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
         users.entry(m.folder(&name).to_string()).or_default().push((name.clone(), Use::Own));
@@ -3491,7 +3583,13 @@ pub(crate) struct Carried {
 /// whose source is renamed and hasn't read its newest rows within a second (`tasks::caught_up`; 55006: rename it again in a
 /// moment); then a reader that can't be
 /// rewritten (`renamed_by_views`). Scheduled tasks and functions stay on the name.
-pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said: &[(&str, Binding)], staying: &[&str], at: u64) -> Result<Carried> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn carried_readers<'a>(lake: &'a Lake, renames: &'a [(&'a str, &'a str)], said: &'a [(&'a str, Binding)], staying: &'a [&'a str], at: u64) -> futures::future::BoxFuture<'a, Result<Carried>> {
+    Box::pin(carried_readers_body(lake, renames, said, staying, at))
+}
+
+/// `carried_readers`'s body, as its box polls it.
+async fn carried_readers_body(lake: &Lake, renames: &[(&str, &str)], said: &[(&str, Binding)], staying: &[&str], at: u64) -> Result<Carried> {
     let database = lake.cat.get::<Binding>(DEFAULT_KEY).await?;
     let follows = |reader: Option<Binding>, from: &str| readers_follow(reader, said.iter().find(|(f, _)| *f == from).map(|(_, b)| *b), database, staying.contains(&from));
     // (each reader key with the renames it reads, over every rename)
@@ -4097,7 +4195,13 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
 ///
 /// Gives the catalog's writes that do so, for the move's own commit (each takes effect with it), and what each reader
 /// does now, for the answer.
-pub(crate) async fn keep_readers(lake: &Lake, name: &str, column: &str, was: Vec<(String, String)>, now: Vec<(String, String)>) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn keep_readers<'a>(lake: &'a Lake, name: &'a str, column: &'a str, was: Vec<(String, String)>, now: Vec<(String, String)>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
+    Box::pin(keep_readers_body(lake, name, column, was, now))
+}
+
+/// `keep_readers`'s body, as its box polls it.
+async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(String, String)>, now: Vec<(String, String)>) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     use std::collections::BTreeMap;
     let mut over = vec![(name.to_string(), now)]; // (each table moved, as its columns are listed after: what proves it)
     let mut queue = vec![(name.to_string(), was)];
@@ -4211,7 +4315,13 @@ pub(crate) async fn keep_readers(lake: &Lake, name: &str, column: &str, was: Vec
 /// The names of `sql`'s outputs, planned with each table of `over` listing its columns as given there (an empty table
 /// of those columns stands for it): how a query reads once those tables' columns have moved, before they do. As the node's
 /// own, as `view_outputs`: the queries of what reads a table, kept by the lake.
-async fn outputs_over(lake: &Lake, sql: &str, over: &[(String, Vec<(String, String)>)]) -> Result<Vec<String>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn outputs_over<'a>(lake: &'a Lake, sql: &'a str, over: &'a [(String, Vec<(String, String)>)]) -> futures::future::BoxFuture<'a, Result<Vec<String>>> {
+    Box::pin(outputs_over_body(lake, sql, over))
+}
+
+/// `outputs_over`'s body, as its box polls it.
+async fn outputs_over_body(lake: &Lake, sql: &str, over: &[(String, Vec<(String, String)>)]) -> Result<Vec<String>> {
     let node = &crate::auth::Principal::node().scope;
     let expanded = crate::routines::expand(lake, sql, node).await?;
     let planned = crate::sys::planned(&expanded)?;
@@ -4294,7 +4404,7 @@ async fn view_to_materialized(lake: &Lake, here: &str, before: StoredView, mut t
     }
     drop_view(lake, here, true, Removal::Replaced).await?;
     let was = Before::View(before);
-    let made = match Box::pin(apply(lake, *then, by)).await {
+    let made = match apply(lake, *then, by).await {
         Ok(made) => made,
         Err(e) => return Err(was.back(lake, here, by, e).await),
     };
@@ -4374,7 +4484,7 @@ impl Before {
             Before::Materialized { made, meant, suspended } => {
                 drop_view(lake, name, true, Removal::Replaced).await?;
                 for d in made {
-                    apply_boxed(lake, d, by).await?;
+                    apply(lake, d, by).await?;
                 }
                 if suspended {
                     crate::rerun::suspend(lake, name, true).await?;
@@ -4459,7 +4569,13 @@ impl ViewDropping {
 }
 
 /// `drop_view`'s work for materialized view (or topic's view) `name`, up to its commit; None for neither.
-async fn view_dropping(lake: &Lake, name: &str, removal: Removal) -> Result<Option<ViewDropping>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
+    Box::pin(view_dropping_body(lake, name, removal))
+}
+
+/// `view_dropping`'s body, as its box polls it.
+async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result<Option<ViewDropping>> {
     let keep = removal != Removal::Replaced;
     if feed_of(lake, name).await?.is_some() {
         if removal == Removal::User {
@@ -4652,7 +4768,7 @@ async fn make_staged(lake: &Lake, here: &str, staged: &str, d: Ddl, by: &crate::
         return Ok(j!({"view": here, "materialized": true}));
     }
     if !staged_fits(lake, here, &d).await? {
-        return Box::pin(apply(lake, d, by)).await; // (today's path, unchanged)
+        return apply(lake, d, by).await; // (today's path, unchanged)
     }
     let Ddl::Replacing { mut then, .. } = d else { bail!("{here}: a staged step makes a CREATE OR REPLACE MATERIALIZED VIEW") };
     let said = match &mut *then { // (what the outputs say inline, taken as `Replacing`'s arm takes it: V5)

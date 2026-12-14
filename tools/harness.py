@@ -14738,6 +14738,39 @@ def max_rows():
     except Exception as e:
         pg_returned["error"] = str(e)[:300]
     pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    try:  # (several statements in one simple query: pgwire writes their answers, each told its own count, `pg::Retag`)
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        pg_returned["several"] = pc.pgconn.exec_(b"SELECT 1; INSERT INTO u SELECT id FROM t RETURNING id").command_status.decode()  # (libpq's last answer's)
+        pc.close()
+    except Exception as e:
+        pg_returned["several error"] = str(e)[:300]
+    pg_with = {}  # (the 12-14 audit M9: a writing WITH's RETURNING counts as a bare one does)
+    try:
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        cur = pc.execute("WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")
+        pg_with.update(rows=len(cur.fetchall()), tag=cur.statusmessage)
+        pc.close()
+    except Exception as e:
+        pg_with["error"] = str(e)[:300]
+    pg_with["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    fl_returned = {}  # (the 12-13 audit M6's Flight half, and the 12-14 audit M9's WITH: an update's count is the rows written, `statement::run_count`)
+    for form, q in [("bare", "INSERT INTO u SELECT id FROM t RETURNING id"), ("with", "WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")]:
+        got = fl_returned[form] = {}
+        try:
+            as_(boss, "DELETE FROM u")
+            conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW}, autocommit=True)  # (else ADBC opens a transaction, rolled back at close)
+            try:
+                cur = conn.cursor()  # (held: a cursor let go closes its statement)
+                cur.adbc_statement.set_sql_query(q)
+                got["update count"] = cur.adbc_statement.execute_update()
+                cur.close()
+            finally:
+                conn.close()
+        except Exception as e:
+            got["error"] = str(e)[:300]
+        got["count"] = as_(boss, "SELECT count(*) AS n FROM u")
     locked = {}  # (L3's review: SELECT … FOR UPDATE in a transaction is answered by txn::locked_read, not run_query)
     try:
         as_(boss, "GRANT UPDATE ON u TO ann")  # (FOR UPDATE asks UPDATE, as Postgres's does; u holds the 10 rows just written)
@@ -14750,13 +14783,17 @@ def max_rows():
         locked["error"] = str(e)[:300]
     finally:
         as_(boss, "REVOKE UPDATE ON u FROM ann")
-    info["returned"] = {"http": returned, "pg": pg_returned, "locked": locked}
+    info["returned"] = {"http": returned, "pg": pg_returned, "pg with": pg_with, "flight": fl_returned, "locked": locked}
     checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
         all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
             and r["count"] == [{"n": 10}] for r in returned.values())
-    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), all 10 inserted"] = \
-        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] \
+    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), alone or after another statement in one query, all 10 inserted"] = \
+        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] and pg_returned.get("several") == "INSERT 0 10" \
         and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
+    checks["...and a writing WITH's RETURNING over Postgres: 3 rows sent, its tag INSERT 0 10 (the count its write kept, `Status::rows`), all 10 inserted"] = \
+        pg_with.get("rows") == 3 and pg_with.get("tag") == "INSERT 0 10" and pg_with["count"] == [{"n": 10}]
+    checks["...and over Flight SQL: INSERT … RETURNING and a writing WITH's RETURNING, as updates, count the 10 rows they wrote, not the 3 they may send (`Status::written`), all 10 inserted"] = \
+        all(r.get("update count") == 10 and r["count"] == [{"n": 10}] for r in fl_returned.values())
     checks["...and a SELECT … FOR UPDATE in a transaction (ann granted UPDATE on u) sends 3 rows after the WARNING"] = \
         len(locked.get("rows") or []) == 3 and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in locked.get("notices", []))
     # (11-22 audit M1: a live query's answer is a door's answer too, cut as the others are, and its line says so)
@@ -15651,11 +15688,99 @@ def agent_branch():
     return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it (keeping one with writes for UNDROP), READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
+def telemetry_traces(a, d, small, fport, spans_posts):
+    """The spans of `telemetry` (its node a, the sampler's d, the small queue's e): each statement's span joins the trace its
+    caller named (HTTP's header, MCP's `_meta`, Flight's metadata, a sqlcommenter comment at the statement's end, which a
+    header beats) under that parent; an untraced statement starts its own
+    trace with no parent; a failed statement's span has its SQLSTATE and the error status; no span from d; e's queue counts
+    its drops and answers every statement; a model call (ai_complete, ai_embed) in a traced statement is a client span under
+    that statement's span, with the usage the stub endpoint reports. Returns its checks."""
+    import pyarrow.flight as fl
+    checks = {}
+    def spans_of(g):
+        return [s for rs in g["json"]["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]]
+    def found(pred):
+        return [s for g in spans_posts() for s in spans_of(g) if pred(s)]
+    def attr(s, k):
+        v = next((a["value"] for a in s.get("attributes", []) if a["key"] == k), None)
+        return None if v is None else v.get("stringValue", v.get("intValue"))
+    def service(g):
+        return {x["key"]: x["value"]["stringValue"] for x in g["json"]["resourceSpans"][0]["resource"]["attributes"]}.get("service.name")
+    tp_http = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331")
+    tp_mcp = ("1af7651916cd43dd8448eb211c80319d", "c7ad6b7169203332")
+    tp_flight = ("2af7651916cd43dd8448eb211c80319e", "d7ad6b7169203333")
+    call(a.port, "POST", "/sql", b"SELECT 7 AS traced_http", headers={"traceparent": f"00-{tp_http[0]}-{tp_http[1]}-01"})
+    checks["an HTTP statement with a traceparent: its span has that trace and parent, the name SELECT, the door http"] = until(
+        lambda: bool(found(lambda s: s["traceId"] == tp_http[0] and s.get("parentSpanId") == tp_http[1] and s["name"] == "SELECT" and attr(s, "pondra.door") == "http")), True, 25)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query", "arguments": {"sql": "SELECT 21 AS traced_mcp"},
+                       "_meta": {"traceparent": f"00-{tp_mcp[0]}-{tp_mcp[1]}-01"}}}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{a.port}/mcp", data=body, headers={"content-type": "application/json"})
+    mcp_ok = "result" in json.loads(urllib.request.urlopen(req).read())
+    checks["an MCP tools/call with _meta.traceparent answers"] = mcp_ok
+    checks["an MCP statement with _meta.traceparent: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_mcp[0] and s.get("parentSpanId") == tp_mcp[1])), True, 25)
+    opts = fl.FlightCallOptions(headers=[(b"traceparent", f"00-{tp_flight[0]}-{tp_flight[1]}-01".encode())])
+    fl.FlightClient(f"grpc://127.0.0.1:{fport}").do_get(fl.Ticket(json.dumps({"sql": "SELECT 33 AS traced_flight"}).encode()), options=opts).read_all()
+    checks["a Flight statement with the traceparent metadata: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_flight[0] and s.get("parentSpanId") == tp_flight[1])), True, 25)
+    try:
+        call(a.port, "POST", "/sql", b"SELECT * FROM no_such_table")
+    except RuntimeError:
+        pass  # (the statement fails: its span is the check)
+    checks["a failing statement's span: db.response.status_code 42P01 and status 2"] = until(lambda: bool(found(
+        lambda s: attr(s, "db.response.status_code") == "42P01" and s.get("status", {}).get("code") == 2)), True, 25)
+    sql(a.port, "SELECT 11 AS untraced")
+    tp_ai = ("3af7651916cd43dd8448eb211c80319f", "e7ad6b7169203334")
+    tp_emb = ("4af7651916cd43dd8448eb211c80319a", "f7ad6b7169203335")
+    call(a.port, "POST", "/sql", b"SELECT ai_complete(x) AS a FROM (VALUES ('hi')) t(x)", headers={"traceparent": f"00-{tp_ai[0]}-{tp_ai[1]}-01"})
+    call(a.port, "POST", "/sql", b"SELECT ai_embed(x) AS e FROM (VALUES ('hi')) t(x)", headers={"traceparent": f"00-{tp_emb[0]}-{tp_emb[1]}-01"})
+    def statement_ids(tp):  # the SELECT spans of the caller's trace that are children of the caller's span
+        return {s["spanId"] for s in found(lambda s: s["traceId"] == tp[0] and s.get("parentSpanId") == tp[1] and s["name"] == "SELECT")}
+    def model_call(tp, name, **attrs):  # a client span named `name` in the trace, a child of its statement's span, with `attrs`
+        ids = statement_ids(tp)
+        return found(lambda s: s["traceId"] == tp[0] and s["name"] == name and s.get("kind") == 3 and s.get("parentSpanId") in ids
+                     and all(attr(s, k) == v for k, v in attrs.items()))
+    checks["ai_complete in a traced statement: its model call is a client span named chat llama3.2, a child of the statement's span, with 5 input and 7 output tokens and the response model stub-model"] = until(
+        lambda: bool(model_call(tp_ai, "chat llama3.2", **{"gen_ai.usage.input_tokens": "5", "gen_ai.usage.output_tokens": "7", "gen_ai.response.model": "stub-model"})), True, 25)
+    checks["ai_embed in a traced statement: its model call is a client span named embeddings nomic-embed-text, a child of the statement's span, with 3 input tokens"] = until(
+        lambda: bool(model_call(tp_emb, "embeddings nomic-embed-text", **{"gen_ai.usage.input_tokens": "3"})), True, 25)
+    checks["a statement with no traceparent starts its own trace: no parent, a 32-digit trace"] = until(lambda: bool(found(
+        lambda s: "parentSpanId" not in s and len(s["traceId"]) == 32 and s["traceId"] not in (tp_http[0], tp_mcp[0], tp_flight[0]) and attr(s, "pondra.door") == "http")), True, 25)
+    # The Postgres port takes its traceparent from a sqlcommenter comment at the statement's end; over HTTP a request's header
+    # wins over a comment that names another trace.
+    import psycopg
+    tp_pg = ("3af7651916cd43dd8448eb211c80319f", "f7ad6b7169203334")
+    tp_hdr = ("4af7651916cd43dd8448eb211c80319a", "a7ad6b7169203335")
+    tp_cmt = ("5af7651916cd43dd8448eb211c80319b", "b7ad6b7169203336")
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=pondra dbname=lake", autocommit=True) as c:
+        traced_pg = c.execute(f"SELECT 44 AS traced_pg /*traceparent='00-{tp_pg[0]}-{tp_pg[1]}-01'*/").fetchall()
+    checks["a Postgres statement with a sqlcommenter traceparent answers"] = traced_pg == [(44,)]
+    checks["a Postgres statement with a sqlcommenter traceparent: its span has that trace and parent, the name SELECT, the door postgres"] = until(lambda: bool(found(
+        lambda s: s["traceId"] == tp_pg[0] and s.get("parentSpanId") == tp_pg[1] and s["name"] == "SELECT" and attr(s, "pondra.door") == "postgres")), True, 25)
+    call(a.port, "POST", "/sql", f"SELECT 55 AS both_http /*traceparent='00-{tp_cmt[0]}-{tp_cmt[1]}-01'*/".encode(), headers={"traceparent": f"00-{tp_hdr[0]}-{tp_hdr[1]}-01"})
+    checks["an HTTP statement with a header and a comment: its span has the header's trace and parent"] = until(lambda: bool(found(
+        lambda s: s["traceId"] == tp_hdr[0] and s.get("parentSpanId") == tp_hdr[1] and attr(s, "pondra.door") == "http")), True, 25)
+    checks["an HTTP statement with a header and a comment: no span has the comment's trace"] = not found(lambda s: s["traceId"] == tp_cmt[0])
+    sql(d.port, "SELECT 1 AS sampled_off")
+    # (a model call in a statement whose span isn't kept makes none: d keeps no trace, and a's caller says "not sampled")
+    checks["ai_complete on a node that keeps no trace answers (its model call made)"] = sql(d.port, "SELECT ai_complete(x) AS a FROM (VALUES ('hi')) t(x)") == [{"a": "ok"}]
+    tp_off = ("5af7651916cd43dd8448eb211c80319b", "a7ad6b7169203336")
+    call(a.port, "POST", "/sql", b"SELECT ai_complete(x) AS a FROM (VALUES ('off')) t(x)", headers={"traceparent": f"00-{tp_off[0]}-{tp_off[1]}-00"})
+    time.sleep(12)
+    checks["a node with OTEL_TRACES_SAMPLER=always_off sends no span, not even for a model call"] = not any(service(g) == "sampled-off" for g in spans_posts())
+    checks["a model call in a statement its caller didn't sample makes no span: nothing in that trace"] = not found(lambda s: s["traceId"] == tp_off[0])
+    checks["the small queue answers every statement"] = all(sql(small.port, f"SELECT {i} AS n") == [{"n": i}] for i in range(20))
+    checks["a node with OTEL_BSP_MAX_QUEUE_SIZE=2 counts the spans it drops (pondra_spans_dropped_total >= 1)"] = until(
+        lambda: metrics_of(small.port).get("pondra_spans_dropped_total", 0) >= 1, True, 30)
+    return checks
+
+
 def telemetry():
     """OpenTelemetry (`OTEL_*`, OTLP/HTTP JSON): a node pushes the metrics GET /metrics says to the collector its environment
     names, to `/v1/metrics`, with the headers and resource its variables give and the content type JSON; a node with no
     endpoint sends nothing; a collector that refuses or can't be reached counts a failed job (background_failures_total
-    {job="telemetry"}) and the node goes on answering SQL."""
+    {job="telemetry"}) and the node goes on answering SQL. Its spans (`/v1/traces`): a statement a caller sent with a
+    traceparent (HTTP's header, MCP's `_meta`, Flight's metadata) joins that trace under that parent; a statement with none
+    starts its own; a failed one's span carries its SQLSTATE and error status; the sampler and the queue's size decide
+    which spans go, and a full queue is counted (pondra_spans_dropped_total)."""
     import socket, http.server
     def free_port(start):  # (a port nothing binds, below 32768)
         for p in range(start, 32768):
@@ -15685,16 +15810,48 @@ def telemetry():
     closed = free_port(rp + 1)  # (nothing listens on it: a push there is refused)
     posts = lambda: [g for g in got if g["path"] == "/v1/metrics"]
     pushed = lambda name: [m for g in posts()[-1:] for rm in g["json"]["resourceMetrics"] for sm in rm["scopeMetrics"] for m in sm["metrics"] if m["name"] == name]
+    tposts_of = lambda got_: [g for g in got_ if g["path"] == "/v1/traces"]
     def resource(g):
         return {a["key"]: a["value"]["stringValue"] for a in g["json"]["resourceMetrics"][0]["resource"]["attributes"]}
     checks, info = {}, {"exceptions": []}
+    class Model(http.server.BaseHTTPRequestHandler):  # a stub OpenAI-compatible endpoint: a chat reply and an embeddings reply
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if self.path == "/v1/chat/completions":
+                out = {"model": "stub-model", "choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}
+            elif self.path == "/v1/embeddings":
+                out = {"model": "stub-embed", "data": [{"index": i, "embedding": [0.1, 0.2]} for i, _ in enumerate(body["input"])], "usage": {"prompt_tokens": 3}}
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    ai_port = free_port(A.port + 80)  # (the stub endpoint node a's ai_complete and ai_embed call: PONDRA_AI_URL)
+    ai_srv = http.server.ThreadingHTTPServer(("127.0.0.1", ai_port), Model)
+    threading.Thread(target=ai_srv.serve_forever, daemon=True).start()
     A_env = {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_METRIC_EXPORT_INTERVAL": "1000", "OTEL_EXPORTER_OTLP_HEADERS": "x-key=abc%20d",
-             "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=test", "OTEL_SERVICE_NAME": "pondra", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": ""}
+             "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=test", "OTEL_SERVICE_NAME": "pondra", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "",
+             "PONDRA_AI_URL": f"http://127.0.0.1:{ai_port}/v1"}
     # (an empty value is no value: nothing of the environment's OTEL_* is read by mistake)
     none = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "", "OTEL_SERVICE_NAME": "other-service"}
-    a = Node(new_lake(), A.port, env=A_env).start()
+    fport = free_port(A.port + 60)  # (a's Flight port: its statements' spans through the metadata `traceparent`)
+    a = Node(new_lake(), A.port, env=A_env, flight=f"127.0.0.1:{fport}", pg=f"127.0.0.1:{A.port + 10}").start()  # (its Postgres port: a statement's comment)
     b = Node(new_lake(), A.port + 1, env=none).start()
     c = Node(new_lake(), A.port + 2, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed}", "OTEL_METRIC_EXPORT_INTERVAL": "1000"}).start()
+    # d samples nothing (always_off: no span at all); e's queue holds two spans, so a run of twenty drops the rest and counts them
+    d = Node(new_lake(), A.port + 3, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "sampled-off", "OTEL_TRACES_SAMPLER": "always_off",
+                                           "PONDRA_AI_URL": f"http://127.0.0.1:{ai_port}/v1"}).start()
+    small = Node(new_lake(), A.port + 4, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "queue-two", "OTEL_BSP_MAX_QUEUE_SIZE": "2"}).start()
     try:
         checks["a POST to /v1/metrics within 25 s"] = until(lambda: bool(posts()), True, 25)
         if posts():
@@ -15720,8 +15877,13 @@ def telemetry():
     except Exception as e:
         info["exceptions"].append(f"telemetry: {e}"[:300])
     try:
+        checks.update(telemetry_traces(a, d, small, fport, lambda: tposts_of(got)))
+    except Exception as ex:
+        info["exceptions"].append(f"telemetry traces: {ex}"[:300])
+    try:
         time.sleep(3)
-        checks["a node with no endpoint sends nothing: the receiver gets nothing from it in 3 s"] = not any(resource(g).get("service.name") == "other-service" for g in got)
+        checks["a node with no endpoint sends nothing: the receiver gets nothing from it in 3 s"] = not any(
+        (resource(g) if "resourceMetrics" in g["json"] else {}).get("service.name") == "other-service" for g in got)
         checks["the node with no endpoint still answers SQL"] = sql(b.port, "SELECT 1 AS one") == [{"one": 1}]
         key = 'pondra_background_failures_total{job="telemetry"}'
         checks["a collector at a closed port counts a failed telemetry job within 30 s"] = until(lambda: metrics_of(c.port).get(key, 0) >= 1, True, 30)
@@ -15730,9 +15892,10 @@ def telemetry():
     except Exception as e:
         info["exceptions"].append(f"telemetry: {e}"[:300])
     finally:
-        for n in (a, b, c):
+        for n in (a, b, c, d, small):
             n.stop()
         recv.shutdown()
+        ai_srv.shutdown()
     ok = all(v is True for v in checks.values()) and not info["exceptions"]
     print(json.dumps({"telemetry": checks, "ok": ok, "info": info}, indent=1, default=str))
     if not ok:
@@ -34555,7 +34718,7 @@ def cursors():
 
     def portal_parts(query, max_rows):
         """The extended protocol by hand: a portal executed with max_rows answers that many rows and
-        PortalSuspended, and the rest on the next Execute. Returns the messages' types and the rows' values."""
+        PortalSuspended, and the rest on the next Execute. Returns the messages' types, the rows' values and the tags."""
         s = socket.create_connection(("127.0.0.1", pg))
         def recv(n):
             buf = b""
@@ -34600,7 +34763,7 @@ def cursors():
                     row.append(b[pos:pos + size].decode())
                     pos += max(size, 0)
                 values.append(row[0])
-        return [t for t, _ in got], values
+        return [t for t, _ in got], values, [b[:-1].decode() for t, b in got if t == "C"]
 
     try:
         sql(A.port, "CREATE TABLE big (id BIGINT, v DOUBLE)")
@@ -34845,9 +35008,16 @@ def cursors():
             t.join(60)
             checks["a cancelled statement fails its transaction: the next statement is 25P02"] = out.get("sqlstate") == "57014" and first_error(cx, "SELECT 1") == "25P02"
         # A portal executed with max_rows = 2: PortalSuspended after each part, the rest on the next Execute.
-        types, values = portal_parts("SELECT id FROM big ORDER BY id LIMIT 5", 2)
+        types, values, tags = portal_parts("SELECT id FROM big ORDER BY id LIMIT 5", 2)
         checks["max_rows: a portal executed with max_rows = 2 gets PortalSuspended after each part, then the rest"] = types.count("s") == 2 and values == ["1", "2", "3", "4", "5"] and "C" in types
         info["max_rows_types"] = "".join(types)
+        # A writing portal read 2 rows an Execute (JDBC's fetchSize over INSERT … RETURNING): all 5 rows, and its tag counts its
+        # last Execute's, as Postgres 16's does (its PortalRun counts the rows each Execute fetched: INSERT 0 1), 12-13 audit M6
+        sql(A.port, "CREATE TABLE ret (id BIGINT)")
+        types, values, tags = portal_parts("INSERT INTO ret SELECT id FROM big WHERE id <= 5 RETURNING id", 2)
+        info["a writing portal"] = ["".join(types), tags]
+        checks["a writing portal read 2 rows an Execute: its 5 rows, and its tag counts its last Execute's (INSERT 0 1), as Postgres's does"] = \
+            types.count("s") == 2 and sorted(values) == ["1", "2", "3", "4", "5"] and tags == ["INSERT 0 1"]
 
         # Inside a transaction DECLARE reads the transaction's own writes, and nobody else's until COMMIT.
         sql(A.port, "CREATE TABLE own (id BIGINT)")
@@ -35906,12 +36076,15 @@ def doors():
                         out.append(None)
                         continue
                     cur.execute(st)
+                    if cur.description is None:  # (a statement that gives no columns gives no rows: None, as HTTP's answer is)
+                        out.append(None)
+                        continue
                     try:
                         out.append([list(r) for r in cur.fetchall()])
-                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words)
+                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words; any other fetch error is reported)
                         if not txn and "reads only" in str(e):
                             return "refused: " + str(e).splitlines()[0][:160]
-                        out.append(None)
+                        raise
         except Exception as e:
             meta = {(k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v) for k, v in (getattr(e, "details", None) or [])}  # (ADBC: the status's metadata)
             return meta.get("x-pondra-sqlstate") or "refused: " + str(e).splitlines()[0][:160]
@@ -36009,7 +36182,10 @@ finally {{ await db.close?.(); }}"""
     browser = chromium(pw)
     via = {"http": via_http, "python": via_python, "postgres": via_postgres, "flight": via_flight, "javascript": via_javascript, "mcp": via_mcp, "cli": via_cli, "console": via_console}
     matrix, checks = {}, {}
-    no_session = {"USE a schema": {"flight"}}  # (USE needs a session: Flight SQL has none, so it's refused by name there)
+    # (USE needs a session: Flight SQL has none, so it's refused by name there. Both this and docs/doors.json's temporary
+    # functions and secrets at flight rest on that rule, but they test different statements: USE is no statement entry
+    # (`pondra.statements` lists none), so no generated row can list it, and this hand feature is its check at Flight.)
+    no_session = {"USE a schema": {"flight"}}
     for i, door in enumerate(DOORS):
         for name, (stmts, right) in features(i + 1).items():
             try:
@@ -36028,8 +36204,9 @@ finally {{ await db.close?.(); }}"""
     # one, else its statement with each `…` as `d_x`) run at every door, which must answer its code and, where the door
     # gives the message, its words (HTTP's: the entry's `refused` text). Each taken entry's example runs at every door, in
     # one session a door, with `{n}` a name of that door's (`g<door><row>`). HTTP's answers are the reference, and a door
-    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with a
-    # marker between the scripts; a batch that errs runs each of its scripts again alone.
+    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with RESET ALL
+    # and a marker after each script (a session's USE or SET leaks into no other example); a batch that errs runs each of its
+    # scripts again alone. HTTP's last answer of an example must be rows, or the example shows nothing and fails.
     listing = q("SELECT statement, refused, example, code FROM pondra.statements")
     doors_json = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "doors.json")))
     listed = {(d["door"], d["statement"]): d for d in doors_json["differences"]}
@@ -36063,9 +36240,11 @@ finally {{ await db.close?.(); }}"""
     def named(stmts, i, j, again=""):  # (the statements of one example with its names: door i's, row j's; `again` marks a script run again alone)
         return [s.replace("{n}", f"g{i}{j}{again}") for s in stmts]
     gen_matrix, gen_passed, gen_total = {}, 0, 0
+    looked = set()  # (door, statement) of each listing a row ran: a listing none runs is stale (below)
     for r in refused_rows:
         script = [r.get("example")] if r.get("example") else [r["statement"].replace("…", "d_x")]
         reference = run("http", script)
+        looked.update((door, r["statement"]) for door in DOORS)
         words = r.get("refused")[:100]  # (the lake's words, as a door's text cuts them short)
         gen_total += 1
         row = {door: cell_of(r["statement"], door, reference, run(door, script), words) for door in DOORS}
@@ -36076,8 +36255,8 @@ finally {{ await db.close?.(); }}"""
     marker = lambda k: f"SELECT 'entry {k}' AS pondra_entry"
     def batched(door, i):
         stmts = []
-        for j, r in enumerate(taken_rows):
-            stmts += named(r.get("example").split(";\n"), i, j) + [marker(j)]
+        for j, r in enumerate(taken_rows):  # (RESET ALL before each marker: a USE or SET of one example is not the next one's; its answer comes before the marker)
+            stmts += named(r.get("example").split(";\n"), i, j) + ["RESET ALL", marker(j)]
         got = run(door, stmts)
         if not isinstance(got, list):
             print(f"generated rows: {door}'s one-process run answered {str(got)[:300]!r}: each script runs alone", file=sys.stderr)
@@ -36085,7 +36264,7 @@ finally {{ await db.close?.(); }}"""
         segments, cur, k = [], [], 0
         for ans in got:
             if ans == [["entry %d" % k]]:
-                segments.append(cur)
+                segments.append(cur[:-1])  # (without RESET ALL's answer, the last before the marker: `{"command":"RESET"}` in the shell)
                 cur, k = [], k + 1
             else:
                 cur.append(ans)
@@ -36096,10 +36275,14 @@ finally {{ await db.close?.(); }}"""
     for j, r in enumerate(taken_rows):
         gen_total += 1
         reference = references[j]
+        looked.update((door, r["statement"]) for door in DOORS)
         row = {}
         for i, door in enumerate(DOORS):
             if isinstance(reference, str):
                 row[door] = f"WRONG: HTTP refuses the example: {reference}"
+                continue
+            if not reference or reference[-1] is None:  # (HTTP's last answer must be rows: an example that shows nothing fails)
+                row[door] = f"WRONG: HTTP's last answer is no rows, so the example shows nothing"
                 continue
             if door == "http":  # (the reference itself: its names are already made)
                 got = reference
@@ -36112,6 +36295,8 @@ finally {{ await db.close?.(); }}"""
         gen_passed += all(v in ("ok", "listed") for v in row.values())
     for name, row in gen_matrix.items():
         checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
+    stale = [f"{door} {name}" for door, name in listed if (door, name) not in looked]  # (a listing that no row looks up: its example went or was renamed)
+    checks["docs/doors.json: every listing is looked up by a row" + (f" (listed, but no row runs it: {'; '.join(stale)})" if stale else "")] = not stale
     checks[f"generated rows: {gen_passed} of {gen_total} pass ({without_example} taken entries have no example)"] = gen_passed == gen_total
     browser.close()
     pw.stop()
@@ -40283,30 +40468,34 @@ def memorylake():
             print(f"memorylake: {name_}: {'OK' if good else 'FAIL'}")
 
 
-# About how long each section of `all` takes, in seconds, on CI's runner: the median over the five parts of six green runs
-# of 2026-12-04 (`all` prints each one's time as it goes; a section not run there keeps its older figure). `--shard K/N`
-# deals the sections out by it, so CI runs the suite in parts side by side that end together. A section not listed
-# counts as 5 s. (Dealt by the table of 2026-10-26, the parts took 3.5 to 9.3 minutes of sections, the longest the run's
-# last job in 16 of 24 pull requests' runs; by this one, about 6.7 each.)
-SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
-        "waits": 72, "serverless": 70, "compacting": 70, "upkeep": 150, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
-        "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
-        "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
-        "load": 20, "table_checks": 20, "whole_rules": 20, "references": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
-        "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
-        "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
-        "extensions": 9, "formats": 6, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
-        "safety": 7, "schemas": 7, "sequences": 7, "sso_flow": 7, "sso_pg": 7, "windows": 7, "bykey": 6, "clouds": 6,
-        "dedup": 6, "dialects": 6, "find": 6, "friendly": 6, "guard": 6, "unique_doors": 6, "attached": 5, "ddlgaps": 5,
-        "first": 5, "memorylake": 5, "plans": 5, "scripts": 5, "tiering": 5, "use_path": 5, "across": 4, "finishes": 4,
-        "ids": 4, "jsons": 4, "registry": 4, "upsert": 4, "upserts": 4, "bi": 3, "changes": 3, "insert": 3, "minmax": 3,
-        "reached": 3, "sums": 3, "writes": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
-        "filecols": 2, "jsonedits": 2, "kept": 2, "max_memory": 2, "returning": 2, "sealed": 2, "streams": 2,
-        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "enums": 1, "facts": 1,
-        "flight": 1, "inets": 1, "jsonfns": 1, "layouts": 1, "max_rows": 1, "measure_checks": 1, "names": 1, "otherviews": 1, "owned": 1,
-        "point_upserts": 1, "pooled": 1, "prepared": 1, "read_only": 1, "remembered": 1, "renames": 1, "rewrites": 1,
-        "row_filters": 1, "signed": 1, "synced": 1, "transactions": 1, "uuids": 1, "variables": 1, "versions": 1,
-        "withwrites": 1}
+# About how long each section of `all` takes, in seconds, on CI's runner: the median over the five parts of ten green
+# runs of 2026-12-14, three of pull requests', six of the train's and one of main's (`all` prints each one's time as it
+# goes). `--shard K/N` deals the sections out by it, so CI runs the suite in parts side by side that end together. A
+# section not listed counts as 5 s. (Dealt by the table of 2026-12-04, whose sections since counted 5 s, among them
+# idle_cost's 120 and telemetry's 87, the parts took 441 to 830 s of sections, the fourth the longest in each of the ten;
+# each run's own times dealt by this one, 590 to 651.)
+SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors": 114, "upkeep": 102, "matches": 92,
+        "sso": 89, "telemetry": 87, "stopped": 77, "guesses": 76, "hot": 72, "serverless": 72, "refreshed": 70,
+        "every_table": 61, "files_asked": 61, "waits": 59, "agents": 48, "kafkas": 47, "agent_branch": 46, "served": 43,
+        "guarded": 39, "answers_big": 38, "crash": 38, "kafka": 38, "functions": 36, "server": 36, "backpressure": 34,
+        "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
+        "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
+        "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "publishing": 12, "columns": 11, "followers": 11,
+        "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
+        "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
+        "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
+        "attached": 5, "clouds": 5, "ddlgaps": 5, "guard": 5, "learn": 5, "memorylake": 5, "plans": 5, "rejects": 5,
+        "scripts": 5, "tiering": 5, "upserts": 5, "use_path": 5, "across": 4, "changes": 4, "fills_big": 4,
+        "finishes": 4, "first": 4, "ids": 4, "jsons": 4, "minmax": 4, "registry": 4, "upsert": 4, "bi": 3, "inets": 3,
+        "insert": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
+        "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2, "planned": 2,
+        "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2, "table_checks": 2,
+        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "duckdb_forms": 1,
+        "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1, "names": 1, "onerow": 1,
+        "otherviews": 1, "own_iceberg": 1, "owned": 1, "point_upserts": 1, "pooled": 1, "prepared": 1, "registered": 1,
+        "remembered": 1, "rewrites": 1, "row_filters": 1, "signed": 1, "sqla": 1, "synced": 1, "transactions": 1,
+        "uuids": 1, "variables": 1, "vectors": 1, "versions": 1, "withwrites": 1}
 
 
 def all_tests():

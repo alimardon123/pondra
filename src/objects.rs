@@ -1214,7 +1214,13 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
 
 /// The statements that make `o` again, its comments and what it means included, as `SHOW CREATE` gives them (`name`:
 /// as it was asked for, for what is said when they aren't shown).
-pub async fn script(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Result<String> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn script<'a>(lake: &'a Lake, o: &'a Object, name: &'a str, scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<String>> {
+    Box::pin(script_body(lake, o, name, scope))
+}
+
+/// `script`'s body, as its box polls it.
+async fn script_body(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Result<String> {
     let here = crate::naming::lake_name(lake);
     let def = o.definition.as_ref().with_context(|| format!("{} {name}: {}", o.kind, match o.kind {
         _ if o.lake != here && o.family() != "relation" => "it is made by a node of its own lake: SHOW CREATE it there",

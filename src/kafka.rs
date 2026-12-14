@@ -23,7 +23,6 @@ use crate::auth::Role;
 use crate::log::{Ack, Src};
 use crate::answer::schema;
 use crate::app::App;
-use crate::sso;
 use crate::tls::{Conn, Peer};
 use crate::store::{seg_key, table_key, Segment, TableMeta};
 use crate::kafka_wire::{MOST, decompress, Rd, put_str, put_nstr, put_len, put_varint, crc32c};
@@ -83,6 +82,9 @@ const SASL_AUTHENTICATE: i16 = 36;
 // Kafka error codes
 const OFFSET_OUT_OF_RANGE: i16 = 1;
 const UNKNOWN_TOPIC: i16 = 3;
+/// A table another format keeps its versions of (`TableMeta::kept_by`): its rows go through no log, so it is no topic
+/// and has no offsets. Not retried, where a client waits for an unknown topic as if it were being made (12-13 audit L12).
+const INVALID_TOPIC: i16 = 17;
 const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 const UNSUPPORTED_VERSION: i16 = 35;
 const OUT_OF_ORDER_SEQUENCE: i16 = 45;
@@ -91,7 +93,7 @@ const SASL_FAILED: i16 = 58;
 /// The largest request taken before a client signs in: ApiVersions, SaslHandshake and Metadata are all small. A
 /// bigger one is a sign-in's or a produce's only once signed in, and a database server hands it over by its size.
 const BEFORE_SIGN_IN: i32 = 1 << 20;
-/// What a password sent in the clear from another machine is told (`tls::may_send_password`).
+/// What a password sent in the clear from another machine is told (`net::Listening::may_send_password`).
 const PASSWORD_PLAIN: &str = "a password crosses only TLS from another machine: connect with SASL_SSL, or sign in with a token";
 const INVALID_RECORD: i16 = 87;
 const POLICY_VIOLATION: i16 = 44;
@@ -359,15 +361,20 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
     // (every topic the client `knows`, by any privilege on its table: not `ddl::listed_for`'s, which lists what it may
     // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table. Topics
     // named are looked up, all are listed by their keys: every entry was parsed for each request, 25 ms for one topic at
-    // 10,000 tables.)
+    // 10,000 tables. So the listing names a table another format keeps too, which only its entry tells; asked by name, it
+    // is INVALID_TOPIC, as a fetch of it is.)
     let shown = |t: &str| !crate::sys::hidden(t) && who.scope.knows(t);
-    let topics: Vec<(String, bool)> = match asked {
-        None => app.lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).filter(|t| shown(t)).map(|t| (t, true)).collect(),
+    let topics: Vec<(String, i16)> = match asked {
+        None => app.lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).filter(|t| shown(t)).map(|t| (t, 0)).collect(),
         Some(names) => {
             let mut topics = Vec::with_capacity(names.len());
             for n in names {
-                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some_and(|m| m.kept_by().is_none()); // (as produce and fetch find it; another format's table is no topic)
-                topics.push((n, there));
+                let code = match app.lake.cat.meta(&table_key(&n)).await? {
+                    Some(m) if shown(&n) && m.kept_by().is_some() => INVALID_TOPIC, // (as a fetch finds it)
+                    Some(_) if shown(&n) => 0,
+                    _ => UNKNOWN_TOPIC,
+                };
+                topics.push((n, code));
             }
             topics
         }
@@ -389,12 +396,12 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
     }
     w.put_i32(me.id); // controller
     w.put_i32(topics.len() as i32);
-    for (name, exists) in topics {
-        w.put_i16(if exists { 0 } else { UNKNOWN_TOPIC });
+    for (name, code) in topics {
+        w.put_i16(code);
         put_str(&mut w, &name);
         w.put_i8(0); // internal
-        w.put_i32(exists as i32); // one partition, led by this node
-        if exists {
+        w.put_i32((code == 0) as i32); // one partition, led by this node
+        if code == 0 {
             w.put_i16(0);
             w.put_i32(0);
             w.put_i32(me.id);
@@ -432,14 +439,14 @@ fn sasl_handshake(r: &mut Rd) -> Result<Vec<u8>> {
 
 /// SASL/PLAIN: "\0user\0password": a user and its password, or any name and a token, which signs in the
 /// token's principal (`signin::Attempt`, as every door signs in). As on HTTP, a password crosses
-/// only TLS from another machine, a token may under `PONDRA_TLS=optional` (`tls::may_send_password`), and
+/// only TLS from another machine, a token may under `PONDRA_TLS=optional` (`net::Listening::may_send_password`), and
 /// past ten failures a minute for a user from one address, that pair is refused (`auth::guessing`).
 async fn sasl_authenticate(app: &App, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &Peer, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
     let auth = r.nbytes()?.unwrap_or_default();
     let epoch = app.lake.cat.rights_version(); // (before it is asked: a change after it moves the version past it)
     let made = |p: crate::auth::Principal| crate::auth::Principal { epoch: p.epoch.max(epoch), ..p };
     // (read alike at every door: `auth::Credential`. OAUTHBEARER's token, else PLAIN's name and password)
-    let credential = match sso::bearer(&auth) {
+    let credential = match crate::auth::bearer(&auth) {
         Some(token) => crate::auth::Credential::Token(token),
         None => crate::auth::Credential::of_sasl_plain(&auth),
     };
@@ -528,7 +535,7 @@ fn early(buf: &Bytes) -> Option<Vec<u8>> {
 }
 
 /// The database a request names and the request to hand on. For a SaslAuthenticate: with OAUTHBEARER (an RFC 7628
-/// message), the `database` extension (`sso::sasl_pair`), the frame unchanged; with PLAIN, the user name's part before
+/// message), the `database` extension (`auth::sasl_pair`), the frame unchanged; with PLAIN, the user name's part before
 /// its first `/` (`sales/ann` signs in as `ann` in `sales`), and the frame rebuilt with the rest of the name. Anything
 /// else, or a sign-in naming no database, is `None` and the frame as it was.
 fn database_of(buf: Bytes) -> (Option<String>, First) {
@@ -543,7 +550,7 @@ fn database_of(buf: Bytes) -> (Option<String>, First) {
         return (None, First::Frame(buf)); // (SaslAuthenticate's body is one bytes field, and nothing after it)
     }
     if auth.starts_with(b"n,") || auth.starts_with(b"y,") {
-        let db = sso::sasl_pair(&auth, "database").map(crate::text::database).filter(|d| !d.is_empty());
+        let db = crate::auth::sasl_pair(&auth, "database").map(crate::text::database).filter(|d| !d.is_empty());
         return (db, First::Frame(buf));
     }
     let crate::auth::Credential::Password { user, password } = crate::auth::Credential::of_sasl_plain(&auth) else {
@@ -1184,7 +1191,11 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
                 t => crate::log::ord(after_time(app, t).await?.max(begins), 0),
             };
             w.put_i32(index);
-            w.put_i16(if exists && index == 0 { 0 } else { UNKNOWN_TOPIC });
+            w.put_i16(match &meta {
+                _ if !exists || index != 0 => UNKNOWN_TOPIC,
+                Some(m) if m.kept_by().is_some() => INVALID_TOPIC, // (no offsets: `metadata`)
+                _ => 0,
+            });
             w.put_i64(-1); // timestamp
             w.put_i64(offset as i64);
             if ver >= 4 {
@@ -1309,7 +1320,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal,
         let (visible, first) = (app.lake.visible(), oldest(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
         for (name, parts) in &req.topics {
-            let meta = app.lake.cat.meta(&table_key(name)).await?.filter(|m| m.kept_by().is_none()); // (another format keeps its versions: no topic)
+            let meta = app.lake.cat.meta(&table_key(name)).await?;
             let mut out = vec![];
             for &(index, offset, limit) in parts {
                 // An offset before the oldest segment still kept reads from that one: its rows went
@@ -1318,6 +1329,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal,
                 let (offset, end) = (offset.max(crate::log::ord(first, 0)), crate::log::ord(visible + 1, 0));
                 let (error, records) = match &meta {
                     Some(_) if !who.scope.knows(&crate::auth::catalog_name(name)) => (UNKNOWN_TOPIC, vec![]), // (as one that isn't there: `metadata`)
+                    Some(m) if m.kept_by().is_some() => (INVALID_TOPIC, vec![]),
                     Some(_) if crate::rights::may(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).is_err() => (TOPIC_AUTHORIZATION_FAILED, vec![]),
                     Some(_) if index == 0 && offset <= end && moved_now => (0, vec![]),
                     Some(meta) if index == 0 && offset <= end => (0, step(app, name, meta, offset, visible, limit.min(budget), &mut held).await?),
@@ -1965,6 +1977,7 @@ async fn offset_commit(app: &App, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
             r.nstr()?; // metadata
             let code = match (&meta, error) {
                 (_, e) if e != 0 => e,
+                (Some(meta), _) if meta.kept_by().is_some() => INVALID_TOPIC, // (no topic: `metadata`)
                 (Some(meta), _) if index == 0 && offset >= 0 => {
                     let src = Src { producer: offsets_key(&group, &name), seq: offset as u64 + 1, prev: None, door: false, for_table: None };
                     match app.log()?.append(name.clone(), src, RecordBatch::new_empty(schema(&meta.logical_columns())?)).await {

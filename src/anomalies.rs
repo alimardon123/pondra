@@ -39,14 +39,9 @@ impl std::fmt::Debug for Anomalies {
 impl TableProvider for Anomalies {
     fn schema(&self) -> SchemaRef { schema() }
     fn table_type(&self) -> TableType { TableType::Base }
-    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters.iter().map(|f| match crate::table_metrics::named_tables(f) {
-            Some(_) => TableProviderFilterPushDown::Inexact, // (each still applied: the scan works out only the tables named)
-            None => TableProviderFilterPushDown::Unsupported,
-        }).collect())
-    }
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> { Ok(crate::table_metrics::pushdown(filters)) }
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let wanted = filters.iter().filter_map(crate::table_metrics::named_tables).reduce(|a, b| a.intersection(&b).cloned().collect::<HashSet<String>>()); // (None: every table)
+        let wanted = crate::table_metrics::wanted(filters); // (None: every table)
         let failed = |e: anyhow::Error| DataFusionError::External(e.into());
         let Some(sess) = state.as_any().downcast_ref::<SessionState>() else { return datafusion::common::plan_err!("pondra.anomalies is read in a query's session") };
         let found = Box::pin(found(&self.lake, sess, self.kept.clone(), &self.scope, wanted.as_ref())).await.map_err(failed)?;
