@@ -756,7 +756,10 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
-    let state = ctx.state();
+    #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
+    let mut state = ctx.state();
+    #[cfg(feature = "lake")]
+    crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
     Ok((planned_in(&state, sql, tree).await?, state))
 }
 
