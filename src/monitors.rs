@@ -215,22 +215,28 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
     work.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
     let start = after.map_or(0, |(o, f)| work.partition_point(|w| (w.0.as_str(), w.1.name.as_str()) <= (o.as_str(), f.as_str())));
     work.rotate_left(start);
-    let (deadline, mut out, mut reached) = (crate::clock::Instant::now() + KEY_BUDGET, vec![], None);
+    let (deadline, mut out, mut reached, mut ran) = (crate::clock::Instant::now() + KEY_BUDGET, vec![], None, false);
     for (object, c, version) in work {
         if out.len() >= most || deadline.duration_since(crate::clock::Instant::now()) < KEY_CAP { // (saturating: zero once past it, here and in the page's clock)
             break; // (the rest wait for the next sweep, from the one reached last)
         }
-        if !out.is_empty() && !lake.node.pacer.due() {
+        if ran && !lake.node.pacer.due() {
             break; // (a count owes a rest: the rest wait for a later sweep, as a tiering round leaves its merges)
         }
         let key = (object.clone(), c.name.clone());
         let count = tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, &c, lake.visible())));
-        let (rows, note) = match crate::pace::slice(&lake.node, "keys", count).await { // (timed out too: it ran, and owes its rest)
+        let counted_now = crate::pace::slice(&lake.node, "keys", count).await; // (timed out too: it ran, and owes its rest)
+        ran = true;
+        let (rows, note) = match counted_now {
             Ok(Ok(Some(n))) => (Some(n), None),
             Ok(Ok(None)) => continue, // (a fact with no columns: nothing said)
             Ok(Err(e)) => {
                 if kept.warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), version) == Some(version) {
-                    continue; // (written and logged at this version already: tried again each sweep, so an error that passes counts then)
+                    // (written and logged at this version already: tried again as the order comes round to it, so an error that
+                    // passes counts then; the next sweep starts after it, so one that keeps failing slowly holds back none of
+                    // the facts after it, 12-13 audit L2)
+                    reached = Some(key);
+                    continue;
                 }
                 let note = format!("{e:#}");
                 eprintln!("key fact {} of {object}: its count failed: {note}", c.name); // (once per version)
@@ -242,7 +248,7 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
             counted.insert(key.clone(), version); // (a failed count is not: the next sweep tries it again)
         }
         out.push(Counted { object: object.clone(), fact: c.name.clone(), version, at: crate::clock::wall_us() as i64, rows, note });
-        reached = Some(key); // (the last one written: the rows say it, so a node that starts to lead reads it back)
+        reached = Some(key); // (the last one reached; the rows say the last written, so a node that starts to lead reads that back)
     }
     Ok((out, reached))
 }

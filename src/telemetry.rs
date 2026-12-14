@@ -84,7 +84,7 @@ impl SpanKinds { pub(crate) fn add(&mut self, k: &'static SpanKind) { self.0.pus
 
 /// A statement's span (`statement_ended`), as the observability page's table says it.
 const STATEMENT_SPAN: SpanKind = SpanKind {
-    span: "the statement's first word, upper case (`SELECT`, `INSERT`)",
+    span: "the letters its statement starts with, upper case (`SELECT`, `INSERT`; `STATEMENT` when it starts with none)",
     kind: "server",
     made_for: "each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own",
     attributes: "`db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE",
@@ -398,7 +398,7 @@ async fn post(lake: &Lake, url: &str, payload: Value) -> anyhow::Result<()> {
     for (k, v) in decoded(&env::get("OTEL_EXPORTER_OTLP_HEADERS").unwrap_or_default()) {
         headers.insert(HeaderName::from_bytes(k.as_bytes())?, HeaderValue::from_str(&v)?);
     }
-    let client = lake.node.net.client(crate::net::Policy::ENDPOINT);
+    let client = lake.node.net.client(crate::net::Policy::Endpoint { origin_only: true }); // (its headers carry the backend's key: a redirect elsewhere is not followed, 12-14 audit L9)
     let limit = Duration::from_millis(env::value::<u64>("OTEL_EXPORTER_OTLP_TIMEOUT").max(1));
     let request = client.post(url).headers(headers).header(reqwest::header::CONTENT_TYPE, "application/json").body(serde_json::to_vec(&payload)?);
     let answer = crate::fetch::send(crate::net::timeout(request, limit)).await?;
@@ -488,10 +488,10 @@ pub(crate) struct Ended<'a> {
     pub took: Duration,
 }
 
-/// A statement's span, finished and queued (`Tracing::queued`): a SERVER span named by its first word, upper case. Its text
-/// and an error's message are never sent (either may hold data: the database conventions leave the text opt-in).
+/// A statement's span, finished and queued (`Tracing::queued`): a SERVER span named by its first word (`span_name`). Its
+/// text and an error's message are never sent (either may hold data: the database conventions leave the text opt-in).
 pub(crate) fn statement_ended(lake: &Lake, begun: Begun, sql: &str, ended: Ended) {
-    let word = crate::text::first_words(sql, 1).into_iter().next().unwrap_or_else(|| "STATEMENT".to_string()); // (upper case)
+    let word = span_name(sql);
     let mut attributes = vec![
         kv("db.system.name", "pondra".into()),
         kv("db.namespace", crate::ddl::lake_name(lake)),
@@ -634,9 +634,35 @@ const SPANS_DROPPED: Metric = Metric {
     process: false,
 };
 
+/// A statement's span name: its first word's leading letters, upper case, at most `NAME_MOST` (`SELECT'secret'` is SELECT:
+/// no literal reaches a span's name, 12-14 audit L10); STATEMENT when it starts with none (`(SELECT 1)`, only comments).
+fn span_name(sql: &str) -> String {
+    let word: String = crate::text::first_word(sql).chars().take_while(char::is_ascii_alphabetic).take(NAME_MOST).collect();
+    match word.is_empty() {
+        true => "STATEMENT".into(),
+        false => word.to_ascii_uppercase(),
+    }
+}
+
+/// The most letters a span's name takes of its statement's first word: past the longest SQL has (`DEALLOCATE`, `CHECKPOINT`),
+/// and a bound on what a word that is none makes.
+const NAME_MOST: usize = 24;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A span's name is its statement's first word's leading letters, upper case and bounded: never a literal glued to it.
+    #[test]
+    fn a_span_is_named_by_its_first_words_letters() {
+        assert_eq!(span_name("select 1"), "SELECT");
+        assert_eq!(span_name("  -- a note\n/* and */ insert INTO t VALUES (1)"), "INSERT", "past comments");
+        assert_eq!(span_name("SELECT'secret'"), "SELECT", "no literal glued to the word");
+        assert_eq!(span_name("COPY(SELECT 1) TO 'f'"), "COPY");
+        assert_eq!(span_name("(SELECT 1)"), "STATEMENT", "no word first");
+        assert_eq!(span_name("-- only a comment"), "STATEMENT");
+        assert_eq!(span_name(&"x".repeat(100)), "X".repeat(NAME_MOST), "bounded");
+    }
 
     /// Unset or `http/json` sends; any other protocol (an SDK's `http/protobuf`, `grpc`) is refused, naming the variable and the value,
     /// for the metrics', the spans' and the general one.
