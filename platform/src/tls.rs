@@ -334,13 +334,13 @@ pub struct Peer {
 impl Peer {
     /// Is this connection taken? Over TLS; plain only from this machine, or when TLS is off or
     /// optional (a password or a token never crosses a network in the clear).
-    pub fn allowed(&self) -> bool { self.tls || self.local || tls().is_none_or(|t| t.optional) }
+    pub fn allowed(&self) -> bool { listening().allowed(self.tls, self.local) }
 
     /// Is it a node's (for the nodes' key)? With mutual TLS, only with the authority's certificate.
     pub fn may_be_node(&self) -> bool { self.signed || self.local || tls().is_none_or(|t| t.ca.is_none()) }
 
-    /// May a password cross this connection? (The rule of `may_send_password`, for a connection in hand.)
-    pub fn may_send_password(&self) -> bool { password_ok(self.tls, self.local, tls().is_some()) }
+    /// May a password cross this connection? (`net::Listening::may_send_password`, the doors' one rule.)
+    pub fn may_send_password(&self) -> bool { listening().may_send_password(self.tls, self.local) }
 
     /// The address a request comes from, as failed sign-ins are counted (`auth::guessing`) and pages on
     /// this machine are told apart (`from_here`): this connection's; from this machine, the client's that
@@ -451,15 +451,10 @@ fn named(headers: &axum::http::HeaderMap, key: Option<&str>) -> Option<std::net:
     addr.parse().ok()
 }
 
-/// May a password cross a connection from `addr`? Over TLS, from this machine, or with no TLS set up at
-/// all. Under `PONDRA_TLS=optional` a plain connection from another machine may carry a token, never a
-/// password. Postgres's cleartext sign-in calls it (`pg.rs`); Flight's Basic handshake and Kafka's SASL/PLAIN
-/// use its `Peer`'s method, the same rule (`Peer::may_send_password`).
-pub fn may_send_password(secure: bool, addr: SocketAddr) -> bool { password_ok(secure, addr.ip().is_loopback(), tls().is_some()) }
-
-/// The rule behind both of `may_send_password`, on what they know (a plain function, so a test can
-/// state every case without setting TLS up, which can only be done once per process).
-fn password_ok(secure: bool, local: bool, tls_set_up: bool) -> bool { secure || local || !tls_set_up }
+/// How this process's doors take a connection (`net::Listening`), from its TLS as read at start (`init`): the host hands
+/// it to a door it starts (Postgres's, `pg::Door`), and `Peer`'s rules are the same one. Flight's Basic handshake and
+/// Kafka's SASL/PLAIN ask theirs of a `Peer` (`Peer::may_send_password`).
+pub fn listening() -> crate::net::Listening { crate::net::Listening { set_up: tls().is_some(), optional: tls().is_some_and(|t| t.optional) } }
 
 #[cfg(test)]
 mod tests {
@@ -616,14 +611,6 @@ mod tests {
     }
 
     #[test]
-    fn a_password_crosses_only_tls_this_machine_or_with_no_tls_set_up() {
-        assert!(password_ok(true, false, true), "over TLS, from anywhere");
-        assert!(password_ok(false, true, true), "plain, from this machine");
-        assert!(password_ok(false, false, false), "plain from anywhere, with no TLS set up at all");
-        assert!(!password_ok(false, false, true), "plain from another machine, with TLS set up: a token only");
-    }
-
-    #[test]
     fn a_client_named_is_taken_only_with_the_servers_key() {
         let key = "0123456789abcdef0123";
         let said = |v: &str| { let mut h = axum::http::HeaderMap::new(); h.insert(CLIENT, v.parse().unwrap()); h };
@@ -672,19 +659,14 @@ mod tests {
     #[test]
     fn a_plain_connection_from_this_machine_may_send_a_password() {
         let local = SocketAddr::from(([127, 0, 0, 1], 9));
-        assert!(may_send_password(false, local));
+        assert!(listening().may_send_password(false, local.ip().is_loopback()));
         assert!(Peer { addr: local, tls: false, signed: false, local: true }.may_send_password());
     }
 }
 
-/// Postgres: is a client taken, TLS or not (`pg.rs`, `dbserver.rs`)?
-pub fn pg_allowed(secure: bool, addr: SocketAddr) -> bool { Peer { addr, tls: secure, signed: false, local: addr.ip().is_loopback() }.allowed() }
-
-/// What a refused plain connection is told.
-pub const PLAIN: &str = "this node takes TLS from other machines (https://, sslmode=require, security.protocol=SSL)";
-
-/// What a password refused on a plain connection from another machine is told (`may_send_password`).
-pub const PASSWORD_PLAIN: &str = "a password crosses only TLS from another machine: use https://, or a token";
+/// Postgres: is a client taken, TLS or not (`dbserver.rs`, before it hands the connection on; its door asks its own
+/// `Listening`)?
+pub fn pg_allowed(secure: bool, addr: SocketAddr) -> bool { listening().allowed(secure, addr.ip().is_loopback()) }
 
 /// The header `pondra serve --lakes` names its client's address in, on what it passes to a database's
 /// node: that node sees only the server, on this machine (`Peer::client`). It reads `<key> <address>`,
