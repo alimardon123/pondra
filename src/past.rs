@@ -163,8 +163,15 @@ pub(crate) fn as_of(meta: &TableMeta, n: u64) -> bool {
 /// `meta`'s rows at `at`, in its stored names: a keyed table's (`keyed`), or an append table's made by then and the old
 /// versions of those changed since (`table`). `local`: the name its rows in the log are under. `kept`: a table set
 /// aside's `$deleted`, kept with it (`Was`).
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 #[allow(clippy::too_many_arguments)]
-async fn rows_then(lake: &Lake, ctx: &SessionContext, local: &str, meta: &Arc<TableMeta>, kept: &Option<Option<Arc<TableMeta>>>, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
+fn rows_then<'a>(lake: &'a Lake, ctx: &'a SessionContext, local: &'a str, meta: &'a Arc<TableMeta>, kept: &'a Option<Option<Arc<TableMeta>>>, at: &'a At, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
+    Box::pin(rows_then_body(lake, ctx, local, meta, kept, at, upto, sys, scope))
+}
+
+/// `rows_then`'s body, as its box polls it.
+#[allow(clippy::too_many_arguments)]
+async fn rows_then_body(lake: &Lake, ctx: &SessionContext, local: &str, meta: &Arc<TableMeta>, kept: &Option<Option<Arc<TableMeta>>>, at: &At, upto: Option<u64>, sys: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
     if !meta.key.is_empty() {
         return keyed(lake, ctx, local, meta, at, upto, sys, scope).await;

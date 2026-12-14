@@ -227,40 +227,6 @@ pub async fn resource(lake: &Lake, resource: &str) -> Option<Value> {
     Some(j!({"resource": resource, "authorization_servers": issuers, "bearer_methods_supported": ["header"], "scopes_supported": scopes, "resource_name": "Pondra"}))
 }
 
-/// Does a provider sign in people with no user here (`USERS 'any'`)? The Postgres port then asks anyone
-/// for a password, which may be such a token.
-pub async fn anyone(lake: &Lake) -> bool { providers(lake).await.is_ok_and(|a| a.iter().any(|(_, p)| p.any)) }
-
-/// The provider the Postgres port asks a name with no password to sign in through with OAUTHBEARER: the
-/// first, by name, that says `POSTGRES 'oauth'`; for a name no user has, one that takes `USERS 'any'` first,
-/// since only that one would sign it in. A name no user has is asked the way a user with no password is, so
-/// what the port offers never says whether a user of that name is here (its token is refused after).
-/// Its issuer and scopes, as psql 18 is told them (RFC 7628's error).
-pub async fn oauth_for(lake: &Lake, listed: bool) -> Option<(String, String)> {
-    let all = providers(lake).await.ok()?;
-    let oauth = || all.iter().filter(|(_, p)| p.postgres_oauth);
-    let (_, p) = oauth().find(|(_, p)| listed || p.any).or_else(|| oauth().next())?;
-    Some((p.issuer.trim_end_matches('/').to_string(), p.scopes.clone()))
-}
-
-/// OAUTHBEARER's first message (RFC 7628, from Kafka's clients and psql 18): `n,,` then
-/// `\x01auth=Bearer <token>\x01\x01`. None: not that message, or one with no `auth` (psql 18 asks with
-/// `auth=` empty first, to be told where the provider is).
-pub fn bearer(message: &[u8]) -> Option<String> {
-    let value = sasl_pair(message, "auth")?;
-    crate::auth::Credential::of_header(Some(value)).token().map(String::from) // (as an Authorization header is read)
-}
-
-/// The value of `key=` in an RFC 7628 first message (`n,`/`y,` first, then `\x01`-separated `key=value` pairs, UTF-8):
-/// `bearer` reads `auth` this way, and a database server reads OAUTHBEARER's `database` extension (Kafka's
-/// `extension_database`, librdkafka's `sasl.oauthbearer.extensions`). The key must match exactly. An empty value is Some("").
-pub fn sasl_pair<'a>(message: &'a [u8], key: &str) -> Option<&'a str> {
-    if !(message.starts_with(b"n,") || message.starts_with(b"y,")) {
-        return None;
-    }
-    let text = std::str::from_utf8(message).ok()?;
-    text.split('\x01').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-}
 
 // ---------------------------------------------------------------- a token checked
 
@@ -659,24 +625,5 @@ mod tests {
         let c = j!({"groups": ["a"], "realm_access": {"roles": ["r"]}, "https://acme.com/roles": ["u"]});
         assert_eq!((claim(&c, "groups"), claim(&c, "realm_access.roles"), claim(&c, "https://acme.com/roles")), (&j!(["a"]), &j!(["r"]), &j!(["u"])));
         assert_eq!(claim(&c, "realm_access.nope"), &Value::Null);
-    }
-
-    #[test]
-    fn bearers() {
-        // (RFC 7628's first message: Kafka's clients and psql 18; psql's first asks with `auth=` empty)
-        assert_eq!(bearer(b"n,,\x01auth=Bearer eyJ.a.b\x01\x01").as_deref(), Some("eyJ.a.b"));
-        assert_eq!(bearer(b"n,a=ana,\x01host=h\x01auth=bearer t\x01\x01").as_deref(), Some("t"));
-        assert_eq!(bearer(b"n,,\x01auth=\x01\x01"), None);
-        assert_eq!(bearer(b"\0ana\0secret"), None); // (PLAIN's)
-        assert_eq!(bearer(b"n,,\x01auth=Basic YQ==\x01\x01"), None);
-    }
-
-    #[test]
-    fn sasl_pairs() {
-        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01database=Sales\x01\x01", "database"), Some("Sales"));
-        assert_eq!(sasl_pair(b"n,,\x01databases=x\x01\x01", "database"), None); // (the key matches exactly)
-        assert_eq!(sasl_pair(b"n,,\x01database=\x01\x01", "database"), Some(""));
-        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01\x01", "database"), None);
-        assert_eq!(sasl_pair(b"\0ana\0database=x", "database"), None); // (PLAIN's: not an RFC 7628 message)
     }
 }

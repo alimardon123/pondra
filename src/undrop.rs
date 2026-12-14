@@ -169,7 +169,7 @@ pub async fn undrop(lake: &Lake, kind: &str, name: &str, by: &crate::auth::Princ
             anyhow::bail!("{name}'s definition doesn't read back as a statement: {}", kept.made);
         };
         for d in ds {
-            Box::pin(crate::ddl::apply(lake, d, by)).await.with_context(|| format!("making {kind} {name} again"))?;
+            crate::ddl::apply(lake, d, by).await.with_context(|| format!("making {kind} {name} again"))?;
         }
     }
     let puts = kept.records.into_iter().map(|(k, v)| (k, json(&v))).collect();

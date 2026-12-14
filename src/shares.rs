@@ -123,7 +123,7 @@ pub(crate) static ENTRIES: &[crate::statements::Statement] = &[
     entry(&["CREATE", "SHARE"], "a share: tables a recipient reads by Delta Sharing (ADR-045)").example(&["CREATE SHARE s_{n} COMMENT 'sales tables'", "SELECT count(*) AS n FROM pondra.shares WHERE share = 's_{n}'"]),
     entry(&["CREATE", "RECIPIENT"], "a recipient of shares, and its token").example(&["CREATE RECIPIENT r_{n} COMMENT 'a partner'", "SELECT count(*) AS n FROM pondra.recipients WHERE name = 'r_{n}'"]),
     entry(&["ALTER", "SHARE"], "a share's tables: ADD TABLE, REMOVE TABLE").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE SHARE s_{n}", "ALTER SHARE s_{n} ADD TABLE t_{n}", "SELECT count(*) AS n FROM pondra.shares WHERE share = 's_{n}' AND shared_as IS NOT NULL"]),
-    entry(&["ALTER", "RECIPIENT"], "a recipient's token, rotated").example(&["CREATE RECIPIENT r_{n}", "ALTER RECIPIENT r_{n} ROTATE TOKEN", "SELECT count(*) AS n FROM pondra.recipients WHERE name = 'r_{n}'"]),
+    entry(&["ALTER", "RECIPIENT"], "a recipient's token, rotated").example(&["CREATE RECIPIENT r_{n}", "CREATE RECIPIENT b_{n}", "ALTER RECIPIENT r_{n} ROTATE TOKEN", "SELECT count(*) AS n FROM pondra.recipients WHERE name = 'r_{n}' AND created > (SELECT created FROM pondra.recipients WHERE name = 'b_{n}')"]),
     entry(&["DROP", "SHARE"], "drops a share").example(&["CREATE SHARE s_{n}", "DROP SHARE s_{n}", "SELECT count(*) AS n FROM pondra.shares WHERE share = 's_{n}'"]),
     entry(&["DROP", "RECIPIENT"], "drops a recipient").example(&["CREATE RECIPIENT r_{n}", "DROP RECIPIENT r_{n}", "SELECT count(*) AS n FROM pondra.recipients WHERE name = 'r_{n}'"]),
 ];

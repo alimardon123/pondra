@@ -48,7 +48,7 @@ pub(crate) enum Prepared {
 }
 
 /// The updates a commit to an own table may hold; any other is refused by name (`taken`).
-const TAKEN: &[&str] = &["add-snapshot", "set-snapshot-ref", "add-schema", "set-current-schema", "set-properties", "remove-properties"];
+const TAKEN: &[&str] = &["add-snapshot", "set-snapshot-ref", "add-schema", "set-current-schema", "set-properties", "remove-properties", "set-statistics", "remove-statistics"];
 
 /// The updates that change the table's definition, not its rows: DEFINE, as `ALTER TABLE` asks.
 const DEFINES: &[&str] = &["add-schema", "set-current-schema", "set-properties", "remove-properties"];
@@ -61,6 +61,13 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
     let (pointer, folder) = crate::table_formats::own_pointer(name, meta).map_err(|e| bad(crate::codes::said(&e)))?;
     let (at, current) = crate::table_formats::own_metadata(lake, name, pointer).await.map_err(failed)?;
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
+    // (an engine's commit sent again once it is in: its snapshots are the table's, on the same manifest lists. Answered from the
+    // metadata, as `write_outside::done` answers an INSERT's, so its mark needs only the retry window, `store::kept_ms`; L1 N12)
+    let added = || updates.iter().filter(|u| u["action"] == "add-snapshot").map(|u| &u["snapshot"]);
+    let has = |s: &Value| current["snapshots"].as_array().into_iter().flatten().any(|c| c["snapshot-id"] == s["snapshot-id"] && c["manifest-list"] == s["manifest-list"]);
+    if job.is_none() && added().next().is_some() && added().all(has) {
+        return Ok(Prepared::Done(answer(&at, current)));
+    }
     let job = job_of(&current, &at, asked, &updates, job);
     if crate::write::recorded(lake, &job).await.map_err(failed)? {
         let now = lake.cat.meta(&crate::store::table_key(name)).await.map_err(failed)?.ok_or_else(|| bad(format!("no table {name}")))?;
@@ -73,6 +80,7 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
         return Ok(Prepared::Unchanged(answer(&at, current)));
     }
     taken(name, &updates)?;
+    statistics(lake, name, &folder, &current, &updates)?;
     let snapshots: Vec<&Value> = updates.iter().filter(|u| u["action"] == "add-snapshot").map(|u| &u["snapshot"]).collect();
     let mut schemas: HashSet<i64> = current["schemas"].as_array().into_iter().flatten().filter_map(|s| s["schema-id"].as_i64()).collect();
     let columns = match updates.iter().find(|u| u["action"] == "add-schema") {
@@ -146,10 +154,12 @@ pub(crate) async fn commit(app: &crate::app::App, name: &str, meta: &TableMeta, 
     }
 }
 
-/// Columns added to own table `name` (`columns`: each a name and a SQL type), at the end of its schema: its next metadata
-/// with the schema that adds them, and the record's columns, in one commit with the pointer's move under the leader's lock,
-/// all or none. The one way an own table gains a column: the door's `add-schema` takes the same path (`prepare`, `moved`),
-/// and SQL's `ALTER TABLE … ADD COLUMN` calls this later (step 9, piece 4). `job` once: run again, it answers as it is.
+/// Columns added to own table `name` (`columns`: each a name and its Arrow type's text, as `iceberg::primitive` takes it:
+/// `Utf8`, `Int64`), at the end of its schema: its next metadata with the schema that adds them, its name mapping naming them
+/// when it has one (as PyIceberg's and Java's own add-column do: an engine's file with no field ids is read by name), and the
+/// record's columns, in one commit with the pointer's move under the leader's lock, all or none. The one way an own table
+/// gains a column: the door's `add-schema` takes the same path (`prepare`, `moved`), and SQL's `ALTER TABLE … ADD COLUMN`
+/// calls this later (step 9, piece 4). `job` once: run again, it answers as it is.
 #[cfg_attr(not(test), allow(dead_code))] // (its tests call it now; SQL's ALTER TABLE … ADD COLUMN next, step 9 piece 4)
 pub(crate) async fn add_columns(app: &crate::app::App, name: &str, columns: &[(String, String)], job: &str, who: &crate::auth::Principal) -> anyhow::Result<Value> {
     let lake = &app.lake;
@@ -158,17 +168,25 @@ pub(crate) async fn add_columns(app: &crate::app::App, name: &str, columns: &[(S
     let (schema, _) = crate::read_iceberg::schema_of(&current)?;
     let mut fields = schema["fields"].as_array().cloned().unwrap_or_default();
     let mut id = current["last-column-id"].as_i64().unwrap_or(0);
-    for (column, sql_type) in columns {
-        let t = crate::iceberg::primitive(sql_type).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: column {column} of type {sql_type}: an own table gains a column of one of Iceberg's primitive types in 1.0")))?;
+    let mut mapping: Option<Vec<Value>> = current["properties"][NAME_MAPPING].as_str().map(|m| serde_json::from_str(m)).transpose()?;
+    for (column, arrow_type) in columns {
+        let t = crate::iceberg::primitive(arrow_type).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: column {column} of type {arrow_type}: an own table gains a column of one of Iceberg's primitive types in 1.0")))?;
         id += 1;
         fields.push(json!({"id": id, "name": column, "required": false, "type": t}));
+        if let Some(m) = &mut mapping {
+            m.push(json!({"field-id": id, "names": [column]}));
+        }
     }
     let mut added = schema.clone();
     added["fields"] = json!(fields);
     added["schema-id"] = json!(-1);
+    let mut updates = vec![json!({"action": "add-schema", "schema": added}), json!({"action": "set-current-schema", "schema-id": -1})];
+    if let Some(m) = mapping {
+        updates.push(json!({"action": "set-properties", "updates": {NAME_MAPPING: Value::Array(m).to_string()}}));
+    }
     let asked = json!({
         "requirements": [{"type": "assert-current-schema-id", "current-schema-id": current["current-schema-id"]}, {"type": "assert-last-assigned-field-id", "last-assigned-field-id": current["last-column-id"]}],
-        "updates": [{"action": "add-schema", "schema": added}, {"action": "set-current-schema", "schema-id": -1}],
+        "updates": updates,
     });
     // (the door's refusal as SQL's: a 409 is a statement to run again, a 403 a right missing)
     let said = |(status, body): Refusal| crate::codes::coded(match status.as_u16() { 409 => "40001", 403 => "42501", 400 => "0A000", _ => "XX000" }, body["error"]["message"].as_str().unwrap_or_default().to_string());
@@ -178,19 +196,41 @@ pub(crate) async fn add_columns(app: &crate::app::App, name: &str, columns: &[(S
     }
 }
 
-/// A commit's job, once (`write::recorded`): `job` when its caller has one, else its last snapshot's id (an engine's retry
-/// sends the same one), else what it asks on the metadata it read, `at` (a schema's or the properties' change: the same
-/// request again on the same table is the same change; sent again once the table moved on, it is another), under the
-/// table's uuid.
+/// A commit's job, once (`write::recorded`): `job` when its caller has one (`rest:{uuid}:job:{job}`, kept as that job is), else
+/// its last snapshot's id (an engine's retry sends the same one), else what it asks on the metadata it read, `at` (a schema's
+/// or the properties' change: the same request again on the same table is the same change; sent again once the table moved
+/// on, it is another), under the table's uuid. An engine's two are kept for the retry window (`store::kept_ms`).
 fn job_of(meta: &Value, at: &str, asked: &Value, updates: &[Value], job: Option<&str>) -> String {
     let uuid = meta["table-uuid"].as_str().unwrap_or_default();
     if let Some(job) = job {
-        return format!("rest:{uuid}:{job}");
+        return format!("rest:{uuid}:job:{job}");
     }
     match updates.iter().rev().find(|u| u["action"] == "add-snapshot").and_then(|u| u["snapshot"]["snapshot-id"].as_i64()) {
         Some(id) => format!("rest:{uuid}:{id}"),
         None => format!("rest:{uuid}:{}", &crate::text::hex(&crate::text::sha256(format!("{at}\n{asked}").as_bytes()))[..32]),
     }
+}
+
+/// A snapshot's statistics as an engine commits them (`set-statistics`: Trino's, in a second commit after its INSERT; L1 N11): a file in
+/// the table's `metadata/`, which its upkeep keeps while the snapshot is kept and lets go with it (`read_iceberg::upkeep`), of a snapshot
+/// the table has or the commit adds. Refused by name (400) otherwise. `remove-statistics` takes a snapshot's out, if it has one.
+fn statistics(lake: &Lake, name: &str, folder: &str, current: &Value, updates: &[Value]) -> Result<(), Refusal> {
+    let metadata = format!("{folder}metadata/");
+    let had = |id: i64| current["snapshots"].as_array().into_iter().flatten().any(|s| s["snapshot-id"].as_i64() == Some(id));
+    let adds = |id: i64| updates.iter().any(|u| u["action"] == "add-snapshot" && u["snapshot"]["snapshot-id"].as_i64() == Some(id));
+    for u in updates.iter().filter(|u| u["action"] == "set-statistics") {
+        let st = &u["statistics"];
+        let path = st["statistics-path"].as_str().unwrap_or_default();
+        let inside = lake.inside(path).is_some_and(|p| p.starts_with(&metadata) && !p.split('/').any(|part| part == ".." || part == "."));
+        if !inside {
+            return Err(bad(format!("{name}: set-statistics: its file {path} isn't in the table's metadata/: an own table's files are in its folder")));
+        }
+        let id = st["snapshot-id"].as_i64();
+        if !id.is_some_and(|i| had(i) || adds(i)) || u["snapshot-id"].as_i64().is_some_and(|i| Some(i) != id) {
+            return Err(bad(format!("{name}: set-statistics of snapshot {}: not a snapshot the table has", st["snapshot-id"])));
+        }
+    }
+    Ok(())
 }
 
 /// Is every update one an own table takes, in an order it takes? Each other is refused naming why (400): what does it in

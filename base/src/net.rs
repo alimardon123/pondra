@@ -5,6 +5,9 @@
 //! as the machine is (natively `os::Net`; on a page, its fetch); what calls out with no node at hand (the command line's
 //! own calls, a model's API) asks the process's (`process`). A request sets its own time limit (`timeout`): a
 //! client has none.
+//!
+//! And the other way, the rule a door takes a connection by (`Listening`): what TLS lets cross a plain one, which the
+//! host reads from its TLS (natively `tls::listening`) and hands each door it starts, with the words of its refusals.
 use anyhow::{Result, ensure};
 use object_store::client::{ClientOptions, HttpClient, HttpConnector};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -370,9 +373,46 @@ pub(crate) fn reaches_no_proxy(test: &str, asks: impl FnOnce()) {
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the child's own check: {}", String::from_utf8_lossy(&out.stdout));
 }
 
+/// How this process's doors take a connection, from what its TLS is: whether it is set up, and whether it is optional
+/// (`PONDRA_TLS=optional`). Fixed once the process reads its TLS, so a host hands one to each door it starts. A password
+/// or a token never crosses a network in the clear: what a plain connection from another machine may carry is decided
+/// here, for every door.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Listening {
+    pub set_up: bool,
+    pub optional: bool,
+}
+
+impl Listening {
+    /// Is a connection taken? Over TLS; plain only from this machine (`local`), or when TLS is off or optional.
+    pub fn allowed(self, secure: bool, local: bool) -> bool { secure || local || !self.set_up || self.optional }
+
+    /// May a password cross it? Over TLS, from this machine, or with no TLS set up at all. Under `PONDRA_TLS=optional` a
+    /// plain connection from another machine may carry a token, never a password.
+    pub fn may_send_password(self, secure: bool, local: bool) -> bool { secure || local || !self.set_up }
+}
+
+/// What a refused plain connection is told.
+pub const PLAIN: &str = "this node takes TLS from other machines (https://, sslmode=require, security.protocol=SSL)";
+
+/// What a password refused on a plain connection from another machine is told (`Listening::may_send_password`).
+pub const PASSWORD_PLAIN: &str = "a password crosses only TLS from another machine: use https://, or a token";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each case of the doors' rule, with no TLS set up for real (which a process does only once).
+    #[test]
+    fn a_plain_connection_carries_a_password_only_from_this_machine_or_with_no_tls() {
+        let (on, optional, off) = (Listening { set_up: true, optional: false }, Listening { set_up: true, optional: true }, Listening::default());
+        assert!(on.may_send_password(true, false), "over TLS, from anywhere");
+        assert!(on.may_send_password(false, true), "plain, from this machine");
+        assert!(off.may_send_password(false, false), "plain from anywhere, with no TLS set up at all");
+        assert!(!on.may_send_password(false, false), "plain from another machine, with TLS set up: a token only");
+        assert!(!optional.may_send_password(false, false) && optional.allowed(false, false), "optional: taken, but a token only");
+        assert!(!on.allowed(false, false) && on.allowed(true, false) && on.allowed(false, true) && off.allowed(false, false), "taken");
+    }
 
     /// A store a reader's temporary secret makes never goes through a proxy the environment names, which would resolve
     /// the names itself, past the `Public` policy's resolver (audit 10-30 M8); an admin's store is object_store's own.

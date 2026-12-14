@@ -1902,8 +1902,8 @@ mod tests {
     }
 
     /// `kept_ms` by kind and by job: the named window for a job a client named (its name not starting `auto-`), the retry
-    /// window for an id that starts `auto-` (a client's own, whatever follows it) and for a transaction or a COPY, nothing
-    /// for the rest.
+    /// window for an id that starts `auto-` (a client's own, whatever follows it), for a transaction or a COPY, and for an
+    /// engine's commit to an own Iceberg table (`job:rest:`, unless its caller named its job), nothing for the rest.
     #[test]
     fn kept_ms_is_by_kind_and_job() {
         let (named, retry) = (crate::store::retention_ms(), retry_ms());
@@ -1926,6 +1926,10 @@ mod tests {
             ("copy:0123456789abcdef0123456789abcdef", retry),
             ("job:load:{\"folder\":\"f\"}", 0),
             ("job:iceberg:snap", 0),
+            ("job:rest:0b7e3a52-4c1d-4f7e-9a3b-2d1e5f6a7b8c:5180331842563001234", retry),
+            ("job:rest:0b7e3a52-4c1d-4f7e-9a3b-2d1e5f6a7b8c:0123456789abcdef0123456789abcdef", retry),
+            ("job:rest:0b7e3a52-4c1d-4f7e-9a3b-2d1e5f6a7b8c:job:nightly", named),
+            ("job:rest:0b7e3a52-4c1d-4f7e-9a3b-2d1e5f6a7b8c:job:auto-9", retry),
             ("job:nightly", named),
             ("job:auto-3", retry),
             ("kafka:topic", 0),
