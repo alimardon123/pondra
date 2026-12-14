@@ -935,6 +935,12 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         return Ok(axum::Json(current));
     }
     if let Some(to) = rollback(&current["metadata"], &asked) {
+        to.map_err(door)?;
+        // (one engine's change at a time, as a definition's below: its requirements checked against the table as it is once
+        // the lock is held, so two rollbacks from one snapshot can't both pass, audit 12-13 L8)
+        let _held = defining(&app, &lake, &name).await?;
+        let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
+        let Some(to) = rollback(&current["metadata"], &asked) else { return Err(conflict(format!("{name} changed while its rollback waited: send it again"))) };
         let (id, back) = to.map_err(door)?;
         requirements(&name, &current["metadata"], &asked).map_err(door)?;
         if current["metadata"]["current-snapshot-id"].as_i64() == Some(id) {
@@ -952,11 +958,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
     if updates.iter().any(|u| alters(u["action"].as_str().unwrap_or_default())) && !updates.iter().any(|u| u["action"] == "add-snapshot") {
         // (one engine's change of a table's definition at a time, the cluster over: its requirements are checked against
         // the table as it is once the lock is held, so two changes made from one version can't both pass, audit 12-13 L8)
-        let wait = std::time::Duration::from_secs(10);
-        let held = crate::iceberg::defining(&app, &lake, &name, wait).await.map_err(|e| match crate::codes::of(&e) {
-            "55P03" => conflict(format!("{name}: another engine's change of its definition held it for {}s: send this one again", wait.as_secs())),
-            code => exception(code, crate::codes::said(&e), Doing::Commit),
-        })?;
+        let held = defining(&app, &lake, &name).await?;
         let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
         requirements(&name, &current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
@@ -984,6 +986,16 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         Some(c) => commit(&app, &lake, vec![c]).await.map(axum::Json),
         None => Ok(axum::Json(current)), // (this commit is in already: a retry, answered as it was)
     }
+}
+
+/// The lock an engine's change of table `name` holds while its requirements are checked and its statements run
+/// (`iceberg::defining`): a wait past 10 s is a 409, which its engine sends again.
+async fn defining(app: &crate::statement::App, lake: &Lake, name: &str) -> Result<crate::iceberg::Defining, Refusal> {
+    let wait = std::time::Duration::from_secs(10);
+    crate::iceberg::defining(app, lake, name, wait).await.map_err(|e| match crate::codes::of(&e) {
+        "55P03" => conflict(format!("{name}: another engine's change of it held it for {}s: send this one again", wait.as_secs())),
+        code => exception(code, crate::codes::said(&e), Doing::Commit),
+    })
 }
 
 /// The table as the catalog answers it once a change made with Pondra's SQL is published (on the leader: this node sees
