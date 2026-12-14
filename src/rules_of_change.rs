@@ -853,10 +853,6 @@ impl Change {
 
     /// What a whole run reads at most: every row of the tables, and of the view (`rerun::old_rows`, every key).
     pub fn whole(&self) -> u64 { self.tables + self.view }
-
-    /// What a GROUP BY over joins reads to weigh a run from its change (`weighable`): the rows written and taken out, and
-    /// `others` (a keyed table's change, counted whole as it was and as it is).
-    pub fn to_weigh(&self) -> u64 { [self.took, self.others].into_iter().fold(self.wrote, u64::saturating_add) }
 }
 
 /// How a run of a view kept by key goes (`pick`).
@@ -869,30 +865,33 @@ pub enum Pick {
 }
 
 /// How a run of a view kept by key goes, by what it reads (`Change`), and why, as the run says it: from the change, or
-/// whole when the change's reads pass a whole run's (a change that is most of its tables), so no run reads more than a
-/// whole one; a tie stays with the change. `rerun::to_run` asks it when the change keeps no first rows (`rerun::added`:
-/// those read the change and the view's rows, never more than whole). No session, no read, as `way`.
+/// whole when the change's reads pass three quarters of a whole run's (a change that is most of its tables), so no run
+/// reads more than a whole one; a tie stays with the change. Three quarters, not all: a run from the change also reads the
+/// old rows of the keys it touches, in its tables and in the view's, which the records can't count, and a change near a
+/// whole run's touches most keys (the never-slower bench, 2026-12-13: a window view's 300,000 rows written into 200,000,
+/// at least 0.86 of a whole run's rows, read 1.31 times its bytes). Whole is never slower than whole; a run from the
+/// change gives up at most a quarter of it there. `rerun::to_run` asks it when the change keeps no first rows
+/// (`rerun::added`: those read the change and the view's rows, never more than whole). No session, no read, as `way`.
 pub fn pick(c: &Change) -> (Pick, String) {
     let (change, whole) = (c.from_change(), c.whole());
     let said = format!("{} rows written and {} taken out since its last run", c.wrote, c.took);
-    match change > whole {
+    match change.saturating_mul(4) > whole.saturating_mul(3) {
         true => (Pick::Whole, format!("{said}, most of what it reads: run whole (at most {whole} rows read; from the change, at least {change})")),
         false => (Pick::Change, format!("{said}: the keys they touch are worked out again (at least {change} rows read; whole, at most {whole})")),
     }
 }
 
-/// Whether a GROUP BY over joins reads its change to weigh a run from it further (`rerun::by_steps`, J8 piece 2), once
-/// `pick` from the records alone keeps it (`c.others`: a keyed table's change, counted whole as it was and as it is): that
-/// read, the rows written and taken out and `others`, is lost when the weighing then sends the run whole, so it is read
-/// only where it is at most a fifth of a whole run's (P8: the read alone was 147 ms of a 187 ms tick whose whole run took
-/// 40; a change of 0.11-0.17 of whole still ran faster from its keys), and a weighing that runs whole holds the next ones
-/// off (`rerun::Timings::weighed`); one whose rows, at the last weighing's cost a row, would take more than half the last
-/// whole run's time (a fifth after a weighing that ran whole; never under 10 ms) isn't read either
-/// (`rerun::Timings::costly`). A tie stays with the change.
-pub fn weighable(c: &Change) -> (Pick, String) {
-    let (read, whole) = (c.to_weigh(), c.whole());
+/// Whether a GROUP BY over joins reads its log's part of its change to weigh a run from it further (`rerun::by_steps`,
+/// J8 P9), once its records' bound (no row read) sends it whole and `read` of its change's rows sit in its log: those are
+/// read only where they are at most a fifth of a whole run's (P8: a read of the change alone was 147 ms of a 187 ms tick
+/// whose whole run took 40; a change of 0.11-0.17 of whole still ran faster from its keys). A weighing that runs whole
+/// holds the next ones off (`rerun::Timings::weighed`), and one whose rows, at the last such read's cost a row, would take
+/// more than half the last whole run's time (a fifth after a weighing that ran whole; never under 10 ms) isn't read
+/// either (`rerun::Timings::costly`). A tie stays with the change.
+pub fn weighable(read: u64, c: &Change) -> (Pick, String) {
+    let whole = c.whole();
     match read > whole / 5 {
-        true => (Pick::Whole, format!("{} rows written and {} taken out since its last run: reading its change to weigh its joins would read {read} rows, more than a fifth of a whole run's ({whole}): run whole", c.wrote, c.took)),
+        true => (Pick::Whole, format!("{} rows written and {} taken out since its last run: weighing its joins would read {read} rows of its log, more than a fifth of a whole run's ({whole}): run whole", c.wrote, c.took)),
         false => (Pick::Change, String::new()),
     }
 }
@@ -1288,7 +1287,8 @@ mod tests {
     }
 
     /// G1d: from the change a run reads at least the change and its written rows again (once, when a WHERE under the view's
-    /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes the second.
+    /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes three
+    /// quarters of the second.
     #[test]
     fn pick_runs_whole_when_the_change_is_most_of_the_table() {
         let c = |wrote, took, tables, view| Change { wrote, took, tables, view, ..Default::default() };
@@ -1296,37 +1296,42 @@ mod tests {
         assert_eq!((p, why.as_str()), (Pick::Whole, "900 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 1010 rows read; from the change, at least 1800)"));
         let (p, why) = pick(&c(100, 0, 1_000, 10));
         assert_eq!((p, why.as_str()), (Pick::Change, "100 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 200 rows read; whole, at most 1010)"));
-        let (p, why) = pick(&Change { cut: true, ..c(900, 0, 1_000, 10) });
-        assert_eq!((p, why.as_str()), (Pick::Change, "900 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 900 rows read; whole, at most 1010)"), "a WHERE under its keys: the rows written count once");
+        let (p, why) = pick(&Change { cut: true, ..c(700, 0, 1_000, 10) });
+        assert_eq!((p, why.as_str()), (Pick::Change, "700 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 700 rows read; whole, at most 1010)"), "a WHERE under its keys: the rows written count once");
+        assert_eq!(pick(&c(700, 0, 1_000, 10)).0, Pick::Whole, "the same rows, each read again at its keys");
         assert_eq!(pick(&c(1_000, 1_000, 1_000, 10)).0, Pick::Whole, "another engine rewrote every file: each taken out and put in again");
         assert_eq!(pick(&c(200, 200, 1_000, 100)).0, Pick::Change, "a fifth of its rows replaced");
-        assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Change, "a tie stays with the change");
+        assert_eq!(pick(&c(150, 0, 300, 100)).0, Pick::Change, "three quarters of a whole run's is a tie: it stays with the change");
+        assert_eq!(pick(&c(151, 0, 300, 100)).0, Pick::Whole, "past three quarters");
+        assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Whole, "even with a whole run: the touched keys' old rows, uncounted, would pass it");
+        let (p, why) = pick(&c(300_000, 0, 500_601, 200_201));
+        assert_eq!((p, why.as_str()), (Pick::Whole, "300000 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 700802 rows read; from the change, at least 600000)"), "the never-slower bench's window view (it read 1.31 times a whole run's bytes from its change)");
         assert_eq!(pick(&c(0, 1_000, 0, 10)).0, Pick::Whole, "another engine took every file out: the view's rows go, read whole");
     }
 
     /// J8 piece 2 (P6): a GROUP BY over joins from its change reads, besides the change, what its steps read beside it
-    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass a whole run; a tie stays with the
-    /// change.
+    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass three quarters of a whole run; a
+    /// tie stays with the change.
     #[test]
     fn pick_weighs_what_a_joins_steps_and_work_out_read() {
         let c = Change { wrote: 3, took: 2, tables: 1_000, view: 100, cut: true, ..Default::default() };
         assert_eq!(c.from_change(), 5);
-        assert_eq!(pick(&Change { others: 50, at_keys: 1_045, ..c }).0, Pick::Change, "1,100 against 1,100");
-        assert_eq!(pick(&Change { others: 50, at_keys: 1_046, ..c }).0, Pick::Whole);
+        assert_eq!(pick(&Change { others: 50, at_keys: 770, ..c }).0, Pick::Change, "825 against 1,100: three quarters");
+        assert_eq!(pick(&Change { others: 50, at_keys: 771, ..c }).0, Pick::Whole);
         let (p, why) = pick(&Change { others: 10, at_keys: 30, ..c });
         assert!(p == Pick::Change && why.contains("at least 45 rows read; whole, at most 1100"), "{why}");
         assert_eq!(Change { others: u64::MAX, at_keys: 1, ..c }.from_change(), u64::MAX, "saturates, never wraps");
     }
 
-    /// J8 piece 2 (P8's finding): a GROUP BY over joins reads its change to weigh it only where that read, a keyed table's
-    /// change whole in `others`, is at most a fifth of a whole run's; a tie stays with the change.
+    /// J8 P9 (P8's finding): a GROUP BY over joins reads its log's part of its change to weigh it only where that read is
+    /// at most a fifth of a whole run's; a tie stays with the change.
     #[test]
     fn a_joins_change_is_read_to_weigh_only_below_a_fifth_of_whole() {
         let c = Change { wrote: 60, took: 40, tables: 900, view: 100, cut: true, ..Default::default() };
-        assert_eq!(weighable(&Change { others: 100, ..c }).0, Pick::Change, "200 against a fifth of 1,000");
-        assert_eq!(weighable(&Change { others: 101, ..c }).0, Pick::Whole, "201 against 200");
-        let (p, why) = weighable(&Change { others: 600, ..c });
-        assert_eq!((p, why.as_str()), (Pick::Whole, "60 rows written and 40 taken out since its last run: reading its change to weigh its joins would read 700 rows, more than a fifth of a whole run's (1000): run whole"), "a keyed table's change counted whole");
-        assert_eq!(weighable(&Change { others: u64::MAX, ..c }).0, Pick::Whole, "saturates, never wraps");
+        assert_eq!(weighable(200, &c).0, Pick::Change, "200 against a fifth of 1,000");
+        assert_eq!(weighable(201, &c).0, Pick::Whole, "201 against 200");
+        let (p, why) = weighable(700, &c);
+        assert_eq!((p, why.as_str()), (Pick::Whole, "60 rows written and 40 taken out since its last run: weighing its joins would read 700 rows of its log, more than a fifth of a whole run's (1000): run whole"));
+        assert_eq!(weighable(u64::MAX, &c).0, Pick::Whole);
     }
 }

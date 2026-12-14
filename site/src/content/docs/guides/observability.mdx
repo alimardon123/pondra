@@ -227,9 +227,9 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 |---|---|---|
 | `pondra_ack_copies` | gauge | the copies of a write its acknowledgement waits for now, the leader's among them: 1 is the bucket's alone (`--ack durable`, or `auto` in a lake of fewer than 3 nodes), 2 or more that many nodes, the bucket a moment later (`replicated`); its label is the node's `--ack` |
 | `pondra_ai_requests_total` | counter | requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again |
-| `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep) that failed; a rising count is a stall to look at |
-| `pondra_background_run_seconds_total` | counter | the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep), failed or not |
-| `pondra_background_runs_total` | counter | background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep), failed or not |
+| `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes) that failed; a rising count is a stall to look at |
+| `pondra_background_run_seconds_total` | counter | the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
+| `pondra_background_runs_total` | counter | background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
 | `pondra_background_seconds_total` | counter | time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE |
 | `pondra_bucket_turns` | gauge | requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter) |
 | `pondra_bucket_turns_most` | gauge | the most requests it had at once there so far |
@@ -269,12 +269,67 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |
 | `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
-| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead |
+| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `needs`, members lacking a fact the statement's functions need left out (a Python function, on a member without Python); `planned`, a shuffle whose members planned it apart, run here instead |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
 | `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
 | `pondra_visible_segment` | gauge | newest log segment readable here |
 | `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |
 {/* /metrics */}
+
+## OpenTelemetry
+
+A node can also push the same metrics to an OpenTelemetry collector, over OTLP with JSON. Nothing is sent
+unless an endpoint is set. The variables are OpenTelemetry's own, and the node reads them as the standard does:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | the collector's base URL. The node posts its metrics to `/v1/metrics` under it |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | none | the full URL the metrics are posted to, taken as it is. It wins over the base URL |
+| `OTEL_EXPORTER_OTLP_HEADERS` | none | headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d` |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | how often a node pushes, in milliseconds |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | how long a push may take, in milliseconds |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | `http/json` | the protocol. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each push, and the failure says so |
+| `OTEL_SDK_DISABLED` | `false` | `true` sends nothing, whatever else is set |
+| `OTEL_SERVICE_NAME` | `pondra` | the service's name in the resource |
+| `OTEL_RESOURCE_ATTRIBUTES` | none | more resource attributes, as `k=v,k2=v2` |
+
+The metrics are the ones `GET /metrics` gives, with the same names (`pondra_` and the name): a counter is sent as a
+cumulative sum that starts at the node's start, and a gauge as a gauge, each with its labels. The resource carries
+`service.name`, `service.version`, `service.instance.id` (the node's id), `pondra.lake` (the lake's name) and the
+attributes of `OTEL_RESOURCE_ATTRIBUTES`, whose values are percent-decoded as the headers' are. The node's own keys win
+over that list's, except `service.name`: it is `OTEL_SERVICE_NAME` when that is set, else the list's, else `pondra`. The node looks at the clock every 10 seconds and pushes once the export interval has
+passed since its last push, so with the default a collector gets a push a minute. A node that serves several lakes
+pushes for each lake, told apart by `pondra.lake`, as `GET /metrics` answers for each: the node-wide entries come
+once in each lake's push. The push goes out with the
+system's certificates and proxy settings, and never with the node's tokens.
+
+A collector that refuses a push, or can't be reached, does not stop the node. The failure counts in
+`pondra_background_failures_total{job="telemetry"}`, and the push waits, 1 second and then twice as long each
+time, up to 30 seconds, before it tries again.
+
+```bash norun
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+export OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20abc123'
+export OTEL_METRIC_EXPORT_INTERVAL=30000
+pondra serve --dir s3://my-bucket/lake
+```
+
+A collector that takes OTLP over HTTP on port 4318 needs its receiver turned on:
+
+```yaml norun
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug: {}
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+```
 
 ## The state of a node: GET /stats
 

@@ -66,18 +66,29 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
         }
         bail!("no table {t}");
     };
+    let mut given_at = None; // (I12b: a moment before ALTER TABLE … SET USING gave it to its format, read below as the Pondra table it was)
     if let Some(f) = meta.kept_by() {
         // (I9f: an own table's past is its format's snapshots, not Pondra's log: `own_then`)
         let at = when(home, &spec, scope).await?;
-        if spec.moment && matches!(at, At::Version(_)) {
+        if meta.in_place_of.is_some() && meta.made.is_some_and(|(v, ms)| before(&at, v, ms)) {
+            // (I12b: its entry then, kept aside by its give-out (`ddl::give_out`): `was` reads it, for the table's own readers. An own table takes
+            // no other's place (I9c, `replace::replaceable`), so its `in_place_of` is its give-out's; a database attached at a version before
+            // stands where the table was Pondra's, and reads it so)
+            given_at = Some(at);
+        } else if spec.moment && matches!(at, At::Version(_)) {
             // (R1, L1: a database attached AT (VERSION => n) stands at its commit n, which is none of the table's snapshots, and no commit
             // maps to a time: refused by name, never read as a snapshot id)
             return Err(crate::codes::coded("0A000", format!("{t} AT (…): {t} is kept by {f}: a database's version isn't one of its snapshots; read it AT (TIMESTAMP => …), or AT (VERSION => one of its snapshot ids)")));
+        } else {
+            return Ok((named, own_then(lake, ctx, t, &local, &meta, &at, scope).await?, attached));
         }
-        return Ok((named, own_then(lake, ctx, t, &local, &meta, &at, scope).await?, attached));
+    } else {
+        readable(t, &meta)?;
     }
-    readable(t, &meta)?;
-    let at = when(home, &spec, scope).await?;
+    let at = match given_at {
+        Some(at) => at,
+        None => when(home, &spec, scope).await?,
+    };
     let Was { meta, deleted: kept, name: local, upto } = was(lake, t, meta, local, &at, upto, scope).await?;
     let kept: Option<Option<Arc<TableMeta>>> = kept.map(|d| d.map(Arc::new)); // (Some: a table set aside, and its `$deleted` kept with it)
     readable(t, &meta)?; // (the table it replaced, when the asked time is before that)
@@ -289,16 +300,21 @@ struct Was {
 /// The table it replaced is another object, as a dropped one is (11-29 audit H1): only one who may read every table (an
 /// admin, a token, the node's own work) reads it. A grant on the name now is the new table's, and would show the old one's
 /// columns and rows that a replace left out. (UNDROP's own right is Define's: taking it back is not reading it.)
+/// An own table given to its format (I12b) reads the entry its give-out kept aside the same way, for whoever reads the table.
 async fn was(lake: &Lake, t: &str, mut meta: Arc<TableMeta>, mut name: String, at: &At, mut upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Was> {
     let mut deleted = None;
     while let (Some((v, ms)), Some(key)) = (meta.made, meta.in_place_of.clone()) {
         if !before(at, v, ms) {
             break;
         }
-        if !scope.whole() {
+        // (I12b: an own table's past before its give-out is its own, its readers': only a replaced table is another)
+        if !scope.whole() && meta.kept_by().is_none() {
             return Err(crate::codes::coded("42501", format!("permission denied: {t} AT (…) before version {v} ({}) reads the table CREATE OR REPLACE replaced then, another table, which only one who may read every table reads: ask an admin, or read {t} AT a moment after the replace", stamp(ms))));
         }
         let Some(old) = lake.cat.get::<crate::ddl::Dropped>(&key).await? else {
+            if let Some(f) = meta.kept_by() {
+                return Err(crate::codes::coded("22023", format!("{t} AT (…): ALTER TABLE {t} SET USING {f} gave it to {f} at version {v} ({}), and its past before that is no longer kept (its retention passed)", stamp(ms))));
+            }
             bail!("{t} AT (…): CREATE OR REPLACE made {t} anew at version {v} ({}), and the table it replaced is no longer kept (it is kept for its retention, until UNDROP takes it back)", stamp(ms));
         };
         name = crate::ddl::aside_name(&key).unwrap_or(&name).to_string();

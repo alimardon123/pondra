@@ -21,6 +21,7 @@ pub struct Metrics {
     pub join_filters: AtomicU64, // shuffled joins whose probe side's scans took the merged build keys' filter (step 11.8)
     pub fewer_release: AtomicU64, // statements worth spreading that left out live members running another release…
     pub fewer_planned: AtomicU64, // …and shuffles given up on because members of its release planned it apart
+    pub fewer_needs: AtomicU64, // statements worth spreading that left out live members lacking a fact one of its functions needs (`needs`)
     pub streamed_failed: AtomicU64, // streamed shuffles that failed and ran again one step after another…
     pub streamed_out_of_room: AtomicU64, // …and of them those out of disk or memory (53xxx): what the SF10 gate counts
     pub steps_rerun_lost: AtomicU64, // a shuffle's steps of a member gone, run again on the member that stands in for it (step 11.5)…
@@ -58,8 +59,8 @@ pub struct Metrics {
 }
 
 /// The background loops a node counts the failures of: tiering, publishing, window emission, streaming tasks, checkpoints,
-/// the monitors' sweep.
-pub const JOBS: [&str; 6] = ["tiering", "publish", "emission", "tasks", "checkpoint", "monitors"];
+/// the monitors' sweep, the telemetry pushes (`telemetry`).
+pub const JOBS: [&str; 7] = ["tiering", "publish", "emission", "tasks", "checkpoint", "monitors", "telemetry"];
 
 impl Metrics {
     pub fn job_failed(&self, job: &str) {

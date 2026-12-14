@@ -15,6 +15,7 @@
 //! nothing that needs the new format is written until the last older node has gone; asked for
 //! before that, it is refused by name.
 use crate::members::Members;
+use crate::needs::Need;
 use crate::store::{Catalog, Lake};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -74,7 +75,7 @@ use std::time::Duration;
 /// name, and so fills or emits it again, and drops when it writes the view's entry again (`JOB_IDS`).
 /// 28: a GROUP BY over joins kept by key (`Rerun::joins` its tables, its ticks from its steps' keys, J8 piece 2), which a
 /// node from before runs as windows over a join and refuses at each tick (`JOINED_KEYS`).
-/// 29: a table another format keeps (`TableMeta::kept_by`: CREATE TABLE … USING iceberg, I9c), or a schema's or the database's default_table_format naming one, which a node from before reads and writes as Pondra's own (`OWN_TABLES`).
+/// 29: a table another format keeps (`TableMeta::kept_by`: CREATE TABLE … USING iceberg, I9c, or ALTER TABLE … SET USING iceberg, I12a), or a schema's or the database's default_table_format naming one, which a node from before reads and writes as Pondra's own (`OWN_TABLES`).
 pub const FORMAT: u32 = 29;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
@@ -208,7 +209,7 @@ pub const JOINED_KEYS: u32 = 28;
 
 /// The format whose tables another format keeps (I9c: `CREATE TABLE … USING iceberg`, `TableMeta::kept_by`), and stored non-Pondra
 /// defaults (`ddl::own_default`), which a node from before reads and writes as Pondra's own. A lake moves to it only by `require`,
-/// at the first CREATE TABLE … USING iceberg (`write::kept_refused` on the node, `write::kept_first` on the leader) and as such a
+/// at the first CREATE TABLE … USING iceberg (`write::kept_refused` on the node, `write::kept_first` on the leader), or ALTER TABLE … SET USING iceberg (`ddl::give_out`, on the leader), and as such a
 /// default is stored. (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const OWN_TABLES: u32 = 29;
 
@@ -397,6 +398,33 @@ async fn look(lake: &Lake, n: u32, wait: Duration) -> Result<Look> {
 /// A heartbeat's answer: each live member's release, as JSON (`Cluster::releases`), which a follower spreads its queries by
 /// (`Members::alike`). A header, so a follower of an older release reads the answer's body as it always did.
 pub const RELEASES_HEADER: &str = "x-pondra-releases";
+
+/// A beat says what its member offers that its members may lack (`needs::reported`): its words, joined by `,` (`offers_header`).
+pub const OFFERS_HEADER: &str = "x-pondra-offers";
+
+/// A heartbeat's answer: each live member's offers, as JSON of their words (`Cluster::offers`), which a follower reads
+/// beside its releases (`offers_of`). A header, as `RELEASES_HEADER` is.
+pub const OFFERS_OF_HEADER: &str = "x-pondra-offers-of";
+
+/// A member's reported facts as a beat's header value (`OFFERS_HEADER`).
+pub fn offers_header(reported: &[Need]) -> String { reported.iter().map(|n| n.word()).collect::<Vec<_>>().join(",") }
+
+/// The facts a beat says (`OFFERS_HEADER`); a word this build doesn't know is skipped. None or empty: none.
+pub fn offers_said(headers: &http::HeaderMap) -> Vec<Need> {
+    headers.get(OFFERS_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().split(',').filter_map(Need::named).collect()
+}
+
+/// Each live member's offers as JSON of their words (`OFFERS_OF_HEADER`, and `/stats`' `offers`).
+pub fn offers_json(offers: &std::collections::BTreeMap<String, Vec<Need>>) -> serde_json::Value {
+    let words = |o: &Vec<Need>| serde_json::Value::from(o.iter().map(|n| n.word()).collect::<Vec<_>>());
+    serde_json::Value::Object(offers.iter().map(|(a, o)| (a.clone(), words(o))).collect::<serde_json::Map<String, serde_json::Value>>())
+}
+
+/// The offers a leader's answer says (`OFFERS_OF_HEADER`): None where it says none (an older leader).
+pub fn offers_of(headers: &http::HeaderMap) -> Option<std::collections::BTreeMap<String, Vec<Need>>> {
+    let words: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_slice(headers.get(OFFERS_OF_HEADER)?.as_bytes()).ok()?;
+    Some(words.into_iter().map(|(a, w)| (a, w.iter().filter_map(|w| Need::named(w)).collect())).collect())
+}
 
 /// The newest format a node knows, from what it said (`headers`; a node that says nothing is from
 /// before formats: 0).

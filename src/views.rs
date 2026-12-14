@@ -2048,7 +2048,7 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
             let Some((upto, done)) = due(lake, &name, &v).await? else { return Ok(crate::runs::Did::Nothing) };
             // (as of a commit after the one its watermark read: the rows of every window it ends are there)
             let away = Away { view: name.clone(), of: identity(&v).to_string(), at: lake.cat.committed(), run: Run::Emit { upto, done } };
-            let ran = match placed(&app, &away, lake.state::<Kept>()?.bound(&name)).await? {
+            let ran = match placed(&app, &away, &v.sql, lake.state::<Kept>()?.bound(&name)).await? {
                 Some(ran) => ran,
                 None => {
                     let _slot = slot(lake).await;
@@ -2068,18 +2068,23 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
     });
 }
 
-/// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else None
-/// and the caller runs it here once a slot of its own is free (the leader also takes every write and commit, so its
-/// members go first). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
+/// Where the leader's run `a` of a view whose text is `sql` goes: the next live member of its release that offers what its
+/// functions need (`spmd::offering`) in turn (`Kept::next`) that takes it, else None and the caller runs it here once a slot
+/// of its own is free (the leader also takes every write and commit, so its members go first; with no member offering what
+/// a function needs, its run here refuses it by name). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
 /// passed by, and so is one past `bound` (`Kept::bound`) that no longer beats (it left the live members); one that
 /// still beats is waited for, up to `WAITS` bounds, since a run started over elsewhere does its work again (L7's
 /// Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was started over on another, and ended last). Any
 /// other failure is the run's, tried again at its next turn. A run passed by after it began is safe to do again: its
 /// rows go in once (its producer's seq and prev), so of two that both finish, one fails.
-pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Duration) -> Result<Option<Ran>> {
+pub(crate) async fn placed(app: &crate::app::App, a: &Away, sql: &str, bound: std::time::Duration) -> Result<Option<Ran>> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
-    let others: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
+    let alike: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
+    if alike.is_empty() {
+        return Ok(None); // (alone: nothing to hand it to, and no function's needs read)
+    }
+    let (others, ..) = crate::spmd::offering(&*app.members, lake, sql, None, alike).await?;
     let kept = lake.state::<Kept>()?;
     let first = kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for i in 0..others.len() {
@@ -3242,7 +3247,7 @@ impl Streamed {
         // (a row view of the tables it joins carries its source rows' ids, as `written` writes them: M18c)
         let spread_files = match by_source(&v, &meta) {
             true => None,
-            false => spread(app, &name, &v, upto, &node).await,
+            false => spread(app, &name, &v, upto, &node).await?,
         };
         let (files, failed, rejected) = match spread_files {
             Some(files) => (files, vec![], vec![]), // (no expectations: `spread` takes only a view without them)
@@ -3338,25 +3343,31 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
 /// `upto`), where that writes what `written` would here: a view without row ids or expectations, whose query reads its
 /// source as of `upto` (`spread_text`). None: it is written here (one node, a plan that doesn't split or wouldn't pay,
 /// a text that can't be rewritten, or a spread that failed, which is logged: what it wrote is no commit's, the sweep's).
-async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Option<Vec<crate::store::DataFile>> {
+async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Result<Option<Vec<crate::store::DataFile>>> {
     if v.ids || !v.expect.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let text = crate::sys::planned(&spread_text(&v.sql, &v.source, upto)?).ok()?.into_owned(); // (it names `_version`: read with the system columns)
-    let over = crate::spmd::Over::of(&*app.members);
+    let Some(sql) = spread_text(&v.sql, &v.source, upto) else { return Ok(None) };
+    let text = match crate::sys::planned(&sql) {
+        Ok(text) => text.into_owned(), // (it names `_version`: read with the system columns)
+        Err(_) => return Ok(None),
+    };
+    // (refused by name, before any work, where a function it calls needs a fact this member lacks: the view's run fails, as its
+    // statement would)
+    let over = crate::spmd::Over::of(&*app.members, &app.lake, &text, None).await?;
     // (not `write::settled`'s: a view's table has no links, so no self-reference to check over the nodes' rows)
     let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, None, Some(upto), node);
     // (spread where it pays, as an INSERT … SELECT is; a test's however small: `harness.py fills`' `fill_spread`)
     let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
     let out = if forced { crate::spmd::SPREAD.scope(true, insert).await } else { insert.await };
-    match out {
+    Ok(match out {
         Ok(Some(w)) => Some(w.files), // (a view's table has no checks of its own: its expectations are the view's, and `spread` takes none)
         Ok(None) => None,
         Err(e) => {
             eprintln!("filling {name} across the nodes failed, filling it from here: {e:#}");
             None
         }
-    }
+    })
 }
 
 /// A view's query (`sql`) as a text every node runs (`spread`): each reference to its source read as

@@ -46,9 +46,12 @@ impl Mentioned {
 
     /// What `sql` names, its statements' read as the engine reads them (`parsed::generic`, kept in the statement's context);
     /// None for a text the parser doesn't take.
-    pub fn of_text(sql: &str, normalize: bool) -> Option<Mentioned> {
+    pub fn of_text(sql: &str, normalize: bool) -> Option<Mentioned> { Mentioned::of_statements(sql, crate::parsed::generic(sql).ok()?, normalize) }
+
+    /// `of_text` for a text's statements, already parsed (a statement's `context::Parsed`): None where one doesn't resolve.
+    pub fn of_statements(sql: &str, statements: impl IntoIterator<Item = Statement>, normalize: bool) -> Option<Mentioned> {
         let mut all: Option<Mentioned> = None;
-        for s in crate::parsed::generic(sql).ok()? {
+        for s in statements {
             let m = Mentioned::of(sql, &DFStatement::Statement(Box::new(s)), normalize)?;
             match &mut all {
                 Some(a) => {

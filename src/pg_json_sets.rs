@@ -373,7 +373,7 @@ fn within(e: &Expr) -> Option<&'static str> {
     match e {
         Expr::Case { .. } => Some(IN_CASE),
         Expr::Function(f) if f.over.is_some() => Some(IN_WINDOW),
-        Expr::Function(f) if crate::measures::aggregate(&f.name) => Some(IN_AGGREGATE),
+        Expr::Function(f) if crate::measure_views::aggregate(&f.name) => Some(IN_AGGREGATE),
         Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("coalesce") => Some(IN_COALESCE),
         _ => None,
     }

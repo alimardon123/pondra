@@ -26,7 +26,8 @@ touched: a daily view of medians by customer tier read every order each day to m
    each other table is read only where its join columns fall within the changed rows'; the touched groups are worked
    out again and written as ADR-056's run writes them.
 4. **Never slower.** At each tick `pick` weighs the rows each way would read (the files a cut meets, the change's
-   rows) and runs whole when that reads fewer (P6). The weighing itself is bounded, as its read is lost when it then
+   rows) and runs whole when that reads fewer (P6), or when the change's reads pass three quarters of a whole run's:
+   the touched keys' old rows, which the records can't count, would likely take it past (the never-slower bench). The weighing itself is bounded, as its read is lost when it then
    runs whole (P8): the change is read to weigh only when that read is at most a fifth of a whole run's rows
    (`weighable`) and, at the last weighing's measured cost a row, takes at most half the last whole run's time (a
    fifth after a weighing that ran whole; never held under 10 ms: `Timings::costly`); a pick of whole holds the next

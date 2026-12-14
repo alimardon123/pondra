@@ -55,7 +55,7 @@ def iceberg_props(lake):
 
 def iceberg_readers(lake, table, port=None):
     """Row count of `table`'s Iceberg metadata per external reader; with `port`, also through the
-    node's Iceberg REST catalog (PyIceberg and DuckDB attach it by URL)."""
+    node's Iceberg REST catalog (PyIceberg and DuckDB attach it by URL; Polars scans the table PyIceberg loads from it)."""
     out, s3 = {}, lake.startswith("s3://")
     try:
         from pyiceberg.table import StaticTable
@@ -81,6 +81,21 @@ def iceberg_readers(lake, table, port=None):
         out["rest/pyiceberg"] = cat.load_table(f"default.{table}").scan().to_arrow().num_rows
     except Exception as e:
         out["rest/pyiceberg"] = f"error: {str(e)[:160]}"
+    try:
+        # (the table as the REST door gives it, data through Polars' own reader, and its files as the door plans them: no
+        # manifest read. Polars plans through PyIceberg here, which asks the door (`scan-planning-mode` server); with the
+        # polars_iceberg package Polars can plan itself instead, POLARS_ICEBERG_PLANNER picks, and the row says if the door
+        # wasn't asked)
+        import polars as pl
+        from pyiceberg.catalog import load_catalog
+        os.environ.setdefault("POLARS_ICEBERG_PLANNER", "pyiceberg")
+        t = load_catalog("pondra", **{"type": "rest", "uri": f"http://127.0.0.1:{port}", **iceberg_props(lake)}).load_table(f"default.{table}")
+        planned, plan = [], t.catalog.plan_scan
+        t.catalog.plan_scan = lambda *a, **k: planned.append(1) or plan(*a, **k)
+        n = pl.scan_iceberg(t, storage_options=s3_opts() if s3 else None).collect().height
+        out["rest/polars"] = n if planned else f"error: {n} rows, its files planned from the manifests, not by the door"
+    except Exception as e:
+        out["rest/polars"] = f"error: {str(e)[:160]}"
     try:
         con = duck(lake)
         con.execute(f"ATTACH 'pondra' AS rest (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{port}', AUTHORIZATION_TYPE 'none')")
