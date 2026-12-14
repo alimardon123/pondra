@@ -14738,6 +14738,13 @@ def max_rows():
     except Exception as e:
         pg_returned["error"] = str(e)[:300]
     pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    try:  # (several statements in one simple query: pgwire writes their answers, each told its own count, `pg::Retag`)
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        pg_returned["several"] = pc.pgconn.exec_(b"SELECT 1; INSERT INTO u SELECT id FROM t RETURNING id").command_status.decode()  # (libpq's last answer's)
+        pc.close()
+    except Exception as e:
+        pg_returned["several error"] = str(e)[:300]
     pg_with = {}  # (the 12-14 audit M9: a writing WITH's RETURNING counts as a bare one does)
     try:
         as_(boss, "DELETE FROM u")
@@ -14780,8 +14787,8 @@ def max_rows():
     checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
         all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
             and r["count"] == [{"n": 10}] for r in returned.values())
-    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), all 10 inserted"] = \
-        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] \
+    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), alone or after another statement in one query, all 10 inserted"] = \
+        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] and pg_returned.get("several") == "INSERT 0 10" \
         and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
     checks["...and a writing WITH's RETURNING over Postgres: 3 rows sent, its tag INSERT 0 10 (the count its write kept, `Status::rows`), all 10 inserted"] = \
         pg_with.get("rows") == 3 and pg_with.get("tag") == "INSERT 0 10" and pg_with["count"] == [{"n": 10}]
@@ -34711,7 +34718,7 @@ def cursors():
 
     def portal_parts(query, max_rows):
         """The extended protocol by hand: a portal executed with max_rows answers that many rows and
-        PortalSuspended, and the rest on the next Execute. Returns the messages' types and the rows' values."""
+        PortalSuspended, and the rest on the next Execute. Returns the messages' types, the rows' values and the tags."""
         s = socket.create_connection(("127.0.0.1", pg))
         def recv(n):
             buf = b""
@@ -34756,7 +34763,7 @@ def cursors():
                     row.append(b[pos:pos + size].decode())
                     pos += max(size, 0)
                 values.append(row[0])
-        return [t for t, _ in got], values
+        return [t for t, _ in got], values, [b[:-1].decode() for t, b in got if t == "C"]
 
     try:
         sql(A.port, "CREATE TABLE big (id BIGINT, v DOUBLE)")
@@ -35001,9 +35008,16 @@ def cursors():
             t.join(60)
             checks["a cancelled statement fails its transaction: the next statement is 25P02"] = out.get("sqlstate") == "57014" and first_error(cx, "SELECT 1") == "25P02"
         # A portal executed with max_rows = 2: PortalSuspended after each part, the rest on the next Execute.
-        types, values = portal_parts("SELECT id FROM big ORDER BY id LIMIT 5", 2)
+        types, values, tags = portal_parts("SELECT id FROM big ORDER BY id LIMIT 5", 2)
         checks["max_rows: a portal executed with max_rows = 2 gets PortalSuspended after each part, then the rest"] = types.count("s") == 2 and values == ["1", "2", "3", "4", "5"] and "C" in types
         info["max_rows_types"] = "".join(types)
+        # A writing portal read 2 rows an Execute (JDBC's fetchSize over INSERT … RETURNING): all 5 rows, and its tag counts its
+        # last Execute's, as Postgres 16's does (its PortalRun counts the rows each Execute fetched: INSERT 0 1), 12-13 audit M6
+        sql(A.port, "CREATE TABLE ret (id BIGINT)")
+        types, values, tags = portal_parts("INSERT INTO ret SELECT id FROM big WHERE id <= 5 RETURNING id", 2)
+        info["a writing portal"] = ["".join(types), tags]
+        checks["a writing portal read 2 rows an Execute: its 5 rows, and its tag counts its last Execute's (INSERT 0 1), as Postgres's does"] = \
+            types.count("s") == 2 and sorted(values) == ["1", "2", "3", "4", "5"] and tags == ["INSERT 0 1"]
 
         # Inside a transaction DECLARE reads the transaction's own writes, and nobody else's until COMMIT.
         sql(A.port, "CREATE TABLE own (id BIGINT)")
@@ -40454,30 +40468,34 @@ def memorylake():
             print(f"memorylake: {name_}: {'OK' if good else 'FAIL'}")
 
 
-# About how long each section of `all` takes, in seconds, on CI's runner: the median over the five parts of six green runs
-# of 2026-12-04 (`all` prints each one's time as it goes; a section not run there keeps its older figure). `--shard K/N`
-# deals the sections out by it, so CI runs the suite in parts side by side that end together. A section not listed
-# counts as 5 s. (Dealt by the table of 2026-10-26, the parts took 3.5 to 9.3 minutes of sections, the longest the run's
-# last job in 16 of 24 pull requests' runs; by this one, about 6.7 each.)
-SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
-        "waits": 72, "serverless": 70, "compacting": 70, "upkeep": 150, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
-        "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
-        "users": 29, "pace": 25, "found": 24, "doors": 197, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
-        "load": 20, "table_checks": 20, "whole_rules": 20, "references": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
-        "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
-        "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
-        "extensions": 9, "formats": 6, "temps": 9, "cursors": 8, "fills_big": 7, "loads": 7, "outside": 7, "pkey": 7, "recursive": 7,
-        "safety": 7, "schemas": 7, "sequences": 7, "sso_flow": 7, "sso_pg": 7, "windows": 7, "bykey": 6, "clouds": 6,
-        "dedup": 6, "dialects": 6, "find": 6, "friendly": 6, "guard": 6, "unique_doors": 6, "attached": 5, "ddlgaps": 5,
-        "first": 5, "memorylake": 5, "plans": 5, "scripts": 5, "tiering": 5, "use_path": 5, "across": 4, "finishes": 4,
-        "ids": 4, "jsons": 4, "registry": 4, "upsert": 4, "upserts": 4, "bi": 3, "changes": 3, "insert": 3, "minmax": 3,
-        "reached": 3, "sums": 3, "writes": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
-        "filecols": 2, "jsonedits": 2, "kept": 2, "max_memory": 2, "returning": 2, "sealed": 2, "streams": 2,
-        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "enums": 1, "facts": 1,
-        "flight": 1, "inets": 1, "jsonfns": 1, "layouts": 1, "max_rows": 1, "measure_checks": 1, "names": 1, "otherviews": 1, "owned": 1,
-        "point_upserts": 1, "pooled": 1, "prepared": 1, "read_only": 1, "remembered": 1, "renames": 1, "rewrites": 1,
-        "row_filters": 1, "signed": 1, "synced": 1, "transactions": 1, "uuids": 1, "variables": 1, "versions": 1,
-        "withwrites": 1}
+# About how long each section of `all` takes, in seconds, on CI's runner: the median over the five parts of ten green
+# runs of 2026-12-14, three of pull requests', six of the train's and one of main's (`all` prints each one's time as it
+# goes). `--shard K/N` deals the sections out by it, so CI runs the suite in parts side by side that end together. A
+# section not listed counts as 5 s. (Dealt by the table of 2026-12-04, whose sections since counted 5 s, among them
+# idle_cost's 120 and telemetry's 87, the parts took 441 to 830 s of sections, the fourth the longest in each of the ten;
+# each run's own times dealt by this one, 590 to 651.)
+SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors": 114, "upkeep": 102, "matches": 92,
+        "sso": 89, "telemetry": 87, "stopped": 77, "guesses": 76, "hot": 72, "serverless": 72, "refreshed": 70,
+        "every_table": 61, "files_asked": 61, "waits": 59, "agents": 48, "kafkas": 47, "agent_branch": 46, "served": 43,
+        "guarded": 39, "answers_big": 38, "crash": 38, "kafka": 38, "functions": 36, "server": 36, "backpressure": 34,
+        "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
+        "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
+        "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "publishing": 12, "columns": 11, "followers": 11,
+        "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
+        "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
+        "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
+        "attached": 5, "clouds": 5, "ddlgaps": 5, "guard": 5, "learn": 5, "memorylake": 5, "plans": 5, "rejects": 5,
+        "scripts": 5, "tiering": 5, "upserts": 5, "use_path": 5, "across": 4, "changes": 4, "fills_big": 4,
+        "finishes": 4, "first": 4, "ids": 4, "jsons": 4, "minmax": 4, "registry": 4, "upsert": 4, "bi": 3, "inets": 3,
+        "insert": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
+        "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2, "planned": 2,
+        "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2, "table_checks": 2,
+        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "duckdb_forms": 1,
+        "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1, "names": 1, "onerow": 1,
+        "otherviews": 1, "own_iceberg": 1, "owned": 1, "point_upserts": 1, "pooled": 1, "prepared": 1, "registered": 1,
+        "remembered": 1, "rewrites": 1, "row_filters": 1, "signed": 1, "sqla": 1, "synced": 1, "transactions": 1,
+        "uuids": 1, "variables": 1, "vectors": 1, "versions": 1, "withwrites": 1}
 
 
 def all_tests():

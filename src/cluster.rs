@@ -35,14 +35,17 @@ use std::time::Duration;
 
 const STARTUP: Duration = Duration::from_secs(30); // a new leader may need this long to open the catalog
 
-/// What a node says to its leader beside its release, as headers: the oldest start of its running statements
-/// (`readings.rs`), which its host knows and this module doesn't name.
-pub type Said = Arc<dyn Fn() -> Vec<(&'static str, String)> + Send + Sync>;
+/// What a node says to its leader beside its release: the oldest start (ms, its clock) of its running statements and the
+/// header that says it (`readings.rs`, which its host knows and this module doesn't name), None while none runs. Its
+/// start says too whether the node is busy (`yields`).
+pub type Said = Arc<dyn Fn() -> Option<(&'static str, u64)> + Send + Sync>;
 const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reached the bucket this long steps aside
 const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
-/// A client's statement that has run this long makes its node busy: about to claim the next term, it first waits `YIELD` for
-/// another member to claim it (`yields`).
+/// A statement that has run this long makes its node busy: about to claim the next term, it first waits `YIELD` for
+/// another member to claim it (`yields`). Any statement reading the lake counts (its reading, `readings.rs`: begun in
+/// `query::session_for`), a background job's too (a task's shard, a view's rerun), not only a client's: a failover can come
+/// `YIELD` later while every member runs one, which a job's rerun doesn't need, but one count keeps one rule.
 const BUSY: Duration = Duration::from_secs(1);
 /// How long a busy node waits for another member to claim the next term instead of it (`yields`).
 const YIELD: Duration = Duration::from_secs(3);
@@ -75,6 +78,9 @@ pub struct Cluster {
     /// restart, so `keep_alive` marks it at once.
     taken_back: bool,
     rang: tokio::sync::watch::Sender<u64>, // leader: rings of the inbox's bell heard (`keep_alive`), which `inbox::serve` drains on
+    /// Its term came after one a node led, or is its own taken back (`join`): members of that term may run statements
+    /// it hasn't heard of yet (`after_a_node`).
+    after_a_node: bool,
     /// A guest that writes through the bucket's inbox (`inboxed`): it reads as a reader does, and its writes go to the
     /// leader through the inbox, since the leader doesn't answer from here (`write::by_inbox`).
     by_inbox: bool,
@@ -88,7 +94,7 @@ impl Cluster {
     /// which leads its lake; we follow it, and wait for it, and never claim a term (invariant 299). `serves_store`
     /// is the node's own `--serve-store` (`served.rs`), kept for `cut_off`.
     pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
-        let (mut said, mut taken_back) = (false, false);
+        let (mut said, mut taken_back, mut after_a_node) = (false, false, false);
         let leader = loop {
             let now = match holder(store, Some(node.at(lake))).await {
                 Ok(h) => h,
@@ -115,6 +121,7 @@ impl Cluster {
                 // one, as any other restart of ours takes. So `left` is read only when we may be coming back: a plain
                 // restart claims at once, a round trip and a request less)
                 Holder::Led(t) | Holder::Free(Some(t)) if t.addr == addr => {
+                    after_a_node = true; // (ours: its members may still follow it, or this node's next term)
                     if coming_back(&t, Some(&node.claims)) && !stepped_down(store, t.n).await {
                         relock(&t, &node);
                         reread_clock(store, t.n, node.at(lake)).await;
@@ -134,13 +141,14 @@ impl Cluster {
                 }
                 Holder::Recording(t) => wait_for(store, &t, Some(node.at(lake))).await, // a `pondra sql` INSERT is recording: wait
                 Holder::Free(t) => {
+                    after_a_node = t.as_ref().is_some_and(|t| !t.addr.is_empty()); // (a one-off writer's term has no members)
                     if let Some(t) = claim(store, t.map_or(1, |t| t.n + 1), addr, node.at(lake)).await? {
                         break t; // (or someone else just did: look again)
                     }
                 }
             }
         };
-        Ok(made(addr, leader, reader, may_lead, serves_store, taken_back, node.clone()))
+        Ok(made(addr, leader, reader, may_lead, serves_store, (taken_back, after_a_node), node.clone()))
     }
 
     /// A guest's cluster (`node.rs`: a program's node for its own statements, which ends after them). Not `join`:
@@ -159,12 +167,12 @@ impl Cluster {
         loop {
             match holder(store, Some(node.at(lake))).await? {
                 Holder::Led(t) => {
-                    let follower = made("", t.clone(), false, false, false, false, node.clone());
+                    let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
                         return Ok(follower);
                     }
                     return match (writes, may_lead) {
-                        (false, _) => Ok(made("", t, true, may_lead, false, false, node.clone())),
+                        (false, _) => Ok(made("", t, true, may_lead, false, (false, false), node.clone())),
                         (true, false) => Err(not_led()),
                         (true, true) => Ok(inboxed(t, may_lead, node.clone())),
                     };
@@ -172,20 +180,20 @@ impl Cluster {
                 // (another one-off writer is recording: a read reads beside it, a write waits for it to finish)
                 Holder::Recording(t) => {
                     if !writes {
-                        return Ok(made("", t, true, may_lead, false, false, node.clone()));
+                        return Ok(made("", t, true, may_lead, false, (false, false), node.clone()));
                     }
                     wait_for(store, &t, Some(node.at(lake))).await;
                 }
                 // (nobody alive: a read reads what is there, and a write claims the next term and leads it)
                 Holder::Free(t) => {
                     if !writes {
-                        return Ok(made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, false, node.clone()));
+                        return Ok(made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, (false, false), node.clone()));
                     }
                     if !may_lead {
                         return Err(not_led());
                     }
                     if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", node.at(lake)).await? {
-                        return Ok(made("", term, false, true, false, false, node.clone()));
+                        return Ok(made("", term, false, true, false, (false, false), node.clone()));
                     }
                     // (someone else claimed it just now: look again)
                 }
@@ -308,7 +316,7 @@ impl Cluster {
                     _ = tokio::time::sleep(pause) => {}
                     _ = untaken.notified(), if self.leader_ok() => {}
                 }
-                let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v)).header(crate::format::OFFERS_HEADER, crate::format::offers_header(&self.node.reported()));
+                let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, at)| c.header(k, at.to_string())).header(crate::format::OFFERS_HEADER, crate::format::offers_header(&self.node.reported()));
                 let sent = Instant::now();
                 let answer = crate::calls::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))).await;
                 missed = !answer.as_ref().is_ok_and(|r| r.ok() || r.headers.contains_key(CUT_OFF_HEADER)); // (a leader cut off answers: its branch below keeps its pace)
@@ -331,7 +339,7 @@ impl Cluster {
                             self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
                         }
                         Ok(_) if reached.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) => {
-                            if let Some(t) = self.yields(&store).await {
+                            if let Some(t) = self.yields(&store, &said).await {
                                 self.before_following(Some(&t), &said).await;
                                 self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
                             }
@@ -370,7 +378,7 @@ impl Cluster {
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
                         match latest(&store).await {
                             Ok(Some(t)) if t.n > self.leader.n => self.before_following(Some(&t), &said).await,
-                            _ => match self.yields(&store).await {
+                            _ => match self.yields(&store, &said).await {
                                 Some(t) => self.before_following(Some(&t), &said).await,
                                 None => {
                                     self.claim_next(&store, &lake, &said).await.ok();
@@ -390,7 +398,7 @@ impl Cluster {
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
                         Ok(_) if slow && still_there(&store, &self.leader, &mut ear, &mut there_since).await => {} // a leader there, slow to reach
                         Ok(_) => {
-                            match self.yields(&store).await {
+                            match self.yields(&store, &said).await {
                                 Some(t) => self.before_following(Some(&t), &said).await,
                                 None => {
                                     self.claim_next(&store, &lake, &said).await.ok(); // we win the term, or someone else does
@@ -418,9 +426,9 @@ impl Cluster {
                 // about as soon as the followers' are. (A few bucket reads a second, only then.)
                 for _ in 0..15 {
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    let now = said();
-                    if !now.is_empty() || told {
-                        told = !now.is_empty();
+                    let now = said().is_some();
+                    if now || told {
+                        told = now;
                         self.tell(&self.leader.addr, &said).await;
                     }
                     let newer = match down.load(std::sync::atomic::Ordering::Relaxed) {
@@ -450,6 +458,11 @@ impl Cluster {
         });
     }
 
+    /// Leader: its term came after one a node led, or is its own taken back (`join`). That term's members may still run
+    /// statements, which they tell it of at their next beat or word (`before_following`): until they can have, every
+    /// file stays (`readings::unheard`). A lake's first leader, or one after a one-off writer's term, has none to wait for.
+    pub fn after_a_node(&self) -> bool { self.is_leader() && self.after_a_node }
+
     /// Does the leader of our term answer? (A read-only node follows its commit stream only then.)
     pub async fn leader_alive(&self) -> bool { answers(&self.leader, &self.node).await }
 
@@ -470,7 +483,7 @@ impl Cluster {
     /// Tell `to` (a leader) the oldest start of this node's running statements (`said`), as a beat does: its expiry keeps the
     /// files they read (`readings.rs`). A miss is told again next second.
     async fn tell(&self, to: &str, said: &Said) {
-        let told = said().into_iter().fold(Call::post(format!("/cluster/said?from={}", self.addr), bytes::Bytes::new()), |c, (k, v)| c.header(k, v));
+        let told = said().into_iter().fold(Call::post(format!("/cluster/said?from={}", self.addr), bytes::Bytes::new()), |c, (k, at)| c.header(k, at.to_string()));
         let _ = crate::calls::call(&self.node, to, told.timeout(Duration::from_secs(2))).await; // (missed: said again next second)
     }
 
@@ -513,12 +526,13 @@ impl Cluster {
         }
     }
 
-    /// About to claim the next term while one of this node's clients' statements has run `BUSY` or more (`Drain::oldest_asked`):
+    /// About to claim the next term while one of this node's statements has run `BUSY` or more (the oldest start it says, `said`):
     /// waits `YIELD` for another member to claim it instead, so this node follows it (`before_following`) and the statement isn't
     /// cut by the claimer's restart; while only spread parts run here (`Drain::parts`), `PART_YIELD`. The term another member
     /// claimed meanwhile, or None: claim. (Failover is `YIELD` later only when every member runs a statement.)
-    async fn yields(&self, store: &Store) -> Option<Term> {
-        let wait = match (self.node.drain.oldest_asked() >= Some(BUSY), self.node.drain.parts() > 0) {
+    async fn yields(&self, store: &Store, said: &Said) -> Option<Term> {
+        let busy = said().is_some_and(|(_, at)| crate::clock::wall_ms().saturating_sub(at) >= BUSY.as_millis() as u64);
+        let wait = match (busy, self.node.drain.parts() > 0) {
             (true, _) => YIELD,
             (false, true) => PART_YIELD,
             (false, false) => return None,
@@ -626,19 +640,21 @@ async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
     }
 }
 
-/// A cluster as a node's start decided it (`Cluster::join`, `Cluster::guest`): the term it follows or leads, and what it is.
-fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bool, taken_back: bool, node: Arc<crate::node_state::NodeState>) -> Arc<Cluster> {
+/// A cluster as a node's start decided it (`Cluster::join`, `Cluster::guest`): the term it follows or leads, and what it is
+/// (`came`: its term taken back, and whether it came after one a node led).
+fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bool, came: (bool, bool), node: Arc<crate::node_state::NodeState>) -> Arc<Cluster> {
+    let (taken_back, after_a_node) = came;
     let (view, view_releases, view_offers) = (Mutex::new(vec![]), Mutex::new(None), Mutex::new(None)); // a follower runs no shards until the leader lists it
     // (a node that never leads gets no startup grace: a holder that changed under its name shows at
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.
 fn inboxed(t: Term, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Arc<Cluster> {
-    let mut guest = made("", t, true, may_lead, false, false, node);
+    let mut guest = made("", t, true, may_lead, false, (false, false), node);
     Arc::get_mut(&mut guest).expect("made just now: no other handle").by_inbox = true;
     guest
 }

@@ -126,12 +126,13 @@ static WATCH: Watch = Watch {
 /// once more holding less, as on a node. (With no line there, a query grew to the queries' line, 72% of the host's
 /// memory, beside what the host held and what the reservations don't count, with nothing to stop it.)
 pub fn line() -> Option<usize> {
-    // (a page's line is its device's, and it has one only where its memory is read: `Machine::resident`, a page's `Device`)
-    if cfg!(target_arch = "wasm32") {
-        let device = crate::machine::process();
-        return device.resident().and_then(|_| line_on(device.line()));
+    let machine = crate::machine::process();
+    // (a line the platform draws itself is its device's (a page's: `Machine::line`), and it has one only where its memory is
+    // read: `Machine::resident`, a page's `Device`)
+    if let Some(device) = machine.line() {
+        return machine.resident().and_then(|_| line_on(Some(device)));
     }
-    crate::env::memory_line(crate::machine::process().ram().map(|ram| (ram as f64 * 0.85) as usize))
+    crate::env::memory_line(machine.ram().map(|ram| (ram as f64 * 0.85) as usize))
 }
 
 /// The memory line on a page's device, which gives the module `device` bytes (its machine's line, `Machine::line`): the
@@ -142,11 +143,12 @@ pub(crate) fn line_on(device: Option<usize>) -> Option<usize> {
 
 /// A request watched at each of its polls, where no watch loop can run beside it (a page's one thread): before each poll,
 /// past `line` by `reading` and grown by its own polls by a tenth of the line (`pick`'s margin), it is stopped: its
-/// future dropped, its memory let go, and `Err(())` answered (the caller says why).
-#[cfg(target_arch = "wasm32")] // (its one caller, `panics::work`, is a page's: a node has a watch loop)
-pub(crate) async fn polled<T>(reading: impl Fn() -> usize, line: usize, f: impl Future<Output = T>) -> Result<T, ()> {
+/// future dropped, its memory let go, and `Err(())` answered (the caller says why). Its one caller, `panics::work`, calls it on
+/// one loop alone (`Machine::one_loop`): a node has a watch loop.
+/// (`f` comes boxed, and its type erased: a node, which never calls this, builds it once for each answer's type alone.)
+pub(crate) async fn polled<T>(reading: fn() -> usize, line: usize, f: futures::future::BoxFuture<'static, T>) -> Result<T, ()> {
     let margin = line / 10; // (`pick`'s margin, a node's)
-    let mut inner = Some(Box::pin(f));
+    let mut inner = Some(f);
     let mut grown = 0usize; // (what this query's polls grew the page by, less what they let go)
     std::future::poll_fn(move |cx| {
         let now = reading();
@@ -179,9 +181,12 @@ pub fn seen() -> usize {
 /// (`panics::first_try`), whose partitions' tasks may still be in a poll that holds the try's memory, and whose freed
 /// pages the watch is handing back (`purge`), so the second try doesn't start in that memory and get stopped for it.
 /// (B50's median under 2 GB: started once the node was a tenth under its line, at 1,560 MB, the second try was stopped
-/// at 1,742 MB on a 1,740 MB line, 0.6 s later.) True if it came back.
-#[cfg(not(target_arch = "wasm32"))]
+/// at 1,742 MB on a 1,740 MB line, 0.6 s later.) True if it came back. One loop (a page's: `Machine::one_loop`) stops no
+/// first try (`panics::first_try` runs it as it is there).
 pub(crate) async fn come_back(noted: usize) -> bool {
+    if crate::machine::process().one_loop() {
+        return true;
+    }
     let Some(line) = line() else { return true };
     let near = noted.saturating_add(line / 10).min(line - line / 10);
     let since = Instant::now();
@@ -191,12 +196,6 @@ pub(crate) async fn come_back(noted: usize) -> bool {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    true
-}
-
-/// A page stops no first try (`panics::first_try` runs it as it is there).
-#[cfg(target_arch = "wasm32")]
-pub(crate) async fn come_back(_: usize) -> bool {
     true
 }
 
@@ -247,8 +246,9 @@ fn give_back(bytes: usize) -> usize {
 /// own loops, not the process's watch, which then reads the caches and requests of the nodes still running (none: it
 /// waits, and looks every 30 s).
 pub fn start() {
-    // (a page's one thread can't run this loop beside a query: a page's requests are watched at each poll instead, `panics::work`)
-    if cfg!(target_arch = "wasm32") {
+    // (one loop (a page's one thread: `Machine::one_loop`) can't run this loop beside a query: its requests are watched at each
+    // poll instead, `panics::work`)
+    if crate::machine::process().one_loop() {
         return;
     }
     // DataFusion's spawned work runs as the request that spawned it, and charges it where there is a line, as the

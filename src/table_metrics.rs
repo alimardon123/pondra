@@ -69,6 +69,8 @@ struct Shown {
     since: i64,
     until: Option<i64>,
     columns: HashMap<String, String>,
+    /// Its dropped columns' names, each to its stored name (`stored_name`).
+    dropped: HashMap<String, String>,
     whole: bool,
 }
 
@@ -209,7 +211,7 @@ async fn kept_rows(state: &SessionState, kept: Arc<dyn TableProvider>, schema: &
             if column.is_null(i) {
                 return Plan { metric: true, all: true, older, ..Plan::default() }; // (the version's own row)
             }
-            let st = stored_name(stored.filter(|a| a.is_valid(i)).map(|a| a.value(i)), column.value(i), &s.columns);
+            let st = stored_name(stored.filter(|a| a.is_valid(i)).map(|a| a.value(i)), column.value(i), &s.columns, &s.dropped);
             let now = s.columns.get(&st).cloned();
             Plan { metric: now.is_some(), all: now.is_some() || s.whole, older, name: now, stored: Some(st) }
         }).collect();
@@ -230,11 +232,17 @@ async fn kept_rows(state: &SessionState, kept: Arc<dyn TableProvider>, schema: &
 }
 
 /// The stored name a column row of a kept version is kept under: its own (`stored`), or for a row kept before stored names
-/// (NULL), the stored name of the live column that has its name now (`columns`: stored name -> name now), else its name.
-fn stored_name(stored: Option<&str>, name: &str, columns: &HashMap<String, String>) -> String {
+/// (NULL), the stored name of the live column that has its name now (`columns`: stored name -> name now), else its name. Where
+/// a dropped column had that name too (`dropped`: name -> stored name), as one dropped and added again before stored names were
+/// kept, which of the two a row was of is unknown: it is the dropped one's, so the live one's history holds no row of the
+/// other's (12-13 audit L4), and starts at its rows kept with stored names.
+fn stored_name(stored: Option<&str>, name: &str, columns: &HashMap<String, String>, dropped: &HashMap<String, String>) -> String {
     match stored {
         Some(s) => s.to_string(),
-        None => columns.iter().find(|(_, now)| now.as_str() == name).map_or_else(|| name.to_string(), |(s, _)| s.clone()),
+        None => match dropped.get(name) {
+            Some(s) => s.clone(),
+            None => columns.iter().find(|(_, now)| now.as_str() == name).map_or_else(|| name.to_string(), |(s, _)| s.clone()),
+        },
     }
 }
 
@@ -253,7 +261,8 @@ async fn rows(lake: &Lake, scope: &Scope, wanted: Option<&HashSet<String>>) -> R
         // (the kept rows it may read: its own and its columns', from when it was made to the oldest its record tells)
         let until = told(&meta).first().map(|&(c, _)| c as i64);
         let columns: HashMap<String, String> = meta.live().filter(|(_, c, _)| o.shown.as_ref().is_none_or(|s| s.contains(*c))).map(|(stored, c, _)| (stored.to_string(), c.to_string())).collect();
-        shown.insert(name, Shown { since: meta.stamped as i64, until, columns, whole: o.shown.is_none() });
+        let dropped = meta.list().columns.iter().filter(|c| c.dropped).map(|c| (c.name.clone(), c.stored_name().to_string())).collect();
+        shown.insert(name, Shown { since: meta.stamped as i64, until, columns, dropped, whole: o.shown.is_none() });
     }
     Ok((rows, shown))
 }
@@ -370,6 +379,19 @@ mod tests {
         let mut stats = crate::data_file::Stats::new();
         stats.insert("x".into(), (lo.to_string(), hi.to_string()));
         DataFile { path: path.into(), rows, bytes: rows * 10, since, gone, stats, nulls: Some(nulls.iter().map(|s| s.to_string()).collect()), ..Default::default() }
+    }
+
+    /// A column row kept before stored names (NULL) is the live column's of its name, unless a dropped column had that name
+    /// too: then the dropped one's, as a row of either may be (12-13 audit L4). A row with its stored name is that one's.
+    #[test]
+    fn a_row_kept_before_stored_names_is_no_column_added_again_under_a_dropped_ones_name() {
+        let live: HashMap<String, String> = [("c_2".to_string(), "c".to_string()), ("d".to_string(), "e".to_string())].into();
+        let dropped: HashMap<String, String> = [("c".to_string(), "c".to_string())].into();
+        assert_eq!(stored_name(None, "e", &live, &dropped), "d", "renamed: the live column of its name now");
+        assert_eq!(stored_name(None, "c", &live, &dropped), "c", "dropped and added again: the dropped one's");
+        assert_eq!(stored_name(None, "c", &live, &HashMap::new()), "c_2", "with none dropped: the live one's");
+        assert_eq!(stored_name(Some("c_2"), "c", &live, &dropped), "c_2", "its own stored name");
+        assert_eq!(stored_name(None, "gone", &live, &dropped), "gone", "else its name");
     }
 
     /// Each version its record tells: its files then (a file let go still counts for the versions that held it), their

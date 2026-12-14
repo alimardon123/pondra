@@ -78,9 +78,9 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
         }
         config = config.set_str(k, v);
     }
-    // (a page's spill is written uncompressed: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on
-    // wasm32, and reads it back as 8, so a page couldn't read an LZ4 spill it wrote ("Invalid uncompressed length"); 60 fixes it)
-    #[cfg(target_arch = "wasm32")]
+    // (a spill is written uncompressed where a `usize` is 4 bytes (a page's): arrow-ipc 59 writes a compressed buffer's length as
+    // a `usize` and reads it back as 8, so a page couldn't read an LZ4 spill it wrote ("Invalid uncompressed length"); 60 fixes it)
+    #[cfg(target_pointer_width = "32")]
     let config = config.set_str("datafusion.execution.spill_compression", "uncompressed");
     config
 }
@@ -2233,12 +2233,15 @@ impl SharedBuilds {
 
     /// Whether an inner join hashed for its side to build of `build` rows builds on its other side instead, one table that
     /// every thread probes: when that side of `probe` rows is one `splits` would share, built on, and DataFusion would
-    /// collect it (under its bytes, `bytes`, or with none known, its rows: `config`'s thresholds).
+    /// collect it (under its bytes, `bytes`, or with none known, its rows: `config`'s thresholds). Never on a side with a
+    /// join under it (`unbounded`): its estimate can be far under its rows, and one thread would build them all (12-13 audit
+    /// L7). A scan's and a filter's are at most their input's, as #1635's turns measured them (q38's customers).
     fn turns(j: &HashJoinExec, build: usize, probe: Option<usize>, bytes: Option<usize>, config: &ConfigOptions) -> bool {
         let (most, most_bytes) = (config.optimizer.hash_join_single_partition_threshold_rows, config.optimizer.hash_join_single_partition_threshold);
         *j.join_type() == JoinType::Inner
             && !j.null_aware
             && probe.is_some_and(|probe| !Self::splits(probe, Some(build), most) && bytes.map_or(probe < most, |bytes| bytes < most_bytes))
+            && !unbounded(j.right())
     }
 }
 
@@ -2474,6 +2477,13 @@ fn few(p: &Arc<dyn ExecutionPlan>) -> bool {
         [c] if passes => few(c),
         _ => false,
     }
+}
+
+/// Does `p` hold a join (a cross product's too) or an unnest, whose rows its inputs' don't bound: its estimate may then be any
+/// number under them (`SharedBuilds::turns`).
+fn unbounded(p: &Arc<dyn ExecutionPlan>) -> bool {
+    let name = p.name();
+    name.contains("Join") || name == "UnnestExec" || p.children().into_iter().any(unbounded)
 }
 
 /// Is `p` the groups a HAVING filter kept (under projections and repartitioning)?
@@ -3611,6 +3621,29 @@ mod tests {
             was.1.sort();
             assert_eq!(got.1.len(), 2_000, "{n} customers: each sale with its customer");
             assert_eq!(got, was, "{n} customers: the answer without the rule");
+        }
+    }
+
+    /// A side with a join, a cross product or an unnest under it has no bound its inputs give (`unbounded`), so it never
+    /// turns (12-13 audit L7); a scan's, a filter's and a grouping's have.
+    #[tokio::test]
+    async fn a_side_with_a_join_under_it_has_no_bound() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use datafusion::arrow::datatypes::Schema;
+        let ctx = physical_session(None);
+        for t in ["a", "b"] {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+            ctx.register_batch(t, RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef]).unwrap()).unwrap();
+        }
+        for (sql, joined) in [
+            ("SELECT k FROM a WHERE k > 3", false),
+            ("SELECT k, count(*) FROM a GROUP BY k", false),
+            ("SELECT a.k FROM a JOIN b ON a.k = b.k", true),
+            ("SELECT a.k FROM a CROSS JOIN b", true),
+            ("SELECT unnest(make_array(k, k)) FROM a", true),
+        ] {
+            let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+            assert_eq!(unbounded(&plan), joined, "{sql}");
         }
     }
 
