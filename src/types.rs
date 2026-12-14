@@ -67,7 +67,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 return Ok(j!({"type": name, "exists": true, "notice": skipping(&name)}));
             }
             labelled(&labels)?;
-            lake.cat.commit(vec![(key(&name), json(&Type { labels }))], &[]).await?;
+            lake.cat.commit(vec![(key(&name), json(&Type { object_id: Default::default(), labels }))], &[]).await?;
             Ok(j!({"type": name}))
         }
         Change::Add { name, label, if_not_exists, before, after } => {
