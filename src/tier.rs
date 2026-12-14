@@ -1534,6 +1534,9 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
         // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
         // keeps its entry, and is tried again next round.
         let mut stays: Vec<String> = vec![];
+        // (`used` names live tables' own folders and kept drops': a clone reading the folder doesn't keep it from going back, which keeps
+        // its files, and a register is refused while the clone lists it (`Use::Shares`). No plain table takes a registered one's folder
+        // in its place: CREATE OR REPLACE refuses a table another format keeps (`replace::replaceable`).)
         for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && d.meta.registered && !d.purge) {
             let f = folder(k, &d.meta);
             if !used.contains(&f) {
