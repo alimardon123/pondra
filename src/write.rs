@@ -2142,6 +2142,12 @@ pub async fn rows_raw(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Opt
     if let Some(all) = crate::literals::literal_rows(sql, &t.schema) {
         return Ok(Some(all));
     }
+    rows_planned(lake, t, sql, upto, files, scope).await
+}
+
+/// `rows_raw`'s planned way: `sql` planned in a session of `lake` as of `upto` (`files`: this machine's files too), for rows
+/// the literal reader has already said no to (`change::proposed_rows`, whose trees it read), so it isn't asked again.
+pub(crate) async fn rows_planned(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Option<u64>, files: bool, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
     let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
     planned(&ctx, &t.schema, sql).await

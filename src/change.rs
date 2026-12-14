@@ -607,9 +607,13 @@ pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rul
     let whole = crate::write::whole_of(lake, name, meta, given, &upsert.query, &upsert.parsed, scope).await?;
     let files = FILES.try_with(|f| *f).unwrap_or(false); // (as the planned MERGE reads its files: `session`)
     // (a VALUES of literals goes to the literal reader as the trees the statement was parsed into: not printed into a
-    // text and parsed again, `literals::literal_rows_of`; anything else as an INSERT's rows are, `write::rows_of`)
-    let all = match whole.trees().and_then(|rows| crate::literals::literal_rows_of(rows, &rules.schema)) {
-        Some(all) => Some(all),
+    // text and parsed again, `literals::literal_rows_of`; values it says no to are planned from their text, not read
+    // again; anything else as an INSERT's rows are, `write::rows_raw`)
+    let all = match whole.trees() {
+        Some(rows) => match crate::literals::literal_rows_of(rows, &rules.schema) {
+            Some(all) => Some(all),
+            None => crate::write::rows_planned(lake, rules, &whole.sql(), Some(at), files, scope).await?,
+        },
         None => crate::write::rows_raw(lake, rules, &whole.sql(), Some(at), files, scope).await?,
     };
     let (rows, _) = crate::write::rows_from(lake, lake, rules, name, all, crate::rules::How::Proposed, scope).await?.into_parts();

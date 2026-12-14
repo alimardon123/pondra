@@ -94,7 +94,7 @@ fn statement_functions(options: &ConfigOptions) -> Vec<Arc<ScalarUDF>> {
 }
 
 /// The expressions of a query that is only `VALUES`: no WITH, ORDER BY, LIMIT, FETCH or the like, one
-/// statement, the same number of values in every row. None for anything else.
+/// statement. None for anything else (rows of other widths: `literal_rows_of`).
 fn value_rows(sql: &str) -> Option<Vec<Vec<ast::Expr>>> {
     let mut parsed = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
     if parsed.len() != 1 {
@@ -114,9 +114,7 @@ fn value_rows(sql: &str) -> Option<Vec<Vec<ast::Expr>>> {
     if !plain || values.value_keyword {
         return None; // (`VALUE` is DataFusion's error to give, planned)
     }
-    let rows: Vec<Vec<ast::Expr>> = values.rows.into_iter().map(|r| r.content).collect();
-    let width = rows.first()?.len();
-    (width > 0 && rows.iter().all(|r| r.len() == width)).then_some(rows)
+    Some(values.rows.into_iter().map(|r| r.content).collect()) // (their widths: `literal_rows_of`)
 }
 
 /// One value as DataFusion's planner reads it, folded to a constant. None: not a constant (or it fails to plan).
