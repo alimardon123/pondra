@@ -134,9 +134,9 @@ pub fn spread(n: usize) { with(|_, note| note.nodes = Some(n as u64)); }
 pub fn parsed(stmt: &crate::write::Stmt) { with(|_, note| note.wrote = Some(Wrote::of(Some(stmt)))); }
 
 /// The table or view `name` (as this lake's catalog names it) that the statement reads has lasting id `id` (`store::ObjectId`),
-/// as its read found its entry (`query::session_reading`'s, `named_records`'): the history keeps the id beside the name it
-/// read (`read_ids`, `write_ids`), so lineage follows the object whatever it is called later. A name no read found is looked
-/// up when its row is written (`ids`).
+/// as its read found its entry (`query::session_reading`'s, `named_records`'; the table it writes, as `Writer::with` and
+/// `change::appends` found it): the history keeps the id beside the name it read (`read_ids`, `write_ids`), so lineage
+/// follows the object whatever it is called later. A name no read found is looked up when its row is written (`ids`).
 pub fn resolved(name: &str, id: &str) {
     if !id.is_empty() {
         with(|_, note| {
