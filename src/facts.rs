@@ -423,7 +423,9 @@ pub fn in_list(facts: &[Constraint]) -> String {
 /// Checks a view with measures where it is made: `sql` is its SELECT as stored. Its shape is checked, and each join of its FROM
 /// must be onto a key of the table it joins.
 pub async fn measures_checked(lake: &Lake, sql: &str) -> Result<()> {
-    let Some(s) = Semantics::get().filter(|_| sql.contains(MARK)) else { return Ok(()) }; // (no part: no measures, plain columns)
+    // (no semantic part: its measures are plain columns, `measure_views::Semantic`, so there is nothing to check, nor to refuse:
+    // silent by design, E0-12)
+    let Some(s) = Semantics::get().filter(|_| sql.contains(MARK)) else { return Ok(()) };
     let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
     let [Statement::Query(query)] = stmts.as_slice() else { bail!("a view with measures is one SELECT") };
     let Some(d) = Definition::of(query)? else { return Ok(()) };

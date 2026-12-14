@@ -1009,7 +1009,7 @@ impl Feeders {
 
 /// The maker of topics' views, or why there is none.
 pub fn feeder() -> Result<&'static Feeder> {
-    crate::registry::get().find::<Feeders>().and_then(|f| f.0).ok_or_else(|| anyhow::anyhow!("this build reads no Kafka topic, so it makes no view of one"))
+    crate::registry::get().find::<Feeders>().and_then(|f| f.0).ok_or_else(|| crate::registry::left_out("a view of a Kafka topic needs the Kafka door"))
 }
 
 /// The Kafka topic a materialized view's query reads, when the view is that topic's feed (`feeds::create`): its one

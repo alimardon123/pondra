@@ -4529,6 +4529,32 @@ mod tests {
         .await;
     }
 
+    /// A table another format keeps its versions of is no topic, and a fetch says so (INVALID_TOPIC, which a client doesn't
+    /// retry), where one that isn't there is unknown (UNKNOWN_TOPIC, waited on as if being made): 12-13 audit L12.
+    #[tokio::test]
+    async fn kafka_says_a_table_another_format_keeps_is_no_topic() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
+            // (a fetch's reply: its throttle, one topic named, one partition, then that partition's index and its error)
+            let code = |topic: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let reply = crate::kafka::fetch_one(&app, &node, topic, 0, std::time::Duration::from_millis(1)).await.unwrap();
+                    let at = 4 + 4 + 2 + topic.len() + 4 + 4;
+                    i16::from_be_bytes([reply[at], reply[at + 1]])
+                }
+            };
+            assert_eq!((code("ice").await, code("nope").await, code("t").await), (17, 3, 0), "invalid, unknown, a topic");
+            marks.abort();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
     /// A Kafka fetch's long poll ends with the commit that takes its reader's grant, with no time passing, and the rows
     /// written after it never reach it (step 6 piece 4, the fetch onto `rights::moved_or_ended`); a commit that moves no
     /// rights leaves it waiting, and one that writes its topic answers it.

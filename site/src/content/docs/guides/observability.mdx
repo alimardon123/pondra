@@ -363,8 +363,9 @@ statement's text is not.
 
 A request can name its trace. Its statement's span then belongs to the caller's trace and is a child of the caller's span.
 The caller sends a W3C `traceparent` in the `traceparent` header at HTTP, in `_meta.traceparent` of an MCP `tools/call`, and
-as the `traceparent` gRPC metadata of an Arrow Flight call. A statement without one starts its own trace, as does every
-statement of the Postgres port, which takes no `traceparent` yet.
+as the `traceparent` gRPC metadata of an Arrow Flight call. A statement can also name it in a comment at its end, as
+sqlcommenter writes it: `SELECT … /*traceparent='00-…-01'*/`. That is how the Postgres port takes one. A request's own
+traceparent wins over the comment. A statement with neither starts its own trace.
 
 `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` decide which traces are kept. A parent-based sampler follows the caller's
 sampling flag where there is a caller. A trace that is not kept makes no span at all.

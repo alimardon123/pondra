@@ -578,8 +578,14 @@ fn add_wholes(found: &mut Expected, rules: &[Expect], wholes: &[Option<Arc<whole
 
 /// A write's rows, shaped for the table they go into, in the order every door runs them (§3 of the design, steps 1 to 8):
 /// fitted to the table's columns, DEFAULTs for the columns a row left out, held forms written and checked, and, for a plain
-/// INSERT into a keyed table, no key given twice. `name` is the table's, for the refusals' words.
-pub async fn shape<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, host: &H) -> Result<Shaped> {
+/// INSERT into a keyed table, no key given twice. `name` is the table's, for the refusals' words. (Boxed where it is made,
+/// step 16: one copy of its body for each host, not one in each codegen unit that awaits it.)
+pub fn shape<'a, H: Host>(t: &'a Arc<Table>, name: &'a str, rows: Rows, how: How, host: &'a H) -> futures::future::BoxFuture<'a, Result<Shaped>> {
+    Box::pin(shape_body(t, name, rows, how, host))
+}
+
+/// `shape`'s body, as its box polls it.
+async fn shape_body<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, host: &H) -> Result<Shaped> {
     let rows = match rows {
         Rows::Positional(batch) => {
             let (batch, padded) = fit::fit_with(&t.schema, &batch)?;
