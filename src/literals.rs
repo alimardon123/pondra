@@ -65,7 +65,8 @@ pub fn constant(value: ast::Expr) -> Option<ScalarValue> {
     let config = crate::optimize::config(SessionConfig::new());
     let options = config.options();
     let provider = Literals { options, functions: vec![] };
-    let planner = SqlToRel::new_with_options(&provider, ParserOptions::from(&options.sql_parser));
+    let asked = crate::column_sql::Asked(&provider); // (the one planner: `Asked`)
+    let planner = SqlToRel::new_with_options(&asked, ParserOptions::from(&options.sql_parser));
     match planner.sql_to_expr(value, &DFSchema::empty(), &mut PlannerContext::new()).ok()? {
         Expr::Literal(v, _) => Some(v),
         _ => None,
