@@ -1294,7 +1294,7 @@ mod tests {
             ("CREATE TABLE t (a int) WITH (fillfactor=5)", "value 5 out of bounds for option \"fillfactor\": valid values are between \"10\" and \"100\""),
             ("CREATE TABLE t (a int) WITH (fillfactor='full')", "invalid value for integer option \"fillfactor\": full"),
             ("CREATE TABLE t (a int) WITH (autovacuum_enabled='maybe')", "invalid value for boolean option \"autovacuum_enabled\": maybe"),
-            ("CREATE TABLE t (a int) WITH (fill_factor=90)", "CREATE TABLE … WITH (fill_factor = …): tables take publish, cluster_by, partition_by, ttl, order_by, merge, retention, file_format, table_format, metadata"),
+            ("CREATE TABLE t (a int) WITH (fill_factor=90)", "CREATE TABLE … WITH (fill_factor = …): tables take publish, cluster_by, partition_by, ttl, order_by, merge, retention, file_format, table_format, metadata_file"),
         ] {
             let Err(e) = declared(&create(sql)) else { panic!("taken: {sql}") };
             assert_eq!((crate::codes::of(&e), crate::codes::words(&e)), ("22023", words.to_string()), "{sql}");
