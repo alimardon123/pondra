@@ -38,7 +38,6 @@ use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock, Mutex};
-use crate::text::text;
 use crate::expander::{columns_of, names, Kind, Routine};
 use crate::expander::{arguments, is_query, params, parse_expr, parse_query, query_text, scalar_body, values_apart, Options, Param, VALUES_SUB};
 
@@ -516,16 +515,7 @@ pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, vi
 /// `prepare`'s text, and where a place in its plan stands in `sql` (E1, `codes::Places`): nothing bound, the path and
 /// the front as they leave it (`path::door_placed`, `front::Expanded::sent`), and no `current_*` written in.
 pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, Places)> {
-    let sql = input;
-    let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
-    let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
-    let sql = match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
-        false => sql.to_string(),
-        true => match bind_as(sql, &values, numbered) {
-            Err(_) if !crate::vars::uses(sql) => sql.to_string(), // (text sqlparser can't read, using no variable: as it is)
-            out => out?,
-        },
-    };
+    let sql = bind_given(input, params)?;
     let bound = Places::of(&sql, input);
     let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
@@ -700,6 +690,21 @@ pub fn bind(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind
 /// `bind`, but Postgres's `$1`, `$2` left for whoever binds them (the Postgres port's protocol).
 pub fn bind_named(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind_as(sql, params, false) }
 
+/// `sql` with `params`, and the variables there are, bound into its text by its tree (`bind_as`), as a script's statement is
+/// bound before it runs: `$1` only when numbered values are given (else a PREPARE's own). Text whose bind fails and that uses
+/// no `$name` (unreadable, or a numbered value missing): as it is, for its run to say.
+pub(crate) fn bind_given(sql: &str, params: &HashMap<String, Value>) -> Result<String> {
+    let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
+    let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
+    Ok(match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
+        false => sql.to_string(),
+        true => match bind_as(sql, &values, numbered) {
+            Err(_) if !crate::vars::uses(sql) => sql.to_string(), // (text sqlparser can't read, using no variable: as it is)
+            out => out?,
+        },
+    })
+}
+
 fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result<String> {
     let getvariable = crate::vars::calls_getvariable(sql);
     if !sql.contains('$') && !getvariable || makes_code(sql) {
@@ -759,7 +764,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     if !missing.is_empty() {
         return Err(unbound(&missing, None));
     }
-    Ok(text(&stmts))
+    Ok(crate::text::text_kept(stmts))
 }
 
 /// A select's columns that use a parameter or a variable, and have no name, named as written
