@@ -15,7 +15,7 @@
 //!
 //! What is not a literal (any other function, arithmetic, a column, a placeholder, a cast that fails, two
 //! types in one column, a session with DataFusion settings of its own, a query that is more than a
-//! `VALUES`) is planned as before: `literal_rows` says None.
+//! `VALUES`) is planned as before: `literal_rows` (and `literal_rows_of`, for rows already parsed) says None.
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -34,8 +34,15 @@ use std::sync::Arc;
 /// The rows of an INSERT's query, when it is a `VALUES` of literals only, as DataFusion would plan them
 /// into `target`'s columns (`write::fit` fits them to the table). Functions of the statement's time are
 /// folded as the planner folds them; any other function is planned. None: not that, so the query is planned.
-pub fn literal_rows(sql: &str, target: &Schema) -> Option<RecordBatch> {
-    let rows = value_rows(sql)?;
+pub fn literal_rows(sql: &str, target: &Schema) -> Option<RecordBatch> { literal_rows_of(value_rows(sql)?, target) }
+
+/// `literal_rows` for a `VALUES`' rows already parsed (`value_rows`'s, or a statement's own trees: an upsert's proposed rows,
+/// `change::proposed_rows`). Each row must have the same width, and that width one or more; None otherwise, as for a text.
+pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<RecordBatch> {
+    let width = rows.first()?.len();
+    if width == 0 || rows.iter().any(|r| r.len() != width) {
+        return None;
+    }
     // (a session's own DataFusion settings may read the literals differently: it plans them)
     if crate::set::any() {
         return None;
@@ -517,5 +524,29 @@ mod tests {
         let decimal = [("v", "Decimal128(10, 2)")];
         assert!(literal_rows("VALUES (99999999999)", &meta(&decimal).schema().unwrap()).is_none());
         assert!(rows(&session(), &meta(&decimal), "VALUES (99999999999)").await.is_err());
+    }
+
+    /// The rows as `value_rows` parses them (an upsert's trees, `literal_rows_of`) give what `literal_rows` gives for the text.
+    #[test]
+    fn the_parsed_rows_give_the_literal_rows() {
+        let cases = vec![
+            (vec![("v", "Int64")], "VALUES (1), (-2)"),
+            (vec![("v", "Utf8")], "VALUES ('it''s'), ('')"),
+            (vec![("v", "Timestamp(Microsecond, None)")], "VALUES (TIMESTAMP '2026-10-13 10:30')"),
+            (vec![("v", "Float64")], "VALUES (1e20), (1e-20)"),
+        ];
+        for (columns, sql) in cases {
+            let target = meta(&columns).schema().unwrap();
+            let of = literal_rows_of(value_rows(sql).unwrap(), &target).unwrap_or_else(|| panic!("not literal: {sql}"));
+            same(&of, &literal_rows(sql, &target).unwrap_or_else(|| panic!("not literal: {sql}")), sql);
+        }
+        // (what the text's way plans, the trees' way plans too: a value that isn't a literal, a DEFAULT, rows of two widths)
+        let target = meta(&[("v", "Int64")]).schema().unwrap();
+        for sql in ["VALUES (1), (1 + 1)", "VALUES (abs(-1))", "VALUES (DEFAULT)", "VALUES (v)"] {
+            assert!(literal_rows(sql, &target).is_none() && literal_rows_of(value_rows(sql).unwrap(), &target).is_none(), "{sql}");
+        }
+        let two = |a: i64, b: i64| vec![vec![ast::Expr::value(ast::Value::Number(a.to_string(), false))], (0..b).map(|_| ast::Expr::value(ast::Value::Number("1".into(), false))).collect()];
+        assert!(literal_rows_of(two(1, 2), &target).is_none() && literal_rows_of(two(1, 0), &target).is_none(), "rows of two widths");
+        assert!(literal_rows_of(vec![], &target).is_none() && literal_rows_of(vec![vec![]], &target).is_none(), "no rows, no values");
     }
 }

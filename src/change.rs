@@ -597,15 +597,22 @@ async fn session(lake: &Lake, sql: &str, upto: u64, scope: &crate::rights::Scope
     Ok(ctx)
 }
 
-/// The rows an INSERT … ON CONFLICT proposes for `name`, worked out as a plain INSERT's rows are (`write::whole_rows_of`, then
-/// `write::rows_of` with `How::Proposed`: shaped for the table's rules as of `at`, as a load's are, its checks that keep or
+/// The rows an INSERT … ON CONFLICT proposes for `name`, worked out as a plain INSERT's rows are: from the statement's own trees
+/// when they are literals (`write::whole_of`, then `literals::literal_rows_of`), else as `write::whole_rows_of` gives their text
+/// (`write::rows_of`), with `How::Proposed`: shaped for the table's rules as of `at`, as a load's are, its checks that keep or
 /// leave out a row decided on the rows the upsert writes, `decided`). Both paths of an upsert take them from here:
 /// `txn::upsert_point` for a one-row upsert, before its locks, and `merge`. `meta` is the table as SQL names it, `rules` its
 /// rules, `given` the columns the rows give (`Upsert::given`).
 pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, given: &[String], upsert: &Upsert, at: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
-    let sql = crate::write::whole_rows_of(lake, name, meta, given, &upsert.query, Some(&upsert.parsed), scope).await?;
+    let whole = crate::write::whole_of(lake, name, meta, given, &upsert.query, &upsert.parsed, scope).await?;
     let files = FILES.try_with(|f| *f).unwrap_or(false); // (as the planned MERGE reads its files: `session`)
-    let (rows, _) = crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Proposed, scope).await?.into_parts();
+    // (a VALUES of literals goes to the literal reader as the trees the statement was parsed into: not printed into a
+    // text and parsed again, `literals::literal_rows_of`; anything else as an INSERT's rows are, `write::rows_of`)
+    let all = match whole.trees().and_then(|rows| crate::literals::literal_rows_of(rows, &rules.schema)) {
+        Some(all) => Some(all),
+        None => crate::write::rows_raw(lake, rules, &whole.sql(), Some(at), files, scope).await?,
+    };
+    let (rows, _) = crate::write::rows_from(lake, lake, rules, name, all, crate::rules::How::Proposed, scope).await?.into_parts();
     Ok(rows)
 }
 

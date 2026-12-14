@@ -1903,19 +1903,31 @@ pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, na
     // (one parse of the rows for every look below: the caller's, or this one; a text that doesn't parse is refused by
     // `rows_for_parsed`, after its names are checked)
     let own = if parsed.is_none() { crate::rules::rows::query(query).ok() } else { None };
-    let parsed = parsed.or(own.as_deref());
+    match parsed.or(own.as_deref()) {
+        Some(p) => Ok(whole_of(lake, table, meta, names, query, p, scope).await?.sql()),
+        None => {
+            let columns = crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
+            let default = |c: &str| crate::rules::rows::default_sql(meta, c);
+            crate::rules::rows::rows_for_parsed(table, &columns, names, query, None, &default, scope)
+        }
+    }
+}
+
+/// `whole_rows_of` with the rows' parse (`parsed`, required), kept as its values when it is a `VALUES` (`rules::rows::Whole`):
+/// an upsert's proposed rows go to the literal reader as trees (`change::proposed_rows`), not printed and parsed again.
+pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, names: &[String], query: &str, parsed: &'q ast::Query, scope: &crate::rights::Scope) -> Result<crate::rules::rows::Whole<'q>> {
     let columns = crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
     let order = crate::rules::rows::row_columns(meta.sql_order(), names); // (SQL's order: what a row without a column list gives, first to last)
-    let names = if names.is_empty() { implicit(&order, parsed.and_then(crate::rules::rows::query_width)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
+    let names = if names.is_empty() { implicit(&order, crate::rules::rows::query_width(parsed)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
     let default = |c: &str| crate::rules::rows::default_sql(meta, c);
-    if meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d)) && parsed.and_then(crate::rules::rows::values_of).is_some() {
+    if meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d)) && crate::rules::rows::values_of(parsed).is_some() {
         // (`nextval` in rows of VALUES: taken here, in the rows' order: `seq::taken`)
         let used = std::cell::RefCell::new(vec![]);
-        crate::rules::rows::rows_for_parsed(table, &columns, names, query, parsed, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
+        crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
         let taken = std::cell::RefCell::new(crate::seq::taken(lake, &used.into_inner()).await?);
-        return crate::rules::rows::rows_for_parsed(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope);
+        return crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope);
     }
-    crate::rules::rows::rows_for_parsed(table, &columns, names, query, parsed, &default, scope)
+    crate::rules::rows::whole_for(table, &columns, names, query, parsed, &default, scope)
 }
 
 /// A plain INSERT (no column list) into a table that moved a column (`TableMeta::set_order`), as the INSERT that names the
@@ -2110,7 +2122,13 @@ pub fn positional(t: &crate::rules::Table, all: Option<RecordBatch>) -> crate::r
 /// are checked so, whether or not they are inserted, as Postgres checks them. A table of another lake keeps that lake's
 /// rules (`on_node_listed` refuses a filter here on one).
 pub async fn rows_of(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, name: &str, sql: &str, upto: Option<u64>, files: bool, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
-    let rows = shaped(home, t, name, rows_raw(lake, t, sql, upto, files, scope).await?, how).await?;
+    rows_from(lake, home, t, name, rows_raw(lake, t, sql, upto, files, scope).await?, how, scope).await
+}
+
+/// `rows_of` for rows already made (`all`: a query's rows by position, None: it gave none): shaped once for `t` and held to
+/// the writer's INSERT row filter, as `rows_of` does them.
+pub(crate) async fn rows_from(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
+    let rows = shaped(home, t, name, all, how).await?;
     if std::ptr::eq(lake, home) {
         held(lake, name, rows.rows(), scope).await?;
     }
