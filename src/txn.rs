@@ -2607,7 +2607,7 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
     let staged = with_txn(|t| t.kept.own.iter().any(|p| p.pointer.table == name)).unwrap_or(false); // (an INSERT of it wrote before: `entry` is at its metadata)
     if !staged {
         // (a leader from before `Commit::own` drops it unread and answers COMMIT: 12-14 audit H1)
-        crate::format::require(&app.lake, crate::format::OWN_TXNS, "an own table's INSERT in a transaction").await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")))?;
+        crate::write::raised(&app.lake, crate::format::OWN_TXNS, "an own table's INSERT in a transaction", "run the first such transaction through the leader").await?;
     }
     let base = entry.ext.as_ref().and_then(|s| s.urls.first()).cloned().with_context(|| format!("{name}: no metadata pointer"))?;
     let out = crate::write_outside::own(app, name, names, Some(query.as_str()), &crate::log::auto_job(), &by.scope, Some(base.as_str())).await?;

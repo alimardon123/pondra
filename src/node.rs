@@ -14705,7 +14705,11 @@ mod tests {
             own_out(&app, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await;
             let (p0, _) = own_metadata(&app, "ice").await;
             let dir = p0.rsplit_once('/').unwrap().0.to_string();
-            // (a leader from before would drop the pointer's move and answer COMMIT: refused below the format, nothing staged)
+            // (a leader from before would drop the pointer's move and answer COMMIT: refused below the format, nothing staged; a
+            // follower, whose catalog is read-only, only finds it raised)
+            let follower = crate::store::Lake::open(&app.lake.url, false, false, app.lake.node.clone()).await.unwrap();
+            let e = crate::write::raised(&follower, crate::format::OWN_TXNS, "it", "run it through the leader").await.expect_err("not raised by a follower");
+            assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("which only its leader moves it to"), "{e:#}");
             crate::format::as_if_a_node_knew(&app.lake, crate::format::OWN_TXNS - 1);
             own_s(&app, "BEGIN").await;
             let e = Box::pin(in_session(&app, "t", "INSERT INTO ice VALUES (1, 'x')")).await.expect_err("below the format");

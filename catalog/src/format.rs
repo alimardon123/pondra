@@ -218,7 +218,7 @@ pub const OWN_TABLES: u32 = 29;
 /// The format whose transactions write own tables (I9t: `txn::Commit::own`, each one's pointer moved at COMMIT). A leader from
 /// before it but after step 10 takes such a commit by `Commit::kept`'s route and drops `own` unread: the rows never land, and
 /// the client is told COMMIT (12-14 audit H1). A lake moves to it only by `require`, at a transaction's first INSERT into an
-/// own table (`txn::own_kept`). (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main
+/// own table (`txn::own_kept`, through `write::raised`: a follower only finds it raised). (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main
 /// moved first.)
 pub const OWN_TXNS: u32 = 30;
 

@@ -87,15 +87,15 @@ pub async fn offering(members: &dyn crate::members::Members, lake: &Lake, sql: &
         calls.get_or_init(|| calls_made(sql, tree)).as_ref().is_some_and(|m: &crate::mentioned::Mentioned| m.functions.contains(&f.to_lowercase()))
     };
     let mut needs = crate::engine::needs(lake, &named).await?;
-    if needs.is_empty() && asked.load(Relaxed) {
-        // (none in its own text, but maybe in a view it reads, or one in that: each view's calls too, as its plan makes them,
-        // 12-14 audit L1)
-        let mut theirs = std::collections::BTreeSet::new();
+    if asked.load(Relaxed) {
+        // (and the calls of each view it reads, or one in that, as its plan makes them: a need may be in one, 12-14 audit L1)
+        let mut all = std::collections::BTreeSet::new();
         for (_, view) in views_read(lake, sql).await? {
-            theirs.extend(crate::mentioned::Mentioned::of_text(&view, true).into_iter().flat_map(|m| m.functions));
+            all.extend(crate::mentioned::Mentioned::of_text(&view, true).into_iter().flat_map(|m| m.functions));
         }
-        if !theirs.is_empty() {
-            needs = crate::engine::needs(lake, &|f: &str| theirs.contains(&f.to_lowercase())).await?;
+        if !all.is_empty() {
+            all.extend(calls.get().into_iter().flatten().flat_map(|m| m.functions.iter().cloned())); // (its own, read above)
+            needs = crate::engine::needs(lake, &|f: &str| all.contains(&f.to_lowercase())).await?;
         }
     }
     let mut lacked = None;

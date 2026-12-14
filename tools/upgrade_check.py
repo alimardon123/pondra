@@ -832,7 +832,7 @@ FORMAT = 30  # this build's format (`format::FORMAT`; 7: a view of averages keep
 
 def format_check(new_bin, work, port, old=None):
     """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=31:
-    this build's format, 29, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
+    this build's format, 30, plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
     against `old`, the release before (version, binary), this build posing as one that knows only format 5
     (so the lake doesn't move on to its column lists by itself)."""
     checks, info = {}, {}

@@ -568,17 +568,21 @@ async fn kept_registered(lake: &Lake, name: &str, meta: &mut TableMeta, format: 
     Ok(copy)
 }
 
-/// The lake raised to `format::OWN_TABLES` for a table another format keeps (I9c), 0A000 if it can't be: the writer raises it;
-/// a follower (its catalog is read-only) only finds it raised, else the first such table is made through the leader.
+/// The lake raised to `format::OWN_TABLES` for a table another format keeps (I9c), 0A000 if it can't be (`raised`).
 pub(crate) async fn own_tables(lake: &Lake) -> Result<()> {
-    const WHAT: &str = "a table another format keeps (CREATE TABLE … USING iceberg)";
-    let to = crate::format::OWN_TABLES;
+    raised(lake, crate::format::OWN_TABLES, "a table another format keeps (CREATE TABLE … USING iceberg)", "make the first such table through the leader").await
+}
+
+/// The lake raised to format `to` for `what`, 0A000 if it can't be, from whichever member runs it: the writer raises it
+/// (`format::require`); a follower (its catalog is read-only) only finds it raised, else `first` says what to run through the
+/// leader. Own tables (`own_tables`) and their INSERTs in a transaction (`txn::own_kept`, `format::OWN_TXNS`).
+pub(crate) async fn raised(lake: &Lake, to: u32, what: &str, first: &str) -> Result<()> {
     if lake.cat.is_writer() {
-        return crate::format::require(lake, to, WHAT).await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")));
+        return crate::format::require(lake, to, what).await.map_err(|e| crate::codes::coded("0A000", format!("{e:#}")));
     }
     match crate::format::of(&lake.cat).await?.format >= to {
         true => Ok(()),
-        false => Err(crate::codes::coded("0A000", format!("{WHAT} needs the lake at format {to}, which only its leader moves it to: make the first such table through the leader"))),
+        false => Err(crate::codes::coded("0A000", format!("{what} needs the lake at format {to}, which only its leader moves it to: {first}"))),
     }
 }
 
