@@ -15,10 +15,19 @@ pub trait Machine: Send + Sync {
     fn ram(&self) -> Option<usize>;
 
     /// The memory line the platform holds this process to, where it draws one itself: a page's device, since a phone's
-    /// browser gives a module less than a desktop's. None natively, where the core draws the line from `ram` (`oom::line`);
-    /// on a page whose device doesn't say, the line is the page's own (`env::PAGE_LINE`).
+    /// browser gives a module less than a desktop's, and the page's own (`env::PAGE_LINE`) where its device doesn't say. None
+    /// natively, where the core draws the line from `ram` (`oom::line`) and the queries' share from the memory watch's
+    /// (`store::root_line`). A native machine that answers Some takes the page's ways: its queries' share is the line's trim
+    /// line, and the memory watch reads the process against it, so set it only for a platform that draws the line itself.
     fn line(&self) -> Option<usize> {
         None
+    }
+
+    /// Whether this process runs on one loop, with no thread or runtime to start a task on beside it (a page's): its queries
+    /// plan one partition and run it in the request's task (`store::partitions_of`, `Lake::made`), no watch loop runs beside a
+    /// request, so each of its polls is watched instead (`oom::start`, `panics::work`), and a batch is encoded in one slice.
+    fn one_loop(&self) -> bool {
+        false
     }
 
     /// This process's resident memory now, if the OS says (on a page, the bytes its program reads).

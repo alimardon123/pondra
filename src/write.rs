@@ -1582,7 +1582,7 @@ pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value>
 /// `ALTER TABLE t SET USING format` (I12a; `layout::clauses` writes it `SET (table_format = 'format')`, which is taken as said too): the
 /// format that keeps `t`'s versions from now on. Pondra's on a Pondra table changes nothing; a format not made here is refused as CREATE …
 /// USING refuses it (`kept::using_refused`); Pondra's on an own table (its take-in) isn't taken yet. Another: the leader gives it out
-/// (`ddl::give_out`, through `ddl_now`: under the lake's lock, which refuses the rest by name), never in a transaction (its DDL runs at
+/// (`ddl::give_out`, through `ddl_now`: its purge and its commit under the lake's lock, which refuses the rest by name), never in a transaction (its DDL runs at
 /// once, and its ROLLBACK wouldn't take this back).
 async fn set_using(app: &crate::app::App, table: &str, options: &[(String, String)]) -> Result<Value> {
     let [(_, said)] = options else {
@@ -4408,8 +4408,16 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
 
 /// A statement's DDL carried out once per job: a resend with the job the mark `once_mark` names finds it, and answers as a
 /// duplicate. The mark is the commit right after the DDL's last, under the same lock, before the answer leaves: a failed
-/// `apply` writes none. HTTP, the inbox and `lead` all take this lock, so two copies in flight run one after the other.
+/// `apply` writes none. HTTP, the inbox and `lead` all take this lock, so two copies in flight run one after the other. A give-out
+/// takes it itself, for its purge and its commit (`ddl::give_out`), and a resend of one finds the table given. The DDL and
+/// its mark are two commits, back to back under the lock (12-13 audit L1, kept so): a leader that dies between them runs a
+/// resend again, which then answers what that DDL answers twice (CREATE: 42P07; DROP: no table, unless one of its name was
+/// made in between, which it drops), as before #1674. A mark riding the DDL's own commit would have to ride its last, which
+/// only `apply` knows; one on its first would answer a resend of a DDL half done "duplicate", which is worse.
 pub(crate) async fn apply_once(lake: &Lake, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
+    if let crate::ddl::Ddl::GiveOut { name, format } = &d {
+        return crate::ddl::give_out(lake, lock, name, format).await; // (it takes the lock for its purge and its commit: `ddl::give_out`)
+    }
     let _guard = lock.lock().await;
     let mark = once_mark(job, &d);
     if let Some(p) = &mark {

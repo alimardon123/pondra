@@ -377,10 +377,8 @@ impl Ssos {
     pub fn get() -> Option<&'static Sso> { crate::registry::get().find::<Ssos>().and_then(|s| s.0) }
 }
 
-/// The words a build without single sign-on refuses with: 0A000, as a feature this build lacks.
-fn no_sso(what: &str) -> anyhow::Error {
-    crate::codes::coded("0A000", format!("{what} needs single sign-on, which this build leaves out: the full build has it"))
-}
+/// The words a build without single sign-on refuses with (`registry::left_out`).
+fn no_sso(what: &str) -> anyhow::Error { crate::registry::left_out(&format!("{what} needs single sign-on")) }
 
 /// Whom a token names, if it is an identity provider's (`sso::check`). A build without single sign-on takes no token for
 /// a provider's while the lake has none, and refuses one shaped like a provider's token when it has.

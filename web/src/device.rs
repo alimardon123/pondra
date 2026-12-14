@@ -9,7 +9,7 @@ use wasm_bindgen::JsValue;
 
 /// The page's device. It reads no RAM, since a browser doesn't say it (and 4 GiB is past a 32-bit `usize`): the memory it
 /// gives the module is its line (`line`). Its resident memory is the bytes the module's allocator holds (`heap::live`). It
-/// has one core, and a page has no disk.
+/// has one core and one loop, and a page has no disk.
 struct Device {
     line: Option<usize>, // (the device's memory line, read once as it is installed: `line`)
 }
@@ -20,7 +20,11 @@ impl pondra::machine::Machine for Device {
     }
 
     fn line(&self) -> Option<usize> {
-        self.line
+        Some(self.line.unwrap_or(pondra::env::PAGE_LINE)) // (the page draws its line itself: its own where the device doesn't say)
+    }
+
+    fn one_loop(&self) -> bool {
+        true // (a page's module runs on its one thread's loop, with no runtime to start a task on)
     }
 
     fn resident(&self) -> Option<usize> {
