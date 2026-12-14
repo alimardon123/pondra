@@ -459,7 +459,7 @@ pub enum Ddl {
     Branch(crate::branch::Make),            // the new lake's leader: make it its base as that is now (ADR-047)
     Pin { lake: String, ms: Option<u64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] lease: bool, #[serde(default, skip_serializing_if = "Option::is_none")] release: Option<String> }, // a base's leader: keep the files a branch reads (lease: renewed by a branch on another server, let go when it isn't: `branch::lapse`; release: the asking server's, stamped where its call comes in, `branch::said_release`)
     Unpin { lake: String },
-    Uses { path: String, uses: Vec<crate::file_uses::Used>, at: u64 }, // what a workspace file says it uses, after a save of it (`file_uses.rs`; none: its entry deleted)
+    Uses { path: String, uses: Vec<crate::file_uses::Used>, version: String }, // what a workspace file says it uses, after a save of it as `version` (`file_uses.rs`; none: its entry deleted; no version: the file's delete)
     Refresh { database: Option<String>, tables: Vec<String> }, // ALTER DATABASE b REFRESH t, …: b's leader (ADR-047)
     SetLocation { database: String, to: String }, // ALTER DATABASE m SET LOCATION 'dir': a lake in memory moved there (memory.rs)
     BackupDatabase { database: Option<String>, to: String, #[serde(default, skip_serializing_if = "Option::is_none")] retention_days: Option<u64> }, // BACKUP DATABASE [b] TO 'url': run on the node the statement reaches, as its owner (ADR-070, `backup.rs`)
@@ -895,7 +895,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::Branch(m) => crate::branch::make(lake, m, &by.scope).await,
         Ddl::Pin { lake: branch, ms, lease, release } => crate::branch::pin(lake, &branch, ms, lease, release, Some(by)).await,
         Ddl::Unpin { lake: branch } => crate::branch::unpin(lake, &branch).await,
-        Ddl::Uses { path, uses, at } => crate::file_uses::carry_out(lake, &path, uses, at).await,
+        Ddl::Uses { path, uses, version } => crate::file_uses::carry_out(lake, &path, uses, version).await,
         Ddl::Refresh { .. } => bail!("ALTER DATABASE … REFRESH is done by its database's leader (write::handle)"),
         Ddl::SetLocation { .. } => bail!("ALTER DATABASE … SET LOCATION is done by its database's leader (memory::set_location)"),
         Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. } => bail!("BACKUP and RESTORE DATABASE are run on the node the statement reaches (backup::statement), not recorded as DDL"),

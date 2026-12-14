@@ -7045,9 +7045,17 @@ mod tests {
             let version = lake.version(path).await.unwrap();
             put(skill("sales.revenue"), Some(version)).await;
             assert_eq!(Box::pin(lineage()).await, [format!("sales view revenue {path} file file")], "saved again without other");
+            // (a save's uses reaching the leader late: written only for the file's version now, with no clock)
+            let other = || vec![crate::file_uses::Used { name: "other".into(), measure: None, written: "other".into() }];
+            let late = crate::file_uses::carry_out(&lake, path, other(), "a version before".into()).await.unwrap();
+            assert_eq!(late["kept"], false, "the file saved again since: nothing written, {late}");
+            assert_eq!(Box::pin(lineage()).await, [format!("sales view revenue {path} file file")], "the newer save's uses stay");
+            let last = lake.version(path).await.unwrap();
             run("DROP TABLE other").await.unwrap();
             crate::files::remove(&lake, path, "node").await.unwrap();
             assert!(Box::pin(lineage()).await.is_empty(), "the file deleted: its rows gone");
+            crate::file_uses::carry_out(&lake, path, other(), last).await.unwrap();
+            assert!(Box::pin(lineage()).await.is_empty(), "a save older than the delete brings no uses back");
             run("DROP VIEW sales").await.unwrap();
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);

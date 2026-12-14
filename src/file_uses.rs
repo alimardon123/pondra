@@ -29,14 +29,14 @@ pub(crate) const USES: &str = "wu/";
 pub(crate) const RECORDS: crate::records::Of<Declared> = crate::records::Of::new(USES);
 
 /// The prefix, as the registry lists it (`pondra.prefixes`).
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: USES, owner: "file_uses", holds: "what a workspace file says it uses (wu/files/…): its tables, views and measures, and when it was saved" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: USES, owner: "file_uses", holds: "what a workspace file says it uses (wu/files/…): its tables, views and measures, and the version that says it" }];
 
-/// What a file says it uses, as its entry keeps it: each name, and when the save was made (`at`, ms), so that a save's entry
-/// never replaces a later one's.
+/// What a file says it uses, as its entry keeps it: each name, and the file's version the save wrote (`carry_out` writes it only
+/// while that version is the file's).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub(crate) struct Declared {
     pub uses: Vec<Used>,
-    pub at: u64,
+    pub version: String,
 }
 
 /// One name a file uses: the table or view (`name`, as the catalog keeps names: `orders`, `sales.orders`), the measure of it,
@@ -48,6 +48,12 @@ pub struct Used {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<String>,
     pub written: String,
+}
+
+/// Whether `path` is of a kind that can say what it uses: a Markdown file (`.md`, `.markdown`) or a notebook (`.ipynb`).
+fn can_say(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".ipynb")
 }
 
 /// The names `path`'s text says it uses, as written, in order, each once: none for a file that says none, or that isn't a
@@ -154,14 +160,15 @@ pub(crate) async fn resolve(lake: &Lake, name: &str) -> Result<Option<Use>> {
     Ok(Some(Use { object: view, kind, measure: Some(measure.clone()) }))
 }
 
-/// A save of `path` (the file's bytes, just written): its entry made, replaced or deleted (`Ddl::Uses`, on the leader) when what
-/// it says it uses changed. The names that are no table, view or measure of the lake, which the save's answer says.
-pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8]) -> Result<Vec<String>> {
-    let names = std::str::from_utf8(bytes).map_or(vec![], |text| declared(path, text));
-    let had = RECORDS.get(&lake.cat, path).await?;
-    if names.is_empty() && had.is_none() {
-        return Ok(vec![]); // (the most of saves: a file that says nothing, and said nothing)
+/// A save of `path` (the file's bytes, just written as `version`): what it says it uses sent to the leader (`Ddl::Uses`), which
+/// makes, replaces or deletes its entry when that changed (`carry_out`, which alone reads the entry: under the lake's lock, so
+/// no save is passed over for a copy of the catalog that hasn't seen the save before it yet). The names that are no table, view
+/// or measure of the lake, which the save's answer says.
+pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8], version: &str) -> Result<Vec<String>> {
+    if !can_say(path) {
+        return Ok(vec![]); // (the most of saves: a file of a kind that says nothing, so it has no entry)
     }
+    let names = std::str::from_utf8(bytes).map_or(vec![], |text| declared(path, text));
     let (mut uses, mut unknown) = (vec![], vec![]);
     for written in names {
         match resolve(lake, &written).await? {
@@ -174,16 +181,14 @@ pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8]) -> Result<Vec<S
             }
         }
     }
-    if had.as_ref().map(|h| &h.uses) != Some(&uses) {
-        send(lake, path, uses).await?;
-    }
+    send(lake, path, uses, version).await?;
     Ok(unknown)
 }
 
 /// `saved`, where its answer goes nowhere (a restore, an undrop, a git pull): a save whose uses can't be kept is said, not
 /// failed, as a version that can't be kept is.
-pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8]) {
-    if let Err(e) = saved(lake, path, bytes).await {
+pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8], version: &str) {
+    if let Err(e) = saved(lake, path, bytes, version).await {
         eprintln!("{path}: saved, but what it says it uses not kept: {e:#}");
     }
 }
@@ -191,8 +196,8 @@ pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8]) {
 /// A delete of `path`: its entry gone with it.
 pub(crate) async fn removed(lake: &Lake, path: &str) {
     let gone = async {
-        if lake.cat.get_raw(&RECORDS.key(path)).await?.is_some() {
-            send(lake, path, vec![]).await?;
+        if can_say(path) {
+            send(lake, path, vec![], "").await?; // (no version: the file's delete)
         }
         anyhow::Ok(())
     };
@@ -201,27 +206,36 @@ pub(crate) async fn removed(lake: &Lake, path: &str) {
     }
 }
 
-/// `Ddl::Uses` to the lake's leader, timed now: carried out here when this node leads (under the lock its statements take: a
-/// lake in memory, a page's, has no leader to send it to), else sent to it.
-async fn send(lake: &Lake, path: &str, uses: Vec<Used>) -> Result<()> {
-    let at = crate::log::now_ms();
+/// `Ddl::Uses` to the lake's leader: carried out here when this node leads (under the lock its statements take: a lake in
+/// memory, a page's, has no leader to send it to), else sent to it.
+async fn send(lake: &Lake, path: &str, uses: Vec<Used>, version: &str) -> Result<()> {
     if let (Some(crate::log::To::Local(_)), Some(lock)) = (lake.to.get(), crate::constraints::lock_of(lake)) {
         let _held = lock.lock().await; // (as `write::apply_once` takes it for a `Ddl::Uses` sent here)
-        return carry_out(lake, path, uses, at).await.map(|_| ());
+        return carry_out(lake, path, uses, version.to_string()).await.map(|_| ());
     }
-    let d = crate::ddl::Ddl::Uses { path: path.to_string(), uses, at };
+    let d = crate::ddl::Ddl::Uses { path: path.to_string(), uses, version: version.to_string() };
     Box::pin(crate::write::send(&lake.url, crate::write::Request::Ddl(d, None), &lake.node)).await.map(|_| ()) // (boxed: `send` leads back to `ddl`)
 }
 
-/// `Ddl::Uses` as the leader carries it out, under the lake's lock: the entry written (none: deleted) unless a later save's is
-/// there already.
-pub(crate) async fn carry_out(lake: &Lake, path: &str, uses: Vec<Used>, at: u64) -> Result<J> {
-    if RECORDS.get(&lake.cat, path).await?.is_some_and(|had| had.at > at) {
-        return Ok(serde_json::json!({"file": path, "kept": false})); // (a later save's said already)
+/// `Ddl::Uses` as the leader carries it out, under the lake's lock: the entry written, or deleted (no uses), for the file as the
+/// save left it (`version`; none: its delete), when that changes it. Against the file's version now, with no clock: a file
+/// saved again since has its own save's uses coming, so this one writes nothing; a file gone since takes its entry with it, so
+/// a save older than a delete brings back no uses.
+pub(crate) async fn carry_out(lake: &Lake, path: &str, uses: Vec<Used>, version: String) -> Result<J> {
+    let now = match lake.version(path).await {
+        Ok(now) => Some(now),
+        Err(e) if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })) => None,
+        Err(e) => return Err(e),
+    };
+    if now.as_ref().is_some_and(|now| *now != version) {
+        return Ok(serde_json::json!({"file": path, "kept": false})); // (saved again since)
     }
-    match uses.is_empty() {
-        true => lake.cat.commit(vec![], &[RECORDS.key(path)]).await?,
-        false => lake.cat.commit(vec![RECORDS.put(path, &Declared { uses, at })], &[]).await?,
+    let uses = if now.is_some() { uses } else { vec![] }; // (no file now: no uses)
+    match (RECORDS.get(&lake.cat, path).await?, uses.is_empty()) {
+        (Some(had), false) if had.uses == uses => {} // (the same uses: nothing to write)
+        (None, true) => {}
+        (_, true) => lake.cat.commit(vec![], &[RECORDS.key(path)]).await?,
+        (_, false) => lake.cat.commit(vec![RECORDS.put(path, &Declared { uses, version })], &[]).await?,
     }
     Ok(serde_json::json!({"file": path, "kept": true}))
 }
