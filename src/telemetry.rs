@@ -84,7 +84,7 @@ impl SpanKinds { pub(crate) fn add(&mut self, k: &'static SpanKind) { self.0.pus
 
 /// A statement's span (`statement_ended`), as the observability page's table says it.
 const STATEMENT_SPAN: SpanKind = SpanKind {
-    span: "the statement's first word, upper case (`SELECT`, `INSERT`)",
+    span: "the letters its statement starts with, upper case (`SELECT`, `INSERT`; `STATEMENT` when it starts with none)",
     kind: "server",
     made_for: "each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own",
     attributes: "`db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE",
