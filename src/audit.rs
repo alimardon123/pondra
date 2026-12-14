@@ -335,7 +335,6 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     if app.members.cut_off() {
         return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into())); // (cannot_connect_now: every door's clients retry elsewhere)
     }
-    let _asked = app.lake.node.drain.asked(); // (a client's statement, counted while it runs: `cluster::Cluster::yields`)
     let (class, start, quota) = (class(sql), Instant::now(), crate::users::quota(&app.lake, by));
     let begun = crate::telemetry::begin(&app.lake); // (its span, when tracing is on and sampled; a statement inside this one has none of its own)
     let mut stopped = Stopped(Some((app, by, class, sql, start, begun)));
@@ -397,7 +396,7 @@ pub struct Held {
     end: Option<Option<String>>,
     unseen: bool, // (told that a table it holds no privilege on isn't there: `rights::noting`)
     written: bool, // (its class is written: a COPY's in a protected database too, `writes`)
-    _asked: crate::node_state::Asked, // (counted while it is held: a long COPY is a busy node's, as a statement is)
+    _reading: crate::readings::Reading, // (held while it is: a long COPY's node is busy as a statement's is, `cluster::Cluster::yields`)
 }
 
 impl Held {
@@ -406,12 +405,12 @@ impl Held {
         if app.members.cut_off() {
             return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into()));
         }
-        let _asked = app.lake.node.drain.asked();
+        let _reading = app.lake.state::<crate::readings::Readings>().map_or_else(|_| crate::readings::Reading::none(), |r| r.begin());
         let quota = crate::users::quota(&app.lake, Some(by));
         let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
         let class = class(sql);
         let written = written(class) || (class == "write" && Box::pin(writes(app)).await);
-        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class, start: Instant::now(), stop, _turn: None, end: None, unseen: false, written, _asked };
+        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class, start: Instant::now(), stop, _turn: None, end: None, unseen: false, written, _reading };
         match quota.turn().await {
             Ok(turn) => held._turn = turn,
             Err(m) => {

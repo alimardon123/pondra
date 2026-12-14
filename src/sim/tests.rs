@@ -149,8 +149,8 @@ async fn a_leaders_death_drops_no_query_a_member_is_running() {
 }
 
 /// A leader's death cuts no long statement on a member that follows the new leader (`cluster::Cluster::before_following`).
-/// Member 1 runs a client's statement, held here as a request's two marks (`Drain::busy`, counted in flight, and
-/// `Drain::asked`, a client statement's start), from before the leader, member 0, is killed. Member 1 is busy, so it
+/// Member 1 runs a client's statement, held here as a request's two marks (`Drain::busy`, counted in flight, and its
+/// reading of the lake from its start, `readings.rs`), from before the leader, member 0, is killed. Member 1 is busy, so it
 /// yields `cluster::YIELD` and idle member 2 claims the next term; member 1 follows it, and waits: 30 s past the rejoin's
 /// 10 s it has not restarted, and the new leader has not listed it. Once the statement ends it restarts and rejoins. The
 /// new leader's materialized view counts each row once (member 1's job runner started nothing while it waited). With
@@ -180,7 +180,7 @@ async fn a_follower_keeps_its_statement_through_a_leaders_death(seed: u64, wait:
     c.sql(0, "INSERT INTO t SELECT i, i % 7 FROM generate_series(0, 3999) AS s(i)").await.unwrap();
     c.sql(0, "CREATE MATERIALIZED VIEW tg AS SELECT k % 10 AS g, count(*) AS n FROM t GROUP BY 1").await.unwrap();
     let before = c.node(1).expect("member 1 runs");
-    let held = (before.drain.busy(), before.drain.asked()); // (a client's statement, running on member 1)
+    let held = (before.drain.busy(), c.reading(1).expect("member 1 serves")); // (a client's statement, running on member 1)
     tokio::time::sleep(Duration::from_secs(2)).await; // (past `cluster::BUSY`)
     c.kill(0);
     let killed = crate::clock::Instant::now();

@@ -8,9 +8,13 @@
 //!   session, its plans' tasks and everything planned from it hold it. The last of them dropped, it ends.
 //! - A follower's: it says the oldest start of its own in its beat (`HEADER`), and the leader keeps it with the beat
 //!   (`heard`) for as long as the follower's beats come (`LEASE`). A follower's view, with the changes streamed over it,
-//!   can be a moment behind its leader's, and the two clocks can differ: its start counts `SLACK` earlier.
+//!   can be a moment behind its leader's, and the two clocks can differ: its start counts `SLACK` earlier. The same start
+//!   makes it busy, about to claim a term, so it lets an idle member claim it (`cluster::Cluster::yields`): the one place a
+//!   node knows its oldest running statement.
 //! - A node that follows a newer term restarts once its running statements answer, telling the new leader meanwhile what they
-//!   read (`cluster::Cluster::before_following`). A new leader's first retention round can still come before that word.
+//!   read (`cluster::Cluster::before_following`). A new leader may not have heard that word, nor its members' first beats,
+//!   in its first moments: a leader whose term came after one a node led (`cluster::Cluster::after_a_node`) keeps every
+//!   file let go of until `UNHEARD` has passed (`unheard`). Only deletes wait: the rest of its rounds run.
 //! - A statement past a day (`CAP`) holds no longer, so a session kept by mistake can't hold the lake's files for ever:
 //!   `/metrics` counts each (`readings_past_a_day_total`).
 //!
@@ -35,6 +39,11 @@ pub const SLACK: Duration = Duration::from_secs(10);
 /// How long a follower's word lasts without a beat to renew it: the cluster's lease.
 const LEASE: Duration = crate::terms::LEASE;
 
+/// How long a new leader may not have heard what its members read (`unheard`): they see its term within a lease of the
+/// last one's end, say what they read at their next beat or word to it (one a second, each answered within 2 s:
+/// `cluster::Cluster::follow`, `tell`), and their starts count `SLACK` earlier.
+const UNHEARD: Duration = Duration::from_secs(LEASE.as_secs() + 3 + SLACK.as_secs()); // (a lease, a round of reports, the slack)
+
 /// A statement past this holds no longer (as a lock's `until` is capped: `store::UNTIL_CAP_MS`).
 pub const CAP: Duration = Duration::from_secs(24 * 3600);
 
@@ -46,13 +55,15 @@ pub struct Readings {
     theirs: Mutex<BTreeMap<String, (Instant, u64)>>,
     /// The newest start counted past `CAP` so far (each is counted once).
     capped: AtomicU64,
+    /// Leader: until when its members may not have said what they read (`unheard`): every file stays till then.
+    unheard: std::sync::OnceLock<Instant>,
 }
 
 impl crate::lake_state::LakeState for Readings {
     const NAME: &'static str = "readings";
     const ABOUT: &'static str = "the start of each statement running here, and of its followers' (said in their beats): the files they read stay";
     fn make() -> Self {
-        Readings { mine: Default::default(), theirs: Default::default(), capped: AtomicU64::new(0) }
+        Readings { mine: Default::default(), theirs: Default::default(), capped: AtomicU64::new(0), unheard: Default::default() }
     }
 }
 
@@ -104,6 +115,9 @@ impl Readings {
 
     /// The oldest start any statement still reading began at, here or on a live follower (`SLACK` earlier).
     fn held(&self, past_a_day: &AtomicU64) -> Option<u64> {
+        if self.unheard.get().is_some_and(|until| Instant::now() < *until) {
+            return Some(0); // (from the first version on: nothing let go of goes yet)
+        }
         let (now, slack) = (now_ms(), SLACK.as_millis() as u64);
         let floor = now.saturating_sub(CAP.as_millis() as u64);
         let mine = {
@@ -129,8 +143,14 @@ impl Readings {
 }
 
 /// What this node says to its leader of its lake's running statements (`cluster::Said`): the oldest one's start, if one runs.
-pub fn said(lake: &Lake) -> Vec<(&'static str, String)> {
-    lake.state::<Readings>().ok().and_then(|r| r.oldest()).map(|at| (HEADER, at.to_string())).into_iter().collect()
+pub fn said(lake: &Lake) -> Option<(&'static str, u64)> { lake.state::<Readings>().ok()?.oldest().map(|at| (HEADER, at)) }
+
+/// Leader: its term came after one a node led (`cluster::Cluster::after_a_node`), whose members may still run statements
+/// they haven't told it of: every file let go of stays for `UNHEARD` from now.
+pub fn unheard(lake: &Lake) {
+    if let Ok(r) = lake.state::<Readings>() {
+        let _ = r.unheard.set(Instant::now() + UNHEARD);
+    }
 }
 
 /// Leader: what a follower's beat, or a reader's word, said of its running statements (`said`).
@@ -227,6 +247,22 @@ mod tests {
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    /// A leader whose term came after a node's keeps every file let go of until its members can have said what they read
+    /// (`unheard`), whatever it has heard by then; past that, only what they read (12-12 audit L4).
+    #[tokio::test(start_paused = true)]
+    async fn a_new_leader_keeps_every_file_until_its_members_can_have_said_what_they_read() {
+        let (r, past) = (readings(), AtomicU64::new(0));
+        assert_eq!(r.held(&past), None, "a leader of a term no node led before: what it hears");
+        r.unheard.set(Instant::now() + UNHEARD).unwrap();
+        assert_eq!(r.held(&past), Some(0), "nothing heard yet: every file stays");
+        tokio::time::advance(UNHEARD - Duration::from_millis(1)).await;
+        assert_eq!(r.held(&past), Some(0), "whatever it heard meanwhile");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let t = now_ms() - 5_000;
+        r.heard("b:1", Some(t));
+        assert_eq!(r.held(&past), Some(t - SLACK.as_millis() as u64), "then what its members say");
     }
 
     /// A follower's word holds `SLACK` earlier while its beats come, and goes when they stop or it says nothing.

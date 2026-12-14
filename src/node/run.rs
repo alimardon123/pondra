@@ -345,6 +345,9 @@ impl Node {
             lake => lake?,
         };
         let _ = held.lake.set(lake.clone()); // (a stop from here on makes the lake durable first: `Held::stop`)
+        if lives && cluster.after_a_node() {
+            crate::readings::unheard(&lake); // (the term before's members may still read files it would let go of)
+        }
         if lives {
             sharing::set_endpoint(&lake, &addr); // (where a recipient's profile points: `sharing.rs`)
         }
@@ -403,7 +406,7 @@ impl Node {
             let down = Arc::new(std::sync::atomic::AtomicBool::new(false)); // (is the leader's commit stream down: the mirror says, a reader's watch reads)
             if lives {
                 let weak = Arc::downgrade(&lake); // (its running statements, said to the leader: their files stay, `readings.rs`)
-                let said: crate::cluster::Said = Arc::new(move || weak.upgrade().map(|l| crate::readings::said(&l)).unwrap_or_default());
+                let said: crate::cluster::Said = Arc::new(move || weak.upgrade().and_then(|l| crate::readings::said(&l)));
                 match reader {
                     false => cluster.clone().follow(store, &lake.url, lake.log.untaken.clone(), crate::log::heard(&lake.log), said, &here),
                     true => cluster.clone().watch_leader(store, streamed, down.clone(), said, &here), // a reader never votes or leads
