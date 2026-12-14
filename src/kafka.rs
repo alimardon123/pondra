@@ -361,7 +361,8 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
     // (every topic the client `knows`, by any privilege on its table: not `ddl::listed_for`'s, which lists what it may
     // read, as a producer granted INSERT alone must find its topic. A view is no topic, nor another lake's table. Topics
     // named are looked up, all are listed by their keys: every entry was parsed for each request, 25 ms for one topic at
-    // 10,000 tables.)
+    // 10,000 tables. So the listing names a table another format keeps too, which only its entry tells; asked by name, it
+    // is INVALID_TOPIC, as a fetch of it is.)
     let shown = |t: &str| !crate::sys::hidden(t) && who.scope.knows(t);
     let topics: Vec<(String, i16)> = match asked {
         None => app.lake.cat.scan_raw("t/", "t0").await?.into_keys().map(|k| k[2..].to_string()).filter(|t| shown(t)).map(|t| (t, 0)).collect(),
