@@ -2516,15 +2516,20 @@ impl Backend {
     /// columns, and pays for no plan.
     async fn param_types(&self, sql: &str, described: bool) -> Vec<Type> {
         let mut types = self.inferred(sql, described).await;
-        for i in crate::pg_types::params(&self.app.lake, sql, &self.who().scope).await {
+        for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.who().scope).await {
             if let Some(t) = types.get_mut(i).filter(|t| **t == Type::TEXT) {
-                *t = Type::UUID; // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary)
+                // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary; a jsonb's is
+                // read as jsonb's text there, as the string it is compared with would be)
+                *t = match ty {
+                    crate::pg_types::Ty::Jsonb => Type::JSONB,
+                    _ => Type::UUID,
+                };
             }
         }
         types
     }
 
-    /// `param_types`, but for uuids (`pg_types`), which are text to the planner.
+    /// `param_types`, but for uuids and jsonbs (`pg_types`), which are text to the planner.
     async fn inferred(&self, sql: &str, described: bool) -> Vec<Type> {
         if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.who().scope).await {
             return p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(); // (a key lookup's: its key's types, unplanned)
