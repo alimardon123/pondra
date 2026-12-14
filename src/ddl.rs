@@ -892,7 +892,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                     lake_dir(&dir, &lake.node).await?
                 }
             };
-            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { dir: dir.clone(), read_only, endpoint, at: None, agent: None }))], &[]).await?;
+            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { object_id: Default::default(), dir: dir.clone(), read_only, endpoint, at: None, agent: None }))], &[]).await?;
             Ok(match (created, read_only) {
                 (true, _) => j!({"attached": name, "dir": dir, "created": true}),
                 (false, true) => j!({"attached": name, "dir": dir, "read_only": true}),
@@ -1615,7 +1615,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         puts.append(&mut d.puts);
         gone.append(&mut d.gone);
     }
-    puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own, questions })));
+    puts.push((query_key(&name), json(&StoredView { object_id: Default::default(), sql, external, facts, authored, about, own, questions })));
     lake.cat.commit(puts, &gone).await?;
     if let Some(d) = dropping {
         d.dropped(lake).await;

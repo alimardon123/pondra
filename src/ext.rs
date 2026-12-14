@@ -1734,7 +1734,7 @@ fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
         ensure!(scheme(s).is_some_and(|x| schemes.contains(&x)), "a {t} secret's SCOPE is a URL of {}", schemes.iter().map(|s| format!("{s}://")).collect::<Vec<_>>().join(" or "));
     }
     let (sealed, key) = seal_new(&serde_json::to_vec(&params)?)?;
-    Ok(Secret { kind: t, scope, sealed, key: Some(key), temporary: false, trusted: false, lent: false })
+    Ok(Secret { object_id: Default::default(), kind: t, scope, sealed, key: Some(key), temporary: false, trusted: false, lent: false })
 }
 
 /// Whether a secret's settings lend the node's own cloud identity (`PROVIDER credential_chain`): its environment's keys, or

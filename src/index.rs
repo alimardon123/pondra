@@ -267,7 +267,7 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
     }
     let clash = held.contains(&name) || (taken(lake, &name).await? && !freed.contains(&name));
     ensure!(!clash, "relation \"{name}\" already exists");
-    Ok(Ok((name, Index { table, keys: kept, using, include, predicate, with, made_by: None })))
+    Ok(Ok((name, Index { object_id: Default::default(), table, keys: kept, using, include, predicate, with, made_by: None })))
 }
 
 /// What a `CREATE INDEX` answers once it is kept, `apply`'s and a transaction's (`txn::index_kept`).

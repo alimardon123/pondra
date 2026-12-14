@@ -417,7 +417,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             }
             let now = crate::log::now_ms();
             let (token, hash) = token()?;
-            let r = Recipient { id: id(), hash, created_ms: now, expires_ms: expires_secs.map(|s| now + s * 1000) };
+            let r = Recipient { object_id: Default::default(), id: id(), hash, created_ms: now, expires_ms: expires_secs.map(|s| now + s * 1000) };
             let (note, gone) = noted("recipient", &name, comment);
             lake.cat.commit([vec![(recipient_key(&name), json(&r))], note].concat(), &gone).await?;
             j!({"recipient": name, "profile": profile(&endpoint, &token, r.expires_ms)}) // (shown this once: only its hash is kept)

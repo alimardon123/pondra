@@ -52,7 +52,7 @@ pub fn of_macro(args: &Option<Vec<ast::MacroArg>>, def: &ast::MacroDefinition) -
         ast::MacroDefinition::Expr(e) => (Kind::Macro, crate::text::print(e)),
         ast::MacroDefinition::Table(q) => (Kind::Table, crate::text::print(&**q)),
     };
-    grouped(Routine { kind, params, language: String::new(), body, returns: None, with: Options::default() })
+    grouped(Routine { object_id: Default::default(), kind, params, language: String::new(), body, returns: None, with: Options::default() })
 }
 
 /// A SQL function's body with its JSON operators grouped as Postgres groups them: the rule a view's query gets from
@@ -165,7 +165,7 @@ pub fn text_of(p: &mut Parser) -> Result<Option<String>> {
 fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routine)> {
     let name = object(&p.parse_object_name(false)?);
     let params = params(p)?;
-    let mut r = Routine { kind: if procedure { Kind::Procedure } else { Kind::Macro }, params, language: String::new(), body: String::new(), returns: None, with: Options::default() };
+    let mut r = Routine { object_id: Default::default(), kind: if procedure { Kind::Procedure } else { Kind::Macro }, params, language: String::new(), body: String::new(), returns: None, with: Options::default() };
     let (mut body, mut expression, mut rest) = (None, false, false);
     while !rest {
         if p.parse_keyword(Keyword::LANGUAGE) {
@@ -1339,8 +1339,8 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         // A procedure made, called once and forgotten, as its caller: an admin's, as making one is.
         crate::rights::may_as(who.role, crate::rights::Action::RunCode, crate::rights::Object::Lake)?; // (as making a procedure is)
         let r = match language.as_str() {
-            "python" => Routine { kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
-            "sql" => Routine { kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
+            "python" => Routine { object_id: Default::default(), kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
+            "sql" => Routine { object_id: Default::default(), kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
             l => bail!("DO LANGUAGE {l}: Pondra's code blocks are LANGUAGE python (a console's Python cell) or LANGUAGE sql"),
         };
         let none = RecordBatch::try_new_with_options(Arc::new(datafusion::arrow::datatypes::Schema::empty()), vec![], &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))?;
@@ -2352,7 +2352,7 @@ mod tests {
 
     #[test]
     fn a_sql_functions_json_operators_are_grouped_as_postgres_groups_them() {
-        let body = |body: &str| grouped(Routine { kind: Kind::Macro, params: vec![], language: "sql".into(), body: body.into(), returns: None, with: Options::default() }).body;
+        let body = |body: &str| grouped(Routine { object_id: Default::default(), kind: Kind::Macro, params: vec![], language: "sql".into(), body: body.into(), returns: None, with: Options::default() }).body;
         assert_eq!(body("d ->> 'a' = '1'"), "(d ->> 'a') = '1'");
         assert_eq!(body("d ? 'a'"), "jsonb_exists(d, 'a')", "an expression stays one, unnamed");
         assert_eq!(body("SELECT d ? 'a'"), r#"SELECT jsonb_exists(d, 'a') AS "?column?""#);
@@ -2362,7 +2362,7 @@ mod tests {
     #[test]
     fn a_routines_types_are_spelled_as_a_columns_are() {
         let param = |ty: &str| Param { name: "x".into(), ty: Some(ty.into()), default: None };
-        let r = |params: Vec<Param>, returns: &str| Routine { kind: Kind::Macro, params, language: "sql".into(), body: "x".into(), returns: Some(returns.into()), with: Options::default() };
+        let r = |params: Vec<Param>, returns: &str| Routine { object_id: Default::default(), kind: Kind::Macro, params, language: "sql".into(), body: "x".into(), returns: Some(returns.into()), with: Options::default() };
         let s = spelled(r(vec![param("DATETIME"), param("DECIMAL(10,2)"), param("TIMESTAMP")], "UBIGINT")).unwrap();
         assert_eq!(s.params.iter().map(|p| p.ty.clone().unwrap()).collect::<Vec<_>>(), ["TIMESTAMP(6)", "DECIMAL(10,2)", "TIMESTAMP"], "a type spell leaves stays as written");
         assert_eq!(s.returns.as_deref(), Some("BIGINT UNSIGNED"));

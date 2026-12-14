@@ -1071,6 +1071,7 @@ mod tests {
         use datafusion::arrow::util::pretty::pretty_format_batches;
         use datafusion::prelude::SessionContext;
         let r = Routine {
+            object_id: Default::default(),
             kind: Kind::Table,
             params: vec![],
             language: "sql".into(),

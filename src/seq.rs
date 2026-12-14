@@ -631,7 +631,7 @@ mod tests {
     async fn a_door_that_reads_only_moves_no_sequence() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-reads-{}", uuid::Uuid::new_v4()));
         let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let s = super::Sequence { declared: vec![], last: 0, called: false, version: 0, owned: None };
+        let s = super::Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
         let moves = |set: bool| {
             let (lake, s) = (lake.clone(), s.clone());
             async move { super::may_move(&lake, "s", &s, set).await }
