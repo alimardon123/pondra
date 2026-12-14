@@ -449,8 +449,9 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
     if ddl::has_schema(&found, s).await? {
         return Ok(());
     }
-    // (pondra is the system's and no one's to make: its words are `ddl::no_schema`'s; any other schema says how to make it, here)
-    let why = match s.eq_ignore_ascii_case(ddl::SYSTEM_SCHEMA) {
+    // (a kept schema, pondra or extensions, is no one's to make: its words are `ddl::no_schema`'s; any other schema says how to
+    // make it, here)
+    let why = match ddl::kept_schema(s) {
         true => ddl::no_schema(s),
         false => format!("no schema {s} in {db} (CREATE SCHEMA {s})"),
     };
