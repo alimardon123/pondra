@@ -388,7 +388,13 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
 /// Upsert tables get one read per generation of files, newest first, and `_ord` on every row: a
 /// newer file's rows above an older one's, and log rows (`log::ord`) above both.
 /// Other tables read all their files as one (merge tables combine rows in any order).
-pub async fn sources(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<(Option<DataFrame>, Vec<DataFrame>)> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn sources<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, meta: &'a TableMeta, upto: Option<u64>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<(Option<DataFrame>, Vec<DataFrame>)>> {
+    Box::pin(sources_body(lake, ctx, name, meta, upto, scope))
+}
+
+/// `sources`'s body, as its box polls it.
+async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<(Option<DataFrame>, Vec<DataFrame>)> {
     if let Some(spec) = &meta.ext {
         let files = meta.files.iter().collect::<Vec<_>>(); // (files outside the lake: no log, no hot columns)
         return Ok((None, if files.is_empty() { vec![] } else { vec![crate::ext::read(lake, ctx, &files, &meta.read_schema()?, spec, meta.outside.as_ref(), scope).await?] }));
@@ -509,7 +515,13 @@ impl datafusion::physical_optimizer::pruning::PruningStatistics for TailBounds<'
 /// Files of a table as one read, as `read_files` reads them but not through the hot columns (and
 /// so not loading them there: maintenance reads a file once). A file with deleted rows is read
 /// without them, one with a lineage with its rows' system columns from it (`scan.rs`).
-pub async fn files_once(lake: &Lake, ctx: &SessionContext, files: &[&DataFile], meta: &TableMeta, schema: &SchemaRef) -> Result<DataFrame> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn files_once<'a>(lake: &'a Lake, ctx: &'a SessionContext, files: &'a [&'a DataFile], meta: &'a TableMeta, schema: &'a SchemaRef) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
+    Box::pin(files_once_body(lake, ctx, files, meta, schema))
+}
+
+/// `files_once`'s body, as its box polls it.
+async fn files_once_body(lake: &Lake, ctx: &SessionContext, files: &[&DataFile], meta: &TableMeta, schema: &SchemaRef) -> Result<DataFrame> {
     let (adopted, own): (Vec<&DataFile>, Vec<&DataFile>) = files.iter().copied().partition(|f| f.lineage.is_some());
     // (a keyed table's positions are the older versions its newer files hold: what others read; its own reads take the newest anyway)
     let (deleted, own): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| !f.deletes.is_empty() && meta.key.is_empty());
@@ -2308,8 +2320,15 @@ pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: i
 /// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`);
 /// `held`: the commit it reads each table exactly as of (`table_read`): a REPEATABLE READ snapshot's (`session_for`), or
 /// `session_as_of`'s.
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 #[allow(clippy::too_many_arguments)]
-async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
+fn session_reading<'a>(lake: &'a Lake, sql: &'a str, parse: Option<&'a std::sync::OnceLock<crate::context::Parsed>>, except: &'a str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<SessionContext>> {
+    Box::pin(session_reading_body(lake, sql, parse, except, upto, held, scan, scope))
+}
+
+/// `session_reading`'s body, as its box polls it.
+#[allow(clippy::too_many_arguments)]
+async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, except: &str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &crate::rights::Scope) -> Result<SessionContext> {
     use crate::text::{mentions, split, PUBLIC};
     let reading = lake.state::<crate::readings::Readings>()?.begin(); // (from before its catalog is read: the files it lists stay while it reads, `readings.rs`)
     lake.caught_up().await?; // (a node that just started: not from an older catalog than its leader's)

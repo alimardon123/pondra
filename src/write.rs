@@ -182,7 +182,13 @@ pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str, dropped: bool
 pub(crate) async fn table_def(lake: &Lake, name: &str, spec: &str, defer: bool) -> Result<Def> { table_def_as(lake, name, spec, defer, false).await }
 
 /// `table_def`; `dropped`: the table under the name is one the caller's transaction dropped (`entry_for`), so a new one is made.
-async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped: bool) -> Result<Def> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn table_def_as<'a>(lake: &'a Lake, name: &'a str, spec: &'a str, defer: bool, dropped: bool) -> futures::future::BoxFuture<'a, Result<Def>> {
+    Box::pin(table_def_as_body(lake, name, spec, defer, dropped))
+}
+
+/// `table_def_as`'s body, as its box polls it.
+async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dropped: bool) -> Result<Def> {
     let name = &new_table(lake, name).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
@@ -1282,7 +1288,13 @@ pub async fn create_spec(c: &ast::CreateTable, from: &Lake, files: bool, scope: 
 
 /// `create_spec`, and the session its query was planned in (None: no query), which a CREATE TABLE … AS on a leader alone
 /// writes its rows in (`in_one_commit`): its tables as read once, not again.
-async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &crate::rights::Scope) -> Result<(String, Option<SessionContext>)> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn spec_planned<'a>(c: &'a ast::CreateTable, from: &'a Lake, files: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<(String, Option<SessionContext>)>> {
+    Box::pin(spec_planned_body(c, from, files, scope))
+}
+
+/// `spec_planned`'s body, as its box polls it.
+async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope: &crate::rights::Scope) -> Result<(String, Option<SessionContext>)> {
     // (C2: made on another engine's metadata file, checked here, outside the lake's lock: `registration`)
     let registered = match registers(c) {
         true => Some(registration(c, from).await?),
@@ -2248,7 +2260,13 @@ pub(crate) async fn settled(lake: &Lake, table: &str, w: &mut Written) -> Result
 /// `settled`'s work: each link to the table itself, in the table's order. Its rows with a key no parent in the write holds are
 /// asked of the committed table once per distinct tuple, as `links::check` asks; what it finds, by the link's clause, is
 /// refused (Fail), counted (Keep) or left out of the new files (Drop, `drop_orphans`).
-async fn settle(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, w: &mut Written) -> Result<()> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn settle<'a>(lake: &'a Lake, table: &'a str, meta: &'a Arc<TableMeta>, rules: &'a Arc<crate::rules::Table>, w: &'a mut Written) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(settle_body(lake, table, meta, rules, w))
+}
+
+/// `settle`'s body, as its box polls it.
+async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, w: &mut Written) -> Result<()> {
     use crate::rules::OnViolation;
     use datafusion::arrow::array::Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
