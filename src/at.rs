@@ -1711,11 +1711,17 @@ mod tests {
             ("SELECT day, rolling(MEASURE(revenue), '12 months') AS r FROM daily GROUP BY day".into(), "SELECT day, MEASURE(revenue) AT (WHERE day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day) AS r FROM daily GROUP BY day".into()),
             ("SELECT ship_day, ytd(MEASURE(revenue), time => 'ship_day') AS r FROM daily GROUP BY ship_day".into(),
              "SELECT ship_day, MEASURE(revenue) AT (WHERE ship_day >= date_trunc('year', CURRENT ship_day) AND ship_day <= CURRENT ship_day) AS r FROM daily GROUP BY ship_day".into()),
-            ("SELECT day, MEASURE(revenue_ytd) AS r FROM daily GROUP BY day".into(), format!("SELECT day, MEASURE(revenue) AT (WHERE {ytd}) AS r FROM daily GROUP BY day")),
-            ("SELECT day, region, MEASURE(week) AS r FROM daily GROUP BY day, region".into(),
-             "SELECT day, region, MEASURE(revenue) AT (WHERE day > CURRENT day - INTERVAL '7 days' AND day <= CURRENT day) AS r FROM daily GROUP BY day, region".into()),
         ] {
             assert_eq!(run(&short, &d).unwrap_or_else(|e| panic!("{short}: {e}")), run(&at, &d).unwrap_or_else(|e| panic!("{at}: {e}")), "{short}");
+        }
+        // A view's own measure spelled short is the one written with AT.
+        let written = format!("SELECT day::date AS day, ship_day::date AS ship_day, region, sum(amount) AS MEASURE revenue, \
+            revenue AT (WHERE {ytd}) AS MEASURE revenue_ytd, revenue AT (WHERE day > CURRENT day - INTERVAL '7 days' AND day <= CURRENT day) AS MEASURE week FROM g");
+        let mut at = Definition::parse(&stored(&written)).expect("parses").expect("has measures");
+        at.time = Some("day".into());
+        let at = Arc::new(at);
+        for sql in ["SELECT day, MEASURE(revenue_ytd) AS r FROM daily GROUP BY day", "SELECT day, region, MEASURE(week) AS r FROM daily GROUP BY day, region"] {
+            assert_eq!(run(sql, &d).unwrap_or_else(|e| panic!("{sql}: {e}")), run(sql, &at).unwrap_or_else(|e| panic!("{sql}: {e}")), "{sql}");
         }
         let not = |e: &str| spelled(&d, "daily", &Parser::new(&GenericDialect {}).try_with_sql(e).unwrap().parse_expr().unwrap(), &own(&d)).unwrap();
         assert!(not("previous(region, 'year')").is_none() && not("ytd(1)").is_none() && not("rolling(sum(amount), '2 days')").is_none(), "no measure first: not ours");
