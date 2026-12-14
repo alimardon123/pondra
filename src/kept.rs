@@ -333,7 +333,7 @@ pub(crate) fn set_using(sql: &str) -> anyhow::Result<SetUsing> {
         "pondra".to_string()
     } else {
         if access {
-            if let Some(said) = using_refused(&named) {
+            if let Some(said) = using_refused("ALTER TABLE … SET ACCESS METHOD", &named) {
                 bail!("{said}");
             }
         }
@@ -707,7 +707,7 @@ mod tests {
             assert!(err(sql).starts_with("LOCATION DEFAULT, or LOCATION '@connection'"), "{sql}: {}", err(sql));
         }
         assert!(err("ALTER TABLE t SET USING lance").starts_with("ALTER TABLE … SET USING lance: "), "{}", err("ALTER TABLE t SET USING lance"));
-        assert!(err("ALTER TABLE t SET ACCESS METHOD lance").starts_with("CREATE TABLE … USING lance: tables kept in another format"));
+        assert!(err("ALTER TABLE t SET ACCESS METHOD lance").starts_with("ALTER TABLE … SET ACCESS METHOD lance: tables kept in another format"));
         assert!(err("ALTER TABLE t SET ACCESS METHOD iceberg LOCATION DEFAULT").contains("unexpected words near location"));
         assert!(err("ALTER TABLE t SET USING pondra extra").contains("unexpected words near extra"));
     }
@@ -724,6 +724,6 @@ mod tests {
             assert!(refusal(sql).is_none(), "{sql}: the plain form is not this entry's");
         }
         assert!(refusal("ALTER TABLE t SET USING iceberg LOCATION 'plain/path'").unwrap().starts_with("LOCATION DEFAULT, or LOCATION '@connection'"));
-        assert!(refusal("ALTER TABLE t SET ACCESS METHOD lance").unwrap().starts_with("CREATE TABLE … USING lance: tables kept"));
+        assert!(refusal("ALTER TABLE t SET ACCESS METHOD lance").unwrap().starts_with("ALTER TABLE … SET ACCESS METHOD lance: tables kept"));
     }
 }
