@@ -1676,7 +1676,13 @@ pub(crate) fn placed(sql: &str) -> Option<Stmt> {
 /// `ALTER TABLE t ADD COLUMN c TYPE`: the table's definition with the new column at the end, sent
 /// like a CREATE TABLE (the leader adds it; old rows read it as null). None: IF NOT EXISTS, and it does.
 /// `table` is the statement's table as `lake` names it (an attached lake's table by its name there, not `l.s.t`).
-async fn alter_spec(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<String>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn alter_spec<'a>(lake: &'a Lake, table: &'a str, stmt: &'a Stmt) -> futures::future::BoxFuture<'a, Result<Option<String>>> {
+    Box::pin(alter_spec_body(lake, table, stmt))
+}
+
+/// `alter_spec`'s body, as its box polls it.
+async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<String>> {
     let table = table.to_string();
     let m: TableMeta = (*lake.table_meta(&table).await?).clone().logical(); // (as SQL names it)
     let ttl = m.ttl.as_ref().map(|(c, s)| format!("{c}:{s}"));
@@ -2510,7 +2516,13 @@ pub async fn write_rows(lake: &Lake, ctx: &SessionContext, table: &str, df: data
 }
 
 /// `write_rows` into the table as `meta` has it: the lake's entry, or a CREATE TABLE … AS's not written yet (`in_one_commit`).
-pub async fn write_rows_as(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<Written> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn write_rows_as<'a>(lake: &'a Lake, ctx: &'a SessionContext, table: &'a str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> futures::future::BoxFuture<'a, Result<Written>> {
+    Box::pin(write_rows_as_body(lake, ctx, table, meta, df, stamp))
+}
+
+/// `write_rows_as`'s body, as its box polls it.
+async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, stamp: Option<crate::log::Reserved>) -> Result<Written> {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
     let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
@@ -3935,7 +3947,13 @@ impl Request {
 
 /// Leader: record one request (from the inbox, or a `pondra sql` leading for a moment). What it plans is the node's own
 /// (`Principal::node()`): a guest's request through the inbox, which its own node planned for its asker, or the program's.
-pub async fn handle(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, req: Request) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn handle<'a>(lake: &'a Lake, seq: &'a Sequencer, lock: &'a crate::lake_lock::LakeLock, req: Request) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(handle_body(lake, seq, lock, req))
+}
+
+/// `handle`'s body, as its box polls it.
+async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, req: Request) -> Result<Value> {
     let by = &crate::auth::Principal::node();
     if crate::backup::frozen(lake) && !crate::backup::allowed(&req) {
         return Err(crate::backup::refused(Some(&lake.url))); // (a backup takes its runs and its clones' pins: ADR-070)
@@ -4209,7 +4227,13 @@ pub async fn through_bucket(dir: &str, req: Request, node: &Arc<NodeState>) -> R
 /// can't be reached, or, when nobody leads, by leading for a moment: here (`one_off`: a `pondra
 /// sql` process, which ends right after), or, from a node, in a `pondra sql` of its own. `req` None is
 /// nothing to record (`lead_only`): the lake is led for the moment, and its inbox answered.
-async fn deliver(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, node: &Arc<NodeState>) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn deliver<'a>(dir: &'a str, req: Option<Request>, job: &'a str, one_off: bool, node: &'a Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(deliver_body(dir, req, job, one_off, node))
+}
+
+/// `deliver`'s body, as its box polls it.
+async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, node: &Arc<NodeState>) -> Result<Value> {
     if let Some(r) = node.reaches.of(dir).filter(|r| r.read_only) {
         return across(dir, &r, req, node).await; // (a lake on another server: ADR-058)
     }

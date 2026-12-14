@@ -359,6 +359,12 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         ("Metric", "Kind", "What it counts"),
         lambda r: (code_span("pondra_" + r["name"]), r["kind"], prose(r["help"])),
     ),
+    "spans": (
+        os.path.join(DOCS, "guides", "observability.mdx"),
+        "SELECT span, kind, made_for, attributes FROM pondra.span_kinds ORDER BY kind DESC, span",
+        ("Span", "Kind", "Made for", "Attributes"),
+        lambda r: (prose(r["span"]), r["kind"], prose(r["made_for"]), prose(r["attributes"])),
+    ),
 }
 # The guide for AI agents (reference/agent-guide.mdx): its tables are written from the same lists, the MCP door's tools
 # from the node's own `tools/list` (`MCP_TOOLS`), and the page itself, as Markdown, is served as llms.txt and as an Agent
