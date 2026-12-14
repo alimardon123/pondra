@@ -2396,8 +2396,8 @@ async fn point(l: &Locks<'_>, key: &[String], set_to: &[(String, String)], snaps
 async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<TableMeta>, m: &crate::change::Merge, p: &crate::change::PointUpsert, snapshot: u64) -> Result<Option<(Changed, crate::rules::Expected)>> {
     let rules = writer.rules();
     let (lake, name, meta) = (&l.app.lake, l.name, l.meta);
-    let Some(query) = m.upsert_query() else { return Ok(None) };
-    let proposed = crate::change::proposed_rows(lake, name, stored, rules, &p.given, query, snapshot, l.scope).await?;
+    let Some(u) = m.upsert() else { return Ok(None) };
+    let proposed = crate::change::proposed_rows(lake, name, stored, rules, &p.given, u, snapshot, l.scope).await?;
     let inserted = inserted_row(meta, &proposed)?;
     let Ok(mut keys) = keys_of(&proposed, &meta.key) else { return Ok(None) };
     let Some(key) = keys.pop() else { return Ok(None) };
@@ -2692,7 +2692,7 @@ pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cra
     }
     // (an INSERT's column list placed on the entry just read: `whole_rows` would resolve and read it again)
     let insert = match stmt {
-        Stmt::InsertInto(t, names, q) => Some(crate::write::whole_rows_of(lake, t, &stored, names, q, scope).await?),
+        Stmt::InsertInto(t, names, q) => Some(crate::write::whole_rows_of(lake, t, &stored, names, q, None, scope).await?),
         _ => insert,
     };
     let meta = stored.logical_ref();

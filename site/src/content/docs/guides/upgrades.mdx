@@ -68,7 +68,8 @@ time while it takes writes. What follows is what you may have to change.
   (22001).
 - An `INSERT INTO` a name no table has (42P01; `CREATE TABLE … AS SELECT` makes one), rows for a table
   dropped or renamed away (42P01), and a table with two primary keys (42P16).
-- A database, an attached lake or a catalog named `pondra`, the system's own name (42939).
+- A database, an attached lake or a catalog named `pondra`, the system's own name (42939). A schema, database, attached
+  lake or branch named `extensions` is refused the same way: that schema is kept for what extensions keep.
 - `--pg`, `--kafka` or `--flight` on a port another program holds: the node doesn't start, where 0.33
   started without that door.
 

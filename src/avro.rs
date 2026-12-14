@@ -7,7 +7,11 @@ use std::collections::HashMap;
 use std::io::Read;
 
 /// The records of an Avro object container file.
-pub fn records(file: &[u8]) -> Result<Vec<Value>> {
+pub fn records(file: &[u8]) -> Result<Vec<Value>> { Ok(with_header(file)?.1) }
+
+/// An Avro object container file's header (its metadata by key, `avro.schema` and `avro.codec` among them) and its records, in one
+/// read: a merge of manifests reads both (`write_iceberg::merged`).
+pub fn with_header(file: &[u8]) -> Result<(HashMap<String, Vec<u8>>, Vec<Value>)> {
     ensure!(file.starts_with(b"Obj\x01"), "not an Avro file");
     let mut r = Reader { b: file, at: 4 };
     let mut meta = HashMap::new();
@@ -47,7 +51,7 @@ pub fn records(file: &[u8]) -> Result<Vec<Value>> {
         }
         ensure!(r.take(16)? == sync.as_slice(), "an Avro file out of step (its sync marker)");
     }
-    Ok(out)
+    Ok((meta, out))
 }
 
 /// Every named type in a schema, by name (and full name), for later references to it.

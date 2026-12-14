@@ -129,9 +129,9 @@ fn hide_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>, system
 pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Result<crate::front::Expanded> {
     // (a front with no tree: its places `Lost`, as `planned`'s text had them; read by nothing below, which has the front's own)
     let sent = if front.tree.is_some() { front.sent } else { crate::codes::Places::Lost };
-    // (a text past `parsed::LONGEST` that the front didn't parse: its parse held no longer than this rewrite, as
-    // `parsed::keep` holds none, and the text goes down alone, parsed again by its plan, as before)
-    let long = front.tree.is_none() && front.text.len() > crate::parsed::LONGEST;
+    // (a text that the front didn't parse and whose parse the statement doesn't keep, `parsed::keeps`: its parse held no
+    // longer than this rewrite, as `parsed::keep` holds none, and the text goes down alone, parsed again by its plan, as before)
+    let long = front.tree.is_none() && !crate::parsed::keeps(&front.text);
     Ok(match rewritten(&front.text, front.tree.as_ref(), hide)? {
         Rewrite::None => crate::front::Expanded { sent, ..front.clone() },
         Rewrite::Same(tree) => crate::front::Expanded { text: front.text.clone(), tree: (!long).then_some(tree), sent }, // (its parse goes down all the same: none is made again)

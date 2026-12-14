@@ -384,6 +384,10 @@ async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Re
     Ok(e)
 }
 
+/// Empties the manifest cache (the tests read a table cold: its GETs are then the table's, `node.rs`).
+#[cfg(test)]
+pub(crate) fn forget_manifests(lake: &Lake) { lake.state::<Manifests>().unwrap().0.lock().unwrap().retain(|_, _| false); }
+
 /// The most past metadata files an own table's log keeps (I9g, `upkeep`): Iceberg's own default (`write.metadata.previous-versions-max`).
 const METADATA_KEPT: usize = 100;
 
@@ -439,14 +443,23 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     let now = crate::clock::wall_ms() as i64;
     let ends: Vec<i64> = (0..log.len()).map(|i| log.get(i + 1).map_or(now, |e| e["timestamp-ms"].as_i64().unwrap_or(0))).collect();
     let from = (0..log.len()).rev().take_while(|i| ends[*i] > keep.metadata_from as i64).last().unwrap_or(log.len()).max(log.len().saturating_sub(METADATA_KEPT));
-    let write = !let_go.is_empty() || logged > METADATA_KEPT;
+    let merged = crate::write_iceberg::merged(lake, &folder, &current, now).await?; // (its small manifests of the current snapshot, merged into one replace: 12-14 audit M7)
+    let write = !let_go.is_empty() || logged > METADATA_KEPT || merged.is_some();
     let mut up = crate::table_formats::Upkept { past_from_ms, ..Default::default() };
     if !write && !keep.named {
         return Ok(up); // (nothing to let go, nothing asked: its metadata alone read)
     }
     let kept: Vec<&Value> = snaps.iter().filter(|s| !let_go.contains(&snapshot_id(s))).collect();
-    for s in kept.iter().copied() {
-        up.named.extend(snapshot_objects(lake, &folder, s).await?);
+    // (what the kept snapshots name: asked, or to keep out of what the let-go ones name. A merge alone reads none of it, so its
+    // read stays short and an INSERT seldom lands before its move: 12-14 audit M7)
+    if keep.named || !let_go.is_empty() {
+        for s in kept.iter().copied() {
+            up.named.extend(snapshot_objects(lake, &folder, s).await?);
+        }
+    }
+    // (the merged list and manifests: no kept snapshot names them yet, and the orphan pass must not take them)
+    if let Some(m) = &merged {
+        up.named.extend(m.objects.iter().cloned());
     }
     // (a snapshot's statistics file, an engine's `set-statistics`: named while its snapshot is kept, gone with it)
     let stats = current["statistics"].as_array().cloned().unwrap_or_default();
@@ -471,6 +484,18 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     }
     next["metadata-log"] = Value::Array(log[from..].to_vec());
     next["last-updated-ms"] = serde_json::json!(now);
+    if let Some(m) = &merged {
+        // (the replace snapshot joins through `next_metadata`, which logs the file at `pointer` too: the log keeps the one it was given)
+        let mut main = serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": m.snapshot["snapshot-id"]});
+        for k in ["max-ref-age-ms", "max-snapshot-age-ms", "min-snapshots-to-keep"] {
+            if !next["refs"]["main"][k].is_null() {
+                main[k] = next["refs"]["main"][k].clone(); // (main's retention as it was: the set replaces the whole ref, and an upkeep changes none of it)
+            }
+        }
+        let updates = [serde_json::json!({"action": "add-snapshot", "snapshot": m.snapshot}), main];
+        next = next_metadata(&next, &lake.full(pointer), &updates, now).map_err(anyhow::Error::msg)?;
+        next["metadata-log"] = Value::Array(log[from..].to_vec());
+    }
     let number: u64 = pointer.rsplit('/').next().and_then(|f| f.split('-').next()).and_then(|n| n.parse().ok()).with_context(|| format!("{pointer}: which version is this metadata?"))?;
     let to = format!("{folder}metadata/{:05}-{}.metadata.json", number + 1, uuid::Uuid::new_v4());
     lake.put(&to, serde_json::to_vec_pretty(&next)?).await?;
