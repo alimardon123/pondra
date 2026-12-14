@@ -3307,7 +3307,8 @@ fn altered(stmt: &Stmt) -> Vec<&str> {
 }
 
 /// Can an engine change `meta`'s definition through the Iceberg REST door: a table published to Iceberg, or one Iceberg keeps?
-/// Such a change and a statement's change of it hold the table's definition lock (`defining`, `iceberg::defining`).
+/// Such a change and a statement's change of it hold the table's definition lock (`defining`, `iceberg::defining`). Read in
+/// this node's catalog: a follower that hasn't yet seen a moment-old `SET (publish = 'iceberg')` takes no lock for that change.
 pub(crate) fn door_defines(meta: &TableMeta) -> bool { meta.publish.iter().any(|f| f == "iceberg") || meta.kept_by() == Some("iceberg") }
 
 /// The definition locks of `tables` (as written) that the Iceberg REST door can define too (`door_defines`), so a
