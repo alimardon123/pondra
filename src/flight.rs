@@ -281,7 +281,7 @@ async fn sign_in(app: &App, credential: crate::auth::Credential, sent: bool, pee
 /// A refused sign-in as Flight says it: 28P01 for a wrong name and password, as Postgres says it, else 28000.
 fn said_no(r: crate::signin::Refusal) -> Status {
     match r.kind {
-        crate::signin::Kind::Plain => refused("28000", crate::tls::PASSWORD_PLAIN),
+        crate::signin::Kind::Plain => refused("28000", crate::net::PASSWORD_PLAIN),
         crate::signin::Kind::Password => refused("28P01", r.words),
         _ => refused("28000", r.words),
     }

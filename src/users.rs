@@ -316,6 +316,24 @@ pub async fn providers(lake: &Lake) -> Result<Arc<Vec<(String, Provider)>>> {
     Ok(found)
 }
 
+/// Does a provider sign in people with no user here (`USERS 'any'`)? The Postgres port then asks anyone
+/// for a password, which may be such a token.
+#[cfg(feature = "doors")]
+pub async fn anyone(lake: &Lake) -> bool { providers(lake).await.is_ok_and(|a| a.iter().any(|(_, p)| p.any)) }
+
+/// The provider the Postgres port asks a name with no password to sign in through with OAUTHBEARER: the
+/// first, by name, that says `POSTGRES 'oauth'`; for a name no user has, one that takes `USERS 'any'` first,
+/// since only that one would sign it in. A name no user has is asked the way a user with no password is, so
+/// what the port offers never says whether a user of that name is here (its token is refused after).
+/// Its issuer and scopes, as psql 18 is told them (RFC 7628's error).
+#[cfg(feature = "doors")]
+pub async fn oauth_for(lake: &Lake, listed: bool) -> Option<(String, String)> {
+    let all = providers(lake).await.ok()?;
+    let oauth = || all.iter().filter(|(_, p)| p.postgres_oauth);
+    let (_, p) = oauth().find(|(_, p)| listed || p.any).or_else(|| oauth().next())?;
+    Some((p.issuer.trim_end_matches('/').to_string(), p.scopes.clone()))
+}
+
 /// The longest token taken: an ID token with many groups is a few KB.
 const TOKEN_MAX: usize = 16 << 10;
 
@@ -2076,7 +2094,7 @@ pub fn nodes_key(admin_set: bool, sealed: bool, vouched: bool) -> bool { !admin_
 /// Is this sign-in's password a token, by `sign_in`'s own rule: a token's name (`admin`, `writer`, `reader`), or a token's
 /// form (`token_form`)? Every door asks this one question (11-22 audit H1: four forms of it differed, and the Postgres
 /// door's missed `ps_`). A token may cross a plain connection under `PONDRA_TLS=optional`, a password never
-/// (`tls::may_send_password`).
+/// (`net::Listening::may_send_password`).
 pub fn is_token(auth: &crate::auth::Auth, user: &str, password: &str) -> bool { BUILT_IN.contains(&user) || token_form(auth, password) }
 
 /// The forms of Pondra's own tokens: a user's (`pt_`), a session (`ps_`), the nodes' key (`pn_`), a branch's key (`pb_`).
