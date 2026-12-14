@@ -3668,7 +3668,7 @@ async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn
     if out.is_err() && !done.landed {
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
-            if let Err(e) = Box::pin(crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[])).await {
+            if let Err(e) = crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[]).await {
                 eprintln!("{name}: made at once for a COMMIT that failed, and not dropped again: {e:#}");
             }
         }

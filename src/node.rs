@@ -7040,14 +7040,14 @@ mod tests {
             crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
             run("CREATE TABLE t (x BIGINT)").await;
             run("INSERT INTO t VALUES (1), (5)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             sweep().await.unwrap();
             let kept = "SELECT table_name, column_name, rows, min, max FROM kept ORDER BY version, column_name NULLS FIRST";
             assert_eq!(read(kept).await, ["t - 2 - -", "t x - 1 5"], "its newest version: its rows, and its column's range");
             sweep().await.unwrap();
             assert_eq!(read(kept).await.len(), 2, "nothing new: nothing more kept");
             run("INSERT INTO t VALUES (9)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             crate::monitors::forget(&lake); // (as a node that starts to lead: which versions were kept, from the rows)
             sweep().await.unwrap();
             assert_eq!(read(kept).await, ["t - 2 - -", "t x - 1 5", "t - 3 - -", "t x - 1 9"], "the version since, once");
@@ -7109,7 +7109,7 @@ mod tests {
             crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
             run("CREATE TABLE t (x BIGINT, y TEXT)").await;
             run("INSERT INTO t VALUES (1, 'a'), (5, NULL)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             assert_eq!(ask(node.scope.clone()).await, Vec::<String>::new(), "nothing kept, no history: nothing to say");
             (crate::monitors::KIND.run)(app.clone()).await.unwrap();
             assert_eq!(ask(node.scope.clone()).await, Vec::<String>::new(), "as it was kept");
@@ -7180,7 +7180,7 @@ mod tests {
             lake.cat.commit(vec![(crate::store::table_key(crate::monitors::TABLE), crate::store::json(&old_meta))], &[]).await.unwrap();
             run("CREATE TABLE t (x BIGINT, y TEXT)").await;
             run("INSERT INTO t VALUES (1, 'a'), (5, NULL)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             (crate::monitors::KIND.run)(app.clone()).await.unwrap();
             let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
             assert!(meta.live().any(|(_, name, _)| name == "stored"), "a monitors table from before stored names has them now");
@@ -7235,7 +7235,7 @@ mod tests {
                 "INSERT INTO t VALUES (-1, 'x'), (5, 'y'), (500, 'z')", "ALTER TABLE t ALTER COLUMN b SET TAG pii", "CREATE TABLE u (x BIGINT)"] {
                 Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             let health = "SELECT fact, column_name, name, detail, rows, ok, next_action FROM pondra.health WHERE table_name = 't' ORDER BY fact, name";
             let shown = json(Box::pin(app.query(health, None, &node.scope)).await.unwrap());
             let version = shown.as_array().unwrap().iter().find(|r| r["fact"] == "newest").map(|r| r["detail"].clone()).unwrap_or_default();
@@ -7312,7 +7312,7 @@ mod tests {
                 "ALTER VIEW v ADD CONSTRAINT v_pk PRIMARY KEY (id) NOT ENFORCED", "ALTER VIEW v ADD CONSTRAINT v_p FOREIGN KEY (customer) REFERENCES p (id) NOT ENFORCED"] {
                 Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            Box::pin(app.tier_all(0)).await.unwrap(); // (each table's first version)
+            app.tier_all(0).await.unwrap(); // (each table's first version)
             let before = ask("SELECT name, rows, ok, detail FROM pondra.health WHERE fact = 'key' AND table_name = 'c'".into()).await;
             assert_eq!(before, j!([{"name": "one_code", "detail": "UNIQUE (code) NOT ENFORCED: not counted yet (the monitors count it within the hour)"}]));
             sweep().await.unwrap();
@@ -7330,7 +7330,7 @@ mod tests {
             sweep().await.unwrap();
             assert_eq!(counts().await, 3, "nothing moved: nothing counted again");
             Box::pin(in_session(&app, "s", "INSERT INTO o VALUES (3, 1)")).await.unwrap();
-            Box::pin(app.tier_all(0)).await.unwrap(); // (a new version of o: its rows in a file, as the next tier round writes them)
+            app.tier_all(0).await.unwrap(); // (a new version of o: its rows in a file, as the next tier round writes them)
             sweep().await.unwrap();
             assert_eq!(counts().await, 5, "v's table moved: its two facts counted again, c's not");
             assert_eq!(ask(keys.clone()).await[2], j!({"table_name": "v", "name": "v_pk", "rows": 1, "ok": false}));
@@ -7382,7 +7382,7 @@ mod tests {
             run("CREATE TABLE k (code BIGINT, CONSTRAINT one_code UNIQUE (code) NOT ENFORCED)").await;
             run("INSERT INTO k VALUES (1), (1)").await;
             run("INSERT INTO t0 VALUES (1)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             let swept = || {
                 let app = app.clone();
                 async move {
@@ -7395,13 +7395,13 @@ mod tests {
             assert!(whole >= 2000, "the first sweep looks at every table: read {whole}");
             let idle = swept().await;
             run("INSERT INTO t1 VALUES (2)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             let one = swept().await;
             run("INSERT INTO k VALUES (2)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             let key = swept().await;
             run("INSERT INTO t0 VALUES (3)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             let view = swept().await;
             eprintln!("monitors' sweeps among 2,000 tables and 100 views: the first {whole} records, then {idle} idle, {one} after a write, {key} after a write to the key's table, {view} to the keyed view's");
             for (what, n) in [("nothing written", idle), ("a write to one table", one), ("a write to the key's table", key), ("a write to the keyed view's table", view.saturating_sub(100))] {
