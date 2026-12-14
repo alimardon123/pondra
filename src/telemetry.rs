@@ -95,7 +95,17 @@ impl LakeState for Pushed {
     const NAME: &'static str = "telemetry";
     const ABOUT: &'static str = "when this node last pushed its metrics to an OpenTelemetry collector (OTEL_METRIC_EXPORT_INTERVAL), and when its counters began; the spans it has not yet sent";
     fn make() -> Self {
-        let traces = traces_of(env::flag("OTEL_SDK_DISABLED"), env::get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), env::get("OTEL_EXPORTER_OTLP_ENDPOINT")).map(|url| {
+        // (the traces' protocol is checked once, here: a refused one makes no traces, said in one line, so no span is made,
+        // queued and dropped, and the push doesn't fail every run for it)
+        let url = traces_of(env::flag("OTEL_SDK_DISABLED"), env::get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), env::get("OTEL_EXPORTER_OTLP_ENDPOINT"));
+        let url = url.filter(|_| match protocol("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") {
+            Ok(()) => true,
+            Err(refused) => {
+                eprintln!("no spans are sent: {refused:#}");
+                false
+            }
+        });
+        let traces = url.map(|url| {
             Tracing::new(url, env::value::<usize>("OTEL_BSP_MAX_QUEUE_SIZE"), env::value::<usize>("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"), Sampler::of(&env::text("OTEL_TRACES_SAMPLER"), env::value::<f64>("OTEL_TRACES_SAMPLER_ARG")))
         });
         Pushed { last: Mutex::new(None), began: OnceLock::new(), traces }
@@ -107,7 +117,7 @@ impl LakeState for Pushed {
 pub(crate) struct Tracing {
     queue: Mutex<VecDeque<Value>>,
     most: usize,
-    batch: usize, // (that many waiting: the push is asked to run now, `queue`)
+    batch: usize, // (that many waiting: the push is asked to run now, `queue`; and at most that many a POST, `push`)
     dropped: AtomicU64,
     sampler: Sampler,
     url: String, // (where the spans are sent: `traces_url_of`)
@@ -309,8 +319,8 @@ fn metric(m: &Metric, lake: &Lake, start_ns: u64, now_ns: u64) -> Option<Value> 
 /// One run: the queued spans sent to the traces endpoint, every run (`Tracing`: a failed send drops them, counted), and the
 /// metrics pushed to the metrics endpoint if one is set and the export interval has passed since the last push. Each POST
 /// goes with the headers, through the admin-named service's client (`Policy::ENDPOINT`: the system's certificates and the
-/// proxy, never the nodes' token), within `OTEL_EXPORTER_OTLP_TIMEOUT`. A protocol other than `http/json`, or a response that
-/// isn't 2xx, fails the run: the runner counts it under `background_failures_total{job="telemetry"}` and backs it off.
+/// proxy, never the nodes' token), within `OTEL_EXPORTER_OTLP_TIMEOUT`. The metrics' protocol other than `http/json` (the
+/// traces' is checked once, `Pushed::make`), or a response that isn't 2xx, fails the run: the runner counts it under `background_failures_total{job="telemetry"}` and backs it off.
 async fn push(app: App) -> anyhow::Result<()> {
     let lake = &app.lake;
     let state = lake.state::<Pushed>()?;
@@ -318,14 +328,13 @@ async fn push(app: App) -> anyhow::Result<()> {
     let mut sent = Ok(());
     if let Some(tracing) = state.traces.as_ref() {
         let spans: Vec<Value> = std::mem::take(&mut *tracing.queue.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
-        if !spans.is_empty() {
-            let count = spans.len() as u64;
-            sent = match protocol("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") {
-                Ok(()) => post(lake, &tracing.url, traces_body(lake, spans)).await,
-                Err(refused) => Err(refused),
-            };
+        // (at most `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` spans a POST; after a failed one the rest are dropped too, counted)
+        for batch in spans.chunks(tracing.batch) {
+            if sent.is_ok() {
+                sent = post(lake, &tracing.url, traces_body(lake, batch.to_vec())).await;
+            }
             if sent.is_err() {
-                tracing.dropped.fetch_add(count, Relaxed);
+                tracing.dropped.fetch_add(batch.len() as u64, Relaxed);
             }
         }
     }
@@ -392,38 +401,37 @@ pub(crate) struct Begun {
 /// A statement's span begins, if tracing is on and its trace is sampled: it joins the caller's trace (`context::traceparent`),
 /// else begins one. None when no traces endpoint is set (then nothing is done beyond one state lookup) or the sampler drops it.
 pub(crate) fn begin(lake: &Lake) -> Option<Begun> {
-    begin_in(lake, crate::context::traceparent())
+    let pushed = lake.state::<Pushed>().ok()?;
+    begin_with(pushed.traces.as_ref()?, crate::context::traceparent()) // (the caller's traceparent looked for only when tracing is on)
 }
 
 /// A job run's span begins: a trace of its own, never a caller's (`begin`, for a run no statement asked for).
 pub(crate) fn begin_root(lake: &Lake) -> Option<Begun> {
-    begin_in(lake, None)
-}
-
-fn begin_in(lake: &Lake, caller: Option<Traceparent>) -> Option<Begun> {
     let pushed = lake.state::<Pushed>().ok()?;
-    begin_with(pushed.traces.as_ref()?, caller)
+    begin_with(pushed.traces.as_ref()?, None)
 }
 
-/// `begin_in` on the lake's traces: None when the sampler drops the trace.
+/// A span begun on the lake's traces (`begin`, `begin_root`): None when the sampler drops the trace.
 fn begin_with(tracing: &Tracing, caller: Option<Traceparent>) -> Option<Begun> {
-    let trace = caller.map_or_else(|| random::<16>(), |c| c.trace);
+    let trace = match caller {
+        Some(c) => c.trace,
+        None => random::<16>()?,
+    };
     if !tracing.sampler.keeps(caller.as_ref(), &trace) {
         return None;
     }
-    Some(Begun { trace, span: random::<8>(), parent: caller.map(|c| c.span), start_ns: crate::clock::wall_us() * 1000 })
+    Some(Begun { trace, span: random::<8>()?, parent: caller.map(|c| c.span), start_ns: crate::clock::wall_us() * 1000 })
 }
 
-/// `N` random bytes, never all zero (a trace or span id is not).
-fn random<const N: usize>() -> [u8; N] {
+/// `N` random bytes, never all zero (a trace or span id is not), from the one source of random bytes (`crypto::random`):
+/// every bit random, as the ratio samplers read the id (a v4 UUID's would fix its version and variant bits). None when the
+/// system gives no randomness: then no span.
+fn random<const N: usize>() -> Option<[u8; N]> {
     loop {
         let mut out = [0u8; N];
-        for chunk in out.chunks_mut(16) {
-            let bytes = uuid::Uuid::new_v4().into_bytes();
-            chunk.copy_from_slice(&bytes[..chunk.len()]);
-        }
+        crate::crypto::random(&mut out).ok()?;
         if out.iter().any(|b| *b != 0) {
-            return out;
+            return Some(out);
         }
     }
 }
@@ -641,6 +649,17 @@ mod tests {
         assert!(Sampler::ParentOff.keeps(sampled.as_ref(), &trace) && !Sampler::ParentOff.keeps(None, &trace));
         assert!(!Sampler::ParentRatio(1.0).keeps(unsampled.as_ref(), &trace), "a parent's flag wins over the ratio");
         assert!(Sampler::ParentRatio(1.0).keeps(None, &trace) && !Sampler::ParentRatio(0.0).keeps(None, &trace));
+    }
+
+    /// A ratio keeps about that share of new traces: of 10,000 random trace ids, `Ratio(0.25)` keeps 20 to 30% and `Ratio(0.75)`
+    /// 70 to 80% (L1's review of #1720: a v4 UUID's fixed bits made 0.5 or less keep none). Ids are never all zero.
+    #[test]
+    fn a_ratio_keeps_about_its_share_of_random_traces() {
+        let ids: Vec<[u8; 16]> = (0..10_000).map(|_| random::<16>().expect("randomness")).collect();
+        let kept = |r: f64| ids.iter().filter(|t| Sampler::Ratio(r).keeps(None, t)).count();
+        assert!((2_000..=3_000).contains(&kept(0.25)), "{} of 10000 kept at 0.25", kept(0.25));
+        assert!((7_000..=8_000).contains(&kept(0.75)), "{} of 10000 kept at 0.75", kept(0.75));
+        assert!(ids.iter().all(|t| t.iter().any(|b| *b != 0)) && random::<8>().is_some_and(|s| s.iter().any(|b| *b != 0)));
     }
 
     /// A statement's span as OTLP/JSON: its ids in hex (32 and 16 characters), its parent's span id when it has one, the

@@ -289,13 +289,13 @@ unless an endpoint is set. The variables are OpenTelemetry's own, and the node r
 | `OTEL_EXPORTER_OTLP_HEADERS` | none | headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d` |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | how often a node pushes, in milliseconds |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | how long a push may take, in milliseconds |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/json` | the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails that signal's push, and the failure names the variable |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/json` | the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each metrics push, or for the spans sends none, saying so once in the node's log; the message names the variable |
 | `OTEL_SDK_DISABLED` | `false` | `true` sends nothing, whatever else is set |
 | `OTEL_SERVICE_NAME` | `pondra` | the service's name in the resource |
 | `OTEL_RESOURCE_ATTRIBUTES` | none | more resource attributes, as `k=v,k2=v2` |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | none | the full URL the spans are posted to, taken as it is. It wins over the base URL, under which the spans go to `/v1/traces` |
 | `OTEL_BSP_MAX_QUEUE_SIZE` | `2048` | how many finished spans may wait to be sent. One more is dropped and counted |
-| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `512` | once this many spans wait, they are sent at once, not at the next 10-second look |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `512` | the most spans one POST carries; once this many wait, they are sent at once, not at the next 10-second look |
 | `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | which traces are kept: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` or `parentbased_traceidratio`. Any other name is the default |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | the share of traces the ratio samplers keep, from 0 to 1 |
 
@@ -364,7 +364,7 @@ statement of the Postgres port, which takes no `traceparent` yet.
 sampling flag where there is a caller. A trace that is not kept makes no span at all.
 
 The finished spans wait in a queue of `OTEL_BSP_MAX_QUEUE_SIZE` (2048 by default), and each push, every 10 seconds, sends
-what is queued. Once `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` spans (512) wait, the push runs at once, so a burst of statements
+what is queued, at most `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` spans (512) a POST. Once that many wait, the push runs at once, so a burst of statements
 is sent as it comes. A statement never waits for the queue. A span that finds the queue full is dropped, and so is a batch whose
 send failed; both are counted in `pondra_spans_dropped_total`.
 
