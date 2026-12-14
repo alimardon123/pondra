@@ -463,13 +463,7 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
                 let d = &e["data_file"];
                 let (content, status) = (d["content"].as_i64().unwrap_or(0), e["status"].as_i64().unwrap_or(-1));
                 let file_at = inside(lake, name, &d["file_path"], folder)?;
-                let format = d["file_format"].as_str().unwrap_or_default().to_ascii_uppercase();
-                match (content, format.as_str()) {
-                    (0 | 1, "PARQUET") => {}
-                    (1, "PUFFIN") => return Err(bad(format!("{name}: {}: a deletion vector, which Iceberg's format v3 has: an own table is v2 in 1.0, and takes deletes by position in Parquet", d["file_path"]))),
-                    (2, _) => return Err(bad(format!("{name}: {}: an equality-delete file: an own table takes deletes by position (Spark writes those: write.delete.mode = merge-on-read), or its files rewritten (copy-on-write)", d["file_path"]))),
-                    (_, f) => return Err(bad(format!("{name}: {}: a {f} file: an own table's are Parquet", d["file_path"]))),
-                }
+                crate::read_iceberg::file_taken(name, d).map_err(bad)?;
                 let file = d["file_path"].as_str().unwrap_or_default();
                 // (each file once among what the snapshot lists live: twice, its rows would be read twice)
                 if status != 2 && !listed.insert(file_at.clone()) {
@@ -602,6 +596,17 @@ mod tests {
         let f = fields.as_array().unwrap();
         assert_eq!([super::lowest_id(&f[0]), super::lowest_id(&f[1]), super::lowest_id(&f[2])], [1, 2, 3]);
         assert_eq!(super::lowest_id(&json!({"id": 9, "name": "n", "type": {"type": "list", "element-id": 4, "element": "long"}})), 4);
+    }
+
+    /// An own table takes Parquet data files and deletes by position, whoever wrote them (a commit's snapshots, a registered table's:
+    /// `read_iceberg::file_taken`, one rule); equality deletes, deletion vectors and other formats are refused by name.
+    #[test]
+    fn an_own_table_takes_parquet_files_and_deletes_by_position() {
+        let taken = |content: i64, format: &str| crate::read_iceberg::file_taken("t", &json!({"content": content, "file_format": format, "file_path": "s3://b/l/data/t/data/x"}));
+        assert_eq!((taken(0, "PARQUET"), taken(1, "parquet")), (Ok(()), Ok(())));
+        assert!(taken(2, "PARQUET").unwrap_err().contains("an equality-delete file"));
+        assert!(taken(1, "PUFFIN").unwrap_err().contains("a deletion vector"));
+        assert!(taken(0, "ORC").unwrap_err().contains("a ORC file: an own table's are Parquet"));
     }
 
     /// Main moves along the snapshots a commit adds, in their order, to its last (PyIceberg's overwrite: a delete's snapshot

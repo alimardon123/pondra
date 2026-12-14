@@ -42,13 +42,14 @@ fn rest(_: &crate::statement::App) -> axum::Router<crate::statement::App> {
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}", "POST /v1/{prefix}/namespaces/{namespace}/properties",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
         "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks"];
+        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks", "POST /v1/{prefix}/namespaces/{namespace}/register"];
     axum::Router::new()
         .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {"scan-planning-mode": "server"}, "overrides": {}, "endpoints": endpoints})) }))
         .route("/v1/namespaces", get(namespaces).post(create_namespace))
         .route("/v1/namespaces/{ns}", get(namespace).head(namespace).delete(drop_namespace))
         .route("/v1/namespaces/{ns}/properties", post(namespace_properties))
         .route("/v1/namespaces/{ns}/tables", get(tables).post(create))
+        .route("/v1/namespaces/{ns}/register", post(register))
         .route("/v1/namespaces/{ns}/tables/{table}", get(load).head(exists).post(update).delete(drop_table))
         .route("/v1/namespaces/{ns}/tables/{table}/plan", post(plan))
         .route("/v1/namespaces/{ns}/tables/{table}/tasks", post(tasks))
@@ -349,6 +350,26 @@ async fn create(axum::extract::State(app): axum::extract::State<crate::statement
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     Err(refused(500, "ServiceUnavailableException", format!("{name} was made, and isn't published yet: load it again")))
+}
+
+/// `POST /v1/namespaces/{ns}/register`: a table another engine wrote in the lake made Pondra's own, on its metadata file
+/// (`metadata-location`, C2), as `CREATE TABLE t USING iceberg FROM '…'` makes it, run as the caller (one function:
+/// `TableFormat::registered`): its columns that file's, every snapshot checked. The answer is its load. A name that is there is
+/// AlreadyExists; `overwrite` (a table there registered anew) is refused by name, and a file outside the lake names ATTACH.
+async fn register(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>, body: bytes::Bytes) -> Reply {
+    let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
+    let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the table: {e}")))?;
+    let table = asked["name"].as_str().filter(|n| !n.is_empty()).ok_or_else(|| bad("a table without its name".into()))?;
+    let at = asked["metadata-location"].as_str().filter(|m| !m.is_empty()).ok_or_else(|| bad(format!("{table}: register names its metadata-location")))?;
+    if asked["overwrite"].as_bool().unwrap_or(false) {
+        return Err(bad(format!("{table}: register with overwrite isn't taken: DROP TABLE it first, then register it")));
+    }
+    let name = crate::text::join(&schema, table);
+    let sql = format!("CREATE TABLE {} USING iceberg FROM '{}'", sql_name(&app, &parts, &lake, &schema, table), at.replace('\'', "''"));
+    as_caller(&app, &who, &sql, Doing::Other).await?;
+    let mut v = loaded(&lake, &name).await.map_err(|e| refused(500, "ServiceUnavailableException", format!("{name} was registered, and isn't loaded: load it again ({})", crate::codes::said(&e))))?;
+    signing(&mut v, &lake, &ns, table);
+    Ok(axum::Json(v))
 }
 
 /// A staged create's table as the catalog answers it before it is made (`create`): the request's schema with the field ids

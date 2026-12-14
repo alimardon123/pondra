@@ -2082,8 +2082,8 @@ pub(crate) fn ran_before(r: &Rerun, done: Option<u64>) -> bool {
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`), and why, as the run says it: a view kept by key whose change
 /// keeps no first rows goes from the change or whole by what each reads (`rules_of_change::pick`, G1d); a GROUP BY over joins
-/// from the keys its steps touch, or whole where they can't read its change exactly or would read more than a whole run
-/// (`by_steps`).
+/// from the keys its steps touch, or whole where they can't read its change exactly or would read past three quarters of a
+/// whole run (`by_steps`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<(Work, String)>> {
     if ran_before(r, done) {
@@ -2173,8 +2173,8 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
 /// touch (`touched_joined`), or every key, and why. Every key where its steps can't read its change exactly: it follows
 /// no table it joins, one can't be read as it was at its last run (`whole`: made since, or keyed with no past kept),
 /// another engine's commit took rows out of one since (`filed_out`, F1 item 6), one moved as the run read it (40001,
-/// F1 item 5), or the join rule can't take a step (`step_keys`). And where a run from its keys would read more than a
-/// whole run (`rules_of_change::pick`, F5): besides `change` (`sized`'s), a keyed table's change, read whole as it was
+/// F1 item 5), or the join rule can't take a step (`step_keys`). And where a run from its keys would read past three
+/// quarters of a whole run (`rules_of_change::pick`, F5): besides `change` (`sized`'s), a keyed table's change, read whole as it was
 /// and as it is (`moved_rows`); then what its steps read beside it and its work-out (`joined_reads`), from its change's
 /// spans as the records bound them (`of_records`, J8 P9), no row read. The change is read once, by the run from
 /// its keys; a run sent whole reads none of it to weigh it but its log's part, and that only where it is little.

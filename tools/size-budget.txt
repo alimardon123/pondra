@@ -53,7 +53,13 @@
 # is 383,490,192 against main's 381,658,512 (+0.48%), after the catalog crate went to one codegen unit (Cargo.toml's
 # `profile.release.package.pondra-catalog`) and the column types' SQL reading moved back to the engine. Raised on the
 # owner's go-ahead (12-13, on a card) to 188,000,000 and 68,100,000.
-linux-x64 188000000 68100000
+# 12-13, at a5ff9909 (main's own run 49168695676): the program 188,046,320 bytes, its download 68,404,251, 46 KB and
+# 304 KB past the line. Main has been red on it since b04b10e3 (14:33, run 49122192659: the download 68,241,734, 142 KB
+# over) and on both since b199b486 (run 49161345019), growing with each merge since the catalog cut (12-13: steps 5, 8
+# and 11, L1's own Iceberg tables): no one change is large, and no merge since changed the lock file, so the bytes are
+# our own code. The catalog cut's raise left 0.25% for growth, used up in four hours. Raised on the owner's go-ahead
+# (12-13, on a card). Again about 2% for growth.
+linux-x64 191800000 69700000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the

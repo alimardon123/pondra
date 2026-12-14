@@ -1,0 +1,77 @@
+{
+ "about": "The ways a door may differ from HTTP, the reference, for a statement's example (tools/harness.py `doors`, its generated rows): a difference is a door's own refusal or answer, named here with its door, its statement (as pondra.statements words it), the SQLSTATE or the words the door gives, its owner and why. The matrix fails on a difference these lists don't name, and on a listed one that no longer comes.",
+ "differences": [
+  {
+   "door": "flight",
+   "statement": "CREATE TEMP FUNCTION",
+   "code": "55000",
+   "words": "a temporary function is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary function is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP FUNCTION by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE TEMPORARY FUNCTION",
+   "code": "55000",
+   "words": "a temporary function is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary function is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP FUNCTION by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE OR REPLACE TEMP FUNCTION",
+   "code": "55000",
+   "words": "a temporary function is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary function is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP FUNCTION by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE OR REPLACE TEMPORARY FUNCTION",
+   "code": "55000",
+   "words": "a temporary function is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary function is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP FUNCTION by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE TEMP SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE TEMPORARY SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE OR REPLACE TEMP SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "CREATE OR REPLACE TEMPORARY SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses CREATE TEMP SECRET by name (55000)."
+  },
+  {
+   "door": "flight",
+   "statement": "DROP TEMPORARY SECRET",
+   "code": "55000",
+   "words": "a temporary secret is a session's",
+   "owner": "L6",
+   "why": "Flight SQL has no session: a temporary secret is a session's (over HTTP, a Postgres connection, or the Python or JavaScript client), so Flight refuses DROP TEMPORARY SECRET by name (55000)."
+  }
+ ]
+}
