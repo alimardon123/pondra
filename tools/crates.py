@@ -4,10 +4,13 @@
   crates.py cached   the crates CI caches by content (sccache, .github/actions/crate-cache): every crate of this
                      repository the program builds on, as `lib_name dir` lines. The program itself, which nearly every
                      change touches, and the crates over it are left to rustc.
-  crates.py tests    the `-p` arguments of CI's unit tests (`cargo test --lib`, build.yml's `unit`), for the changed
-                     files on stdin, one a line (or ALL): the default members a change reaches, which are the crates it
-                     changes and every crate over one of those. A file outside every member's folder is the root
-                     crate's; the root manifest or the lock file reaches every crate.
+  crates.py tests    the `-p` arguments of CI's unit tests (`cargo test --lib`, build.yml's `unit`): every default
+                     member, whatever the change. Cargo tells rustc which crates a run names (CARGO_PRIMARY_PACKAGE), and
+                     sccache keys a compile by every CARGO_ variable, so a crate below the program compiled for a run of
+                     the program's tests alone is a different compile from main's, which names every crate, and is
+                     never in the cache (12-13: each pull request's 3 misses beside main's 3 hits). Named in every run,
+                     they are main's compiles; their own tests' builds (a test is a program, which sccache doesn't keep)
+                     go beside the program's, and their tests take seconds.
 """
 import os
 import sys
@@ -64,14 +67,8 @@ def cached(crates):
     return [(crates[f][1], f) for f in sorted(below(crates, "."))]
 
 
-def tests(crates, default, files):
-    if "ALL" in files or {"Cargo.toml", "Cargo.lock"} & set(files):
-        reached = set(crates)
-    else:
-        members = sorted((f for f in crates if f != "."), key=len, reverse=True)
-        changed = {next((m for m in members if f.startswith(m + "/")), ".") for f in files}
-        reached = {f for f in crates if f in changed or below(crates, f) & changed}
-    return [crates[f][0] for f in default if f in reached]
+def tests(crates, default):
+    return [crates[f][0] for f in default]
 
 
 def main():
@@ -80,8 +77,7 @@ def main():
         for lib, folder in cached(crates):
             print(lib, folder)
     elif sys.argv[1:] == ["tests"]:
-        files = [line.strip() for line in sys.stdin if line.strip()]
-        print(" ".join(f"-p {name}" for name in tests(crates, default, files)))
+        print(" ".join(f"-p {name}" for name in tests(crates, default)))
     else:
         sys.exit(__doc__)
 
