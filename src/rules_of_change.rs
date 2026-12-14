@@ -865,13 +865,17 @@ pub enum Pick {
 }
 
 /// How a run of a view kept by key goes, by what it reads (`Change`), and why, as the run says it: from the change, or
-/// whole when the change's reads pass a whole run's (a change that is most of its tables), so no run reads more than a
-/// whole one; a tie stays with the change. `rerun::to_run` asks it when the change keeps no first rows (`rerun::added`:
-/// those read the change and the view's rows, never more than whole). No session, no read, as `way`.
+/// whole when the change's reads pass three quarters of a whole run's (a change that is most of its tables), so no run
+/// reads more than a whole one; a tie stays with the change. Three quarters, not all: a run from the change also reads the
+/// old rows of the keys it touches, in its tables and in the view's, which the records can't count, and a change near a
+/// whole run's touches most keys (the never-slower bench, 2026-12-13: a window view's 300,000 rows written into 200,000,
+/// at least 0.86 of a whole run's rows, read 1.31 times its bytes). Whole is never slower than whole; a run from the
+/// change gives up at most a quarter of it there. `rerun::to_run` asks it when the change keeps no first rows
+/// (`rerun::added`: those read the change and the view's rows, never more than whole). No session, no read, as `way`.
 pub fn pick(c: &Change) -> (Pick, String) {
     let (change, whole) = (c.from_change(), c.whole());
     let said = format!("{} rows written and {} taken out since its last run", c.wrote, c.took);
-    match change > whole {
+    match change.saturating_mul(4) > whole.saturating_mul(3) {
         true => (Pick::Whole, format!("{said}, most of what it reads: run whole (at most {whole} rows read; from the change, at least {change})")),
         false => (Pick::Change, format!("{said}: the keys they touch are worked out again (at least {change} rows read; whole, at most {whole})")),
     }
@@ -1283,7 +1287,8 @@ mod tests {
     }
 
     /// G1d: from the change a run reads at least the change and its written rows again (once, when a WHERE under the view's
-    /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes the second.
+    /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes three
+    /// quarters of the second.
     #[test]
     fn pick_runs_whole_when_the_change_is_most_of_the_table() {
         let c = |wrote, took, tables, view| Change { wrote, took, tables, view, ..Default::default() };
@@ -1291,23 +1296,28 @@ mod tests {
         assert_eq!((p, why.as_str()), (Pick::Whole, "900 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 1010 rows read; from the change, at least 1800)"));
         let (p, why) = pick(&c(100, 0, 1_000, 10));
         assert_eq!((p, why.as_str()), (Pick::Change, "100 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 200 rows read; whole, at most 1010)"));
-        let (p, why) = pick(&Change { cut: true, ..c(900, 0, 1_000, 10) });
-        assert_eq!((p, why.as_str()), (Pick::Change, "900 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 900 rows read; whole, at most 1010)"), "a WHERE under its keys: the rows written count once");
+        let (p, why) = pick(&Change { cut: true, ..c(700, 0, 1_000, 10) });
+        assert_eq!((p, why.as_str()), (Pick::Change, "700 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 700 rows read; whole, at most 1010)"), "a WHERE under its keys: the rows written count once");
+        assert_eq!(pick(&c(700, 0, 1_000, 10)).0, Pick::Whole, "the same rows, each read again at its keys");
         assert_eq!(pick(&c(1_000, 1_000, 1_000, 10)).0, Pick::Whole, "another engine rewrote every file: each taken out and put in again");
         assert_eq!(pick(&c(200, 200, 1_000, 100)).0, Pick::Change, "a fifth of its rows replaced");
-        assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Change, "a tie stays with the change");
+        assert_eq!(pick(&c(150, 0, 300, 100)).0, Pick::Change, "three quarters of a whole run's is a tie: it stays with the change");
+        assert_eq!(pick(&c(151, 0, 300, 100)).0, Pick::Whole, "past three quarters");
+        assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Whole, "even with a whole run: the touched keys' old rows, uncounted, would pass it");
+        let (p, why) = pick(&c(300_000, 0, 500_601, 200_201));
+        assert_eq!((p, why.as_str()), (Pick::Whole, "300000 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 700802 rows read; from the change, at least 600000)"), "the never-slower bench's window view (it read 1.31 times a whole run's bytes from its change)");
         assert_eq!(pick(&c(0, 1_000, 0, 10)).0, Pick::Whole, "another engine took every file out: the view's rows go, read whole");
     }
 
     /// J8 piece 2 (P6): a GROUP BY over joins from its change reads, besides the change, what its steps read beside it
-    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass a whole run; a tie stays with the
-    /// change.
+    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass three quarters of a whole run; a
+    /// tie stays with the change.
     #[test]
     fn pick_weighs_what_a_joins_steps_and_work_out_read() {
         let c = Change { wrote: 3, took: 2, tables: 1_000, view: 100, cut: true, ..Default::default() };
         assert_eq!(c.from_change(), 5);
-        assert_eq!(pick(&Change { others: 50, at_keys: 1_045, ..c }).0, Pick::Change, "1,100 against 1,100");
-        assert_eq!(pick(&Change { others: 50, at_keys: 1_046, ..c }).0, Pick::Whole);
+        assert_eq!(pick(&Change { others: 50, at_keys: 770, ..c }).0, Pick::Change, "825 against 1,100: three quarters");
+        assert_eq!(pick(&Change { others: 50, at_keys: 771, ..c }).0, Pick::Whole);
         let (p, why) = pick(&Change { others: 10, at_keys: 30, ..c });
         assert!(p == Pick::Change && why.contains("at least 45 rows read; whole, at most 1100"), "{why}");
         assert_eq!(Change { others: u64::MAX, at_keys: 1, ..c }.from_change(), u64::MAX, "saturates, never wraps");
