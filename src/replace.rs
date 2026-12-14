@@ -425,12 +425,13 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let dropped: Vec<String> = crate::outside::all().into_iter().map(|v| v.name.to_string()).filter(|f| !new.publish.contains(f)).collect();
     let dropped = crate::outside::Copies::of(lake, name, &folder, &dropped).await?; // (the formats the new table doesn't publish)
     gone.extend(dropped.keys());
-    let mut stale = vec![]; // (the snapshots Iceberg let go: deleted once the new version is written)
-    if let Some(view) = crate::outside::named("iceberg").filter(|_| new.publish.iter().any(|f| f == "iceberg")) {
+    let mut stale: Vec<String> = vec![]; // (the objects a format's reset let go, Iceberg's snapshots: deleted once the new version is written)
+    for view in crate::outside::all().into_iter().filter(|v| new.publish.iter().any(|f| f == v.name)) {
+        let Some(reset) = view.reset else { continue };
         let key = crate::outside::state_key(name, view);
-        if let Some((reset, objects)) = crate::iceberg::reset(lake, name, lake.cat.get_raw(&key).await?.as_deref(), old.as_ref(), &folder)? {
-            puts.push((key, reset));
-            stale = objects;
+        if let Some((state, objects)) = reset(lake, name, lake.cat.get_raw(&key).await?.as_deref(), old.as_ref(), &folder)? {
+            puts.push((key, state));
+            stale.extend(objects);
         }
     }
     gone.retain(|k| !puts.iter().any(|(p, _)| p == k));

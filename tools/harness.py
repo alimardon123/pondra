@@ -8832,6 +8832,63 @@ def own_iceberg():
     return f"own_iceberg: other engines commit to Pondra's own Iceberg tables through its catalog: all {len(checks)} checks pass"
 
 
+def registered():
+    """A table another engine wrote in the lake made Pondra's own through the REST door's register (C2: PyIceberg's `register_table`,
+    as `CREATE TABLE t USING iceberg FROM '…'` makes it): PyIceberg writes a table into the lake's folder with a catalog of its own
+    (SQLite), registers its metadata file with Pondra's catalog, and from then on both read and write it there: Pondra's read is the
+    engine's rows, an append through the door is in Pondra's next read, Pondra's INSERT is in PyIceberg's. Refused by name: a second
+    table on the same folder, a name that is there, a file outside the lake (ATTACH named), overwrite."""
+    import pyarrow as pa
+    from pyiceberg.catalog import load_catalog
+    from pyiceberg.catalog.sql import SqlCatalog
+    lake = new_lake()
+    a = Node(lake, A.port).start()
+    q = lambda s: sql(A.port, s)
+    io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
+          "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}
+    rows = lambda lo, hi: pa.table({"id": pa.array(range(lo, hi), pa.int64()), "name": pa.array([f"n{i}" for i in range(lo, hi)], pa.string())})
+    elsewhere = tempfile.mkdtemp(prefix="pondra-engine-")
+    engine = SqlCatalog("engine", uri=f"sqlite:///{elsewhere}/catalog.db", warehouse=f"file://{elsewhere}", **io)
+    engine.create_namespace("x")
+    root = lake if A.s3 else f"file://{lake}"
+    t = engine.create_table("x.ev", schema=rows(0, 1).schema, location=f"{root}/data/ev")
+    t.append(rows(1, 101))
+    t.append(rows(101, 201))
+    given = t.metadata_location
+    pondra = load_catalog("pondra", type="rest", uri=f"http://127.0.0.1:{A.port}", **{"scan-planning-mode": "client", **io})
+    checks = {}
+    r = pondra.register_table("default.ev", given)
+    counted = lambda: (lambda c: (c["n"], c["s"]))(q("SELECT count(*) AS n, sum(id) AS s FROM ev")[0])
+    theirs = lambda: (lambda t: (t.num_rows, pa.compute.sum(t["id"]).as_py()))(pondra.load_table("default.ev").scan().to_arrow())
+    want = (200, sum(range(1, 201)))
+    checks["register_table answers the table's load, and Pondra's read is the engine's rows"] = \
+        r.metadata_location.endswith(".metadata.json") and "/data/ev/metadata/" in r.metadata_location and counted() == want == theirs()
+    shape = [c["column_name"] for c in q("SELECT column_name FROM information_schema.columns WHERE table_name = 'ev' ORDER BY ordinal_position")]
+    checks["its columns are the metadata's"] = shape == ["id", "name"]
+    pondra.load_table("default.ev").append(rows(1000, 1010))
+    want = (want[0] + 10, want[1] + sum(range(1000, 1010)))
+    checks["an append through Pondra's catalog is in Pondra's next read"] = until(counted, want, 15) == want
+    q("INSERT INTO ev VALUES (5000, 'pondra')")
+    want = (want[0] + 1, want[1] + 5000)
+    checks["Pondra's INSERT is in PyIceberg's read"] = counted() == want and until(theirs, want, 15) == want
+    refused = {}
+    refused["a second table on the same folder"] = _raises_text(lambda: pondra.register_table("default.ev_again", given))
+    refused["a name that is there"] = _raises_text(lambda: pondra.register_table("default.ev", given))
+    out = engine.create_table("x.out", schema=rows(0, 1).schema, location=f"file://{elsewhere}/out")
+    out.append(rows(1, 3))
+    refused["a file outside the lake"] = _raises_text(lambda: pondra.register_table("default.out", out.metadata_location))
+    said = {"a second table on the same folder": "is ev's", "a name that is there": "exists", "a file outside the lake": "ATTACH"}
+    checks["refused by name: " + ", ".join(refused)] = all(said[k] in v for k, v in refused.items()) and counted() == want
+    a.kill()
+    shutil.rmtree(elsewhere, ignore_errors=True)
+    ok = all(checks.values())
+    print(json.dumps({"registered": checks, "ok": ok}, indent=1))
+    if not ok:
+        print(json.dumps({"given": given, "loaded": r.metadata_location, "counted": counted(), "want": want, "shape": shape, "refused": {k: v[:300] for k, v in refused.items()}}, default=str))
+        sys.exit(1)
+    return f"registered: a table PyIceberg wrote in the lake, registered through Pondra's catalog, read and written by both: all {len(checks)} checks pass"
+
+
 def files_asked():
     """Iceberg files on request (redesign step 14d, PONDRA_ICEBERG_FILES=asked), on two nodes, for a table published from
     its record (step 14e-3b: no `i/` state): its rounds write nothing to its metadata folder, no manifest, list, metadata
@@ -35851,7 +35908,9 @@ def doors():
                     cur.execute(st)
                     try:
                         out.append([list(r) for r in cur.fetchall()])
-                    except Exception:
+                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words)
+                        if not txn and "reads only" in str(e):
+                            return "refused: " + str(e).splitlines()[0][:160]
                         out.append(None)
         except Exception as e:
             meta = {(k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v) for k, v in (getattr(e, "details", None) or [])}  # (ADBC: the status's metadata)
@@ -35903,7 +35962,7 @@ finally {{ await db.close?.(); }}"""
             elif table is not None and table["borders"] == 2 and line.startswith("|"):
                 cells = [c.strip() for c in line.strip().strip("|").split("|")]
                 table["rows"].append([int(c) if re.fullmatch(r"-?\d+", c) else c for c in cells])
-            elif line.strip() and table is None:
+            elif line.strip() and table is None and line.lstrip().startswith("{"):  # (an outcome; a notice is text, before it)
                 out.append(None)
         return out
     # The shell prints its errors without a SQLSTATE (the header `x-pondra-sqlstate` carries it), so the
@@ -35965,6 +36024,95 @@ finally {{ await db.close?.(); }}"""
             refused = isinstance(got, str) and ("session" in got or got.startswith("refused") or got == "0A000")
             cell = "ok" if ok else ("refused" if refused and door in no_session.get(name, ()) else "WRONG")
             matrix.setdefault(name, {})[door] = cell if cell != "WRONG" else f"WRONG: {str(got)[:120]}"
+    # The generated rows (D1): `pondra.statements`, read over HTTP once. Each refused entry's words (its example if it has
+    # one, else its statement with each `…` as `d_x`) run at every door, which must answer its code and, where the door
+    # gives the message, its words (HTTP's: the entry's `refused` text). Each taken entry's example runs at every door, in
+    # one session a door, with `{n}` a name of that door's (`g<door><row>`). HTTP's answers are the reference, and a door
+    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with a
+    # marker between the scripts; a batch that errs runs each of its scripts again alone.
+    listing = q("SELECT statement, refused, example, code FROM pondra.statements")
+    doors_json = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "doors.json")))
+    listed = {(d["door"], d["statement"]): d for d in doors_json["differences"]}
+    refused_rows = [r for r in listing if r.get("refused") is not None]
+    taken_rows = [r for r in listing if r.get("refused") is None and r.get("example") is not None]
+    without_example = sum(1 for r in listing if r.get("refused") is None and r.get("example") is None)
+    def norm(answers):  # (a door's answers as text cells: a door that gives an integer as text reads alike)
+        return [None if a is None else [[str(c) for c in r] for r in a] for a in answers]
+    def cell_of(name, door, reference, got, words=None):
+        d = listed.get((door, name))
+        if isinstance(reference, str):  # (a refusal: the code, or the words of the refusal)
+            same = got == reference or (words is not None and isinstance(got, str) and got.startswith("refused") and words in got)
+        else:
+            def counted(a, h):  # (a statement with no rows is None at HTTP; a door may say what it wrote instead: n, or [[n]])
+                return h is None and (isinstance(a, int) or a is None or (isinstance(a, list) and len(a) == 1 and len(a[0]) == 1 and str(a[0][0]).isdigit()))
+            try:
+                same = isinstance(got, list) and len(got) == len(reference) and all(
+                    counted(a, h) or norm([a]) == norm([h]) for a, h in zip(got, reference))
+            except (TypeError, ValueError):  # (an answer that is no rows: shown as it came)
+                return f"WRONG: answers {str(got)[:120]}"
+        if same:
+            return "WRONG: listed, but it no longer differs" if d else "ok"
+        if d and (got == d["code"] or (d.get("words") and isinstance(got, str) and d["words"] in got)):
+            return "listed"
+        return f"WRONG: {str(got)[:120]}"
+    def run(door, script):
+        try:
+            return via[door](script)
+        except Exception as e:
+            return "error: " + str(e)[:160]
+    def named(stmts, i, j, again=""):  # (the statements of one example with its names: door i's, row j's; `again` marks a script run again alone)
+        return [s.replace("{n}", f"g{i}{j}{again}") for s in stmts]
+    gen_matrix, gen_passed, gen_total = {}, 0, 0
+    for r in refused_rows:
+        script = [r.get("example")] if r.get("example") else [r["statement"].replace("…", "d_x")]
+        reference = run("http", script)
+        words = r.get("refused")[:100]  # (the lake's words, as a door's text cuts them short)
+        gen_total += 1
+        row = {door: cell_of(r["statement"], door, reference, run(door, script), words) for door in DOORS}
+        if reference != r.get("code"):  # (HTTP itself doesn't refuse it by the code the entry says)
+            row = {door: f"WRONG: HTTP answers {reference}, not {r['code']}" for door in DOORS}
+        gen_matrix[f"refused: {r['statement']}"] = row
+        gen_passed += all(v in ("ok", "listed") for v in row.values())
+    marker = lambda k: f"SELECT 'entry {k}' AS pondra_entry"
+    def batched(door, i):
+        stmts = []
+        for j, r in enumerate(taken_rows):
+            stmts += named(r.get("example").split(";\n"), i, j) + [marker(j)]
+        got = run(door, stmts)
+        if not isinstance(got, list):
+            print(f"generated rows: {door}'s one-process run answered {str(got)[:300]!r}: each script runs alone", file=sys.stderr)
+            return None
+        segments, cur, k = [], [], 0
+        for ans in got:
+            if ans == [["entry %d" % k]]:
+                segments.append(cur)
+                cur, k = [], k + 1
+            else:
+                cur.append(ans)
+        return segments if len(segments) == len(taken_rows) else None
+    batches = {door: batched(door, i) for i, door in enumerate(DOORS) if door in ("cli", "console")}
+    print("generated rows: the shell and the console ran in one process each: " + ", ".join(f"{d} {'batched' if b is not None else 'run script by script'}" for d, b in batches.items()), file=sys.stderr)
+    references = {j: run("http", named(r.get("example").split(";\n"), 0, j)) for j, r in enumerate(taken_rows)}
+    for j, r in enumerate(taken_rows):
+        gen_total += 1
+        reference = references[j]
+        row = {}
+        for i, door in enumerate(DOORS):
+            if isinstance(reference, str):
+                row[door] = f"WRONG: HTTP refuses the example: {reference}"
+                continue
+            if door == "http":  # (the reference itself: its names are already made)
+                got = reference
+            elif batches.get(door) is not None:
+                got = batches[door][j]
+            else:  # (a batched door whose one-process run failed: its objects of the batch are there, so each script runs under names of its own)
+                got = run(door, named(r.get("example").split(";\n"), i, j, "r" if door in batches else ""))
+            row[door] = cell_of(r["statement"], door, reference, got)
+        gen_matrix[r["statement"]] = row
+        gen_passed += all(v in ("ok", "listed") for v in row.values())
+    for name, row in gen_matrix.items():
+        checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
+    checks[f"generated rows: {gen_passed} of {gen_total} pass ({without_example} taken entries have no example)"] = gen_passed == gen_total
     browser.close()
     pw.stop()
     shutil.rmtree(shell_dir, ignore_errors=True)
@@ -35976,7 +36124,10 @@ finally {{ await db.close?.(); }}"""
     print(f"{'':{width}}  " + "  ".join(f"{d:10}" for d in DOORS), file=sys.stderr)
     for n, row in matrix.items():
         print(f"{n:{width}}  " + "  ".join(f"{(row[d] if len(row[d]) < 10 else 'WRONG'):10}" for d in DOORS), file=sys.stderr)
-    print(json.dumps({"doors": checks, "ok": ok, "matrix": matrix}, indent=1))
+    print("generated rows (each statement's example, or refused words, at every door):", file=sys.stderr)
+    for n, row in gen_matrix.items():
+        print(f"{n:{width}}  " + "  ".join(f"{(row[d] if len(row[d]) < 10 else 'WRONG'):10}" for d in DOORS), file=sys.stderr)
+    print(json.dumps({"doors": checks, "ok": ok, "matrix": matrix, "generated": gen_matrix}, indent=1))
     if not ok:
         sys.exit(1)
 
@@ -40160,7 +40311,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked, own_iceberg, telemetry)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked, own_iceberg, registered, telemetry)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -40380,7 +40531,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "telemetry"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "registered", "telemetry"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -40394,7 +40545,7 @@ if __name__ == "__main__":
     ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked, "own_iceberg": own_iceberg, "telemetry": telemetry}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked, "own_iceberg": own_iceberg, "registered": registered, "telemetry": telemetry}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

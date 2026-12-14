@@ -33,6 +33,10 @@ pub struct View {
     pub in_use: for<'a> fn(&'a Lake, &'a str, &'a TableMeta) -> BoxFuture<'a, Result<Vec<String>>>,
     /// Forgets what this node keeps of the format's objects in a table's folder: they were deleted (a drop), or are to be read again (an undrop).
     pub forget: fn(&Lake, &str),
+    /// `CREATE OR REPLACE TABLE`: the format's state carried on under the new table, and the objects it let go, which are
+    /// deleted once the new version is written (`iceberg::reset`). None: nothing to carry over or let go: the format goes on from
+    /// its objects as they are (Delta's log).
+    pub reset: Option<fn(&Lake, &str, Option<&[u8]>, Option<&TableMeta>, &str) -> Result<Option<(Vec<u8>, Vec<String>)>>>,
 }
 
 /// A format whose objects are all its published versions': none in use otherwise (`View::in_use`).
@@ -373,10 +377,10 @@ mod tests {
         assert_eq!(named("iceberg").map(|v| v.folder), Some("metadata"));
         assert_eq!(named("delta").map(|v| v.folder), Some("_delta_log"));
         assert!(named("hudi").is_none());
-        static A: View = View { name: "x", folder: "x_log", state: "a/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
-        static B: View = View { name: "x", folder: "y_log", state: "b/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
-        static C: View = View { name: "X", folder: "z_log", state: "c/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
-        static D: View = View { name: "y", folder: "x_log", state: "d/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
+        static A: View = View { name: "x", folder: "x_log", state: "a/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
+        static B: View = View { name: "x", folder: "y_log", state: "b/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
+        static C: View = View { name: "X", folder: "z_log", state: "c/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
+        static D: View = View { name: "y", folder: "x_log", state: "d/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
         let r = crate::registry::Registry::default();
         for (pair, why) in [([&A, &B], "no other format's"), ([&A, &D], "is its own"), ([&C, &D], "lower case")] {
             let mut v = Views::default();

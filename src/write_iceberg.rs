@@ -104,11 +104,12 @@ impl Own<'_> {
     }
 }
 
-/// An own table's write (I9d, `table_formats::Writer::own`): an INSERT's rows into `name` (the columns `names` lists), or none
-/// in place of its rows (`query` None: TRUNCATE), as its next snapshot on top of the metadata its entry points at. Its files and
-/// metadata go into its folder (`put_new` under `Way::kept`); the leader moves the pointer, or says where another write moved
-/// it, on top of which `written` commits again. With `base` (I9t), on top of that metadata instead, its pointer left where it is
-/// (`Own::staged`).
+/// An own table's write (I9d, `table_formats::Write::own`, its entry read by `write_outside::own`): an INSERT's rows into `name`
+/// (the columns `names` lists), or none in place of its rows (`query` None: TRUNCATE), as its next snapshot on top of the metadata
+/// its entry points at. Its files and metadata go into its folder (`put_new` under `Way::kept`); the leader moves the pointer, or
+/// says where another write moved it, on top of which `written` commits again. With `base` (I9t), on top of that metadata instead,
+/// its pointer left where it is (`Own::staged`).
+#[allow(clippy::too_many_arguments)]
 async fn own(app: &crate::app::App, name: &str, entry: &crate::store::TableMeta, names: Option<Vec<String>>, query: Option<&str>, job: &str, scope: &crate::rights::Scope, base: Option<&str>) -> Result<Value> {
     let lake = &app.lake;
     let (current, folder) = crate::table_formats::own_pointer(name, entry)?;
@@ -145,7 +146,8 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
         // (named by the table's metadata, wherever it likes: written only where the caller may write, as its files are read)
         Way::Outside(_) => crate::ext::check_urls(lake, &[format!("{location}/data/").as_str(), format!("{location}/metadata/").as_str()], scope).await?,
         // (an own table's: its own folder, whatever its metadata says)
-        Way::Own(o) => ensure!(location == o.location, "{url}: its metadata's location {location} isn't its folder {}", o.location),
+        // (as the lake reads a URI: an engine's `file:///…` or `s3a://…` names the folder `o.location` names as `/…` or `s3://…`, C2)
+        Way::Own(o) => ensure!(lake.inside(&location).as_deref() == Some(o.folder.trim_end_matches('/')), "{url}: its metadata's location {location} isn't its folder {}", o.location),
     }
     let (schema_json, columns) = crate::read_iceberg::schema_of(&meta)?;
     let df = match rows {

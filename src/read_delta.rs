@@ -230,6 +230,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     given: None,
     upkeep: None,
     hint: None,
+    registered: None,
     write: Some(&crate::write_delta::WRITE),
 };
 

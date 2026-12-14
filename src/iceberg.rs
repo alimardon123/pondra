@@ -401,6 +401,7 @@ pub static VIEW: crate::outside::View = crate::outside::View {
     publish: publish_view,
     in_use: in_use_view,
     forget: |_, _| {},
+    reset: Some(reset),
 };
 
 fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, named: Option<&'a Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
@@ -2362,57 +2363,12 @@ fn raw(v: &Value) -> Pv {
 // ---------------------------------------------------------------- other engines' appends (ADR-028)
 
 pub use crate::outside::Named; // (another engine's commit whose version is being published: the section's word for it)
-
-/// Another engine's commit, as the leader records it (`record`).
-#[derive(Serialize, Deserialize)]
-pub struct Commit {
-    pub table: String,
-    pub snapshot: i64, // the writer's snapshot id: the version published for it carries it
-    summary: serde_json::Map<String, Value>,
-    uuid: Option<String>,        // assert-table-uuid
-    parent: Option<Option<i64>>, // assert-ref-snapshot-id on main (Some(None): no snapshot yet)
-    incoming: Vec<DataFile>,     // the writer's data files (paths in the lake, rows, bytes)
-    cleanup: Vec<String>,        // its manifest list and the manifests it added
-    /// The files become the table's as written (`adopt.rs`), their footers read and checked.
-    #[serde(default)]
-    adopt: bool,
-    /// The table's files it takes out (a copy-on-write change: ADR-029 §2), paths in the lake.
-    #[serde(default)]
-    removed: Vec<String>,
-    /// Those rows as the table's own files, written by the node that took the commit (a table
-    /// whose files the writer can't lay out as its own: `adopt::fits_as_written`).
-    pub(crate) written: Option<crate::write::Files>,
-    /// Its position-delete files (merge-on-read: ADR-029 §4), paths in the lake, rows, bytes…
-    #[serde(default)]
-    deletes: Vec<DataFile>,
-    /// …the table's files each one names, as the node that took the commit read them (a file's
-    /// path, the delete naming it, how many of its rows)…
-    #[serde(default)]
-    deleted: Vec<(String, crate::scan::Delete, u64)>,
-    /// …and the delete files it takes out (those of the files it takes out).
-    #[serde(default)]
-    undeleted: Vec<String>,
-    /// Its equality-delete files, each with the field ids it deletes by (a keyed table's key).
-    #[serde(default)]
-    equality: Vec<(DataFile, Vec<i64>)>,
-    /// A keyed table's change as rows for the log (`keyed`): Arrow IPC, base64; how many of them are
-    /// delete markers.
-    #[serde(default)]
-    rows: Option<String>,
-    #[serde(default)]
-    marked: u64,
-}
-
-impl Commit {
-    fn job(&self) -> String { format!("iceberg:{}:{}", self.table, self.snapshot) }
-}
+pub use crate::adopt::{Commit, CONFLICT};
 
 /// The job of a table another engine's staged create made, before the uuid it gave it (`publish`).
 pub(crate) const MADE: &str = "iceberg-create:";
 
-/// The leader's answer when the table changed since the writer read it: 409, so it retries.
-pub const CONFLICT: &str = "the table changed since the writer read it";
-/// …and when a commit's deletes are files of values (equality deletes), which an append table takes
+/// The leader's answer when a commit's deletes are files of values (equality deletes), which an append table takes
 /// as position deletes.
 const EQUALITY: &str = "equality-delete files: an append table takes deletes by position (Spark writes those: the table's write.delete.mode = merge-on-read), or its rows' files rewritten (copy-on-write)";
 /// …and when it refused the commit before recording anything: 400.
@@ -2906,6 +2862,12 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
         _ => Value::Null,
     })
 }
+
+/// The Iceberg part's hooks for other engines' commits (`adopt::Recording`). A CONST, as `matches::MATCHING` is.
+pub(crate) const RECORDING: crate::adopt::Recording = crate::adopt::Recording {
+    followable: Layout::followable,
+    record: |lake, seq, commits, nodes, me, retain_ms| Box::pin(record(lake, seq, commits, nodes, me, retain_ms)),
+};
 
 /// A commit may take out a position-delete file only with every file it names (its own deletes
 /// going with them); taking one out of a file it keeps would bring its rows back.

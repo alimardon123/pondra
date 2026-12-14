@@ -2582,7 +2582,7 @@ pub fn merges_unseen(name: &str, meta: &TableMeta, scope: &crate::rights::Scope)
 /// An own table's write (I9t, `CREATE TABLE … USING iceberg`) in this session's open transaction `id`, `entry` being the table
 /// as its statements read it (`stored_table`: at the metadata the transaction's last INSERT into it wrote, `own_in`, else the
 /// lake's): an INSERT's rows written now into the table's folder as the next snapshot on top of that metadata
-/// (`table_formats::Writer::own` with a base), and kept as the move of its pointer its COMMIT makes (`Pointed`), so its
+/// (`write_outside::own` with a base), and kept as the move of its pointer its COMMIT makes (`Pointed`), so its
 /// statements read the new metadata (`own_in`) and everyone else the old. The rest is refused in `TableMeta::kept_elsewhere`'s
 /// words: a TRUNCATE (a DELETE with no WHERE), an UPDATE, a DELETE … WHERE, a MERGE, and what an own INSERT outside a
 /// transaction refuses (`write::own_refused`).

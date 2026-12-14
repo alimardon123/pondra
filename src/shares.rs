@@ -120,12 +120,12 @@ fn said(w: &mut Words) -> crate::write::Stmt {
 /// The sharing extension's statements in the registry's statements section, by their words (step 8, PR 8b). The core
 /// carries them out (`Ddl::Shares`), so they stand in for their run and right until the extension has its own.
 pub(crate) static ENTRIES: &[crate::statements::Statement] = &[
-    entry(&["CREATE", "SHARE"], "a share: tables a recipient reads by Delta Sharing (ADR-045)"),
-    entry(&["CREATE", "RECIPIENT"], "a recipient of shares, and its token"),
-    entry(&["ALTER", "SHARE"], "a share's tables: ADD TABLE, REMOVE TABLE"),
-    entry(&["ALTER", "RECIPIENT"], "a recipient's token, rotated"),
-    entry(&["DROP", "SHARE"], "drops a share"),
-    entry(&["DROP", "RECIPIENT"], "drops a recipient"),
+    entry(&["CREATE", "SHARE"], "a share: tables a recipient reads by Delta Sharing (ADR-045)").example(&["CREATE SHARE s_{n} COMMENT 'sales tables'", "SELECT count(*) AS n FROM pondra.shares WHERE share = 's_{n}'"]),
+    entry(&["CREATE", "RECIPIENT"], "a recipient of shares, and its token").example(&["CREATE RECIPIENT r_{n} COMMENT 'a partner'", "SELECT count(*) AS n FROM pondra.recipients WHERE name = 'r_{n}'"]),
+    entry(&["ALTER", "SHARE"], "a share's tables: ADD TABLE, REMOVE TABLE").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE SHARE s_{n}", "ALTER SHARE s_{n} ADD TABLE t_{n}", "SELECT count(*) AS n FROM pondra.shares WHERE share = 's_{n}' AND shared_as IS NOT NULL"]),
+    entry(&["ALTER", "RECIPIENT"], "a recipient's token, rotated").example(&["CREATE RECIPIENT r_{n}", "ALTER RECIPIENT r_{n} ROTATE TOKEN", "SELECT count(*) AS n FROM pondra.recipients WHERE name = 'r_{n}'"]),
+    entry(&["DROP", "SHARE"], "drops a share").example(&["CREATE SHARE s_{n}", "DROP SHARE s_{n}", "SELECT count(*) AS n FROM pondra.shares WHERE share = 's_{n}'"]),
+    entry(&["DROP", "RECIPIENT"], "drops a recipient").example(&["CREATE RECIPIENT r_{n}", "DROP RECIPIENT r_{n}", "SELECT count(*) AS n FROM pondra.recipients WHERE name = 'r_{n}'"]),
 ];
 
 /// Replacing a share would drop its tables and grants, and replacing a recipient would end its token (invariant 192):
@@ -137,7 +137,7 @@ pub(crate) static REFUSED: &[crate::refusals::Refused] = &[
 
 const fn entry(words: &'static [&'static str], about: &'static str) -> crate::statements::Statement {
     use crate::statements::{Read, Right, Run};
-    crate::statements::Statement { words, read: Read::Core(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, extension: "sharing" }
+    crate::statements::Statement { words, read: Read::Core(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, example: &[], extension: "sharing" }
 }
 
 fn read(w: &mut Words) -> Result<crate::write::Stmt> {

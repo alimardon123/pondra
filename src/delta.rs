@@ -115,6 +115,7 @@ pub static VIEW: crate::outside::View = crate::outside::View {
     publish: publish_view,
     in_use: crate::outside::none_in_use,
     forget,
+    reset: None,
 };
 
 fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
