@@ -263,6 +263,7 @@ pub type Keys = Vec<Vec<String>>;
 /// What a transaction read of the rows it changed, per table (ADR-067 §6): the commit each row was read at, and for
 /// rows no lock covers, `floor`: the least commit its statements read at. Sent to the leader as it is.
 #[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct Reads {
     pub(crate) floor: Option<u64>,
     #[serde(with = "pairs")]
@@ -354,6 +355,7 @@ impl Txn {
 /// transaction names it, and written by the leader at COMMIT with the rest (`write_changes_in`), or at once when a statement
 /// runs at once (`made_at_once`). Nothing else sees it before.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct KeptIndex {
     pub name: String,
     pub index: crate::index::Index,
@@ -388,6 +390,7 @@ struct Made {
 /// table of the name (`own_in`), everyone else reads it until COMMIT, where the leader drops it as `ddl::drop_table` does, in
 /// the commit that writes the rest of the transaction, if it is still the table the DROP read (`is`; 40001 otherwise).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct Dropped {
     pub name: String,
     #[serde(default)]
@@ -414,6 +417,7 @@ impl Dropped {
 /// column is NULL in them, by name: `fit::conform`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub enum Alter {
     /// `ADD [COLUMN] c type [FIRST | AFTER b]` (`write::column_added`)
     Add { column: String, sql_type: String, #[serde(default)] place: Option<crate::ddl::Place> },
@@ -435,7 +439,13 @@ impl Alter {
     /// Made to table `name`'s entry `m`, as at once but not written: the puts that go with it (an added column's, `column_added`;
     /// what reads the table by position, `keep_readers`), and those readers. None: it changes nothing (a column dropped IF EXISTS
     /// that isn't there, a type it has, a place it is at). Its `$deleted` table follows the entry the ALTERs make (`ddl::deleted_follows`).
-    async fn made(&self, lake: &Lake, name: &str, m: &mut TableMeta) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn made<'a>(&'a self, lake: &'a Lake, name: &'a str, m: &'a mut TableMeta) -> futures::future::BoxFuture<'a, Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>>> {
+        Box::pin(self.made_body(lake, name, m))
+    }
+
+    /// `made`'s body, as its box polls it.
+    async fn made_body(&self, lake: &Lake, name: &str, m: &mut TableMeta) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
         use crate::ddl::Change;
         let change = match self {
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
@@ -525,6 +535,7 @@ impl Alter {
 /// entry it makes from the CREATE TABLE. At COMMIT the leader makes `alters` again, in order, on the table there, which must be
 /// the one `read` names, its columns in the same order (`Read::is`; 40001 otherwise), and writes it in the commit with the rest.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct Altered {
     pub name: String,
     #[serde(default)]
@@ -543,6 +554,7 @@ pub struct Altered {
 /// the rest, if it is still the table read (40001 otherwise). Everyone else reads it as `from` until then. A rename of `to` again
 /// changes `to`.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct Renamed {
     pub from: String,
     pub to: String,
@@ -590,6 +602,7 @@ impl Drop for Staged {
 /// columns in SQL's order (`TableMeta::placings`' last: their stored names, so a rename leaves it, an added or moved column
 /// doesn't). A transaction's INSERTs without a column list put their values by that order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct Read {
     #[serde(default)]
     pub made: Option<(u64, u64)>,
@@ -868,7 +881,13 @@ pub(crate) fn looked_up_in(lake: &Lake, ctx: datafusion::prelude::SessionContext
 /// and a transaction's COPY, `write_changes`). A point table's keys (`point_table`, `constraints::pointable`: up to `POINT_KEYS`)
 /// are read at once by `serve::found_many`, as of now; more, or another table, are one query (`by_query`). Both shaped as
 /// `current` shapes a row (`row_schema`), so `change::appends` meets one shape.
-pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn replaced_by<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, rows: &'a RecordBatch, at: u64) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
+    Box::pin(replaced_by_body(lake, table, meta, rows, at))
+}
+
+/// `replaced_by`'s body, as its box polls it.
+async fn replaced_by_body(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
     let (rows, _) = last_of_each(rows, key_texts(rows, &meta.key)?)?;
     let keys = rows.project(&meta.key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
     if !(point_table(table, meta) && crate::constraints::pointable(meta, keys.num_rows())) {
@@ -2598,6 +2617,10 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
         return Err(TableMeta::kept_elsewhere(name, &format, what));
     }
     let staged = with_txn(|t| t.kept.own.iter().any(|p| p.pointer.table == name)).unwrap_or(false); // (an INSERT of it wrote before: `entry` is at its metadata)
+    if !staged {
+        // (a leader from before `Commit::own` drops it unread and answers COMMIT: 12-14 audit H1)
+        crate::write::raised(&app.lake, crate::format::OWN_TXNS, "an own table's INSERT in a transaction", "run the first such transaction through the leader").await?;
+    }
     let base = entry.ext.as_ref().and_then(|s| s.urls.first()).cloned().with_context(|| format!("{name}: no metadata pointer"))?;
     let out = crate::write_outside::own(app, name, names, Some(query.as_str()), &crate::log::auto_job(), &by.scope, Some(base.as_str())).await?;
     let to = out["staged"].as_str().with_context(|| format!("{name}: its INSERT staged no metadata"))?.to_string();
@@ -2623,7 +2646,7 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
             p.pointer.to = to;
             p.meta = meta;
         }
-        None if !staged => t.kept.own.push(Pointed { pointer: crate::adopt::Pointer { table: name.to_string(), job: made_by(id), from: base, to, columns: vec![] }, meta, since: Instant::now() }),
+        None if !staged => t.kept.own.push(Pointed { pointer: crate::adopt::Pointer { table: name.to_string(), job: made_by(id), from: base, to, columns: vec![], rows: None }, meta, since: Instant::now() }),
         _ => return Err(raced()),
     }
     t.used = Instant::now();
@@ -3259,8 +3282,11 @@ fn too_many(table: &str) -> anyhow::Error {
 // ---------------------------------------------------------------- the commit (the leader)
 
 /// A transaction's writes, for the leader: per table, its new rows and the snapshot's rows it replaced (Arrow IPC, base64),
-/// and what it read of the rows it changed (`reads`: per table, its floor and each row's commit).
+/// and what it read of the rows it changed (`reads`: per table, its floor and each row's commit). A leader refuses one with a
+/// field it doesn't know, here or in the parts it holds, rather than drop it unread (`Commit::sent`); so a field added later keeps
+/// `skip_serializing_if`, sent only by the commits that use it.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Commit {
     pub id: String,
     /// What names its commit when a job does (`alone`), in place of `id`, which owns its locks: a job sent again is a duplicate.
@@ -3314,8 +3340,9 @@ pub struct Commit {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes: Vec<KeptIndex>,
     /// The own tables it wrote (I9t, `Pointed`): each one's pointer moved from the metadata its first INSERT read to the one its last
-    /// wrote, checked and written in the commit with the rest (`write_changes_in`). A leader from before it would drop it unread: such
-    /// a commit goes by `kept`'s route, which that leader refuses.
+    /// wrote, checked and written in the commit with the rest (`write_changes_in`). A leader from before step 10 refuses `kept`'s
+    /// route it goes by; one from after it but before this field would drop it unread and answer COMMIT, so no transaction writes an
+    /// own table below the lake's format that names it (`format::OWN_TXNS`, `own_kept`: 12-14 audit H1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own: Vec<crate::adopt::Pointer>,
     /// Per keyed table a COPY in the transaction gave keys of (`Changes::loads`), as IPC (`loaded`): its new rows whose keys
@@ -3347,6 +3374,15 @@ impl Commit {
     /// a commit goes by a route and an inbox kind of its own, which an older leader refuses, rather than committing the
     /// rest and answering that it committed all (ADR-039: a rolling upgrade moves the leader last).
     pub fn kept(sent: &Value) -> bool { sent.as_object().is_none_or(|m| m.keys().any(|k| !READ_BEFORE.contains(&k.as_str()) && !SKIPPED_BEFORE.contains(&k.as_str()))) }
+
+    /// A commit as a leader takes it, over HTTP (`/cluster/txn`, `/cluster/txn/kept`) or from the bucket's inbox: refused whole,
+    /// with nothing written, when it carries a field this release doesn't know (`deny_unknown_fields`, here and in its parts), as
+    /// from a node of a newer release in a rolling upgrade, which moves the leader last (ADR-039). A leader from 12-04 until
+    /// this one dropped such a field unread and committed the rest (12-14 audit H1): the lake's format keeps those away from
+    /// what they'd drop (`format::OWN_TXNS`).
+    pub fn sent(body: &[u8]) -> Result<Commit> {
+        serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("this leader can't read the commit it was sent ({e}), as from a node of a newer release: nothing was written; try again once the leader runs that release"))
+    }
 
     /// The rows of the tables its CREATE TABLEs made under hidden names (`Renamed::made`) that it wrote (T9), taken out of this
     /// commit as one of their own, to those tables by their hidden names: a commit of rows alone (`write_changes`). None: none.
@@ -3661,14 +3697,20 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
 /// (12-04 audit M3): the tables made at once for it (a leader that publishes the tables it makes, `--publish`, where its node
 /// didn't: `write::entry_for`) are dropped again when it fails before its commit is in, so a failed COMMIT leaves none behind and
 /// the COMMIT sent again makes them.
-async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn write_changes<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(write_changes_body(lake, seq, c, turn))
+}
+
+/// `write_changes`'s body, as its box polls it.
+async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
     let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
     let mut done = Done::default();
     let out = write_changes_in(lake, seq, c, turn, &mut done).await;
     if out.is_err() && !done.landed {
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
-            if let Err(e) = Box::pin(crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[])).await {
+            if let Err(e) = crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[]).await {
                 eprintln!("{name}: made at once for a COMMIT that failed, and not dropped again: {e:#}");
             }
         }
@@ -3684,7 +3726,13 @@ struct Done {
     landed: bool,
 }
 
-async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>, done: &mut Done) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn write_changes_in<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>, done: &'a mut Done) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(write_changes_in_body(lake, seq, c, turn, done))
+}
+
+/// `write_changes_in`'s body, as its box polls it.
+async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>, done: &mut Done) -> Result<Value> {
     // The own tables it wrote (I9t), first, before anything else is worked out: each still at the metadata its first INSERT read
     // (40001 otherwise, and nothing is written), its entry moved to the metadata its last INSERT wrote in the commit below
     // (`puts`, written whole or not at all), with a mark of no rows, as `adopt::file`'s, that makes this COMMIT sent again a
@@ -3719,7 +3767,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
                 return Err(moved_away(r));
             }
         }
-        Box::pin(write_changes(lake, seq, early, None)).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
+        write_changes(lake, seq, early, None).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
     }
     // The tables it dropped (step 10, T2), next: each still the table its DROP read (40001 otherwise), worked out as a DROP TABLE
     // outside a transaction is (its checks again, its rows into files and held there), and written in the commit below, so its
@@ -3821,7 +3869,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         };
         let had = m.expect.clone();
         for alter in &a.alters {
-            if let Some((puts, by_position)) = Box::pin(alter.made(lake, &a.name, &mut m)).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))? {
+            if let Some((puts, by_position)) = alter.made(lake, &a.name, &mut m).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))? {
                 alter_puts.extend(puts);
                 readers.extend(by_position);
             }
@@ -4316,6 +4364,27 @@ mod tests {
         let (kind, body) = kept.inbox()?;
         let crate::write::Request::Txn(back) = crate::write::Request::from_inbox(&kind, body.into())? else { panic!("a commit") };
         assert_eq!(back.made, vec![("t".to_string(), "{}".to_string())], "this release's leader reads it whole");
+        Ok(())
+    }
+
+    /// A leader refuses a commit carrying a field it doesn't know, at its top or in a part, by either route, rather than drop the
+    /// field unread and commit the rest (12-14 audit H1: an own table's `own`, dropped by a leader from before it).
+    #[test]
+    fn a_leader_refuses_a_commit_with_a_field_it_doesnt_know_rather_than_drop_it() -> Result<()> {
+        let newer = [
+            (r#"{"id": "a", "tables": [["t", "", ""]], "later": [1]}"#, "later"),
+            (r#"{"id": "a", "tables": [], "dropped": [{"name": "t", "folder": "t", "later": true}]}"#, "later"),
+            (r#"{"id": "a", "tables": [], "own": [{"table": "t", "job": "j", "from": "f", "to": "g", "later": 1}]}"#, "later"),
+        ];
+        for (sent, field) in newer {
+            let e = Commit::sent(sent.as_bytes()).err().unwrap_or_else(|| panic!("taken: {sent}"));
+            assert!(format!("{e:#}").contains(&format!("unknown field `{field}`")) && format!("{e:#}").contains("nothing was written"), "{e:#}");
+            for kind in ["txn", "txn-kept"] {
+                assert!(crate::write::Request::from_inbox(kind, sent.as_bytes().to_vec().into()).is_err(), "{kind}: {sent}");
+            }
+        }
+        let own = Commit::sent(br#"{"id": "a", "tables": [], "own": [{"table": "t", "job": "j", "from": "f", "to": "g"}]}"#)?;
+        assert_eq!(own.own[0].to, "g", "what it knows it reads");
         Ok(())
     }
 

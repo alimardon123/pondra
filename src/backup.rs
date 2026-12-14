@@ -180,7 +180,13 @@ pub(crate) fn apart(lake: &Lake, to: &str) -> Result<()> {
 
 /// `BACKUP DATABASE [name] TO 'url'`: the database pinned (by its leader: this one, or an attached
 /// database's), the run asked of the backup's leader, the pin let go.
-async fn backup(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database: Option<&str>, to: &str, retention_days: Option<u64>, scope: &crate::rights::Scope) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn backup<'a>(lake: &'a Lake, lock: Option<&'a crate::lake_lock::LakeLock>, database: Option<&'a str>, to: &'a str, retention_days: Option<u64>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(backup_body(lake, lock, database, to, retention_days, scope))
+}
+
+/// `backup`'s body, as its box polls it.
+async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database: Option<&str>, to: &str, retention_days: Option<u64>, scope: &crate::rights::Scope) -> Result<Value> {
     let source = match database.map(crate::text::database) {
         None => lake.arc(),
         Some(n) if n == crate::ddl::lake_name(lake) => lake.arc(),

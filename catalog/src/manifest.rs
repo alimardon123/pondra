@@ -136,7 +136,7 @@ pub fn from_footer(md: &ParquetMetaData, schema: &datafusion::arrow::datatypes::
 /// Each column of no fixed width in a file, its bytes before compression as the footer `md` says (`DataFile::sizes`).
 pub fn sizes(md: &ParquetMetaData) -> std::collections::BTreeMap<String, u64> {
     use datafusion::parquet::basic::Type::{DOUBLE, FLOAT, INT32, INT64, INT96};
-    let fixed = |name: &str| md.file_metadata().schema_descr().columns().iter().any(|c| c.path().parts()[0] == name && c.path().parts().len() == 1 && matches!(c.physical_type(), INT32 | INT64 | INT96 | FLOAT | DOUBLE));
+    let fixed = |name: &str| crate::file_formats::parquet::leaf(md, name).is_some_and(|c| matches!(md.file_metadata().schema_descr().column(c).physical_type(), INT32 | INT64 | INT96 | FLOAT | DOUBLE));
     let mut out = std::collections::BTreeMap::new();
     for c in md.row_groups().iter().flat_map(|g| g.columns()) {
         let name = &c.column_path().parts()[0];
