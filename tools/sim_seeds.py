@@ -7,7 +7,7 @@ Each seed runs every scenario once (`PONDRA_SIM_SEED`), in a test binary of its 
 seeds after it, and a seed that never ends is stopped at `--timeout` and named as hung, with the scenarios still
 running then. A run that passes `--budget` stops there (the seed going is named unfinished, the seeds after it not
 run), so it ends with its report before the job's own timeout would cancel it with none. What failed goes to `--out`
-(JSON: each seed, its failed or hung scenarios and their first lines) and, under GitHub Actions, to the job's summary,
+(JSON: each seed, its failed or hung scenarios, their first lines and what they printed last) and, under GitHub Actions, to the job's summary,
 each as it comes, with the command that runs it again anywhere:
 `PONDRA_SIM_SEED=<seed> cargo test --release --lib -p pondra sim::<scenario>`. The exit code is 1 when any seed failed,
 hung, ran no scenario, or wasn't run.
@@ -20,6 +20,9 @@ PASSED = re.compile(r"^test sim::\S+ \.\.\. ok$", re.M)
 RAN = re.compile(r"^test result: ok\. (\d+) passed", re.M)
 
 
+TAIL = 80   # (a failure's own output kept in the JSON: its last lines, where the nodes said what they did)
+
+
 def panics(out, test):
     """The lines of `test`'s panic in `out`: its first line and the next few (the sim's message names the seed and the faults)."""
     lines = out.splitlines()
@@ -29,8 +32,19 @@ def panics(out, test):
     return []
 
 
+def captured(out, test):
+    """The last `TAIL` lines of what `test` printed (libtest's `---- <test> stdout ----` section), or []."""
+    lines, start = out.splitlines(), f"---- {test} stdout ----"
+    if start not in lines:
+        return []
+    mine = lines[lines.index(start) + 1:]
+    end = next((i for i, x in enumerate(mine) if x.startswith("---- ") or x == "failures:"), len(mine))
+    return mine[:end][-TAIL:]
+
+
 def one(bin_, seed, timeout, hung="hung"):
-    """Seed `seed`'s run: ("ok" | "failed" | `hung`, the scenarios that failed or still ran, their lines, seconds)."""
+    """Seed `seed`'s run: ("ok" | "failed" | `hung`, the scenarios that failed or still ran, their panics' lines, seconds,
+    and what they printed: each failed scenario's own output, else the run's last lines)."""
     env = {**os.environ, "PONDRA_SIM_SEED": str(seed)}
     env.pop("PONDRA_SIM_SEEDS", None), env.pop("PONDRA_SIM_FROM", None)
     t0 = time.time()
@@ -43,15 +57,15 @@ def one(bin_, seed, timeout, hung="hung"):
         out, _ = p.communicate()
         done = {m.group(0).split(" ")[1] for m in PASSED.finditer(out)}
         still = sorted(set(RUNNING.findall(out)) - done - set(FAILED.findall(out)))
-        return hung, still or ["(none named: every scenario ran under a minute)"], {}, time.time() - t0
+        return hung, still or ["(none named: every scenario ran under a minute)"], {}, time.time() - t0, out.splitlines()[-TAIL:]
     failed = sorted(set(FAILED.findall(out)))
     if p.returncode == 0:
         if not (ran := RAN.search(out)) or int(ran[1]) == 0:   # (a rename `sim::` no longer matches would pass so)
-            return "failed", ["(no scenario ran: does `sim::` still name them?)"], {}, time.time() - t0
-        return "ok", [], {}, time.time() - t0
+            return "failed", ["(no scenario ran: does `sim::` still name them?)"], {}, time.time() - t0, out.splitlines()[-TAIL:]
+        return "ok", [], {}, time.time() - t0, []
     if not failed:  # (it died without a test's failure: a crash, an abort, an overflow)
-        return "failed", ["(the binary)"], {"(the binary)": out.splitlines()[-6:]}, time.time() - t0
-    return "failed", failed, {t: panics(out, t) for t in failed}, time.time() - t0
+        return "failed", ["(the binary)"], {"(the binary)": out.splitlines()[-6:]}, time.time() - t0, out.splitlines()[-TAIL:]
+    return "failed", failed, {t: panics(out, t) for t in failed}, time.time() - t0, {t: captured(out, t) for t in failed}
 
 
 def main():
@@ -87,10 +101,10 @@ def main():
             report({"seed": seed, "how": "not run", "scenarios": [f"(the run's {a.budget:.0f} s were spent: "
                     f"seeds {seed} to {a.first + a.count - 1} not run)"], "lines": {}})
             break
-        how, tests, lines, took = one(a.bin, seed, min(a.timeout, left), "hung" if left >= a.timeout else "unfinished")
+        how, tests, lines, took, output = one(a.bin, seed, min(a.timeout, left), "hung" if left >= a.timeout else "unfinished")
         secs.append(took)
         if how != "ok":
-            report({"seed": seed, "how": how, "scenarios": tests, "lines": lines})
+            report({"seed": seed, "how": how, "scenarios": tests, "lines": lines, "output": output})
     secs.sort()
     said = (f"{len(secs)} of {a.count} seeds from {a.first} in {time.time() - t0:.0f} s (a seed's run: median "
             f"{secs[len(secs) // 2] if secs else 0:.1f} s, longest {secs[-1] if secs else 0:.1f} s): {len(bad)} not ok")
