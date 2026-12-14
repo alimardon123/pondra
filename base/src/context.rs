@@ -99,6 +99,30 @@ impl Traceparent {
         }
         Some(Traceparent { trace, span, sampled: flags[0] & 1 == 1 })
     }
+
+    /// The traceparent a statement names in a sqlcommenter comment at its end (`/*traceparent='00-…-01'*/`, the form ORMs and
+    /// OpenTelemetry's SQL instrumentation write): its `key='value'` pairs, comma-separated, each value URL-encoded with
+    /// `\'` for a quote. None when the text doesn't end with such a comment (after spaces and a `;`), or names none valid.
+    pub fn commented(sql: &str) -> Option<Traceparent> {
+        let text = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        if !text.ends_with("*/") {
+            return None;
+        }
+        let body = &text[..text.len() - 2];
+        let start = body.rfind("/*")?;
+        // (a `--` comment runs to the end of its line: a `/*` after one on the same line is part of that comment)
+        if body[body.rfind('\n').map_or(0, |i| i + 1)..start].contains("--") {
+            return None;
+        }
+        body[start + 2..].split(',').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            if key.trim() != "traceparent" {
+                return None;
+            }
+            let value = value.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+            Traceparent::parse(&percent_decoded(&value.replace("\\'", "'"))?)
+        })
+    }
 }
 
 /// `text` as `N` bytes of hex, either case; None unless it is exactly `2 * N` hex digits.
@@ -111,6 +135,24 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
         *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
     }
     Some(out)
+}
+
+/// `text` with each `%XX` made the byte it names; None for a `%` not followed by two hex digits, or bytes that are not UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let pair = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(unhex::<1>(pair)?[0]);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// `bytes` as lower case hex: a trace or span id as it is written in OTLP and the traceparent.
@@ -275,6 +317,26 @@ mod tests {
         assert!(Traceparent::parse("").is_none());
         let later = Traceparent::parse("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-what-comes-next").expect("a later version is read by its first four fields");
         assert_eq!(hex(&later.trace), "0af7651916cd43dd8448eb211c80319c");
+    }
+
+    #[test]
+    fn a_traceparent_is_read_from_a_sqlcommenter_comment_at_the_end() {
+        const TP: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let want = Traceparent::parse(TP);
+        let commented = |sql: &str| Traceparent::commented(sql);
+        assert_eq!(commented(&format!("SELECT 1 /*traceparent='{TP}'*/")), want, "the plain form");
+        assert_eq!(commented(&format!("SELECT 1 /*traceparent='{TP}'*/ ; \n ")), want, "with a `;` and spaces after");
+        assert_eq!(commented(&format!("SELECT 1 /*action='x',traceparent='{TP}',tracestate='y'*/")), want, "among other keys");
+        assert_eq!(commented(&format!("SELECT 1 /* a */ /*traceparent=' {TP} '*/")), want, "the last comment, its pairs' spaces trimmed");
+        assert_eq!(commented("SELECT 1 /*traceparent='00%2D0af7651916cd43dd8448eb211c80319c%2Db7ad6b7169203331%2D01'*/"), want, "percent-encoded");
+        assert_eq!(commented(&format!("SELECT 1 /*action='it\\'s',traceparent='{TP}'*/")), want, "a value with a quote elsewhere in the comment");
+        assert!(commented(&format!("SELECT /*traceparent='{TP}'*/ 1")).is_none(), "not one in the middle");
+        assert!(commented(&format!("SELECT 1 -- x /*traceparent='{TP}'*/")).is_none(), "not one in a `--` comment");
+        assert!(commented(&format!("SELECT 1 /*traceparent='{TP}'*/ 1")).is_none(), "not one with a statement after it");
+        assert!(commented("SELECT 1 /*traceparent='00-00000000000000000000000000000000-b7ad6b7169203331-01'*/").is_none(), "a bad traceparent");
+        assert!(commented(&format!("SELECT 1 /*traceparent='{TP}'")).is_none(), "an unclosed comment");
+        assert!(commented("SELECT 1 /*traceparent='00%2G0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'*/").is_none(), "a bad % escape");
+        assert!(commented("SELECT 1 /*traceparent='00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-%'*/").is_none(), "a % at the end");
     }
 
     #[test]

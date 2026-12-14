@@ -15596,7 +15596,8 @@ def agent_branch():
 
 def telemetry_traces(a, d, small, fport, spans_posts):
     """The spans of `telemetry` (its node a, the sampler's d, the small queue's e): each statement's span joins the trace its
-    caller named (HTTP's header, MCP's `_meta`, Flight's metadata) under that parent; an untraced statement starts its own
+    caller named (HTTP's header, MCP's `_meta`, Flight's metadata, a sqlcommenter comment at the statement's end, which a
+    header beats) under that parent; an untraced statement starts its own
     trace with no parent; a failed statement's span has its SQLSTATE and the error status; no span from d; e's queue counts
     its drops and answers every statement. Returns its checks."""
     import pyarrow.flight as fl
@@ -15634,6 +15635,21 @@ def telemetry_traces(a, d, small, fport, spans_posts):
     sql(a.port, "SELECT 11 AS untraced")
     checks["a statement with no traceparent starts its own trace: no parent, a 32-digit trace"] = until(lambda: bool(found(
         lambda s: "parentSpanId" not in s and len(s["traceId"]) == 32 and s["traceId"] not in (tp_http[0], tp_mcp[0], tp_flight[0]) and attr(s, "pondra.door") == "http")), True, 25)
+    # The Postgres port takes its traceparent from a sqlcommenter comment at the statement's end; over HTTP a request's header
+    # wins over a comment that names another trace.
+    import psycopg
+    tp_pg = ("3af7651916cd43dd8448eb211c80319f", "f7ad6b7169203334")
+    tp_hdr = ("4af7651916cd43dd8448eb211c80319a", "a7ad6b7169203335")
+    tp_cmt = ("5af7651916cd43dd8448eb211c80319b", "b7ad6b7169203336")
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=pondra dbname=lake", autocommit=True) as c:
+        traced_pg = c.execute(f"SELECT 44 AS traced_pg /*traceparent='00-{tp_pg[0]}-{tp_pg[1]}-01'*/").fetchall()
+    checks["a Postgres statement with a sqlcommenter traceparent answers"] = traced_pg == [(44,)]
+    checks["a Postgres statement with a sqlcommenter traceparent: its span has that trace and parent, the name SELECT, the door postgres"] = until(lambda: bool(found(
+        lambda s: s["traceId"] == tp_pg[0] and s.get("parentSpanId") == tp_pg[1] and s["name"] == "SELECT" and attr(s, "pondra.door") == "postgres")), True, 25)
+    call(a.port, "POST", "/sql", f"SELECT 55 AS both_http /*traceparent='00-{tp_cmt[0]}-{tp_cmt[1]}-01'*/".encode(), headers={"traceparent": f"00-{tp_hdr[0]}-{tp_hdr[1]}-01"})
+    checks["an HTTP statement with a header and a comment: its span has the header's trace and parent"] = until(lambda: bool(found(
+        lambda s: s["traceId"] == tp_hdr[0] and s.get("parentSpanId") == tp_hdr[1] and attr(s, "pondra.door") == "http")), True, 25)
+    checks["an HTTP statement with a header and a comment: no span has the comment's trace"] = not found(lambda s: s["traceId"] == tp_cmt[0])
     sql(d.port, "SELECT 1 AS sampled_off")
     time.sleep(12)
     checks["a node with OTEL_TRACES_SAMPLER=always_off sends no span"] = not any(service(g) == "sampled-off" for g in spans_posts())
@@ -15689,7 +15705,7 @@ def telemetry():
     # (an empty value is no value: nothing of the environment's OTEL_* is read by mistake)
     none = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "", "OTEL_SERVICE_NAME": "other-service"}
     fport = free_port(A.port + 60)  # (a's Flight port: its statements' spans through the metadata `traceparent`)
-    a = Node(new_lake(), A.port, env=A_env, flight=f"127.0.0.1:{fport}").start()
+    a = Node(new_lake(), A.port, env=A_env, flight=f"127.0.0.1:{fport}", pg=f"127.0.0.1:{A.port + 10}").start()  # (its Postgres port: a statement's comment)
     b = Node(new_lake(), A.port + 1, env=none).start()
     c = Node(new_lake(), A.port + 2, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed}", "OTEL_METRIC_EXPORT_INTERVAL": "1000"}).start()
     # d samples nothing (always_off: no span at all); e's queue holds two spans, so a run of twenty drops the rest and counts them

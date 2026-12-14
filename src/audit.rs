@@ -337,7 +337,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     }
     let _asked = app.lake.node.drain.asked(); // (a client's statement, counted while it runs: `cluster::Cluster::yields`)
     let (class, start, quota) = (class(sql), Instant::now(), crate::users::quota(&app.lake, by));
-    let begun = crate::telemetry::begin(&app.lake); // (its span, when tracing is on and sampled; a statement inside this one has none of its own)
+    let begun = crate::telemetry::begin(&app.lake, sql); // (its span, when tracing is on and sampled; a statement inside this one has none of its own)
     let mut stopped = Stopped(Some((app, by, class, sql, start, begun)));
     let ((out, note), unseen) = crate::rights::noting(crate::history::noted(crate::ext::rooted(&app.lake.url, INSIDE.scope((), crate::authored::door(sql, async {
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)

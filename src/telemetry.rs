@@ -398,11 +398,14 @@ pub(crate) struct Begun {
     pub start_ns: u64,
 }
 
-/// A statement's span begins, if tracing is on and its trace is sampled: it joins the caller's trace (`context::traceparent`),
-/// else begins one. None when no traces endpoint is set (then nothing is done beyond one state lookup) or the sampler drops it.
-pub(crate) fn begin(lake: &Lake) -> Option<Begun> {
+/// A statement's span begins, if tracing is on and its trace is sampled: it joins the caller's trace, else begins one. The
+/// caller's traceparent is the door's own (`context::traceparent`, a header), else the one `sql` names in a sqlcommenter
+/// comment at its end (`Traceparent::commented`: the Postgres port's way to take one). None when no traces endpoint is set
+/// (then nothing is done beyond one state lookup) or the sampler drops it.
+pub(crate) fn begin(lake: &Lake, sql: &str) -> Option<Begun> {
     let pushed = lake.state::<Pushed>().ok()?;
-    begin_with(pushed.traces.as_ref()?, crate::context::traceparent()) // (the caller's traceparent looked for only when tracing is on)
+    let tracing = pushed.traces.as_ref()?; // (the caller's traceparent looked for only when tracing is on)
+    begin_with(tracing, crate::context::traceparent().or_else(|| Traceparent::commented(sql)))
 }
 
 /// A job run's span begins: a trace of its own, never a caller's (`begin`, for a run no statement asked for).
