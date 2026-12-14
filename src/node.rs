@@ -5306,8 +5306,8 @@ mod tests {
 
     /// Every kind's object keeps one lasting id whatever it is called (the governance design's seam, `store::ObjectId`): the
     /// catalog's write gives it at CREATE (a table's is its marks); writes, ALTER, CREATE OR REPLACE, a rename and DROP then
-    /// UNDROP keep it; a table cloned in the database is a new object with its own. A view and a connection, an extension's
-    /// kind, by the same rule.
+    /// UNDROP keep it; a table cloned in the database is a new object with its own, and so is the copy a replace set aside,
+    /// once undropped. A view and a connection, an extension's kind, by the same rule.
     #[tokio::test]
     async fn an_object_keeps_one_id_whatever_it_is_called() {
         crate::auth::as_node(async {
@@ -5336,9 +5336,13 @@ mod tests {
             run("DROP TABLE u").await;
             run("UNDROP TABLE u").await;
             assert_eq!(id("t/u".into()).await, Some(t.clone()), "kept by DROP and UNDROP");
+            run("ALTER TABLE u RENAME TO u2").await;
+            run("UNDROP TABLE u").await; // (the copy CREATE OR REPLACE set aside)
+            let old_u = id("t/u".into()).await.expect("an undropped table has an id");
+            assert!(old_u != t && id("t/u2".into()).await == Some(t.clone()), "the replaced copy is another object: no two of one id");
             run("CREATE TABLE c CLONE u").await;
             let c = id("t/c".into()).await.expect("a clone has an id");
-            assert_ne!(c, t, "a table cloned in the database is a new object");
+            assert!(c != t && c != old_u, "a table cloned in the database is a new object");
             run("CREATE VIEW v AS SELECT x FROM c").await;
             let v = id("q/v".into()).await.expect("a view made has an id");
             run("CREATE OR REPLACE VIEW v AS SELECT x + 1 AS x FROM c").await;
@@ -5350,7 +5354,7 @@ mod tests {
             run("ALTER CONNECTION drop_zone SET (url = 's3://bucket/other')").await;
             run("ALTER CONNECTION drop_zone RENAME TO landing").await;
             assert_eq!(id(crate::connections::key("landing")).await, Some(k.clone()), "kept by a connection's ALTER and rename");
-            assert!([&t, &c, &v].iter().all(|o| **o != k), "one id per object");
+            assert!([&t, &old_u, &c, &v].iter().all(|o| **o != k), "one id per object");
             marks.abort();
         })
         .await

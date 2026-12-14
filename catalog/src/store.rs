@@ -20,7 +20,7 @@ use crate::kv::{self, Kv, Written};
 use crate::lifecycle::Life;
 use crate::node_state::NodeState;
 use crate::records::Of;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use crate::clock::Instant;
@@ -3832,13 +3832,44 @@ impl ObjectId {
     }
 }
 
-/// The lasting id an entry's JSON carries (`OBJECT_ID`), found without a parse: the first `"object_id":"…"` is its own, as
-/// no entry nests the key, and a uuid holds no escape.
+/// The lasting id an entry's JSON carries (`OBJECT_ID`), found without a parse: the object's own key, at its top level. A
+/// map inside it may hold a key of the name (a merge table's rule or a column's default, by column), and a string may
+/// hold the text, escaped, so the walk counts the depth and steps over strings. A uuid holds no escape.
 pub fn carried_id(raw: &[u8]) -> Option<&str> {
     const AT: &[u8] = b"\"object_id\":\"";
-    let start = raw.windows(AT.len()).position(|w| w == AT)? + AT.len();
-    let len = raw[start..].iter().position(|&b| b == b'"')?;
-    std::str::from_utf8(&raw[start..start + len]).ok().filter(|id| !id.is_empty())
+    let (mut depth, mut i) = (0usize, 0);
+    while i < raw.len() {
+        match raw[i] {
+            b'"' if depth == 1 && raw[i..].starts_with(AT) => {
+                let start = i + AT.len();
+                let len = raw[start..].iter().position(|&b| b == b'"')?;
+                return std::str::from_utf8(&raw[start..start + len]).ok().filter(|id| !id.is_empty());
+            }
+            b'"' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    i += if raw[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The lasting ids one write's entries carry (`id_for`): its puts of the registry's kinds, read once, when the first entry
+/// put with none needs them, and each id given since, so no two entries of a write get one id. Most writes read none: an
+/// entry written again carries its own.
+#[derive(Default)]
+struct Carried(Option<HashSet<String>>);
+
+impl Carried {
+    fn of(&mut self, puts: &[(String, Bytes)]) -> &mut HashSet<String> {
+        self.0.get_or_insert_with(|| puts.iter().filter(|(k, _)| kind_entry(k)).filter_map(|(_, v)| carried_id(v)).map(str::to_string).collect())
+    }
 }
 
 /// Is `key` an entry of one of the registry's kinds (`Kind::prefix`), an extension's among them?
@@ -3846,16 +3877,18 @@ fn kind_entry(key: &str) -> bool {
     crate::registry::get().find::<crate::kinds::Kinds>().is_some_and(|kinds| kinds.0.iter().any(|k| key.starts_with(k.prefix)))
 }
 
-/// The lasting id of `puts[at]`, an entry put with none (`Catalog::identified`, `stamped`): its old value's, unless another
-/// entry put by the same write carries that one (the old one moved there, a rename, and this is a new object of the name);
-/// else `seed` (a table's `marks`); else a new one. The others are searched only here, for an entry put with none: one that
-/// moves, or is written again, carries its own.
-fn id_for(old: Option<&[u8]>, puts: &[(String, Bytes)], at: usize, seed: Option<&str>) -> String {
-    let moved = |id: &str| puts.iter().enumerate().any(|(i, (k, v))| i != at && kind_entry(k) && carried_id(v) == Some(id));
-    match old.and_then(carried_id).filter(|id| !moved(id)) {
+/// The lasting id of an entry `puts` put with none (`Catalog::identified`, `stamped`): its old value's, unless another
+/// entry of the same write carries that one (`Carried`: the old one moved there, a rename, and this is a new object of the
+/// name); else `seed` (a table's `marks`); else a new one. The others are read only here, once a write, for an entry put
+/// with none: one that moves, or is written again, carries its own.
+fn id_for(old: Option<&[u8]>, puts: &[(String, Bytes)], carried: &mut Carried, seed: Option<&str>) -> String {
+    let carried = carried.of(puts);
+    let id = match old.and_then(carried_id).filter(|id| !carried.contains(*id)) {
         Some(id) => id.to_string(),
-        None => seed.filter(|s| !s.is_empty() && !moved(s)).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string),
-    }
+        None => seed.filter(|s| !s.is_empty() && !carried.contains(*s)).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string),
+    };
+    carried.insert(id.clone());
+    id
 }
 
 /// `raw`, a JSON object, with `"object_id": id` put first: the rest as it was written.
@@ -5109,11 +5142,12 @@ impl Catalog {
         let mut id = self.order.lock().await;
         let mut t1 = self.stage("order", t0);
         let mut olds = Olds::new(); // (each old value this write reads, read once, in the write order)
+        let mut carried = Carried::default(); // (the ids its entries carry, read if one needs them)
         if format >= crate::format::STAMPS {
-            self.stamped(&mut puts, *id, format >= crate::format::TOLD, &mut olds).await?;
+            self.stamped(&mut puts, *id, format >= crate::format::TOLD, &mut olds, &mut carried).await?;
             t1 = self.stage("stamps", t1);
         }
-        self.identified(&mut puts, &mut olds).await?;
+        self.identified(&mut puts, &mut olds, &mut carried).await?;
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
@@ -5137,14 +5171,14 @@ impl Catalog {
     /// of this write carries that one (it moved there: a rename), else a new one (`id_for`). So CREATE gives one with no code
     /// of its kind's, ALTER and CREATE OR REPLACE keep it, and RENAME and UNDROP carry it in the value they move. A value that
     /// isn't a JSON object is left as it came. Few writes put such an entry: most put a table's, or none.
-    async fn identified(&self, puts: &mut [(String, Bytes)], olds: &mut Olds) -> Result<()> {
+    async fn identified(&self, puts: &mut [(String, Bytes)], olds: &mut Olds, carried: &mut Carried) -> Result<()> {
         for i in 0..puts.len() {
             let (key, value) = &puts[i];
             if key.starts_with("t/") || !kind_entry(key) || carried_id(value).is_some() || !matches!(serde_json::from_slice::<serde_json::Value>(value), Ok(serde_json::Value::Object(_))) {
                 continue;
             }
             let old = self.old(olds, key).await?;
-            let id = id_for(old.as_deref(), puts, i, None);
+            let id = id_for(old.as_deref(), puts, carried, None);
             puts[i].1 = Bytes::from(with_id(&puts[i].1, &id));
         }
         Ok(())
@@ -5169,7 +5203,7 @@ impl Catalog {
     /// is the memtable's, a write still in flight included, so it is the one this write replaces. An entry written as it was
     /// stays as it was. The new entry, parsed here, is kept as the next read's parse (`parsed`).
     /// Each table entry also gets its lasting id here, by `identified`'s rule, where it has none (`TableMeta::object_id`).
-    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64, told: bool, olds: &mut Olds) -> Result<()> {
+    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64, told: bool, olds: &mut Olds, carried: &mut Carried) -> Result<()> {
         let now = crate::log::now_ms();
         // (the log's last commit as of this write: the segment it commits, if it commits one, else the last before)
         let next = puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice::<u64>(v).ok()).unwrap_or_else(|| self.last_n.load(Relaxed));
@@ -5184,7 +5218,7 @@ impl Catalog {
             }
             let Ok(mut new) = serde_json::from_slice::<TableMeta>(&puts[i].1) else { continue }; // (not an entry this build reads: as it came)
             if new.object_id.is_empty() {
-                new.object_id = ObjectId(id_for(old.as_deref(), puts, i, new.marks.as_deref()));
+                new.object_id = ObjectId(id_for(old.as_deref(), puts, carried, new.marks.as_deref()));
             }
             let (key, value) = &mut puts[i];
             let old = old.and_then(|raw| self.parsed(key, &raw).ok());
@@ -5985,24 +6019,32 @@ pub(crate) mod tests {
         assert_eq!(carried_id(br#"{"object_id":"abc","x":1}"#), Some("abc"));
         assert_eq!(carried_id(br#"{"x":1}"#), None);
         assert_eq!(carried_id(br#"{"object_id":"","x":1}"#), None, "an empty one is none");
+        let nested = br#"{"merge":{"object_id":"sum"},"list":[{"object_id":"c"}],"x":"\"object_id\":\"no\"","object_id":"yes"}"#;
+        assert_eq!(carried_id(nested), Some("yes"), "its own key, at the top: not a map's inside it, nor a string's text");
+        assert_eq!(carried_id(br#"{"merge":{"object_id":"sum"}}"#), None);
         assert_eq!(with_id(br#"{"x":1}"#, "abc"), br#"{"object_id":"abc","x":1}"#.to_vec(), "first, the rest as written");
         assert_eq!(with_id(b"{ }", "abc"), br#"{"object_id":"abc" }"#.to_vec(), "an empty object");
         assert_eq!(carried_id(&with_id(br#"{"x":{"y":2}}"#, "abc")), Some("abc"));
         let put = |k: &str, v: &str| (k.to_string(), Bytes::from(v.to_string()));
+        let id_for = |old: Option<&[u8]>, puts: &[(String, Bytes)], seed: Option<&str>| id_for(old, puts, &mut Carried::default(), seed);
         let old = br#"{"object_id":"old","type":"s3"}"#;
         let alone = [put("cn/a", r#"{"type":"gcs"}"#)];
-        assert_eq!(id_for(Some(old), &alone, 0, None), "old", "an ALTER or a replace keeps it");
+        assert_eq!(id_for(Some(old), &alone, None), "old", "an ALTER or a replace keeps it");
         let renamed = [put("cn/b", r#"{"object_id":"old","type":"s3"}"#), put("cn/a", r#"{"type":"gcs"}"#)];
-        let new = id_for(Some(old), &renamed, 1, None);
+        let new = id_for(Some(old), &renamed, None);
         assert!(new != "old" && new.len() == 32, "the old one moved to cn/b: a new object of the name gets its own ({new})");
         let aside = [put("dt/a/7", r#"{"meta":{"object_id":"old"}}"#), put("cn/a", r#"{"type":"gcs"}"#)];
-        assert_eq!(id_for(Some(old), &aside, 1, None), "old", "what isn't a kind's entry (a dropped one kept aside) moves nothing");
-        assert_eq!(id_for(None, &alone, 0, Some("marks1")), "marks1", "a table made takes its marks");
-        assert_eq!(id_for(Some(br#"{"folder":"t"}"#), &alone, 0, Some("marks1")), "marks1", "an entry from before ids takes its marks");
+        assert_eq!(id_for(Some(old), &aside, None), "old", "what isn't a kind's entry (a dropped one kept aside) moves nothing");
+        assert_eq!(id_for(None, &alone, Some("marks1")), "marks1", "a table made takes its marks");
+        assert_eq!(id_for(Some(br#"{"folder":"t"}"#), &alone, Some("marks1")), "marks1", "an entry from before ids takes its marks");
         let cloned = [put("t/b", r#"{"object_id":"marks1"}"#), put("t/a", r#"{"marks":"marks1"}"#)];
-        assert_ne!(id_for(None, &cloned, 1, Some("marks1")), "marks1", "a seed another entry carries is no seed");
-        let fresh = id_for(None, &alone, 0, None);
-        assert!(fresh.len() == 32 && fresh != id_for(None, &alone, 0, None), "else a new one each time");
+        assert_ne!(id_for(None, &cloned, Some("marks1")), "marks1", "a seed another entry carries is no seed");
+        let fresh = id_for(None, &alone, None);
+        assert!(fresh.len() == 32 && fresh != id_for(None, &alone, None), "else a new one each time");
+        let (two, mut carried) = ([put("cn/a", r#"{"type":"gcs"}"#), put("cn/b", r#"{"type":"gcs"}"#)], Carried::default());
+        let first = super::id_for(Some(old), &two, &mut carried, None);
+        assert_eq!(first, "old");
+        assert_ne!(super::id_for(Some(old), &two, &mut carried, None), first, "no two entries of a write get one id");
     }
 
     /// A table entry is parsed once for its bytes: the same bytes (in the same buffer or another) give the

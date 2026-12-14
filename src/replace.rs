@@ -333,6 +333,16 @@ pub(crate) async fn replaceable(lake: &Lake, name: &str) -> Result<()> {
     no_followers(lake, name, "they keep rows derived from what it holds").await
 }
 
+/// The lasting id a replacing table carries (`replace`): the old one's, as the same object written anew, so its lineage
+/// goes on, as a view's replace keeps it. A table not written since ids has none yet: its id is its marks, what the
+/// catalog's write would give it (`Catalog::stamped`), not the new marks the replace makes.
+fn carried(old: &TableMeta) -> Option<crate::store::ObjectId> {
+    match old.object_id.is_empty() {
+        true => old.marks.clone().map(crate::store::ObjectId),
+        false => Some(old.object_id.clone()),
+    }
+}
+
 /// `CREATE OR REPLACE TABLE`'s last step (leader, under the lock): the staged table, filled, takes `name`'s place in one commit.
 /// `name`'s entries are set aside as a drop sets them, so UNDROP brings them back; the kept copy is unpublished, since its
 /// published copies are the new table's now. The staged table's entries move under its name with the folder they have (the old
@@ -390,7 +400,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let (mut puts, shares, aside) = match &old {
         // (a keyed table published since it began to keep its past let versions go unkept (`tier::keeps_past`): set aside
         // unpublished, its past isn't whole, so AT before the replace refuses it)
-        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry }, kept, false, false).await?,
+        // Its lasting id goes on in the replacing table (below), so the copy kept aside gets a new one: an UNDROP of it once
+        // the name is free again (the replacement renamed) brings back another object, not a second of the same id.
+        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry.object_id = crate::store::ObjectId(uuid::Uuid::new_v4().simple().to_string()); entry }, kept, false, false).await?,
         None => (vec![], vec![], None),
     };
     let stamp = |m: &mut TableMeta| {
@@ -398,8 +410,8 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         m.made = Some((at, now));
         m.past_from = (!crate::tier::upsert(m)).then_some((at, now)); // (a keyed one's begins at its first round: `tier::keeps_past`)
         m.in_place_of = aside.clone(); // (its past before `made` is the old one's, while that is kept: `past::table`)
-        if let Some(o) = old.as_ref().filter(|o| !o.object_id.is_empty()) {
-            m.object_id = o.object_id.clone(); // (the same object, written anew: its lineage goes on, as a view's replace keeps it)
+        if let Some(id) = old.as_ref().and_then(carried) {
+            m.object_id = id;
         }
         if !abouts.is_empty() {
             m.listed_now(); // (what its columns mean is held in the list alone)
@@ -503,4 +515,20 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
     }
     tables.retain(|(key, _)| !stale.iter().any(|name| name.as_str() == &key[2..]));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replacing table keeps the old one's lasting id; a table not written since ids, which has marks and no id yet,
+    /// gives its marks, the id the catalog's write would have given it.
+    #[test]
+    fn a_replace_carries_the_old_tables_id_else_its_marks() {
+        let mut old = TableMeta { marks: Some("old-marks".into()), ..Default::default() };
+        assert_eq!(carried(&old).map(|id| id.0), Some("old-marks".into()), "from before ids: its marks");
+        old.object_id = crate::store::ObjectId("its-id".into());
+        assert_eq!(carried(&old).map(|id| id.0), Some("its-id".into()), "its own, where it has one");
+        assert!(carried(&TableMeta::default()).is_none(), "neither (made before 12-01): the write gives one");
+    }
 }
