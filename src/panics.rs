@@ -66,12 +66,10 @@ pub fn work<T: Send + 'static>(node: &crate::node_state::NodeState, stoppable: b
 async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, metrics: std::sync::Arc<crate::metrics::Metrics>, stoppable: bool, one_runtime: bool, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
     use futures::future::{Aborted, Either};
     use std::sync::atomic::Ordering::Relaxed;
-    // (a page's one thread runs no watch loop beside a request, so each poll of a stoppable one is watched: `oom::polled`)
-    #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(line) = stoppable.then(crate::oom::line).flatten() {
-            return caught(busy, depth, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, f)).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
-        }
+    // (one loop, a page's one thread, runs no watch loop beside a request, so each poll of a stoppable one is watched:
+    // `Machine::one_loop`, `oom::polled`)
+    if let Some(line) = (stoppable && crate::machine::process().one_loop()).then(crate::oom::line).flatten() {
+        return caught(busy, depth, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, Box::pin(f))).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     struct Stop(u64, Option<tokio::task::AbortHandle>);
@@ -125,17 +123,12 @@ async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, 
 }
 
 /// Runs a request that has run a while (`work`) as `door` does, on the queries' runtime, with its abort handle in `stop`
-/// before it runs, so the node can stop it there. A page has no such runtime: its one loop runs the request in place.
-#[cfg(not(target_arch = "wasm32"))]
+/// before it runs, so the node can stop it there. One loop (a page's) has no such runtime: it runs the request in place.
 async fn apart<T: Send + 'static>(f: impl Future<Output = Result<T, String>> + Send + 'static, stop: &mut Option<tokio::task::AbortHandle>) -> Result<T, String> {
-    let task = crate::spawns::queries().spawn(f);
+    let Some(queries) = crate::spawns::queries_runtime() else { return f.await };
+    let task = queries.spawn(f);
     *stop = Some(task.abort_handle());
     task.await.unwrap_or_else(|e| Err(format!("internal error: {e}")))
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn apart<T>(f: impl Future<Output = Result<T, String>>, _: &mut Option<tokio::task::AbortHandle>) -> Result<T, String> {
-    f.await
 }
 
 // The requests running through [`work`] in this process, by id (ids grow with time, so the first is the oldest): every

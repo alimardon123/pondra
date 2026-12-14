@@ -78,9 +78,9 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
         }
         config = config.set_str(k, v);
     }
-    // (a page's spill is written uncompressed: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on
-    // wasm32, and reads it back as 8, so a page couldn't read an LZ4 spill it wrote ("Invalid uncompressed length"); 60 fixes it)
-    #[cfg(target_arch = "wasm32")]
+    // (a spill is written uncompressed where a `usize` is 4 bytes (a page's): arrow-ipc 59 writes a compressed buffer's length as
+    // a `usize` and reads it back as 8, so a page couldn't read an LZ4 spill it wrote ("Invalid uncompressed length"); 60 fixes it)
+    #[cfg(target_pointer_width = "32")]
     let config = config.set_str("datafusion.execution.spill_compression", "uncompressed");
     config
 }
