@@ -5085,7 +5085,8 @@ impl Catalog {
     /// still in flight included: this runs in the write order, so it is the one this write replaces.
     async fn hooked(&self, puts: &mut Vec<(String, Bytes)>, deletes: &mut Vec<String>) -> Result<()> {
         let hooks = catalog_hooks();
-        let read = |k: &str| hooks.iter().any(|h| h.reads.iter().any(|p| k.starts_with(p)));
+        let reads: Vec<Vec<&str>> = hooks.iter().map(|h| (h.reads)(crate::registry::get())).collect(); // (a few prefixes each)
+        let read = |k: &str| reads.iter().any(|ps| ps.iter().any(|p| k.starts_with(p)));
         // (a key both put and deleted ends deleted: `Kv::write`)
         let mut changed: BTreeMap<String, Option<Bytes>> = puts.iter().filter(|(k, _)| read(k)).map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
         changed.extend(deletes.iter().filter(|k| read(k)).map(|k| (k.clone(), None)));
@@ -5094,7 +5095,7 @@ impl Catalog {
             let old = self.kv.get(&key, false).await.map_err(|e| self.fenced(e))?;
             crate::metrics::add(&self.metrics.catalog_reads, 1);
             if old == new { continue; } // (an entry written as it was: its records are as they were)
-            for h in hooks.iter().filter(|h| h.reads.iter().any(|p| key.starts_with(p))) {
+            for (h, _) in hooks.iter().zip(&reads).filter(|(_, ps)| ps.iter().any(|p| key.starts_with(p))) {
                 let before = old.as_ref().map(|o| (h.derive)(&key, o)).unwrap_or_default();
                 let after = new.as_ref().map(|n| (h.derive)(&key, n)).unwrap_or_default();
                 gone.extend(before.iter().filter(|(k, _)| !after.iter().any(|(a, _)| a == k)).map(|(k, _)| k.clone()));
@@ -5119,7 +5120,7 @@ impl Catalog {
         let (mut puts, mut deletes) = (vec![], vec![]);
         for h in hooks {
             let mut all: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            for p in h.reads {
+            for p in (h.reads)(crate::registry::get()) {
                 for (k, v) in self.entries_under(p, *id).await? {
                     all.extend((h.derive)(&k, &v));
                 }
@@ -5173,8 +5174,9 @@ impl Catalog {
 #[derive(Clone, Copy)]
 pub struct CatalogHook {
     pub name: &'static str,
-    /// The prefixes of the entries it reads.
-    pub reads: &'static [&'static str],
+    /// The prefixes of the entries it reads, as the registry gives them: a hook may read every kind that says it reads
+    /// something (`Kind::lineage`), whichever extension adds it.
+    pub reads: fn(&crate::registry::Registry) -> Vec<&'static str>,
     /// The prefix of its own records: every key under it is one of them, and no entry it reads is.
     pub records: &'static str,
     /// An entry's records (key and value): none for one it can't read.
@@ -5187,12 +5189,13 @@ pub struct CatalogHooks(Vec<CatalogHook>);
 
 impl crate::registry::Section for CatalogHooks {
     const NAME: &'static str = "catalog hooks";
-    fn check(&self, _: &crate::registry::Registry) -> std::result::Result<(), String> {
+    fn check(&self, r: &crate::registry::Registry) -> std::result::Result<(), String> {
+        let reads: Vec<Vec<&str>> = self.0.iter().map(|h| (h.reads)(r)).collect();
         for (i, h) in self.0.iter().enumerate() {
-            if let Some(o) = self.0.iter().enumerate().find(|(j, o)| *j != i && o.reads.iter().chain([&o.records]).any(|p| p.starts_with(h.records) || h.records.starts_with(p))) {
+            if let Some(o) = self.0.iter().enumerate().find(|(j, o)| *j != i && reads[*j].iter().chain([&o.records]).any(|p| p.starts_with(h.records) || h.records.starts_with(p))) {
                 return Err(format!("{}'s records ({}) are under {}'s", h.name, h.records, o.1.name));
             }
-            if h.reads.iter().any(|p| p.starts_with(h.records) || h.records.starts_with(p)) {
+            if reads[i].iter().any(|p| p.starts_with(h.records) || h.records.starts_with(p)) {
                 return Err(format!("{} reads its own records ({})", h.name, h.records));
             }
         }

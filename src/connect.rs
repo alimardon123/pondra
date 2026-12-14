@@ -46,6 +46,7 @@ const KIND: Kind = Kind {
     about: "a named place outside the lake: where it is, the secret it signs in with, and how it is reached",
     also: &["linked service", "external location", "foreign server"],
     shown: Some(shown),
+    lineage: None,
 };
 
 const MADE: &str = "makes a connection: CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE t [WITH (option = value, …)]";

@@ -7687,6 +7687,8 @@ print("running on", con.url)
 con.table("orders").group_by("user").agg(pondra.col("qty").sum().alias("q")).sort("q", "user", descending=[True, False]).limit(k)
 $$""")
     want = q("SELECT user, sum(qty) AS q FROM orders GROUP BY user ORDER BY q DESC, user LIMIT 2")
+    # (made on the leader: a follower has it a few ms later, guides/clusters.mdx; #1770's run 49376520981 called it first)
+    until(lambda: "py_top does not exist" not in err("CALL py_top(2)", port=A.port + 2, token="r-tok"), True, 10)
     checks["a Python procedure's frame runs here, called by a reader on a follower"] = q("CALL py_top(2)", port=A.port + 2, token="r-tok") == want
     q("""CREATE PROCEDURE py_write(tag VARCHAR) LANGUAGE python AS $$
 import json, os

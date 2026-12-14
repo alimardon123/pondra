@@ -2053,7 +2053,7 @@ mod store {
         }
         let next = *lake.cat.order.lock().await;
         lake.cat.durable.subscribe().wait_for(|d| *d + 1 >= next).await?; // (a write is acknowledged a moment before `durable` says so)
-        for p in hooks.iter().flat_map(|h| h.reads.iter().copied().chain([h.records])) {
+        for p in hooks.iter().flat_map(|h| (h.reads)(crate::registry::get()).into_iter().chain([h.records])) {
             assert!(lake.cat.in_memory(p, next), "{p}: a leader reads it in memory, every write before in it");
             assert_eq!(lake.cat.entries_under(p, next).await?, lake.cat.kv.scan_whole(range_of(p)).await?, "{p}: in memory as in the store");
         }
@@ -2063,7 +2063,7 @@ mod store {
         lake.cat.keep_records().await?;
         for h in hooks {
             let mut want = BTreeMap::new();
-            for p in h.reads {
+            for p in (h.reads)(crate::registry::get()) {
                 for (k, v) in lake.cat.kv.scan(range_of(p), false).await? {
                     want.extend((h.derive)(&k, &v));
                 }
