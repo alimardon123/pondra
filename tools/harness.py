@@ -34933,13 +34933,13 @@ def cursors():
         types, values, tags = portal_parts("SELECT id FROM big ORDER BY id LIMIT 5", 2)
         checks["max_rows: a portal executed with max_rows = 2 gets PortalSuspended after each part, then the rest"] = types.count("s") == 2 and values == ["1", "2", "3", "4", "5"] and "C" in types
         info["max_rows_types"] = "".join(types)
-        # A writing portal read 2 rows an Execute (JDBC's fetchSize over INSERT … RETURNING): its tag says the 5 rows it
-        # wrote, as Postgres's does, not the 1 its last part sent (12-13 audit M6, `pg::Retag`)
+        # A writing portal read 2 rows an Execute (JDBC's fetchSize over INSERT … RETURNING): all 5 rows, and its tag counts its
+        # last Execute's, as Postgres 16's does (its PortalRun counts the rows each Execute fetched: INSERT 0 1), 12-13 audit M6
         sql(A.port, "CREATE TABLE ret (id BIGINT)")
         types, values, tags = portal_parts("INSERT INTO ret SELECT id FROM big WHERE id <= 5 RETURNING id", 2)
         info["a writing portal"] = ["".join(types), tags]
-        checks["a writing portal read 2 rows an Execute is tagged with the rows it wrote (INSERT 0 5), not the 1 its last part sent"] = \
-            types.count("s") == 2 and sorted(values) == ["1", "2", "3", "4", "5"] and tags == ["INSERT 0 5"]
+        checks["a writing portal read 2 rows an Execute: its 5 rows, and its tag counts its last Execute's (INSERT 0 1), as Postgres's does"] = \
+            types.count("s") == 2 and sorted(values) == ["1", "2", "3", "4", "5"] and tags == ["INSERT 0 1"]
 
         # Inside a transaction DECLARE reads the transaction's own writes, and nobody else's until COMMIT.
         sql(A.port, "CREATE TABLE own (id BIGINT)")
