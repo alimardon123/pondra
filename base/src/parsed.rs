@@ -9,8 +9,10 @@ use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// A longer text (a bulk INSERT's rows) is parsed each time it is asked for: keeping its tree would hold its rows twice.
-pub const LONGEST: usize = 64 << 10;
+/// A longer text (a bulk INSERT's rows) is parsed each time it is asked for: keeping its tree would hold its rows twice. A tree is
+/// kept per statement in flight (its context), a few times its text, so 1 MB bounds what each holds at about 4 MB; at 64 KB a 100-row
+/// upsert's 124 KB text was parsed three or four times for its looks (12-14: 7.5% of its instructions).
+pub const LONGEST: usize = 1 << 20;
 
 type Parsed = crate::context::Parsed;
 
