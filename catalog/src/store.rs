@@ -14,8 +14,6 @@ use datafusion::execution::disk_manager::{DiskManager, DiskManagerBuilder, DiskM
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::spill_file::{SpillFile, TempFileFactory};
 use object_store::aws::AmazonS3Builder;
-#[cfg(not(target_arch = "wasm32"))]
-use object_store::local::LocalFileSystem;
 use object_store::{path::Path, prefix::PrefixStore, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::kv::{self, Kv, Written};
@@ -958,6 +956,10 @@ pub struct TableMeta {
     /// has no files and no log rows of its own (`kept_by`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<crate::table_record::Spec>,
+    /// Made on another engine's metadata file (`write::kept_registered`): its DROP without PURGE hands its folder back
+    /// (`ddl::RELEASED`), its files stay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registered: bool,
     /// Another engine's table (`scan.rs`): what matches its files' columns to its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside: Option<crate::scan::Table>,
@@ -2534,35 +2536,14 @@ pub fn with_kms(b: AmazonS3Builder, key: Option<String>) -> AmazonS3Builder {
     }
 }
 
-/// A folder's store, made if it isn't there.
-#[cfg(not(target_arch = "wasm32"))]
+/// A folder's store, made if it isn't there: the platform's (`buckets::Buckets::folder`, natively `folders::folder`). A page
+/// has no folders: its lake is in memory or in a bucket.
 fn folder(url: &str) -> Result<(String, Store, Option<(String, Store)>)> {
-    // (a folder made here is its user's alone: other users would read its catalog and keys; one already there keeps its permissions)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(url)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(url)?;
-    let dir = std::fs::canonicalize(url)?.to_string_lossy().trim_start_matches(r"\\?\").to_string(); // (Windows verbatim prefix)
-    // (`Local`: SlateDB's collector advances its manifest and compactions boundary files with conditional
-    // overwrites, and a folder that refuses them never deletes those files. The soak of one local lake
-    // for 5 hours grew its catalog from 206 to 13,373 objects, and commits' p95 from 0.4 to 5.2 ms. The
-    // boundary stays on (`boundary_files_enabled`): it is what lets a reader whose manifest's successor was
-    // deleted list again. The lock in `Local` orders one process's updates only: a folder has one writer,
-    // and a writer fenced by a newer one restarts (`fatal`).)
-    // (each write is flushed to the disk, the file and then its folder, before it returns: a commit acknowledged on a
-    // folder survives a power loss as one in a bucket does, and a catalog file renamed into place is never found
-    // empty after one. It cost a one-client commit 1.0 ms at the median, 8 clients 10% of their commits a second and a
-    // 1M-row INSERT 3%, on a sandbox's ext4: 10-31)
-    Ok((dir.clone(), Arc::new(Local(LocalFileSystem::new_with_prefix(&dir)?.with_fsync(true))), None))
-}
-
-/// A page has no folders: its lake is in memory or in a bucket.
-#[cfg(target_arch = "wasm32")]
-fn folder(_: &str) -> Result<(String, Store, Option<(String, Store)>)> {
-    Err(crate::needs::lacking("a lake in a folder", crate::needs::Need::Disk))
+    let Some(open) = crate::buckets::get().folder else {
+        return Err(crate::needs::lacking("a lake in a folder", crate::needs::Need::Disk));
+    };
+    let (dir, store) = open(url)?;
+    Ok((dir, store, None))
 }
 
 // Lakes held in this process's memory (`memory://`, DuckDB's `:memory:`) live in `memory.rs`, which
@@ -2705,83 +2686,6 @@ impl object_store::MultipartUpload for CountedParts {
         self.0.complete().await
     }
     async fn abort(&mut self) -> object_store::Result<()> { self.0.abort().await }
-}
-
-/// A local folder's store. `LocalFileSystem` refuses a conditional overwrite (`PutMode::Update`), and
-/// SlateDB's collector advances its boundary files with one: from the collector's second pass on, its
-/// manifest and compactions passes failed and deleted nothing. So an `Update` here is a head and an
-/// overwrite with the e-tag checked between them (a folder's version is its e-tag alone: `version` is
-/// None there); every other call is the folder's own.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-pub struct Local(pub LocalFileSystem);
-
-/// One process's conditional updates of a folder take turns here, so a check and the overwrite after it
-/// never interleave. (Not `Lake::replace`'s `ONE`, which is held across its own put.)
-#[cfg(not(target_arch = "wasm32"))]
-static UPDATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(not(target_arch = "wasm32"))]
-impl std::fmt::Display for Local {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[async_trait::async_trait]
-impl ObjectStore for Local {
-    async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
-        /// Processes sharing a folder (nodes on one NFS, EFS or Filestore share, the chart's `sharedStorage`) take their
-        /// turns through a lock on this file in its root (`flock`, which an NFS client takes on the server): any node saves
-        /// a user's file with `if_match` (`Lake::replace`), and two saves through two nodes both passed the check (T13,
-        /// 12-05). Its name ends `#0`, the form of object_store's own files in flight, which a folder's listing leaves out.
-        const TURNS: &str = ".pondra-updates#0";
-        /// This process's turn among the processes that share the folder, held until the file is dropped. None where the
-        /// file system takes no locks (an NFS share mounted `nolock`): said once, and one process's turns (`UPDATES`) are
-        /// all there is, as before.
-        async fn turn(at: std::path::PathBuf) -> Option<std::fs::File> {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            let file = at.clone();
-            let locked = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-                let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&file)?;
-                f.lock()?;
-                Ok(f)
-            })
-            .await;
-            match locked {
-                Ok(Ok(f)) => Some(f),
-                Ok(Err(e)) => {
-                    SAID.call_once(|| eprintln!("no lock on {} ({e}): only one process may write this folder", at.display()));
-                    None
-                }
-                Err(_) => None,
-            }
-        }
-        let PutMode::Update(version) = &opts.mode else { return self.0.put_opts(at, body, opts).await };
-        let _turn = UPDATES.lock().await;
-        let _shared = turn(self.0.path_to_filesystem(&Path::from("_"))?.with_file_name(TURNS)).await; // (the other processes')
-        let refused = |why: String| object_store::Error::Precondition { path: at.to_string(), source: why.into() };
-        let current = match self.0.head(at).await {
-            Ok(meta) => meta.e_tag,
-            Err(object_store::Error::NotFound { .. }) => return Err(refused("there is no object to update".into())),
-            Err(e) => return Err(e),
-        };
-        if current != version.e_tag {
-            return Err(refused(format!("its e-tag is {current:?}, not {:?}", version.e_tag)));
-        }
-        // (the attributes stay: LocalFileSystem refuses them by name, before it writes anything)
-        self.0.put_opts(at, body, PutOptions { mode: PutMode::Overwrite, ..opts }).await
-    }
-    async fn put_multipart_opts(&self, at: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.0.put_multipart_opts(at, opts).await
-    }
-    async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> { self.0.get_opts(at, opts).await }
-    async fn get_ranges(&self, at: &Path, ranges: &[std::ops::Range<u64>]) -> object_store::Result<Vec<bytes::Bytes>> { self.0.get_ranges(at, ranges).await }
-    fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<Path>>) -> futures::stream::BoxStream<'static, object_store::Result<Path>> { self.0.delete_stream(at) }
-    fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.0.list(prefix) }
-    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.0.list_with_offset(prefix, offset) }
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> { self.0.list_with_delimiter(prefix).await }
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: object_store::CopyOptions) -> object_store::Result<()> { self.0.copy_opts(from, to, opts).await }
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: object_store::RenameOptions) -> object_store::Result<()> { self.0.rename_opts(from, to, opts).await }
 }
 
 /// What a node still catching up with its leader answers (57P03: it ran nothing, ask again or
@@ -5545,6 +5449,8 @@ impl Drop for Sending {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use object_store::local::LocalFileSystem;
+    use pondra_platform::folders::Local;
 
     /// A lake's `inside` takes what is in the lake, and refuses what leaves its folder, escaped or not (`%2E%2E`, `..\`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

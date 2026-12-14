@@ -571,7 +571,14 @@ async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table
         return Err(said(format!("its ref {r} names a snapshot it doesn't have")));
     }
     let (mut read, mut files): (HashSet<String>, std::collections::BTreeSet<String>) = Default::default();
+    // (a folder a registered table's DROP handed back, `ddl::RELEASED`: Pondra wrote some of it while it was registered)
+    let handed_back = lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key(&folder)).await?.is_some();
     for s in &snaps {
+        // (a dropped Pondra table's folder keeps its last metadata until the orphan sweep: its files are the table's, which a
+        // user who was never granted it may not read; Pondra's writer names its snapshots' `pondra.job` in their summaries)
+        if let Some(k) = s["summary"].as_object().into_iter().flat_map(|m| m.keys()).find(|k| k.starts_with("pondra.")).filter(|_| !handed_back) {
+            return Err(said(format!("its snapshot {} was written by Pondra (its summary names {k}): a dropped table is UNDROP's, not registered, and a table's files are its own", snapshot_id(s))));
+        }
         let list = ours(&s["manifest-list"], &metadata, "a manifest list outside its folder's metadata/")?;
         for m in crate::avro::records(&lake.object(&list).await?)? {
             let at = ours(&m["manifest_path"], &metadata, "a manifest outside its folder's metadata/")?;

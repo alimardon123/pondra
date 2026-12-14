@@ -50,6 +50,7 @@ store_wire base
 budget platform
 crypto platform
 dial platform
+folders platform
 jemalloc platform
 joined platform
 os platform
@@ -90,6 +91,7 @@ pins catalog
 table_record catalog
 terms catalog
 files engine
+file_uses engine
 sequencer catalog
 row_stamps catalog
 

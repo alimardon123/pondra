@@ -143,11 +143,13 @@ class Expr:
         return Expr(_cast_sql(self.sql, sql_type(dtype)), self.name)
 
     def is_in(self, values):
+        """NULLs on the right are left out (Polars keeps the rows not found; SQL's IN would make a negated one NULL)."""
         if isinstance(values, Frame):
             if values._params or values._sent:  # (as JavaScript's isIn: nothing would bind its $names in the outer query)
                 raise ValueError("is_in takes a frame without parameters: its SQL goes inside an expression, which carries none")
-            return Expr(f"({self.sql} IN ({values.sql}))", self.name)
-        return Expr(f"({self.sql} IN ({', '.join(_literal(v) for v in values)}))", self.name) if values else lit(False).alias(self.name)
+            return Expr(f"({self.sql} IN (SELECT v FROM ({values.sql}) AS t(v) WHERE v IS NOT NULL))", self.name)
+        vals = [v for v in values if v is not None]
+        return Expr(f"({self.sql} IN ({', '.join(_literal(v) for v in vals)}))", self.name) if vals else lit(False).alias(self.name)
 
     def is_between(self, lower, upper, closed="both"):
         lo, hi = (">=" if closed in ("both", "left") else ">"), ("<=" if closed in ("both", "right") else "<")

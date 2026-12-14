@@ -1,0 +1,173 @@
+//! A machine's folders as the floors' stores (redesign §9, step 16 piece C2), which only the hosts install
+//! (`buckets::Buckets::folder`, `Buckets::spill`; `hosted.rs`): a lake in a folder (`Local`, with the conditional overwrite
+//! a folder refuses and its turns among the processes that share it), and the folder a lake in memory spills to past its
+//! budget (`spill`, read a piece at a time). A page has no folder: it installs neither, and the floors refuse a folder by name.
+use crate::buckets::{Store, PIECE};
+use futures::stream::BoxStream;
+use futures::StreamExt;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store::{GetResultPayload, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// A folder's store, made if it isn't there.
+pub fn folder(url: &str) -> anyhow::Result<(String, Store)> {
+    // (a folder made here is its user's alone: other users would read its catalog and keys; one already there keeps its permissions)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(url)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(url)?;
+    let dir = std::fs::canonicalize(url)?.to_string_lossy().trim_start_matches(r"\\?\").to_string(); // (Windows verbatim prefix)
+    // (`Local`: SlateDB's collector advances its manifest and compactions boundary files with conditional
+    // overwrites, and a folder that refuses them never deletes those files. The soak of one local lake
+    // for 5 hours grew its catalog from 206 to 13,373 objects, and commits' p95 from 0.4 to 5.2 ms. The
+    // boundary stays on (`boundary_files_enabled`): it is what lets a reader whose manifest's successor was
+    // deleted list again. The lock in `Local` orders one process's updates only: a folder has one writer,
+    // and a writer fenced by a newer one restarts (`fatal`).)
+    // (each write is flushed to the disk, the file and then its folder, before it returns: a commit acknowledged on a
+    // folder survives a power loss as one in a bucket does, and a catalog file renamed into place is never found
+    // empty after one. It cost a one-client commit 1.0 ms at the median, 8 clients 10% of their commits a second and a
+    // 1M-row INSERT 3%, on a sandbox's ext4: 10-31)
+    Ok((dir.clone(), Arc::new(Local(LocalFileSystem::new_with_prefix(&dir)?.with_fsync(true)))))
+}
+
+/// A path on this machine as a `file://` URL, if it is one (`Buckets::file_url`).
+pub fn file_url(path: &str) -> Option<url::Url> {
+    url::Url::from_file_path(path).ok()
+}
+
+/// A local folder's store. `LocalFileSystem` refuses a conditional overwrite (`PutMode::Update`), and
+/// SlateDB's collector advances its boundary files with one: from the collector's second pass on, its
+/// manifest and compactions passes failed and deleted nothing. So an `Update` here is a head and an
+/// overwrite with the e-tag checked between them (a folder's version is its e-tag alone: `version` is
+/// None there); every other call is the folder's own.
+#[derive(Debug)]
+pub struct Local(pub LocalFileSystem);
+
+/// One process's conditional updates of a folder take turns here, so a check and the overwrite after it
+/// never interleave. (Not `Lake::replace`'s `ONE`, which is held across its own put.)
+static UPDATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+impl std::fmt::Display for Local {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Local {
+    async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+        /// Processes sharing a folder (nodes on one NFS, EFS or Filestore share, the chart's `sharedStorage`) take their
+        /// turns through a lock on this file in its root (`flock`, which an NFS client takes on the server): any node saves
+        /// a user's file with `if_match` (`Lake::replace`), and two saves through two nodes both passed the check (T13,
+        /// 12-05). Its name ends `#0`, the form of object_store's own files in flight, which a folder's listing leaves out.
+        const TURNS: &str = ".pondra-updates#0";
+        /// This process's turn among the processes that share the folder, held until the file is dropped. None where the
+        /// file system takes no locks (an NFS share mounted `nolock`): said once, and one process's turns (`UPDATES`) are
+        /// all there is, as before.
+        async fn turn(at: std::path::PathBuf) -> Option<std::fs::File> {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let file = at.clone();
+            let locked = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&file)?;
+                f.lock()?;
+                Ok(f)
+            })
+            .await;
+            match locked {
+                Ok(Ok(f)) => Some(f),
+                Ok(Err(e)) => {
+                    SAID.call_once(|| eprintln!("no lock on {} ({e}): only one process may write this folder", at.display()));
+                    None
+                }
+                Err(_) => None,
+            }
+        }
+        let PutMode::Update(version) = &opts.mode else { return self.0.put_opts(at, body, opts).await };
+        let _turn = UPDATES.lock().await;
+        let _shared = turn(self.0.path_to_filesystem(&Path::from("_"))?.with_file_name(TURNS)).await; // (the other processes')
+        let refused = |why: String| object_store::Error::Precondition { path: at.to_string(), source: why.into() };
+        let current = match self.0.head(at).await {
+            Ok(meta) => meta.e_tag,
+            Err(object_store::Error::NotFound { .. }) => return Err(refused("there is no object to update".into())),
+            Err(e) => return Err(e),
+        };
+        if current != version.e_tag {
+            return Err(refused(format!("its e-tag is {current:?}, not {:?}", version.e_tag)));
+        }
+        // (the attributes stay: LocalFileSystem refuses them by name, before it writes anything)
+        self.0.put_opts(at, body, PutOptions { mode: PutMode::Overwrite, ..opts }).await
+    }
+    async fn put_multipart_opts(&self, at: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(at, opts).await
+    }
+    async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> { self.0.get_opts(at, opts).await }
+    async fn get_ranges(&self, at: &Path, ranges: &[std::ops::Range<u64>]) -> object_store::Result<Vec<bytes::Bytes>> { self.0.get_ranges(at, ranges).await }
+    fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<Path>>) -> futures::stream::BoxStream<'static, object_store::Result<Path>> { self.0.delete_stream(at) }
+    fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.0.list(prefix) }
+    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.0.list_with_offset(prefix, offset) }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> { self.0.list_with_delimiter(prefix).await }
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: object_store::CopyOptions) -> object_store::Result<()> { self.0.copy_opts(from, to, opts).await }
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: object_store::RenameOptions) -> object_store::Result<()> { self.0.rename_opts(from, to, opts).await }
+}
+
+/// The store of the folder at `dir` a lake in memory spills its objects to (its platform's `"memory"` space: `memory_lake`'s
+/// `Disk`): the folder's own, each file read a piece at a time (`Pieces`).
+pub fn spill(dir: &std::path::Path) -> object_store::Result<Store> { Ok(Arc::new(Pieces(LocalFileSystem::new_with_prefix(dir)?))) }
+
+/// A spill folder's store: the folder's own, but a file it reads comes as a stream of pieces (`pieces`), not as the file's own
+/// stream, which reads 8 KB a blocking call and made queries over a spilled lake 1.4x slower.
+#[derive(Debug)]
+struct Pieces(LocalFileSystem);
+
+impl std::fmt::Display for Pieces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Pieces {
+    async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> { self.0.put_opts(at, body, opts).await }
+    async fn put_multipart_opts(&self, at: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(at, opts).await
+    }
+    async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        let mut found = self.0.get_opts(at, opts).await?;
+        if let GetResultPayload::File(file, _) = found.payload {
+            found.payload = GetResultPayload::Stream(pieces(file, found.range.clone()));
+        }
+        Ok(found)
+    }
+    async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<bytes::Bytes>> { self.0.get_ranges(at, ranges).await }
+    fn delete_stream(&self, at: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> { self.0.delete_stream(at) }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.0.list(prefix) }
+    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.0.list_with_offset(prefix, offset) }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> { self.0.list_with_delimiter(prefix).await }
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: object_store::CopyOptions) -> object_store::Result<()> { self.0.copy_opts(from, to, opts).await }
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: object_store::RenameOptions) -> object_store::Result<()> { self.0.rename_opts(from, to, opts).await }
+}
+
+/// `range` of a spilled file, as a stream of pieces of at most `PIECE`, each read in one blocking call.
+/// The file stays open while it is read, as a file's own stream keeps it: deleted meanwhile, it still reads.
+fn pieces(file: std::fs::File, range: Range<u64>) -> BoxStream<'static, object_store::Result<bytes::Bytes>> {
+    futures::stream::try_unfold((file, range.start), move |(mut file, at)| async move {
+        if at >= range.end {
+            return Ok(None);
+        }
+        let len = (range.end - at).min(PIECE) as usize;
+        let read = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut buf = vec![0; len];
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut buf)?;
+            Ok::<_, std::io::Error>((file, buf))
+        });
+        let (file, buf) = read.await.map_err(|e| read_failed(std::io::Error::other(e)))?.map_err(read_failed)?;
+        Ok(Some((bytes::Bytes::from(buf), (file, at + len as u64))))
+    })
+    .boxed()
+}
+
+/// A spilled file's read that failed.
+fn read_failed(e: std::io::Error) -> object_store::Error { object_store::Error::Generic { store: "memory", source: format!("reading a lake's file spilled to disk: {e}").into() } }

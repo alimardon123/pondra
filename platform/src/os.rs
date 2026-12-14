@@ -9,8 +9,9 @@ use std::sync::OnceLock;
 /// The machine this process runs on.
 #[derive(Default)]
 pub struct Os {
-    // (read once: the machine's memory doesn't change while it runs)
+    // (read once: the machine's memory and name don't change while it runs)
     ram: OnceLock<Option<usize>>,
+    name: OnceLock<Option<String>>,
 }
 
 impl Machine for Os {
@@ -18,6 +19,9 @@ impl Machine for Os {
     /// process (a container, a service with `MemoryMax`): `/proc/meminfo` is the host's, and a node in a 4 GB container
     /// on a 64 GB host sized its queries for 64 and was killed.
     fn ram(&self) -> Option<usize> { *self.ram.get_or_init(read_ram) }
+
+    /// The machine's name, as the OS says (its host name).
+    fn name(&self) -> Option<&str> { self.name.get_or_init(sysinfo::System::host_name).as_deref() }
 
     /// This process's resident memory: `/proc/self/statm` on Linux, the OS's own call elsewhere.
     fn resident(&self) -> Option<usize> {

@@ -703,7 +703,7 @@ pub fn share_lock(lake: &Arc<Lake>, lock: Arc<crate::lake_lock::LakeLock>) {
 }
 
 /// The lock lent for this lake, if its node's router has been made.
-fn lock_of(lake: &Arc<Lake>) -> Option<Arc<crate::lake_lock::LakeLock>> {
+pub(crate) fn lock_of(lake: &Lake) -> Option<Arc<crate::lake_lock::LakeLock>> {
     let c = lake.state::<ChangeLock>().ok()?;
     let found = c.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
     found

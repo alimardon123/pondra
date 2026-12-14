@@ -766,6 +766,75 @@ pub fn renew_places(holding: Vec<Place>) {
     }
 }
 
+tokio::task_local! {
+    /// The definition locks this task's work holds already (`Definition::covering`): a statement it runs takes none of them again.
+    static COVERED: Vec<String>;
+}
+
+/// The lock a change of a table's definition holds on the leader, the cluster over (12-13 audit L8): an engine's change through
+/// the Iceberg REST door (`iceberg_rest::update`) and a statement's change of a table that door can define (`write::defining`)
+/// run one after the other, each checked against the table as the other left it. Let go however the change ends; its lease ends
+/// it if the node goes.
+pub struct Definition {
+    place: Option<Place>,
+    keys: Vec<String>,
+}
+
+/// The name of table `table`'s definition lock in `lake` (a row lock's names start with their table's, not a lake's: `resources`).
+pub fn definition_key(lake: &Lake, table: &str) -> String { format!("{}{sep}{table}{sep}definition", lake.url, sep = crate::txn::KEY_SEP) }
+
+/// Takes the definition locks `keys` (`definition_key`), in order, so two changes taking the same ones never cross, waiting at
+/// most `wait` for each (past it, 55P03). Those this task's work holds already (`covering`) are not taken again. Let go when
+/// the answer is dropped, or in a transaction when it ends.
+pub async fn definition(app: &crate::app::App, mut keys: Vec<String>, wait: Duration) -> Result<Definition> {
+    keys.retain(|k| !COVERED.try_with(|held| held.contains(k)).unwrap_or(false));
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return Ok(Definition { place: None, keys });
+    }
+    // (in a transaction, the transaction's own, as its row locks are: held till its COMMIT or ROLLBACK, since an ALTER it
+    // keeps lands only then (`txn::kept_ddl`), and renewed with them (`txn::upkeep`), as Postgres's ALTER TABLE holds its lock)
+    if let Some(id) = crate::txn::id().filter(|_| crate::txn::open()) {
+        crate::txn::mark_locked(); // (set first: a wait that fails still lets its locks go at the end)
+        take_on(app, &id, &keys, Some(wait), None).await?;
+        return Ok(Definition { place: None, keys });
+    }
+    let owner = format!("define-{}", uuid::Uuid::new_v4());
+    let leader = app.seq.is_none().then(|| (app.members.leader().addr.clone(), Arc::downgrade(&app.lake.node)));
+    let held = Definition { place: Some((Arc::downgrade(&app.lake), leader, owner.clone())), keys }; // (let go even if the take fails: its place in the queue)
+    take_on(app, &owner, &held.keys, Some(wait), None).await?;
+    Ok(held)
+}
+
+impl Definition {
+    /// Its lease renewed (`renew_places`): a change of several statements renews it before each, so a change of many short
+    /// statements keeps it. Renewed only between statements: one statement longer than a lease, or the wait for the table as
+    /// published after the last, isn't covered, and the lock may lapse meanwhile.
+    #[cfg(feature = "doors")] // (the REST door's change alone runs several statements under one)
+    pub fn renewed(&self) {
+        if let Some(place) = &self.place {
+            renew_places(vec![place.clone()]);
+        }
+    }
+
+    /// `work` as this task's, with these locks held (`COVERED`): a statement it runs on a table they name takes none of them
+    /// again. A task `work` spawns isn't covered (tokio's task-locals stay with their task).
+    pub fn covering<F: Future>(&self, work: F) -> impl Future<Output = F::Output> {
+        let mut held = COVERED.try_with(Clone::clone).unwrap_or_default();
+        held.extend(self.keys.iter().cloned());
+        COVERED.scope(held, work)
+    }
+}
+
+impl Drop for Definition {
+    fn drop(&mut self) {
+        if let Some(place) = self.place.take() {
+            release_place(place);
+        }
+    }
+}
+
 /// The node is stopping (`node/run.rs`: its drain, and a guest's finish): the row locks its transactions hold in its
 /// sessions (`at`) go to their leaders now, so the waits of other transactions end at once rather than at the lease's
 /// end (ADR-067 §4).

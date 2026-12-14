@@ -420,12 +420,16 @@ async fn kept(lake: &Lake, path: &str, bytes: &bytes::Bytes, by: &str) {
 /// Save a workspace file as `PUT /files` does: over its version when it exists, kept as a version.
 async fn save(lake: &Lake, path: &str, bytes: Vec<u8>, by: &str) -> Result<()> {
     let bytes = bytes::Bytes::from(bytes); // (shared by the save and its version, not copied for each)
-    match lake.version(path).await {
-        Ok(v) => lake.replace(path, bytes.clone(), &v).await.map(drop)?,
-        Err(e) if missing(&e) => lake.put(path, bytes.clone()).await?,
+    let version = match lake.version(path).await {
+        Ok(v) => lake.replace(path, bytes.clone(), &v).await?,
+        Err(e) if missing(&e) => {
+            lake.put(path, bytes.clone()).await?;
+            lake.version(path).await?
+        }
         Err(e) => return Err(e),
-    }
+    };
     kept(lake, path, &bytes, by).await;
+    crate::file_uses::saved_quietly(lake, path, &bytes, &version).await;
     Ok(())
 }
 
@@ -457,9 +461,10 @@ async fn move_files(lake: &Lake, host: &dyn Host, folder: &str, from: &BTreeMap<
         save(lake, &format!("{folder}/{path}"), host.blob(id.as_str()).await?, by).await?;
     }
     for path in from.keys().filter(|p| !to.contains_key(*p)) {
-        match lake.remove_file(&format!("{folder}/{path}")).await {
+        let path = format!("{folder}/{path}");
+        match lake.remove_file(&path).await {
             Err(e) if !missing(&e) => return Err(e),
-            _ => {} // (already gone: deleted here too)
+            _ => crate::file_uses::removed(lake, &path).await, // (gone, or already gone: deleted here too)
         }
     }
     Ok(())

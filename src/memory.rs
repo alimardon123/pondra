@@ -4,7 +4,8 @@
 //! A lake moves out of memory with `set_location` (`ALTER DATABASE … SET LOCATION`, `db.save`): its objects
 //! are copied to the target while the node serves, the host stops the node, `settle` makes the target equal
 //! to the lake as it is then, and the node starts again there. Nothing of the lake is written in place.
-use crate::memory_lake::{forget_memory, in_memory, refuse_torn, MOVING, PIECE};
+use crate::buckets::PIECE;
+use crate::memory_lake::{forget_memory, in_memory, refuse_torn, MOVING};
 use crate::store::{Lake, Store};
 use anyhow::Context;
 use futures::future::ready;

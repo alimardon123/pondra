@@ -124,6 +124,10 @@ CREATE VIEW paid_sales AS
 ALTER VIEW paid_sales SET TAG certified;
 ```
 
+A skill or prompt written for these numbers can say so in its front matter (`uses: [paid_sales.revenue]`). Then
+`pondra.lineage` lists it downstream of them, and a drop or rename that would break it names it
+([files that say what they use](/pondra/guides/workspace/#files-that-say-what-they-use)).
+
 ## Query
 
 `query` runs one SQL query and answers the first 1000 rows and the total. A statement that writes is refused
