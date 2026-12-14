@@ -8754,7 +8754,8 @@ def own_iceberg():
     pointer, and Pondra's next read, PyIceberg's planning on the server and its own agree, every snapshot by id too;
     Pondra's INSERT after them goes on top; a column added (update_schema) is the table's column, read and written by both;
     two writers at once, one retrying on 409, each in once; refused by name: an expiry of snapshots, a change of
-    partitioning, a required column, a file outside the table's folder."""
+    partitioning, a required column, a file outside the table's folder; and its small manifests, merged by its upkeep after a
+    restart into a "replace" snapshot, read the same rows by both (12-14 audit M7)."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     from pyiceberg.catalog import load_catalog
@@ -8823,7 +8824,24 @@ def own_iceberg():
         refused["a file outside the table's folder"] = _raises_text(lambda: server.load_table("default.ice").add_files([outside]))
     said = {"an expiry of snapshots": "expiry", "a change of partitioning": "partitioning", "a required column": "added required", "a file outside the table's folder": "folder"}
     checks["refused by name: " + ", ".join(refused)] = all(said[k] in v for k, v in refused.items()) and counted()["n"] == before + 20
-    [x.kill() for x in (a, b)]
+    # (12-14 audit M7: a few INSERTs make small manifests, and then the nodes restart on the lake: a node's first orphan sweep
+    # queues the own tables' upkeep, which merges the small manifests into one "replace" snapshot with the same rows)
+    with server.load_table("default.ice").transaction() as tx:
+        tx.set_properties({"commit.manifest.min-count-to-merge": "3"})
+    for i in range(3):
+        q(f"INSERT INTO ice VALUES ({9100 + i}, 'merge')")
+    before_merge = (counted()["n"], counted()["s"])
+    [x.stop() for x in (b, a)]  # (stopped, not killed: a node back alone first waits for what a killed leader's followers held)
+    c = Node(lake, A.port, tier_secs=0.5).start()
+    own2 = load_catalog("own2", type="rest", uri=f"http://127.0.0.1:{A.port}", **{"scan-planning-mode": "client", **io})
+    server2 = load_catalog("planned2", type="rest", uri=f"http://127.0.0.1:{A.port}", **io)
+    def replaced():
+        snap = _try(lambda: own2.load_table("default.ice").current_snapshot())
+        return snap is not None and "replace" in str(snap.summary.operation).lower()
+    merged = until(replaced, True, 60)
+    checks["the upkeep merged the small manifests into a replace, with the same rows: PyIceberg's own read, the server's plan and Pondra's count agree"] = \
+        merged and theirs(own2) == theirs(server2) == (counted()["n"], counted()["s"]) == before_merge
+    c.kill()
     ok = all(checks.values())
     print(json.dumps({"own_iceberg": checks, "ok": ok}, indent=1))
     if not ok:

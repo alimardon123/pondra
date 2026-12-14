@@ -8,7 +8,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, UInt32Arra
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::common::ScalarValue;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Iceberg's writer (`read_iceberg::FORMAT`'s `write`): an INSERT's or COPY … TO's rows, a guest INSERT's columns, COPY … TO's new
@@ -294,6 +294,147 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
             return Err(crate::codes::coded("40001", format!("could not serialize the write into {url}: the table was made again, or its schema or partitioning changed, while this INSERT wrote. Run it again")));
         }
     }
+}
+
+/// What an own table's upkeep merged (`merged`): the replace snapshot, which holds the same rows in fewer manifests, and the objects
+/// it names that no snapshot before it does (lake-relative: its new list and manifests).
+pub(crate) struct Merged {
+    pub snapshot: Value,
+    pub objects: Vec<String>,
+}
+
+/// One manifest of a merge, read once: its length (its list record's), its header, its entries as the merged manifest keeps them, and
+/// how many entries it had (DELETED ones too: `entries-processed`).
+struct Member {
+    len: u64,
+    header: HashMap<String, Vec<u8>>,
+    entries: Vec<Value>,
+    raw: usize,
+}
+
+/// An own table's small manifests merged (12-14 audit M7: each INSERT adds one, and a commit or a scan reads every one), in the
+/// table's upkeep only, never an INSERT's path. The current snapshot's list names them: those under `commit.manifest.target-size-bytes`
+/// (8 MB), grouped by content and spec, a group merged only at `commit.manifest.min-count-to-merge` (100) members or more, and split
+/// by the manifest's Avro schema and schema-id, so an output never mixes two. Each output holds its members in list order up to the
+/// target; one member alone is left as it is. An entry keeps its snapshot and sequence numbers, written explicitly as EXISTING (an
+/// ADDED one's left out are its manifest's); a DELETED one is dropped, its snapshot's list being left as it is. The new snapshot is
+/// a "replace" with the same rows: the list's other records as they were, then one per output. None: nothing to merge. Written
+/// in the table's `folder` only, as new files; nothing points at them until the caller's pointer moves (`read_iceberg::upkeep`).
+pub(crate) async fn merged(lake: &Lake, folder: &str, current: &Value) -> Result<Option<Merged>> {
+    let Some(id) = current["current-snapshot-id"].as_i64().filter(|i| *i >= 0) else { return Ok(None) };
+    let Some(s) = current["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"].as_i64() == Some(id)) else { return Ok(None) };
+    let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(folder));
+    let Some(list_path) = s["manifest-list"].as_str().and_then(ours) else { return Ok(None) }; // (a list outside the folder is none of ours to merge)
+    let records = crate::avro::records(&lake.object(&list_path).await?)?;
+    let prop = |k: &str, default: u64| current["properties"][k].as_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(default);
+    let (min_count, target) = (prop("commit.manifest.min-count-to-merge", 100), prop("commit.manifest.target-size-bytes", 8_388_608));
+    // (the candidates by (content, spec), in list order: small manifests of the folder's metadata)
+    let mut groups: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (i, m) in records.iter().enumerate() {
+        if m["manifest_length"].as_u64().is_some_and(|l| l < target) && m["manifest_path"].as_str().and_then(ours).is_some() {
+            groups.entry((m["content"].as_i64().unwrap_or(0), m["partition_spec_id"].as_i64().unwrap_or(0))).or_default().push(i);
+        }
+    }
+    let (mut replaced, mut outputs, mut objects) = (BTreeSet::new(), vec![], vec![]);
+    let (mut processed, mut created) = (0usize, 0usize);
+    let seq = current["last-sequence-number"].as_i64().unwrap_or(0) + 1;
+    let new_id = (uuid::Uuid::new_v4().as_u64_pair().0 >> 1) as i64; // (a positive id, as `written` makes one)
+    for ((content, spec), idxs) in groups.iter().filter(|(_, idxs)| idxs.len() as u64 >= min_count) {
+        // (read once each; split by the header's schema and schema-id: one output never mixes two)
+        let mut subs: BTreeMap<(Option<Vec<u8>>, Option<Vec<u8>>), Vec<(usize, Member)>> = BTreeMap::new();
+        for &i in idxs {
+            let rec = &records[i];
+            let path = ours(rec["manifest_path"].as_str().unwrap_or_default()).context("a manifest the candidates left in")?;
+            let (header, entries) = crate::avro::with_header(&lake.object(&path).await?)?;
+            let Some(kept) = carried(&entries, rec) else { continue }; // (an entry with a null its manifest can't say: left as it is)
+            let key = (header.get("avro.schema").cloned(), header.get("schema-id").cloned());
+            subs.entry(key).or_default().push((i, Member { len: rec["manifest_length"].as_u64().unwrap_or(0), header, entries: kept, raw: entries.len() }));
+        }
+        for members in subs.values() {
+            // (bin-packed in list order: an output's members' lengths sum to the target at most)
+            let mut bins: Vec<(u64, Vec<&(usize, Member)>)> = vec![];
+            for m in members {
+                match bins.last_mut() {
+                    Some((size, bin)) if *size + m.1.len <= target => {
+                        *size += m.1.len;
+                        bin.push(m);
+                    }
+                    _ => bins.push((m.1.len, vec![m])),
+                }
+            }
+            for (_, bin) in bins.iter().filter(|(_, bin)| bin.len() >= 2) {
+                replaced.extend(bin.iter().map(|m| m.0));
+                processed += bin.iter().map(|m| m.1.raw).sum::<usize>();
+                let entries: Vec<Value> = bin.iter().flat_map(|m| m.1.entries.iter().cloned()).collect();
+                if entries.is_empty() {
+                    continue; // (every entry DELETED: nothing to carry, so no manifest)
+                }
+                let header = &bin[0].1.header;
+                let schema: Value = serde_json::from_slice(header.get("avro.schema").context("a manifest without its schema")?)?;
+                let meta: Vec<(&str, String)> = ["schema", "schema-id", "partition-spec", "partition-spec-id", "format-version", "content"].into_iter()
+                    .filter_map(|k| Some((k, String::from_utf8_lossy(header.get(k)?).into_owned()))).collect();
+                let bytes = crate::avro::write(&schema, &meta, &entries)?;
+                let path = format!("{folder}metadata/{}-m0.avro", uuid::Uuid::new_v4());
+                let len = bytes.len() as u64;
+                lake.put(&path, bytes).await?;
+                let lowest = entries.iter().filter_map(|e| e["sequence_number"].as_i64()).min().unwrap_or(seq);
+                let rows: i64 = entries.iter().filter_map(|e| e["data_file"]["record_count"].as_i64()).sum();
+                outputs.push(json!({"manifest_path": lake.full(&path), "manifest_length": len, "partition_spec_id": spec, "content": content, "sequence_number": seq,
+                                    "min_sequence_number": lowest, "added_snapshot_id": new_id, "added_files_count": 0, "existing_files_count": entries.len(), "deleted_files_count": 0,
+                                    "added_rows_count": 0, "existing_rows_count": rows, "deleted_rows_count": 0, "partitions": null, "key_metadata": null}));
+                objects.push(path);
+                created += 1;
+            }
+        }
+    }
+    if replaced.is_empty() {
+        return Ok(None);
+    }
+    // (the list's records not merged, as they were and in their order, then the outputs)
+    let kept_records = records.iter().enumerate().filter(|(i, _)| !replaced.contains(i)).count();
+    let mut list: Vec<Value> = records.iter().enumerate().filter(|(i, _)| !replaced.contains(i)).map(|(_, r)| r.clone()).collect();
+    list.extend(outputs);
+    let list_schema: Value = serde_json::from_str(&crate::iceberg::list_schema())?;
+    let list_meta = [("snapshot-id", new_id.to_string()), ("parent-snapshot-id", id.to_string()), ("sequence-number", seq.to_string()), ("format-version", "2".into())];
+    let list_body = crate::avro::write(&list_schema, &list_meta, &list)?;
+    let new_list = format!("{folder}metadata/snap-{new_id}-1-{}.avro", uuid::Uuid::new_v4());
+    lake.put(&new_list, list_body).await?;
+    objects.push(new_list.clone());
+    // (after the last snapshot's time, never before it: the log is read in order)
+    let last_logged = current["snapshot-log"].as_array().and_then(|l| l.last()).and_then(|e| e["timestamp-ms"].as_i64()).unwrap_or(i64::MIN);
+    let ts = (crate::log::now_ms() as i64).max(last_logged.saturating_add(1));
+    // (the totals carried, as `written` reads them: TRUNCATE's and the next INSERT's)
+    let mut summary = json!({"operation": "replace", "manifests-created": created.to_string(), "manifests-replaced": replaced.len().to_string(),
+                             "manifests-kept": kept_records.to_string(), "entries-processed": processed.to_string(), "pondra.upkeep": "merged manifests"});
+    for (k, v) in s["summary"].as_object().into_iter().flatten().filter(|(k, _)| k.starts_with("total-")) {
+        summary[k.as_str()] = v.clone();
+    }
+    let snapshot = json!({"snapshot-id": new_id, "parent-snapshot-id": id, "sequence-number": seq, "timestamp-ms": ts, "manifest-list": lake.full(&new_list),
+                          "schema-id": s["schema-id"], "summary": summary});
+    Ok(Some(Merged { snapshot, objects }))
+}
+
+/// A member's entries as the merged manifest keeps them: DELETED ones dropped, an ADDED one's snapshot and sequence numbers taken
+/// from its list record (`iceberg_own::entry_of`'s rule), an EXISTING one's as they are. None when an entry is left with a null the
+/// merged manifest would read as its own manifest's, or is of another status: the manifest is left as it is.
+fn carried(entries: &[Value], rec: &Value) -> Option<Vec<Value>> {
+    let mut out = vec![];
+    for e in entries {
+        let (snap, seq, file_seq) = match e["status"].as_i64()? {
+            2 => continue,
+            1 => {
+                let or_rec = |k: &str, from: &str| if e[k].is_null() { rec[from].clone() } else { e[k].clone() };
+                (or_rec("snapshot_id", "added_snapshot_id"), or_rec("sequence_number", "sequence_number"), or_rec("file_sequence_number", "sequence_number"))
+            }
+            0 => (e["snapshot_id"].clone(), e["sequence_number"].clone(), e["file_sequence_number"].clone()),
+            _ => return None,
+        };
+        if [&snap, &seq, &file_seq].iter().any(|v| v.is_null()) {
+            return None;
+        }
+        out.push(json!({"status": 0, "snapshot_id": snap, "sequence_number": seq, "file_sequence_number": file_seq, "data_file": e["data_file"]}));
+    }
+    Some(out)
 }
 
 /// The snapshot this job's commit made, if it is committed.
