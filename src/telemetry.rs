@@ -588,9 +588,11 @@ impl datafusion::common::config::ConfigExtension for Carried {
 
 /// The statement running here's open span, if it has one, into the state's options, so the plan's tasks have it (`call`).
 /// Only then is the config touched: `options_mut` copies the options, and a statement with no span must pay nothing. The
-/// span stays on the node that planned the statement: a plan another node runs (a spread query's step) is sent as bytes and
-/// its options are that node's own, so a model call a remote task makes has no span (`Carried` lists no entries). Nothing
-/// keys on the options (no plan or answer cache reads them), so a carried span changes no plan and no remembered answer.
+/// span stays in the plan this state runs: a spread query runs its steps, the leader's own too, on the session's task context
+/// (`spmd`), and another node's on its own options (`Carried` lists no entries, so none is sent), so a spread query's model
+/// calls have no span. A plan kept past its statement (a portal's rows fetched later) makes its model calls under that
+/// statement's span, ended by then: a child after its parent, as OTLP allows. Nothing keys on the options (no plan or answer
+/// cache reads them), so a carried span changes no plan and no remembered answer. (L1's review of #1727.)
 pub(crate) fn carry(state: &mut datafusion::execution::SessionState) {
     let Some(open) = crate::context::span().and_then(|s| s.downcast::<Open>().ok()) else { return };
     state.config_mut().options_mut().extensions.insert(Carried(open));

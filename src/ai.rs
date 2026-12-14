@@ -53,7 +53,7 @@ pub static AI: crate::registry::BuiltIn = crate::registry::BuiltIn {
 const MODEL_CALL_SPAN: SpanKind = SpanKind {
     span: "`chat` or `embeddings`, then the model's name (`chat llama3.2`)",
     kind: "client",
-    made_for: "each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span. Made on the node that planned the statement: a step of a spread query that another node runs makes none",
+    made_for: "each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span. A query spread across nodes makes none: its steps run on the session's own options, not the statement's",
     attributes: "`gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, `unreached` when the request never reached the endpoint, else `_OTHER`)",
 };
 
