@@ -459,6 +459,7 @@ pub enum Ddl {
     Branch(crate::branch::Make),            // the new lake's leader: make it its base as that is now (ADR-047)
     Pin { lake: String, ms: Option<u64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] lease: bool, #[serde(default, skip_serializing_if = "Option::is_none")] release: Option<String> }, // a base's leader: keep the files a branch reads (lease: renewed by a branch on another server, let go when it isn't: `branch::lapse`; release: the asking server's, stamped where its call comes in, `branch::said_release`)
     Unpin { lake: String },
+    Uses { path: String, uses: Vec<crate::file_uses::Used>, at: u64 }, // what a workspace file says it uses, after a save of it (`file_uses.rs`; none: its entry deleted)
     Refresh { database: Option<String>, tables: Vec<String> }, // ALTER DATABASE b REFRESH t, …: b's leader (ADR-047)
     SetLocation { database: String, to: String }, // ALTER DATABASE m SET LOCATION 'dir': a lake in memory moved there (memory.rs)
     BackupDatabase { database: Option<String>, to: String, #[serde(default, skip_serializing_if = "Option::is_none")] retention_days: Option<u64> }, // BACKUP DATABASE [b] TO 'url': run on the node the statement reaches, as its owner (ADR-070, `backup.rs`)
@@ -894,6 +895,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::Branch(m) => crate::branch::make(lake, m, &by.scope).await,
         Ddl::Pin { lake: branch, ms, lease, release } => crate::branch::pin(lake, &branch, ms, lease, release, Some(by)).await,
         Ddl::Unpin { lake: branch } => crate::branch::unpin(lake, &branch).await,
+        Ddl::Uses { path, uses, at } => crate::file_uses::carry_out(lake, &path, uses, at).await,
         Ddl::Refresh { .. } => bail!("ALTER DATABASE … REFRESH is done by its database's leader (write::handle)"),
         Ddl::SetLocation { .. } => bail!("ALTER DATABASE … SET LOCATION is done by its database's leader (memory::set_location)"),
         Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. } => bail!("BACKUP and RESTORE DATABASE are run on the node the statement reaches (backup::statement), not recorded as DDL"),
@@ -1750,9 +1752,9 @@ fn kept_by(name: &str, view: &str, doing: &str) -> String {
 }
 
 /// The materialized views and tasks that read a table (`refusing_readers`, but not a stored view, which reads a table by name,
-/// nor a link, which follows a rename and which a swap or a replace keeps by name).
+/// nor a link, which follows a rename and which a swap or a replace keeps by name, nor a workspace file, whose text names it).
 pub(crate) async fn followed_by(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    Ok(refusing_readers(lake, name).await?.into_iter().filter(|r| !r.starts_with("view ") && link_of(r).is_none()).collect())
+    Ok(refusing_readers(lake, name).await?.into_iter().filter(|r| !r.starts_with("view ") && link_of(r).is_none() && !file_label(r)).collect())
 }
 
 /// Refused while a table has followers (`followed_by`). `why` says what the followers keep, as the refusal words it.
@@ -1792,7 +1794,7 @@ const CALLS: &str = "dep/%fn/";
 const AFTER: &str = "dep/%task/";
 
 /// The entries `depends_hook` reads: the kinds that read a table (`read_by`), and a table, which reads its links' parents.
-const READ_KINDS: [&str; 8] = ["q/", "v/", "k/", "j/", "r/", "ix/", "sh/", "t/"];
+const READ_KINDS: [&str; 9] = ["q/", "v/", "k/", "j/", "r/", "ix/", "sh/", "t/", crate::file_uses::USES];
 
 /// Who reads what, kept with the entries by the catalog (`CatalogHook`): `readers` is one scan of a name's records.
 pub fn depends_hook() -> crate::store::CatalogHook {
@@ -1847,6 +1849,11 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
             if parent != child {
                 r.table(parent, "references");
             }
+        }
+    } else if entry.starts_with(crate::file_uses::USES) {
+        let d: crate::file_uses::Declared = serde_json::from_slice(value).ok()?;
+        for u in &d.uses {
+            r.table(&u.name, "declares"); // (a measure's view: the file reads the view)
         }
     } else if entry.starts_with("k/") {
         let t: crate::tasks::Task = serde_json::from_slice(value).ok()?;
@@ -2810,7 +2817,7 @@ pub(crate) async fn readers(lake: &Lake, name: &str) -> Result<Vec<String>> {
 /// The entries a DROP refuses for: views, stored views and streaming tasks (`v/`, `q/`, `k/`), and the tables whose links name
 /// it (`t/`: a child's, named by `labelled`). Not refused: scheduled tasks (`j/`), functions (`r/`), indexes and shares that
 /// read a table; they go with it, as they did (a function is refused only by a view that calls it: `callers`).
-const REFUSING: [&str; 4] = ["v/", "q/", "k/", "t/"];
+const REFUSING: [&str; 5] = ["v/", "q/", "k/", "t/", crate::file_uses::USES];
 
 /// The entries `refusing_readers` names, by key.
 async fn refusing_keys(lake: &Lake, name: &str) -> Result<std::collections::BTreeSet<String>> {
@@ -2833,7 +2840,8 @@ pub(crate) async fn column_readers(lake: &Lake, name: &str, columns: &[&str]) ->
 /// The keys `column_readers` names (`REFUSING` entries), so that a RENAME can carry some of them (`carried_views`).
 pub(crate) async fn column_reader_keys(lake: &Lake, name: &str, columns: &[&str]) -> Result<std::collections::BTreeSet<String>> {
     let mut kept = std::collections::BTreeSet::new();
-    for key in refusing_keys(lake, name).await? {
+    for key in refusing_keys(lake, name).await?.into_iter().filter(|k| !k.starts_with(crate::file_uses::USES)) {
+        // (a file says it uses a table or a measure, not a column: an ALTER of a column waits for none)
         let reads = match key.strip_prefix("t/") {
             Some(child) => !links_of(lake, child, &[name.to_string()], columns).await?.is_empty(),
             None => match key.starts_with("q/") {
@@ -2955,20 +2963,29 @@ pub(crate) fn view_label(r: &str) -> Option<(&'static str, &str)> {
 }
 
 /// The 2BP01 refusal (dependent_objects_still_exist) for a drop that `readers` (`how`: read, followed, called) stand in the way
-/// of: the links among them are said as `referenced by`. `cascade` names the statement that drops them too; it is offered only
-/// when every reader is a view, a materialized view or a link.
+/// of: the links among them are said as `referenced by`, the workspace files that say they use it (`file_uses.rs`) as `named
+/// in the uses of`. `cascade` names the statement that drops them too; it is offered only when every reader is a view, a
+/// materialized view or a link. A file is never dropped for it: its uses are its text, changed by saving it again.
 pub(crate) fn still_used(name: &str, how: &str, readers: &[String], cascade: Option<String>) -> anyhow::Error {
     let (links, rest): (Vec<String>, Vec<String>) = readers.iter().cloned().partition(|r| link_of(r).is_some());
-    let said = match (rest.is_empty(), links.is_empty()) {
-        (_, true) => format!("{how} by {}", rest.join(", ")),
-        (true, false) => format!("referenced by {}", links.join(", ")),
-        (false, false) => format!("{how} by {} and referenced by {}", rest.join(", "), links.join(", ")),
+    let (files, rest): (Vec<String>, Vec<String>) = rest.into_iter().partition(|r| file_label(r));
+    let mut said = vec![];
+    if !rest.is_empty() || (links.is_empty() && files.is_empty()) {
+        said.push(format!("{how} by {}", rest.join(", ")));
+    }
+    if !links.is_empty() {
+        said.push(format!("referenced by {}", links.join(", ")));
+    }
+    if !files.is_empty() {
+        said.push(format!("named in the uses of {}", files.join(", ")));
+    }
+    let hint = match (cascade, files.is_empty()) {
+        (Some(c), true) if readers.iter().all(|r| view_label(r).is_some() || link_of(r).is_some()) => format!("{c} drops them too, or drop them first"),
+        (_, true) => "drop them first".to_string(),
+        (_, false) if rest.is_empty() && links.is_empty() => format!("take {name} out of the files' uses (their front matter) first"),
+        (_, false) => format!("drop them, and take {name} out of the files' uses (their front matter), first"),
     };
-    let hint = match cascade {
-        Some(c) if readers.iter().all(|r| view_label(r).is_some() || link_of(r).is_some()) => format!("{c} drops them too, or drop them first"),
-        _ => "drop them first".to_string(),
-    };
-    crate::codes::coded("2BP01", format!("{name} is {said}: {hint}"))
+    crate::codes::coded("2BP01", format!("{name} is {}: {hint}", said.join(" and ")))
 }
 
 /// Refused (`still_used`) while a view, materialized view or streaming task reads `name` (`refusing_readers`).
@@ -3061,8 +3078,14 @@ async fn links_of(lake: &Lake, child: &str, parents: &[String], columns: &[&str]
     Ok(meta.links().filter_map(|c| c.references.as_ref().filter(|(p, keys)| parents.contains(p) && (columns.is_empty() || keys.iter().any(|k| columns.contains(&k.as_str())))).map(|_| link_label(&c.name, child))).collect())
 }
 
+/// Is a reader's label (`labels`) a workspace file's (`file_uses.rs`): it names the object in its text, so no statement drops,
+/// carries or makes it again.
+pub(crate) fn file_label(r: &str) -> bool {
+    r.starts_with("file ")
+}
+
 /// What each kind of entry that reads is called (`labels`, `pondra.depends`' `reader_kind`), by its prefix.
-const READER_LABELS: [(&str, &str); 8] = [("v/", "materialized view"), ("q/", "view"), ("k/", "task"), ("j/", "task"), ("r/", "function"), ("ix/", "index"), ("sh/", "share"), ("t/", "table")];
+const READER_LABELS: [(&str, &str); 9] = [("v/", "materialized view"), ("q/", "view"), ("k/", "task"), ("j/", "task"), ("r/", "function"), ("ix/", "index"), ("sh/", "share"), ("t/", "table"), (crate::file_uses::USES, "file")];
 
 /// What a `dep/` record's name names: a relation (a table, view or materialized view, or a function a FROM calls), a user
 /// function a SQL text calls (`dep/%fn/`), or a task an entry runs after (`dep/%task/`).
@@ -3601,12 +3624,19 @@ async fn carried_readers_body(lake: &Lake, renames: &[(&str, &str)], said: &[(&s
     }
     // (pass 1: the streaming tasks and the materialized views, which are carried or refused here; the plain views are for pass 2)
     let (mut stays, mut fills, mut reading) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-    let (mut refused, mut carried) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let (mut refused, mut carried, mut files) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
     let (mut puts, mut plain, mut producers) = (vec![], vec![], vec![]);
     let mut late = false; // (a view carried with changes still to run: the format it needs, below)
     for (key, of) in reads {
         // (an entry is never its own reader: a view's own key moves with it, as `rename_view` moves it)
         if renames.iter().any(|(from, _)| key == crate::views::view_key(from) || key == crate::views::view_key(&crate::once::open(from))) {
+            continue;
+        }
+        // (a workspace file that says it uses a name its readers move from: its text can't move with them, `file_uses.rs`)
+        if key.starts_with(crate::file_uses::USES) {
+            if of.iter().any(|(from, _)| follows(None, from)) {
+                files.insert(key);
+            }
             continue;
         }
         if !(key.starts_with("k/") || key.starts_with("v/")) {
@@ -3712,6 +3742,9 @@ async fn carried_readers_body(lake: &Lake, renames: &[(&str, &str)], said: &[(&s
     }
     if !reading.is_empty() {
         return Err(crate::codes::coded("55006", format!("{renamed_names} is followed by {}, still reading its newest rows: rename it again in a moment", shown(&reading))));
+    }
+    if !files.is_empty() {
+        return Err(crate::codes::coded("2BP01", format!("{renamed_names} is named in the uses of {}, whose text a rename doesn't change: save them with the new name in their uses (their front matter) first", shown(&files))));
     }
     let mv_labels = named_as(&carried);
     let mut stars: std::collections::BTreeMap<&str, Vec<(String, String)>> = Default::default();

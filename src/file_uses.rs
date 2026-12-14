@@ -1,0 +1,273 @@
+//! What a workspace file says it uses (step 12, A3): a skill, a prompt or a notebook names the tables, views and measures it
+//! depends on, so `pondra.lineage` shows it downstream of them, and a DROP or a rename of one names the file as a view's
+//! would. No new object: the file is the workspace's own (ADR-033), and the names are in its text.
+//!
+//! - A Markdown file says it in its front matter, a YAML block between `---` lines at its very top: `uses: [sales.revenue,
+//!   sales.orders]`, or `uses: sales.revenue, sales.orders`. An Agent Skill's `SKILL.md` takes only the spec's keys there, so
+//!   it says it in the spec's `metadata` map instead, whose values are text: `metadata: {uses: "sales.revenue, sales.orders"}`.
+//! - A notebook says it in its own metadata: `{"metadata": {"pondra": {"uses": ["sales.revenue"]}}}`.
+//!
+//! Each name is a table or a view (`orders`, `sales.orders`), or a view's measure (`sales.revenue`: the measure `revenue` of
+//! view `sales`). The longest start of a name that is a table or view of the lake is the object, and one more part is a
+//! measure of it; a part is folded to lower case unless it is quoted (`"Sales"`), as SQL reads a name.
+//!
+//! What a file says is kept as the catalog's entry `wu/{path}` (`Declared`), written by the leader under the lake's lock
+//! (`Ddl::Uses`) after the file itself, by every save of it (`files::keep`) and deleted with it (`files::remove`). The
+//! depends hook reads the entry as it reads a view's (`ddl::read_by`), so `pondra.depends`, `pondra.lineage` and the readers a
+//! DROP or a rename refuses for name the file with no walk of their own. A file written straight into the bucket says
+//! nothing until it is saved through Pondra, as its versions aren't kept either.
+use crate::store::Lake;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as J;
+use serde_yaml::Value as Y;
+
+/// The entries' prefix: `wu/files/skills/revenue/SKILL.md`.
+pub(crate) const USES: &str = "wu/";
+
+/// The entries, each a file's path to what it says it uses (`Declared`).
+pub(crate) const RECORDS: crate::records::Of<Declared> = crate::records::Of::new(USES);
+
+/// The prefix, as the registry lists it (`pondra.prefixes`).
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: USES, owner: "file_uses", holds: "what a workspace file says it uses (wu/files/…): its tables, views and measures, and when it was saved" }];
+
+/// What a file says it uses, as its entry keeps it: each name, and when the save was made (`at`, ms), so that a save's entry
+/// never replaces a later one's.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub(crate) struct Declared {
+    pub uses: Vec<Used>,
+    pub at: u64,
+}
+
+/// One name a file uses: the table or view (`name`, as the catalog keeps names: `orders`, `sales.orders`), the measure of it,
+/// and the name as the file wrote it. A name the lake has no object of is kept as written: a table made later under it is
+/// the file's too.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Used {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<String>,
+    pub written: String,
+}
+
+/// The names `path`'s text says it uses, as written, in order, each once: none for a file that says none, or that isn't a
+/// Markdown file (`.md`, `.markdown`) or a notebook (`.ipynb`).
+pub(crate) fn declared(path: &str, text: &str) -> Vec<String> {
+    let lower = path.to_ascii_lowercase();
+    let found = if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        front_matter(text).map_or(vec![], |y| from_yaml(&y))
+    } else if lower.ends_with(".ipynb") {
+        serde_json::from_str::<J>(text).ok().map_or(vec![], |j| j.pointer("/metadata/pondra/uses").map_or(vec![], from_json))
+    } else {
+        vec![]
+    };
+    let mut seen = std::collections::HashSet::new();
+    found.into_iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && seen.insert(n.clone())).collect()
+}
+
+/// A Markdown file's front matter: the YAML between a first line of `---` and the next line of `---` (or `...`).
+fn front_matter(text: &str) -> Option<Y> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text); // (a byte-order mark before it)
+    let mut lines = text.split_inclusive('\n');
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut yaml = String::new();
+    for line in lines {
+        if matches!(line.trim_end(), "---" | "...") {
+            return serde_yaml::from_str(&yaml).ok();
+        }
+        yaml.push_str(line);
+    }
+    None // (never closed: not front matter)
+}
+
+/// `uses` of a front matter's mapping, else its `metadata`'s.
+fn from_yaml(y: &Y) -> Vec<String> {
+    let uses = y.get("uses").or_else(|| y.get("metadata").and_then(|m| m.get("uses")));
+    match uses {
+        Some(Y::String(s)) => s.split(',').map(str::to_string).collect(),
+        Some(Y::Sequence(items)) => items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
+        _ => vec![],
+    }
+}
+
+/// A notebook's `uses`: a list of names, or one text of them separated by commas.
+fn from_json(j: &J) -> Vec<String> {
+    match j {
+        J::String(s) => s.split(',').map(str::to_string).collect(),
+        J::Array(items) => items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
+        _ => vec![],
+    }
+}
+
+/// A name's parts as SQL reads them: split at the dots outside quotes, each folded to lower case unless quoted.
+fn parts(name: &str) -> Option<Vec<String>> {
+    let (mut out, mut part, mut quoted, mut was_quoted) = (vec![], String::new(), false, false);
+    let mut chars = name.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                chars.next();
+                part.push('"');
+            }
+            ('"', _) => {
+                quoted = !quoted;
+                was_quoted = true;
+            }
+            ('.', false) => out.push(std::mem::take(&mut part)),
+            (c, true) => part.push(c),
+            (c, false) => part.extend(c.to_lowercase()),
+        }
+    }
+    out.push(part);
+    (!quoted && out.iter().all(|p| !p.is_empty()) && (was_quoted || out.iter().all(|p| !p.contains(char::is_whitespace)))).then_some(out)
+}
+
+/// What a declared name is in the lake: a table or view (`object`, of `kind`), or a measure of a view.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Use {
+    pub object: String,
+    pub kind: &'static str,
+    pub measure: Option<String>,
+}
+
+/// `name` as the lake has it (`Use`), or None when it names no table, view or measure of this lake.
+pub(crate) async fn resolve(lake: &Lake, name: &str) -> Result<Option<Use>> {
+    let Some(parts) = parts(name) else { return Ok(None) };
+    let joined = |n: usize| crate::ddl::local(lake, &parts[..n].join("."));
+    if let Some(object) = joined(parts.len()) {
+        if let Some(kind) = crate::ddl::relation_kind(lake, &object).await? {
+            return Ok(Some(Use { object, kind, measure: None }));
+        }
+    }
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    let (Some(view), measure) = (joined(parts.len() - 1), &parts[parts.len() - 1]) else { return Ok(None) };
+    let views = crate::host::own_measure_views(lake).await?;
+    let Some(d) = views.get(&view) else { return Ok(None) };
+    if !d.measures.iter().any(|(m, _)| m == measure) || d.private.iter().any(|p| p == measure) {
+        return Ok(None);
+    }
+    let kind = crate::ddl::relation_kind(lake, &view).await?.unwrap_or("view");
+    Ok(Some(Use { object: view, kind, measure: Some(measure.clone()) }))
+}
+
+/// A save of `path` (the file's bytes, just written): its entry made, replaced or deleted (`Ddl::Uses`, on the leader) when what
+/// it says it uses changed. The names that are no table, view or measure of the lake, which the save's answer says.
+pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8]) -> Result<Vec<String>> {
+    let names = std::str::from_utf8(bytes).map_or(vec![], |text| declared(path, text));
+    let had = RECORDS.get(&lake.cat, path).await?;
+    if names.is_empty() && had.is_none() {
+        return Ok(vec![]); // (the most of saves: a file that says nothing, and said nothing)
+    }
+    let (mut uses, mut unknown) = (vec![], vec![]);
+    for written in names {
+        match resolve(lake, &written).await? {
+            Some(u) => uses.push(Used { name: u.object, measure: u.measure, written }),
+            None => {
+                if let Some(name) = parts(&written).and_then(|p| crate::ddl::local(lake, &p.join("."))) {
+                    uses.push(Used { name, measure: None, written: written.clone() });
+                }
+                unknown.push(written);
+            }
+        }
+    }
+    if had.as_ref().map(|h| &h.uses) != Some(&uses) {
+        send(lake, path, uses).await?;
+    }
+    Ok(unknown)
+}
+
+/// `saved`, where its answer goes nowhere (a restore, an undrop, a git pull): a save whose uses can't be kept is said, not
+/// failed, as a version that can't be kept is.
+pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8]) {
+    if let Err(e) = saved(lake, path, bytes).await {
+        eprintln!("{path}: saved, but what it says it uses not kept: {e:#}");
+    }
+}
+
+/// A delete of `path`: its entry gone with it.
+pub(crate) async fn removed(lake: &Lake, path: &str) {
+    let gone = async {
+        if lake.cat.get_raw(&RECORDS.key(path)).await?.is_some() {
+            send(lake, path, vec![]).await?;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = gone.await {
+        eprintln!("{path}: deleted, but what it said it uses still kept: {e:#}"); // (a DROP of one of them is refused naming it, until it is saved again)
+    }
+}
+
+/// `Ddl::Uses` to the lake's leader, timed now: carried out here when this node leads (under the lock its statements take: a
+/// lake in memory, a page's, has no leader to send it to), else sent to it.
+async fn send(lake: &Lake, path: &str, uses: Vec<Used>) -> Result<()> {
+    let at = crate::log::now_ms();
+    if let (Some(crate::log::To::Local(_)), Some(lock)) = (lake.to.get(), crate::constraints::lock_of(lake)) {
+        let _held = lock.lock().await; // (as `write::apply_once` takes it for a `Ddl::Uses` sent here)
+        return carry_out(lake, path, uses, at).await.map(|_| ());
+    }
+    let d = crate::ddl::Ddl::Uses { path: path.to_string(), uses, at };
+    Box::pin(crate::write::send(&lake.url, crate::write::Request::Ddl(d, None), &lake.node)).await.map(|_| ()) // (boxed: `send` leads back to `ddl`)
+}
+
+/// `Ddl::Uses` as the leader carries it out, under the lake's lock: the entry written (none: deleted) unless a later save's is
+/// there already.
+pub(crate) async fn carry_out(lake: &Lake, path: &str, uses: Vec<Used>, at: u64) -> Result<J> {
+    if RECORDS.get(&lake.cat, path).await?.is_some_and(|had| had.at > at) {
+        return Ok(serde_json::json!({"file": path, "kept": false})); // (a later save's said already)
+    }
+    match uses.is_empty() {
+        true => lake.cat.commit(vec![], &[RECORDS.key(path)]).await?,
+        false => lake.cat.commit(vec![RECORDS.put(path, &Declared { uses, at })], &[]).await?,
+    }
+    Ok(serde_json::json!({"file": path, "kept": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_markdown_file_says_what_it_uses_in_its_front_matter() {
+        let skill = "---\nname: revenue-report\ndescription: Explain revenue.\nuses: [sales.revenue, sales.orders]\n---\n# Revenue\n";
+        assert_eq!(declared("files/skills/revenue/SKILL.md", skill), ["sales.revenue", "sales.orders"]);
+        let listed = "---\nuses: sales.revenue,  orders , sales.revenue\n---\n";
+        assert_eq!(declared("files/prompts/weekly.md", listed), ["sales.revenue", "orders"]);
+        let spec = "---\nname: revenue-report\ndescription: Explain revenue.\nmetadata:\n  uses: \"sales.revenue, orders\"\n---\n";
+        assert_eq!(declared("files/skills/revenue/SKILL.md", spec), ["sales.revenue", "orders"]);
+        let bom = "\u{feff}---\r\nuses: [orders]\r\n...\r\ntext";
+        assert_eq!(declared("files/p.markdown", bom), ["orders"]);
+        // (none: no front matter, one never closed, one past the first line, YAML that won't parse, another kind of file)
+        for (path, text) in [
+            ("files/a.md", "# Revenue\nuses: [orders]\n"),
+            ("files/a.md", "---\nuses: [orders]\n"),
+            ("files/a.md", "\n---\nuses: [orders]\n---\n"),
+            ("files/a.md", "---\nuses: [orders\n---\n"),
+            ("files/a.sql", "---\nuses: [orders]\n---\n"),
+        ] {
+            assert!(declared(path, text).is_empty(), "{path}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_notebook_says_what_it_uses_in_its_metadata() {
+        let nb = r#"{"cells": [], "metadata": {"pondra": {"uses": ["sales.revenue", "orders"]}, "kernelspec": {}}, "nbformat": 4}"#;
+        assert_eq!(declared("files/notebooks/weekly.ipynb", nb), ["sales.revenue", "orders"]);
+        assert_eq!(declared("files/n.IPYNB", r#"{"metadata": {"pondra": {"uses": "orders, sales.revenue"}}}"#), ["orders", "sales.revenue"]);
+        assert!(declared("files/n.ipynb", r#"{"metadata": {"uses": ["orders"]}}"#).is_empty()); // (Pondra's key is under its own name)
+        assert!(declared("files/n.ipynb", "not json").is_empty());
+    }
+
+    #[test]
+    fn a_names_parts_are_read_as_sql_reads_them() {
+        assert_eq!(parts("Sales.Revenue"), Some(vec!["sales".to_string(), "revenue".to_string()]));
+        assert_eq!(parts(r#""Sales"."Net ""x"" rev""#), Some(vec!["Sales".to_string(), r#"Net "x" rev"#.to_string()]));
+        assert_eq!(parts(r#""a.b".c"#), Some(vec!["a.b".to_string(), "c".to_string()]));
+        for bad in ["", "a..b", "a.", r#""a"#, "net revenue"] {
+            assert_eq!(parts(bad), None, "{bad:?}");
+        }
+    }
+}
