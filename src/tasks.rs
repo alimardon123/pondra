@@ -135,8 +135,17 @@ impl Kept {
     pub(crate) fn turn_of(&self, producer: &str) -> Option<(u32, bool)> { self.turns.with(producer, |x| (x.failed.failures, x.own.is_some())) }
 }
 
+/// A shard's turn that failed before it had rows to append (its progress unread, its query's error): its row in the run log
+/// says why, and its backoff is its own (`ended`).
+fn failed(app: &crate::app::App, turn: crate::jobs::Turn<Option<crate::clock::Instant>>, how: crate::runs::Started, task: &str, producer: &str, began: u64, e: anyhow::Error) {
+    let out: Result<crate::runs::Did> = Err(e);
+    crate::runs::ran(app, how, task, producer, began, 0, &out, None);
+    ended(app, turn, &out.map(|_| ()));
+}
+
 /// Run this node's shards of every task over whatever arrived since each shard's last run. Each shard takes its own turn, with
-/// its own backoff: one that fails waits alone (12-09 audit M2).
+/// its own backoff: one that fails waits alone (12-09 audit M2), its progress unreadable too (12-12 audit L3), so the job's
+/// own backoff holds no other task.
 pub async fn run_all(app: &crate::app::App) -> Result<()> {
     let (lake, members, log) = (&*app.lake, &*app.members, app.log()?);
     let hwm = lake.visible(); // not the watch: what this node's reads actually include
@@ -144,28 +153,32 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
     let now = crate::clock::now();
     let all = STREAMS.all(&lake.cat).await?;
     kept.turns.retain(|p| all.iter().any(|(name, task)| producers(name, task).iter().any(|q| q == p))); // (a dropped task's go)
-    let (mut runs, mut unread) = (vec![], None);
+    let mut runs = vec![];
+    let started = || crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
+    let take_turn = |producer: &str| kept.turns.take(producer, producer, std::mem::take, |x| x.own.is_none_or(|t| t <= now)); // (None: running, or backing off)
     for (name, task) in &all {
         let shards = crate::place::Shards::here(members, &format!("task:{name}"), task.shards as usize);
         for (s, producer) in producers(name, task).into_iter().enumerate() {
             if !shards.runs(s as u32) {
                 continue; // (another node's shard: its progress is that node's to read)
             }
-            // (a shard whose progress can't be read waits for the next wake; the others' runs still go, and its error is the
-            // job's once they end: run_all's backoff and its line in the log)
+            // (a shard whose progress can't be read fails its own turn, its row in the run log saying why, and backs off alone;
+            // the others' runs still go)
             let done: u64 = match lake.cat.get(&producer_key(&producer)).await {
                 Ok(done) => done.unwrap_or(0),
                 Err(e) => {
-                    unread.get_or_insert(e.context(format!("streaming task {producer}'s progress")));
+                    if let Some(turn) = take_turn(&producer) {
+                        let e = e.context(format!("streaming task {producer}'s progress"));
+                        failed(app, turn, started(), name, &producer, crate::log::now_ms(), e);
+                    }
                     continue;
                 }
             };
             if hwm <= done {
                 continue;
             }
-            let Some(turn) = kept.turns.take(&producer, &producer, std::mem::take, |x| x.own.is_none_or(|t| t <= now)) else { continue }; // (running, or backing off)
-            let began = crate::log::now_ms();
-            let how = crate::runs::Started { by: Some(format!("commit {hwm}")), ..crate::runs::Started::of("stream_task") };
+            let Some(turn) = take_turn(&producer) else { continue };
+            let (began, how) = (crate::log::now_ms(), started());
             // (a panic in one shard's run is that shard's failure, its row in the run log saying so, as an error's is: the
             // other shards' runs still go, and the kind backs off no task for it: 12-11 audit L1, as `jobs::run_of`). Boxed:
             // every commit wakes `run_all`, and only a task with commits it has not read gets here.
@@ -187,9 +200,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 Ok(Some(read)) => read,
                 Ok(None) => continue, // (its turn ends as it drops, with nothing noted)
                 Err(e) => {
-                    let out: Result<crate::runs::Did> = Err(e);
-                    crate::runs::ran(app, how, name, &producer, began, 0, &out, None); // (its row in the run log says why)
-                    ended(app, turn, &out.map(|_| ()));
+                    failed(app, turn, how, name, &producer, began, e);
                     continue;
                 }
             };
@@ -214,7 +225,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
         }
     }
     futures::future::join_all(runs).await; // (each shard's error is its own: noted by `ended`)
-    unread.map_or(Ok(()), Err)
+    Ok(())
 }
 
 /// `run`'s outcome, a panic in it an error of its own (`spawns::caught`), so one shard's panic fails that shard alone.

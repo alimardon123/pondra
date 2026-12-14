@@ -18,7 +18,9 @@
 //! only when its object's version moved (a view's: the tables it reads; a FOREIGN KEY's: its parent's too), so this
 //! upkeep follows the commits as well. It spends at most `KEY_BUDGET` a sweep; a fact it doesn't reach waits for the
 //! next, and one whose count runs past `KEY_CAP` is kept as not counted at its version, never guessed. Each count is a
-//! row of its own, `fact` naming it, which `pondra.health` reads.
+//! row of its own, `fact` naming it, which `pondra.health` reads. A count reads its whole object, so it is background work
+//! (`pace::slice`, kind `keys`): beside the node's statements it takes their share of the cores, and once a count owes a
+//! rest the facts left wait for a later sweep (one is counted each sweep, so none waits for ever).
 use crate::constraints::{Constraint, Kind};
 use crate::store::{json, table_key, Lake, TableMeta};
 use anyhow::Result;
@@ -218,8 +220,12 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
         if out.len() >= most || deadline.duration_since(crate::clock::Instant::now()) < KEY_CAP { // (saturating: zero once past it, here and in the page's clock)
             break; // (the rest wait for the next sweep, from the one reached last)
         }
+        if !out.is_empty() && !lake.node.pacer.due() {
+            break; // (a count owes a rest: the rest wait for a later sweep, as a tiering round leaves its merges)
+        }
         let key = (object.clone(), c.name.clone());
-        let (rows, note) = match tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, &c, lake.visible()))).await {
+        let count = tokio::time::timeout(KEY_CAP, Box::pin(crate::constraints::violations(lake, &object, &c, lake.visible())));
+        let (rows, note) = match crate::pace::slice(&lake.node, "keys", count).await { // (timed out too: it ran, and owes its rest)
             Ok(Ok(Some(n))) => (Some(n), None),
             Ok(Ok(None)) => continue, // (a fact with no columns: nothing said)
             Ok(Err(e)) => {

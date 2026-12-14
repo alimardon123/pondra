@@ -125,18 +125,13 @@ pub async fn whole(answer: Option<crate::answer::Answer>) -> Result<crate::answe
 }
 
 /// A write a door answers with how many rows it wrote (Flight SQL's update, and a write sent as its query: DB-API's
-/// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the count it said; for a write with RETURNING, which says
-/// none, the rows it wrote (`Status::rows`: `MAX_ROWS` may have sent fewer, 12-13 audit M6, as Postgres's tag counts
-/// them, `pg::counted`), else the rows it returned. A CALL says none either, and its rows are its own: 0.
+/// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the rows it wrote (`Status::written`). A write with
+/// RETURNING, bare or a writing WITH's, counts the rows it wrote, though `MAX_ROWS` may have sent fewer (12-13 audit M6,
+/// 12-14 M9), as Postgres's tag counts them (`pg::counted`). A query and a CALL say none, their rows their own: 0.
 #[cfg(feature = "doors")]
 pub async fn run_count(app: &App, req: Request, how: How<'_>, who: Who) -> Result<i64> {
-    let returning = crate::returning::of(&req.sql).is_some();
     let done = whole(run(app, req, how, who, Takes::Rows).await?).await?;
-    Ok(match done.status.said {
-        Some(v) => v["rows"].as_i64().unwrap_or(0),
-        None if returning => done.status.rows.map_or_else(|| done.rows.iter().map(|b| b.num_rows() as i64).sum(), |n| n as i64),
-        None => 0,
-    })
+    Ok(done.status.written().map_or(0, |n| n as i64))
 }
 
 /// What a request ran as: one plain statement, its answer as its door takes it (`run`); or a script, its last answer whole.
@@ -152,7 +147,13 @@ enum Ran {
 /// each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
 /// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), a script's statement's
 /// (`codes::placed`), and one statement's as a plain statement's (`spanned`), E1.
-async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn ran<'a>(app: &'a App, req: Request, how: How<'a>, who: Who, takes: Takes<'a>, as_sent: bool) -> futures::future::BoxFuture<'a, Result<Ran>> {
+    Box::pin(ran_body(app, req, how, who, takes, as_sent))
+}
+
+/// `ran`'s body, as its box polls it.
+async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;

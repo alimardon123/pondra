@@ -1233,7 +1233,7 @@ fn done(status: &crate::answer::Status, sql: &str) -> Response {
         return Response::EmptyQuery; // (only comments: Postgres's EmptyQueryResponse, D6)
     }
     let kind = status.kind.clone().unwrap_or_else(|| Kind::new(crate::text::first_words(sql, 1).concat()));
-    let rows = status.rows.or_else(|| status.said.as_ref().and_then(|s| s["rows"].as_u64())).unwrap_or(0);
+    let rows = status.written().unwrap_or(0);
     let tag = tag(&kind, Some(rows));
     match status.txn {
         Some(crate::answer::Txn::Started) => Response::TransactionStart(tag),
