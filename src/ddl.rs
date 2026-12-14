@@ -2281,6 +2281,9 @@ async fn given_refused(lake: &Lake, name: &str, meta: &TableMeta, format: &str) 
             false => what.to_string(),
         }));
     }
+    if let Some(what) = crate::write::column_not_taken(meta) {
+        return Err(refused(&what)); // (CREATE's words, 12-14 audit M2)
+    }
     if crate::branch::is_clone(lake).await? {
         return Err(refused("a branch's tables are its base's: ALTER it in the base")); // (R1: the give-out's own words; CREATE keeps its own)
     }

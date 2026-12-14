@@ -503,10 +503,8 @@ async fn kept_first(lake: &Lake, name: &str, meta: &mut TableMeta, format: &str)
     let Some(first) = crate::table_formats::named(format).and_then(|f| f.first) else {
         return Err(crate::codes::coded("0A000", format!("CREATE TABLE {name} … USING {format}: this build makes no table {format} keeps")));
     };
-    // (a column Pondra keeps as bytes of its own, INET or FILE (`column_types::stored`), has no Iceberg type its rows are written
-    // as yet: refused by name, not cast wrongly at its first INSERT, 12-13)
-    if let Some(held) = meta.live().find_map(|(s, _, _)| meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some())) {
-        return Err(TableMeta::kept_elsewhere(name, format, &format!("a column of type {} isn't taken on it yet", held.to_uppercase())));
+    if let Some(what) = column_not_taken(meta) {
+        return Err(TableMeta::kept_elsewhere(name, format, &what));
     }
     meta.publish.clear();
     let (path, bytes) = first(lake, name, meta)?;
@@ -1473,6 +1471,15 @@ impl<'a> Takes<'a> {
             },
         }
     }
+}
+
+/// What a table another format keeps doesn't take yet of `meta`'s columns (I9c), in `not_taken`'s words: a column Pondra keeps as
+/// bytes of its own, INET or FILE (`column_types::stored`), which has no Iceberg type its rows are written as yet, refused by name
+/// rather than cast wrongly at its first INSERT (12-13), by CREATE … USING (`kept_first`) and ALTER … SET USING (`ddl::given_refused`,
+/// 12-14 audit M2) alike.
+pub(crate) fn column_not_taken(meta: &TableMeta) -> Option<String> {
+    let held = meta.live().find_map(|(s, _, _)| meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()))?;
+    Some(format!("a column of type {} isn't taken on it yet", held.to_uppercase()))
 }
 
 /// The first of what a table another format keeps doesn't take yet (I9c), in one ordered list, as `kept_elsewhere`'s and
@@ -2680,7 +2687,7 @@ pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::
             return Ok(j!({"moved": now}));
         }
         crate::table_formats::own_folder(&p.table, &meta, &p.to)?;
-        commits.push(crate::adopt::FileCommit { table: p.table, job: p.job, pointer: Some((p.from, p.to)), columns: p.columns, ..Default::default() });
+        commits.push(crate::adopt::FileCommit { table: p.table, job: p.job, pointer: Some((p.from, p.to)), columns: p.columns, rows: p.rows, ..Default::default() });
     }
     // (a batch is one commit: all of its moves in, or none; some in and others not is another commit's)
     match done {
@@ -3908,7 +3915,7 @@ impl Request {
                 let (job, d): (String, crate::ddl::Ddl) = serde_json::from_slice(&body)?;
                 Request::Ddl(d, Some(job))
             }
-            "txn" | "txn-kept" => Request::Txn(serde_json::from_slice(&body)?),
+            "txn" | "txn-kept" => Request::Txn(crate::txn::Commit::sent(&body)?),
             "change" => {
                 let (sql, job, sent): (String, String, crate::change::Sent) = serde_json::from_slice(&body)?;
                 Request::Change(sql, job, sent)
