@@ -3280,10 +3280,11 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
         // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
         // rolls back, notes nothing. A CREATE TABLE … AS's once its table is there: Q3)
         let fed = crate::column_lineage::write_of(&stmt).or_else(|| crate::column_lineage::made_by(&stmt));
-        let run = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by));
+        // (each arm's future made in place: one held in a local beside its await would keep a second ~270 KB slot in every
+        // write's future. An ALTER's boxed, under the lock it holds, whose own statements take it not again)
         let out = match &defining {
-            Some(held) => held.covering(run).await?, // (its own statements under the lock it holds take it not again)
-            None => run.await?,
+            Some(held) => held.covering(Box::pin(crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)))).await?,
+            None => crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?,
         };
         if let Some(w) = fed.and_then(|w| crate::txn::fed_at_commit(w, &by.scope)) {
             Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
