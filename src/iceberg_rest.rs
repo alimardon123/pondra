@@ -976,10 +976,14 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         // (a comment changes no table's version: only another statement does, which `published` waits for)
         let changed = !sql.is_empty();
         sql.extend(comments);
-        for s in &sql {
-            held.renewed();
-            as_caller(&app, &who, s, Doing::Commit).await?;
-        }
+        // (its statements under the lock it holds: they take it not again, `Definition::covering`)
+        held.covering(async {
+            for s in &sql {
+                held.renewed();
+                as_caller(&app, &who, s, Doing::Commit).await?;
+            }
+            Ok::<_, Refusal>(())
+        }).await?;
         return published(&lake, &name, &current, changed).await;
     }
     match prepare(&lake, &name, &current, &asked).await.map_err(door)? {
@@ -993,7 +997,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
 async fn defining(app: &crate::statement::App, lake: &Lake, name: &str) -> Result<crate::iceberg::Defining, Refusal> {
     let wait = std::time::Duration::from_secs(10);
     crate::iceberg::defining(app, lake, name, wait).await.map_err(|e| match crate::codes::of(&e) {
-        "55P03" => conflict(format!("{name}: another engine's change of it held it for {}s: send this one again", wait.as_secs())),
+        "55P03" => conflict(format!("{name}: another change of its definition held it for {}s (another engine's commit through this door, or an ALTER of it): send this one again", wait.as_secs())),
         code => exception(code, crate::codes::said(&e), Doing::Commit),
     })
 }

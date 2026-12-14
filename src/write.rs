@@ -3269,15 +3269,66 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
+        // (an ALTER of a table the Iceberg REST door can define: one change of it at a time. Boxed, and asked of ALTERs alone:
+        // every other statement's future stays as it was)
+        let altered = altered(&stmt);
+        let defining = match altered.is_empty() {
+            true => None,
+            false => Some(Box::pin(defining(app, altered)).await?),
+        };
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
         // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
         // rolls back, notes nothing. A CREATE TABLE … AS's once its table is there: Q3)
         let fed = crate::column_lineage::write_of(&stmt).or_else(|| crate::column_lineage::made_by(&stmt));
-        let out = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?;
+        let run = crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by));
+        let out = match &defining {
+            Some(held) => held.covering(run).await?, // (its own statements under the lock it holds take it not again)
+            None => run.await?,
+        };
         if let Some(w) = fed.and_then(|w| crate::txn::fed_at_commit(w, &by.scope)) {
             Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
         }
         Ok(out)
+    })
+}
+
+/// The tables an ALTER changes the definition of (its columns, options, key or name), as written: none for any other statement.
+fn altered(stmt: &Stmt) -> Vec<&str> {
+    match stmt {
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.as_str()],
+        Stmt::Ddl(ds) => ds.iter().flat_map(|d| match d {
+            crate::ddl::Ddl::AlterColumn { table, .. } => vec![table.as_str()],
+            crate::ddl::Ddl::RenameTable { name, .. } => vec![name.as_str()],
+            crate::ddl::Ddl::Swap { name, with } => vec![name.as_str(), with.as_str()],
+            _ => vec![],
+        }).collect(),
+        _ => vec![],
+    }
+}
+
+/// Can an engine change `meta`'s definition through the Iceberg REST door: a table published to Iceberg, or one Iceberg keeps?
+/// Such a change and a statement's change of it hold the table's definition lock (`defining`, `iceberg::defining`).
+pub(crate) fn door_defines(meta: &TableMeta) -> bool { meta.publish.iter().any(|f| f == "iceberg") || meta.kept_by() == Some("iceberg") }
+
+/// The definition locks of `tables` (as written) that the Iceberg REST door can define too (`door_defines`), so a
+/// change of them here and an engine's change through the door run one after the other, each checked against the table as
+/// the other left it (`locks::definition`, 12-13 audit L8). Taken where the change starts, before the lake's lock, as the
+/// door takes them; in a transaction they are its own, till its end. Waited for within the session's `lock_timeout` (10 s
+/// when it has none): past it, 55P03 naming them. A name that resolves to no table takes none: the change says why.
+pub(crate) async fn defining(app: &crate::app::App, tables: Vec<&str>) -> Result<crate::locks::Definition> {
+    let (mut keys, mut named) = (vec![], vec![]);
+    for t in tables {
+        let Ok((other, name)) = crate::ddl::resolve(&app.lake, t).await else { continue };
+        let lake = other.unwrap_or_else(|| app.lake.clone());
+        if lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some_and(|m| door_defines(&m)) {
+            keys.push(crate::locks::definition_key(&lake, &name));
+            named.push(name);
+        }
+    }
+    let wait = crate::locks::lock_wait().unwrap_or(std::time::Duration::from_secs(10));
+    crate::locks::definition(app, keys, wait).await.map_err(|e| match crate::codes::of(&e) {
+        "55P03" => crate::codes::coded("55P03", format!("{}: another change of its definition held it for {wait:?} (an engine's commit through the Iceberg REST door, or another ALTER of it): run this one again", named.join(", "))),
+        _ => e,
     })
 }
 

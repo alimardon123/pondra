@@ -13357,6 +13357,49 @@ mod tests {
         .await
     }
 
+    /// A statement's change of a table's definition holds the lock an engine's change through the Iceberg REST door holds
+    /// (audit 12-13 L8): while it is held, an ALTER of a table the door can define waits, refused 55P03 naming the table once
+    /// its session's lock_timeout passes; an ALTER of a table the door can't define doesn't wait; one under the lock its work
+    /// holds (`Definition::covering`, as the door runs its own statements) takes it not again; in a transaction the lock is
+    /// the transaction's till its COMMIT, and the door's change goes in once it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statements_change_of_a_tables_definition_waits_for_the_doors_and_holds_its_lock_till_its_commit() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
+            let asked = serde_json::json!({"name": "t", "schema": {"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "a", "type": "long", "required": false}]}});
+            let _ = crate::iceberg_rest::create_as(&app, &node, "s", &asked).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            run_sql(&app, &node, "CREATE TABLE s.p (a BIGINT)").await.unwrap();
+            for (name, door) in [("s.t", true), ("s.p", false)] {
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().expect("its entry");
+                assert_eq!(crate::write::door_defines(&meta), door, "{name}: {:?}", meta.publish);
+            }
+            let (key, short) = (crate::locks::definition_key(&app.lake, "s.t"), std::time::Duration::from_millis(300));
+            let held = crate::locks::definition(&app, vec![key.clone()], short).await.unwrap();
+            in_session(&app, "w", "SET lock_timeout = '200ms'").await.unwrap();
+            let e = in_session(&app, "w", "ALTER TABLE s.t ADD COLUMN b BIGINT").await.expect_err("its lock held");
+            assert_eq!(crate::codes::of(&e), "55P03", "{e:#}");
+            assert!(format!("{e:#}").contains("s.t: another change of its definition held it"), "{e:#}");
+            in_session(&app, "w", "ALTER TABLE s.p ADD COLUMN b BIGINT").await.unwrap(); // (the door can't define it: no lock)
+            held.covering(run_sql(&app, &node, "ALTER TABLE s.t ADD COLUMN b BIGINT")).await.unwrap(); // (under the lock it holds)
+            drop(held);
+            // (in a transaction: the transaction's till its COMMIT, as an ALTER it keeps lands only then)
+            in_session(&app, "x", "BEGIN").await.unwrap();
+            in_session(&app, "x", "ALTER TABLE s.t ADD COLUMN c BIGINT").await.unwrap();
+            let e = crate::locks::definition(&app, vec![key.clone()], short).await.err().expect("the transaction's");
+            assert_eq!(crate::codes::of(&e), "55P03", "{e:#}");
+            in_session(&app, "x", "COMMIT").await.unwrap();
+            drop(crate::locks::definition(&app, vec![key], short).await.unwrap()); // (let go at its COMMIT)
+            let owner = serde_json::json!({"requirements": [], "updates": [{"action": "set-properties", "updates": {"owner": "data-team"}}]});
+            let _ = crate::iceberg_rest::update_as(&app, &node, "s", "t", &owner).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            assert_eq!(run_sql(&app, &node, "SELECT count(b) + count(c) FROM s.t").await.unwrap(), "0", "its columns");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: a default_table_format of iceberg makes a plain CREATE TABLE an own table, but no temporary table or view; a table
     /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
