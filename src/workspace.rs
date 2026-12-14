@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 /// `CALL run('etl/orders.sql', …)`, one of Pondra's own procedures (`routines::OwnProcedures`), also started (`START CALL run(…)`).
 pub const RUN: crate::routines::OwnProcedure = crate::routines::OwnProcedure {
-    names: &["run"],
+    names: crate::routines::RUN_NAMES,
     reserved: "run is Pondra's own procedure (CALL run('etl/orders.sql') runs a file of the lake's)",
     call: |app, _, args, who, job, id| Box::pin(run(app, args, who, job, id)),
     start: Some(|app, args, scope| Box::pin(async move { arguments(app, args, scope).await.map(|_| ()) })),

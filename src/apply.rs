@@ -1306,7 +1306,7 @@ pub(crate) fn rows_json(rows: &[datafusion::arrow::array::RecordBatch], n: usize
 
 /// Pondra's own procedures for a project kept in the workspace (`routines::OwnProcedures`; `capture` is one only to refuse it by name).
 pub const PROCEDURES: crate::routines::OwnProcedure = crate::routines::OwnProcedure {
-    names: &["plan", "apply", "status", "capture"],
+    names: crate::routines::PROJECT_NAMES,
     reserved: "plan, apply, status and capture are Pondra's own procedures (CALL apply('files/sales', env => 'prod'))",
     call: |app, name, args, who, _, _| Box::pin(call(app, name, args, who)),
     start: None,

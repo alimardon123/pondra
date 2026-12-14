@@ -498,7 +498,7 @@ fn paths_of(v: &Value) -> Option<Vec<String>> {
 
 /// `CALL git_checkout('sales', …)` and the other four: Pondra's own procedures (`routines::OwnProcedures`).
 pub const PROCEDURES: crate::routines::OwnProcedure = crate::routines::OwnProcedure {
-    names: &["git_checkout", "git_status", "git_commit", "git_pull", "git_pull_request"],
+    names: crate::routines::GIT_NAMES,
     reserved: "git_checkout, git_status, git_commit, git_pull and git_pull_request are Pondra's own procedures (CALL git_commit('sales', 'message'))",
     call: |app, name, args, who, _, _| Box::pin(call(app, name, args, who)),
     start: None,
