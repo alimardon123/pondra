@@ -831,8 +831,8 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
     query_bound(app, front, &[], how, files, scope, takes).await
 }
 
-/// `query`, its placeholders bound to `params` in its plan (`App::query_front`); with any, never the remembered answer,
-/// which its text keys.
+/// `query`, its placeholders bound to `params` in its plan (`App::query_front`); with any, remembered under its text and its
+/// values (`bound_key`).
 async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::engine::Params, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point() && !crate::temp::mentioned(one) {
@@ -849,7 +849,7 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
     let remembered = match takes.kept_as() {
-        Some(_) if !params.is_empty() || scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
+        Some(_) if scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
         Some(kept) => app.remembers(one, scope).await.map(|version| (kept, version)),
         None => None,
     };
@@ -859,12 +859,22 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
         return Ok(run_once(app, how, front, params, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
-    let key = format!("{kept}|{}|{}|{}|{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
+    let key = format!("{kept}|{}|{}|{}|{}{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key(), bound_key(params));
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
     Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, params, files, scope, takes)).await? {
         Kept::Bytes(body) => Some(takes.kept(body)?),
         Kept::Own(answer) => answer,
     })
+}
+
+/// The values a query is bound with (`typed_params`) as its remembered answer's key holds them, ahead of its text: each
+/// `$"name"="value"|`, by name, the value with its type (`ScalarValue`'s Debug: `$1 = 1` and `$1 = '1'` are two answers),
+/// that Debug quoted again, so no string value can spell another value set's key. No values: nothing, so a text with no
+/// values keeps the key it had.
+fn bound_key(params: &crate::engine::Params) -> String {
+    let mut bound: Vec<&(String, datafusion::scalar::ScalarValue)> = params.iter().collect();
+    bound.sort_by(|a, b| a.0.cmp(&b.0));
+    bound.iter().map(|(name, value)| format!("${name:?}={:?}|", format!("{value:?}"))).collect()
 }
 
 /// No columns: the schema of an answer that comes as bytes written whole, which carry their own.
