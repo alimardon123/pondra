@@ -39,7 +39,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import pondra
-from pondra import col, lit, when
+import frames_check
 
 DEFAULT_BIN = os.environ.get("PONDRA_BIN", os.path.join(HERE, "..", "target", "release", "pondra"))
 
@@ -85,63 +85,9 @@ def load(con, tables):
 
 
 # ---------------------------------------------------------------- the pipelines (frames_check.py's, Python side)
-# [name, build(con, orders, users, quotes), ordered]: the same list, in the same order, as
-# js_frames_pipelines.mjs has it. The order matters: the CTE names count up through the process.
-
-PIPELINES = [
-    ("filter + select", lambda c, o, u, q: o.filter(col("qty") > 3).select("id", "user", "qty"), False),
-    ("with_columns: new and replaced", lambda c, o, u, q: o.with_columns((col("qty") * col("price")).alias("total"), (col("price") * 2).alias("price")), False),
-    ("group_by: sum mean min max count n_unique len", lambda c, o, u, q: o.group_by("user").agg(
-        col("qty").sum().alias("s"), col("price").mean().alias("m"), col("price").min().alias("lo"), col("price").max().alias("hi"),
-        col("qty").count().alias("c"), col("item").n_unique().alias("items"), pondra.len()), False),
-    ("group_by two keys, std and var", lambda c, o, u, q: o.group_by("user", "item").agg(col("price").std().alias("sd"), col("price").var().alias("v")), False),
-    ("sort desc (nulls first) + limit", lambda c, o, u, q: o.sort("price", "id", descending=[True, False]).limit(15), True),
-    ("sort nulls_last, then filter and select (the sort kept)", lambda c, o, u, q: o.sort("qty", "id", nulls_last=True).filter(col("price") > 20).select("id", "qty").head(20), True),
-    ("join inner", lambda c, o, u, q: o.join(u, on="user"), False),
-    ("join left", lambda c, o, u, q: o.join(u, on="user", how="left"), False),
-    ("join full", lambda c, o, u, q: u.join(o.select("user", "id"), on="user", how="full"), False),
-    ("join semi / anti", lambda c, o, u, q: pondra.concat([u.join(o.filter(col("qty") == 9), on="user", how="semi"), u.join(o, on="user", how="anti")]), False),
-    ("join left_on/right_on, a clashing name", lambda c, o, u, q: o.select("id", "user", "item").join(u.with_columns(col("tier").alias("item")), left_on="user", right_on="user"), False),
-    ("join cross (small)", lambda c, o, u, q: u.filter(col("tier") == "gold").select("user").join(u.filter(col("tier") == "new").select("user"), how="cross"), False),
-    ("join_asof backward by", lambda c, o, u, q: o.filter(col("item").is_in(["tea", "cake"])).sort("ts").join_asof(q.sort("at"), left_on="ts", right_on="at", by="item").select("id", "px"), False),
-    ("unique", lambda c, o, u, q: o.select("user", "item").unique(), False),
-    ("unique(keep='none') on a subset: the values that occur once", lambda c, o, u, q: o.filter(col("id") < 300).select("id", "user", "item").unique(["user", "item"], keep="none"), False),
-    ("unique(keep='none') of every column", lambda c, o, u, q: o.filter(col("id") < 300).select("user", "item", "qty").unique(keep="none"), False),
-    ("sort, then unique(keep='first') on a subset, the sort kept", lambda c, o, u, q: o.sort(["user", "id"]).select("id", "user", "item").unique("user", keep="first", maintain_order=True), True),
-    ("sort, then unique(keep='last'), descending with nulls last", lambda c, o, u, q: o.sort(["user", "qty", "id"], descending=[False, True, False], nulls_last=[False, True, False])
-        .select("id", "user", "qty").unique("user", keep="last", maintain_order=True), True),
-    ("sort, then unique(keep='last') of every column", lambda c, o, u, q: o.sort(["user", "item"]).select("user", "item").unique(keep="last", maintain_order=True), True),
-    ("drop, rename, cast", lambda c, o, u, q: o.drop("ts", "region").rename({"qty": "n"}).cast({"n": "Float64"}), False),
-    ("when / then / otherwise", lambda c, o, u, q: o.select("id", when(col("qty") > 6).then(lit("big")).when(col("qty") > 2).then(lit("mid")).otherwise(lit("small")).alias("size")), False),
-    ("is_in, is_between, is_null, fill_null", lambda c, o, u, q: o.select("id", col("item").is_in(["tea", "bun"]).alias("a"), col("price").is_between(5, 10).alias("b"),
-        col("qty").is_null().alias("c"), col("qty").fill_null(-1).alias("d")), False),
-    ("is_in a frame: IN (its query)", lambda c, o, u, q: o.filter(col("user").is_in(u.filter(col("tier") == "gold").select("user"))).select("id", "user"), False),
-    ("fill_null over the frame, drop_nulls", lambda c, o, u, q: o.fill_null(0).drop_nulls("region"), False),
-    ("str: case, contains, starts_with, len, slice, replace_all", lambda c, o, u, q: o.select("id", col("item").str.to_uppercase().alias("up"), col("item").str.contains("ea").alias("ea"),
-        col("item").str.starts_with("co").alias("co"), col("item").str.len_chars().alias("n"), col("item").str.slice(1, 2).alias("s"),
-        col("item").str.replace_all("e", "E").alias("r")), False),
-    ("dt: year month day weekday hour, truncate, date", lambda c, o, u, q: o.select("id", col("ts").dt.year().alias("y"), col("ts").dt.month().alias("m"), col("ts").dt.day().alias("d"),
-        col("ts").dt.weekday().alias("wd"), col("ts").dt.hour().alias("h"), col("ts").dt.truncate("1d").alias("day"), col("ts").dt.truncate("6h").alias("q"),
-        col("ts").dt.date().alias("date")), False),
-    ("over: sum, rank dense, shift, cum_sum", lambda c, o, u, q: o.filter(col("qty").is_not_null()).select("id", col("qty").sum().over("user").alias("s"),
-        col("qty").rank("dense").over("user").alias("r"), col("qty").shift(1).over("user", order_by="id").alias("prev"),
-        col("qty").cum_sum().over("user", order_by="id").alias("run")), False),
-    ("rank average", lambda c, o, u, q: o.filter(col("user") == "u3").select("id", col("qty").rank().alias("r")), False),
-    ("concat vertical and diagonal", lambda c, o, u, q: pondra.concat([o.select("id", "user").limit(0),
-        pondra.concat([u.select("user"), o.select("user", "id").filter(col("id") < 5)], how="diagonal")], how="diagonal"), False),
-    ("division, floor division, modulo", lambda c, o, u, q: o.filter(col("qty") > 0).select("id", (col("id") / col("qty")).alias("d"),
-        (col("id") % col("qty")).alias("m"), (col("price") // 3).alias("f")), False),
-    ("floor division, negatives too (rounded down; integers stay integers)", lambda c, o, u, q: o.filter(col("qty") > 0).select("id",
-        (col("id") // col("qty")).alias("a"), ((-col("id")) // col("qty")).alias("b"), (col("price") // -3).alias("c"), (100 // col("qty")).alias("d")), False),
-    ("round, abs, sqrt, clip", lambda c, o, u, q: o.select("id", col("price").round(1).alias("r"), (-col("price")).abs().alias("a"),
-        col("price").sqrt().alias("s"), col("price").clip(5, 30).alias("c")), False),
-    ("SQL snippets inside frame methods", lambda c, o, u, q: o.filter("qty > 2 AND item LIKE 't%'").with_columns("qty * price AS total")
-        .group_by("item").agg("sum(total) AS revenue", "count(*) AS n"), False),
-    ("casts to integers cut a fraction toward zero, as Polars does (2.5 is 2, -2.5 is -2)", lambda c, o, u, q: o.filter(col("qty").is_not_null()).select("id", ((col("qty") - 5) / 2).alias("h"), (col("price") - 20).alias("p")).select(
-        "id", col("h").cast("Int64").alias("h64"), col("h").cast("Int32").alias("h32"), col("p").cast("Int64").alias("p64"), col("p").cast("Int32").alias("p32")), False),
-    ("dt.epoch in s, ms and us: fractions, and before 1970 (floored)", lambda c, o, u, q: c.table("times").select("id", col("ts").dt.epoch("s").alias("s"),
-        col("ts").dt.epoch("ms").alias("ms"), col("ts").dt.epoch("us").alias("us")), False),
-]
+# frames_check.py's pipelines(), in its order. js_frames_pipelines.mjs must list the same names in the same order
+# (the CTE names count up through each process, so the order matters).
+PIPELINES = [(name, ours, ordered) for name, (ours, _polars, ordered) in frames_check.pipelines().items()]
 
 
 # ---------------------------------------------------------------- comparing rows

@@ -1735,7 +1735,7 @@ pub struct Kept {
     since: std::sync::Mutex<std::collections::HashMap<String, (i64, u64)>>, // (by `kept_as|time|part`)
     inline: std::sync::Mutex<Option<std::sync::Arc<Inline>>>,
     forgotten: std::sync::atomic::AtomicU64, // (how many times `inline` was let go: a list read across one isn't kept)
-    bounded: std::sync::Mutex<Vec<String>>, // (the fills its sequencer set `upto` for)
+    bounded: std::sync::Mutex<std::collections::HashMap<String, u64>>, // (the fills its sequencer set `upto` for, by id: the end it set)
     next: std::sync::atomic::AtomicUsize, // (the member the next run handed out goes to first: `placed`)
     passes: std::sync::Mutex<(Option<crate::clock::Instant>, Option<crate::clock::Instant>)>, // (when the leader's last filling pass began and ended: `fill_all`, for `waits`)
     followed: std::sync::Mutex<std::collections::HashMap<String, Seen>>, // (by table: what `can_follow` let through, and what kept it)
@@ -2959,8 +2959,8 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         if !v.looks_up.is_empty() {
             i.joins.insert(t.clone(), (v.source.clone(), v.looks_up.iter().flat_map(|j| [j.clone(), crate::sys::deleted(j)]).collect()));
         }
-        if v.fill.as_ref().is_some_and(|f| f.upto.is_none() && !kept.bounded.lock().unwrap().contains(&f.id)) {
-            i.unbounded.push((t, v));
+        if v.fill.as_ref().is_some_and(|f| f.upto.is_none()) {
+            i.unbounded.push((t, v)); // (one this sequencer bounded already gets the same end again: `bound`)
         }
     }
     let i = std::sync::Arc::new(i);
@@ -2969,15 +2969,17 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
 }
 
 /// At each commit (`commit_hook`): where the fillings of views made since the last commit end (this commit's puts):
-/// every row before `next` is theirs to fill; every flush from this commit on derives their rows.
+/// every row before `next` is theirs to fill; every flush from this commit on derives their rows. A filling bounded once
+/// keeps that end: read again without it (its commit still in flight, or its entry written since from a copy read before
+/// it, as `ddl::written_as` writes a view's text: CI 12-14, a CREATE that waited forever), it is written with it again.
 fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Vec<u8>)> {
     let kept = lake.state::<Kept>().ok();
     let mut puts = vec![];
     for (t, v) in &inline.unbounded {
-        let fill = v.fill.clone().map(|f| Fill { upto: Some(next - 1), ..f });
-        if let Some(k) = &kept {
-            k.bounded.lock().unwrap().extend(fill.iter().map(|f| f.id.clone()));
-        }
+        let fill = v.fill.clone().map(|f| {
+            let upto = kept.as_ref().map_or(next - 1, |k| *k.bounded.lock().unwrap().entry(f.id.clone()).or_insert(next - 1));
+            Fill { upto: Some(upto), ..f }
+        });
         puts.push((view_key(t), json(&View { fill, ..v.clone() })));
     }
     if let Some(k) = kept.filter(|_| !puts.is_empty()) {
@@ -3124,6 +3126,7 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         if lake.cat.get::<u64>(&producer_key(&producer)).await?.is_some() { continue } // (filled meanwhile)
         let Some(fill) = &v.fill else { continue };
         let Some(upto) = fill.upto else {
+            forget(lake); // (read again: an end set and then written over is set again, the same: `bound`)
             seq.number().await?; // (a commit: the sequencer sets `upto` in it)
             continue;
         };
@@ -3992,6 +3995,27 @@ mod tests {
         let seen = read(&k);
         k.keep(seen, &std::sync::Arc::new(Inline::default()));
         assert!(k.inline.lock().unwrap().is_some(), "read with no forget meanwhile: kept");
+    }
+
+    /// A filling's end, set once by the sequencer, is set again, the same, when its view's entry is written over from a copy
+    /// read before it (`ddl::written_as`'s text, CI 12-14: a CREATE right after a DROP waited forever, its end never set again).
+    #[tokio::test]
+    async fn a_fillings_end_written_over_is_set_again_the_same() -> Result<()> {
+        let lake = Lake::open(&crate::memory_lake::place(":memory:"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let made = View { source: "t".into(), sql: "SELECT * FROM t".into(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f9".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![], expect: vec![] };
+        lake.cat.commit(vec![(view_key("v"), json(&made))], &[]).await?;
+        let end = |puts: &[(String, Vec<u8>)]| puts.iter().find(|(k, _)| *k == view_key("v")).map(|(_, b)| serde_json::from_slice::<View>(b).unwrap().fill.unwrap().upto);
+        forget(&lake);
+        let (_, puts) = commit_hook(&lake, 10).await?;
+        assert_eq!(end(&puts), Some(Some(9)), "bounded at its first commit");
+        lake.cat.commit(puts, &[]).await?;
+        let (_, puts) = commit_hook(&lake, 11).await?;
+        assert_eq!(end(&puts), None, "once bounded, the commits after write nothing");
+        lake.cat.commit(vec![(view_key("v"), json(&made))], &[]).await?; // (its entry, from the copy read before: no end)
+        forget(&lake);
+        let (_, puts) = commit_hook(&lake, 20).await?;
+        assert_eq!(end(&puts), Some(Some(9)), "read again without its end: the same end again, not this commit's");
+        Ok(())
     }
 
     /// M1: a check given no name is named as Postgres names one, from the view and its condition's first column, with a

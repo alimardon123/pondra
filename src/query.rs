@@ -62,7 +62,13 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
 /// `tail_of`'s rows a segment at a time, and the newest segment the scan saw, of any table: the
 /// view held every segment up to it (commits number them in order), and of those it skipped none
 /// names the table (`Catalog::segments_naming`).
-async fn tail_segments(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
+/// (Boxed where it is made, step 16: one copy of its body in the program, not one in each codegen unit that awaits it.)
+fn tail_segments<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> futures::future::BoxFuture<'a, Result<(Vec<(u64, Vec<RecordBatch>)>, u64)>> {
+    Box::pin(tail_segments_body(lake, table, after, upto, ord, sys, filed))
+}
+
+/// `tail_segments`' body, as its box polls it.
+async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
     let meta = lake.cat.meta(&table_key(table)).await?;
     let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
@@ -970,7 +976,13 @@ pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta
 }
 
 /// A table's view, over its facts (an append table's; none for a keyed one).
-async fn view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+/// (Boxed where it is made, step 16: one copy of its body in the program, not one in each codegen unit that awaits it.)
+fn view<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, meta: &'a Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Arc<dyn TableProvider>>> {
+    Box::pin(view_body(lake, ctx, name, meta, sys, facts, upto, scope))
+}
+
+/// `view`'s body, as its box polls it.
+async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     let meta = match sys {
         true => Arc::new(crate::sys::with_sys(meta)), // (a copy only when the query names system columns)
         false => meta.clone(),
@@ -3023,7 +3035,13 @@ async fn view_at(lake: &Lake, ctx: &SessionContext, v: &crate::past::ViewAt, upt
 }
 
 /// The stored views (`CREATE VIEW`) `sql` names, and the ones they name; every one for a listing.
-pub async fn stored_views(lake: &Lake, sql: &str, listing: bool, scope: &crate::rights::Scope) -> Result<Vec<(String, String)>> {
+/// (Boxed where it is made, step 16: one copy of its body in the program, not one in each codegen unit that awaits it.)
+pub fn stored_views<'a>(lake: &'a Lake, sql: &'a str, listing: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Vec<(String, String)>>> {
+    Box::pin(stored_views_body(lake, sql, listing, scope))
+}
+
+/// `stored_views`' body, as its box polls it.
+async fn stored_views_body(lake: &Lake, sql: &str, listing: bool, scope: &crate::rights::Scope) -> Result<Vec<(String, String)>> {
     let (mut text, mut views) = (sql.to_string(), vec![]);
     let stored = lake.cat.scan_raw("q/", "q0").await?; // (decoded and expanded only when named: every query paid for every view)
     loop {

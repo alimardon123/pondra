@@ -460,6 +460,10 @@ impl pondra::scratch::Scratch for Scratch {
     fn spills(&self) -> Option<Arc<dyn TempFileFactory>> {
         GIVEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
+
+    fn disk(&self) -> bool {
+        false // (no folder of its own: only its spill file, `spills`)
+    }
 }
 
 /// Installs the page's `Scratch` as the process's (`scratch::install`): the first install stays, so a later one changes nothing.

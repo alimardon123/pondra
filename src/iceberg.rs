@@ -919,8 +919,8 @@ pub fn first(lake: &Lake, table: &str, meta: &TableMeta) -> Result<(String, Vec<
     Ok((format!("{}/00000-{uuid}.metadata.json", metadata_dir(folder)), serde_json::to_vec(&m)?))
 }
 
-/// (I12a) A Pondra table's first metadata as a table Iceberg keeps (ALTER TABLE t SET USING iceberg, `ddl::give_out`: under the lake's lock,
-/// its rows all in files and its changes purged into delete files first): `derive`'s of its record, its objects written, one snapshot naming
+/// (I12a) A Pondra table's first metadata as a table Iceberg keeps (ALTER TABLE t SET USING iceberg, `ddl::give_out`: outside the lake's
+/// lock, its appends held, its rows all in files and its changes purged into delete files first): `derive`'s of its record, its objects written, one snapshot naming
 /// its files and their deletes, the table-uuid the REST catalog served it under (`uuid_of`). The snapshot is numbered and timed by the
 /// give-out (`made`: the log's version then, and its time): `AT (VERSION => n)` before it is Pondra's version n (`past::table`), and its
 /// upkeep lets it go no sooner than its retention after the give-out (`tier::own_read`). Written at `00000-{uuid}.metadata.json`, so its
@@ -2738,40 +2738,14 @@ async fn incoming(lake: &Lake, meta: &TableMeta, files: &[DataFile]) -> Result<(
 pub(crate) fn pondras_property(key: &str) -> bool { key == "written-by" || key.starts_with("pondra.") }
 
 /// The lock an engine's change of `table`'s definition through the REST door holds on the leader, the cluster over
-/// (`iceberg_rest::update`, audit 12-13 L8): its requirements are checked against the table as it is once this is held.
-/// Let go however the change ends; its lease ends it if the node goes. A wait past `wait` is 55P03.
+/// (`iceberg_rest::update`, audit 12-13 L8): the same one a statement's ALTER of the table holds (`write::defining`), so the
+/// two run one after the other. A wait past `wait` is 55P03.
 #[cfg(feature = "doors")]
-pub(crate) struct Defining(Option<crate::locks::Place>);
+pub(crate) type Defining = crate::locks::Definition;
 
 #[cfg(feature = "doors")]
 pub(crate) async fn defining(app: &crate::app::App, lake: &Lake, table: &str, wait: std::time::Duration) -> Result<Defining> {
-    let owner = format!("iceberg-define-{}", uuid::Uuid::new_v4());
-    let key = [format!("{}{sep}{table}{sep}definition", lake.url, sep = crate::txn::KEY_SEP)];
-    let leader = app.seq.is_none().then(|| (app.members.leader().addr.clone(), Arc::downgrade(&app.lake.node)));
-    let held = Defining(Some((Arc::downgrade(&app.lake), leader, owner.clone()))); // (let go even if the take fails: its place in the queue)
-    crate::locks::take_on(app, &owner, &key, Some(wait), None).await?;
-    Ok(held)
-}
-
-#[cfg(feature = "doors")]
-impl Defining {
-    /// Its lease renewed (`locks::renew_places`): a change of several statements renews it before each, so a change of many
-    /// short statements keeps it. Renewed only between statements: one statement longer than a lease, or the wait for the
-    /// table as published after the last, isn't covered, and the lock may lapse meanwhile.
-    pub(crate) fn renewed(&self) {
-        if let Some(place) = &self.0 {
-            crate::locks::renew_places(vec![place.clone()]);
-        }
-    }
-}
-
-#[cfg(feature = "doors")]
-impl Drop for Defining {
-    fn drop(&mut self) {
-        if let Some(place) = self.0.take() {
-            crate::locks::release_place(place);
-        }
-    }
+    crate::locks::definition(app, vec![crate::locks::definition_key(lake, table)], wait).await
 }
 
 /// Other engines' commits, recorded as one by the leader of `lake` (`record`): this node's lake's through its own

@@ -118,7 +118,10 @@ pub(crate) const KIND: jobs::Kind = jobs::Kind {
 
 /// What the push keeps for its lake (`lake_state.rs`): when it last pushed, and when its counters began (the node's start,
 /// `NodeState::began_wall_us`, read once so that every push gives a counter the same start time: a collector takes a
-/// new one for a reset).
+/// new one for a reset). Per lake, never per process: a folder of lakes runs each database as a node of its own
+/// (`dbserver.rs`), each pushing as its own instance with a queue of its own, as each OpenTelemetry SDK has its own batch
+/// processor; so the process's entries (`Metric::process`) come once for each database, under its `pondra.lake` (12-14
+/// audit L11; one exporter for the whole process would be a process static, which per_node_check refuses).
 pub(crate) struct Pushed {
     last: Mutex<Option<crate::clock::Instant>>,
     began: OnceLock<u64>,

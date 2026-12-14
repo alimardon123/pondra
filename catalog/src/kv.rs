@@ -39,8 +39,8 @@ pub(crate) struct Backend {
     pub fenced: &'static str,
 }
 
-/// The store a lake's catalog is kept in.
-pub(crate) const DEFAULT: &str = if cfg!(target_arch = "wasm32") { "log" } else { "slatedb" };
+/// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
+pub(crate) const DEFAULT: &str = STORES[0].name;
 
 fn backend(name: &str) -> Result<Backend, Error> {
     STORES.iter().find(|b| b.name == name).copied().ok_or_else(|| Error::new(false, format!("no catalog store {name} in this build")))

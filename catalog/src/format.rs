@@ -78,7 +78,9 @@ use std::time::Duration;
 /// 29: a table another format keeps (`TableMeta::kept_by`: CREATE TABLE … USING iceberg, I9c, or ALTER TABLE … SET USING iceberg, I12a), or a schema's or the database's default_table_format naming one, which a node from before reads and writes as Pondra's own (`OWN_TABLES`).
 /// 30: an own table's INSERT in a transaction (`txn::Commit::own`, I9t), whose pointer's move a leader from before drops unread
 /// while it answers COMMIT (`OWN_TXNS`, 12-14 audit H1).
-pub const FORMAT: u32 = 30;
+/// 31: a registered table's folder its DROP handed back (`ddl::RELEASED`), which a node from before would sweep as gone, its
+/// files another engine's (`RELEASED`).
+pub const FORMAT: u32 = 31;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -221,6 +223,12 @@ pub const OWN_TABLES: u32 = 29;
 /// own table (`txn::own_kept`, through `write::raised`: a follower only finds it raised). (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main
 /// moved first.)
 pub const OWN_TXNS: u32 = 30;
+
+/// The format whose folders a registered table's DROP without PURGE hands back (`ddl::RELEASED`: its files are another engine's,
+/// kept). A node from before would sweep such a folder as gone, deleting another engine's files. A lake moves to it only by
+/// `require`, at a drop's expiry (`tier::expire_with`), when one is handed back. (Main's FORMAT + 1 when it rides: renumbered with
+/// FORMAT and tools/upgrade_check.py if main moved first.)
+pub const RELEASED: u32 = 31;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
