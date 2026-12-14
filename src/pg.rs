@@ -2152,13 +2152,16 @@ fn reads_literals(sql: &str) -> bool { Copy::of(sql).is_some() || crate::pg_cata
 /// `sql` with `$1`, `$2`… replaced by `values` (`values_of`), for what plans or reads a text with no values beside it (a
 /// Describe's plan, an empty answer's columns, a COPY's query, a read of Postgres's catalog): by its tree, as its Execute's
 /// run binds them (`routines::bind_given`: a `$1` in a string or a comment is no value's); by their places in the text, each
-/// as its SQL literal (`pg_values::written`), for a text that reads its literals (`reads_literals`: its shape is what is
+/// as its SQL text (`routines::written_in`, as the run's own binding by place writes it), for a text that reads its literals (`reads_literals`: its shape is what is
 /// read, so it is kept) or that its tree can't bind.
 fn bound(sql: &str, values: &Values) -> String {
     let by_tree = (!reads_literals(sql)).then(|| crate::routines::bind_given(sql, values).ok()).flatten().filter(|b| b != sql);
     by_tree.unwrap_or_else(|| {
-        let literals: Vec<String> = (1..=values.len()).map(|i| values.get(&i.to_string()).map_or_else(|| "NULL".into(), crate::pg_values::written)).collect();
-        crate::pg_values::substitute(sql, &literals)
+        let literal = |i: usize| values.get(&i.to_string()).map_or_else(|| Ok("NULL".into()), crate::routines::written_in);
+        match (1..=values.len()).map(literal).collect::<anyhow::Result<Vec<String>>>() {
+            Ok(literals) => crate::pg_values::substitute(sql, &literals),
+            Err(_) => sql.to_string(), // (a value no literal reads: the text as sent, whose run says which `$n` it can't bind)
+        }
     })
 }
 
@@ -2867,6 +2870,15 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text that reads its literals (a COPY's query) gets each value by its place, written as the run writes one
+    /// (`routines::written_in`): a negative bigint in parentheses, so `5 -$1` stays a subtraction (`5 --5` is a comment),
+    /// and a `$1` in a string stays text (L1's review of #1777).
+    #[test]
+    fn a_copys_values_go_in_as_the_run_writes_them() {
+        let values = Values::from([("1".to_string(), serde_json::json!(-5)), ("2".to_string(), serde_json::json!("it's"))]);
+        assert_eq!(bound("COPY (SELECT 5 -$1, '$1', $2) TO STDOUT", &values), "COPY (SELECT 5 -(-5), '$1', 'it''s') TO STDOUT");
+    }
 
     /// A `varchar(n)` column goes as character varying with its typmod `n + 4`, and a named enum's as its type's oid, as
     /// `pg_type` lists it, in a statement's Describe and in its run alike; a value kept longer only by trailing spaces (a
