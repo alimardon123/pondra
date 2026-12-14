@@ -157,8 +157,9 @@ pub(crate) async fn commit(app: &crate::app::App, name: &str, meta: &TableMeta, 
 /// Columns added to own table `name` (`columns`: each a name and its Arrow type's text, as `iceberg::primitive` takes it:
 /// `Utf8`, `Int64`), at the end of its schema: its next metadata with the schema that adds them, its name mapping naming them
 /// when it has one (as PyIceberg's and Java's own add-column do: an engine's file with no field ids is read by name), and the
-/// record's columns, in one commit with the pointer's move under the leader's lock, all or none. The one way an own table gains a column: the door's `add-schema` takes the same path (`prepare`, `moved`),
-/// and SQL's `ALTER TABLE … ADD COLUMN` calls this later (step 9, piece 4). `job` once: run again, it answers as it is.
+/// record's columns, in one commit with the pointer's move under the leader's lock, all or none. The one way an own table
+/// gains a column: the door's `add-schema` takes the same path (`prepare`, `moved`), and SQL's `ALTER TABLE … ADD COLUMN`
+/// calls this later (step 9, piece 4). `job` once: run again, it answers as it is.
 #[cfg_attr(not(test), allow(dead_code))] // (its tests call it now; SQL's ALTER TABLE … ADD COLUMN next, step 9 piece 4)
 pub(crate) async fn add_columns(app: &crate::app::App, name: &str, columns: &[(String, String)], job: &str, who: &crate::auth::Principal) -> anyhow::Result<Value> {
     let lake = &app.lake;
