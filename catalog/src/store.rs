@@ -2020,11 +2020,11 @@ fn spill_disk_merging(scratch: &dyn crate::scratch::Scratch, fan_in: usize) -> D
     if let Some(factory) = scratch.spills() {
         return DiskManagerBuilder::default().with_mode(DiskManagerMode::Custom(factory)).with_max_spill_merge_fan_in(fan_in); // (the platform's own: a page's OPFS)
     }
-    // (a page has no folder to spill to: it spills through its spill file once it is open (web/'s `Scratch::spills`), and with
-    // none it has no disk, so a query past its pool is refused (53200) rather than trapping the module in `spill_folder`. Only a
-    // lake that opens while the file is open spills through it: `Custom` reserves the sorts' spill memory, so a page with none
-    // keeps its pool as it was (designs/l2-page-spill.md, S1).)
-    if cfg!(target_arch = "wasm32") {
+    // (a page has no folder to spill to (`Scratch::disk`): it spills through its spill file once it is open (web/'s
+    // `Scratch::spills`), and with none it has no disk, so a query past its pool is refused (53200) rather than trapping the
+    // module in `spill_folder`. Only a lake that opens while the file is open spills through it: `Custom` reserves the sorts'
+    // spill memory, so a page with none keeps its pool as it was (designs/l2-page-spill.md, S1).)
+    if !scratch.disk() {
         return DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
     }
     // (the lake's own manager holds no file: `Spills` makes the one that does, with this fan-in too, since sorts read it here)
@@ -2053,9 +2053,12 @@ fn merge_fan_in(memory: usize, partitions: usize) -> usize { (memory / partition
 /// `ctx` with the spill disk of the sorts that feed a window (their merges read `merge_fan_in` runs at once) in place of
 /// the lake's; the pool, the caches and the stores as they are. `held::HeldInExec` runs its input on it. The disk is made
 /// once for the process for each fan-in, as its spill folder is, which the node's memory for queries gives
-/// (`env::NodeMemory`); spills off, or a disk that can't be made, leave `ctx` as it is.
-#[cfg(not(target_arch = "wasm32"))]
+/// (`env::NodeMemory`); spills off, a disk that can't be made, or a platform with no disk (a page's, whose spills are its
+/// lake's own file: `Scratch::disk`) leave `ctx` as it is.
 pub fn window_sorts(ctx: Arc<datafusion::execution::TaskContext>) -> Arc<datafusion::execution::TaskContext> {
+    if !crate::scratch::process().disk() {
+        return ctx;
+    }
     static DISKS: Mutex<BTreeMap<usize, Option<Arc<DiskManager>>>> = Mutex::new(BTreeMap::new());
     let memory = crate::env::node_memory_of(ctx.session_config(), memory_limit);
     let fan_in = spill_fan_in().unwrap_or_else(|| merge_fan_in(memory, partitions_of(memory)));
@@ -2223,7 +2226,6 @@ pub type Pool = Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
 pub struct EngineHooks {
     pub session: Option<fn(datafusion::prelude::SessionConfig, Arc<RuntimeEnv>) -> datafusion::prelude::SessionContext>,
     pub sessions: Option<fn(&Lake, usize, Option<&dyn Fn(Pool) -> Pool>) -> datafusion::prelude::SessionContext>,
-    #[allow(dead_code)] // (read on a page alone: `made`)
     pub on_a_page: Option<fn(datafusion::prelude::SessionContext) -> datafusion::prelude::SessionContext>,
     pub roots: Option<fn() -> (Option<usize>, Option<usize>)>,
     pub wake: Option<fn()>,
@@ -2362,9 +2364,9 @@ pub fn memory_limit() -> usize {
 /// budget on it (`memory_limit`), never the process's. Where no stop line watches the process (`PONDRA_MEMORY_MAX_GB=0`), the
 /// queries keep a third of the machine's memory at most (`oom::roots`).
 fn root_line() -> usize {
-    #[cfg(target_arch = "wasm32")]
-    return crate::env::page_line_share(crate::machine::process().line());
-    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(line) = crate::machine::process().line() {
+        return crate::env::page_line_share(Some(line)); // (a line the platform draws itself: a page's device's, `Machine::line`)
+    }
     match roots() {
         (Some(whole), Some(third)) => whole.min(third),
         (whole, third) => whole.or(third).unwrap_or(4 << 30),
@@ -3214,12 +3216,10 @@ impl Lake {
             Some(session) => session(config, self.rt.clone()),
             None => datafusion::prelude::SessionContext::new_with_config_rt(config, self.rt.clone()),
         };
-        #[cfg(target_arch = "wasm32")]
-        let ctx = match engine().and_then(|e| e.on_a_page) {
-            Some(planned) => planned(ctx),
+        match engine().and_then(|e| e.on_a_page).filter(|_| crate::machine::process().one_loop()) {
+            Some(planned) => planned(ctx), // (one loop: no runtime to start a partition's task on, `Machine::one_loop`)
             None => ctx,
-        };
-        ctx
+        }
     }
 
     /// Query memory in use on the node's line, every lake's together, and the line (`ledger::Ledger`).
@@ -5426,17 +5426,12 @@ pub fn crash_rolled(point: &str) -> bool {
 /// This is of `memory` for queries: a lake's are its node's (`Lake::partitions`, of `node_memory`), and a reader with no
 /// node takes the process's (`memory_limit`).
 pub fn partitions_of(memory: usize) -> usize {
-    #[cfg(target_arch = "wasm32")]
-    return {
-        let _ = memory;
-        1 // (a page has one thread and no runtime to start a partition's task on: `in_task.rs`)
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); // (every session asks: the cores are read from the cgroup's files)
-        let cores = *CORES.get_or_init(|| crate::env::parse("PONDRA_CORES").unwrap_or_else(crate::env::cores));
-        cores.min(memory / (24 << 20)).max(2)
+    if crate::machine::process().one_loop() {
+        return 1; // (a page has one thread and no runtime to start a partition's task on: `in_task.rs`)
     }
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); // (every session asks: the cores are read from the cgroup's files)
+    let cores = *CORES.get_or_init(|| crate::env::parse("PONDRA_CORES").unwrap_or_else(crate::env::cores));
+    cores.min(memory / (24 << 20)).max(2)
 }
 
 /// A node's partitions: `partitions_of` its memory for queries (`node_memory`).

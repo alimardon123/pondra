@@ -66,12 +66,10 @@ pub fn work<T: Send + 'static>(node: &crate::node_state::NodeState, stoppable: b
 async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, metrics: std::sync::Arc<crate::metrics::Metrics>, stoppable: bool, one_runtime: bool, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
     use futures::future::{Aborted, Either};
     use std::sync::atomic::Ordering::Relaxed;
-    // (a page's one thread runs no watch loop beside a request, so each poll of a stoppable one is watched: `oom::polled`)
-    #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(line) = stoppable.then(crate::oom::line).flatten() {
-            return caught(busy, depth, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, f)).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
-        }
+    // (one loop, a page's one thread, runs no watch loop beside a request, so each poll of a stoppable one is watched:
+    // `Machine::one_loop`, `oom::polled`)
+    if let Some(line) = (stoppable && crate::machine::process().one_loop()).then(crate::oom::line).flatten() {
+        return caught(busy, depth, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, Box::pin(f))).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     struct Stop(u64, Option<tokio::task::AbortHandle>);

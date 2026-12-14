@@ -1578,15 +1578,13 @@ pub fn encode_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 const SLICE: usize = 8 << 20;
 
 /// The most row slices a batch takes on this machine: the process's core budget (`store::partitions_of`, which
-/// `PONDRA_CORES` sets, capped by the process's memory for queries). One on a page: a thread spawn panics on wasm32.
-#[cfg(not(target_arch = "wasm32"))]
+/// `PONDRA_CORES` sets, capped by the process's memory for queries). One on one loop (a page's: `Machine::one_loop`), where a
+/// thread spawn panics.
 fn slices_here() -> usize {
+    if crate::machine::process().one_loop() {
+        return 1;
+    }
     crate::store::partitions_of(crate::store::memory_limit())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn slices_here() -> usize {
-    1
 }
 
 /// The batches as one Arrow IPC stream, each cut into `slices(values)` row slices, where `values` is the batch's bytes

@@ -63,6 +63,11 @@ pub trait Net: Send + Sync {
     /// object_store's HTTP client needs both (web/'s `fetch.rs`). None by default: a node reads a web URL with
     /// object_store's HTTP client on `connector`'s (`ext::build`).
     fn web(&self, _policy: Policy, _origin: &str) -> Option<Arc<dyn object_store::ObjectStore>> { None }
+
+    /// Whether what a read reaches is fenced by the platform's own rules, not the node's: a page's, whose browser's fetch
+    /// reads only what any script of the page may (CORS, its origin's cookies), so any caller there may read a URL no secret
+    /// covers (`ext::reads_any_url`). False natively, where only the node's owner may.
+    fn reads_fenced(&self) -> bool { false }
 }
 
 /// A store's connector from a `Net` (`Net::connector`), as object_store's builders take one.

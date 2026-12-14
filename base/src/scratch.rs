@@ -20,6 +20,11 @@ pub trait Scratch: Send + Sync {
     /// DataFusion's spill files for a lake's queries where the platform makes its own (a page's OPFS). None where they go
     /// to the `"spill"` space's folder, which `store.rs` caps (`Spills`).
     fn spills(&self) -> Option<Arc<dyn TempFileFactory>> { None }
+
+    /// Whether its spaces are folders on this machine's disk, which a lake's queries may spill to (`store::spill_disk`) and
+    /// a term's lock is taken in (`terms::lock_dir`). False where the platform has none (a page): it spills only through its
+    /// own files (`spills`), and with none a query past its pool is refused.
+    fn disk(&self) -> bool { true }
 }
 
 /// Space of this process's own (`Scratch::space`): a folder, held for as long as the space is.
