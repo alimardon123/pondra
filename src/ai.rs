@@ -53,8 +53,8 @@ pub static AI: crate::registry::BuiltIn = crate::registry::BuiltIn {
 const MODEL_CALL_SPAN: SpanKind = SpanKind {
     span: "`chat` or `embeddings`, then the model's name (`chat llama3.2`)",
     kind: "client",
-    made_for: "each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span",
-    attributes: "`gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, or `unreached`)",
+    made_for: "each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span. Made on the node that planned the statement: a step of a spread query that another node runs makes none",
+    attributes: "`gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, `unreached` when the request never reached the endpoint, else `_OTHER`)",
 };
 
 /// Its requests to the endpoint, a metric of the node's (`node_metrics`): the process's counts, as the endpoint is.
@@ -256,9 +256,14 @@ fn endpoint() -> Vec<Value> {
     host.into_iter().chain(port).collect()
 }
 
-/// What a failed call's `error.type` is: the HTTP status it got, else `unreached` (no status came, as for a lost connection).
+/// What a failed call's `error.type` is: the HTTP status it got; `unreached` when the request never reached the endpoint
+/// (`fetch::unreached`); else `_OTHER`, as the conventions name the rest (a reply with no answer in it, one that isn't JSON).
 fn failure_type(e: &anyhow::Error) -> String {
-    e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).map_or_else(|| "unreached".to_string(), |s| s.as_u16().to_string())
+    match e.downcast_ref::<reqwest::Error>().map(|r| (r.status(), r)) {
+        Some((Some(status), _)) => status.as_u16().to_string(),
+        Some((None, r)) if crate::fetch::unreached(r) => "unreached".to_string(),
+        _ => "_OTHER".to_string(),
+    }
 }
 
 /// A batch the endpoint wouldn't take as it was sent (or answered only in part).

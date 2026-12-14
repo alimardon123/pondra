@@ -15650,8 +15650,13 @@ def telemetry_traces(a, d, small, fport, spans_posts):
     checks["a statement with no traceparent starts its own trace: no parent, a 32-digit trace"] = until(lambda: bool(found(
         lambda s: "parentSpanId" not in s and len(s["traceId"]) == 32 and s["traceId"] not in (tp_http[0], tp_mcp[0], tp_flight[0]) and attr(s, "pondra.door") == "http")), True, 25)
     sql(d.port, "SELECT 1 AS sampled_off")
+    # (a model call in a statement whose span isn't kept makes none: d keeps no trace, and a's caller says "not sampled")
+    checks["ai_complete on a node that keeps no trace answers (its model call made)"] = sql(d.port, "SELECT ai_complete(x) AS a FROM (VALUES ('hi')) t(x)") == [{"a": "ok"}]
+    tp_off = ("5af7651916cd43dd8448eb211c80319b", "a7ad6b7169203336")
+    call(a.port, "POST", "/sql", b"SELECT ai_complete(x) AS a FROM (VALUES ('off')) t(x)", headers={"traceparent": f"00-{tp_off[0]}-{tp_off[1]}-00"})
     time.sleep(12)
-    checks["a node with OTEL_TRACES_SAMPLER=always_off sends no span"] = not any(service(g) == "sampled-off" for g in spans_posts())
+    checks["a node with OTEL_TRACES_SAMPLER=always_off sends no span, not even for a model call"] = not any(service(g) == "sampled-off" for g in spans_posts())
+    checks["a model call in a statement its caller didn't sample makes no span: nothing in that trace"] = not found(lambda s: s["traceId"] == tp_off[0])
     checks["the small queue answers every statement"] = all(sql(small.port, f"SELECT {i} AS n") == [{"n": i}] for i in range(20))
     checks["a node with OTEL_BSP_MAX_QUEUE_SIZE=2 counts the spans it drops (pondra_spans_dropped_total >= 1)"] = until(
         lambda: metrics_of(small.port).get("pondra_spans_dropped_total", 0) >= 1, True, 30)
@@ -15734,7 +15739,8 @@ def telemetry():
     b = Node(new_lake(), A.port + 1, env=none).start()
     c = Node(new_lake(), A.port + 2, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed}", "OTEL_METRIC_EXPORT_INTERVAL": "1000"}).start()
     # d samples nothing (always_off: no span at all); e's queue holds two spans, so a run of twenty drops the rest and counts them
-    d = Node(new_lake(), A.port + 3, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "sampled-off", "OTEL_TRACES_SAMPLER": "always_off"}).start()
+    d = Node(new_lake(), A.port + 3, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "sampled-off", "OTEL_TRACES_SAMPLER": "always_off",
+                                           "PONDRA_AI_URL": f"http://127.0.0.1:{ai_port}/v1"}).start()
     small = Node(new_lake(), A.port + 4, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "queue-two", "OTEL_BSP_MAX_QUEUE_SIZE": "2"}).start()
     try:
         checks["a POST to /v1/metrics within 25 s"] = until(lambda: bool(posts()), True, 25)
