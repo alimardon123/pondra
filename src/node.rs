@@ -5323,7 +5323,8 @@ mod tests {
                 async move { lake.cat.get_raw(&key).await.unwrap().and_then(|v| crate::store::carried_id(&v).map(str::to_string)) }
             };
             run("CREATE TABLE t (x BIGINT)").await;
-            let t = id("t/t".into()).await.expect("a table made has an id");
+            let raw = lake.cat.get_raw("t/t").await.unwrap().expect("t's entry");
+            let t = id("t/t".into()).await.unwrap_or_else(|| panic!("a table made has an id: {}", String::from_utf8_lossy(&raw[..raw.len().min(2000)])));
             let meta = lake.cat.get::<crate::store::TableMeta>("t/t").await.unwrap().unwrap();
             assert_eq!(meta.marks.as_deref(), Some(t.as_str()), "a new table's id is its marks");
             run("INSERT INTO t VALUES (1)").await;
