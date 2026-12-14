@@ -74,6 +74,11 @@ impl Bucket {
         meta
     }
 
+    /// The paths of the objects under `prefix` (a member's lake's folder: `lake/data/t`).
+    pub async fn paths(&self, prefix: &str) -> Vec<String> {
+        self.objects.list(Some(&Path::from(prefix))).filter_map(|o| async move { o.ok().map(|o| o.location.to_string()) }).collect().await
+    }
+
     /// `at` was written now.
     fn stamp(&self, at: &Path) {
         let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64 - self.behind_ms.load(SeqCst) * 1000).unwrap_or_default();

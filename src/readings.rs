@@ -42,6 +42,7 @@ const LEASE: Duration = crate::terms::LEASE;
 /// How long a new leader may not have heard what its members read (`unheard`): they see its term within a lease of the
 /// last one's end, say what they read at their next beat or word to it (one a second, each answered within 2 s:
 /// `cluster::Cluster::follow`, `tell`), and their starts count `SLACK` earlier.
+#[cfg(feature = "doors")]
 const UNHEARD: Duration = Duration::from_secs(LEASE.as_secs() + 3 + SLACK.as_secs()); // (a lease, a round of reports, the slack)
 
 /// A statement past this holds no longer (as a lock's `until` is capped: `store::UNTIL_CAP_MS`).
@@ -147,6 +148,7 @@ pub fn said(lake: &Lake) -> Option<(&'static str, u64)> { lake.state::<Readings>
 
 /// Leader: its term came after one a node led (`cluster::Cluster::after_a_node`), whose members may still run statements
 /// they haven't told it of: every file let go of stays for `UNHEARD` from now.
+#[cfg(feature = "doors")]
 pub fn unheard(lake: &Lake) {
     if let Ok(r) = lake.state::<Readings>() {
         let _ = r.unheard.set(Instant::now() + UNHEARD);
@@ -251,6 +253,7 @@ mod tests {
 
     /// A leader whose term came after a node's keeps every file let go of until its members can have said what they read
     /// (`unheard`), whatever it has heard by then; past that, only what they read (12-12 audit L4).
+    #[cfg(feature = "doors")]
     #[tokio::test(start_paused = true)]
     async fn a_new_leader_keeps_every_file_until_its_members_can_have_said_what_they_read() {
         let (r, past) = (readings(), AtomicU64::new(0));

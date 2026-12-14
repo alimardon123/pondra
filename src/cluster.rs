@@ -43,7 +43,9 @@ const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reach
 const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
 /// A statement that has run this long makes its node busy: about to claim the next term, it first waits `YIELD` for
-/// another member to claim it (`yields`).
+/// another member to claim it (`yields`). Any statement reading the lake counts (its reading, `readings.rs`: begun in
+/// `query::session_for`), a background job's too (a task's shard, a view's rerun), not only a client's: a failover can come
+/// `YIELD` later while every member runs one, which a job's rerun doesn't need, but one count keeps one rule.
 const BUSY: Duration = Duration::from_secs(1);
 /// How long a busy node waits for another member to claim the next term instead of it (`yields`).
 const YIELD: Duration = Duration::from_secs(3);
