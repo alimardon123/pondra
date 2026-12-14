@@ -50,6 +50,7 @@ store_wire base
 budget platform
 crypto platform
 dial platform
+folders platform
 jemalloc platform
 joined platform
 os platform
