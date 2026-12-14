@@ -831,8 +831,8 @@ pub(crate) async fn query(app: &App, front: &crate::front::Expanded, how: &How<'
     query_bound(app, front, &[], how, files, scope, takes).await
 }
 
-/// `query`, its placeholders bound to `params` in its plan (`App::query_front`); with any, never the remembered answer,
-/// which its text keys.
+/// `query`, its placeholders bound to `params` in its plan (`App::query_front`); with any, remembered under its text and its
+/// values (`bound_key`).
 async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::engine::Params, how: &How<'_>, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let one = front.text.as_str();
     if takes.takes_point() && !crate::temp::mentioned(one) {
@@ -849,22 +849,41 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
     let remembered = match takes.kept_as() {
-        Some(_) if !params.is_empty() || scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
-        Some(kept) => app.remembers(one, scope).await.map(|version| (kept, version)),
+        Some(_) if scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
+        Some(kept) => match bound_key(params) {
+            Some(values) => app.remembers(one, scope).await.map(|version| (kept, version, values)),
+            None => None,
+        },
         None => None,
     };
-    let Some((kept, version)) = remembered else {
+    let Some((kept, version, values)) = remembered else {
         crate::query::mark("answer kept?");
         let takes = match takes { Takes::KeptRows => Takes::Rows, takes => takes }; // (rows no cache keeps: never encoded)
         return Ok(run_once(app, how, front, params, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
-    let key = format!("{kept}|{}|{}|{}|{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
+    let key = format!("{kept}|{}|{}|{}|{values}{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
     Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, params, files, scope, takes)).await? {
         Kept::Bytes(body) => Some(takes.kept(body)?),
         Kept::Own(answer) => answer,
     })
+}
+
+/// The values a query is bound with (`typed_params`) as its remembered answer's key holds them, ahead of its text: each
+/// `$"name"="value"|`, by name, the value with its type (`ScalarValue`'s Debug: `$1 = 1` and `$1 = '1'` are two answers),
+/// that Debug quoted again, so no string value can spell another value set's key. No values: nothing, so a text with no
+/// values keeps the key it had. None for a nested value (a list, a struct, a map), whose Debug prints its array cut in
+/// the middle past 20 items, so two could share a key: no remembered answer then. (`routines::typed` binds none typed
+/// today: a list goes into the text.)
+fn bound_key(params: &crate::engine::Params) -> Option<String> {
+    use datafusion::scalar::ScalarValue;
+    if params.iter().any(|(_, v)| v.data_type().is_nested()) {
+        return None;
+    }
+    let mut bound: Vec<&(String, ScalarValue)> = params.iter().collect();
+    bound.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(bound.iter().map(|(name, value)| format!("${name:?}={:?}|", format!("{value:?}"))).collect())
 }
 
 /// No columns: the schema of an answer that comes as bytes written whole, which carry their own.
@@ -1545,6 +1564,23 @@ pub(crate) fn big(batches: &[RecordBatch]) -> bool {
 mod tests {
     use super::{in_its_language, in_language, spanned};
     use crate::codes::Places::{Lost, Sent, Tree};
+
+    /// A remembered answer's key holds its values exactly (`bound_key`): by name in any order, each with its type, a string
+    /// that spells another set's key its own; a list, whose Debug cuts its middle, none (not remembered).
+    #[test]
+    fn a_remembered_answers_key_holds_its_values_exactly() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::scalar::ScalarValue::{Int64, List, Utf8};
+        let key = |p: &[(&str, datafusion::scalar::ScalarValue)]| super::bound_key(&p.iter().map(|(n, v)| (n.to_string(), v.clone())).collect::<Vec<_>>());
+        assert_eq!(key(&[]), Some(String::new()), "no values: the key it had");
+        assert_eq!(key(&[("1", Int64(Some(1))), ("2", Utf8(Some("a".into())))]), key(&[("2", Utf8(Some("a".into()))), ("1", Int64(Some(1)))]), "by name, in any order");
+        assert_ne!(key(&[("1", Int64(Some(1)))]), key(&[("1", Utf8(Some("1".into())))]), "1 and '1': two answers");
+        let spelled = key(&[("1", Utf8(Some("x\")|$\"2\"=\"Int64(5)".into())))]);
+        assert_ne!(spelled, key(&[("1", Utf8(Some("x".into()))), ("2", Int64(Some(5)))]), "a string spelling another set's key is its own");
+        let list = |at: i64| List(datafusion::scalar::ScalarValue::new_list_nullable(&(0..25).map(|i| Int64(Some(if i == 12 { at } else { i }))).collect::<Vec<_>>(), &DataType::Int64));
+        assert_eq!(key(&[("1", list(12))]), None, "a list: no key, so never remembered");
+        assert_eq!(key(&[("1", list(99)), ("2", Int64(Some(1)))]), None, "nor with others beside it");
+    }
 
     /// A statement takes values by position only with a `$1` of its own (`takes_values`): not one in a string or a comment,
     /// and not a session's `$x`. Flight SQL prepares only such a statement.

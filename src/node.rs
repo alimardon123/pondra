@@ -1388,6 +1388,70 @@ mod tests {
         .await;
     }
 
+    /// A query bound with typed values is remembered under its values as well as its text: the same values ask again
+    /// and get the remembered answer, other values (or the same values of another type) run, and a commit to the table
+    /// it reads drops the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_bound_with_typed_values_is_remembered_under_its_values() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            // (the answer's bytes, or the error it gives, and whether a remembered one: `chosen`'s note)
+            let run = |sql: &str, params: serde_json::Value| {
+                let sql = sql.to_string();
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+                    let req = crate::routines::Request { sql: sql.clone(), params, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let body = match answer {
+                        Ok(answer) => {
+                            let parts: Vec<bytes::Bytes> = answer.expect("an answer").encoded().try_collect().await.unwrap();
+                            Ok(parts.concat())
+                        }
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    (body, chosen.iter().any(|c| c.starts_with("remembered")))
+                }
+            };
+            for sql in ["CREATE TABLE a (v BIGINT, k VARCHAR)", "INSERT INTO a VALUES (1, 'x'), (2, 'y'), (3, 'z')"] {
+                run(sql, j!({})).await.0.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            // (each expected body is the same query with its value written in, run first: its own key)
+            const G: &str = "SELECT count(*) AS n FROM a WHERE v > $1";
+            let want1 = run("SELECT count(*) AS n FROM a WHERE v > 1", j!({})).await.0.unwrap();
+            let (a, kept) = run(G, j!({"1": 1})).await;
+            assert!(!kept && a.as_ref().unwrap() == &want1, "bound with 1: answers as `v > 1` does, not remembered");
+            let (b, kept) = run(G, j!({"1": 1})).await;
+            assert!(kept && b.as_ref().unwrap() == &want1, "bound with 1 again: remembered");
+            let want2 = run("SELECT count(*) AS n FROM a WHERE v > 2", j!({})).await.0.unwrap();
+            let (c, kept) = run(G, j!({"1": 2})).await;
+            assert!(!kept && c.as_ref().unwrap() == &want2 && c.as_ref().unwrap() != &want1, "bound with 2: another value, another answer, not remembered");
+            let (d, kept) = run(G, j!({"1": 1})).await;
+            assert!(kept && d.as_ref().unwrap() == &want1, "bound with 1 once more: remembered");
+            const K: &str = "SELECT count(*) AS n FROM a WHERE k = $1 AND v > $2";
+            let want = run("SELECT count(*) AS n FROM a WHERE k = 'y' AND v > 0", j!({})).await.0.unwrap();
+            let (e, kept) = run(K, j!({"1": "y", "2": 0})).await;
+            assert!(!kept && e.as_ref().unwrap() == &want, "two values, a string and a number: answers as the literal does, not remembered");
+            let (f, kept) = run(K, j!({"1": "y", "2": 0})).await;
+            assert!(kept && f.as_ref().unwrap() == &want, "two values again: remembered");
+            // (a string 1 and an integer 1 are two answers: the second is not the first's, whatever it answers or refuses)
+            const T: &str = "SELECT count(*) AS n FROM a WHERE k = $1";
+            run(T, j!({"1": "1"})).await.0.ok();
+            assert!(run(T, j!({"1": "1"})).await.1, "the string 1 asked again: remembered");
+            let (_, kept) = run(T, j!({"1": 1})).await;
+            assert!(!kept, "the integer 1 is another answer: not remembered");
+            run("INSERT INTO a VALUES (4, 'w')", j!({})).await.0.unwrap();
+            let want = run("SELECT count(*) AS n FROM a WHERE v > 1", j!({})).await.0.unwrap();
+            let (g, kept) = run(G, j!({"1": 1})).await;
+            assert!(!kept && g.as_ref().unwrap() == &want, "a commit to the table it reads: not remembered, and the new count");
+        })
+        .await;
+    }
+
     /// An extension's statement asks queries as its caller (`pondra:request`, step 15-4): the node's sees every row, a user's
     /// only the rows its grant's filter leaves, and a write is refused, nothing written.
     #[cfg(feature = "doors")]
