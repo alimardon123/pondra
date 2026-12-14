@@ -8829,7 +8829,7 @@ def own_iceberg():
     with server.load_table("default.ice").transaction() as tx:
         tx.set_properties({"commit.manifest.min-count-to-merge": "3"})
     for i in range(3):
-        q(f"INSERT INTO ice VALUES ({9100 + i}, 'merge')")
+        q(f"INSERT INTO ice (id, name) VALUES ({9100 + i}, 'merge')")  # (score, added above, left null)
     before_merge = (counted()["n"], counted()["s"])
     [x.stop() for x in (b, a)]  # (stopped, not killed: a node back alone first waits for what a killed leader's followers held)
     c = Node(lake, A.port, tier_secs=0.5).start()
@@ -40506,14 +40506,14 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "attached": 5, "clouds": 5, "ddlgaps": 5, "guard": 5, "learn": 5, "memorylake": 5, "plans": 5, "rejects": 5,
         "scripts": 5, "tiering": 5, "upserts": 5, "use_path": 5, "across": 4, "changes": 4, "fills_big": 4,
         "finishes": 4, "first": 4, "ids": 4, "jsons": 4, "minmax": 4, "registry": 4, "upsert": 4, "bi": 3, "inets": 3,
-        "insert": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
-        "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2, "planned": 2,
-        "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2, "table_checks": 2,
-        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "duckdb_forms": 1,
-        "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1, "names": 1, "onerow": 1,
-        "otherviews": 1, "own_iceberg": 1, "owned": 1, "point_upserts": 1, "pooled": 1, "prepared": 1, "registered": 1,
-        "remembered": 1, "rewrites": 1, "row_filters": 1, "signed": 1, "sqla": 1, "synced": 1, "transactions": 1,
-        "uuids": 1, "variables": 1, "vectors": 1, "versions": 1, "withwrites": 1}
+        "insert": 3, "own_iceberg": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2,
+        "external": 2, "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2,
+        "planned": 2, "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2,
+        "table_checks": 2, "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1,
+        "duckdb_forms": 1, "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1,
+        "names": 1, "onerow": 1, "otherviews": 1, "owned": 1, "point_upserts": 1, "pooled": 1, "prepared": 1,
+        "registered": 1, "remembered": 1, "rewrites": 1, "row_filters": 1, "signed": 1, "sqla": 1, "synced": 1,
+        "transactions": 1, "uuids": 1, "variables": 1, "vectors": 1, "versions": 1, "withwrites": 1}
 
 
 def all_tests():
