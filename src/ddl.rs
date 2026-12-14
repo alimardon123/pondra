@@ -1694,7 +1694,7 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
         (false, _) => None,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
-    let (puts, from, _) = set_aside(lake, name, &meta, kept, false).await?;
+    let (puts, from, _) = set_aside(lake, name, &meta, kept, false, purge).await?;
     let publish: &[String] = if meta.kept_by().is_some() { &[] } else { &meta.publish }; // (a kept table's metadata is its format's, none of ours to delete: I9)
     let copies = Copies::of(lake, name, meta.folder(name), publish).await?; // (their states go in this commit)
     let mut gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
@@ -1772,10 +1772,18 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: DEPENDS, owner: "ddl", holds: "an object another reads or calls, and who (dep/name/entry, dep/%fn/name/entry, dep/%task/name/entry)" },
     crate::records::Prefix { prefix: DEFAULT_KEY, owner: "ddl", holds: "a database's default setting for a rename's readers, 'object' or 'name' (ALTER DATABASE d SET (binding = …))" },
     crate::records::Prefix { prefix: FORMAT_DEFAULTS_KEY, owner: "ddl", holds: "a database's default table and file format for a new table (ALTER DATABASE d SET (default_table_format = …))" },
+    crate::records::Prefix { prefix: RELEASED, owner: "ddl", holds: "a registered table's folder its DROP handed back: its files are its engine's (rf/folder)" },
 ];
 
 /// Where the folders tables use are recorded: `fu/{folder}/{entry}`, the entry `t/{name}` or `dt/{name}/{at}`.
 pub(crate) const FOLDER_USES: &str = "fu/";
+
+/// Where a registered table's folder its DROP handed back is recorded (`rf/{folder}`, `Released`): the folder's files are another
+/// engine's, kept, until a register of its metadata takes the folder again (`write::kept_registered`).
+pub(crate) const RELEASED: &str = "rf/";
+
+/// The folders handed back (`RELEASED`), by `folder_part`.
+pub(crate) const RELEASED_FOLDERS: Of<Released> = Of::new(RELEASED);
 
 /// Who reads each object: `dep/{to}/{from}`, `to` a name the entry `from` (`q/shop.v`, `v/daily`, `k/feed`, `j/nightly`, `r/f`,
 /// `ix/i`, `sh/s`, `t/orders`, which reads the parents its links name) reads, escaped as `folder_part`; `dep/%/{from}` for SQL
@@ -1998,7 +2006,7 @@ fn folder_records(entry: &str, value: &[u8]) -> Vec<(String, Vec<u8>)> {
 fn folder_part(folder: &str) -> String { folder.replace('%', "%25").replace('/', "%2F") }
 
 /// `folder_part`'s inverse. `%2F` first: an escaped `%` is `%25`, and no `%2F` starts inside one (`%252F` is `%2F`, not `/`).
-fn folder_unpart(part: &str) -> String { part.replace("%2F", "/").replace("%25", "%") }
+pub(crate) fn folder_unpart(part: &str) -> String { part.replace("%2F", "/").replace("%25", "%") }
 
 /// The tables that use `folder`, and how: its records where the catalog keeps them (`folder_hook`), else from every table
 /// (a lake a guest leads: `pondra sql`).
@@ -2008,7 +2016,7 @@ pub async fn folder_used(lake: &Lake, folder: &str) -> Result<Vec<(String, Use)>
     }
     let from = format!("{FOLDER_USES}{}/", folder_part(folder));
     let to = format!("{FOLDER_USES}{}0", folder_part(folder));
-    Ok(lake.cat.scan::<String>(&from, &to).await?.into_iter().map(|(k, how)| {
+    let mut used: Vec<(String, Use)> = lake.cat.scan::<String>(&from, &to).await?.into_iter().map(|(k, how)| {
         let entry = &k[from.len()..];
         let name = match (entry.strip_prefix("t/"), entry.strip_prefix("dt/")) {
             (Some(n), _) => n,
@@ -2016,8 +2024,24 @@ pub async fn folder_used(lake: &Lake, folder: &str) -> Result<Vec<(String, Use)>
             _ => entry,
         };
         (name.to_string(), match how.as_str() { "own" => Use::Own, "shares" => Use::Shares, _ => Use::Kept })
-    }).collect())
+    }).collect();
+    if let Some(r) = lake.cat.get::<Released>(&released_key(folder)).await? {
+        used.push((r.name, Use::Released));
+    }
+    Ok(used)
 }
+
+/// A registered table's folder its DROP handed back (`rf/{folder}`, `RELEASED`): the table that held it, and when it was handed back.
+/// Its files are another engine's: the orphan sweep never takes them, a new table never gets the folder (`free_folder`), and a
+/// register of its metadata takes it again (`kept_registered`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Released {
+    pub name: String,
+    pub at_ms: u64,
+}
+
+/// The record that holds `folder` handed back (`Released`).
+pub(crate) fn released_key(folder: &str) -> String { RELEASED_FOLDERS.key(&folder_part(folder)) }
 
 /// A table's entries set aside as a drop sets them (leader, under the lock): kept to be undropped when `kept`, as `dt/` with
 /// its changed rows' old versions; taken out of every share (`shares::tables_moved`). The caller's commit deletes the table's own
@@ -2025,7 +2049,8 @@ pub async fn folder_used(lake: &Lake, folder: &str) -> Result<Vec<(String, Use)>
 /// find the table's copies, so nothing is unpublished here. Returns the puts, and the shares it left. An own table (`TableMeta::kept_by`)
 /// not kept is set aside too, for none (`keep_ms` 0, I9e): the next round deletes its folder whole (`tier::expire_with`), and until then
 /// its entry keeps the folder from a new table. `given`: ALTER TABLE … SET USING keeps the entry the table had (I12a, `give_out`), marked so (`Dropped::given`).
-pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool, given: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Option<String>)> {
+/// `purge`: the drop's PURGE (`Dropped::purge`), which a registered table's expiry needs to tell a hand-back from a delete.
+pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool, given: bool, purge: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Option<String>)> {
     let mut puts = vec![];
     let mut aside = None;
     if kept || meta.kept_by().is_some() {
@@ -2033,7 +2058,7 @@ pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: b
         let keep_ms = if kept { meta.retention_secs.map_or(KEEP_MS, |s| s * 1000) } else { 0 }; // (I9e: an own table purged)
         let deleted = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted(name))).await?;
         let key = format!("dt/{name}/{at_ms:020}");
-        puts.push((key.clone(), json(&Dropped { at_ms, keep_ms, meta: meta.clone(), deleted, by: crate::auth::name(), given })));
+        puts.push((key.clone(), json(&Dropped { at_ms, keep_ms, meta: meta.clone(), deleted, by: crate::auth::name(), given, purge })));
         aside = Some(key);
     }
     let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?; // (UNDROP doesn't share it again)
@@ -2073,6 +2098,9 @@ pub struct Dropped {
     /// this (`past::table`, I12b); never UNDROP (`undrop`) nor `pondra.dropped`, and its folder is the live table's (`tier::expire_with`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub given: bool,
+    /// Dropped with PURGE: a registered table's folder is then deleted whole at its expiry, not handed back (`RELEASED`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purge: bool,
 }
 
 /// Every dropped table still kept: (its name, what was kept), oldest first for each name.
@@ -2325,7 +2353,7 @@ pub(crate) async fn give_committed(lake: &Lake, lock: &crate::lake_lock::LakeLoc
         }
     };
     given_refused(lake, name, &meta, format).await?; // (what may list, follow, share or index it, made meanwhile)
-    let (mut puts, _, aside) = set_aside(lake, name, &meta, keeps(name, &meta, false), true).await?;
+    let (mut puts, _, aside) = set_aside(lake, name, &meta, keeps(name, &meta, false), true, false).await?;
     let mut own = meta.clone();
     own.ext = Some(crate::table_record::Spec { format: format.into(), urls: vec![path], options: Default::default() });
     // (its files are its format's now: the entry kept aside keeps what Pondra's named, its garbage too)
@@ -2846,6 +2874,8 @@ pub enum Use {
     Shares,
     /// A dropped table's, kept to be undropped (its own, its sources', its changed rows' old versions').
     Kept,
+    /// A registered table's folder its DROP handed back (`RELEASED`): its files are another engine's, and a register takes it again.
+    Released,
 }
 
 /// The tables that use each folder under `data/`, and how: the live tables, and the dropped ones kept to be undropped.
@@ -2868,6 +2898,9 @@ async fn folder_users_body(lake: &Lake) -> Result<std::collections::BTreeMap<Str
         for folder in std::iter::once(d.meta.folder(&n).to_string()).chain(d.meta.shares).chain(deleted) {
             users.entry(folder).or_default().push((n.clone(), Use::Kept));
         }
+    }
+    for (part, r) in RELEASED_FOLDERS.all(&lake.cat).await? {
+        users.entry(folder_unpart(&part)).or_default().push((r.name, Use::Released));
     }
     Ok(users)
 }

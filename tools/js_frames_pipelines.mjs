@@ -52,10 +52,15 @@ const PIPELINES = [
     .select("id", "user", "qty").unique("user", { keep: "last", maintainOrder: true }), true],
   ["sort, then unique(keep='last') of every column", (o) => o.sort(["user", "item"]).select("user", "item").unique(null, { keep: "last", maintainOrder: true }), true],
   ["drop, rename, cast", (o) => o.drop("ts", "region").rename({ qty: "n" }).cast({ n: "Float64" })],
+  ["casts to integers cut a fraction toward zero, as Polars does (2.5 is 2, -2.5 is -2)", (o) => o.filter(col("qty").isNotNull()).select("id", col("qty").sub(5).div(2).alias("h"), col("price").sub(20).alias("p"))
+    .select("id", col("h").cast("Int64").alias("h64"), col("h").cast("Int32").alias("h32"), col("p").cast("Int64").alias("p64"), col("p").cast("Int32").alias("p32"))],
   ["when / then / otherwise", (o) => o.select("id", when(col("qty").gt(6)).then(lit("big")).when(col("qty").gt(2)).then(lit("mid")).otherwise(lit("small")).alias("size"))],
   ["is_in, is_between, is_null, fill_null", (o) => o.select("id", col("item").isIn(["tea", "bun"]).alias("a"), col("price").isBetween(5, 10).alias("b"),
     col("qty").isNull().alias("c"), col("qty").fillNull(-1).alias("d"))],
   ["is_in a frame: IN (its query)", (o, u) => o.filter(col("user").isIn(u.filter(col("tier").eq("gold")).select("user"))).select("id", "user")],
+  ["negated is_in over a list with a NULL: the rows not found are kept", (o) => o.filter(col("qty").isIn([1, null]).not()).select("id", "qty")],
+  ["negated is_in over a frame whose column holds a NULL: the rows not found are kept", (o) => o.filter(col("qty").isIn(o.filter(col("id").lt(300))
+    .select(when(col("qty").gt(4)).then(col("qty")).otherwise(lit(null)).alias("qty"))).not()).select("id", "qty")],
   ["fill_null over the frame, drop_nulls", (o) => o.fillNull(0).dropNulls("region")],
   ["str: case, contains, starts_with, len, slice, replace_all", (o) => o.select("id", col("item").str.toUppercase().alias("up"), col("item").str.contains("ea").alias("ea"),
     col("item").str.startsWith("co").alias("co"), col("item").str.lenChars().alias("n"), col("item").str.slice(1, 2).alias("s"),
@@ -78,8 +83,6 @@ const PIPELINES = [
     col("price").sqrt().alias("s"), col("price").clip(5, 30).alias("c"))],
   ["SQL snippets inside frame methods", (o) => o.filter("qty > 2 AND item LIKE 't%'").withColumns("qty * price AS total")
     .groupBy("item").agg("sum(total) AS revenue", "count(*) AS n")],
-  ["casts to integers cut a fraction toward zero, as Polars does (2.5 is 2, -2.5 is -2)", (o) => o.filter(col("qty").isNotNull()).select("id", col("qty").sub(5).div(2).alias("h"), col("price").sub(20).alias("p"))
-    .select("id", col("h").cast("Int64").alias("h64"), col("h").cast("Int32").alias("h32"), col("p").cast("Int64").alias("p64"), col("p").cast("Int32").alias("p32"))],
   ["dt.epoch in s, ms and us: fractions, and before 1970 (floored)", (o, u, q, t) => t.select("id", col("ts").dt.epoch("s").alias("s"),
     col("ts").dt.epoch("ms").alias("ms"), col("ts").dt.epoch("us").alias("us"))],
 ];
