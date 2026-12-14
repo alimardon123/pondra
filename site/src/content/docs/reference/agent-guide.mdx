@@ -134,6 +134,10 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `ALTER DASHBOARD` | `ALTER DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `ALTER IDENTITY PROVIDER` | `ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one` (`0A000`) |
 | `ALTER PIPELINE` | `ALTER PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `ALTER TABLE IF EXISTS t SET ACCESS METHOD lance` | `CREATE TABLE … USING lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
+| `ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2'` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
+| `ALTER TABLE t SET ACCESS METHOD lance` | `CREATE TABLE … USING lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
+| `ALTER TABLE t SET USING iceberg LOCATION DEFAULT` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
 | `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
 | `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
