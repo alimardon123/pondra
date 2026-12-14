@@ -250,6 +250,37 @@ def pct(xs, p):
     return round(sorted(xs)[min(len(xs) - 1, int(len(xs) * p))] * 1000) if xs else None
 
 
+def verdict(strata, floor, *, draws=2000, seed=0):
+    """B against A from paired timings: (word, point, lo, hi). `strata` is a list of lists of (a, b) pairs, one list per
+    group that shares its order (ab_compare: each run's even rounds, and its odd rounds). The point is exp(mean over strata
+    of the median of log(b/a) in that stratum), so each load order weighs the same whatever its pair count. lo..hi is its
+    95% interval: `draws` stratified bootstrap resamples (each stratum resampled with replacement to its own size,
+    random.Random(seed): the same input gives the same answer), the 2.5th and 97.5th percentiles of the resampled points.
+    `floor` (>= 0) is the noise floor as a fraction: 'slower' when lo > 1 + floor, 'faster' when hi < 1 / (1 + floor),
+    'level' when 1 / (1 + floor) <= lo and hi <= 1 + floor, else 'inconclusive'. A pair with a or b <= 0 is skipped, and a
+    stratum with fewer than 2 usable pairs is dropped; with none left the answer is ('inconclusive', None, None, None)."""
+    groups = [[math.log(b / a) for a, b in s if a > 0 and b > 0] for s in strata]
+    groups = [g for g in groups if len(g) >= 2]
+    if not groups:
+        return ("inconclusive", None, None, None)
+
+    def point(gs):
+        return math.exp(statistics.mean(statistics.median(g) for g in gs))
+
+    rng = random.Random(seed)
+    points = sorted(point([[g[rng.randrange(len(g))] for _ in g] for g in groups]) for _ in range(draws))
+    p, lo, hi = point(groups), points[int(0.025 * draws)], points[int(0.975 * draws) - 1]
+    if lo > 1 + floor:
+        word = "slower"
+    elif hi < 1 / (1 + floor):
+        word = "faster"
+    elif 1 / (1 + floor) <= lo and hi <= 1 + floor:
+        word = "level"
+    else:
+        word = "inconclusive"
+    return (word, p, lo, hi)
+
+
 # ---------------------------------------------------------------- tests
 
 def crash():
