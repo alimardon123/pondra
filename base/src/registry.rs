@@ -151,9 +151,9 @@ pub fn get() -> &'static Registry {
 }
 
 /// The refusal of what needs a part this build leaves out, in its one form (his 12-09 rule: name the part, and the one fix):
-/// 0A000, as a feature this build lacks. `needs` says what was asked and the part it needs (`ATTACH … needs Iceberg's
-/// catalogs`); every hook's miss that refuses calls this.
-pub fn left_out(needs: &str) -> anyhow::Error { crate::codes::coded("0A000", format!("{needs}, which this build leaves out: the full build has it")) }
+/// 0A000, as a feature this build lacks, ending as every lean refusal does (`codes::IN_THE_STANDARD_BUILD`). `needs` says what
+/// was asked and the part it needs (`ATTACH … needs Iceberg's catalogs`); every hook's miss that refuses calls this.
+pub fn left_out(needs: &str) -> anyhow::Error { crate::codes::coded("0A000", format!("{needs}, which this build leaves out: {}", crate::codes::IN_THE_STANDARD_BUILD)) }
 
 /// Is this program a floor's own unit tests (`Built::unit_tests`)? Only they take a test's fixed machine
 /// (`machine::process`); a program built with the `testing` feature for its integration tests runs as a host's would.

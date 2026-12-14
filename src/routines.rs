@@ -2076,6 +2076,18 @@ mod tests {
     use crate::expander::named_apart;
     use crate::text::args;
 
+    /// Every own procedure an extension adds keeps its names in one of `KEPT`'s lists, so a build without its part refuses a
+    /// user's procedure under them too (`create`): one added later with a list of its own would leave a lean build free to
+    /// take its names, and a swap to the full build would find them taken (12-13 audit L10).
+    #[test]
+    fn every_own_procedures_names_are_kept_for_a_build_without_its_part() {
+        let own = &crate::registry::get().find::<OwnProcedures>().expect("the project part's own procedures").0;
+        assert!(!own.is_empty());
+        for p in own {
+            assert!(KEPT.contains(&p.names), "{:?}: keep its names in routines' KEPT", p.names);
+        }
+    }
+
     /// A parameter bound typed is the constant its literal plans to (`typed`), the value the same parameter bound into the
     /// text is planned to, for each kind of JSON value: a number as DataFusion reads one (an integer, else a decimal as
     /// written). A list and an expression are bound into the text.
