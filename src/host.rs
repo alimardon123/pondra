@@ -194,7 +194,13 @@ impl crate::lake_state::LakeState for MeasureViews {
 
 /// The views with measures a lake holds, by local name (`sales`, or `crm.sales`). Read again only after a commit, as
 /// `routines::listed` is: every query asks.
-pub(crate) async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn own_measure_views<'a>(lake: &'a Lake) -> futures::future::BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>> {
+    Box::pin(own_measure_views_body(lake))
+}
+
+/// `own_measure_views`'s body, as its box polls it.
+async fn own_measure_views_body(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
     let seen = lake.state::<MeasureViews>()?;
     let version = lake.cat.version();
     if let (Some(v), Some((at, all))) = (version, seen.0.lock().unwrap().as_ref()) {

@@ -568,7 +568,13 @@ pub async fn apply(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
 /// prove of a recursive one.
 fn apply_boxed<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { Box::pin(apply(lake, d, by)) }
 
-async fn carry_out(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn carry_out<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(carry_out_body(lake, d, by))
+}
+
+/// `carry_out`'s body, as its box polls it.
+async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
     if let Some((what, name)) = in_another(lake, &d) {
         let db = name.split('.').next().unwrap_or_default();
         return Err(crate::codes::coded("0A000", format!("{what} {name}: {db} is an attached lake, whose tables, views and routines are made, dropped and changed from a node of that lake (from here, its rows are written and its tables made with CREATE TABLE)")));
