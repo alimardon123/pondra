@@ -1,4 +1,5 @@
-//! One pacer for a node's background work (R1, step 11): the merges and compactions that keep its tables' files few. Each
+//! One pacer for a node's background work (R1, step 11): the merges and compactions that keep its tables' files few, and
+//! the monitors' key counts (`monitors::count_keys`), which read whole tables. Each
 //! piece of that work (`slice`) is timed, and when the node's foreground ran meanwhile (a statement, rows written), paced
 //! work starts again only once the work has had its share of the time since (`PONDRA_BACKGROUND_SHARE`, a quarter): a
 //! slice of d owes a rest of d·(1−s)/s. An idle node runs it flat out. Work that writes wait on (a fold of the log's rows
@@ -12,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// The kinds of work paced (`tier::Kind`'s), as `/metrics` labels them.
-pub const KINDS: [&str; 5] = ["merge", "compact", "squash", "positions", "history"];
+/// The kinds of work paced (`tier::Kind`'s, and the monitors' counts of the rows that break a key fact), as `/metrics`
+/// labels them.
+pub const KINDS: [&str; 6] = ["merge", "compact", "squash", "positions", "history", "keys"];
 
 /// The share of a node's time its background work takes while its foreground runs, unless `PONDRA_BACKGROUND_SHARE` says.
 pub const SHARE: f64 = 0.25;
@@ -135,8 +137,11 @@ mod tests {
         assert!(!p.due(), "three times the slice's time, at a quarter");
         tokio::time::sleep(Duration::from_millis(2)).await;
         assert!(p.due(), "and then goes again");
+        slice(&node, "keys", tokio::time::sleep(Duration::from_millis(50))).await;
         let times = p.times();
         assert_eq!((times[0].0, times[0].2), ("merge", 0.0));
         assert!(times[0].1 >= 0.1 && times[1].1 >= 0.1 && (times[1].2 - 0.3).abs() < 0.01, "{times:?}");
+        assert_eq!((times[5].0, times[5].2), ("keys", 0.0), "a key count is a kind of its own, here with the foreground idle");
+        assert!((times[5].1 - 0.05).abs() < 0.01, "{times:?}");
     }
 }

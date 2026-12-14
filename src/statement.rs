@@ -147,7 +147,13 @@ enum Ran {
 /// each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
 /// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), a script's statement's
 /// (`codes::placed`), and one statement's as a plain statement's (`spanned`), E1.
-async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn ran<'a>(app: &'a App, req: Request, how: How<'a>, who: Who, takes: Takes<'a>, as_sent: bool) -> futures::future::BoxFuture<'a, Result<Ran>> {
+    Box::pin(ran_body(app, req, how, who, takes, as_sent))
+}
+
+/// `ran`'s body, as its box polls it.
+async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;

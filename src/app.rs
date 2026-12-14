@@ -717,7 +717,13 @@ impl App {
     /// for other engines, then merge and expire what everything has consumed (leader): the tier step, then the
     /// compaction step (`tier_step`, `compact_step`). A tier step that fails outright ends the round, as it always has.
     /// Its tier step leaves no table out, and may let a merge in flight go: that merge goes again at the next compaction step.
-    pub async fn tier_all(&self, min_rows: u64) -> anyhow::Result<u64> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    pub fn tier_all(&self, min_rows: u64) -> futures::future::BoxFuture<'_, anyhow::Result<u64>> {
+        Box::pin(self.tier_all_body(min_rows))
+    }
+
+    /// `tier_all`'s body, as its box polls it.
+    async fn tier_all_body(&self, min_rows: u64) -> anyhow::Result<u64> {
         let mut failed = vec![];
         let (rows, tiered, publish) = self.tier_step(min_rows, false, &mut failed).await?;
         let (merges, expire) = self.compact_step(&mut failed).await?;
@@ -858,7 +864,13 @@ impl App {
     }
 
     /// The leader's turn at its views: each filled from the rows already there, stream joins, views kept by key.
-    async fn keep_views(&self) -> anyhow::Result<()> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn keep_views(&self) -> futures::future::BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(self.keep_views_body())
+    }
+
+    /// `keep_views`'s body, as its box polls it.
+    async fn keep_views_body(&self) -> anyhow::Result<()> {
         match &self.seq {
             Some(seq) => {
                 crate::views::fill_all(self).await?; // (the leader: views filled from the rows already there)
