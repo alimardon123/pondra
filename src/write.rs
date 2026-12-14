@@ -473,7 +473,11 @@ async fn table_def_as(lake: &Lake, name: &str, spec: &str, defer: bool, dropped:
     }
     if let Err(e) = lake.cat.commit(puts, &[]).await {
         if let Some((path, _)) = &copy {
-            lake.delete(path).await; // (named by nothing: the table wasn't made)
+            // (named by nothing once the table wasn't made; a commit's error can be unsure, its entry landed, so not while it names the copy)
+            let named = lake.cat.get::<TableMeta>(&table_key(name)).await.ok().flatten().is_some_and(|m| m.ext.as_ref().is_some_and(|e| e.urls.first() == Some(path)));
+            if !named {
+                lake.delete(path).await;
+            }
         }
         return Err(e);
     }
