@@ -93,14 +93,14 @@ impl Own<'_> {
     /// The metadata at `pointer` (lake-relative), and its URL as the next metadata's `metadata-log` names it.
     async fn read(&self, pointer: &str) -> Result<(String, Value)> { crate::table_formats::own_metadata(&self.app.lake, self.table, pointer).await }
 
-    /// The pointer moved from the metadata at `at` to `to`, the file `commit_file` put after it (both full URLs): the leader's
-    /// answer (`App::record_pointer`).
-    async fn point(&self, at: &str, to: &str, job: &str) -> Result<Value> {
+    /// The pointer moved from the metadata at `at` to `to`, the file `commit_file` put after it (both full URLs), its snapshot having
+    /// added `rows`: the leader's answer (`App::record_pointer`).
+    async fn point(&self, at: &str, to: &str, job: &str, rows: u64) -> Result<Value> {
         let lake = &self.app.lake;
         let inside = |u: &str| lake.inside(u).with_context(|| format!("{}: its metadata {u} isn't in the lake", self.table));
         let (from, to) = (inside(at)?, inside(to)?);
         crate::store::maybe_crash("after_own_metadata_put", &lake.node); // (the sim's: a member gone between its metadata and its pointer)
-        self.app.record_pointer(crate::adopt::Pointer { table: self.table.to_string(), job: job.to_string(), from, to, columns: vec![] }).await
+        self.app.record_pointer(crate::adopt::Pointer { table: self.table.to_string(), job: job.to_string(), from, to, columns: vec![], rows: Some(rows) }).await
     }
 }
 
@@ -252,7 +252,7 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                     return Ok(json!({"rows": rows, "snapshot": snapshot_id, "staged": staged}));
                 }
                 (Way::Own(o), Some(to)) => {
-                    let out = o.point(&at, &to, job).await?;
+                    let out = o.point(&at, &to, job, rows).await?;
                     if let Some(head) = out["at"].as_str().filter(|_| out["duplicate"] == true) {
                         // (this job's move landed meanwhile, from another run of it: its snapshot, as `done` answers a retry)
                         let (_, m) = way.kept(o.read(head)).await?;

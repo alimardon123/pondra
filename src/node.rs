@@ -955,6 +955,12 @@ mod tests {
             assert_eq!(needs.len(), 1);
             assert_eq!(needs[0].1, Need::Python);
             assert_eq!(lacked, Some(Need::Python));
+            // (one reading a view that calls f, through another view, needs it too: 12-14 audit L1)
+            let view = |sql: &str| crate::store::json(&serde_json::json!({"sql": sql}));
+            app.lake.cat.commit(vec![("q/vf".to_string(), view("SELECT f(k) AS y FROM t")), ("q/vv".to_string(), view("SELECT y FROM vf"))], &[]).await.unwrap();
+            let (nodes, needs, _) = crate::spmd::offering(&m, &app.lake, "SELECT y + 1 FROM vv", None, names(&["b", "c"])).await.unwrap();
+            assert_eq!((nodes, needs.len()), (names(&["b"]), 1));
+            app.lake.cat.commit(vec![], &["q/vf".to_string(), "q/vv".to_string()]).await.unwrap();
             // (a statement calling no function that needs a fact goes to every member given)
             let (nodes, needs, lacked) = crate::spmd::offering(&m, &app.lake, "SELECT k FROM t", None, names(&["b", "c"])).await.unwrap();
             assert_eq!((nodes, needs.len(), lacked), (names(&["b", "c"]), 0, None));
@@ -6417,8 +6423,9 @@ mod tests {
         .await
     }
 
-    /// 12-10 audit leftover (after M2): a task whose progress can't be read stops no other task's run. Its error is the
-    /// job's once the others' runs end (`tasks::run_all`), naming it.
+    /// 12-10 audit leftover (after M2): a task whose progress can't be read stops no other task's run. Its error is its own
+    /// turn's (12-12 audit L3): a failed row in the run log naming it, and its backoff alone, never the job's, which would hold
+    /// every task on the node (`tasks::run_all`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreadable_task_progress_stops_no_other_run() {
         crate::auth::as_node(async {
@@ -6434,14 +6441,26 @@ mod tests {
             lake.cat.commit(vec![(crate::store::producer_key("task:a"), b"not a mark".to_vec())], &[]).await.unwrap();
             run_sql(&app, &node, "INSERT INTO src VALUES (1), (2), (3)").await.unwrap();
             for _ in 0..200 {
-                let e = crate::tasks::run_all(&app).await.expect_err("a's progress is unreadable");
-                assert!(format!("{e:#}").contains("streaming task task:a's progress"), "{e:#}");
+                crate::tasks::run_all(&app).await.expect("a's unreadable progress is its turn's failure, not the job's");
                 if run_sql(&app, &node, "SELECT count(*) FROM tb").await.unwrap() == "3" {
                     break;
                 }
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM tb").await.unwrap(), "3", "b runs though a's turn fails");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ta").await.unwrap(), "0");
+            let k = app.lake.state::<crate::tasks::Kept>().unwrap();
+            assert!(matches!(k.turn_of("task:a"), Some((n, true)) if n >= 1), "a's turn backs off: {:?}", k.turn_of("task:a"));
+            assert_eq!(k.turn_of("task:b"), Some((0, false)), "b's turn is its own");
+            let sql = "SELECT job || ' ' || status || ' ' || error FROM pondra.runs WHERE kind = 'stream_task' AND status = 'failed'";
+            let mut got = vec![];
+            for _ in 0..34 {
+                got = run_log_texts(&app, sql).await.unwrap();
+                if !got.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert!(got.iter().flatten().any(|r| r.starts_with("task:a failed ") && r.contains("streaming task task:a's progress")), "its row says why: {got:?}");
             marks.abort();
         })
         .await
@@ -9022,10 +9041,18 @@ mod tests {
             // (1: an order for c8, in the log alone: stage 1 says nothing of it, stage 2 spans it as its rows do, from the
             // tail this node keeps of o, read through it first)
             run("INSERT INTO o VALUES (9001, 8, 3)".into()).await;
-            run("SELECT * FROM o".into()).await;
             let o = lake.cat.meta(&crate::store::table_key("o")).await.unwrap().unwrap();
             let kept = || crate::query::kept_tail(&lake, &o, "o", o.tiered, lake.visible()).unwrap();
-            assert!(kept().is_some_and(|rows| rows.iter().map(|b| b.num_rows()).sum::<usize>() >= 1), "o's tail kept through its INSERT");
+            let held = || kept().is_some_and(|rows| rows.iter().map(|b| b.num_rows()).sum::<usize>() >= 1);
+            // (read through again while it isn't kept: this process's other tests' lakes can make its caches give memory back,
+            // `ledger::Charged`, and a weighing without it spans the same, as `unkept` below checks)
+            for _ in 0..5 {
+                run("SELECT * FROM o".into()).await;
+                if held() {
+                    break;
+                }
+            }
+            assert!(held(), "o's tail kept through its INSERT");
             let w = weighed_bound(&lake, "jb", "an order in the log").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (None, long(8, 8), long(8, 8), 1));
             assert_eq!((w.reads[1], &w.spans[1]), (w.reads[2], &w.spans[2]), "stage 2: tight");
@@ -13450,7 +13477,7 @@ mod tests {
             let dir = first.rsplit_once('/').unwrap().0.to_string();
             let next = format!("{dir}/00001-moved.metadata.json");
             app.lake.put(&next, serde_json::to_vec(&body).unwrap()).await.unwrap();
-            let p = |table: &str, job: &str, from: &str, to: &str| crate::adopt::Pointer { table: table.into(), job: job.into(), from: from.into(), to: to.into(), columns: vec![] };
+            let p = |table: &str, job: &str, from: &str, to: &str| crate::adopt::Pointer { table: table.into(), job: job.into(), from: from.into(), to: to.into(), columns: vec![], rows: None };
             let out = app.record_pointer(p("ice", "move-1", &first, &next)).await.unwrap();
             assert_eq!(out["committed"], true, "{out}");
             assert_eq!(own_metadata(&app, "ice").await.0, next);
@@ -13581,6 +13608,32 @@ mod tests {
             std::fs::write(&csv, "a,b\n8,r\n").unwrap();
             crate::ext::scope(true, run_sql(&app, &node, &format!("INSERT INTO ice SELECT a, b FROM read_csv('{}')", csv.display()))).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT b FROM ice WHERE a = 8").await.unwrap(), "r");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// COPY INTO an own Iceberg table keeps each file's load record in its pointer's commit, with the rows it loaded (12-14 audit M3):
+    /// `pondra.loads` names it, and a run again loads nothing and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_into_an_own_iceberg_table_keeps_its_load_record() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
+            let outside = std::env::temp_dir().join(format!("pondra-m3-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let csv = outside.join("rows.csv");
+            std::fs::write(&csv, "a,b\n1,x\n2,y\n").unwrap();
+            let copy = format!("COPY INTO ice FROM '{}' (FORMAT csv, HEADER true)", csv.display());
+            let first = crate::ext::scope(true, run_sql(&app, &node, &copy)).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2", "{first}");
+            assert_eq!(run_sql(&app, &node, "SELECT rows FROM pondra.loads WHERE name = 'ice'").await.unwrap(), "2", "its record, with its rows");
+            let again = crate::ext::scope(true, run_sql(&app, &node, &copy)).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2", "{again}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM pondra.loads WHERE name = 'ice'").await.unwrap(), "1");
             std::fs::remove_dir_all(&outside).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
@@ -14356,11 +14409,19 @@ mod tests {
             for i in 0..50 {
                 run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({})", 100 + i)).await.unwrap();
                 upkeep().await.unwrap();
-                let_go().await;
-                let objects = under(&app, &folder).await;
-                let metas = objects.iter().filter(|p| p.ends_with(".metadata.json")).count();
-                let snaps = objects.iter().filter(|p| p.contains("/metadata/snap-")).count();
-                assert_eq!((metas, snaps), (1, 1), "{objects:?}");
+                // (a statement that answered still holds the files let go since it began until its session's last task drops it,
+                // `readings`: under load, as a debug build's, a moment after its answer, so they are let go again until they go,
+                // as the upkeep race's test does)
+                let (mut objects, mut kept) = (vec![], (0, 0));
+                for _ in 0..20 {
+                    let_go().await;
+                    objects = under(&app, &folder).await;
+                    kept = (objects.iter().filter(|p| p.ends_with(".metadata.json")).count(), objects.iter().filter(|p| p.contains("/metadata/snap-")).count());
+                    if kept == (1, 1) {
+                        break;
+                    }
+                }
+                assert_eq!(kept, (1, 1), "{objects:?}");
                 let parquets = objects.iter().filter(|p| p.ends_with(".parquet")).count();
                 assert_eq!(parquets, i + 2, "every row's file is live: {objects:?}");
             }
@@ -14381,6 +14442,8 @@ mod tests {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
+            let before_ms = crate::log::now_ms();
+            sleep3().await;
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
             run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
             sleep3().await;
@@ -14416,7 +14479,17 @@ mod tests {
             let e = run_sql(&app, &node, &format!("SELECT a FROM ice AT (TIMESTAMP => to_timestamp_millis({pin_ms}))")).await.expect_err("the pin's moment is let go");
             assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
             assert!(format!("{e:#}").contains("its past is kept from"), "{e:#}");
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
+            // (a pin from before the table holds none of it: its reader reads no table, 12-14 audit M1)
+            let old = crate::branch::Pin { ms: before_ms, ..pin };
+            app.lake.cat.commit(vec![("pn/i9g".to_string(), crate::store::json(&old))], &[]).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (5)").await.unwrap();
+            let held = crate::pins::held(&app.lake).await.unwrap();
+            assert_eq!(held.map(|h| h.0), Some(before_ms), "{held:?}");
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms() + UPKEEP_LATER, 0, held, false, &app.lock).await.unwrap();
+            let (kept, _) = snapshots_of(&own_metadata(&app, "ice").await.1);
+            assert_eq!(kept.len(), 1, "only the current one: {kept:?}");
+            app.lake.cat.commit(vec![], &["pn/i9g".to_string()]).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "5");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
@@ -14661,6 +14734,18 @@ mod tests {
             own_out(&app, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await;
             let (p0, _) = own_metadata(&app, "ice").await;
             let dir = p0.rsplit_once('/').unwrap().0.to_string();
+            // (a leader from before would drop the pointer's move and answer COMMIT: refused below the format, nothing staged; a
+            // follower, whose catalog is read-only, only finds it raised)
+            let follower = crate::store::Lake::open(&app.lake.url, false, false, app.lake.node.clone()).await.unwrap();
+            let e = crate::write::raised(&follower, crate::format::OWN_TXNS, "it", "run it through the leader").await.expect_err("not raised by a follower");
+            assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("which only its leader moves it to"), "{e:#}");
+            crate::format::as_if_a_node_knew(&app.lake, crate::format::OWN_TXNS - 1);
+            own_s(&app, "BEGIN").await;
+            let e = Box::pin(in_session(&app, "t", "INSERT INTO ice VALUES (1, 'x')")).await.expect_err("below the format");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains(&format!("format {}", crate::format::OWN_TXNS)), "{e:#}");
+            own_s(&app, "ROLLBACK").await;
+            crate::format::as_if_a_node_knew(&app.lake, crate::format::OWN_TXNS);
             own_s(&app, "BEGIN").await;
             own_s(&app, "INSERT INTO ice VALUES (1, 'x')").await;
             own_s(&app, "INSERT INTO ice (b, a) VALUES ('y', 2)").await;
@@ -15013,6 +15098,7 @@ mod tests {
                 ("CREATE TABLE r (a INT NOT NULL)", "NOT NULL"),
                 ("CREATE TABLE r (a INT) WITH (cluster_by = 'a')", "CLUSTER BY"),
                 ("CREATE TABLE r (a INT) WITH (publish = 'delta')", "publish"),
+                ("CREATE TABLE r (a INT, ip INET)", "a column of type INET"),
             ] {
                 run_sql(&app, &node, made).await.unwrap_or_else(|e| panic!("{made}: {e:#}"));
                 let e = run_sql(&app, &node, "ALTER TABLE r SET USING iceberg").await.expect_err(made);

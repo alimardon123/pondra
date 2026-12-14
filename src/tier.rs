@@ -1671,14 +1671,20 @@ pub(crate) async fn own_upkeep(lake: &Lake, name: &str, now: u64, grace_ms: u64,
 
 /// (I9g) `own_upkeep`'s reads, outside the lake's lock: the pointer its entry has (`from`), and its format's upkeep there
 /// (`TableFormat::upkeep`), which lets go of the snapshots no longer current by its retention's start (its `retention`, else
-/// `ddl::KEEP_MS`, at least the lake's grace `grace_ms`) or by the oldest pinned moment (`held`) if that is earlier, though not before the
-/// table was made (a reader older than it reads none of it); and of its past metadata current only before the grace. None: no such
-/// table, or one its format keeps none up of.
+/// `ddl::KEEP_MS`, at least the lake's grace `grace_ms`) or by the oldest pinned moment (`held`) if that is earlier; and of its past
+/// metadata current only before the grace. A pin older than the table holds none of it (its reader reads no table), so pins that
+/// all are hold nothing (12-14 audit M1: a branch's or a backup's from before turned its expiry off); with one since too, of which
+/// `held` gives no more than the span, it is held from its making. None: no such table, or one its format keeps none up of.
 pub(crate) async fn own_read(lake: &Lake, name: &str, now: u64, grace_ms: u64, held: Option<(u64, u64)>, orphans: bool) -> Result<Option<(String, crate::table_formats::Upkept)>> {
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(None) };
     let Some(upkeep) = meta.kept_by().and_then(crate::table_formats::named).and_then(|f| f.upkeep) else { return Ok(None) };
     let Some(from) = meta.ext.as_ref().and_then(|s| s.urls.first()).cloned() else { return Ok(None) };
-    let pinned = held.map_or(u64::MAX, |p| p.0).max(meta.made.map_or(0, |m| m.1)); // (a reader older than the table reads none of it)
+    let made = meta.made.map_or(0, |m| m.1);
+    let pinned = match held {
+        Some((oldest, _)) if oldest >= made => oldest,
+        Some((_, newest)) if newest >= made => made,
+        _ => u64::MAX,
+    };
     let keep = crate::table_formats::Keep {
         snapshots_from: now.saturating_sub(keep_ms(&meta).max(grace_ms)).min(pinned),
         metadata_from: now.saturating_sub(grace_ms).min(pinned),
