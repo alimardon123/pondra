@@ -10741,6 +10741,17 @@ mod tests {
                 assert_eq!(rows(&format!("{t}b")).await, ["1:4:-", "2:6:true", "7:0:false", "107:0:false", "108:0:false"], "{t}b: *");
                 let (got, why) = run(format!("MERGE INTO {t} USING (VALUES (2, 1), (2, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED AND s.x = 1 THEN UPDATE SET v = 6")).await.expect_err("twice");
                 assert!(got == "21000" && why.contains("MERGE command cannot affect row a second time"), "{t}: {got} {why}");
+                // (a plain value beside a WHEN that fails on the rows it doesn't take: the matched row's d is 0, never met by `10 / d`)
+                run(format!("CREATE TABLE {t}p (id BIGINT{key}, v BIGINT, s TEXT)")).await.unwrap();
+                run(format!("INSERT INTO {t}p VALUES (1, 4, 'a')")).await.unwrap();
+                run(format!("MERGE INTO {t}p USING (VALUES (1, 0), (15, 3)) AS s(id, d) ON {t}p.id = s.id WHEN MATCHED THEN UPDATE SET v = s.d WHEN NOT MATCHED AND 10 / s.d > 1 THEN INSERT VALUES (s.id, s.d, 'w')")).await.unwrap_or_else(|e| panic!("{t}p: {e:?}"));
+                assert_eq!(rows(&format!("{t}p")).await, ["1:0:a", "15:3:w"], "{t}p");
+                // (a NOT MATCHED value naming the target is still refused, as the query that plans it on the source alone refuses it)
+                run(format!("CREATE TABLE {t}r (id BIGINT{key}, v BIGINT)")).await.unwrap();
+                run(format!("INSERT INTO {t}r VALUES (1, 1)")).await.unwrap();
+                let named = format!("MERGE INTO {t}r USING (VALUES (2)) AS s(id) ON {t}r.id = s.id WHEN MATCHED THEN UPDATE SET v = 9 WHEN NOT MATCHED THEN INSERT VALUES (s.id, {t}r.v)");
+                run(named.clone()).await.expect_err(&named);
+                assert_eq!(run_sql(&app, &node, &format!("SELECT CAST(id AS TEXT) || ':' || CAST(v AS TEXT) FROM {t}r ORDER BY id")).await.unwrap(), "1:1", "{t}r: nothing written");
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
@@ -10780,7 +10791,12 @@ mod tests {
                     WHEN MATCHED THEN UPDATE SET ts = spark_compared(s.v, x.ts, {z}) WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.v, {z}))")).await;
                 run(format!("MERGE INTO {t} AS x USING (VALUES (9, DATE '2024-01-10')) AS s(id, d) ON x.id = s.id \
                     WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (spark_stored(s.id, {z}), spark_stored(s.d, {z}))")).await;
-                assert_eq!(rows(t).await, ["2:1704823200", "8:1704736800", "9:1704873600"], "{t}");
+                // (a source column's mark kept by a plain INSERT value, and one clause mixing a plain value with a function)
+                run(format!("MERGE INTO {t} AS x USING (SELECT spark_stored(id, {z}) AS id, spark_stored(v, {z}) AS v FROM (VALUES (10, '2024-01-10 10:00:00')) AS w(id, v)) AS s ON x.id = s.id \
+                    WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, s.v)")).await;
+                run(format!("MERGE INTO {t} AS x USING (VALUES (11, '2024-01-11 10:00:00')) AS s(id, v) ON x.id = s.id \
+                    WHEN MATCHED THEN UPDATE SET ts = s.v WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (s.id, spark_stored(s.v, {z}))")).await;
+                assert_eq!(rows(t).await, ["2:1704823200", "8:1704736800", "9:1704873600", "10:1704909600", "11:1704996000"], "{t}");
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);

@@ -470,6 +470,35 @@ fn expr(text: &str) -> Option<ast::Expr> {
     Parser::new(&GenericDialect {}).try_with_sql(text).ok()?.parse_expr().ok()
 }
 
+/// Is a value one that can't fail (a column, a literal, NULL): no CASE need take it (`one_pass`)?
+fn plain_value(text: &str) -> bool {
+    match expr(text) {
+        Some(ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)) => true,
+        Some(ast::Expr::Value(v)) => matches!(v.value, ast::Value::Number(..) | ast::Value::SingleQuotedString(_) | ast::Value::Boolean(_) | ast::Value::Null),
+        _ => false,
+    }
+}
+
+/// The name a MERGE's source is read by (its alias, else its table's last part, as `merge_of` takes it), if it has one.
+fn source_name(source: &str) -> Option<ast::Ident> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    match Parser::new(&GenericDialect {}).try_with_sql(source).ok()?.parse_table_factor().ok()? {
+        ast::TableFactor::Table { name, alias, .. } => alias.map(|a| a.name).or_else(|| name.0.last()?.as_ident().cloned()),
+        ast::TableFactor::Derived { alias, .. } => alias.map(|a| a.name),
+        _ => None,
+    }
+}
+
+/// Can a NOT MATCHED clause's values be taken with no marks query (`one_pass`): each plain, and each column one the source's
+/// (`s.c`: a bare name, or one with more parts, is not).
+fn from_source(values: &[String], source: Option<&ast::Ident>) -> bool {
+    values.iter().all(|v| match expr(v) {
+        Some(ast::Expr::CompoundIdentifier(p)) => p.len() == 2 && source.is_some_and(|s| same_name(&p[0], s)),
+        Some(ast::Expr::Identifier(_)) => false,
+        _ => plain_value(v),
+    })
+}
+
 /// The terms an AND joins, through parentheses (any other condition is one term).
 fn conjuncts<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) {
     match e {
@@ -1225,14 +1254,22 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     // worked out only for the rows of its kind no earlier clause of its kind took, its value only for the rows it takes. A
     // CASE's WHEN is evaluated on the rows no earlier WHEN held for, and its THEN on those its WHEN holds for, where an AND
     // works out both of its sides on every row (a WHEN NOT MATCHED's `10 / s.d > 1` on a matched row whose d is 0: 11-29 audit M1).
-    let when = |c: &Clause| format!("coalesce(({}), false)", c.when.as_deref().unwrap_or("true"));
+    let when = |c: &Clause| match &c.when {
+        None => "true".to_string(),
+        Some(w) => format!("coalesce(({w}), false)"),
+    };
     let taken = |i: usize, column: &str, then: &str| {
         let c = &m.clauses[i];
+        let boolean = meta.columns().find(|(n, _)| *n == column).is_some_and(|(_, t)| t.eq_ignore_ascii_case("Boolean"));
+        // (a value that can't fail, `plain_value`, needs no CASE: only the rows the clause takes are read, `news_of`)
+        if !boolean && plain_value(then) {
+            return format!("({then})");
+        }
         let other = if c.kind == Kind::Matched { format!("NOT ({matched})") } else { matched.clone() };
         let earlier: String = m.clauses[..i].iter().filter(|e| e.kind == c.kind).map(|e| format!(" WHEN {} THEN NULL", when(e))).collect();
         // (a boolean's CASE goes through a whole number: DataFusion turns a CASE of booleans with fewer than three WHENs into
         // ANDs, which work out its value on every row: 11-30 audit M1)
-        match meta.columns().find(|(n, _)| *n == column).is_some_and(|(_, t)| t.eq_ignore_ascii_case("Boolean")) {
+        match boolean {
             true => format!("CAST(CASE WHEN {other} THEN NULL{earlier} WHEN {} THEN CAST(CAST(({then}) AS BOOLEAN) AS TINYINT) END AS BOOLEAN)", when(c)),
             false => format!("CASE WHEN {other} THEN NULL{earlier} WHEN {} THEN ({then}) END", when(c)),
         }
@@ -1254,8 +1291,21 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     }
     // (the clause a row takes, each kind's WHENs worked out only on its own rows, in order)
     let of_kind = |k: Kind| {
-        let whens: Vec<String> = m.clauses.iter().enumerate().filter(|(_, c)| c.kind == k).map(|(i, c)| format!("WHEN {} THEN {i}", when(c))).collect();
-        if whens.is_empty() { "NULL".to_string() } else { format!("CASE {} END", whens.join(" ")) }
+        // (a clause with no WHEN takes every row left: the clauses after it are never reached)
+        let mut whens: Vec<String> = vec![];
+        let mut otherwise = None;
+        for (i, c) in m.clauses.iter().enumerate().filter(|(_, c)| c.kind == k) {
+            if c.when.is_none() {
+                otherwise = Some(i);
+                break;
+            }
+            whens.push(format!("WHEN {} THEN {i}", when(c)));
+        }
+        match (whens.is_empty(), otherwise) {
+            (true, None) => "NULL".to_string(),
+            (true, Some(i)) => i.to_string(),
+            (false, _) => format!("CASE {}{} END", whens.join(" "), otherwise.map_or(String::new(), |j| format!(" ELSE {j}"))),
+        }
     };
     items.push(format!("CASE WHEN {matched} THEN {} ELSE {} END AS __clause", of_kind(Kind::Matched), of_kind(Kind::NotMatched)));
     let from = if every_matched { format!("FROM {t} JOIN {s} ON {on}") } else { format!("FROM {s} LEFT JOIN {t} ON {on}") };
@@ -1265,12 +1315,20 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     // it is planned on the source first, so one that names the target is refused as it is there, not read as NULL here.
     // Its values' own fields, each column's, are kept (`marks`): the CASE a clause's value is taken in drops what a field
     // says of its value, as a MERGE's INSERT in a Spark session's zone marks its text (`fit::strict_from`, 12-05 audit H3).
-    let mut marks = vec![vec![]; writes.len()];
+    // (a clause whose values are plain source columns or literals, and that has no WHEN, names nothing that query refuses and
+    // has no CASE to drop a mark: no query, and `news_of` reads the batch's own fields, None)
+    let source = source_name(&m.source);
+    let mut marks = vec![Some(vec![]); writes.len()];
     for (i, (c, w)) in m.clauses.iter().zip(&writes).enumerate().filter(|(_, (c, _))| c.kind == Kind::NotMatched) {
         let Writes::Row(values) = w else { continue };
-        let values: Vec<String> = cols.iter().zip(values).enumerate().map(|(i, (c, v))| format!("({}) AS __v{i}", crate::rules::rows::value(meta, c, v))).collect();
+        let values: Vec<String> = cols.iter().zip(values).map(|(col, v)| crate::rules::rows::value(meta, col, v)).collect();
+        if c.when.is_none() && from_source(&values, source.as_ref()) {
+            marks[i] = None;
+            continue;
+        }
+        let values: Vec<String> = values.iter().enumerate().map(|(k, v)| format!("({v}) AS __v{k}")).collect();
         let alone = format!("SELECT {} FROM {s} WHERE coalesce(({}), false)", values.join(", "), c.when.as_deref().unwrap_or("true"));
-        marks[i] = ctx.sql(&crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect();
+        marks[i] = Some(ctx.sql(&crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect());
     }
     let planned = crate::engine::sql_from(&ctx, &crate::asof::as_of(&sql)?, None, &[]).await?; // (its source query: its columns noted)
     // (a volatile WHEN `steady` didn't know by its name: refused as it is there, never drawn again for each column's CASE)
@@ -1305,7 +1363,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
                 old[i].push(part(&rows, meta, "__o_", true)?);
             }
             if !matches!(w, Writes::Delete) {
-                new_rows[i].push(part(&news_of(&rows, &cols, i, &marks[i], matches!(w, Writes::Set(_)))?, meta, "__n_", matches!(w, Writes::Set(_)))?);
+                new_rows[i].push(part(&news_of(&rows, &cols, i, marks[i].as_deref(), matches!(w, Writes::Set(_)))?, meta, "__n_", matches!(w, Writes::Set(_)))?);
             }
         }
     }
@@ -1314,12 +1372,16 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
 
 /// Clause `i`'s rows of a one-pass MERGE (`one_pass`) under the names `part` reads (`__n_{c}`): the clause's own value for a
 /// column, else (an UPDATE's column it leaves) the row's old one, and (`ids`) the row's ids. `marks`: an INSERT's values' own
-/// fields' metadata, a column each (`one_pass`).
-fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, marks: &[std::collections::HashMap<String, String>], ids: bool) -> Result<RecordBatch> {
+/// fields' metadata, a column each (`one_pass`); None: the batch's own fields' (an INSERT of plain values had no marks query).
+fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, marks: Option<&[std::collections::HashMap<String, String>]>, ids: bool) -> Result<RecordBatch> {
     let (mut fields, mut columns) = (vec![], vec![]);
     for (k, c) in cols.iter().enumerate() {
         let v = rows.column_by_name(&format!("__n{i:03}_{c}")).or_else(|| rows.column_by_name(&format!("__o_{c}"))).with_context(|| format!("__n{i:03}_{c}?"))?;
-        fields.push(Field::new(format!("__n_{c}"), v.data_type().clone(), true).with_metadata(marks.get(k).cloned().unwrap_or_default()));
+        let mark = match marks {
+            None => rows.schema().field_with_name(&format!("__n{i:03}_{c}")).map(|f| f.metadata().clone()).unwrap_or_default(),
+            Some(marks) => marks.get(k).cloned().unwrap_or_default(),
+        };
+        fields.push(Field::new(format!("__n_{c}"), v.data_type().clone(), true).with_metadata(mark));
         columns.push(v.clone());
     }
     for c in [ROW_ID, crate::text::CREATED].into_iter().filter(|_| ids) {
