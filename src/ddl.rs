@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::sync::Arc;
 use crate::text::{join, local_in, mentions, split, PUBLIC};
+use crate::kinds::{Kind, Uses};
+use crate::registry::Registry;
 
 pub fn schema_key(s: &str) -> String { format!("ns/{s}") }
 /// The system's schema: `pondra.runs`, `pondra.tasks` and the rest (`query.rs` registers them). No schema of a user's may take
@@ -1801,12 +1803,26 @@ const CALLS: &str = "dep/%fn/";
 /// view (`v/`) that runs after the task `name`. Like `CALLS`, its `%` is no table's.
 const AFTER: &str = "dep/%task/";
 
-/// The entries `depends_hook` reads: the kinds that read a table (`read_by`), and a table, which reads its links' parents.
+/// The core's entries `depends_hook` reads: the kinds that read a table (`read_by`), and a table, which reads its links' parents.
 const READ_KINDS: [&str; 9] = ["q/", "v/", "k/", "j/", "r/", "ix/", "sh/", "t/", crate::file_uses::USES];
+
+/// The kinds an extension adds that say what their objects read (`Kind::lineage`): lineage's nodes beside the core's, with no
+/// code here (the governance design's registry seam).
+fn lineage_kinds(r: &Registry) -> impl Iterator<Item = &'static Kind> + '_ {
+    r.find::<crate::kinds::Kinds>().into_iter().flat_map(|k| k.0.iter().copied()).filter(|k| k.lineage.is_some())
+}
+
+/// Every kind of entry that reads, by its prefix: the core's (`READ_KINDS`), then each kind that says what it reads.
+fn read_kinds(r: &Registry) -> Vec<&'static str> {
+    let mut out = READ_KINDS.to_vec();
+    out.extend(lineage_kinds(r).map(|k| k.prefix).filter(|p| !READ_KINDS.contains(p)));
+    out.dedup();
+    out
+}
 
 /// Who reads what, kept with the entries by the catalog (`CatalogHook`): `readers` is one scan of a name's records.
 pub fn depends_hook() -> crate::store::CatalogHook {
-    crate::store::CatalogHook { name: "depends", reads: &READ_KINDS, records: DEPENDS, derive: depends_records }
+    crate::store::CatalogHook { name: "depends", reads: read_kinds, records: DEPENDS, derive: depends_records }
 }
 
 /// What an entry reads: its names with how, the tasks it runs after (as written), and the SQL texts that won't parse (`dep/%/`).
@@ -1829,10 +1845,33 @@ impl Reads {
 
     /// SQL that may write (a task's, a procedure's statement): the table it writes first, as `writes` (`depends_records` keeps
     /// the first how a name has, so a table it reads and writes is one `writes` record), then what it names as `reads` (`sql`).
-    /// (`write::parse` runs the write front: only here, never for a view's SQL)
     fn run(&mut self, sql: &str) {
-        self.names.extend(crate::write::parse(sql).and_then(|s| s.wrote()).and_then(|(t, _)| stored_name(&t)).map(|t| (t, "writes")));
+        self.wrote(sql);
         self.sql(sql, "reads");
+    }
+
+    /// The table a statement writes, as `writes`. (`write::parse` runs the write front: only here, never for a view's SQL)
+    fn wrote(&mut self, sql: &str) {
+        self.names.extend(crate::write::parse(sql).and_then(|s| s.wrote()).and_then(|(t, _)| stored_name(&t)).map(|t| (t, "writes")));
+    }
+
+    /// What an extension's object says it reads and writes (`Kind::lineage`): what it writes first, as `run` keeps it, so a
+    /// table it reads and writes is one `writes` record; then what it reads.
+    fn uses(&mut self, uses: &[Uses]) {
+        for u in uses {
+            match u {
+                Uses::Writes(t) => self.table(t, "writes"),
+                Uses::Runs(sql) => self.wrote(sql),
+                Uses::Reads(_) | Uses::Query(_) => {}
+            }
+        }
+        for u in uses {
+            match u {
+                Uses::Reads(name) => self.table(name, "reads"),
+                Uses::Query(sql) | Uses::Runs(sql) => self.sql(sql, "reads"),
+                Uses::Writes(_) => {}
+            }
+        }
     }
 
     /// A table an entry names outright (an index's, a share's), as `how`: as `stored_name` keeps it.
@@ -1844,8 +1883,9 @@ impl Reads {
 /// What an entry reads, and how (`Reads`): a view's or stored view's relations by `spmd::relations`; a materialized view's
 /// source and its tasks it runs after, and a task's source and target as written; a scheduled task's SQL (what it writes, and
 /// what it reads), its `WHEN` and its `AFTER` tasks; a function's body (a macro's as `SELECT` of it, a table function's as a
-/// query, a procedure's statement by statement; a Python one reads nothing we can see); an index's and a share's tables. None
-/// for any other entry, or one that won't decode.
+/// query, a procedure's statement by statement; a Python one reads nothing we can see); an index's and a share's tables; and
+/// what an extension's object says it reads and writes (`Kind::lineage`, `extension_reads`). None for any other entry, or one
+/// that won't decode.
 fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
     let mut r = Reads::default();
     if let Some(child) = entry.strip_prefix("t/") {
@@ -1903,9 +1943,18 @@ fn read_by(entry: &str, value: &[u8]) -> Option<Reads> {
             r.table(&t.table, "shares");
         }
     } else {
-        return None;
+        return extension_reads(crate::registry::get(), entry, value);
     }
     Some(r)
+}
+
+/// What an extension's object reads and writes (`read_by`), by its kind's own word (`Kind::lineage`) on the definition the
+/// catalog keeps for it as JSON. None for an entry of no such kind, or one that won't decode.
+fn extension_reads(r: &Registry, entry: &str, value: &[u8]) -> Option<Reads> {
+    let lineage = lineage_kinds(r).find(|k| entry.starts_with(k.prefix))?.lineage?;
+    let mut reads = Reads::default();
+    reads.uses(&lineage(&serde_json::from_slice(value).ok()?));
+    Some(reads)
 }
 
 /// A table's constraints as `read_by` needs them: its links name the parents it reads.
@@ -1969,7 +2018,7 @@ fn depends_records(entry: &str, value: &[u8]) -> Vec<(String, Vec<u8>)> {
 /// (`store::CatalogHook`): a live table's own folder and its shares, and a dropped one's kept to be undropped (its own, its
 /// sources', its changed rows' old versions'). So a new table's folder check reads one folder's records, not every table.
 pub fn folder_hook() -> crate::store::CatalogHook {
-    crate::store::CatalogHook { name: "folders", reads: &["t/", "dt/"], records: FOLDER_USES, derive: folder_records }
+    crate::store::CatalogHook { name: "folders", reads: |_| vec!["t/", "dt/"], records: FOLDER_USES, derive: folder_records }
 }
 
 /// `entry`'s folder records: `fu/{folder}/{entry}`, its use as the value (`own`, `shares`, `kept`). One folder a table uses
@@ -3037,7 +3086,7 @@ pub(crate) async fn records_under(lake: &Lake, prefixes: &[String], kept: bool) 
         }
         return Ok(out);
     }
-    for kind in READ_KINDS {
+    for kind in read_kinds(crate::registry::get()) {
         for (k, raw) in lake.cat.scan_raw(kind, &format!("{}0", &kind[..kind.len() - 1])).await? {
             for (key, value) in depends_records(&k, &raw) {
                 if prefixes.iter().any(|p| key.starts_with(p)) {
@@ -3068,7 +3117,7 @@ pub(crate) fn reader_name(label: &str) -> &str {
     if let Some((_, table)) = link_of(label) {
         return table;
     }
-    READER_LABELS.iter().find_map(|(_, what)| label.strip_prefix(what).and_then(|rest| rest.strip_prefix(' '))).unwrap_or(label)
+    reader_labels(crate::registry::get()).iter().find_map(|(_, what)| label.strip_prefix(what).and_then(|rest| rest.strip_prefix(' '))).unwrap_or(label)
 }
 
 /// A reader's label (`labels`) split into what a DROP … CASCADE drops it as, and its name: a view or a materialized view.
@@ -3121,8 +3170,9 @@ async fn reader_keys_in(lake: &Lake, name: &str, kept: bool) -> Result<std::coll
     debug_assert!(local_in(&me, name).as_deref() == Some(name), "{name} is a table of this lake");
     let prefixes: Vec<String> = spellings(&me, name).iter().map(|s| format!("{DEPENDS}{}/", folder_part(s))).chain(["dep/%/".to_string()]).collect();
     let mut from = std::collections::BTreeSet::new();
+    let kinds = read_kinds(crate::registry::get());
     for (key, _) in records_under(lake, &prefixes, kept).await? {
-        let Some((of, _, entry)) = split_depends_key(&key) else { continue };
+        let Some((of, _, entry)) = split_depends_key(&key, &kinds) else { continue };
         match of {
             Some(_) => {
                 from.insert(entry);
@@ -3173,7 +3223,7 @@ pub(crate) async fn readers_scanned(lake: &Lake, name: &str) -> Result<Vec<Strin
 /// scheduled), then every function, index and share, each by name.
 fn labels(from: &std::collections::BTreeSet<String>) -> Vec<String> {
     let mut out = vec![];
-    for (prefix, what) in READER_LABELS {
+    for (prefix, what) in reader_labels(crate::registry::get()) {
         out.extend(from.range(prefix.to_string()..).take_while(|k| k.starts_with(prefix)).map(|k| format!("{what} {}", &k[prefix.len()..])));
     }
     out
@@ -3202,8 +3252,20 @@ pub(crate) fn file_label(r: &str) -> bool {
     r.starts_with("file ")
 }
 
-/// What each kind of entry that reads is called (`labels`, `pondra.depends`' `reader_kind`), by its prefix.
+/// What each of the core's kinds of entry that reads is called (`labels`, `pondra.depends`' `reader_kind`), by its prefix.
 const READER_LABELS: [(&str, &str); 9] = [("v/", "materialized view"), ("q/", "view"), ("k/", "task"), ("j/", "task"), ("r/", "function"), ("ix/", "index"), ("sh/", "share"), ("t/", "table"), (crate::file_uses::USES, "file")];
+
+/// What each kind of entry that reads is called (`READER_LABELS`): the core's, then each kind that says what it reads
+/// (`Kind::lineage`), by its own name (`dashboard sales`).
+fn reader_labels(r: &Registry) -> Vec<(&'static str, &'static str)> {
+    let mut out = READER_LABELS.to_vec();
+    for k in lineage_kinds(r) {
+        if !out.iter().any(|(p, _)| *p == k.prefix) {
+            out.push((k.prefix, k.name));
+        }
+    }
+    out
+}
 
 /// What a `dep/` record's name names: a relation (a table, view or materialized view, or a function a FROM calls), a user
 /// function a SQL text calls (`dep/%fn/`), or a task an entry runs after (`dep/%task/`).
@@ -3215,9 +3277,9 @@ pub(crate) enum Space {
 }
 
 /// A `dep/` key, split (`depends_records`): the name it is for (`None` for `dep/%/`, the SQL that won't parse), the `Space` it is
-/// in (`dep/%fn/` a function, `dep/%task/` a task, else a relation), and its entry (`q/shop.v`). A name holds no `/`
-/// (`folder_part` escapes it), so the first one after `dep/` ends the name, and any `/` after it is the entry's own.
-fn split_depends_key(key: &str) -> Option<(Option<String>, Space, String)> {
+/// in (`dep/%fn/` a function, `dep/%task/` a task, else a relation), and its entry (`q/shop.v`), one of `kinds`' (`read_kinds`).
+/// A name holds no `/` (`folder_part` escapes it), so the first one after `dep/` ends the name, and any `/` after it is the entry's own.
+fn split_depends_key(key: &str, kinds: &[&str]) -> Option<(Option<String>, Space, String)> {
     let rest = key.strip_prefix(DEPENDS)?;
     let (space, rest) = match (rest.strip_prefix("%fn/"), rest.strip_prefix("%task/")) {
         (Some(r), _) => (Space::Function, r),
@@ -3225,7 +3287,7 @@ fn split_depends_key(key: &str) -> Option<(Option<String>, Space, String)> {
         (None, None) => (Space::Relation, rest),
     };
     let (name, entry) = rest.split_once('/')?;
-    if !READ_KINDS.iter().any(|p| entry.starts_with(p)) {
+    if !kinds.iter().any(|p| entry.starts_with(p)) {
         return None;
     }
     let name = match (name, space) {
@@ -3249,7 +3311,8 @@ pub(crate) struct Edge {
 /// records say, and a lake that keeps none says the same.
 pub(crate) async fn edges(lake: &Lake) -> Result<Vec<Edge>> {
     let keys = records_under(lake, &[DEPENDS.to_string()], lake.cat.records_kept()).await?;
-    Ok(keys.into_iter().filter_map(|(key, how)| split_depends_key(&key).map(|(name, space, entry)| Edge { name, space, entry, how })).collect())
+    let kinds = read_kinds(crate::registry::get());
+    Ok(keys.into_iter().filter_map(|(key, how)| split_depends_key(&key, &kinds).map(|(name, space, entry)| Edge { name, space, entry, how })).collect())
 }
 
 /// What `name` (a stored name, as `edges` has it) is in this lake, for `pondra.depends`' `kind`: the first of a materialized
@@ -3285,8 +3348,9 @@ pub(crate) struct SeenEdge {
 pub(crate) async fn seen_edges(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<SeenEdge>> {
     let mut rows = vec![];
     let mut kinds: std::collections::HashMap<(Option<String>, Space), Option<&'static str>> = std::collections::HashMap::new(); // (a name read by many: looked up once)
+    let labels = reader_labels(crate::registry::get());
     for e in edges(lake).await? {
-        let Some((reader_kind, reader)) = READER_LABELS.iter().copied().find(|(p, _)| e.entry.starts_with(*p)).map(|(p, what)| (what, &e.entry[p.len()..])) else { continue };
+        let Some((reader_kind, reader)) = labels.iter().copied().find(|(p, _)| e.entry.starts_with(*p)).map(|(p, what)| (what, &e.entry[p.len()..])) else { continue };
         let kind = match kinds.get(&(e.name.clone(), e.space)) {
             Some(k) => *k,
             None => {
@@ -5219,20 +5283,20 @@ mod tests {
         let key = |name: &str, entry: &str| format!("{DEPENDS}{}/{entry}", folder_part(name));
         let some = |name: Option<&str>, space: Space, entry: &str| Some((name.map(str::to_string), space, entry.to_string()));
         use Space::*;
-        assert_eq!(split_depends_key(&key("t", "q/v")), some(Some("t"), Relation, "q/v"), "a plain name");
-        assert_eq!(split_depends_key(&key("s.t", "v/daily")), some(Some("s.t"), Relation, "v/daily"), "a name with its schema");
-        assert_eq!(split_depends_key(&key("lake.s.t", "j/nightly")), some(Some("lake.s.t"), Relation, "j/nightly"), "a name in three parts");
-        assert_eq!(split_depends_key(&key("a/b", "k/feed")), some(Some("a/b"), Relation, "k/feed"), "a name holding a `/`, escaped");
-        assert_eq!(split_depends_key(&key("100%", "q/x")), some(Some("100%"), Relation, "q/x"), "a name holding a `%`");
-        assert_eq!(split_depends_key(&key("%fn", "q/x")), some(Some("%fn"), Relation, "q/x"), "a name that spells `%fn`");
-        assert_eq!(split_depends_key(&key("%task", "q/x")), some(Some("%task"), Relation, "q/x"), "a table named as a task: escaped, a relation");
-        assert_eq!(split_depends_key(&key("a%2Fb", "q/x")), some(Some("a%2Fb"), Relation, "q/x"), "a name holding an escape's own spelling");
-        assert_eq!(split_depends_key("dep/%/q/bad"), some(None, Relation, "q/bad"), "the SQL that won't parse");
-        assert_eq!(split_depends_key(&format!("{CALLS}{}/q/a/b", folder_part("m"))), some(Some("m"), Function, "q/a/b"), "a call, its entry holding a `/`");
-        assert_eq!(split_depends_key(&format!("{CALLS}{}/r/f", folder_part("a/b"))), some(Some("a/b"), Function, "r/f"), "a call of a function named with `/`");
-        assert_eq!(split_depends_key(&format!("{AFTER}{}/j/nightly", folder_part("upstream"))), some(Some("upstream"), Task, "j/nightly"), "a task an entry runs after");
-        assert_eq!(split_depends_key("dep/t/zz/x"), None, "an entry of no kind that reads");
-        assert_eq!(split_depends_key("dep/t"), None, "no entry at all");
+        assert_eq!(split_depends_key(&key("t", "q/v"), &READ_KINDS), some(Some("t"), Relation, "q/v"), "a plain name");
+        assert_eq!(split_depends_key(&key("s.t", "v/daily"), &READ_KINDS), some(Some("s.t"), Relation, "v/daily"), "a name with its schema");
+        assert_eq!(split_depends_key(&key("lake.s.t", "j/nightly"), &READ_KINDS), some(Some("lake.s.t"), Relation, "j/nightly"), "a name in three parts");
+        assert_eq!(split_depends_key(&key("a/b", "k/feed"), &READ_KINDS), some(Some("a/b"), Relation, "k/feed"), "a name holding a `/`, escaped");
+        assert_eq!(split_depends_key(&key("100%", "q/x"), &READ_KINDS), some(Some("100%"), Relation, "q/x"), "a name holding a `%`");
+        assert_eq!(split_depends_key(&key("%fn", "q/x"), &READ_KINDS), some(Some("%fn"), Relation, "q/x"), "a name that spells `%fn`");
+        assert_eq!(split_depends_key(&key("%task", "q/x"), &READ_KINDS), some(Some("%task"), Relation, "q/x"), "a table named as a task: escaped, a relation");
+        assert_eq!(split_depends_key(&key("a%2Fb", "q/x"), &READ_KINDS), some(Some("a%2Fb"), Relation, "q/x"), "a name holding an escape's own spelling");
+        assert_eq!(split_depends_key("dep/%/q/bad", &READ_KINDS), some(None, Relation, "q/bad"), "the SQL that won't parse");
+        assert_eq!(split_depends_key(&format!("{CALLS}{}/q/a/b", folder_part("m")), &READ_KINDS), some(Some("m"), Function, "q/a/b"), "a call, its entry holding a `/`");
+        assert_eq!(split_depends_key(&format!("{CALLS}{}/r/f", folder_part("a/b")), &READ_KINDS), some(Some("a/b"), Function, "r/f"), "a call of a function named with `/`");
+        assert_eq!(split_depends_key(&format!("{AFTER}{}/j/nightly", folder_part("upstream")), &READ_KINDS), some(Some("upstream"), Task, "j/nightly"), "a task an entry runs after");
+        assert_eq!(split_depends_key("dep/t/zz/x", &READ_KINDS), None, "an entry of no kind that reads");
+        assert_eq!(split_depends_key("dep/t", &READ_KINDS), None, "no entry at all");
         assert_eq!(folder_unpart(&folder_part("x%/y%2F%%25")), "x%/y%2F%%25", "folder_part's inverse");
     }
 
@@ -5285,6 +5349,35 @@ mod tests {
         ]});
         assert_eq!(keys("t/orders", links), [rec("dep/customers/t/orders", "references"), rec("dep/s.p/t/orders", "references")], "a table's links name their parents, once each; keys outnumbering columns make none");
         assert!(keys("q/none", j!({"nope": 1})).is_empty(), "an entry that won't decode");
+    }
+
+    /// A kind an extension adds that says what its objects read (`Kind::lineage`) is one of lineage's nodes with no code here:
+    /// the depends hook reads its entries after the core's, what it says gives its records (what it writes first, so a table
+    /// it reads and writes is one `writes` record), and its objects are labelled by its own name. This build adds none.
+    #[test]
+    fn a_kind_that_says_what_it_reads_is_read_with_no_code_here() {
+        use crate::kinds::{Kinds, OnClone};
+        fn lineage(v: &Value) -> Vec<Uses> {
+            let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            vec![Uses::Query(text("query")), Uses::Reads(text("reads")), Uses::Runs(text("runs")), Uses::Writes(text("writes"))]
+        }
+        const BOARD: Kind = Kind { name: "dashboard", family: "dashboard", verbs: &["CREATE", "DROP"], prefix: "zb/", privileges: &[], on_clone: OnClone::Copy, project: None, order: 0, secret: false, about: "a test's", also: &[], shown: None, lineage: Some(lineage) };
+        static BOARDS: crate::registry::BuiltIn = crate::registry::BuiltIn { name: "boards", requires: &["catalog"], register: |r| r.section_mut::<Kinds>().add(&BOARD) };
+        let r = Registry::build(&[&crate::kinds::CATALOG, &BOARDS]);
+        assert_eq!(read_kinds(&r), [&READ_KINDS[..], &["zb/"]].concat(), "the core's, then the kind's");
+        assert_eq!(reader_labels(&r).last(), Some(&("zb/", "dashboard")), "labelled by its own name");
+        let v = j!({"query": "SELECT * FROM orders JOIN users ON 1 = 1", "reads": "sales.revenue", "runs": "INSERT INTO totals SELECT * FROM orders", "writes": "orders"});
+        let reads = extension_reads(&r, "zb/sales", v.to_string().as_bytes()).expect("a dashboard says what it reads");
+        let mut kept = std::collections::BTreeMap::new();
+        for (name, how) in reads.names {
+            kept.entry(name).or_insert(how); // (as `depends_records` keeps them: the first how a name has)
+        }
+        let kept: Vec<(&str, &str)> = kept.iter().map(|(n, h)| (n.as_str(), *h)).collect();
+        assert_eq!(kept, [("orders", "writes"), ("sales.revenue", "reads"), ("totals", "writes"), ("users", "reads")]);
+        assert!(extension_reads(&r, "q/v", br#"{"sql": "SELECT 1"}"#).is_none(), "a core kind's entry is read_by's");
+        assert!(extension_reads(&r, "zb/bad", b"not json").is_none(), "a definition that won't decode reads nothing");
+        assert_eq!(read_kinds(crate::registry::get()), READ_KINDS, "this build's kinds that read are the core's");
+        assert_eq!(reader_labels(crate::registry::get()), READER_LABELS);
     }
 
     /// A link's label reads back to its constraint and child (`link_of`), and `reader_name` gives the child; `still_used` says links
