@@ -131,7 +131,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
             "USING" => add("table_format", format_word(body(1), "CREATE TABLE … USING")?)?, // (the format the table is kept in, I9c: `USING iceberg`, Spark's words; kept.rs refused the formats not made here)
             // (C2: the metadata file another engine wrote in the lake that the table is made on, `USING iceberg FROM '…'`: one quoted path)
             "FROM" => match solid.get(k + 1).map(|t| &t.token) {
-                Some(Token::SingleQuotedString(path)) if k + 2 == stop => add("metadata", path.clone())?,
+                Some(Token::SingleQuotedString(path)) if k + 2 == stop => add("metadata_file", path.clone())?,
                 _ => anyhow::bail!("CREATE TABLE … USING iceberg FROM: the metadata file it is made on, quoted: FROM 'data/t/metadata/00001-….metadata.json'"),
             },
             _ => kept_with.extend(entries(&solid, *k + 1, &text)),
@@ -327,8 +327,8 @@ mod tests {
         assert_eq!(with("CREATE TABLE t (a INT) USING iceberg"), "CREATE TABLE t (a INT) WITH (table_format = 'iceberg')");
         assert_eq!(with("CREATE TABLE t USING Iceberg PARTITION BY a AS SELECT 1 AS a"), "CREATE TABLE t WITH (table_format = 'iceberg', partition_by = 'a') AS SELECT 1 AS a");
         // (C2: FROM the metadata file the table is made on)
-        assert_eq!(with("CREATE TABLE t USING iceberg FROM 'data/t/metadata/v1.metadata.json'"), "CREATE TABLE t WITH (table_format = 'iceberg', metadata = 'data/t/metadata/v1.metadata.json')");
-        assert_eq!(with("CREATE TABLE IF NOT EXISTS s.t USING iceberg FROM 's3://b/l/data/t/metadata/it''s.metadata.json';"), "CREATE TABLE IF NOT EXISTS s.t WITH (table_format = 'iceberg', metadata = 's3://b/l/data/t/metadata/it''s.metadata.json') ;");
+        assert_eq!(with("CREATE TABLE t USING iceberg FROM 'data/t/metadata/v1.metadata.json'"), "CREATE TABLE t WITH (table_format = 'iceberg', metadata_file = 'data/t/metadata/v1.metadata.json')");
+        assert_eq!(with("CREATE TABLE IF NOT EXISTS s.t USING iceberg FROM 's3://b/l/data/t/metadata/it''s.metadata.json';"), "CREATE TABLE IF NOT EXISTS s.t WITH (table_format = 'iceberg', metadata_file = 's3://b/l/data/t/metadata/it''s.metadata.json') ;");
         assert!(clauses("CREATE TABLE t USING iceberg FROM data").is_err());
         assert!(clauses("CREATE TABLE t USING iceberg FROM 'a' 'b'").is_err());
         assert_eq!(with("CREATE TABLE t USING iceberg AS SELECT * FROM a"), "CREATE TABLE t WITH (table_format = 'iceberg') AS SELECT * FROM a");

@@ -516,7 +516,7 @@ async fn kept_first(lake: &Lake, name: &str, meta: &mut TableMeta, format: &str)
 async fn registration(c: &ast::CreateTable, from: &Lake) -> Result<crate::table_formats::Registered> {
     let name = object(&c.name);
     let d = crate::rules::create::declared(c)?;
-    let given = d.options.get("metadata").cloned().unwrap_or_default();
+    let given = d.options.get("metadata_file").cloned().unwrap_or_default();
     let format = d.options.get("table_format").map(|f| crate::set::table_format_named(f)).transpose()?.filter(|f| f != "pondra");
     let Some(format) = format else {
         return Err(crate::codes::coded("0A000", format!("CREATE TABLE {name} FROM '{given}': a table made on another engine's metadata is kept by that engine's format: CREATE TABLE {name} USING iceberg FROM '…'")));
@@ -1361,9 +1361,9 @@ async fn spec_planned(c: &ast::CreateTable, from: &Lake, files: bool, scope: &cr
 }
 
 /// Is `c` a table made on another engine's metadata file (`CREATE TABLE t USING iceberg FROM '…'`, which `layout.rs` reads as `WITH
-/// (metadata = '…')`, C2)? Its columns are that file's: it names none (`registration`).
+/// (metadata_file = '…')`, C2)? Its columns are that file's: it names none (`registration`).
 fn registers(c: &ast::CreateTable) -> bool {
-    matches!(&c.table_options, ast::CreateTableOptions::With(o) if o.iter().any(|o| matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value.eq_ignore_ascii_case("metadata"))))
+    matches!(&c.table_options, ast::CreateTableOptions::With(o) if o.iter().any(|o| matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value.eq_ignore_ascii_case("metadata_file"))))
 }
 
 /// The format the table `c` makes is kept in, when not Pondra's (I11b, I9c): USING's (`layout.rs`: `WITH (table_format = …)`),

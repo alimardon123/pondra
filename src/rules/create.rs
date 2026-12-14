@@ -448,7 +448,7 @@ pub(crate) fn option_text(v: &ast::Expr) -> String {
 }
 
 /// The WITH options a table takes.
-const OPTIONS: [&str; 10] = ["publish", "cluster_by", "partition_by", "ttl", "order_by", "merge", "retention", "file_format", "table_format", "metadata"];
+const OPTIONS: [&str; 10] = ["publish", "cluster_by", "partition_by", "ttl", "order_by", "merge", "retention", "file_format", "table_format", "metadata_file"];
 
 /// A Postgres storage parameter's value, as Postgres checks it (`reloptions.c`).
 enum Takes {
