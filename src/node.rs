@@ -6417,8 +6417,9 @@ mod tests {
         .await
     }
 
-    /// 12-10 audit leftover (after M2): a task whose progress can't be read stops no other task's run. Its error is the
-    /// job's once the others' runs end (`tasks::run_all`), naming it.
+    /// 12-10 audit leftover (after M2): a task whose progress can't be read stops no other task's run. Its error is its own
+    /// turn's (12-12 audit L3): a failed row in the run log naming it, and its backoff alone, never the job's, which would hold
+    /// every task on the node (`tasks::run_all`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreadable_task_progress_stops_no_other_run() {
         crate::auth::as_node(async {
@@ -6434,14 +6435,26 @@ mod tests {
             lake.cat.commit(vec![(crate::store::producer_key("task:a"), b"not a mark".to_vec())], &[]).await.unwrap();
             run_sql(&app, &node, "INSERT INTO src VALUES (1), (2), (3)").await.unwrap();
             for _ in 0..200 {
-                let e = crate::tasks::run_all(&app).await.expect_err("a's progress is unreadable");
-                assert!(format!("{e:#}").contains("streaming task task:a's progress"), "{e:#}");
+                crate::tasks::run_all(&app).await.expect("a's unreadable progress is its turn's failure, not the job's");
                 if run_sql(&app, &node, "SELECT count(*) FROM tb").await.unwrap() == "3" {
                     break;
                 }
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM tb").await.unwrap(), "3", "b runs though a's turn fails");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ta").await.unwrap(), "0");
+            let k = app.lake.state::<crate::tasks::Kept>().unwrap();
+            assert!(matches!(k.turn_of("task:a"), Some((n, true)) if n >= 1), "a's turn backs off: {:?}", k.turn_of("task:a"));
+            assert_eq!(k.turn_of("task:b"), Some((0, false)), "b's turn is its own");
+            let sql = "SELECT job || ' ' || status || ' ' || error FROM pondra.runs WHERE kind = 'stream_task' AND status = 'failed'";
+            let mut got = vec![];
+            for _ in 0..34 {
+                got = run_log_texts(&app, sql).await.unwrap();
+                if !got.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert!(got.iter().flatten().any(|r| r.starts_with("task:a failed ") && r.contains("streaming task task:a's progress")), "its row says why: {got:?}");
             marks.abort();
         })
         .await
