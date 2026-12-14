@@ -1638,7 +1638,8 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
 /// its name shows the new one's runs alone, 12-11 audit L2), and a streaming task's (`stream_task`) only where it sees the
 /// table the task writes, as `pondra.tables` lists only what it may read, and of those only rows started at a commit past
 /// its making (`tasks::Task::made`: a task dropped and another made under its name shows the new one's alone, 12-12 audit
-/// L6); a call's and a scheduled task's rows as before. A run log from before step 11 has no `kind` and holds no view's or
+/// L6; a folded row whose first commit is the old one's hides whole, though it holds the new one's too: never more than
+/// it may see); a call's and a scheduled task's rows as before. A run log from before step 11 has no `kind` and holds no view's or
 /// streaming task's rows: read as it is.
 pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: Arc<dyn datafusion::catalog::TableProvider>, scope: &crate::rights::Scope) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     use datafusion::prelude::{col, lit};

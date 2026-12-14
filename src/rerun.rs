@@ -3514,9 +3514,9 @@ pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<
 /// `clock::wall_us`). A timed run's mark keeps it (`ages_out`).
 pub(crate) async fn worked_out_at(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(Vec<RecordBatch>, Option<u64>)> {
     let (ctx, plan) = work_plan(lake, v, now, touched).await?;
-    let frame = ctx.execute_logical_plan(plan).await?;
-    let at = frame.clone().into_parts().0.execution_props().query_execution_start_time.and_then(|t| u64::try_from(t.timestamp_millis()).ok());
-    Ok((rows_of(frame).await?, at))
+    let (state, plan) = ctx.execute_logical_plan(plan).await?.into_parts(); // (its state read, not copied)
+    let at = state.execution_props().query_execution_start_time.and_then(|t| u64::try_from(t.timestamp_millis()).ok());
+    Ok((rows_of(datafusion::prelude::DataFrame::new(state, plan)).await?, at))
 }
 
 /// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e). A GROUP BY
