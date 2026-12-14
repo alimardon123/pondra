@@ -222,7 +222,13 @@ fn own<T: datafusion::config::ConfigField>(mut o: T, format: &str, options: &BTr
 }
 
 /// A query's rows written to the target, from this node: how many.
-pub async fn write(mut df: DataFrame, t: &Target) -> Result<u64> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn write<'a>(df: DataFrame, t: &'a Target) -> futures::future::BoxFuture<'a, Result<u64>> {
+    Box::pin(write_body(df, t))
+}
+
+/// `write`'s body, as its box polls it.
+async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
     let options = &t.options;
     if !t.partition.is_empty() {
         // A folder a value, as text; NULL's folder as Hive and Spark name it (DataFusion's is empty).

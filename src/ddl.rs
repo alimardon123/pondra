@@ -554,7 +554,13 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
 /// Leader: carry one out (under the lake's lock). Comments follow what it renames, and go with
 /// what it drops (`objects::follow`). `by`: its asker, whom a new definition's query is planned for (a view's, a
 /// materialized view's, a task's); what the lake keeps already (the views a column's move reads) plans as the node's own.
-pub async fn apply(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn apply<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(apply_body(lake, d, by))
+}
+
+/// `apply`'s body, as its box polls it.
+async fn apply_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<Value> {
     let moves = crate::objects::moves(&d);
     let out = carry_out(lake, d, by).await?;
     if moves {
@@ -566,7 +572,7 @@ pub async fn apply(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<V
 
 /// `apply`, boxed, for what calls it back (`objects::Alter`): its type says the future is `Send`, which the compiler can't
 /// prove of a recursive one.
-fn apply_boxed<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { Box::pin(apply(lake, d, by)) }
+fn apply_boxed<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { apply(lake, d, by) }
 
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 fn carry_out<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
@@ -631,7 +637,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             if there {
                 return Ok(j!({"name": name, "exists": true}));
             }
-            Box::pin(apply(lake, *then, by)).await
+            apply(lake, *then, by).await
         }
         Ddl::Replacing { name, mut then } => {
             let here = new_name(lake, &name).await?;
@@ -652,7 +658,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                 before = Before::of(lake, &here).await?;
                 drop_view(lake, &here, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
             }
-            let made = match Box::pin(apply(lake, *then, by)).await {
+            let made = match apply(lake, *then, by).await {
                 Ok(made) => made,
                 Err(e) => return Err(match before {
                     Some(b) => b.back(lake, &here, by, e).await,
@@ -845,7 +851,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             if has_catalog(&full(&dir)?, Some(&lake.node.reaches)).await? {
                 ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name})");
             }
-            let mut out = Box::pin(apply(lake, Ddl::Attach { name, dir, read_only: false, endpoint: None }, by)).await?;
+            let mut out = apply(lake, Ddl::Attach { name, dir, read_only: false, endpoint: None }, by).await?;
             if let Some(n) = gone {
                 out["notice"] = n.into();
             }
@@ -2684,7 +2690,13 @@ pub enum Use {
 }
 
 /// The tables that use each folder under `data/`, and how: the live tables, and the dropped ones kept to be undropped.
-pub async fn folder_users(lake: &Lake) -> Result<std::collections::BTreeMap<String, Vec<(String, Use)>>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn folder_users<'a>(lake: &'a Lake) -> futures::future::BoxFuture<'a, Result<std::collections::BTreeMap<String, Vec<(String, Use)>>>> {
+    Box::pin(folder_users_body(lake))
+}
+
+/// `folder_users`'s body, as its box polls it.
+async fn folder_users_body(lake: &Lake) -> Result<std::collections::BTreeMap<String, Vec<(String, Use)>>> {
     let mut users: std::collections::BTreeMap<String, Vec<(String, Use)>> = Default::default();
     for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
         users.entry(m.folder(&name).to_string()).or_default().push((name.clone(), Use::Own));
@@ -3497,7 +3509,13 @@ pub(crate) struct Carried {
 /// whose source is renamed and hasn't read its newest rows within a second (`tasks::caught_up`; 55006: rename it again in a
 /// moment); then a reader that can't be
 /// rewritten (`renamed_by_views`). Scheduled tasks and functions stay on the name.
-pub(crate) async fn carried_readers(lake: &Lake, renames: &[(&str, &str)], said: &[(&str, Binding)], staying: &[&str], at: u64) -> Result<Carried> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn carried_readers<'a>(lake: &'a Lake, renames: &'a [(&'a str, &'a str)], said: &'a [(&'a str, Binding)], staying: &'a [&'a str], at: u64) -> futures::future::BoxFuture<'a, Result<Carried>> {
+    Box::pin(carried_readers_body(lake, renames, said, staying, at))
+}
+
+/// `carried_readers`'s body, as its box polls it.
+async fn carried_readers_body(lake: &Lake, renames: &[(&str, &str)], said: &[(&str, Binding)], staying: &[&str], at: u64) -> Result<Carried> {
     let database = lake.cat.get::<Binding>(DEFAULT_KEY).await?;
     let follows = |reader: Option<Binding>, from: &str| readers_follow(reader, said.iter().find(|(f, _)| *f == from).map(|(_, b)| *b), database, staying.contains(&from));
     // (each reader key with the renames it reads, over every rename)
@@ -4103,7 +4121,13 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
 ///
 /// Gives the catalog's writes that do so, for the move's own commit (each takes effect with it), and what each reader
 /// does now, for the answer.
-pub(crate) async fn keep_readers(lake: &Lake, name: &str, column: &str, was: Vec<(String, String)>, now: Vec<(String, String)>) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn keep_readers<'a>(lake: &'a Lake, name: &'a str, column: &'a str, was: Vec<(String, String)>, now: Vec<(String, String)>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
+    Box::pin(keep_readers_body(lake, name, column, was, now))
+}
+
+/// `keep_readers`'s body, as its box polls it.
+async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(String, String)>, now: Vec<(String, String)>) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     use std::collections::BTreeMap;
     let mut over = vec![(name.to_string(), now)]; // (each table moved, as its columns are listed after: what proves it)
     let mut queue = vec![(name.to_string(), was)];
@@ -4217,7 +4241,13 @@ pub(crate) async fn keep_readers(lake: &Lake, name: &str, column: &str, was: Vec
 /// The names of `sql`'s outputs, planned with each table of `over` listing its columns as given there (an empty table
 /// of those columns stands for it): how a query reads once those tables' columns have moved, before they do. As the node's
 /// own, as `view_outputs`: the queries of what reads a table, kept by the lake.
-async fn outputs_over(lake: &Lake, sql: &str, over: &[(String, Vec<(String, String)>)]) -> Result<Vec<String>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn outputs_over<'a>(lake: &'a Lake, sql: &'a str, over: &'a [(String, Vec<(String, String)>)]) -> futures::future::BoxFuture<'a, Result<Vec<String>>> {
+    Box::pin(outputs_over_body(lake, sql, over))
+}
+
+/// `outputs_over`'s body, as its box polls it.
+async fn outputs_over_body(lake: &Lake, sql: &str, over: &[(String, Vec<(String, String)>)]) -> Result<Vec<String>> {
     let node = &crate::auth::Principal::node().scope;
     let expanded = crate::routines::expand(lake, sql, node).await?;
     let planned = crate::sys::planned(&expanded)?;
@@ -4300,7 +4330,7 @@ async fn view_to_materialized(lake: &Lake, here: &str, before: StoredView, mut t
     }
     drop_view(lake, here, true, Removal::Replaced).await?;
     let was = Before::View(before);
-    let made = match Box::pin(apply(lake, *then, by)).await {
+    let made = match apply(lake, *then, by).await {
         Ok(made) => made,
         Err(e) => return Err(was.back(lake, here, by, e).await),
     };
@@ -4465,7 +4495,13 @@ impl ViewDropping {
 }
 
 /// `drop_view`'s work for materialized view (or topic's view) `name`, up to its commit; None for neither.
-async fn view_dropping(lake: &Lake, name: &str, removal: Removal) -> Result<Option<ViewDropping>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
+    Box::pin(view_dropping_body(lake, name, removal))
+}
+
+/// `view_dropping`'s body, as its box polls it.
+async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result<Option<ViewDropping>> {
     let keep = removal != Removal::Replaced;
     if feed_of(lake, name).await?.is_some() {
         if removal == Removal::User {
@@ -4658,7 +4694,7 @@ async fn make_staged(lake: &Lake, here: &str, staged: &str, d: Ddl, by: &crate::
         return Ok(j!({"view": here, "materialized": true}));
     }
     if !staged_fits(lake, here, &d).await? {
-        return Box::pin(apply(lake, d, by)).await; // (today's path, unchanged)
+        return apply(lake, d, by).await; // (today's path, unchanged)
     }
     let Ddl::Replacing { mut then, .. } = d else { bail!("{here}: a staged step makes a CREATE OR REPLACE MATERIALIZED VIEW") };
     let said = match &mut *then { // (what the outputs say inline, taken as `Replacing`'s arm takes it: V5)

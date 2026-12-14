@@ -2260,7 +2260,13 @@ pub(crate) async fn settled(lake: &Lake, table: &str, w: &mut Written) -> Result
 /// `settled`'s work: each link to the table itself, in the table's order. Its rows with a key no parent in the write holds are
 /// asked of the committed table once per distinct tuple, as `links::check` asks; what it finds, by the link's clause, is
 /// refused (Fail), counted (Keep) or left out of the new files (Drop, `drop_orphans`).
-async fn settle(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, w: &mut Written) -> Result<()> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn settle<'a>(lake: &'a Lake, table: &'a str, meta: &'a Arc<TableMeta>, rules: &'a Arc<crate::rules::Table>, w: &'a mut Written) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(settle_body(lake, table, meta, rules, w))
+}
+
+/// `settle`'s body, as its box polls it.
+async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, w: &mut Written) -> Result<()> {
     use crate::rules::OnViolation;
     use datafusion::arrow::array::Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
