@@ -35,6 +35,11 @@ pub fn folder(url: &str) -> anyhow::Result<(String, Store)> {
     Ok((dir.clone(), Arc::new(Local(LocalFileSystem::new_with_prefix(&dir)?.with_fsync(true)))))
 }
 
+/// A path on this machine as a `file://` URL, if it is one (`Buckets::file_url`).
+pub fn file_url(path: &str) -> Option<url::Url> {
+    url::Url::from_file_path(path).ok()
+}
+
 /// A local folder's store. `LocalFileSystem` refuses a conditional overwrite (`PutMode::Update`), and
 /// SlateDB's collector advances its boundary files with one: from the collector's second pass on, its
 /// manifest and compactions passes failed and deleted nothing. So an `Update` here is a head and an

@@ -80,16 +80,10 @@ pub(crate) fn url_of(path: &str) -> Result<url::Url> {
     Ok(url::Url::parse(path)?)
 }
 
-/// A path on this machine as a `file://` URL, if it is one.
-#[cfg(not(target_arch = "wasm32"))]
+/// A path on this machine as a `file://` URL, if it is one: the platform's folders say (`Buckets::file_url`). None where it
+/// has none (a page in a browser: its files are `mem://` and the web's).
 fn file_url(path: &str) -> Option<url::Url> {
-    url::Url::from_file_path(path).ok()
-}
-
-/// None: a page in a browser has no disk (its files are `mem://` and the web's).
-#[cfg(target_arch = "wasm32")]
-fn file_url(_: &str) -> Option<url::Url> {
-    None
+    crate::buckets::get().file_url?(path)
 }
 
 /// Whether `own` may plan a file: its entry keeps every variable-width column's size. One written before entries kept them

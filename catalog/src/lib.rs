@@ -77,6 +77,7 @@ mod built_in {
             b.reader = Some(|s| std::sync::Arc::new(crate::bridge::Bridge(s)) as std::sync::Arc<dyn object_store_df::ObjectStore>);
             b.folder = Some(pondra_platform::folders::folder); // (a machine's folders, as `hosted.rs` installs them)
             b.spill = Some(pondra_platform::folders::spill);
+            b.file_url = Some(pondra_platform::folders::file_url);
         },
     };
 }

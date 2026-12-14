@@ -27,6 +27,7 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
             b.served = Some(|at| Arc::new(crate::served_store::Served::new(at)) as Store);
             b.folder = Some(crate::folders::folder);
             b.spill = Some(crate::folders::spill);
+            b.file_url = Some(crate::folders::file_url);
         }
         b.share = Some(crate::budget::share);
         b.answered = Some(crate::budget::answered);

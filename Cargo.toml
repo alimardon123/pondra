@@ -18,7 +18,7 @@ server = ["lake", "doors", "datafusion/compression"]
 # aws-lc-rs, sysinfo, libc, tonic, tokio-rustls) go behind the platform layer, and `cargo check --no-default-features
 # --features lake` counts what is left.
 lake = ["pondra-base/lake", "dep:http", "dep:reqwest", "tokio/full", "dep:toml", "dep:serde_yaml", "dep:chrono-tz", "dep:postgres-types",
-        "dep:zstd", "dep:object_store", "dep:object_store_df", "dep:aws-lc-rs", "dep:sysinfo", "dep:libc",
+        "dep:zstd", "dep:object_store", "dep:object_store_df", "dep:aws-lc-rs", "dep:libc",
         "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:tokio-rustls", "dep:rustls-platform-verifier",
         "dep:pondra-platform", "pondra-platform/lake", "pondra-catalog/lake"]
 # What listens and how a node is run: the HTTP, Postgres, Kafka and Flight doors, the cluster's own calls, the command
@@ -168,7 +168,6 @@ tonic = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true } # (secrets sealed with AES-256-GCM: already built for object_store's TLS)
 tokio-rustls = { workspace = true, optional = true } # (Kafka clusters over TLS: already built for reqwest)
 rustls-platform-verifier = { version = "0.7", optional = true } # (…checked against the system's certificates, as reqwest does)
-sysinfo = { workspace = true, optional = true } # (RAM and resident memory where there is no /proc: Windows, macOS; already built for SlateDB)
 
 # (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`: Cargo
 # refuses one name with two sources across targets)

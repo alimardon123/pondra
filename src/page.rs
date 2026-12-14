@@ -947,10 +947,7 @@ impl Page {
 impl Drop for Page {
     fn drop(&mut self) {
         let Some(closing) = self.ending() else { return };
-        #[cfg(target_arch = "wasm32")]
-        let runtime = true;
-        #[cfg(not(target_arch = "wasm32"))]
-        let runtime = tokio::runtime::Handle::try_current().is_ok();
+        let runtime = crate::machine::process().one_loop() || tokio::runtime::Handle::try_current().is_ok(); // (one loop: a page's)
         if runtime {
             crate::spawns::untracked(closing); // (untracked: `close` calls `abort_all`, which would cut a tracked task)
         }

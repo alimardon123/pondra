@@ -4374,7 +4374,6 @@ dependencies = [
  "serde_yaml",
  "snap",
  "strsim",
- "sysinfo",
  "tikv-jemallocator",
  "tokio",
  "tokio-rustls",

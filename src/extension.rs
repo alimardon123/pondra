@@ -585,10 +585,10 @@ async fn bytes_of(lake: &Lake, from: &str, max: u64, scope: &crate::rights::Scop
 /// 1.0), and a node built without the `wasm-host` feature (a lean build, Cargo.toml) leaves the host out.
 #[cfg(feature = "lake")]
 fn no_host() -> String {
-    if cfg!(target_arch = "wasm32") {
-        "extensions in the page come after 1.0 (X3 in the plan): a node runs them".into()
-    } else {
+    if cfg!(feature = "doors") {
         format!("this lean build leaves out the extension host (built without the wasm-host feature): {}", crate::codes::IN_THE_STANDARD_BUILD)
+    } else {
+        "extensions in the page come after 1.0 (X3 in the plan): a node runs them".into() // (a build without doors: the page's)
     }
 }
 

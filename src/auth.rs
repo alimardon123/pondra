@@ -271,18 +271,12 @@ fn rebinding(host: &str, from: Option<std::net::SocketAddr>, own: &str) -> Optio
         || name == "localhost"
         || name.ends_with(".localhost")
         || own.rsplit_once(':').is_some_and(|(o, _)| o.eq_ignore_ascii_case(name))
-        || MACHINE.iter().any(|m| m.eq_ignore_ascii_case(name) || m.split('.').next().is_some_and(|short| short.eq_ignore_ascii_case(name)));
+        || crate::machine::process().name().is_some_and(|m| m.eq_ignore_ascii_case(name) || m.split('.').next().is_some_and(|short| short.eq_ignore_ascii_case(name)));
     if from.is_some_and(|f| f.ip().is_loopback()) && !ours {
         return Some(format!("asked from this machine as {name}, which isn't this machine's name: a page may have pointed its name here (DNS rebinding). Use http://127.0.0.1 or http://localhost, or give the node a token (--admin-token)"));
     }
     None
 }
-
-/// This machine's name, as the OS says it (a page has none: its host is the browser's).
-#[cfg(not(target_arch = "wasm32"))]
-static MACHINE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(sysinfo::System::host_name);
-#[cfg(target_arch = "wasm32")]
-static MACHINE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| None);
 
 /// The lake's own records: what was done and by whom, which no writer but the nodes may add to.
 const RECORDS: [&str; 4] = ["pondra$audit", "pondra$history", "pondra$runs", crate::records::MONITORS];

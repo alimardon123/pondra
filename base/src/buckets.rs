@@ -31,6 +31,9 @@ pub struct Buckets {
     /// The store of the folder a lake in memory spills to past its budget (its `"memory"` space, `scratch::Scratch`). None
     /// where the platform has no folder (a page): a write past the budget is refused.
     pub spill: Option<fn(&std::path::Path) -> object_store::Result<Store>>,
+    /// A path on this machine as a `file://` URL, if it is one (`scan::url_of`). None where the platform has no folder (a
+    /// page, whose files are `mem://` and the web's): a path there is refused as not one.
+    pub file_url: Option<fn(&str) -> Option<url::Url>>,
     /// A cloud bucket (s3, gs, az, abfss), with the environment's credentials or a secret's settings (`params`): the
     /// whole bucket, which the lake's store narrows to its prefix.
     pub open: Option<fn(&At, Option<&BTreeMap<String, String>>) -> Result<Store>>,
