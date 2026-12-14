@@ -93,7 +93,8 @@ jobs:
       - name: The binary, as the installers unpack it
         run: |
           mkdir -p bin
-          if [ -f dist/pondra-${{ matrix.platform }}.zip ]; then unzip -qo dist/pondra-${{ matrix.platform }}.zip -d bin; else tar xzf dist/pondra-${{ matrix.platform }}.tar.gz -C bin; fi
+          # (Windows's .zip by the job's Python: Git Bash on windows-latest has had no unzip since its 12-07 image)
+          if [ -f dist/pondra-${{ matrix.platform }}.zip ]; then python -m zipfile -e dist/pondra-${{ matrix.platform }}.zip bin; else tar xzf dist/pondra-${{ matrix.platform }}.tar.gz -C bin; fi
           ls -l bin
       - name: Installed, killed, installed again, uninstalled (systemd, launchd, Windows's service manager)
         run: python tools/deploy_check.py service --bin bin/pondra${{ matrix.platform == 'windows-x64' && '.exe' || '' }}
