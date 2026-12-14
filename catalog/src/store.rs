@@ -5143,11 +5143,12 @@ impl Catalog {
         let mut t1 = self.stage("order", t0);
         let mut olds = Olds::new(); // (each old value this write reads, read once, in the write order)
         let mut carried = Carried::default(); // (the ids its entries carry, read if one needs them)
-        if format >= crate::format::STAMPS {
+        let stamps = format >= crate::format::STAMPS;
+        if stamps {
             self.stamped(&mut puts, *id, format >= crate::format::TOLD, &mut olds, &mut carried).await?;
             t1 = self.stage("stamps", t1);
         }
-        self.identified(&mut puts, &mut olds, &mut carried).await?;
+        self.identified(&mut puts, &mut olds, &mut carried, !stamps).await?; // (a table's too, where the lake's format has no stamps yet)
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
@@ -5171,10 +5172,22 @@ impl Catalog {
     /// of this write carries that one (it moved there: a rename), else a new one (`id_for`). So CREATE gives one with no code
     /// of its kind's, ALTER and CREATE OR REPLACE keep it, and RENAME and UNDROP carry it in the value they move. A value that
     /// isn't a JSON object is left as it came. Few writes put such an entry: most put a table's, or none.
-    async fn identified(&self, puts: &mut [(String, Bytes)], olds: &mut Olds, carried: &mut Carried) -> Result<()> {
+    /// With `tables`, a table's entry too (a lake whose format has no stamps yet, `STAMPS`: `stamped` gives it otherwise), by
+    /// the same rule, its marks the seed, from its parse.
+    async fn identified(&self, puts: &mut [(String, Bytes)], olds: &mut Olds, carried: &mut Carried, tables: bool) -> Result<()> {
         for i in 0..puts.len() {
             let (key, value) = &puts[i];
-            if key.starts_with("t/") || !kind_entry(key) || carried_id(value).is_some() || !matches!(serde_json::from_slice::<serde_json::Value>(value), Ok(serde_json::Value::Object(_))) {
+            if key.starts_with("t/") {
+                if !tables || carried_id(value).is_some() {
+                    continue;
+                }
+                let Ok(mut new) = serde_json::from_slice::<TableMeta>(value) else { continue }; // (not an entry this build reads: as it came)
+                let old = self.old(olds, key).await?;
+                new.object_id = ObjectId(id_for(old.as_deref(), puts, carried, new.marks.as_deref()));
+                puts[i].1 = Bytes::from(json(&new));
+                continue;
+            }
+            if !kind_entry(key) || carried_id(value).is_some() || !matches!(serde_json::from_slice::<serde_json::Value>(value), Ok(serde_json::Value::Object(_))) {
                 continue;
             }
             let old = self.old(olds, key).await?;

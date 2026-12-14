@@ -708,9 +708,10 @@ pub struct Task {
 }
 
 impl Task {
-    /// What its owner signs (`signed`): all of it but its mark and `suspended`, which ALTER TASK changes and which says only
-    /// whether it runs, never what it does. `name` is its catalog name (`task_key`'s).
-    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, ..self.clone() }).unwrap_or_default()) }
+    /// What its owner signs (`signed`): all of it but its mark, `suspended`, which ALTER TASK changes and which says only
+    /// whether it runs, never what it does, and its lasting id, which the catalog's write gives it after the signing.
+    /// `name` is its catalog name (`task_key`'s).
+    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, object_id: Default::default(), ..self.clone() }).unwrap_or_default()) }
 }
 
 /// `WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = notify)`.
