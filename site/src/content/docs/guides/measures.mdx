@@ -268,8 +268,9 @@ Three short spellings read a measure over the time column. Each one is the `AT` 
 `ytd(revenue, time => 'ship_day')`. A length is a count and a unit (`day`, `week`, `month`, `quarter` or
 `year`): `'year'`, `'2 quarters'`, `'12 months'`. They are read wherever `AT` is: in a query, with the
 measure bare or in `MEASURE(…)`, and in a view, as in `ytd(revenue) AS MEASURE revenue_ytd`. The view's text keeps
-them as written. `AT`'s rules hold too: the query groups by the time column, so `CURRENT day` has a value. A
-function of your own called `previous` still runs over anything that isn't a measure.
+them as written. `AT`'s rules hold too: the query groups by the time column, so `CURRENT day` has a value. Over a
+measure, the three names are always these spellings. A function of your own named `previous` runs over anything else,
+and over a measure when you call it by its schema's name: `mine.previous(…)`.
 
 ## A balance at its last day
 
