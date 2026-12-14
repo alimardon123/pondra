@@ -277,31 +277,45 @@ pub(crate) fn guarded<S: Stream>(flag: Arc<AtomicBool>, s: S) -> impl Stream<Ite
 /// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE).
 pub trait Refusal {
     fn refusal(code: &'static str, message: String) -> Self;
+    /// The SQLSTATE of an error a statement failed with, for its span (`telemetry::statement_ended`); None where it has none.
+    fn sqlstate(&self) -> Option<String>;
 }
 
 impl Refusal for anyhow::Error {
     // (coded, so HTTP, MCP and Flight answer the code too: a timeout is 57014 at every door, as Postgres's says, not XX000)
     fn refusal(code: &'static str, message: String) -> Self { crate::codes::coded(code, message) }
+    fn sqlstate(&self) -> Option<String> { Some(crate::codes::of(self).to_string()) }
 }
 
 #[cfg(feature = "doors")]
 impl Refusal for pgwire::error::PgWireError {
     fn refusal(code: &'static str, message: String) -> Self { pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".into(), code.into(), message))) }
+    fn sqlstate(&self) -> Option<String> {
+        match self {
+            pgwire::error::PgWireError::UserError(info) => Some(info.code.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(feature = "doors")]
 impl Refusal for tonic::Status {
     fn refusal(_: &'static str, message: String) -> Self { tonic::Status::resource_exhausted(message) }
+    fn sqlstate(&self) -> Option<String> { None }
 }
 
 /// A statement dropped before it ended, its client gone (a Stop, a closed tab, a timeout): a row of
 /// the history all the same, `stopped`.
-struct Stopped<'a>(Option<(&'a App, Option<&'a Principal>, &'static str, &'a str, Instant)>);
+struct Stopped<'a>(Option<(&'a App, Option<&'a Principal>, &'static str, &'a str, Instant, Option<crate::telemetry::Begun>)>);
 
 impl Drop for Stopped<'_> {
     fn drop(&mut self) {
-        if let Some((app, by, class, sql, start)) = self.0.take() {
+        if let Some((app, by, class, sql, start, begun)) = self.0.take() {
             crate::history::ended(app, by, class, sql, "stopped", Some("its client stopped waiting".into()), start.elapsed(), Default::default());
+            if let Some(begun) = begun {
+                let ended = crate::telemetry::Ended { door: by.map_or("node", |p| p.door), outcome: "stopped", code: None, rows: None, took: start.elapsed() };
+                crate::telemetry::statement_ended(&app.lake, begun, sql, ended);
+            }
         }
     }
 }
@@ -323,7 +337,8 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     }
     let _asked = app.lake.node.drain.asked(); // (a client's statement, counted while it runs: `cluster::Cluster::yields`)
     let (class, start, quota) = (class(sql), Instant::now(), crate::users::quota(&app.lake, by));
-    let mut stopped = Stopped(Some((app, by, class, sql, start)));
+    let begun = crate::telemetry::begin(&app.lake); // (its span, when tracing is on and sampled; a statement inside this one has none of its own)
+    let mut stopped = Stopped(Some((app, by, class, sql, start, begun)));
     let ((out, note), unseen) = crate::rights::noting(crate::history::noted(crate::ext::rooted(&app.lake.url, INSIDE.scope((), crate::authored::door(sql, async {
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)
         let flag = Arc::new(AtomicBool::new(false)); // (set if the work is dropped first: a timeout drops it, inside the timeout)
@@ -347,6 +362,11 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     let logged = if out.is_err() && unseen { "refused" } else { outcome };
     if on() && (written(class) || logged == "refused" || (class == "write" && Box::pin(writes(app)).await)) { // (boxed: the statement's future stays small)
         log(app, by, class, redacted(sql, class), logged, message.clone(), Some(took.as_millis() as i64));
+    }
+    if let Some(begun) = begun {
+        let code = out.as_ref().err().and_then(Refusal::sqlstate);
+        let ended = crate::telemetry::Ended { door: by.map_or("node", |p| p.door), outcome, code: code.as_deref(), rows: note.rows(), took };
+        crate::telemetry::statement_ended(&app.lake, begun, sql, ended);
     }
     crate::history::ended(app, by, class, sql, outcome, message, took, note); // (`pondra.history`)
     out

@@ -307,10 +307,15 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 let Some(mut turn) = r.turns.take(k.name, k.name, std::mem::take, ready) else { continue };
                 let (a, r) = (app.clone(), r.clone());
                 app.lake.node.tasks.aside(crate::spawns::Node, async move {
+                    // (its span: a run of its own, not the telemetry kind's, whose pushes would fill the queue it empties)
+                    let begun = (k.name != "telemetry").then(|| crate::telemetry::begin_root(&a.lake)).flatten();
                     let t = crate::clock::Instant::now();
                     let out = run_of(k, a.clone()).await;
                     a.lake.node.metrics.job_ran(k.counted, t.elapsed());
                     let failed = out.is_err();
+                    if let Some(begun) = begun {
+                        crate::telemetry::job_ended(&a.lake, begun, k.name, failed, t.elapsed());
+                    }
                     if failed {
                         a.lake.node.metrics.job_failed(k.counted);
                     }

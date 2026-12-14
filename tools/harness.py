@@ -15651,11 +15651,63 @@ def agent_branch():
     return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it (keeping one with writes for UNDROP), READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
+def telemetry_traces(a, d, small, fport, spans_posts):
+    """The spans of `telemetry` (its node a, the sampler's d, the small queue's e): each statement's span joins the trace its
+    caller named (HTTP's header, MCP's `_meta`, Flight's metadata) under that parent; an untraced statement starts its own
+    trace with no parent; a failed statement's span has its SQLSTATE and the error status; no span from d; e's queue counts
+    its drops and answers every statement. Returns its checks."""
+    import pyarrow.flight as fl
+    checks = {}
+    def spans_of(g):
+        return [s for rs in g["json"]["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]]
+    def found(pred):
+        return [s for g in spans_posts() for s in spans_of(g) if pred(s)]
+    def attr(s, k):
+        v = next((a["value"] for a in s.get("attributes", []) if a["key"] == k), None)
+        return None if v is None else v.get("stringValue", v.get("intValue"))
+    def service(g):
+        return {x["key"]: x["value"]["stringValue"] for x in g["json"]["resourceSpans"][0]["resource"]["attributes"]}.get("service.name")
+    tp_http = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331")
+    tp_mcp = ("1af7651916cd43dd8448eb211c80319d", "c7ad6b7169203332")
+    tp_flight = ("2af7651916cd43dd8448eb211c80319e", "d7ad6b7169203333")
+    call(a.port, "POST", "/sql", b"SELECT 7 AS traced_http", headers={"traceparent": f"00-{tp_http[0]}-{tp_http[1]}-01"})
+    checks["an HTTP statement with a traceparent: its span has that trace and parent, the name SELECT, the door http"] = until(
+        lambda: bool(found(lambda s: s["traceId"] == tp_http[0] and s.get("parentSpanId") == tp_http[1] and s["name"] == "SELECT" and attr(s, "pondra.door") == "http")), True, 25)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query", "arguments": {"sql": "SELECT 21 AS traced_mcp"},
+                       "_meta": {"traceparent": f"00-{tp_mcp[0]}-{tp_mcp[1]}-01"}}}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{a.port}/mcp", data=body, headers={"content-type": "application/json"})
+    mcp_ok = "result" in json.loads(urllib.request.urlopen(req).read())
+    checks["an MCP tools/call with _meta.traceparent answers"] = mcp_ok
+    checks["an MCP statement with _meta.traceparent: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_mcp[0] and s.get("parentSpanId") == tp_mcp[1])), True, 25)
+    opts = fl.FlightCallOptions(headers=[(b"traceparent", f"00-{tp_flight[0]}-{tp_flight[1]}-01".encode())])
+    fl.FlightClient(f"grpc://127.0.0.1:{fport}").do_get(fl.Ticket(json.dumps({"sql": "SELECT 33 AS traced_flight"}).encode()), options=opts).read_all()
+    checks["a Flight statement with the traceparent metadata: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_flight[0] and s.get("parentSpanId") == tp_flight[1])), True, 25)
+    try:
+        call(a.port, "POST", "/sql", b"SELECT * FROM no_such_table")
+    except RuntimeError:
+        pass  # (the statement fails: its span is the check)
+    checks["a failing statement's span: db.response.status_code 42P01 and status 2"] = until(lambda: bool(found(
+        lambda s: attr(s, "db.response.status_code") == "42P01" and s.get("status", {}).get("code") == 2)), True, 25)
+    sql(a.port, "SELECT 11 AS untraced")
+    checks["a statement with no traceparent starts its own trace: no parent, a 32-digit trace"] = until(lambda: bool(found(
+        lambda s: "parentSpanId" not in s and len(s["traceId"]) == 32 and s["traceId"] not in (tp_http[0], tp_mcp[0], tp_flight[0]) and attr(s, "pondra.door") == "http")), True, 25)
+    sql(d.port, "SELECT 1 AS sampled_off")
+    time.sleep(12)
+    checks["a node with OTEL_TRACES_SAMPLER=always_off sends no span"] = not any(service(g) == "sampled-off" for g in spans_posts())
+    checks["the small queue answers every statement"] = all(sql(small.port, f"SELECT {i} AS n") == [{"n": i}] for i in range(20))
+    checks["a node with OTEL_BSP_MAX_QUEUE_SIZE=2 counts the spans it drops (pondra_spans_dropped_total >= 1)"] = until(
+        lambda: metrics_of(small.port).get("pondra_spans_dropped_total", 0) >= 1, True, 30)
+    return checks
+
+
 def telemetry():
     """OpenTelemetry (`OTEL_*`, OTLP/HTTP JSON): a node pushes the metrics GET /metrics says to the collector its environment
     names, to `/v1/metrics`, with the headers and resource its variables give and the content type JSON; a node with no
     endpoint sends nothing; a collector that refuses or can't be reached counts a failed job (background_failures_total
-    {job="telemetry"}) and the node goes on answering SQL."""
+    {job="telemetry"}) and the node goes on answering SQL. Its spans (`/v1/traces`): a statement a caller sent with a
+    traceparent (HTTP's header, MCP's `_meta`, Flight's metadata) joins that trace under that parent; a statement with none
+    starts its own; a failed one's span carries its SQLSTATE and error status; the sampler and the queue's size decide
+    which spans go, and a full queue is counted (pondra_spans_dropped_total)."""
     import socket, http.server
     def free_port(start):  # (a port nothing binds, below 32768)
         for p in range(start, 32768):
@@ -15685,6 +15737,7 @@ def telemetry():
     closed = free_port(rp + 1)  # (nothing listens on it: a push there is refused)
     posts = lambda: [g for g in got if g["path"] == "/v1/metrics"]
     pushed = lambda name: [m for g in posts()[-1:] for rm in g["json"]["resourceMetrics"] for sm in rm["scopeMetrics"] for m in sm["metrics"] if m["name"] == name]
+    tposts_of = lambda got_: [g for g in got_ if g["path"] == "/v1/traces"]
     def resource(g):
         return {a["key"]: a["value"]["stringValue"] for a in g["json"]["resourceMetrics"][0]["resource"]["attributes"]}
     checks, info = {}, {"exceptions": []}
@@ -15692,9 +15745,13 @@ def telemetry():
              "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=test", "OTEL_SERVICE_NAME": "pondra", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": ""}
     # (an empty value is no value: nothing of the environment's OTEL_* is read by mistake)
     none = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "", "OTEL_SERVICE_NAME": "other-service"}
-    a = Node(new_lake(), A.port, env=A_env).start()
+    fport = free_port(A.port + 60)  # (a's Flight port: its statements' spans through the metadata `traceparent`)
+    a = Node(new_lake(), A.port, env=A_env, flight=f"127.0.0.1:{fport}").start()
     b = Node(new_lake(), A.port + 1, env=none).start()
     c = Node(new_lake(), A.port + 2, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed}", "OTEL_METRIC_EXPORT_INTERVAL": "1000"}).start()
+    # d samples nothing (always_off: no span at all); e's queue holds two spans, so a run of twenty drops the rest and counts them
+    d = Node(new_lake(), A.port + 3, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "sampled-off", "OTEL_TRACES_SAMPLER": "always_off"}).start()
+    small = Node(new_lake(), A.port + 4, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "queue-two", "OTEL_BSP_MAX_QUEUE_SIZE": "2"}).start()
     try:
         checks["a POST to /v1/metrics within 25 s"] = until(lambda: bool(posts()), True, 25)
         if posts():
@@ -15720,8 +15777,13 @@ def telemetry():
     except Exception as e:
         info["exceptions"].append(f"telemetry: {e}"[:300])
     try:
+        checks.update(telemetry_traces(a, d, small, fport, lambda: tposts_of(got)))
+    except Exception as ex:
+        info["exceptions"].append(f"telemetry traces: {ex}"[:300])
+    try:
         time.sleep(3)
-        checks["a node with no endpoint sends nothing: the receiver gets nothing from it in 3 s"] = not any(resource(g).get("service.name") == "other-service" for g in got)
+        checks["a node with no endpoint sends nothing: the receiver gets nothing from it in 3 s"] = not any(
+        (resource(g) if "resourceMetrics" in g["json"] else {}).get("service.name") == "other-service" for g in got)
         checks["the node with no endpoint still answers SQL"] = sql(b.port, "SELECT 1 AS one") == [{"one": 1}]
         key = 'pondra_background_failures_total{job="telemetry"}'
         checks["a collector at a closed port counts a failed telemetry job within 30 s"] = until(lambda: metrics_of(c.port).get(key, 0) >= 1, True, 30)
@@ -15730,7 +15792,7 @@ def telemetry():
     except Exception as e:
         info["exceptions"].append(f"telemetry: {e}"[:300])
     finally:
-        for n in (a, b, c):
+        for n in (a, b, c, d, small):
             n.stop()
         recv.shutdown()
     ok = all(v is True for v in checks.values()) and not info["exceptions"]
