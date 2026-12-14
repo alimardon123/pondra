@@ -554,7 +554,8 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
 /// Leader: carry one out (under the lake's lock). Comments follow what it renames, and go with
 /// what it drops (`objects::follow`). `by`: its asker, whom a new definition's query is planned for (a view's, a
 /// materialized view's, a task's); what the lake keeps already (the views a column's move reads) plans as the node's own.
-/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16; and
+/// what calls it back, `objects::Alter`, needs a future the compiler can see is `Send`, which a recursive one isn't.)
 pub fn apply<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(apply_body(lake, d, by))
 }
@@ -569,10 +570,6 @@ async fn apply_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Result<
     }
     Ok(out)
 }
-
-/// `apply`, boxed, for what calls it back (`objects::Alter`): its type says the future is `Send`, which the compiler can't
-/// prove of a recursive one.
-fn apply_boxed<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { apply(lake, d, by) }
 
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 fn carry_out<'a>(lake: &'a Lake, d: Ddl, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
@@ -695,7 +692,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                 true => place_materialized_column(lake, &name, &column, &place).await,
             }
         }
-        Ddl::Object(op) => crate::objects::apply(lake, op, &by.scope, &|d| apply_boxed(lake, d, by)).await,
+        Ddl::Object(op) => crate::objects::apply(lake, op, &by.scope, &|d| apply(lake, d, by)).await,
         Ddl::Entry { words, tree, .. } => crate::statements::carry_out(lake, &words, tree).await,
         Ddl::Sequence(c) => crate::seq::apply(lake, c).await,
         Ddl::Index(c) => crate::index::apply(lake, c).await,
@@ -4410,7 +4407,7 @@ impl Before {
             Before::Materialized { made, meant, suspended } => {
                 drop_view(lake, name, true, Removal::Replaced).await?;
                 for d in made {
-                    apply_boxed(lake, d, by).await?;
+                    apply(lake, d, by).await?;
                 }
                 if suspended {
                     crate::rerun::suspend(lake, name, true).await?;
