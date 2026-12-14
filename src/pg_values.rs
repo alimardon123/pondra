@@ -418,23 +418,12 @@ fn inet_text(raw: &[u8]) -> anyhow::Result<String> {
     Ok(if *bits == host { ip.to_string() } else { format!("{ip}/{bits}") })
 }
 
-/// `sql` with `$1`, `$2`… replaced by `values` (their literals, in order), each replaced once: a
-/// value that contains `$1` stays as written. A `$n` with no value is left as it is.
+/// `sql` with `$1`, `$2`… replaced by `values` (their literals, in order) where each stands outside its strings, quoted
+/// names and comments (`text::numbered`), each replaced once: a value that contains `$1` stays as written. A `$n` with no
+/// value is left as it is.
 pub(crate) fn substitute(sql: &str, values: &[String]) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut rest = sql;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        match after[..digits].parse::<usize>().ok().and_then(|n| values.get(n.checked_sub(1)?)) {
-            Some(v) => out.push_str(v),
-            None => out.push_str(&rest[at..at + 1 + digits]),
-        }
-        rest = &after[digits..];
-    }
-    out.push_str(rest);
-    out
+    let edits = crate::text::numbered(sql).into_iter().filter_map(|(r, n)| Some((r.start, r.end, values.get(n.checked_sub(1)?)?.clone()))).collect();
+    crate::text::spliced(sql, edits).unwrap_or_else(|| sql.to_string())
 }
 
 #[cfg(test)]
@@ -625,6 +614,7 @@ mod tests {
         let ten: Vec<String> = (1..=10).map(|i| format!("{i}")).collect();
         assert_eq!(substitute("SELECT $10 + $1", &ten), "SELECT 10 + 1");
         assert_eq!(substitute("SELECT $3, $0, $x, $", &ten[..2]), "SELECT $3, $0, $x, $");
+        assert_eq!(substitute("SELECT '$1' AS a, $1 AS b -- $1", &["'x'".into()]), "SELECT '$1' AS a, 'x' AS b -- $1", "a $1 in a string or a comment is its own");
     }
 
     #[test]

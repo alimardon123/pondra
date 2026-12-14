@@ -818,6 +818,28 @@ pub fn in_name(text: &str, i: usize) -> bool {
     before[run.len()..].contains(|c: char| !c.is_ascii_digit())
 }
 
+/// Each `$n` of `sql`, a numbered placeholder, outside its strings, quoted names, comments and `$tag$` bodies as the
+/// tokenizer reads them (`stretches`), and not part of a name (`in_name`, `a$1`) or of a longer one (`$1a`): its bytes and
+/// its number, in order. Where a client's values go into its text (`pg_values::substitute`, `routines::bind_numbered`).
+pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
+    let mut out = vec![];
+    stretches(sql, |s, r| {
+        if s != Stretch::Code {
+            return;
+        }
+        for (j, _) in sql[r.clone()].match_indices('$') {
+            let at = r.start + j;
+            let digits = sql[at + 1..r.end].bytes().take_while(u8::is_ascii_digit).count();
+            let end = at + 1 + digits;
+            let longer = sql[end..r.end].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            if let Some(n) = sql[at + 1..end].parse::<usize>().ok().filter(|_| digits > 0 && !longer && !in_name(sql, at)) {
+                out.push((at..end, n));
+            }
+        }
+    });
+    out
+}
+
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, applied from the end; None when two overlap.
 pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
     edits.sort_by_key(|e| e.0);
@@ -1072,6 +1094,11 @@ mod tests {
         stretches("SELECT 'a", |s, r| unclosed.push((s, r)));
         assert_eq!(unclosed, [(Stretch::Code, 0..7), (Stretch::Quoted, 7..9)]);
         assert!(in_name("SELECT a$b", 8) && in_name("SELECT x1$b", 9) && !in_name("SELECT 1$b", 8) && !in_name("SELECT $b", 7));
+        // (a numbered placeholder only in code: not in a string, a quoted name, a comment or a dollar body, nor part of a
+        // name or of a longer placeholder)
+        let sql = "SELECT $1, '$2', 'it''s $3', \"$4\", a$5, $6a, $$ $7 $$, $q$ $8 $q$ -- $9\n/* $10 */ $12+$13";
+        let found: Vec<(&str, usize)> = numbered(sql).into_iter().map(|(r, n)| (&sql[r], n)).collect();
+        assert_eq!(found, [("$1", 1), ("$12", 12), ("$13", 13)], "{sql}");
     }
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 

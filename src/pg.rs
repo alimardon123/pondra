@@ -2402,8 +2402,11 @@ impl ExtendedQueryHandler for Backend {
         let run = Box::pin(async {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
             let values = values_of(portal, inferred)?;
-            if !self.pointed(&statement.sql).await {
-                let _ = crate::parsed::read(&statement.sql); // (parsed once, kept in its statement's context: each Execute's run finds it)
+            // (parsed once, kept in its statement's context, where each Execute's run finds it; not a key lookup's or a
+            // write's, whose run reads no tree of it: `serve::point`'s plan is kept by its text, a write's values go in by
+            // place, `routines::bind_numbered`)
+            if !crate::statement::writes_rows(&statement.sql) && !self.pointed(&statement.sql).await {
+                let _ = crate::parsed::read(&statement.sql);
             }
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,

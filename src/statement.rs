@@ -179,7 +179,9 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // `one_statement` leaves to the script runner (several, a script's: its `single_statement`, one split), go there as
     // sent, which says the error)
     if !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
-        if let Some(bound) = routines::bind_given(&req.sql, &req.params).ok().filter(|b| *b != req.sql) {
+        // (a write's written in where each `$n` stands, with no parse or print, `routines::bind_numbered`; else by the tree)
+        let by_place = || writes_rows(&req.sql).then(|| routines::bind_numbered(&req.sql, &req.params)).flatten();
+        if let Some(bound) = by_place().or_else(|| routines::bind_given(&req.sql, &req.params).ok()).filter(|b| *b != req.sql) {
             let none = HashMap::new();
             let run = one_statement(app, &bound, &[], &none, &how, &who, takes, false);
             if let Some(ran) = Box::pin(crate::vars::run(req.params.clone(), run)).await? {
@@ -561,7 +563,7 @@ pub(crate) fn single_statement(sql: &str) -> Option<String> {
 /// Does `one` begin with INSERT, UPDATE, DELETE or MERGE (past a comment)? It writes rows, so it is no plain read:
 /// `plain_statement` says so before `write::parse`, which `routines::one_of` asks once more (one `Stmt` built a write,
 /// S2). The first word only, nothing allocated.
-fn writes_rows(one: &str) -> bool {
+pub(crate) fn writes_rows(one: &str) -> bool {
     let word = crate::text::first_word(one).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
     ["insert", "update", "delete", "merge"].iter().any(|w| word.eq_ignore_ascii_case(w))
 }

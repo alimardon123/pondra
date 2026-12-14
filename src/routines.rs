@@ -741,10 +741,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
                     let name = p.trim_start_matches('$');
                     match values.get(name) {
                         _ if !bound(p) => {}
-                        // (a literal as it is, as a statement sent with its values written in has it: `aid = '1'` is a
-                        // key's write, `aid = ('1')` none, `write::parse`; anything else in parentheses, its precedence kept)
-                        Some(to @ (Expr::Value(_) | Expr::Nested(_))) if !to.to_string().starts_with('-') => *e = to.clone(),
-                        Some(to) => *e = Expr::Nested(Box::new(to.clone())),
+                        Some(to) => *e = put(to),
                         None if !missing.contains(p) => missing.push(p.clone()),
                         None => {}
                     }
@@ -768,6 +765,30 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
         return Err(unbound(&missing, None));
     }
     Ok(crate::text::text_kept(stmts))
+}
+
+/// A value as it goes in a placeholder's place: a literal as it is, as a statement sent with its values written in has it
+/// (`aid = '1'` is a key's write, `aid = ('1')` none, `write::parse`); anything else, a negative number too, in
+/// parentheses, its precedence kept. Both ways of binding into a text put it so (`bind_as`, `bind_numbered`).
+fn put(to: &Expr) -> Expr {
+    match to {
+        Expr::Value(_) | Expr::Nested(_) if !to.to_string().starts_with('-') => to.clone(),
+        _ => Expr::Nested(Box::new(to.clone())),
+    }
+}
+
+/// `sql`'s numbered values written into its text where each `$n` stands (`text::numbered`: not in a string, a quoted
+/// name or a comment), each as `bind_as` puts it (`put`), with no parse and no print: the run then parses the text once,
+/// as it would one sent with its values in it. For a statement whose select lists' columns nobody reads by name (a
+/// write's: `bind_as` names those as written, `named_as_written`), and a text that uses no variable or language's
+/// function and that `bind_as` reads no other way (`makes_code`, a MySQL hint). None for any other, or a value missing.
+pub(crate) fn bind_numbered(sql: &str, params: &HashMap<String, Value>) -> Option<String> {
+    if crate::vars::uses(sql) || crate::languages::calls(sql) || makes_code(sql) || crate::text::hint(sql).is_some() {
+        return None;
+    }
+    let value = |n: usize| Some(put(&literal(params.get(&n.to_string())?).ok()?).to_string());
+    let edits = crate::text::numbered(sql).into_iter().map(|(r, n)| Some((r.start, r.end, value(n)?))).collect::<Option<Vec<_>>>()?;
+    (!edits.is_empty()).then(|| crate::text::spliced(sql, edits)).flatten()
 }
 
 /// A select's columns that use a parameter or a variable, and have no name, named as written
@@ -2417,6 +2438,24 @@ mod tests {
         let bound = bind("UPDATE t SET n = n - $2 * $3 WHERE k = $1 AND m = $5 AND f = $4 AND g = $6 AND h IS NOT DISTINCT FROM $7 AND b = $8 AND s = $9", &given).unwrap();
         let reads = "UPDATE t SET n = n - (-5) * (1 + 2) WHERE k = 'a' AND m = 7 AND f = (-4.5) AND g = 12.5 AND h IS NOT DISTINCT FROM NULL AND b = true AND s = 'it''s \\n'";
         assert_eq!(crate::parsed::generic(&bound), crate::parsed::generic(reads), "bound as {bound}");
+    }
+
+    /// A write's values written in where each `$n` stands answer as the tree binding's (`bind`): the same values, put the
+    /// same way; a `$1` in a string stays; a text with a variable, or a value missing, is left to the tree binding.
+    #[test]
+    fn a_writes_values_written_in_by_place_read_as_the_tree_binding() {
+        let given = HashMap::from([
+            ("1".to_string(), serde_json::json!("a")),
+            ("2".to_string(), serde_json::json!(-5)),
+            ("3".to_string(), serde_json::json!({"sql": "1 + 2"})),
+            ("4".to_string(), serde_json::json!({"sql": "12"})),
+        ]);
+        let sql = "UPDATE t SET n = n - $2 * $3, note = '$1' WHERE k = $1 AND m = $4";
+        let spliced = bind_numbered(sql, &given).expect("bound by place");
+        assert_eq!(spliced, "UPDATE t SET n = n - (-5) * (1 + 2), note = '$1' WHERE k = 'a' AND m = 12");
+        assert_eq!(crate::parsed::generic(&spliced), crate::parsed::generic(&bind(sql, &given).unwrap()), "as the tree binding reads");
+        assert_eq!(bind_numbered("UPDATE t SET n = $day WHERE k = $1", &given), None, "a variable: the tree binding's");
+        assert_eq!(bind_numbered("UPDATE t SET n = $5", &given), None, "a value missing: the tree binding says so");
     }
 
     /// The binder reads a text as the front reads it (`parsed::read`), so a `$name` inside DuckDB's forms that only the
