@@ -61,6 +61,8 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     given: Some(|lake, name, meta, made| Box::pin(crate::iceberg::given(lake, name, meta, made))),
     upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
     hint: Some(crate::iceberg::version_hint),
+    registered: Some(|lake, name, given| Box::pin(registered(lake, name, given))),
+    write: Some(&crate::write_iceberg::WRITE),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {
@@ -129,7 +131,7 @@ pub async fn commit_snapshot(lake: &Lake, url: &str, at: &str, meta: &Value, sna
 /// The metadata after `meta` (read at `at`) with Iceberg's commit `updates` applied in order, at `now` (ms): one function for
 /// every writer of a metadata file (`commit_snapshot`, and an own table's commit through the REST door, `iceberg_own`).
 /// add-snapshot, set-snapshot-ref (main, a branch), add-schema, set-current-schema (-1: the schema added last),
-/// set-properties and remove-properties; the file read at `at` joins the metadata log. Any other update is the caller's to
+/// set-properties and remove-properties, set-statistics and remove-statistics; the file read at `at` joins the metadata log. Any other update is the caller's to
 /// refuse first: it is refused here too, by its name.
 pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Result<Value, String> {
     use serde_json::json;
@@ -146,7 +148,14 @@ pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Res
                 let id = u["snapshot-id"].clone();
                 let at_ms = next["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"] == id).map_or(json!(now), |s| s["timestamp-ms"].clone());
                 next["current-snapshot-id"] = id.clone();
-                next["refs"]["main"] = json!({"snapshot-id": id, "type": "branch"});
+                // (the ref as the update sends it, its retention too: Java's SetSnapshotRef replaces the whole ref, L1 N7)
+                let mut main = json!({"snapshot-id": id, "type": "branch"});
+                for k in ["max-ref-age-ms", "max-snapshot-age-ms", "min-snapshots-to-keep"] {
+                    if !u[k].is_null() {
+                        main[k] = u[k].clone();
+                    }
+                }
+                next["refs"]["main"] = main;
                 push(&mut next, "snapshot-log", json!({"snapshot-id": id, "timestamp-ms": at_ms}));
             }
             "add-schema" => {
@@ -184,6 +193,16 @@ pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Res
                         p.remove(k);
                     }
                 }
+            }
+            // (a snapshot's statistics file, one a snapshot: set replaces its, remove takes it out)
+            "set-statistics" | "remove-statistics" => {
+                let id = match u["action"] == "set-statistics" { true => u["statistics"]["snapshot-id"].clone(), false => u["snapshot-id"].clone() };
+                let mut list: Vec<Value> = next["statistics"].as_array().cloned().unwrap_or_default();
+                list.retain(|s| s["snapshot-id"] != id);
+                if u["action"] == "set-statistics" {
+                    list.push(u["statistics"].clone());
+                }
+                next["statistics"] = Value::Array(list);
             }
             a => return Err(format!("{a}: not an update this writer applies")),
         }
@@ -376,7 +395,7 @@ fn snapshot_id(s: &Value) -> i64 { s["snapshot-id"].as_i64().unwrap_or(-1) }
 /// Its next metadata file (`to`) leaves them out, and its log keeps the past metadata files current by `keep.metadata_from`, the newest
 /// `METADATA_KEPT`: written only when a snapshot goes or the log is longer than that, so an idle table is left as it is. `gone`: what only
 /// the snapshots let go name, and the past metadata files that left the log no longer current by then (one only the cap took out stays,
-/// for the orphan pass). Read and written with the lake's own client, in the table's folder only: a path its metadata names elsewhere is
+/// for the orphan pass); a snapshot's statistics file goes with it. Read and written with the lake's own client, in the table's folder only: a path its metadata names elsewhere is
 /// neither deleted nor counted. The caller points the entry at `to` (`tier::own_point`, under the lake's lock; this runs outside it).
 async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_formats::Keep) -> Result<crate::table_formats::Upkept> {
     use std::collections::HashSet;
@@ -425,6 +444,10 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     for s in kept.iter().copied() {
         up.named.extend(snapshot_objects(lake, &folder, s).await?);
     }
+    // (a snapshot's statistics file, an engine's `set-statistics`: named while its snapshot is kept, gone with it)
+    let stats = current["statistics"].as_array().cloned().unwrap_or_default();
+    let of = |st: &Value| st["snapshot-id"].as_i64().unwrap_or(-1);
+    up.named.extend(stats.iter().filter(|st| !let_go.contains(&of(st))).filter_map(|st| ours(st["statistics-path"].as_str()?)));
     if !write {
         up.named.extend(log.iter().filter_map(|e| ours(e["metadata-file"].as_str()?))); // (the pointer's file is the log's last here)
         return Ok(up);
@@ -433,11 +456,15 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     for s in snaps.iter().filter(|s| let_go.contains(&snapshot_id(s))) {
         gone.extend(snapshot_objects(lake, &folder, s).await?);
     }
+    gone.extend(stats.iter().filter(|st| let_go.contains(&of(st))).filter_map(|st| ours(st["statistics-path"].as_str()?)));
     gone.retain(|p| !up.named.contains(p)); // (never what a kept snapshot names)
     gone.extend(log[..from].iter().zip(&ends).filter(|(_, end)| **end <= keep.metadata_from as i64).filter_map(|(e, _)| ours(e["metadata-file"].as_str()?)));
     let mut next = current.clone();
     next["snapshots"] = Value::Array(kept.iter().map(|s| (*s).clone()).collect());
     next["snapshot-log"] = Value::Array(current["snapshot-log"].as_array().into_iter().flatten().filter(|e| e["snapshot-id"].as_i64().is_some_and(|i| !let_go.contains(&i))).cloned().collect());
+    if !stats.is_empty() {
+        next["statistics"] = Value::Array(stats.iter().filter(|st| !let_go.contains(&of(st))).cloned().collect());
+    }
     next["metadata-log"] = Value::Array(log[from..].to_vec());
     next["last-updated-ms"] = serde_json::json!(now);
     let number: u64 = pointer.rsplit('/').next().and_then(|f| f.split('-').next()).and_then(|n| n.parse().ok()).with_context(|| format!("{pointer}: which version is this metadata?"))?;
@@ -464,6 +491,105 @@ async fn snapshot_objects(lake: &Lake, folder: &str, s: &Value) -> Result<Vec<St
     }
     out.push(list);
     Ok(out)
+}
+
+/// A table registered on a metadata file another engine wrote in the lake (C2, `TableFormat::registered`: `CREATE TABLE t USING iceberg FROM
+/// '…'`, the REST door's register), `given` as its URL or lake-relative: a metadata file of a folder under `data/`, the folder one part as
+/// every table's is (the orphan pass lists `data/` a part deep), the file's `location` that folder, Iceberg's format v2 (an own table's, in
+/// 1.0), its columns of types a read takes, and every snapshot it has (each one a read `AT` may ask) naming its manifest list and manifests
+/// in the folder's `metadata/` and files in the folder that an own table takes (`file_taken`) and that are there (one listing: the orphan pass
+/// sweeps a folder of no table's files once they are a day old, so the refusal says to register within a day), each manifest read once. A file not named as
+/// Pondra's writers name the next (`00003-….metadata.json`, as `commit_file` and the upkeep count them: a Hadoop catalog's `v3.metadata.json`)
+/// gets a copy so named, of its number, which the entry points at. Refused by name (0A000; a file that isn't there, 58P01). Nothing is
+/// written: it runs where the statement is planned, outside the lake's lock, and the leader writes the copy once nothing refused it, and
+/// refuses another table of the folder (`write::kept_registered`).
+async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table_formats::Registered> {
+    use std::collections::HashSet;
+    let said = |why: String| crate::codes::coded("0A000", format!("CREATE TABLE {name} USING iceberg FROM '{given}': {why}"));
+    let path = match given.contains("://") || given.starts_with('/') || given.starts_with("file:") {
+        true => lake.inside(given),
+        false => Some(given.to_string()).filter(|p| !p.split('/').any(|part| part.is_empty() || part == "." || part == "..") && !crate::lake_files::leaves(p)),
+    };
+    let path = path.ok_or_else(|| said("the file isn't in the lake: a table elsewhere is ATTACH 'url' AS name (TYPE iceberg), or its rows copied in with CREATE TABLE … AS SELECT * FROM iceberg_scan('…')".into()))?;
+    let file = path.rsplit('/').next().unwrap_or_default().to_string();
+    let folder = path.strip_prefix("data/").and_then(|p| p.strip_suffix(&format!("/metadata/{file}"))).filter(|f| !f.contains('/') && file.ends_with(".metadata.json"));
+    let folder = folder.ok_or_else(|| said(format!("{path} isn't the metadata file of a table's folder in the lake: data/<folder>/metadata/<file>.metadata.json, its folder one name")))?.to_string();
+    let bytes = match lake.object(&path).await {
+        Err(e) if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })) => {
+            return Err(crate::codes::coded("58P01", format!("CREATE TABLE {name} USING iceberg FROM '{given}': there is no file {path} in the lake")));
+        }
+        r => r?,
+    };
+    let meta: Value = serde_json::from_slice(&bytes).map_err(|e| said(format!("{path} isn't Iceberg metadata: {e}")))?;
+    let version = meta["format-version"].as_i64().unwrap_or(1);
+    if version != 2 {
+        return Err(said(format!("its table is Iceberg format v{version}: an own table is v2 in 1.0 (its engine upgrades a v1 table: format-version = 2)")));
+    }
+    let root = format!("data/{folder}/");
+    let location = meta["location"].as_str().unwrap_or_default();
+    if lake.inside(location.trim_end_matches('/')).as_deref() != Some(&root[..root.len() - 1]) {
+        return Err(said(format!("its metadata's location {location} isn't its folder {}", lake.full(&root[..root.len() - 1]))));
+    }
+    let (_, columns) = schema_of(&meta).map_err(|e| said(format!("{e:#}")))?;
+    let columns = columns.into_iter().map(|(c, _, t)| (c, crate::answer::type_name(&t))).collect();
+    let ours = |uri: &Value, under: &str, what: &str| -> Result<String> {
+        let uri = uri.as_str().unwrap_or_default();
+        lake.inside(uri).filter(|p| p.starts_with(under)).ok_or_else(|| said(format!("it names {uri}, {what}")))
+    };
+    let metadata = format!("{root}metadata/");
+    let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
+    let ids: HashSet<i64> = snaps.iter().map(snapshot_id).collect();
+    if meta["current-snapshot-id"].as_i64().is_some_and(|i| i >= 0 && !ids.contains(&i)) {
+        return Err(said("its current snapshot isn't one it has".into()));
+    }
+    if let Some((r, _)) = meta["refs"].as_object().into_iter().flatten().find(|(_, v)| v["snapshot-id"].as_i64().is_none_or(|i| !ids.contains(&i))) {
+        return Err(said(format!("its ref {r} names a snapshot it doesn't have")));
+    }
+    let (mut read, mut files): (HashSet<String>, std::collections::BTreeSet<String>) = Default::default();
+    for s in &snaps {
+        let list = ours(&s["manifest-list"], &metadata, "a manifest list outside its folder's metadata/")?;
+        for m in crate::avro::records(&lake.object(&list).await?)? {
+            let at = ours(&m["manifest_path"], &metadata, "a manifest outside its folder's metadata/")?;
+            if !read.insert(at.clone()) {
+                continue;
+            }
+            for e in own_manifest(lake, &at).await?.iter() {
+                let d = &e["data_file"];
+                files.insert(ours(&d["file_path"], &root, "a file outside its folder: an own table's files are in it")?);
+                file_taken(name, d).map_err(said)?;
+            }
+        }
+    }
+    // (one listing of its folder: the orphan pass sweeps the files of a folder under data/ that is no table's once they are a day old)
+    let listed: Vec<object_store::ObjectMeta> = futures::TryStreamExt::try_collect(lake.store.list(Some(&object_store::path::Path::from(&root[..root.len() - 1])))).await?;
+    let there: HashSet<String> = listed.into_iter().map(|o| o.location.to_string()).collect();
+    if let Some(gone) = files.iter().find(|f| !there.contains(&object_store::path::Path::from(f.as_str()).to_string())) {
+        return Err(crate::codes::coded("58P01", format!("CREATE TABLE {name} USING iceberg FROM '{given}': its file {gone} isn't there: the files of a folder under data/ that no table has are swept once they are a day old (its metadata/ stays), so register a table within a day of its engine writing it, or write it outside data/ and ATTACH it")));
+    }
+    let numbered = file.split_once('-').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let pointer = match numbered {
+        true => path.clone(),
+        false => {
+            // (a stem with no number, `abc.metadata.json`, is 00000: the next is 00001 whatever its history, which only names the files)
+            let n: u64 = file.strip_prefix('v').and_then(|f| f.strip_suffix(".metadata.json")).and_then(|n| n.parse().ok()).unwrap_or(0);
+            format!("{metadata}{n:05}-{}.metadata.json", uuid::Uuid::new_v4())
+        }
+    };
+    let hash = crate::text::hex(&crate::text::sha256(&bytes));
+    Ok(crate::table_formats::Registered { file: path, hash, pointer, folder, columns })
+}
+
+/// Whether an own table takes a file a manifest names (its `data_file`), as an engine wrote it: Parquet data files and deletes by position.
+/// Equality deletes and deletion vectors are refused by name (an own table is v2 in 1.0), and every other format. One rule for a commit's
+/// snapshots (`iceberg_own::verified`) and a registered table's (`registered`).
+pub(crate) fn file_taken(name: &str, d: &Value) -> std::result::Result<(), String> {
+    let format = d["file_format"].as_str().unwrap_or_default().to_ascii_uppercase();
+    match (d["content"].as_i64().unwrap_or(0), format.as_str()) {
+        (0 | 1, "PARQUET") => Ok(()),
+        (1, "PUFFIN") => Err(format!("{name}: {}: a deletion vector, which Iceberg's format v3 has: an own table is v2 in 1.0, and takes deletes by position in Parquet", d["file_path"])),
+        (2, _) => Err(format!("{name}: {}: an equality-delete file: an own table takes deletes by position (Spark writes those: write.delete.mode = merge-on-read), or its files rewritten (copy-on-write)", d["file_path"])),
+        (_, f) => Err(format!("{name}: {}: a {f} file: an own table's are Parquet", d["file_path"])),
+    }
 }
 
 /// An own table's manifest (lake-relative), read with the lake's own client and kept as `manifest` keeps one, by its full URL (I9g).

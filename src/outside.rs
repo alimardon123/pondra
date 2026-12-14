@@ -5,6 +5,8 @@
 //! DuckLake) come the same way.
 use crate::store::{json, table_key, DataFile, Lake, TableMeta};
 use anyhow::Result;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
 use futures::future::BoxFuture;
 use object_store::path::Path;
 
@@ -31,6 +33,10 @@ pub struct View {
     pub in_use: for<'a> fn(&'a Lake, &'a str, &'a TableMeta) -> BoxFuture<'a, Result<Vec<String>>>,
     /// Forgets what this node keeps of the format's objects in a table's folder: they were deleted (a drop), or are to be read again (an undrop).
     pub forget: fn(&Lake, &str),
+    /// `CREATE OR REPLACE TABLE`: the format's state carried on under the new table, and the objects it let go, which are
+    /// deleted once the new version is written (`iceberg::reset`). None: nothing to carry over or let go: the format goes on from
+    /// its objects as they are (Delta's log).
+    pub reset: Option<fn(&Lake, &str, Option<&[u8]>, Option<&TableMeta>, &str) -> Result<Option<(Vec<u8>, Vec<String>)>>>,
 }
 
 /// A format whose objects are all its published versions': none in use otherwise (`View::in_use`).
@@ -318,6 +324,49 @@ pub fn left_out(name: &str, meta: &TableMeta) -> Option<String> {
     (!formats.is_empty()).then(|| format!("{name} isn't published as {}, though --publish asks for it: {}", formats.join(" or "), whys.join("; ")))
 }
 
+/// A Decimal128(p, s) column's precision and scale.
+pub(crate) fn decimal(t: &str) -> Option<(u8, i8)> {
+    let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;
+    Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
+}
+
+/// A table column as the open formats publish it: its place among the stored columns (Iceberg's
+/// field id is that place + 1), its stored name (the key of Delta's statistics) and its type.
+pub(crate) struct Column {
+    pub i: usize,
+    pub name: String,
+    pub t: DataType,
+}
+
+/// A file's range in one column: its min and max (None when the text doesn't parse as the column's
+/// type, so that bound is left out), and whether the file holds no NULL in the column.
+pub(crate) struct Range {
+    pub i: usize,
+    pub name: String,
+    pub lo: Option<ScalarValue>,
+    pub hi: Option<ScalarValue>,
+    pub no_nulls: bool,
+}
+
+/// The table's columns the formats publish, worked out once per publish. Each keeps its place
+/// among ALL the stored columns, counted before the dropped and marker columns are skipped: after a
+/// DROP COLUMN, a later column's Iceberg field id must not land on another column's.
+/// A column whose type doesn't parse is left out: its files then publish no ranges for it, and the table is still published.
+pub(crate) fn columns(meta: &TableMeta) -> Vec<Column> {
+    let list = meta.column_list();
+    let published = list.stored_order().filter(|c| !meta.marker(&c.stored));
+    published.filter_map(|c| Some(Column { i: c.id as usize - 1, name: c.stored.clone(), t: crate::answer::dtype(&c.dtype).ok()? })).collect()
+}
+
+/// A file's ranges, for the columns `cols` has a range for in the file's statistics. Both open
+/// formats publish these, so a file's bounds are the same in each.
+pub(crate) fn file_ranges(cols: &[Column], f: &DataFile) -> Vec<Range> {
+    cols.iter().filter_map(|c| {
+        let (lo, hi) = crate::bounds::Ranged::range(f, &c.name, &c.t)?;
+        Some(Range { i: c.i, name: c.name.clone(), lo: Some(lo), hi: Some(hi), no_nulls: f.nulls.as_ref().is_some_and(|n| !n.contains(&c.name)) })
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,10 +383,10 @@ mod tests {
         assert_eq!(named("iceberg").map(|v| v.folder), Some("metadata"));
         assert_eq!(named("delta").map(|v| v.folder), Some("_delta_log"));
         assert!(named("hudi").is_none());
-        static A: View = View { name: "x", folder: "x_log", state: "a/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
-        static B: View = View { name: "x", folder: "y_log", state: "b/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
-        static C: View = View { name: "X", folder: "z_log", state: "c/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
-        static D: View = View { name: "y", folder: "x_log", state: "d/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {} };
+        static A: View = View { name: "x", folder: "x_log", state: "a/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
+        static B: View = View { name: "x", folder: "y_log", state: "b/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
+        static C: View = View { name: "X", folder: "z_log", state: "c/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
+        static D: View = View { name: "y", folder: "x_log", state: "d/", carries: |_| true, waits: |_| false, publish: none, in_use: none_in_use, forget: |_, _| {}, reset: None };
         let r = crate::registry::Registry::default();
         for (pair, why) in [([&A, &B], "no other format's"), ([&A, &D], "is its own"), ([&C, &D], "lower case")] {
             let mut v = Views::default();

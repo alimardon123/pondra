@@ -14,6 +14,10 @@ the Python and JavaScript clients. One request may hold several statements separ
 in order, and the answer is the last one's: rows for a query, a small JSON outcome such as
 `{"rows": 2}` for a write.
 
+Each statement that has an `example` runs through every one of those doors in the doors matrix (`tools/harness.py doors`),
+and a door's answer must equal HTTP's. `pondra.statements` lists each example in its `example` column, and
+`docs/doors.json` lists the few ways a door may differ, each with why.
+
 ## Types
 
 Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an embedding.
@@ -1415,6 +1419,7 @@ follow this table, as the node lists them.
 | `UPDATE`, `DELETE` and `ALTER` on an external table | refused |
 | a merge table with a non-key column that has no merge function | refused at `CREATE`: `a merge table combines every column but its key: a needs a merge function too` |
 | `ALTER TABLE t SET (partition_by = …)` on a keyed table | refused (`0A000`); an append table's changes, its earlier files keeping their spec, each published under its own |
+| `ALTER TABLE t SET USING format LOCATION DEFAULT` or `LOCATION '@place'` | refused by name (`0A000`) at this version: in 1.1 it moves the table's files into the lake's own storage, or to that place (`@` a connection's name, or a path under it), as a background job (`MOVE FILES`). Without `LOCATION` the table's format changes and its files stay where they are |
 | `UPDATE` or `DELETE` on a merge table | refused: its rows combine as they are read, so `INSERT` the change instead and the key's rows take it in |
 | a column called `_row_id`, `_version`, `_created_at` or `_updated_at` | refused: every table has them already |
 | `DROP TABLE` (an external table too) while a view, materialized view or streaming task reads the table | refused (`2BP01`), naming it: `acc is read by view vacc: DROP TABLE acc CASCADE drops them too, or drop them first`. `DROP TABLE t CASCADE` drops the views that read it, deepest first, and then the table. A task that reads it is refused by `CASCADE` too (`DROP … CASCADE drops views only`): `DROP TASK` it first. A scheduled task or a function that reads the table doesn't refuse: it goes with the table, as before |
@@ -1473,6 +1478,10 @@ stands in a script. The node lists them with what it takes in
 | `ALTER DASHBOARD` | `ALTER DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `ALTER IDENTITY PROVIDER` | `ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one` (`0A000`) |
 | `ALTER PIPELINE` | `ALTER PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `ALTER TABLE IF EXISTS t SET ACCESS METHOD lance` | `ALTER TABLE … SET ACCESS METHOD lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
+| `ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2'` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
+| `ALTER TABLE t SET ACCESS METHOD lance` | `ALTER TABLE … SET ACCESS METHOD lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
+| `ALTER TABLE t SET USING iceberg LOCATION DEFAULT` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
 | `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
 | `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |

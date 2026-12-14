@@ -15,6 +15,7 @@
 
 use crate::write::{cluster_names, partition_text};
 use crate::text::ident;
+use crate::words::{Words, W};
 use anyhow::{bail, ensure, Result};
 use crate::text::Solid;
 use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser, tokenizer::Token};
@@ -29,11 +30,20 @@ static ALTER: LazyLock<regex::Regex> = LazyLock::new(|| {
 
 /// The statement with its layout clauses as `WITH (…)` options; as it was when it has none.
 pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
+    // (I12a: `ALTER TABLE … SET USING format` and `SET ACCESS METHOD format` run as `SET (table_format = 'format')`, `write::set_using`)
+    match set_using(sql) {
+        Err(e) => return Err(crate::codes::coded("42601", format!("{e:#}"))),
+        Ok(Some(SetUsing { table, if_exists, format, location })) => {
+            if !matches!(location, Location::Here) {
+                return Err(crate::codes::coded("0A000", crate::kept::MOVING));
+            }
+            return Ok(Cow::Owned(format!("ALTER TABLE {}{table} SET (table_format = {})", if if_exists { "IF EXISTS " } else { "" }, quoted(&format))));
+        }
+        Ok(None) => {}
+    }
     if let Some(c) = ALTER.captures(sql) {
         let (option, value) = match c[4].to_uppercase().as_str() {
             "TTL" => ("ttl", ttl(&expr(&c[5])?)?),
-            // (I12a: the format that keeps the table's versions from now on, `write::set_using`; said with SET, never without)
-            "USING" if c.get(3).is_some_and(|m| m.as_str().eq_ignore_ascii_case("SET")) => ("table_format", format_word(&c[5], "ALTER TABLE … SET USING")?),
             "USING" => return Ok(Cow::Borrowed(sql)),
             _ => ("order_by", column(&expr(&c[5])?, "SEQUENCE BY")?),
         };
@@ -83,7 +93,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
         head = close;
     }
     // After them, up to the query (`AS …`) or the end: each clause runs to the next one.
-    const STARTS: [(&str, Option<&str>); 7] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("USING", None), ("WITH", None)];
+    const STARTS: [(&str, Option<&str>); 8] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("USING", None), ("FROM", None), ("WITH", None)];
     let starts = |k: usize| STARTS.iter().find(|(a, b)| is(k, a) && b.is_none_or(|b| is(k + 1, b)) && (*a != "WITH" || matches!(solid.get(k + 1).map(|t| &t.token), Some(Token::LParen)))).map(|(a, _)| *a);
     let (mut depth, mut found): (i32, Vec<(&str, usize)>) = (0, vec![]);
     let mut end = solid.len();
@@ -129,6 +139,11 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
             "SEQUENCE" => add("order_by", column(&expr(body(2))?, "SEQUENCE BY")?)?,
             "TTL" => add("ttl", ttl(&expr(body(1))?)?)?,
             "USING" => add("table_format", format_word(body(1), "CREATE TABLE … USING")?)?, // (the format the table is kept in, I9c: `USING iceberg`, Spark's words; kept.rs refused the formats not made here)
+            // (C2: the metadata file another engine wrote in the lake that the table is made on, `USING iceberg FROM '…'`: one quoted path)
+            "FROM" => match solid.get(k + 1).map(|t| &t.token) {
+                Some(Token::SingleQuotedString(path)) if k + 2 == stop => add("metadata_file", path.clone())?,
+                _ => anyhow::bail!("CREATE TABLE … USING iceberg FROM: the metadata file it is made on, quoted: FROM 'data/t/metadata/00001-….metadata.json'"),
+            },
             _ => kept_with.extend(entries(&solid, *k + 1, &text)),
         }
         cut.push((solid[*k].start, if stop > *k { solid[stop - 1].end } else { solid[*k].start }));
@@ -241,6 +256,85 @@ fn format_word(f: &str, said: &str) -> Result<String> {
     Ok(first.to_ascii_lowercase())
 }
 
+/// `ALTER TABLE [IF EXISTS] t SET USING format`, or `SET ACCESS METHOD format` (`set_using`): the table as SQL writes it (a quoted
+/// or dotted name keeps its quoting), its format, and where its files go.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SetUsing {
+    pub table: String,
+    pub if_exists: bool,
+    pub format: String,
+    pub location: Location,
+}
+
+/// Where `ALTER TABLE … SET USING` puts a table's files: where they are (`Here`, L1's I12), into the lake's own storage (`Default`),
+/// or to a place under a connection (`At`: the text as written, `'@conn'` or `'@conn/path'`, the `@` included).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Location {
+    Here,
+    Default,
+    At(String),
+}
+
+/// Reads `ALTER TABLE [IF EXISTS] t SET USING format [LOCATION DEFAULT | LOCATION '@place']`, and Postgres's
+/// `ALTER TABLE [IF EXISTS] t SET ACCESS METHOD method` (its `heap` is `pondra`). `Ok(None)` for a statement that is neither,
+/// `Err` for one that is but can't be read (its words say what). The format is `format_word`'s; a LOCATION goes with USING only.
+pub(crate) fn set_using(sql: &str) -> Result<Option<SetUsing>> {
+    if !sql.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("alter")) {
+        return Ok(None);
+    }
+    let Some(mut w) = Words::of(sql) else { return Ok(None) };
+    let forms: [&[&str]; 4] = [
+        &["ALTER", "TABLE", "*", "SET", "USING"],
+        &["ALTER", "TABLE", "*", "SET", "ACCESS", "METHOD"],
+        &["ALTER", "TABLE", "IF", "EXISTS", "*", "SET", "USING"],
+        &["ALTER", "TABLE", "IF", "EXISTS", "*", "SET", "ACCESS", "METHOD"],
+    ];
+    if !forms.iter().any(|p| w.begins(p)) {
+        return Ok(None);
+    }
+    w.expect_all(&["alter", "table"])?;
+    let if_exists = w.is("if");
+    if if_exists {
+        w.expect("exists")?;
+    }
+    let table = table_name(&mut w)?;
+    w.expect("set")?;
+    let access = w.is("access");
+    if access {
+        w.expect("method")?;
+    } else {
+        w.expect("using")?;
+    }
+    let named = w.part()?;
+    let format = if access { format_word(&named, "ALTER TABLE … SET ACCESS METHOD")? } else { format_word(&named, "ALTER TABLE … SET USING")? };
+    let format = if access && format == "heap" { "pondra".to_string() } else { format };
+    // (a LOCATION is USING's: `SET ACCESS METHOD` with one is a statement that can't be read)
+    let location = if access || !w.is("location") {
+        Location::Here
+    } else if w.is("default") {
+        Location::Default
+    } else {
+        match w.next() {
+            Some(W::Str(s)) if s.len() > 1 && s.starts_with('@') => Location::At(s),
+            _ => bail!("LOCATION DEFAULT, or LOCATION '@connection' (a connection's name after @, or a path under it: '@conn/sales')"),
+        }
+    };
+    w.done()?;
+    Ok(Some(SetUsing { table, if_exists, format, location }))
+}
+
+/// A table's name as SQL writes it: each part quoted as the statement quoted it, or bare as an unquoted name is, joined by dots.
+fn table_name(w: &mut Words) -> Result<String> {
+    let mut parts = vec![];
+    loop {
+        let Some(W::Word(part, quoted)) = w.next() else { bail!("expected a name {}", w.near()) };
+        parts.push(if quoted { format!("\"{}\"", part.replace('"', "\"\"")) } else { crate::measure_query::ident(&part) });
+        if !w.sym('.') {
+            return Ok(parts.join("."));
+        }
+    }
+}
+
 /// A `WITH (a = 1, b = '…')` list's entries, as written.
 fn entries(solid: &[Solid], open: usize, text: &Text) -> Vec<String> {
     let Some(close) = closing(solid, open) else { return vec![] };
@@ -321,6 +415,12 @@ mod tests {
     fn using_is_the_table_format_option() {
         assert_eq!(with("CREATE TABLE t (a INT) USING iceberg"), "CREATE TABLE t (a INT) WITH (table_format = 'iceberg')");
         assert_eq!(with("CREATE TABLE t USING Iceberg PARTITION BY a AS SELECT 1 AS a"), "CREATE TABLE t WITH (table_format = 'iceberg', partition_by = 'a') AS SELECT 1 AS a");
+        // (C2: FROM the metadata file the table is made on)
+        assert_eq!(with("CREATE TABLE t USING iceberg FROM 'data/t/metadata/v1.metadata.json'"), "CREATE TABLE t WITH (table_format = 'iceberg', metadata_file = 'data/t/metadata/v1.metadata.json')");
+        assert_eq!(with("CREATE TABLE IF NOT EXISTS s.t USING iceberg FROM 's3://b/l/data/t/metadata/it''s.metadata.json';"), "CREATE TABLE IF NOT EXISTS s.t WITH (table_format = 'iceberg', metadata_file = 's3://b/l/data/t/metadata/it''s.metadata.json') ;");
+        assert!(clauses("CREATE TABLE t USING iceberg FROM data").is_err());
+        assert!(clauses("CREATE TABLE t USING iceberg FROM 'a' 'b'").is_err());
+        assert_eq!(with("CREATE TABLE t USING iceberg AS SELECT * FROM a"), "CREATE TABLE t WITH (table_format = 'iceberg') AS SELECT * FROM a");
         // (a join's USING is no table format: it comes after AS)
         assert_eq!(with("CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)"), "CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)");
         assert!(clauses("CREATE TABLE t (a INT) USING iceberg COMMENT 'x'").is_err());
@@ -329,5 +429,53 @@ mod tests {
         assert_eq!(with("ALTER TABLE IF EXISTS t SET USING delta"), "ALTER TABLE IF EXISTS t SET (table_format = 'delta')");
         assert_eq!(with("ALTER TABLE t USING iceberg"), "ALTER TABLE t USING iceberg");
         assert!(clauses("ALTER TABLE t SET USING iceberg now").is_err());
+    }
+
+    /// `ALTER TABLE [IF EXISTS] t SET USING format` and `SET ACCESS METHOD format` are read the one way (`set_using`): each form to
+    /// its parts, `heap` as `pondra`, names with their quoting, and a statement that is neither not read at all.
+    #[test]
+    fn set_using_reads_each_form_once() {
+        let plain = |table: &str, format: &str, location: Location| SetUsing { table: table.into(), if_exists: false, format: format.into(), location };
+        let read = |sql: &str| set_using(sql).expect(sql);
+        assert_eq!(read("ALTER TABLE t SET USING iceberg"), Some(plain("t", "iceberg", Location::Here)));
+        assert_eq!(read("alter table s.t set using ICEBERG"), Some(plain("s.t", "iceberg", Location::Here)));
+        assert_eq!(read("ALTER TABLE t SET USING pondra"), Some(plain("t", "pondra", Location::Here)));
+        assert_eq!(read("ALTER TABLE t SET USING iceberg LOCATION DEFAULT"), Some(plain("t", "iceberg", Location::Default)));
+        assert_eq!(read("ALTER TABLE t SET USING iceberg LOCATION '@lake2'"), Some(plain("t", "iceberg", Location::At("@lake2".into()))));
+        assert_eq!(read("ALTER TABLE t SET USING iceberg LOCATION '@lake2/sales'"), Some(plain("t", "iceberg", Location::At("@lake2/sales".into()))));
+        assert_eq!(read("ALTER TABLE IF EXISTS t SET USING iceberg"), Some(SetUsing { if_exists: true, ..plain("t", "iceberg", Location::Here) }));
+        assert_eq!(read("ALTER TABLE t SET ACCESS METHOD heap"), Some(plain("t", "pondra", Location::Here)));
+        assert_eq!(read("ALTER TABLE IF EXISTS t SET ACCESS METHOD iceberg"), Some(SetUsing { if_exists: true, ..plain("t", "iceberg", Location::Here) }));
+        assert_eq!(read("ALTER TABLE t SET ACCESS METHOD lance"), Some(plain("t", "lance", Location::Here)));
+        // (a quoted or dotted name keeps its quoting, as SQL reads it back)
+        assert_eq!(read("ALTER TABLE \"My T\".\"x\" SET USING iceberg"), Some(plain("\"My T\".\"x\"", "iceberg", Location::Here)));
+        assert_eq!(read("ALTER TABLE \"Sales\".t SET USING iceberg"), Some(plain("\"Sales\".t", "iceberg", Location::Here)));
+        // (the statements that are not these forms are not this reader's: Ok(None), whatever their words)
+        for sql in ["ALTER TABLE t SET TTL seen + INTERVAL '1 hour'", "ALTER TABLE t USING iceberg", "ALTER TABLE t ADD COLUMN c INT", "SELECT 1"] {
+            assert_eq!(set_using(sql).unwrap(), None, "{sql}");
+        }
+        // (a form that can't be read says its words)
+        let err = |sql: &str| format!("{:#}", set_using(sql).expect_err(sql));
+        for sql in ["ALTER TABLE t SET USING iceberg LOCATION 'plain/path'", "ALTER TABLE t SET USING iceberg LOCATION", "ALTER TABLE t SET USING iceberg LOCATION ''"] {
+            assert!(err(sql).starts_with("LOCATION DEFAULT, or LOCATION '@connection'"), "{sql}: {}", err(sql));
+        }
+        assert!(err("ALTER TABLE t SET ACCESS METHOD iceberg LOCATION DEFAULT").contains("unexpected words near location"));
+        assert!(err("ALTER TABLE t SET USING pondra extra").contains("unexpected words near extra"));
+        assert!(err("ALTER TABLE t SET USING").contains("expected a name"), "{}", err("ALTER TABLE t SET USING"));
+    }
+
+    /// The forms run as SET USING does: `SET ACCESS METHOD heap` is `pondra`, the table name and IF EXISTS keep their text, and a
+    /// moving form is refused with its words (0A000, the backstop) and a form that can't be read with 42601.
+    #[test]
+    fn set_using_and_set_access_method_run_as_set_using_does() {
+        assert_eq!(with("ALTER TABLE r SET ACCESS METHOD heap"), "ALTER TABLE r SET (table_format = 'pondra')");
+        assert_eq!(with("ALTER TABLE r SET ACCESS METHOD Iceberg"), "ALTER TABLE r SET (table_format = 'iceberg')");
+        assert_eq!(with("ALTER TABLE IF EXISTS s.r SET ACCESS METHOD heap"), "ALTER TABLE IF EXISTS s.r SET (table_format = 'pondra')");
+        assert_eq!(with("ALTER TABLE \"My T\" SET USING Iceberg"), "ALTER TABLE \"My T\" SET (table_format = 'iceberg')");
+        let moving = clauses("ALTER TABLE t SET USING iceberg LOCATION DEFAULT").expect_err("a moving form");
+        assert_eq!(crate::codes::of(&moving), "0A000", "{moving:#}");
+        assert!(format!("{moving:#}").starts_with("ALTER TABLE … SET USING … LOCATION …"), "{moving:#}");
+        let unread = clauses("ALTER TABLE t SET USING iceberg LOCATION 'plain/path'").expect_err("a form that can't be read");
+        assert_eq!(crate::codes::of(&unread), "42601", "{unread:#}");
     }
 }

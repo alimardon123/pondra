@@ -181,8 +181,8 @@ mod tests {
     fn parse_thing(_: &str) -> anyhow::Result<Parsed> { Ok(Parsed { object: "x".into(), tree: serde_json::json!({}) }) }
     fn made<'a>(_: &'a crate::store::Lake, tree: serde_json::Value) -> futures::future::BoxFuture<'a, anyhow::Result<serde_json::Value>> { Box::pin(async move { Ok(tree) }) }
 
-    static LIST_THINGS: Statement = Statement { words: &["LIST", "THINGS"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "shows things", extension: "things" };
-    static MAKE_PLAN: Statement = Statement { words: &["MAKE", "PLAN"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a plan", extension: "plans" };
+    static LIST_THINGS: Statement = Statement { words: &["LIST", "THINGS"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "shows things", example: &[], extension: "things" };
+    static MAKE_PLAN: Statement = Statement { words: &["MAKE", "PLAN"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a plan", example: &[], extension: "plans" };
     static LIKE: Refused = Refused { words: &["LIST", "THINGS", "LIKE"], says: Says::Fixed("{} is another database's: write LIST THINGS"), code: "0A000", extension: "theirs" };
     static PLAN: Refused = Refused { words: &["MAKE", "PLAN"], says: Says::Fixed("{}: plans come later"), code: "0A000", extension: "later" };
     static NAMED: Refused = Refused { words: &["MAKE", "*", "FROM"], says: Says::Fixed("MAKE … FROM is theirs"), code: "0A000", extension: "theirs" };

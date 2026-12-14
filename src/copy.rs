@@ -91,7 +91,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
             async move {
                 let df = crate::engine::sql(&ctx, query).await?;
                 // (a new table's first version is put before its rows, so a try that ran out of memory left an empty table: its retry adds to it)
-                (crate::table_formats::writer()?.copy_table)(lake, &ctx, df, to, format, append || crate::query::retrying(&ctx), overwrite, job, scope).await
+                crate::write_outside::copy_table(lake, &ctx, df, to, format, append || crate::query::retrying(&ctx), overwrite, job, scope).await
             }
         }).await; // (a table, not files: ADR-028)
     }
@@ -222,7 +222,13 @@ fn own<T: datafusion::config::ConfigField>(mut o: T, format: &str, options: &BTr
 }
 
 /// A query's rows written to the target, from this node: how many.
-pub async fn write(mut df: DataFrame, t: &Target) -> Result<u64> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn write<'a>(df: DataFrame, t: &'a Target) -> futures::future::BoxFuture<'a, Result<u64>> {
+    Box::pin(write_body(df, t))
+}
+
+/// `write`'s body, as its box polls it.
+async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
     let options = &t.options;
     if !t.partition.is_empty() {
         // A folder a value, as text; NULL's folder as Hive and Spark name it (DataFusion's is empty).

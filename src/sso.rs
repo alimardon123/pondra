@@ -54,7 +54,7 @@ static ALTER: Refused = Refused {
 
 const fn entry(words: &'static [&'static str], about: &'static str) -> crate::statements::Statement {
     use crate::statements::{Read, Right, Run};
-    crate::statements::Statement { words, read: Read::Core(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, extension: "sso" }
+    crate::statements::Statement { words, read: Read::Core(read), run: Run::Stmt, right: Right::FromStmt, needs: &[], about, example: &[], extension: "sso" }
 }
 
 fn read(w: &mut Words) -> Result<crate::write::Stmt> {
