@@ -14364,11 +14364,19 @@ mod tests {
             for i in 0..50 {
                 run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({})", 100 + i)).await.unwrap();
                 upkeep().await.unwrap();
-                let_go().await;
-                let objects = under(&app, &folder).await;
-                let metas = objects.iter().filter(|p| p.ends_with(".metadata.json")).count();
-                let snaps = objects.iter().filter(|p| p.contains("/metadata/snap-")).count();
-                assert_eq!((metas, snaps), (1, 1), "{objects:?}");
+                // (a statement that answered still holds the files let go since it began until its session's last task drops it,
+                // `readings`: under load, as a debug build's, a moment after its answer, so they are let go again until they go,
+                // as the upkeep race's test does)
+                let (mut objects, mut kept) = (vec![], (0, 0));
+                for _ in 0..20 {
+                    let_go().await;
+                    objects = under(&app, &folder).await;
+                    kept = (objects.iter().filter(|p| p.ends_with(".metadata.json")).count(), objects.iter().filter(|p| p.contains("/metadata/snap-")).count());
+                    if kept == (1, 1) {
+                        break;
+                    }
+                }
+                assert_eq!(kept, (1, 1), "{objects:?}");
                 let parquets = objects.iter().filter(|p| p.ends_with(".parquet")).count();
                 assert_eq!(parquets, i + 2, "every row's file is live: {objects:?}");
             }
