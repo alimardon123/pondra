@@ -56,9 +56,13 @@ def app(environ, start_response):
     keyed = (method == "PUT" and "partNumber" not in q) or (method == "POST" and "uploadId" in q)
     op = ("delete" if method == "DELETE" or (method == "POST" and "delete" in q) else "write" if method in ("PUT", "POST")
           else "list" if kind == "LIST" else "read")
+    # (what part of a lake it reads: `data/` (tables' files), `catalog/` (the catalog's own objects), or else; counted apart)
+    area = next((x for x in ("data", "catalog") if f"/{x}/" in path), "other")
     with lock:
         counts[kind] += 1
         ops[op] += 1
+        if kind == "GET":
+            counts[f"GET_{area}"] += 1
         if method in ("PUT", "POST"):
             sec = seconds.setdefault(int(t0), [0, 0, 0])
             sec[0] += 1
@@ -80,7 +84,7 @@ def app(environ, start_response):
         print(f"{t0:.3f} {op:6} {environ.get('PATH_INFO', '')}?{environ.get('QUERY_STRING', '')[:60]} {environ.get('HTTP_RANGE', '')}", flush=True)
     if a.mbps and method == "GET" and kind == "GET":
         fast = ranged(environ, start_response) if environ.get("HTTP_RANGE", "").startswith("bytes=") and not q else None
-        return paced(fast if fast is not None else backend(environ, start_response))
+        return paced(fast if fast is not None else backend(environ, start_response), area, environ.get("sim.tail", False))
     return backend(environ, start_response)
 
 
@@ -113,13 +117,16 @@ def ranged(environ, start_response):
         return [b"<?xml version='1.0' encoding='UTF-8'?><Error><Code>PreconditionFailed</Code></Error>"]
     if first > last:
         return None
+    environ["sim.tail"] = last == len(data) - 1  # (a range to the object's end: a Parquet file's footer, `paced`)
     start_response("206 Partial Content", [("Content-Type", "binary/octet-stream"), ("Content-Length", str(last - first + 1)), ("ETag", etag),
                                            ("Last-Modified", key.last_modified_RFC1123), ("Accept-Ranges", "bytes"), ("Content-Range", f"bytes {first}-{last}/{len(data)}")])
     return [memoryview(data)[first:last + 1]]
 
 
-def paced(body):
-    """A GET's body at `--mbps`, in 64 KB steps, counted in the stats."""
+def paced(body, area, tail=False):
+    """A GET's body at `--mbps`, in 64 KB steps, counted in the stats: in all (`bytes`), by the part of the lake it is
+    of (`bytes_data`, `bytes_catalog`, `bytes_other`), and of those the ranges to an object's end (`tail`: `bytes_data_tail`,
+    a data file's footer, which a node reads once and keeps, so the first read of a new file after a write pays it)."""
     rate, sent, t = a.mbps * 1e6, 0, time.time()
     with lock:
         inflight[0] += 1
@@ -137,6 +144,9 @@ def paced(body):
         with lock:
             inflight[0] -= 1
             counts["bytes"] += sent
+            counts[f"bytes_{area}"] += sent
+            if tail:
+                counts[f"bytes_{area}_tail"] += sent
         if hasattr(body, "close"):
             body.close()
 
