@@ -658,7 +658,7 @@ jobs:
       - run: cargo test --release --lib $CRATES
         env:
           CRATES: ${{ needs.plan.outputs.crates }} # (every crate, `-p` each: `plan`)
-          PONDRA_SIM_SEEDS: 8 # (the sim's scenarios over 8 seeds, a few seconds: 200 a night, sim.yml)
+          PONDRA_SIM_SEEDS: 8 # (the sim's scenarios over 8 seeds, a few seconds: 2,000 a night, sim.yml)
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/crate-cache/save
         with:

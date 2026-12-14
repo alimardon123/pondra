@@ -1,10 +1,16 @@
 name: sim
 
 # Each night, the sim's cluster scenarios (src/sim/tests.rs: a leader frozen and fenced, crash points and kills, finals
-# on three, keyed writes from three members, ...) over 200 seeds, from a first seed the date names, so each night tries
-# seeds no night tried before, and a pull request's 8 (build.yml's unit tests) are 1 to 8. Each runs a cluster in one
-# process on paused time, a few seconds of the runner's for minutes of the cluster's. A failure names its seed (and
-# the faults each member met): `PONDRA_SIM_SEED=<seed> cargo test --release --lib sim::` runs it again alone, anywhere.
+# on three, keyed writes from three members, ...) over 2,000 seeds (reliability pick R1, 12-14), from a first seed the
+# date names (YYYYMMDD0000), so each night tries seeds no night tried before, and a pull request's 8 (build.yml's unit
+# tests) are 1 to 8. The library's tests are built once, and eight runners take 250 seeds each, one process a seed
+# (tools/sim_seeds.py): a failing seed never stops the seeds after it, and a seed that never ends is stopped at 5
+# minutes and named hung with the scenarios still running. (From 12-07 to 12-13 the 200 seeds in one process ran past
+# the job's hour, cancelled with no word of a scenario or a seed; one at a time, those 200 take 15 minutes.) A seed
+# runs every scenario once, each a cluster in one process on paused time: about 5 seconds of a runner's. Every seed
+# that failed is in the run's summary with the command that runs it again anywhere,
+# `PONDRA_SIM_SEED=<seed> cargo test --release --lib -p pondra sim::<scenario>`, and in its part's `sim-failed-<part>`
+# artifact. A pull request that changes this file or tools/sim_seeds.py runs it too, so a broken night shows first.
 # Beside it, the Vortex file format's tests (feature `vortex`, which no pull request's build has): its module's and a
 # Vortex table's, written and read back (`write::tests`).
 # By hand: Actions -> sim -> Run workflow (a session gets 403).
@@ -12,6 +18,8 @@ on:
   schedule:
     - cron: "11 5 * * *" # (after fuzz.yml's 04:56)
   workflow_dispatch:
+  pull_request:
+    paths: [".github/workflows/sim.yml", "tools/sim_seeds.py"]
 
 permissions:
   contents: read
@@ -21,13 +29,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sim:
-    name: the sim's scenarios over 200 seeds
+  build:
+    name: the library's tests, built
     runs-on: ubuntu-24.04
-    timeout-minutes: 60 # (the library's tests built in release, about 20 minutes, then the seeds)
+    timeout-minutes: 60 # (about 21 minutes)
     env:
       CARGO_INCREMENTAL: 0
-      PONDRA_SIM_SEEDS: 200
+    outputs:
+      from: ${{ steps.built.outputs.from }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -37,16 +46,48 @@ jobs:
         with:
           shared-key: unit # (main's, as the unit tests build them)
           save-if: false
-      - name: The library's tests, built
-        run: cargo test --release --lib --no-run
-      - name: The sim's scenarios, 200 seeds from the date's
+      - id: built
+        name: The library's tests, built
         run: |
-          export PONDRA_SIM_FROM=$(date -u +%Y%m%d)000
-          echo "seeds $PONDRA_SIM_FROM to $((PONDRA_SIM_FROM + PONDRA_SIM_SEEDS - 1))" >> "$GITHUB_STEP_SUMMARY"
-          cargo test --release --lib sim::
+          cargo test --release --lib -p pondra --no-run --message-format=json-render-diagnostics > built.json
+          mkdir sim && cp "$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "pondra") | .executable' built.json)" sim/tests
+          echo "from=$(date -u +%Y%m%d)0000" >> "$GITHUB_OUTPUT" # (the night's first seed: every part counts from it)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sim-tests
+          path: sim/tests
+          retention-days: 1
+
+  seeds:
+    name: the sim's scenarios, seeds ${{ matrix.part }} of 8
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60 # (250 seeds, about 15 minutes; a hung seed is stopped at 5)
+    strategy:
+      fail-fast: false # (every part's seeds run, whatever another part's do)
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: sim-tests
+          path: sim
+      - name: The sim's scenarios, 250 seeds of the night's
+        run: |
+          chmod +x sim/tests
+          from=$(( ${{ needs.build.outputs.from }} + (${{ matrix.part }} - 1) * 250 ))
+          python3 tools/sim_seeds.py --bin sim/tests --from "$from" --count 250 --timeout 300 --out sim-failed-${{ matrix.part }}.json
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sim-failed-${{ matrix.part }}
+          path: sim-failed-${{ matrix.part }}.json
+          retention-days: 30
 
   vortex:
     name: the Vortex format's tests (feature vortex)
+    if: github.event_name != 'pull_request' # (the night's alone: a pull request here changes the seeds' run)
     runs-on: ubuntu-24.04
     timeout-minutes: 60 # (the library's tests built in release with the feature, about 25 minutes, then the tests)
     env:
