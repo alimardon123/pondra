@@ -132,19 +132,18 @@ pub fn given(t: &Table, table: &str, columns: &[String], said: Said) -> Result<(
 /// unless the rows say DEFAULT for them, and that is `Said::Named`: a node's `INSERT INTO t query` reads it so, too.
 pub fn inserted(t: &Table, table: &str, names: &[String], query: &str) -> Result<()> {
     use super::fit::implicit;
-    use super::rows::{defaulted, rows_width, says_default};
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    use super::rows::{defaulted, query_width, says_default};
     let columns: Vec<String> = t.order.iter().filter(|c| *c != "_deleted").cloned().collect(); // (SQL's order)
-    let width = rows_width(query);
+    let parsed = super::rows::query(query).ok(); // (the rows, parsed once for each look below; one that doesn't parse says no DEFAULT)
+    let width = parsed.as_ref().and_then(query_width);
     if names.is_empty() {
         // (a query that says DEFAULT somewhere is read as the named one is, below; one that doesn't, as a positional one)
-        let Ok(parsed) = Parser::new(&GenericDialect {}).try_with_sql(query).and_then(|mut p| p.parse_query()) else { return Ok(()) };
-        if !says_default(&parsed) {
+        let Some(parsed) = &parsed else { return Ok(()) };
+        if !says_default(parsed) {
             return given(t, table, implicit(&columns, width), Said::Positional);
         }
     }
     let names: Vec<String> = if names.is_empty() { implicit(&columns, width).to_vec() } else { names.to_vec() };
-    let parsed = super::rows::query(query).ok(); // (the rows as parsed; one that doesn't parse says no DEFAULT, as before)
     let given_names: Vec<String> = names.iter().enumerate().filter(|(i, _)| !parsed.as_ref().is_some_and(|p| defaulted(p, *i))).map(|(_, n)| n.clone()).collect();
     given(t, table, &given_names, Said::Named)
 }
