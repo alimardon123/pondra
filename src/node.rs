@@ -14713,6 +14713,29 @@ mod tests {
         .await
     }
 
+    /// SET ACCESS METHOD is read as SET USING is: `heap` is Pondra's, so on a Pondra table it changes nothing, as `SET USING pondra`
+    /// does (unchanged), and the statement runs through the door (its refusals first, then the reader), not main's parser alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_access_method_heap_runs_as_set_using_pondra_does() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE r (a INT)").await.unwrap();
+            let out = crate::write::on_node(&app, crate::write::parse("ALTER TABLE r SET USING pondra").unwrap(), None, &node).await.unwrap();
+            assert_eq!(out["unchanged"], true, "{out}");
+            let out = crate::write::on_node(&app, crate::write::parse("ALTER TABLE r SET ACCESS METHOD heap").unwrap(), None, &node).await.unwrap();
+            assert_eq!(out["unchanged"], true, "{out}");
+            run_sql(&app, &node, "ALTER TABLE IF EXISTS r SET ACCESS METHOD heap").await.expect("heap runs at the door");
+            let e = run_sql(&app, &node, "ALTER TABLE r SET ACCESS METHOD lance").await.expect_err("a format no table is kept in");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").starts_with("ALTER TABLE … SET ACCESS METHOD lance: tables kept"), "{e:#}");
+            assert_eq!(kept_as(&app, "r").await, None);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I12a: what a table Iceberg keeps doesn't hold yet (CREATE … USING's list, one place: `write::not_taken`), a transaction, a temporary
     /// table, and what follows, shares, indexes or clones its Pondra files refuse the give-out by name before anything is written: each table
     /// stays Pondra's, and the lake isn't raised.
