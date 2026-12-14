@@ -16461,6 +16461,39 @@ mod tests {
         .await
     }
 
+    /// An engine's property change sent again once it landed (L5): answered as done, and the table has one change; sent again once another
+    /// change (a schema) landed after it, its requirement no longer holds, so it is 409. A manifest over the 64 MB cap is refused by name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engines_change_sent_again_once_it_landed_is_done_once() {
+        use serde_json::json;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
+            let props = json!({"requirements": [{"type": "assert-current-schema-id", "current-schema-id": 0}], "updates": [{"action": "set-properties", "updates": {"write.delete.mode": "merge-on-read"}}]});
+            door_commit(&app, &node, "ice", &props).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let (landed, _) = own_metadata(&app, "ice").await;
+            let again = door_commit(&app, &node, "ice", &props).await.unwrap_or_else(|e| panic!("sent again: {e:?}"));
+            assert_eq!(again["metadata-location"], app.lake.full(&landed).as_str(), "answered as the table is");
+            assert_eq!(own_metadata(&app, "ice").await.0, landed, "one change: nothing written");
+            let (_, m) = own_metadata(&app, "ice").await;
+            let last = m["last-column-id"].as_i64().unwrap();
+            let mut fields = crate::read_iceberg::schema_of(&m).unwrap().0["fields"].as_array().unwrap().clone();
+            fields.push(json!({"id": last + 1, "name": "c", "required": false, "type": "long"}));
+            let schema = json!({"requirements": [], "updates": [{"action": "add-schema", "schema": {"type": "struct", "schema-id": -1, "fields": fields}}, {"action": "set-current-schema", "schema-id": -1}]});
+            door_commit(&app, &node, "ice", &schema).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let (status, said) = door_commit(&app, &node, "ice", &props).await.expect_err("sent again after another change");
+            assert_eq!(status, 409, "{said}");
+            let path = "data/ice/metadata/big.avro";
+            app.lake.put(path, vec![0u8; (64 << 20) + 1]).await.unwrap();
+            let err = crate::read_iceberg::capped_records(&app.lake, path).await.expect_err("over the cap");
+            assert!(format!("{err:#}").starts_with(&format!("{path}: 67108865 bytes, over the 64 MB")), "{err:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// An engine's statistics of an own table's snapshot (Trino commits them after its INSERT, L1 N11): set-statistics takes a file in the
     /// table's metadata/ for a snapshot it has, replacing that snapshot's; remove-statistics takes it out; a file elsewhere, or a
     /// snapshot it doesn't have, is refused by name. The upkeep keeps a kept snapshot's file named and lets one go with its snapshot.
