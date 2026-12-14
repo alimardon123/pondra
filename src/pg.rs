@@ -2125,8 +2125,8 @@ fn values_of(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<Value
     let sql = |l: Option<String>| l.map_or(Value::Null, |l| serde_json::json!({"sql": l}));
     let mut values = Values::with_capacity(portal.parameter_len());
     for i in 0..portal.parameter_len() {
-        let t = portal.statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN);
-        let t = t.or_else(|| inferred.get(i).cloned()).unwrap_or(Type::UNKNOWN);
+        let given = portal.statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN);
+        let (t, binary) = read_as(given, inferred.get(i), portal.parameter_format.is_binary(i));
         let v = match t {
             Type::BOOL => portal.parameter::<bool>(i, &t)?.map_or(Value::Null, Value::Bool),
             Type::INT2 => portal.parameter::<i16>(i, &t)?.map_or(Value::Null, Value::from),
@@ -2138,11 +2138,22 @@ fn values_of(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<Value
             Type::INT4_ARRAY => sql(list(portal.parameter::<Vec<Option<i32>>>(i, &t)?)),
             Type::INT8_ARRAY => sql(list(portal.parameter::<Vec<Option<i64>>>(i, &t)?)),
             Type::OID_ARRAY => sql(list(portal.parameter::<Vec<Option<u32>>>(i, &t)?)), // (asyncpg's type lookup, `pg_catalog::driver_query`)
-            _ => crate::pg_values::param(&t, portal.parameters[i].as_deref(), portal.parameter_format.is_binary(i)).map_err(plain)?,
+            _ => crate::pg_values::param(&t, portal.parameters[i].as_deref(), binary).map_err(plain)?,
         };
         values.insert((i + 1).to_string(), v);
     }
     Ok(values)
+}
+
+/// The type a Bind's value is read by, and whether it is read as binary: the client's type (`given`), else the statement's
+/// (`types`), in the value's own format. A text the client typed TEXT or VARCHAR itself (pgjdbc's `setString`) for a
+/// parameter the statement compares with a uuid or a jsonb is read as that type, as its string would be (`pg_trace`): a
+/// text's bytes are its text in either format.
+fn read_as(given: Option<Type>, inferred: Option<&Type>, binary: bool) -> (Type, bool) {
+    match (given, inferred) {
+        (Some(Type::TEXT | Type::VARCHAR), Some(ours)) if matches!(*ours, Type::UUID | Type::JSONB) => (ours.clone(), false),
+        (given, ours) => (given.or_else(|| ours.cloned()).unwrap_or(Type::UNKNOWN), binary),
+    }
 }
 
 /// Does `sql` read its literals in its text before any run binds a value: a COPY's query (`Copy::of`), a read of Postgres's
@@ -3110,6 +3121,20 @@ mod tests {
         assert_eq!(nulled("SELECT * FROM t WHERE a = $1 AND b = $2"), "SELECT * FROM t WHERE a = NULL AND b = NULL");
         assert_eq!(nulled("SELECT 1"), "SELECT 1");
         assert_eq!(nulled("SELECT $1 || $10"), "SELECT NULL || $10");
+    }
+
+    #[test]
+    fn a_text_sent_for_a_uuid_or_a_jsonb_is_read_as_that_type() {
+        // (pgjdbc's setString types a value VARCHAR: compared with a jsonb or a uuid, it is read as that, from its text)
+        assert_eq!(read_as(Some(Type::VARCHAR), Some(&Type::JSONB), true), (Type::JSONB, false));
+        assert_eq!(read_as(Some(Type::TEXT), Some(&Type::UUID), false), (Type::UUID, false));
+        // (any other type the client gives is read as given, and one it doesn't give as the statement's, in its format)
+        assert_eq!(read_as(Some(Type::INT4), Some(&Type::JSONB), true), (Type::INT4, true));
+        assert_eq!(read_as(Some(Type::VARCHAR), Some(&Type::TEXT), true), (Type::VARCHAR, true));
+        assert_eq!(read_as(None, Some(&Type::JSONB), true), (Type::JSONB, true));
+        assert_eq!(read_as(None, None, false), (Type::UNKNOWN, false));
+        let as_jsonb = crate::pg_values::param(&read_as(Some(Type::VARCHAR), Some(&Type::JSONB), true).0, Some(br#"{ "b" : 1, "a":2 }"#), false).unwrap();
+        assert_eq!(as_jsonb, r#"{"a": 2, "b": 1}"#);
     }
 
     /// Rows go out under their kind's tag where it counts and isn't SELECT (`rows_tag`); pgwire adds the count.
