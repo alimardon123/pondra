@@ -279,7 +279,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let gone = crate::ddl::let_go(&dir, name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: this one takes its place)
     if crate::ddl::has_catalog(&dir, Some(&lake.node.reaches)).await? {
         ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from);
-        let attached = Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await?; // (an ATTACH plans nothing)
+        let attached = crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await?; // (an ATTACH plans nothing)
         if let Some(a) = &of.agent {
             crate::agent::keep(lake, name, a).await?; // (the node's own, at a sign-in: an agent's branch kept for its EXPIRING again, `agent::ready`)
         }
@@ -339,7 +339,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
             return Err(e.context(format!("cloning {}", of.from)));
         }
     };
-    let attached = Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await?;
+    let attached = crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await?;
     let mut out = j!({"database": name, "cloned": of.from, "tables": made["tables"], "dir": attached["dir"]});
     if let Some(n) = gone {
         out["notice"] = n.into();
@@ -1006,7 +1006,13 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
 /// counters first move past the base's, so what b writes next numbers after what it took (a newer
 /// keyed file's `ord` is greater: invariant 5). A view of them that b defines otherwise than its
 /// base, or one keeping state of its own (a window, sessions, a stream join), is refused by name. `asker`: who asks.
-pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, database: Option<String>, tables: Vec<String>, asker: &crate::auth::Principal) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn refresh<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, lock: &'a crate::lake_lock::LakeLock, database: Option<String>, tables: Vec<String>, asker: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(refresh_body(lake, seq, lock, database, tables, asker))
+}
+
+/// `refresh`'s body, as its box polls it.
+async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, database: Option<String>, tables: Vec<String>, asker: &crate::auth::Principal) -> Result<Value> {
     if let Some(db) = database.filter(|d| *d != crate::ddl::lake_name(lake)) {
         // (another database's: its own leader does it, and this lake's lock isn't held meanwhile)
         let url = lake.attached.read().unwrap().iter().find(|(n, _)| *n == db).map(|(_, l)| l.url.clone());

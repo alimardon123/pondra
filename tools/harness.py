@@ -14738,6 +14738,20 @@ def max_rows():
     except Exception as e:
         pg_returned["error"] = str(e)[:300]
     pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    fl_returned = {}  # (the 12-13 audit M6's Flight half: an update's count is the rows written, `statement::run_count`)
+    try:
+        as_(boss, "DELETE FROM u")
+        conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW}, autocommit=True)  # (else ADBC opens a transaction, rolled back at close)
+        try:
+            cur = conn.cursor()  # (held: a cursor let go closes its statement)
+            cur.adbc_statement.set_sql_query("INSERT INTO u SELECT id FROM t RETURNING id")
+            fl_returned["update count"] = cur.adbc_statement.execute_update()
+            cur.close()
+        finally:
+            conn.close()
+    except Exception as e:
+        fl_returned["error"] = str(e)[:300]
+    fl_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
     locked = {}  # (L3's review: SELECT … FOR UPDATE in a transaction is answered by txn::locked_read, not run_query)
     try:
         as_(boss, "GRANT UPDATE ON u TO ann")  # (FOR UPDATE asks UPDATE, as Postgres's does; u holds the 10 rows just written)
@@ -14750,13 +14764,15 @@ def max_rows():
         locked["error"] = str(e)[:300]
     finally:
         as_(boss, "REVOKE UPDATE ON u FROM ann")
-    info["returned"] = {"http": returned, "pg": pg_returned, "locked": locked}
+    info["returned"] = {"http": returned, "pg": pg_returned, "flight": fl_returned, "locked": locked}
     checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
         all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
             and r["count"] == [{"n": 10}] for r in returned.values())
     checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), all 10 inserted"] = \
         len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] \
         and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
+    checks["...and over Flight SQL: INSERT … RETURNING as an update counts the 10 rows it wrote, not the 3 it may send (`statement::run_count`), all 10 inserted"] = \
+        fl_returned.get("update count") == 10 and fl_returned["count"] == [{"n": 10}]
     checks["...and a SELECT … FOR UPDATE in a transaction (ann granted UPDATE on u) sends 3 rows after the WARNING"] = \
         len(locked.get("rows") or []) == 3 and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in locked.get("notices", []))
     # (11-22 audit M1: a live query's answer is a door's answer too, cut as the others are, and its line says so)
@@ -15651,11 +15667,63 @@ def agent_branch():
     return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it (keeping one with writes for UNDROP), READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
 
 
+def telemetry_traces(a, d, small, fport, spans_posts):
+    """The spans of `telemetry` (its node a, the sampler's d, the small queue's e): each statement's span joins the trace its
+    caller named (HTTP's header, MCP's `_meta`, Flight's metadata) under that parent; an untraced statement starts its own
+    trace with no parent; a failed statement's span has its SQLSTATE and the error status; no span from d; e's queue counts
+    its drops and answers every statement. Returns its checks."""
+    import pyarrow.flight as fl
+    checks = {}
+    def spans_of(g):
+        return [s for rs in g["json"]["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]]
+    def found(pred):
+        return [s for g in spans_posts() for s in spans_of(g) if pred(s)]
+    def attr(s, k):
+        v = next((a["value"] for a in s.get("attributes", []) if a["key"] == k), None)
+        return None if v is None else v.get("stringValue", v.get("intValue"))
+    def service(g):
+        return {x["key"]: x["value"]["stringValue"] for x in g["json"]["resourceSpans"][0]["resource"]["attributes"]}.get("service.name")
+    tp_http = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331")
+    tp_mcp = ("1af7651916cd43dd8448eb211c80319d", "c7ad6b7169203332")
+    tp_flight = ("2af7651916cd43dd8448eb211c80319e", "d7ad6b7169203333")
+    call(a.port, "POST", "/sql", b"SELECT 7 AS traced_http", headers={"traceparent": f"00-{tp_http[0]}-{tp_http[1]}-01"})
+    checks["an HTTP statement with a traceparent: its span has that trace and parent, the name SELECT, the door http"] = until(
+        lambda: bool(found(lambda s: s["traceId"] == tp_http[0] and s.get("parentSpanId") == tp_http[1] and s["name"] == "SELECT" and attr(s, "pondra.door") == "http")), True, 25)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query", "arguments": {"sql": "SELECT 21 AS traced_mcp"},
+                       "_meta": {"traceparent": f"00-{tp_mcp[0]}-{tp_mcp[1]}-01"}}}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{a.port}/mcp", data=body, headers={"content-type": "application/json"})
+    mcp_ok = "result" in json.loads(urllib.request.urlopen(req).read())
+    checks["an MCP tools/call with _meta.traceparent answers"] = mcp_ok
+    checks["an MCP statement with _meta.traceparent: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_mcp[0] and s.get("parentSpanId") == tp_mcp[1])), True, 25)
+    opts = fl.FlightCallOptions(headers=[(b"traceparent", f"00-{tp_flight[0]}-{tp_flight[1]}-01".encode())])
+    fl.FlightClient(f"grpc://127.0.0.1:{fport}").do_get(fl.Ticket(json.dumps({"sql": "SELECT 33 AS traced_flight"}).encode()), options=opts).read_all()
+    checks["a Flight statement with the traceparent metadata: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_flight[0] and s.get("parentSpanId") == tp_flight[1])), True, 25)
+    try:
+        call(a.port, "POST", "/sql", b"SELECT * FROM no_such_table")
+    except RuntimeError:
+        pass  # (the statement fails: its span is the check)
+    checks["a failing statement's span: db.response.status_code 42P01 and status 2"] = until(lambda: bool(found(
+        lambda s: attr(s, "db.response.status_code") == "42P01" and s.get("status", {}).get("code") == 2)), True, 25)
+    sql(a.port, "SELECT 11 AS untraced")
+    checks["a statement with no traceparent starts its own trace: no parent, a 32-digit trace"] = until(lambda: bool(found(
+        lambda s: "parentSpanId" not in s and len(s["traceId"]) == 32 and s["traceId"] not in (tp_http[0], tp_mcp[0], tp_flight[0]) and attr(s, "pondra.door") == "http")), True, 25)
+    sql(d.port, "SELECT 1 AS sampled_off")
+    time.sleep(12)
+    checks["a node with OTEL_TRACES_SAMPLER=always_off sends no span"] = not any(service(g) == "sampled-off" for g in spans_posts())
+    checks["the small queue answers every statement"] = all(sql(small.port, f"SELECT {i} AS n") == [{"n": i}] for i in range(20))
+    checks["a node with OTEL_BSP_MAX_QUEUE_SIZE=2 counts the spans it drops (pondra_spans_dropped_total >= 1)"] = until(
+        lambda: metrics_of(small.port).get("pondra_spans_dropped_total", 0) >= 1, True, 30)
+    return checks
+
+
 def telemetry():
     """OpenTelemetry (`OTEL_*`, OTLP/HTTP JSON): a node pushes the metrics GET /metrics says to the collector its environment
     names, to `/v1/metrics`, with the headers and resource its variables give and the content type JSON; a node with no
     endpoint sends nothing; a collector that refuses or can't be reached counts a failed job (background_failures_total
-    {job="telemetry"}) and the node goes on answering SQL."""
+    {job="telemetry"}) and the node goes on answering SQL. Its spans (`/v1/traces`): a statement a caller sent with a
+    traceparent (HTTP's header, MCP's `_meta`, Flight's metadata) joins that trace under that parent; a statement with none
+    starts its own; a failed one's span carries its SQLSTATE and error status; the sampler and the queue's size decide
+    which spans go, and a full queue is counted (pondra_spans_dropped_total)."""
     import socket, http.server
     def free_port(start):  # (a port nothing binds, below 32768)
         for p in range(start, 32768):
@@ -15685,6 +15753,7 @@ def telemetry():
     closed = free_port(rp + 1)  # (nothing listens on it: a push there is refused)
     posts = lambda: [g for g in got if g["path"] == "/v1/metrics"]
     pushed = lambda name: [m for g in posts()[-1:] for rm in g["json"]["resourceMetrics"] for sm in rm["scopeMetrics"] for m in sm["metrics"] if m["name"] == name]
+    tposts_of = lambda got_: [g for g in got_ if g["path"] == "/v1/traces"]
     def resource(g):
         return {a["key"]: a["value"]["stringValue"] for a in g["json"]["resourceMetrics"][0]["resource"]["attributes"]}
     checks, info = {}, {"exceptions": []}
@@ -15692,9 +15761,13 @@ def telemetry():
              "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=test", "OTEL_SERVICE_NAME": "pondra", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": ""}
     # (an empty value is no value: nothing of the environment's OTEL_* is read by mistake)
     none = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "", "OTEL_SERVICE_NAME": "other-service"}
-    a = Node(new_lake(), A.port, env=A_env).start()
+    fport = free_port(A.port + 60)  # (a's Flight port: its statements' spans through the metadata `traceparent`)
+    a = Node(new_lake(), A.port, env=A_env, flight=f"127.0.0.1:{fport}").start()
     b = Node(new_lake(), A.port + 1, env=none).start()
     c = Node(new_lake(), A.port + 2, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed}", "OTEL_METRIC_EXPORT_INTERVAL": "1000"}).start()
+    # d samples nothing (always_off: no span at all); e's queue holds two spans, so a run of twenty drops the rest and counts them
+    d = Node(new_lake(), A.port + 3, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "sampled-off", "OTEL_TRACES_SAMPLER": "always_off"}).start()
+    small = Node(new_lake(), A.port + 4, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "queue-two", "OTEL_BSP_MAX_QUEUE_SIZE": "2"}).start()
     try:
         checks["a POST to /v1/metrics within 25 s"] = until(lambda: bool(posts()), True, 25)
         if posts():
@@ -15720,8 +15793,13 @@ def telemetry():
     except Exception as e:
         info["exceptions"].append(f"telemetry: {e}"[:300])
     try:
+        checks.update(telemetry_traces(a, d, small, fport, lambda: tposts_of(got)))
+    except Exception as ex:
+        info["exceptions"].append(f"telemetry traces: {ex}"[:300])
+    try:
         time.sleep(3)
-        checks["a node with no endpoint sends nothing: the receiver gets nothing from it in 3 s"] = not any(resource(g).get("service.name") == "other-service" for g in got)
+        checks["a node with no endpoint sends nothing: the receiver gets nothing from it in 3 s"] = not any(
+        (resource(g) if "resourceMetrics" in g["json"] else {}).get("service.name") == "other-service" for g in got)
         checks["the node with no endpoint still answers SQL"] = sql(b.port, "SELECT 1 AS one") == [{"one": 1}]
         key = 'pondra_background_failures_total{job="telemetry"}'
         checks["a collector at a closed port counts a failed telemetry job within 30 s"] = until(lambda: metrics_of(c.port).get(key, 0) >= 1, True, 30)
@@ -15730,7 +15808,7 @@ def telemetry():
     except Exception as e:
         info["exceptions"].append(f"telemetry: {e}"[:300])
     finally:
-        for n in (a, b, c):
+        for n in (a, b, c, d, small):
             n.stop()
         recv.shutdown()
     ok = all(v is True for v in checks.values()) and not info["exceptions"]
@@ -35906,12 +35984,15 @@ def doors():
                         out.append(None)
                         continue
                     cur.execute(st)
+                    if cur.description is None:  # (a statement that gives no columns gives no rows: None, as HTTP's answer is)
+                        out.append(None)
+                        continue
                     try:
                         out.append([list(r) for r in cur.fetchall()])
-                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words)
+                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words; any other fetch error is reported)
                         if not txn and "reads only" in str(e):
                             return "refused: " + str(e).splitlines()[0][:160]
-                        out.append(None)
+                        raise
         except Exception as e:
             meta = {(k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v) for k, v in (getattr(e, "details", None) or [])}  # (ADBC: the status's metadata)
             return meta.get("x-pondra-sqlstate") or "refused: " + str(e).splitlines()[0][:160]
@@ -36009,7 +36090,10 @@ finally {{ await db.close?.(); }}"""
     browser = chromium(pw)
     via = {"http": via_http, "python": via_python, "postgres": via_postgres, "flight": via_flight, "javascript": via_javascript, "mcp": via_mcp, "cli": via_cli, "console": via_console}
     matrix, checks = {}, {}
-    no_session = {"USE a schema": {"flight"}}  # (USE needs a session: Flight SQL has none, so it's refused by name there)
+    # (USE needs a session: Flight SQL has none, so it's refused by name there. Both this and docs/doors.json's temporary
+    # functions and secrets at flight rest on that rule, but they test different statements: USE is no statement entry
+    # (`pondra.statements` lists none), so no generated row can list it, and this hand feature is its check at Flight.)
+    no_session = {"USE a schema": {"flight"}}
     for i, door in enumerate(DOORS):
         for name, (stmts, right) in features(i + 1).items():
             try:
@@ -36028,8 +36112,9 @@ finally {{ await db.close?.(); }}"""
     # one, else its statement with each `…` as `d_x`) run at every door, which must answer its code and, where the door
     # gives the message, its words (HTTP's: the entry's `refused` text). Each taken entry's example runs at every door, in
     # one session a door, with `{n}` a name of that door's (`g<door><row>`). HTTP's answers are the reference, and a door
-    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with a
-    # marker between the scripts; a batch that errs runs each of its scripts again alone.
+    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with RESET ALL
+    # and a marker after each script (a session's USE or SET leaks into no other example); a batch that errs runs each of its
+    # scripts again alone. HTTP's last answer of an example must be rows, or the example shows nothing and fails.
     listing = q("SELECT statement, refused, example, code FROM pondra.statements")
     doors_json = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "doors.json")))
     listed = {(d["door"], d["statement"]): d for d in doors_json["differences"]}
@@ -36063,9 +36148,11 @@ finally {{ await db.close?.(); }}"""
     def named(stmts, i, j, again=""):  # (the statements of one example with its names: door i's, row j's; `again` marks a script run again alone)
         return [s.replace("{n}", f"g{i}{j}{again}") for s in stmts]
     gen_matrix, gen_passed, gen_total = {}, 0, 0
+    looked = set()  # (door, statement) of each listing a row ran: a listing none runs is stale (below)
     for r in refused_rows:
         script = [r.get("example")] if r.get("example") else [r["statement"].replace("…", "d_x")]
         reference = run("http", script)
+        looked.update((door, r["statement"]) for door in DOORS)
         words = r.get("refused")[:100]  # (the lake's words, as a door's text cuts them short)
         gen_total += 1
         row = {door: cell_of(r["statement"], door, reference, run(door, script), words) for door in DOORS}
@@ -36076,8 +36163,8 @@ finally {{ await db.close?.(); }}"""
     marker = lambda k: f"SELECT 'entry {k}' AS pondra_entry"
     def batched(door, i):
         stmts = []
-        for j, r in enumerate(taken_rows):
-            stmts += named(r.get("example").split(";\n"), i, j) + [marker(j)]
+        for j, r in enumerate(taken_rows):  # (RESET ALL before each marker: a USE or SET of one example is not the next one's; its answer comes before the marker)
+            stmts += named(r.get("example").split(";\n"), i, j) + ["RESET ALL", marker(j)]
         got = run(door, stmts)
         if not isinstance(got, list):
             print(f"generated rows: {door}'s one-process run answered {str(got)[:300]!r}: each script runs alone", file=sys.stderr)
@@ -36085,7 +36172,7 @@ finally {{ await db.close?.(); }}"""
         segments, cur, k = [], [], 0
         for ans in got:
             if ans == [["entry %d" % k]]:
-                segments.append(cur)
+                segments.append(cur[:-1])  # (without RESET ALL's answer, the last before the marker: `{"command":"RESET"}` in the shell)
                 cur, k = [], k + 1
             else:
                 cur.append(ans)
@@ -36096,10 +36183,14 @@ finally {{ await db.close?.(); }}"""
     for j, r in enumerate(taken_rows):
         gen_total += 1
         reference = references[j]
+        looked.update((door, r["statement"]) for door in DOORS)
         row = {}
         for i, door in enumerate(DOORS):
             if isinstance(reference, str):
                 row[door] = f"WRONG: HTTP refuses the example: {reference}"
+                continue
+            if not reference or reference[-1] is None:  # (HTTP's last answer must be rows: an example that shows nothing fails)
+                row[door] = f"WRONG: HTTP's last answer is no rows, so the example shows nothing"
                 continue
             if door == "http":  # (the reference itself: its names are already made)
                 got = reference
@@ -36112,6 +36203,8 @@ finally {{ await db.close?.(); }}"""
         gen_passed += all(v in ("ok", "listed") for v in row.values())
     for name, row in gen_matrix.items():
         checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
+    stale = [f"{door} {name}" for door, name in listed if (door, name) not in looked]  # (a listing that no row looks up: its example went or was renamed)
+    checks["docs/doors.json: every listing is looked up by a row" + (f" (listed, but no row runs it: {'; '.join(stale)})" if stale else "")] = not stale
     checks[f"generated rows: {gen_passed} of {gen_total} pass ({without_example} taken entries have no example)"] = gen_passed == gen_total
     browser.close()
     pw.stop()
@@ -40291,7 +40384,7 @@ def memorylake():
 SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
         "waits": 72, "serverless": 70, "compacting": 70, "upkeep": 150, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
         "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
-        "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
+        "users": 29, "pace": 25, "found": 24, "doors": 197, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
         "load": 20, "table_checks": 20, "whole_rules": 20, "references": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
         "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
         "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,

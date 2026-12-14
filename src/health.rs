@@ -16,12 +16,17 @@ use crate::rights::Scope;
 use crate::store::Lake;
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, TimeUnit, TimestampMicrosecondType};
-use datafusion::catalog::TableProvider;
-use datafusion::prelude::SessionContext;
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::datasource::MemTable;
+use datafusion::error::DataFusionError;
+use datafusion::execution::SessionState;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::{col, lit, SessionContext};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Does `sql` name `pondra.health`?
@@ -41,55 +46,105 @@ pub(crate) fn widened(sql: &str) -> Cow<'_, str> {
 
 /// `pondra.health` as `scope` reads it, planned once `ctx`'s `pondra` schema holds the tables it reads; `kept`, the
 /// monitors' rows as this query reads them (None: none kept yet). Only this lake's objects: an attached lake keeps its own
-/// facts.
+/// facts. Its `key` rows are a provider (`Keys`): worked out when a query reads them, for the tables its filter names.
 pub(crate) async fn table(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<Arc<dyn TableProvider>> {
-    let keys = Box::pin(keys(lake, ctx, kept, scope)).await?;
     let aux = SessionContext::new_with_state(ctx.state());
-    aux.register_table("__health_keys", Arc::new(datafusion::datasource::MemTable::try_new(keys.schema(), vec![vec![keys]])?))?;
+    aux.register_table("__health_keys", Arc::new(Keys { lake: lake.arc(), scope: scope.clone(), kept }))?;
     Ok(crate::engine::sql(&aux, &sql(&crate::naming::lake_name(lake))).await?.into_view())
 }
 
+/// `pondra.health`'s `key` rows, worked out in `scan` (audit M7, 12-13: before, every object's key facts were read for any
+/// query, `WHERE table_name = 'x'` and EXPLAIN too), for only the tables a `table_name = '…'` or `IN (…)` filter names, as
+/// `pondra.anomalies` does. The filter is `Inexact`: DataFusion still applies it to the rows.
+struct Keys {
+    lake: Arc<Lake>,
+    scope: Scope,
+    kept: Option<Arc<dyn TableProvider>>, // (`pondra$monitors` as `query::table_view` reads it, when it is there)
+}
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "pondra.health keys") }
+}
+
+#[async_trait::async_trait]
+impl TableProvider for Keys {
+    fn schema(&self) -> SchemaRef { schema() }
+    fn table_type(&self) -> TableType { TableType::Base }
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> { Ok(crate::table_metrics::pushdown(filters)) }
+    async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let wanted = crate::table_metrics::wanted(filters); // (None: every table)
+        let failed = |e: anyhow::Error| DataFusionError::External(e.into());
+        let Some(sess) = state.as_any().downcast_ref::<SessionState>() else { return datafusion::common::plan_err!("pondra.health is read in a query's session") };
+        let (batch, _) = Box::pin(keys(&self.lake, sess, self.kept.clone(), &self.scope, wanted.as_ref())).await.map_err(failed)?;
+        let mem = MemTable::try_new(schema(), vec![vec![batch]])?;
+        mem.scan(state, projection, filters, limit).await
+    }
+}
+
 /// `pondra.health`'s `key` rows: each NOT ENFORCED key fact (`monitors::countable`) of the tables and views `scope` sees,
-/// with what the monitors last counted of it. A count is shown to who may read every row it counts (the object's, and a
-/// FOREIGN KEY's parent's), as `pondra.checks` shows a view's.
-async fn keys(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvider>>, scope: &Scope) -> Result<RecordBatch> {
+/// with what the monitors last counted of it, for the tables `wanted` names (None: every one). Also the objects whose key
+/// facts were read, in order (the tests' counter). A count is shown to who may read every row it counts (the object's, and
+/// a FOREIGN KEY's parent's), as `pondra.checks` shows a view's.
+pub(crate) async fn keys(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProvider>>, scope: &Scope, wanted: Option<&HashSet<String>>) -> Result<(RecordBatch, Vec<String>)> {
+    let ctx = SessionContext::new_with_state(state.clone());
     // (each fact's newest row, and its newest that counted: (version, at, rows))
     type Count = (i64, i64, Option<i64>);
     let mut newest: HashMap<(String, String), (Count, Option<Count>)> = HashMap::new();
-    if let Some(kept) = kept {
-        let rows = ctx.read_table(kept)?.filter(datafusion::prelude::col("fact").is_not_null())?.select_columns(&["table_name", "fact", "version", "at", "rows"])?;
+    let mut failed: HashMap<(String, String), (i64, i64, String)> = HashMap::new(); // (each fact's newest row that failed to count: its version, at, and why)
+    let named_none = wanted.is_some_and(|w| w.is_empty()); // (no table named: nothing read, and no `IN ()`)
+    let kept_has_note = kept.as_ref().is_some_and(|k| k.schema().field_with_name("note").is_ok());
+    if let (Some(kept), false) = (kept, named_none) {
+        let mut rows = ctx.read_table(kept)?.filter(col("fact").is_not_null())?;
+        if let Some(w) = wanted {
+            rows = rows.filter(col("table_name").in_list(w.iter().map(|t| lit(t.as_str())).collect(), false))?;
+        }
+        let has_note = kept_has_note; // (a monitors table from before the note column: none is kept, and none is read)
+        let mut read = vec!["table_name", "fact", "version", "at", "rows"];
+        read.extend(has_note.then_some("note"));
+        let rows = rows.select_columns(&read)?;
         for b in rows.collect().await? {
             let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8); // (text is read as views)
             let (names, facts) = (text(0)?, text(1)?);
+            let notes = if has_note { Some(text(5)?) } else { None };
             let (names, facts) = (names.as_string::<i32>(), facts.as_string::<i32>());
             let (version, at, rows) = (b.column(2).as_primitive::<Int64Type>(), b.column(3).as_primitive::<TimestampMicrosecondType>(), b.column(4).as_primitive::<Int64Type>());
             for i in (0..b.num_rows()).filter(|&i| !names.is_null(i) && !facts.is_null(i)) {
+                let key = (names.value(i).to_string(), facts.value(i).to_string());
                 let count: Count = (version.value(i), at.value(i), rows.is_valid(i).then(|| rows.value(i)));
-                let e = newest.entry((names.value(i).to_string(), facts.value(i).to_string())).or_insert((count, None));
-                if count.0 >= e.0 .0 {
-                    e.0 = count;
+                let e = newest.entry(key.clone()).or_insert((count, None));
+                if (count.0, count.1) >= (e.0 .0, e.0 .1) {
+                    e.0 = count; // (the newest version, and at one version the newest row: a count after a failed one)
                 }
                 if count.2.is_some() && e.1.is_none_or(|c| count.0 >= c.0) {
                     e.1 = Some(count);
+                }
+                if let Some(notes) = notes.as_ref().map(|n| n.as_string::<i32>()).filter(|n| !n.is_null(i)) {
+                    if failed.get(&key).is_none_or(|(v, at, _)| (count.0, count.1) >= (*v, *at)) {
+                        failed.insert(key, (count.0, count.1, notes.value(i).to_string()));
+                    }
                 }
             }
         }
     }
     let me = crate::naming::lake_name(lake);
-    let mut out: Vec<Key> = vec![];
-    for o in Box::pin(crate::ddl::listed_for(lake, scope)).await? {
+    let (mut out, mut asked): (Vec<Key>, Vec<String>) = (vec![], vec![]);
+    for o in Box::pin(crate::ddl::listed_named(lake, scope, wanted)).await? { // (the tables the query names, and no others, when it names some)
         if o.lake != me || !matches!(o.kind, "table" | "view" | "materialized view") {
             continue;
         }
         let name = crate::text::join(&o.schema, &o.name);
+        asked.push(name.clone());
         for c in crate::facts::key_facts_in(lake, &name).await?.unwrap_or_default().into_iter().filter(crate::monitors::countable) {
             let reads = |t: &str| scope.whole() || scope.reads_all(t);
             let counts = reads(&name) && c.references.as_ref().is_none_or(|(p, _)| reads(p));
-            let (last, count) = newest.get(&(name.clone(), c.name.clone())).copied().map_or((None, None), |(last, counted)| (Some(last), counted));
+            let key = (name.clone(), c.name.clone());
+            let (last, count) = newest.get(&key).copied().map_or((None, None), |(last, counted)| (Some(last), counted));
+            let why = failed.get(&key).filter(|(v, at, _)| last.is_some_and(|l| (l.0, l.1) == (*v, *at))); // (the newest row is a count that failed)
             let mut detail = c.def(&crate::objects::ident);
-            match last {
-                None => detail.push_str(": not counted yet (the monitors count it within the hour)"),
-                Some((v, ..)) if count.is_none_or(|n| n.0 < v) => detail.push_str(&format!(": not counted at version {v}, its count ran past {} seconds{}", crate::monitors::KEY_CAP.as_secs(),
+            match (last, why) {
+                (_, Some((v, _, note))) => detail.push_str(&format!(": could not be counted at version {v}: {note}")),
+                (None, _) => detail.push_str(": not counted yet (the monitors count it within the hour)"),
+                (Some((v, ..)), _) if count.is_none_or(|n| n.0 < v) => detail.push_str(&format!(": not counted at version {v}, its count ran past {} seconds{}", crate::monitors::KEY_CAP.as_secs(),
                     count.map(|n| format!("; the rows are version {}'s", n.0)).unwrap_or_default())),
                 _ => {}
             }
@@ -106,17 +161,10 @@ async fn keys(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvi
             });
         }
     }
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(vec![
-        Field::new("table_name", DataType::Utf8, true),
-        Field::new("column_name", DataType::Utf8, true),
-        Field::new("fact", DataType::Utf8, true),
-        Field::new("name", DataType::Utf8, true),
-        Field::new("detail", DataType::Utf8, true),
-        Field::new("rows", DataType::Int64, true),
-        Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
-        Field::new("ok", DataType::Boolean, true),
-        Field::new("next_action", DataType::Utf8, true),
-    ])), vec![
+    if named_none {
+        return Ok((RecordBatch::new_empty(schema()), asked));
+    }
+    let batch = RecordBatch::try_new(schema(), vec![
         Arc::new(out.iter().map(|k| Some(k.table.as_str())).collect::<StringArray>()) as ArrayRef,
         Arc::new(StringArray::new_null(out.len())),
         Arc::new(out.iter().map(|_| Some("key")).collect::<StringArray>()),
@@ -126,7 +174,23 @@ async fn keys(lake: &Lake, ctx: &SessionContext, kept: Option<Arc<dyn TableProvi
         Arc::new(out.iter().map(|k| k.at).collect::<TimestampMicrosecondArray>().with_timezone("UTC")),
         Arc::new(out.iter().map(|k| k.ok).collect::<BooleanArray>()),
         Arc::new(out.iter().map(|k| k.next.as_deref()).collect::<StringArray>()),
-    ])?)
+    ])?;
+    Ok((batch, asked))
+}
+
+/// The columns of `pondra.health`'s `key` rows (`keys`).
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("table_name", DataType::Utf8, true),
+        Field::new("column_name", DataType::Utf8, true),
+        Field::new("fact", DataType::Utf8, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("detail", DataType::Utf8, true),
+        Field::new("rows", DataType::Int64, true),
+        Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
+        Field::new("ok", DataType::Boolean, true),
+        Field::new("next_action", DataType::Utf8, true),
+    ]))
 }
 
 /// A `key` row of `pondra.health`.

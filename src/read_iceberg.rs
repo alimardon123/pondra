@@ -62,6 +62,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
     hint: Some(crate::iceberg::version_hint),
     registered: Some(|lake, name, given| Box::pin(registered(lake, name, given))),
+    write: Some(&crate::write_iceberg::WRITE),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {
@@ -130,7 +131,7 @@ pub async fn commit_snapshot(lake: &Lake, url: &str, at: &str, meta: &Value, sna
 /// The metadata after `meta` (read at `at`) with Iceberg's commit `updates` applied in order, at `now` (ms): one function for
 /// every writer of a metadata file (`commit_snapshot`, and an own table's commit through the REST door, `iceberg_own`).
 /// add-snapshot, set-snapshot-ref (main, a branch), add-schema, set-current-schema (-1: the schema added last),
-/// set-properties and remove-properties; the file read at `at` joins the metadata log. Any other update is the caller's to
+/// set-properties and remove-properties, set-statistics and remove-statistics; the file read at `at` joins the metadata log. Any other update is the caller's to
 /// refuse first: it is refused here too, by its name.
 pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Result<Value, String> {
     use serde_json::json;
@@ -147,7 +148,14 @@ pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Res
                 let id = u["snapshot-id"].clone();
                 let at_ms = next["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"] == id).map_or(json!(now), |s| s["timestamp-ms"].clone());
                 next["current-snapshot-id"] = id.clone();
-                next["refs"]["main"] = json!({"snapshot-id": id, "type": "branch"});
+                // (the ref as the update sends it, its retention too: Java's SetSnapshotRef replaces the whole ref, L1 N7)
+                let mut main = json!({"snapshot-id": id, "type": "branch"});
+                for k in ["max-ref-age-ms", "max-snapshot-age-ms", "min-snapshots-to-keep"] {
+                    if !u[k].is_null() {
+                        main[k] = u[k].clone();
+                    }
+                }
+                next["refs"]["main"] = main;
                 push(&mut next, "snapshot-log", json!({"snapshot-id": id, "timestamp-ms": at_ms}));
             }
             "add-schema" => {
@@ -185,6 +193,16 @@ pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Res
                         p.remove(k);
                     }
                 }
+            }
+            // (a snapshot's statistics file, one a snapshot: set replaces its, remove takes it out)
+            "set-statistics" | "remove-statistics" => {
+                let id = match u["action"] == "set-statistics" { true => u["statistics"]["snapshot-id"].clone(), false => u["snapshot-id"].clone() };
+                let mut list: Vec<Value> = next["statistics"].as_array().cloned().unwrap_or_default();
+                list.retain(|s| s["snapshot-id"] != id);
+                if u["action"] == "set-statistics" {
+                    list.push(u["statistics"].clone());
+                }
+                next["statistics"] = Value::Array(list);
             }
             a => return Err(format!("{a}: not an update this writer applies")),
         }
@@ -377,7 +395,7 @@ fn snapshot_id(s: &Value) -> i64 { s["snapshot-id"].as_i64().unwrap_or(-1) }
 /// Its next metadata file (`to`) leaves them out, and its log keeps the past metadata files current by `keep.metadata_from`, the newest
 /// `METADATA_KEPT`: written only when a snapshot goes or the log is longer than that, so an idle table is left as it is. `gone`: what only
 /// the snapshots let go name, and the past metadata files that left the log no longer current by then (one only the cap took out stays,
-/// for the orphan pass). Read and written with the lake's own client, in the table's folder only: a path its metadata names elsewhere is
+/// for the orphan pass); a snapshot's statistics file goes with it. Read and written with the lake's own client, in the table's folder only: a path its metadata names elsewhere is
 /// neither deleted nor counted. The caller points the entry at `to` (`tier::own_point`, under the lake's lock; this runs outside it).
 async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_formats::Keep) -> Result<crate::table_formats::Upkept> {
     use std::collections::HashSet;
@@ -426,6 +444,10 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     for s in kept.iter().copied() {
         up.named.extend(snapshot_objects(lake, &folder, s).await?);
     }
+    // (a snapshot's statistics file, an engine's `set-statistics`: named while its snapshot is kept, gone with it)
+    let stats = current["statistics"].as_array().cloned().unwrap_or_default();
+    let of = |st: &Value| st["snapshot-id"].as_i64().unwrap_or(-1);
+    up.named.extend(stats.iter().filter(|st| !let_go.contains(&of(st))).filter_map(|st| ours(st["statistics-path"].as_str()?)));
     if !write {
         up.named.extend(log.iter().filter_map(|e| ours(e["metadata-file"].as_str()?))); // (the pointer's file is the log's last here)
         return Ok(up);
@@ -434,11 +456,15 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     for s in snaps.iter().filter(|s| let_go.contains(&snapshot_id(s))) {
         gone.extend(snapshot_objects(lake, &folder, s).await?);
     }
+    gone.extend(stats.iter().filter(|st| let_go.contains(&of(st))).filter_map(|st| ours(st["statistics-path"].as_str()?)));
     gone.retain(|p| !up.named.contains(p)); // (never what a kept snapshot names)
     gone.extend(log[..from].iter().zip(&ends).filter(|(_, end)| **end <= keep.metadata_from as i64).filter_map(|(e, _)| ours(e["metadata-file"].as_str()?)));
     let mut next = current.clone();
     next["snapshots"] = Value::Array(kept.iter().map(|s| (*s).clone()).collect());
     next["snapshot-log"] = Value::Array(current["snapshot-log"].as_array().into_iter().flatten().filter(|e| e["snapshot-id"].as_i64().is_some_and(|i| !let_go.contains(&i))).cloned().collect());
+    if !stats.is_empty() {
+        next["statistics"] = Value::Array(stats.iter().filter(|st| !let_go.contains(&of(st))).cloned().collect());
+    }
     next["metadata-log"] = Value::Array(log[from..].to_vec());
     next["last-updated-ms"] = serde_json::json!(now);
     let number: u64 = pointer.rsplit('/').next().and_then(|f| f.split('-').next()).and_then(|n| n.parse().ok()).with_context(|| format!("{pointer}: which version is this metadata?"))?;

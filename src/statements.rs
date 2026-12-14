@@ -602,19 +602,24 @@ mod tests {
     }
 
     /// Each taken entry the core or a built-in extension has, with an example or without: a new statement without one is
-    /// no test every door runs (`doors_generated` runs each example), so the count of those without may only fall.
+    /// no test every door runs (`doors_generated` runs each example). The count is exact: an example added without
+    /// lowering WITHOUT_EXAMPLE fails here, so a later entry without one cannot hide in the room it left.
     #[test]
-    fn entries_without_an_example_only_fall() {
+    fn entries_without_an_example_are_these() {
         const WITHOUT_EXAMPLE: usize = 22;
         let without: Vec<String> = crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()).filter(|s| s.example.is_empty()).map(|s| s.words.join(" ")).collect();
-        assert!(without.len() <= WITHOUT_EXAMPLE, "a new statement needs an example (`.example(&[…])`), and a piece that adds examples lowers WITHOUT_EXAMPLE: {} taken entries have none, {}", without.len(), without.join(", "));
+        assert_eq!(without.len(), WITHOUT_EXAMPLE, "a new statement needs an example (`.example(&[…])`), and a piece that adds examples lowers WITHOUT_EXAMPLE: {} taken entries have none, {}", without.len(), without.join(", "));
     }
 
-    /// An example's object is named with `{n}`: the first statement of its script that begins CREATE has `{n}` in it, so
-    /// a door's run makes an object of its own name part (`doors_generated`).
+    /// An example's objects are named with `{n}`: every statement of its script that begins CREATE has `{n}` in it, so a
+    /// door's run makes objects of its own name part (`doors_generated`). A statement holds no `;`: the examples are
+    /// joined with `;` and split back at a door's batch, so a `$$` body with one would split wrong.
     #[test]
     fn an_example_names_what_it_makes_with_n() {
         for s in crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()) {
+            for st in s.example.iter() {
+                assert!(!st.contains(';'), "{}: an example statement holds `;`, which a batch splits on: {st}", s.words.join(" "));
+            }
             for create in s.example.iter().filter(|st| st.to_ascii_uppercase().starts_with("CREATE")) {
                 assert!(create.contains("{n}"), "{}: its example makes an object without {{n}} in its name: {create}", s.words.join(" "));
             }

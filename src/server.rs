@@ -217,10 +217,10 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     let vouched = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>().is_some_and(|c| c.0.signed || c.0.own(req.headers())); // (`users::nodes_key`)
     if let Some(axum::extract::ConnectInfo(peer)) = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>() {
         if !peer.allowed() {
-            return (StatusCode::FORBIDDEN, crate::tls::PLAIN).into_response(); // (`tls.rs`)
+            return (StatusCode::FORBIDDEN, crate::net::PLAIN).into_response(); // (`tls.rs`)
         }
         if matches!(credential, crate::auth::Credential::Password { .. }) && !peer.may_send_password() {
-            return (StatusCode::FORBIDDEN, crate::tls::PASSWORD_PLAIN).into_response(); // (under PONDRA_TLS=optional: a token may cross, a password never)
+            return (StatusCode::FORBIDDEN, crate::net::PASSWORD_PLAIN).into_response(); // (under PONDRA_TLS=optional: a token may cross, a password never)
         }
         if pn && !peer.may_be_node() {
             return (StatusCode::UNAUTHORIZED, "the nodes' key is taken only with a certificate the nodes' authority signed (PONDRA_TLS_CA)").into_response();
@@ -378,7 +378,7 @@ async fn login(State(app): State<App>, axum::extract::ConnectInfo(peer): axum::e
     let b: Value = serde_json::from_slice(&body).unwrap_or_default(); // (JSON, whatever its content type says)
     let (user, password) = (b["user"].as_str().unwrap_or_default(), b["password"].as_str().unwrap_or_default());
     if !peer.may_send_password() {
-        return (StatusCode::FORBIDDEN, crate::tls::PASSWORD_PLAIN).into_response(); // (`tls.rs`)
+        return (StatusCode::FORBIDDEN, crate::net::PASSWORD_PLAIN).into_response(); // (`tls.rs`)
     }
     // (a user's own password, which a session is made from: no token. Locked out, counted and audited as at every door)
     let attempt = crate::signin::Attempt { app: &app, door: "http", from: Some(peer.addr), client: Some(peer.client(&headers)), what: "sign in".into(), vouched: false, plain: false };

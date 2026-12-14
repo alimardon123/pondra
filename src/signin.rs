@@ -106,7 +106,7 @@ pub struct Attempt<'a> {
     pub client: Option<std::net::IpAddr>,   // the one counted: behind a proxy, the client it names (`tls::Peer::client`)
     pub what: String,                       // (the audit's: "sign in", or HTTP's request)
     pub vouched: bool,                      // (from this machine, or with the nodes' authority's certificate: `users::nodes_key`)
-    pub plain: bool,                        // (a password may not cross its connection: `tls::may_send_password`. A token may)
+    pub plain: bool,                        // (a password may not cross its connection: `net::Listening::may_send_password`. A token may)
 }
 
 /// Why a sign-in was refused, which each door says in its own codes.
@@ -163,7 +163,7 @@ impl Attempt<'_> {
                 // a guess: no pause)
                 let user = credential.user().unwrap_or_default();
                 crate::audit::refused_by(self.app, user, self.door, self.from, self.client, &self.what, PLAIN).await;
-                Tried::Refused(Refusal { kind: Kind::Plain, words: PLAIN.into() }) // (each door says it its own way: `tls::PASSWORD_PLAIN`)
+                Tried::Refused(Refusal { kind: Kind::Plain, words: PLAIN.into() }) // (each door says it its own way: `net::PASSWORD_PLAIN`)
             }
             Ok((p, _)) => {
                 // (a token under another name signs in its own principal: the audit names both)
