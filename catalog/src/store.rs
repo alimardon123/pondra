@@ -3899,14 +3899,16 @@ fn id_for(old: Option<&[u8]>, puts: &[(String, Bytes)], carried: &mut Carried, s
     id
 }
 
-/// `raw`, a JSON object, with `"object_id": id` put first: the rest as it was written.
+/// `raw`, a JSON object, with `"object_id": id` put last: the rest as it was written, so the entry still begins with its
+/// first key (a table's: `table_shape`).
 fn with_id(raw: &[u8], id: &str) -> Vec<u8> {
-    let open = raw.iter().position(|&b| b == b'{').unwrap_or(0) + 1;
-    let empty = raw[open..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'}');
+    let close = raw.iter().rposition(|&b| b == b'}').unwrap_or(raw.len());
+    let open = raw.iter().position(|&b| b == b'{').map_or(0, |o| o + 1).min(close);
+    let empty = raw[open..close].iter().all(u8::is_ascii_whitespace);
     let mut out = Vec::with_capacity(raw.len() + id.len() + 16);
-    out.extend_from_slice(&raw[..open]);
-    out.extend_from_slice(format!("\"{OBJECT_ID}\":\"{id}\"{}", if empty { "" } else { "," }).as_bytes());
-    out.extend_from_slice(&raw[open..]);
+    out.extend_from_slice(&raw[..close]);
+    out.extend_from_slice(format!("{}\"{OBJECT_ID}\":\"{id}\"", if empty { "" } else { "," }).as_bytes());
+    out.extend_from_slice(&raw[close..]);
     out
 }
 type Write = (Arc<dyn Written>, Arc<Delta>, oneshot::Sender<()>, Instant); // (when it was handed to `commits`: `Catalog::stage`)
@@ -5186,10 +5188,11 @@ impl Catalog {
         for i in 0..puts.len() {
             let (key, value) = &puts[i];
             if key.starts_with("t/") {
-                if !tables || carried_id(value).is_some() {
+                // (a table's entry alone, as `stamped` reads it: what this build doesn't read as one stays as it came)
+                if !tables || table_shape(value).is_none() || carried_id(value).is_some() {
                     continue;
                 }
-                // (as the entry was written, its id put first: no parse, and `stamped`'s rule, its marks the seed)
+                // (as the entry was written, its id put last: no parse, and `stamped`'s rule, its marks the seed)
                 let marks = top_str(value, "marks").map(str::to_string);
                 let old = self.old(olds, &puts[i].0).await?;
                 let id = id_for(old.as_deref(), puts, carried, marks.as_deref());
@@ -5387,17 +5390,23 @@ pub fn range_of(prefix: &str) -> std::ops::Range<Vec<u8>> {
     prefix.as_bytes().to_vec()..end.into_bytes()
 }
 
+/// A table entry's shape, by its first key, its column record (`TableMeta`'s first field): Some(true) its list
+/// (`{"list":`), Some(false) format 5's (`{"columns":`); None, an entry this build doesn't read as a table's.
+fn table_shape(v: &[u8]) -> Option<bool> {
+    match v {
+        _ if v.starts_with(br#"{"list":"#) => Some(true),
+        _ if v.starts_with(br#"{"columns":"#) => Some(false),
+        _ => None,
+    }
+}
+
 /// Each table entry is written in its lake's shape (redesign 1b, piece 6b): the one place that is chosen. Once the lake is
 /// format 6 (`format::LISTS`), an entry still in format 5's (read before the raise, or new: `Record`) is written as its
 /// list; below it, every entry is written in format 5's, so a 0.80 node reads it (one read as a list there came from
-/// another lake). An entry begins with its column record (`TableMeta`'s first field): `{"list":` or `{"columns":`.
+/// another lake). An entry begins with its column record (`table_shape`).
 /// `format`: the lake's (read for a write with a table's entry).
 fn listed(mut puts: Vec<(String, Vec<u8>)>, format: u32) -> Vec<(String, Vec<u8>)> {
-    let shape = |k: &str, v: &[u8]| match k.starts_with("t/") {
-        true if v.starts_with(br#"{"list":"#) => Some(true),
-        true if v.starts_with(br#"{"columns":"#) => Some(false),
-        _ => None,
-    };
+    let shape = |k: &str, v: &[u8]| k.starts_with("t/").then(|| table_shape(v)).flatten();
     let lists = format >= crate::format::LISTS;
     for (k, v) in puts.iter_mut() {
         if shape(k, v) == Some(!lists) {
@@ -6033,7 +6042,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// An entry's lasting id (`ObjectId`): found in its JSON without a parse, put first in one that has none, and, for one
+    /// An entry's lasting id (`ObjectId`): found in its JSON without a parse, put last in one that has none, and, for one
     /// put with none, its old value's unless another entry of the same write carries that one (a rename), else the seed (a
     /// table's marks) unless that moved too, else a new one.
     #[test]
@@ -6046,8 +6055,11 @@ pub(crate) mod tests {
         assert_eq!(carried_id(br#"{"merge":{"object_id":"sum"}}"#), None);
         assert_eq!(top_str(br#"{"files":[{"marks":"no"}],"marks":"m1"}"#, "marks"), Some("m1"), "a table's marks, the seed below the stamps' format");
         assert_eq!(top_str(br#"{"marks":"a\"b"}"#, "marks"), None, "a text with an escape is none");
-        assert_eq!(with_id(br#"{"x":1}"#, "abc"), br#"{"object_id":"abc","x":1}"#.to_vec(), "first, the rest as written");
-        assert_eq!(with_id(b"{ }", "abc"), br#"{"object_id":"abc" }"#.to_vec(), "an empty object");
+        assert_eq!(with_id(br#"{"x":1}"#, "abc"), br#"{"x":1,"object_id":"abc"}"#.to_vec(), "last, the rest as written");
+        assert_eq!(with_id(b"{ }\n", "abc"), b"{ \"object_id\":\"abc\"}\n".to_vec(), "an empty object");
+        let table = with_id(br#"{"columns":[["x","Int64"]],"marks":"m1"}"#, "m1");
+        assert_eq!(table_shape(&table), Some(false), "a table's entry keeps its shape: {}", String::from_utf8_lossy(&table));
+        assert_eq!((table_shape(br#"{"list":[]}"#), table_shape(br#"{"i":-1}"#)), (Some(true), None), "what isn't a table's entry has none");
         assert_eq!(carried_id(&with_id(br#"{"x":{"y":2}}"#, "abc")), Some("abc"));
         let put = |k: &str, v: &str| (k.to_string(), Bytes::from(v.to_string()));
         let id_for = |old: Option<&[u8]>, puts: &[(String, Bytes)], seed: Option<&str>| id_for(old, puts, &mut Carried::default(), seed);
