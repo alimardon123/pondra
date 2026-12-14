@@ -439,15 +439,19 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     let now = crate::clock::wall_ms() as i64;
     let ends: Vec<i64> = (0..log.len()).map(|i| log.get(i + 1).map_or(now, |e| e["timestamp-ms"].as_i64().unwrap_or(0))).collect();
     let from = (0..log.len()).rev().take_while(|i| ends[*i] > keep.metadata_from as i64).last().unwrap_or(log.len()).max(log.len().saturating_sub(METADATA_KEPT));
-    let merged = crate::write_iceberg::merged(lake, &folder, &current).await?; // (its small manifests of the current snapshot, merged into one replace: 12-14 audit M7)
+    let merged = crate::write_iceberg::merged(lake, &folder, &current, now).await?; // (its small manifests of the current snapshot, merged into one replace: 12-14 audit M7)
     let write = !let_go.is_empty() || logged > METADATA_KEPT || merged.is_some();
     let mut up = crate::table_formats::Upkept { past_from_ms, ..Default::default() };
     if !write && !keep.named {
         return Ok(up); // (nothing to let go, nothing asked: its metadata alone read)
     }
     let kept: Vec<&Value> = snaps.iter().filter(|s| !let_go.contains(&snapshot_id(s))).collect();
-    for s in kept.iter().copied() {
-        up.named.extend(snapshot_objects(lake, &folder, s).await?);
+    // (what the kept snapshots name: asked, or to keep out of what the let-go ones name. A merge alone reads none of it, so its
+    // read stays short and an INSERT seldom lands before its move: 12-14 audit M7)
+    if keep.named || !let_go.is_empty() {
+        for s in kept.iter().copied() {
+            up.named.extend(snapshot_objects(lake, &folder, s).await?);
+        }
     }
     // (the merged list and manifests: no kept snapshot names them yet, and the orphan pass must not take them)
     if let Some(m) = &merged {

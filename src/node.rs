@@ -14555,7 +14555,11 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT) USING iceberg").await.unwrap();
-            for i in 0..300 {
+            let (_, meta) = own_metadata(&app, "ice").await;
+            let set = serde_json::json!({"requirements": [{"type": "assert-table-uuid", "uuid": meta["table-uuid"]}],
+                                         "updates": [{"action": "set-properties", "updates": {"commit.manifest.min-count-to-merge": "3"}}]});
+            door_commit(&app, &node, "ice", &set).await.unwrap_or_else(|e| panic!("{e:?}"));
+            for i in 0..40 {
                 run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({i})")).await.unwrap();
             }
             let reads = || app.lake.node.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed);
@@ -14576,9 +14580,9 @@ mod tests {
             let before_snapshot = current_of(&meta);
             let before_manifests = manifests_of(&app, &before_snapshot).await;
             let before_files = live_by_path(&before_manifests);
-            assert_eq!(before_manifests.len(), 301);
+            assert_eq!(before_manifests.len(), 41);
             let (count, sum) = (run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap());
-            assert_eq!((count.as_str(), sum.as_str()), ("301", "45850"));
+            assert_eq!((count.as_str(), sum.as_str()), ("41", "1780"));
 
             // (the upkeep, at a time inside retention: nothing expires, the merge alone)
             crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, false, &app.lock).await.unwrap();
@@ -14611,7 +14615,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, rows_sql).await.unwrap(), rows_before);
             let scan_after = reads() - before;
             eprintln!("M7 reads after the merge: the scan {scan_after}");
-            assert!(scan_after + 299 <= scan_reads, "301 manifests read as 2 at most: {scan_after} reads, {scan_reads} before");
+            assert!(scan_after + 39 <= scan_reads, "41 manifests read as 2 at most: {scan_after} reads, {scan_reads} before");
 
             // (an engine's next append, built on the replace: read cold, it reads a few objects now)
             let (e2, r2, b2) = engine_parquet(&app, "ice", "e2.parquet", vec![("a", 1, longs(vec![2000]))]).await;
@@ -14622,14 +14626,19 @@ mod tests {
             let second_reads = reads() - before;
             eprintln!("M7 reads after the merge: a REST append {second_reads}");
             assert!(second_reads <= 10, "{second_reads}");
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "302");
-            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "47850");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "42");
+            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "3780");
 
-            // (one more INSERT on top of the replace is read; a second upkeep right away merges nothing: the pointer stays)
+            // (one more INSERT on top of the replace is read. The next upkeep merges the output again with the two since, three at
+            // the minimum, and one more right away has nothing to merge: the pointer stays)
             run_sql(&app, &node, "INSERT INTO ice VALUES (3000)").await.unwrap();
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "303");
-            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "50850");
-            let (pointer, _) = own_metadata(&app, "ice").await;
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "43");
+            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "6780");
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, false, &app.lock).await.unwrap();
+            let (pointer, meta) = own_metadata(&app, "ice").await;
+            assert_eq!(manifests_of(&app, &current_of(&meta)).await.len(), 1, "the output and the two since, merged again");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "43");
+            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "6780");
             crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, false, &app.lock).await.unwrap();
             assert_eq!(own_metadata(&app, "ice").await.0, pointer, "nothing to merge: the pointer does not move");
             marks.abort();
@@ -14680,6 +14689,66 @@ mod tests {
             assert_eq!(after.len(), 3);
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3", "the deletes still apply");
             assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "23");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An own table's merge an INSERT beat is reused by its next upkeep, not merged again (12-14 audit M7): no member is read, the
+    /// first try's outputs are the merged list's, and the beating INSERT's manifest stays unmerged beside them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_merge_beaten_by_an_insert_is_reused_not_read_again() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT) USING iceberg").await.unwrap();
+            let (_, meta) = own_metadata(&app, "ice").await;
+            let set = serde_json::json!({"requirements": [{"type": "assert-table-uuid", "uuid": meta["table-uuid"]}],
+                                         "updates": [{"action": "set-properties", "updates": {"commit.manifest.min-count-to-merge": "3"}}]});
+            door_commit(&app, &node, "ice", &set).await.unwrap_or_else(|e| panic!("{e:?}"));
+            for i in 1..=6 {
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({i})")).await.unwrap();
+            }
+            let (_, meta) = own_metadata(&app, "ice").await;
+            let before: std::collections::BTreeSet<String> = manifests_of(&app, &current_of(&meta)).await.iter().map(|(m, _)| m["manifest_path"].as_str().unwrap().to_string()).collect();
+            let now = crate::log::now_ms();
+            // (the merge's read: it writes its outputs, and the pointer is not moved yet)
+            let (from, up) = crate::tier::own_read(&app.lake, "ice", now, 0, None, false).await.unwrap().unwrap();
+            let (_, first) = crate::table_formats::own_metadata(&app.lake, "ice", up.to.as_deref().unwrap()).await.unwrap();
+            let first_list: std::collections::BTreeSet<String> = manifests_of(&app, &current_of(&first)).await.iter().map(|(m, _)| m["manifest_path"].as_str().unwrap().to_string()).collect();
+            let outputs: std::collections::BTreeSet<String> = first_list.difference(&before).cloned().collect();
+            assert_eq!(outputs.len(), 1, "six small manifests, one output: {first_list:?}");
+            run_sql(&app, &node, "INSERT INTO ice VALUES (7)").await.unwrap(); // (beats the merge: the pointer moves)
+            assert!(!crate::tier::own_point(&app.lake, &app.lock, "ice", &from, &up).await.unwrap(), "the merge is beaten");
+
+            // (the next upkeep reads its metadata and the current list, not the members: the merge is reused)
+            crate::read_iceberg::forget_manifests(&app.lake);
+            let reads = || app.lake.node.metrics.object_reads.load(std::sync::atomic::Ordering::Relaxed);
+            let before_reads = reads();
+            crate::tier::own_upkeep(&app.lake, "ice", now, 0, None, false, &app.lock).await.unwrap();
+            let upkeep_reads = reads() - before_reads;
+            eprintln!("M7 reads of the reused merge: {upkeep_reads}");
+            assert!(upkeep_reads < 6, "fewer objects than the six members: {upkeep_reads}");
+
+            let (pointer, meta) = own_metadata(&app, "ice").await;
+            let snapshot = current_of(&meta);
+            assert_eq!(snapshot["summary"]["operation"], "replace", "{snapshot}");
+            let listed = manifests_of(&app, &snapshot).await;
+            let paths: std::collections::BTreeSet<String> = listed.iter().map(|(m, _)| m["manifest_path"].as_str().unwrap().to_string()).collect();
+            assert_eq!(paths.len(), 2, "the first try's output and the beating INSERT's manifest: {paths:?}");
+            assert!(outputs.iter().all(|o| paths.contains(o)), "the first try's output files: {paths:?} against {outputs:?}");
+            let unmerged: Vec<_> = listed.iter().filter(|(m, _)| !outputs.contains(m["manifest_path"].as_str().unwrap())).collect();
+            assert_eq!(unmerged.len(), 1);
+            assert_eq!(unmerged[0].1.len(), 1, "the INSERT's own manifest, as it was");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "7");
+            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "28");
+
+            // (nothing left to merge: a further upkeep moves nothing)
+            crate::tier::own_upkeep(&app.lake, "ice", now, 0, None, false, &app.lock).await.unwrap();
+            assert_eq!(own_metadata(&app, "ice").await.0, pointer, "the pointer does not move");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
