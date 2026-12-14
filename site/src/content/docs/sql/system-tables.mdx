@@ -282,6 +282,7 @@ and an attached lake that signs in on its own is listed only for whoever runs th
 | `name` | its name |
 | `comment` | what [`COMMENT ON`](/pondra/sql/statements/#every-kind-of-object) said about it, or null |
 | `definition` | the statement that makes it again, as `SHOW CREATE` gives it without the comments (a branch's is the `CREATE DATABASE … CLONE` that made it); null for what is never shown (a secret's values, a user's password, a recipient's token) and for an attached lake's schemas, routines and tasks, which its own nodes show |
+| `id` | its lasting id: given when it is made and kept through `ALTER … RENAME`, `CREATE OR REPLACE` and `UNDROP` (a table cloned with `CREATE TABLE … CLONE` gets its own; a database clone keeps every one), so `pondra.history` and `pondra.lineage` follow it by id; a materialized view's is its table's; null for an attached lake's objects |
 | `label`, `synonyms`, `instructions`, `hierarchy` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
 
 `pondra.kinds` lists every kind of object, part, pattern and format, one row each. `is` says which one it is
@@ -342,11 +343,14 @@ where it goes (`target`), with no store of its own:
 | `how` | `view`, `materialized view`, `task`, `function` or `share` for a definition (the reader's kind), `query` for statements, `measure` for a measure, `file` for a workspace file (its path the `target`, of `target_kind` `file`) |
 | `who`, `at` | for statements: the user, and when the last one ran |
 | `statements`, `version` | for statements: how many in the history kept, and the version the last one read |
+| `source_id`, `target_id` | each end's lasting id (the `id` of `pondra.objects`), or null where it is no object here |
 
 A row is shown where you may see both of its ends, as `pondra.depends` shows them. Statements are those
 `pondra.history` shows you: your own, or everyone's to a superuser, for as long as the history keeps them
 (`PONDRA_HISTORY_DAYS`, 7). A statement that read and wrote the same table, an `UPDATE`, is no edge, nor is a
-name that is no object here: a table function such as `range`, or a table dropped since.
+name that is no object here: a table function such as `range`, or a table dropped since. A statement's ends are
+the objects it read and wrote, by id: a table renamed since shows under its name now, with every statement
+before and after the rename on one row.
 
 Where a number in a dashboard comes from, back to the tables:
 

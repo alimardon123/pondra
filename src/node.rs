@@ -7095,6 +7095,88 @@ mod tests {
         .await
     }
 
+    /// The history keeps what a statement read and wrote by lasting id too (governance seam 3, step 12): its note holds the
+    /// ids its reads and its write found (`history::resolved`), and `pondra.lineage` follows them, so statements before and
+    /// after a rename are one edge under the name now, an id whose object is gone is none, and a row from before ids keeps
+    /// its names. `pondra.objects` shows the same ids.
+    #[tokio::test]
+    async fn history_and_lineage_follow_an_object_by_its_id_through_a_rename() {
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListBuilder, RecordBatch, StringArray, StringBuilder, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use datafusion::arrow::util::display::array_value_to_string;
+        use std::sync::Arc;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let noted = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    let (out, note) = crate::history::noted(crate::write::on_node(&app, stmt, None, &node)).await;
+                    out.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    note.ids
+                }
+            };
+            noted("CREATE TABLE t (x BIGINT)").await;
+            noted("CREATE TABLE copy_t (x BIGINT)").await;
+            noted("CREATE TABLE gone (x BIGINT)").await;
+            noted("CREATE VIEW v AS SELECT x FROM t").await;
+            let id = |name: &'static str| {
+                let lake = lake.clone();
+                async move { crate::history::id_now(&lake, name).await.unwrap().unwrap_or_else(|| panic!("{name} has an id")) }
+            };
+            let (t, copy_t, gone, v) = (id("t").await, id("copy_t").await, id("gone").await, id("v").await);
+            let ids = noted("INSERT INTO copy_t SELECT x FROM v").await;
+            assert_eq!(ids.get("v"), Some(&v), "the view it read, by its id: {ids:?}");
+            assert_eq!(ids.get("t"), Some(&t), "the table under the view: {ids:?}");
+            assert_eq!(ids.get("copy_t"), Some(&copy_t), "the table it wrote: {ids:?}");
+            let shown = run_sql(&app, &node, "SELECT name, id FROM pondra.objects WHERE name IN ('t', 'copy_t', 'v') ORDER BY name").await.unwrap();
+            assert_eq!(shown, format!("copy_t {copy_t}\nt {t}\nv {v}"), "pondra.objects shows the same ids");
+            noted("ALTER TABLE t RENAME TO t_now").await;
+            noted("DROP TABLE gone").await;
+            assert_eq!(id("t_now").await, t, "renamed, the same id");
+            // (the history's rows: ann's INSERT … SELECT before the rename and after it, one reading a table since dropped,
+            // one from before ids)
+            let list = |v: Vec<Vec<Option<&str>>>| -> ArrayRef {
+                let mut b = ListBuilder::new(StringBuilder::new());
+                for l in v {
+                    l.into_iter().for_each(|s| b.values().append_option(s));
+                    b.append(true);
+                }
+                Arc::new(b.finish())
+            };
+            let utf8s = || DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("user", DataType::Utf8, true), Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true), Field::new("version", DataType::Int64, true),
+                Field::new("outcome", DataType::Utf8, true), Field::new("reads", utf8s(), true), Field::new("writes", utf8s(), true), Field::new("read_ids", utf8s(), true), Field::new("write_ids", utf8s(), true),
+            ]));
+            let history = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(StringArray::from(vec!["ann", "ann", "ann", "ann"])),
+                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000, 3_000_000, 4_000_000]).with_timezone("UTC")),
+                Arc::new(Int64Array::from(vec![7, 9, 10, 11])),
+                Arc::new(StringArray::from(vec!["ok", "ok", "ok", "ok"])),
+                list(vec![vec![Some("t")], vec![Some("t_now")], vec![Some("gone")], vec![Some("copy_t")]]),
+                list(vec![vec![Some("copy_t")], vec![Some("copy_t")], vec![Some("copy_t")], vec![Some("t_now")]]),
+                list(vec![vec![Some(t.as_str())], vec![Some(t.as_str())], vec![Some(gone.as_str())], vec![None]]),
+                list(vec![vec![Some(copy_t.as_str())], vec![Some(copy_t.as_str())], vec![Some(copy_t.as_str())], vec![None]]),
+            ]).unwrap();
+            let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
+            let ctx = datafusion::prelude::SessionContext::new();
+            let seen = crate::history::visible(&ctx, history, &node.scope).ok();
+            ctx.register_table("lineage", Box::pin(crate::lineage::table(&lake, &ctx, seen, &node.scope)).await.unwrap()).unwrap();
+            let batches = ctx.sql("SELECT source, source_id, target, target_id, at, statements, version FROM lineage WHERE how = 'query' ORDER BY source").await.unwrap().collect().await.unwrap();
+            let rows: Vec<String> = batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect();
+            assert_eq!(rows, vec![
+                format!("copy_t {copy_t} t_now {t} 1970-01-01T00:00:04Z 1 11"),
+                format!("t_now {t} copy_t {copy_t} 1970-01-01T00:00:02Z 2 9"),
+            ], "one edge across the rename, by its id and its name now; the dropped table's none; the row from before ids by its names, given their ids now");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// A workspace file that says what it uses (A3, `file_uses.rs`): a skill's front matter names a table, a view's measure and
     /// a name the lake has none of. Its save says that last one back; `pondra.lineage` lists the file downstream of the table
     /// and of the measure (in `source_column`); a DROP and a rename of the table are refused naming the file (2BP01) until it

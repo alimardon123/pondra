@@ -2208,6 +2208,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
                     }
                     Some((_, name)) => {
                         let v: crate::ddl::StoredView = serde_json::from_slice(&raw)?;
+                        crate::history::resolved(name, &v.object_id.0); // (as its statement's history keeps it: `read_ids`)
                         if own_round {
                             named.told.extend(crate::about::deprecated(name, &v.own)); // (a view it names tagged deprecated: `session_reading`)
                         }
@@ -2475,6 +2476,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             }
             let stored = stored.as_deref().unwrap_or(name);
             read.insert(name.to_string());
+            crate::history::resolved(name, &meta.object_id.0); // (as its statement's history keeps it: `read_ids`)
             ttl |= meta.ttl.is_some();
             let touched = crate::txn::touched(name);
             if let Some((_, _, reads_itself)) = target {

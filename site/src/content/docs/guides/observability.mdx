@@ -90,7 +90,9 @@ FROM pondra.history WHERE outcome = 'ok' GROUP BY fingerprint ORDER BY avg_ms DE
 
 `misestimate` is set for a query that took 100 ms or more: how many times more, or fewer, rows its
 worst join produced than the planner expected. `40` means forty times off. `plan_id` is the shape of the
-plan that ran, and `reads` and `writes` name the tables and views a statement used.
+plan that ran, and `reads` and `writes` name the tables and views a statement used. `read_ids` and
+`write_ids` hold the same objects' lasting ids, place by place (the `id` of `pondra.objects`), so a table
+renamed or replaced since is still found: NULL where a name is no object here.
 
 A read that ran on one node also says what it used: `cpu_ms` is its operators' compute time, summed over
 every step and thread (so it can be more than `ms`), `bytes_read` the bytes its scans read from Parquet files,
