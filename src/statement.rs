@@ -171,6 +171,21 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
             return Ok(ran);
         }
     }
+    // (values a lone statement's plan binds typed in none of: bound into its text by its tree, as the script runner binds
+    // them (`routines::bind_given`), and run as a statement sent with its values written in is, remembered, streamed, a
+    // transaction's key lookup ahead of the front. A spot its plan says is one in the bound text, none in the caller's (E1).
+    // The values are the run's given ones while it runs, as the script runner gives them (`vars::run`): a procedure's code
+    // it calls reads them through its connection. A bind that fails or leaves the text as it was, and a statement
+    // `one_statement` leaves to the script runner, go there as sent, which says the error)
+    if !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() && single_statement(&req.sql).is_some() {
+        if let Some(bound) = routines::bind_given(&req.sql, &req.params).ok().filter(|b| *b != req.sql) {
+            let none = HashMap::new();
+            let run = one_statement(app, &bound, &[], &none, &how, &who, takes, false);
+            if let Some(ran) = Box::pin(crate::vars::run(req.params.clone(), run)).await? {
+                return Ok(ran);
+            }
+        }
+    }
     // (a block sent alone, `BEGIN … END`, is a CALL to its caller, as `routines::one_of` says one inside a script: its body's
     // last statement's kind is no tag of its own. Only the Postgres door reads a kind)
     let block = crate::script::is(&req.sql) && routines::split(&req.sql).len() == 1;
@@ -202,7 +217,8 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
 /// as the script runner's binding them into the text does (`routines::bind_as`): one query, each `$name` it says sent with
 /// it, each placeholder an operand of a comparison (`routines::binds_typed`), each value a literal (`routines::typed`); and
 /// nothing that reads the text as bound (a session's DataFusion settings, a transaction, a language's call, `getvariable`,
-/// the node's owner's files). None sent: none. None: the script runner's, as is a request with rows or frames of its own.
+/// the node's owner's files). None sent: none. None: bound into the text (`ran_body`), or the script runner's for several
+/// statements and a request with rows or frames of its own.
 fn typed_params(req: &Request, files: bool) -> Option<Vec<(String, datafusion::scalar::ScalarValue)>> {
     if !req.tables.is_empty() || !req.views.is_empty() {
         return None;
@@ -244,7 +260,7 @@ pub fn takes_values(sql: &str) -> bool { sql.contains('$') && placeholders(sql).
 /// (`authored::sent`), by `routines::one`. None: several statements, or an extension's statement, which the script
 /// runner takes. A plan's error says where it stood in `sql` as the plain path says it (`spanned`, E1). `params`: the
 /// request's, typed (`typed_params`), bound in the plain path's plan; with any, a statement the front makes no plain read,
-/// or one answered from its text, is the script runner's too (None), which binds them into the text. So is one whose front
+/// or one answered from its text, is the script runner's too (None, and `ran_body` binds them into the text first: `routines::bind_given`). So is one whose front
 /// moved a placeholder where its plan binds none (a MATCH_RECOGNIZE's DEFINE, read by the matcher as text). `sent_params`:
 /// the same values as sent, bound into the text its audit line and history keep, as the script runner's are.
 #[allow(clippy::too_many_arguments)]
