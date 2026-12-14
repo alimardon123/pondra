@@ -14350,10 +14350,14 @@ mod tests {
             let e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
             assert!(!e.garbage.is_empty() && e.past_from.is_some());
             // (a statement that answered still holds the files let go since it began until its session's last task drops it,
-            // `readings`: under load a moment after its answer, so expiry is asked again until it lets go)
+            // `readings`: under load a moment after its answer, so expiry is asked again until it lets go. Each try tiers first,
+            // as R3's test does and a node's rounds do: the statements' `pondra$audit` and `pondra$history` rows hold the log's
+            // floor until they are tiered, and the oldest segment kept above it, older than the garbage, holds the garbage. A
+            // debug build failed here every run: its floor stayed at 3 with segment 4 older than the garbage)
             let mut e = e;
             for _ in 0..50 {
                 sleep3().await;
+                app.tier(0, false).await.unwrap();
                 crate::tier::expire(&app.lake, 0).await.unwrap();
                 e = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ice")).await.unwrap().unwrap();
                 if e.garbage.is_empty() {
