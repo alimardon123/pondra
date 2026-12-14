@@ -294,7 +294,7 @@ struct Made {
 fn make<'a>(lake: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
         let m: Made = serde_json::from_value(tree)?;
-        let d = Definition { ty: m.ty, options: m.options };
+        let d = Definition { object_id: Default::default(), ty: m.ty, options: m.options };
         checked(lake, &m.name, &d).await?;
         if lake.cat.get::<Value>(&key(&m.name)).await?.is_some() {
             if !(m.replace || m.if_not_exists) {
@@ -417,7 +417,7 @@ mod tests {
             let lake = lake().await?;
             run(&lake, "CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming')").await.unwrap();
             let kept: Definition = lake.cat.get(&key("drop_zone")).await?.expect("kept");
-            assert_eq!(kept, Definition { ty: "s3".into(), options: [("url".to_string(), j!("s3://bucket/incoming"))].into() });
+            assert_eq!(kept, Definition { object_id: Default::default(), ty: "s3".into(), options: [("url".to_string(), j!("s3://bucket/incoming"))].into() });
             // (the core lists and shows it with no edit of its own: `Kind::shown`)
             let all = crate::objects::list(&lake, &crate::auth::Principal::node().scope).await?;
             let o = all.iter().find(|o| o.kind == "connection").expect("listed");

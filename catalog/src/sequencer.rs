@@ -129,7 +129,7 @@ impl Held {
                     Ok(s) => s.start,
                     Err(e) => return refused(format!("{e:#}")),
                 };
-                *slot = Some(Sequence { declared, last: start, called: false, version, owned });
+                *slot = Some(Sequence { object_id: Default::default(), declared, last: start, called: false, version, owned });
                 (0, 0, 0)
             }
             (_, None) => return refused(format!("relation \"{name}\" does not exist")),

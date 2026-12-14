@@ -11437,7 +11437,7 @@ mod tests {
             let parts = "SELECT object, name FROM pondra.parts";
             assert!(app.remembers(parts, scope).await.is_some(), "pondra.parts: remembered");
             // (a view of files as CREATE EXTERNAL TABLE stores it: a node here may not name a path on its own disk)
-            let f = crate::ddl::StoredView { sql: "SELECT 1 AS a".into(), external: true, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] };
+            let f = crate::ddl::StoredView { object_id: Default::default(), sql: "SELECT 1 AS a".into(), external: true, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] };
             app.lake.cat.commit(vec![(crate::ddl::query_key("f"), crate::store::json(&f))], &[]).await.unwrap();
             assert_eq!(app.remembers(parts, scope).await, None, "a view of a file: its columns move with no commit");
             assert!(app.remembers("SELECT relname FROM pg_catalog.pg_class", scope).await.is_some(), "a listing of no columns still is");
