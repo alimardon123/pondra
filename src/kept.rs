@@ -176,7 +176,7 @@ pub fn refusal(sql: &str) -> Option<String> {
 /// and `CREATE TABLE … USING x` (`head` is the statement's first word). Read from the tokens, so a string or a join's
 /// `USING (id)` is not one. A statement that spells none, the common case, is not tokenised.
 fn type_kept(sql: &str, head: &str) -> Option<String> {
-    let typed = contains_ci(sql, "vec") || contains_ci(sql, "tensor"); // (halfvec, sparsevec, tensor)
+    let typed = crate::text::contains_any_ci(sql, &["vec", "tensor"]); // (halfvec, sparsevec, tensor)
     let using = head == "create" && contains_ci(sql, "using");
     if !typed && !using {
         return None;
@@ -195,7 +195,8 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
 /// statement that spells one of them is tokenised, so the rest pay nothing; a string or a column named so is no call,
 /// and the tokens show it.
 fn function_kept(sql: &str) -> Option<String> {
-    if !contains_ci(sql, "advisory") && !contains_ci(sql, "pg_notify") && !FUNCTIONS.iter().any(|f| contains_ci(sql, f.name)) {
+    let names: Vec<&str> = ["advisory", "pg_notify"].into_iter().chain(FUNCTIONS.iter().map(|f| f.name)).collect();
+    if !crate::text::contains_any_ci(sql, &names) { // (one read of the text for them all: a bulk INSERT's is long)
         return None;
     }
     let tokens = crate::text::tokens(sql)?.solid_tokens();
