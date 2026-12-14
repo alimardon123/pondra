@@ -788,21 +788,26 @@ fn bare(to: &Expr) -> bool {
     }
 }
 
+/// A value given for a placeholder as the SQL text that stands in its place: its literal (`literal`), put as `bind_as` puts
+/// it (`put`: a negative number in parentheses, so `5 -$1` stays a subtraction) and printed as its tree prints
+/// (`text::print`: a `''` or `\'` in it reads back as itself). What every writer of a value into a text writes
+/// (`bind_numbered`, and the Postgres door's COPY and catalog reads, `pg::bound`).
+pub(crate) fn written_in(v: &Value) -> Result<String> {
+    let to = literal(v)?;
+    let text = crate::text::print(&to);
+    Ok(if bare(&to) { text } else { format!("({text})") }) // (`put`'s parentheses, as they print)
+}
+
 /// `sql`'s numbered values written into its text where each `$n` stands (`text::numbered`: not in a string, a quoted
-/// name or a comment), each as `bind_as` puts it (`put`) and prints it (`text::print`), with no parse of `sql` and no
-/// print of its tree: the run then parses the text once,
-/// as it would one sent with its values in it. For a statement whose select lists' columns nobody reads by name (a
+/// name or a comment), each as `written_in` writes it, with no parse of `sql` and no print of its tree: the run then
+/// parses the text once, as it would one sent with its values in it. For a statement whose select lists' columns nobody reads by name (a
 /// write's: `bind_as` names those as written, `named_as_written`), and a text that uses no variable or language's
 /// function and that `bind_as` reads no other way (`makes_code`, a MySQL hint). None for any other, or a value missing.
 pub(crate) fn bind_numbered(sql: &str, params: &HashMap<String, Value>) -> Option<String> {
     if crate::vars::uses(sql) || crate::languages::calls(sql) || makes_code(sql) || crate::text::hint(sql).is_some() {
         return None;
     }
-    let value = |n: usize| {
-        let to = literal(params.get(&n.to_string())?).ok()?;
-        let text = crate::text::print(&to); // (a value holding `''` or `\'` written to read back as itself, as bind_as's is)
-        Some(if bare(&to) { text } else { format!("({text})") }) // (`put`'s parentheses, as they print)
-    };
+    let value = |n: usize| written_in(params.get(&n.to_string())?).ok();
     let edits = crate::text::numbered(sql).into_iter().map(|(r, n)| Some((r.start, r.end, value(n)?))).collect::<Option<Vec<_>>>()?;
     (!edits.is_empty()).then(|| crate::text::spliced(sql, edits)).flatten()
 }
@@ -2458,6 +2463,24 @@ mod tests {
         let bound = bind("UPDATE t SET n = n - $2 * $3 WHERE k = $1 AND m = $5 AND f = $4 AND g = $6 AND h IS NOT DISTINCT FROM $7 AND b = $8 AND s = $9", &given).unwrap();
         let reads = "UPDATE t SET n = n - (-5) * (1 + 2) WHERE k = 'a' AND m = 7 AND f = (-4.5) AND g = 12.5 AND h IS NOT DISTINCT FROM NULL AND b = true AND s = 'it''s \\n'";
         assert_eq!(crate::parsed::generic(&bound), crate::parsed::generic(reads), "bound as {bound}");
+    }
+
+    /// A value goes into a text as `bind_as` puts and prints it (`written_in`): a negative number or an expression in
+    /// parentheses, so `5 -$1` stays a subtraction, and a text's quote doubled.
+    #[test]
+    fn a_value_is_written_in_as_bind_as_puts_and_prints_it() {
+        for (v, text) in [
+            (serde_json::json!(-5), "(-5)"),
+            (serde_json::json!({"sql": "-9223372036854775808"}), "(-9223372036854775808)"),
+            (serde_json::json!({"sql": "9223372036854775807"}), "9223372036854775807"),
+            (serde_json::json!("it's"), "'it''s'"),
+            (serde_json::json!(null), "NULL"),
+            (serde_json::json!({"sql": "1 + 2"}), "(1 + 2)"),
+        ] {
+            assert_eq!(written_in(&v).unwrap(), text, "{v}");
+            let minus = format!("SELECT 5 -{text}");
+            assert!(format!("{:?}", crate::parsed::generic(&minus).unwrap()).contains("op: Minus"), "{minus}: a subtraction, not a comment");
+        }
     }
 
     /// A write's values written in where each `$n` stands answer as the tree binding's (`bind`): the same values, put the

@@ -1,5 +1,5 @@
 //! A Postgres wire value as a request's parameter (`param`: the JSON a client sends `POST /sql`, which the door's Bind
-//! hands the run, `pg::values_of`) and as a SQL literal (`written`, for the texts the door writes values into, `pg::bound`),
+//! hands the run, `pg::values_of`; a text the door writes values into gets each as `routines::written_in` writes it, `pg::bound`),
 //! and the TIME and INTERVAL text Postgres prints (`pg::PgTime`, `pg::PgInterval`).
 //! Pure, with no portal and no pgwire encoder, so the unit tests at the end run alone.
 
@@ -15,7 +15,7 @@ use crate::pg_text::{interval_text, time_text};
 // become the forms DataFusion reads (`DATE '…'`, `TIMESTAMPTZ '…Z'`, `INTERVAL '… months … days …
 // microseconds'`), numbers bare (a negative one in brackets, so `5 -$1` stays a subtraction), floats
 // `CAST('…' AS DOUBLE)`, and a string, or a type with no literal of its own, a text: a JSON string to the run, quoted in a
-// text (`written`).
+// text (`routines::written_in`).
 
 /// Parameter `raw` (None: NULL) of type `t` as the value a client sends `POST /sql` for it (`routines::Request::params`),
 /// so the run binds it as it binds that one, typed in the plan where it can (`routines::typed`): NULL `null`; a text
@@ -77,19 +77,6 @@ fn read(t: &Type, text: &str) -> anyhow::Result<Read> {
     })
 }
 
-fn quoted(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
-
-/// A parameter's value (`param`) as its SQL literal: a text quoted, a literal of its own as `read` wrote it, so a text it is
-/// written into reads as the substitution's always did (`pg::bound`).
-pub(crate) fn written(v: &serde_json::Value) -> String {
-    use serde_json::Value;
-    match v {
-        Value::Null => "NULL".into(),
-        Value::String(s) => quoted(s),
-        Value::Object(o) => o.get("sql").and_then(Value::as_str).unwrap_or("NULL").to_string(),
-        v => v.to_string(), // (a boolean, a number: as written)
-    }
-}
 
 /// A float as Postgres reads it (`2.5`, `-1e-3`, `NaN`, `inf`, `-Infinity`, any case), as a SQL literal
 /// of Postgres's float type: `CAST('2.5' AS DOUBLE)`, or REAL for a float4. The number is quoted, so the
@@ -432,10 +419,21 @@ pub(crate) fn substitute(sql: &str, values: &[String]) -> String {
 mod tests {
     use super::*;
 
-    // (a value's literal as the door writes it into a text: read as a parameter, then written, `pg::bound`)
-    fn lit(t: Type, text: &str) -> String { param(&t, Some(text.as_bytes()), false).map(|v| written(&v)).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
+    // (a parameter's value as its literal's text: a text quoted, a literal of its own as `read` wrote it; a text it goes into
+    // gets it put and printed, `routines::written_in`)
+    fn shown(v: &serde_json::Value) -> String {
+        use serde_json::Value;
+        match v {
+            Value::Null => "NULL".into(),
+            Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+            Value::Object(o) => o.get("sql").and_then(Value::as_str).unwrap_or("NULL").to_string(),
+            v => v.to_string(), // (a boolean, a number: as written)
+        }
+    }
 
-    fn bin(t: Type, raw: &[u8]) -> String { param(&t, Some(raw), true).map(|v| written(&v)).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
+    fn lit(t: Type, text: &str) -> String { param(&t, Some(text.as_bytes()), false).map(|v| shown(&v)).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
+
+    fn bin(t: Type, raw: &[u8]) -> String { param(&t, Some(raw), true).map(|v| shown(&v)).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
 
     #[test]
     fn numeric_is_a_bare_number_and_refuses_what_is_not_one() {
