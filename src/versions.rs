@@ -261,7 +261,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
             }
             let Some(&(_, at)) = commits.last() else { return Ok(None) };
             // (a table no longer holding whole what changed since, compacted: the answer now, every key, at the newest's time)
-            let held = rerun::whole(lake, &follows, d).await?;
+            let held = rerun::whole(lake, &follows, d, false).await?;
             let by_key = held && r.full.is_none();
             match held {
                 false => steps.push((now, at, None)),

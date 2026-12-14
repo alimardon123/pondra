@@ -25,36 +25,8 @@ use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use serde_json::json;
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use crate::text::{is_json_type, loose};
-
-/// A SQL type as DataFusion reads it (`VARCHAR` → Utf8, `DOUBLE` → Float64, `INT[]` → a list),
-/// strings as plain Utf8; `VARIANT` and `JSON` are JSON text, and so are the types the lake holds as
-/// checked text (`types::declared`: `UUID`, `JSON`, `JSONB`, `VARCHAR(n)`, whose length a parameter or
-/// a result ignores, as Postgres does). Worked out once per type.
-pub async fn arrow_of(sql_type: &str) -> Result<DataType> {
-    static SEEN: LazyLock<Mutex<HashMap<String, DataType>>> = LazyLock::new(Default::default);
-    if let Some(t) = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sql_type) {
-        return Ok(t.clone());
-    }
-    let t = match is_json_type(Some(sql_type)) || crate::types::declared(sql_type)?.is_some() {
-        true => DataType::Utf8,
-        false => {
-            let df = SessionContext::new().sql(&format!("SELECT CAST(NULL AS {sql_type}) AS v")).await?;
-            plain(df.schema().field(0).data_type())
-        }
-    };
-    SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sql_type.to_string(), t.clone());
-    Ok(t)
-}
-
-fn plain(t: &DataType) -> DataType {
-    match t {
-        DataType::List(f) | DataType::LargeList(f) => DataType::List(Arc::new(Field::new("item", plain(f.data_type()), true))),
-        t => crate::answer::stored(t),
-    }
-}
 
 /// Python functions, as an extension: what a lake keeps for them (`Answered`, the lake's state for them: `lake_state.rs`).
 /// A statement's session gets the Python functions it names (`engine::Tier::Mentioned`).
@@ -65,20 +37,36 @@ pub static PYTHON: crate::registry::BuiltIn = crate::registry::BuiltIn {
         let states = r.section_mut::<crate::lake_state::Registered>();
         states.add::<Answered>();
         states.add::<crate::python::Workers>();
-        r.section_mut::<crate::engine::Functions>().mentioned("python", |lake, ctx, calls| Box::pin(register(lake, ctx, calls)));
+        r.section_mut::<crate::routines::Pythons>().set(&crate::python::HOOK);
+        r.section_mut::<crate::engine::Functions>().mentioned_needing("python", |lake, ctx, calls| Box::pin(register(lake, ctx, calls)), crate::needs::Need::Python, needing);
     },
 };
+
+/// A routine a statement's session registers as a Python function (`register`), and a statement may call (`needing`).
+fn is_python_fn(r: &Routine) -> bool { r.python() && r.kind != Kind::Procedure }
+
+/// The words a Python function's refusal names it by (`ask`, and `needing`'s).
+fn python_fn_words(name: &str) -> String { format!("the Python function {name}") }
+
+/// The refusal a statement that calls a Python function gets where its node lacks Python (`engine::Tier::Mentioned`'s
+/// needing): the smallest name of the functions it calls, as `ask` names it.
+fn needing<'a>(lake: &'a Lake, named: &'a (dyn Fn(&str) -> bool + Sync)) -> futures::future::BoxFuture<'a, Result<Option<String>>> {
+    Box::pin(async move {
+        let all = crate::routines::listed(lake).await?;
+        Ok(all.iter().filter(|(name, r)| is_python_fn(r) && named(crate::text::split(name).1)).map(|(name, _)| name).min().map(|name| python_fn_words(name)))
+    })
+}
 
 /// Register the lake's Python functions that a statement names in its session (on every node: they are in the catalog).
 pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::Calls<'_>) -> Result<()> {
     let all = crate::routines::listed(lake).await?;
     let answers = lake.state::<Answered>()?; // (made at the lake's first session, so its line shows it from then on)
     let workers = crate::python::at(lake)?; // (its lake's Python workers)
-    for (name, r) in all.iter().filter(|(name, r)| r.python() && r.kind != Kind::Procedure && calls.wants(ctx, name)) {
+    for (name, r) in all.iter().filter(|(name, r)| is_python_fn(r) && calls.wants(ctx, name)) {
         let mut args = vec![];
         for p in &r.params {
             args.push(match &p.ty {
-                Some(t) if !loose(Some(t)) => Some(arrow_of(t).await.with_context(|| format!("{name}: {t}"))?),
+                Some(t) if !loose(Some(t)) => Some(crate::routines::arrow_of(t).await.with_context(|| format!("{name}: {t}"))?),
                 _ => None, // (any value)
             });
         }
@@ -87,12 +75,12 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
             Kind::Table => {
                 let mut fields = vec![];
                 for (c, t) in crate::expander::columns_of(r.returns.as_deref().unwrap_or_default())? {
-                    fields.push(Field::new(c, arrow_of(&t).await?, true));
+                    fields.push(Field::new(c, crate::routines::arrow_of(&t).await?, true));
                 }
                 ctx.register_udtf(name, Arc::new(TableFn { name: name.clone(), routine, args, schema: Arc::new(Schema::new(fields)), answers: answers.clone(), workers: workers.clone() }));
             }
             _ => {
-                let returns = arrow_of(r.returns.as_deref().context("RETURNS")?).await?;
+                let returns = crate::routines::arrow_of(r.returns.as_deref().context("RETURNS")?).await?;
                 let signature = match args.iter().all(Option::is_some) {
                     true => Signature::exact(args.iter().flatten().cloned().collect(), Volatility::Volatile),
                     false => Signature::new(TypeSignature::Any(args.len()), Volatility::Volatile),
@@ -114,7 +102,7 @@ fn head(name: &str, r: &Routine, table: bool) -> serde_json::Value {
 
 /// Rows through a worker: the arguments' batch out, the answer back (as `out`'s columns).
 async fn ask(workers: &crate::python::Workers, name: &str, r: &Routine, table: bool, args: RecordBatch, out: SchemaRef) -> Result<Vec<RecordBatch>> {
-    crate::python::ready(&format!("the Python function {name}"))?;
+    crate::python::ready(&python_fn_words(name))?;
     let limit = std::time::Duration::try_from_secs_f64(r.with.timeout.unwrap_or(60.0)).unwrap_or(std::time::Duration::from_secs(60));
     let parts = vec![crate::answer::ipc(&[args])?, crate::answer::ipc(&[RecordBatch::new_empty(out)])?];
     let mut log = |n: String| eprintln!("function {name}: {n}");

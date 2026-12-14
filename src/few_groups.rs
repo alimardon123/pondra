@@ -614,6 +614,13 @@ impl Default for FewGroups {
     }
 }
 
+/// It changes a partial aggregate `FewGroupsExec::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
+impl crate::optimize::PhysicalLooks for FewGroups {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| !(p.as_ref() as &dyn Any).is::<FewGroupsExec>() && FewGroupsExec::of(Arc::clone(p), self.most).map_or(true, |f| f.is_some()))
+    }
+}
+
 impl PhysicalOptimizerRule for FewGroups {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|p| {
@@ -730,6 +737,32 @@ mod tests {
     /// batch on, where the rest goes to DataFusion's; the same past the groups it keeps (here 50); a COUNT(DISTINCT)
     /// as the two groupings DataFusion makes of it. One integer key, strings by offsets, and a median
     /// (`held::HeldValues` keeps its values) are left as they were.
+    /// A few-groups aggregate's statistics are the aggregate's it wraps, by DataFusion 55's walk (`StatisticsContext::compute`,
+    /// which calls `statistics_from_inputs` with its children's), whole and per partition, so a join above it sizes its
+    /// sides as above the aggregate: none are lost to the deprecated `partition_statistics` answering unknown (L2's #1616
+    /// finding).
+    #[tokio::test]
+    async fn its_statistics_are_the_aggregates() {
+        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        let ctx = session(Some(MOST));
+        let plan = ctx.sql("SELECT s, n, count(*) FROM t WHERE a < 1500 GROUP BY s, n").await.unwrap().create_physical_plan().await.unwrap();
+        let mut found: Option<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> = None;
+        plan.apply(|p| {
+            if let Some(f) = (p.as_ref() as &dyn Any).downcast_ref::<FewGroupsExec>() {
+                found = Some((p.clone(), f.shown.clone()));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        let (wrapped, shown) = found.expect("a few-groups aggregate");
+        let walk = |p: &Arc<dyn ExecutionPlan>, part: Option<usize>| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new().with_partition(part)).unwrap();
+        assert_eq!(walk(&wrapped, None), walk(&shown, None));
+        for part in 0..shown.properties().partitioning.partition_count() {
+            assert_eq!(walk(&wrapped, Some(part)), walk(&shown, Some(part)), "partition {part}");
+        }
+    }
+
     #[tokio::test]
     async fn few_groups_answer_as_datafusions_aggregate() {
         for (sql, n) in [

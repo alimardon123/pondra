@@ -37,11 +37,12 @@ pub struct How<'a> {
     pub read: Option<bool>,      // phase 1: Some(whether the door's own language read changed the text: the Postgres door reads its session's); None: `run_in` reads it (H2)
     pub placed: bool,            // its names placed by the session's search path already, or no path to place them by (the Postgres door's: `point_first` and `point_in_txn` may look it up without asking, Q4)
     pub types: bool,             // rows (`Takes::Rows`) whose header names their columns' types (MCP's): marked as a typed answer's are (`stamp`)
+    pub trace: Option<&'a str>,  // the caller's W3C traceparent as it was sent (HTTP's header, MCP's `_meta`, Flight's metadata): the statement's span joins its trace (`telemetry`)
 }
 
 impl How<'_> {
     /// Asking nothing beyond the text: no job, where the node decides, as fresh as it is.
-    pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false };
+    pub const NONE: How<'static> = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false, trace: None };
 }
 
 /// Runs one statement a door was sent, for `who`, as `how` asks, and gives its answer as its door `takes` it (None: it
@@ -55,7 +56,8 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
     // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
     // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`. Boxed
     // where it is made, before the scopes take it by value, each holding it again)
-    let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope(Box::pin(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
+    let parent = how.trace.and_then(crate::context::Traceparent::parse); // (read before `how` moves into `run_in`)
+    let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope_traced(parent, Box::pin(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
     acked(app, &sent).await?;
     Ok(answer)
 }
@@ -123,17 +125,13 @@ pub async fn whole(answer: Option<crate::answer::Answer>) -> Result<crate::answe
 }
 
 /// A write a door answers with how many rows it wrote (Flight SQL's update, and a write sent as its query: DB-API's
-/// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the count it said; for a write with RETURNING, which says
-/// none, the rows it returned. A CALL says none either, and its rows are its own: 0.
+/// `execute`): `run`, its answer taken whole (`Takes::Rows`), and the rows it wrote (`Status::written`). A write with
+/// RETURNING, bare or a writing WITH's, counts the rows it wrote, though `MAX_ROWS` may have sent fewer (12-13 audit M6,
+/// 12-14 M9), as Postgres's tag counts them (`pg::counted`). A query and a CALL say none, their rows their own: 0.
 #[cfg(feature = "doors")]
 pub async fn run_count(app: &App, req: Request, how: How<'_>, who: Who) -> Result<i64> {
-    let returning = crate::returning::of(&req.sql).is_some();
     let done = whole(run(app, req, how, who, Takes::Rows).await?).await?;
-    Ok(match done.status.said {
-        Some(v) => v["rows"].as_i64().unwrap_or(0),
-        None if returning => done.rows.iter().map(|b| b.num_rows() as i64).sum(),
-        None => 0,
-    })
+    Ok(done.status.written().map_or(0, |n| n as i64))
 }
 
 /// What a request ran as: one plain statement, its answer as its door takes it (`run`); or a script, its last answer whole.
@@ -149,7 +147,13 @@ enum Ran {
 /// each take theirs (`routines::script`). `as_sent`: the text is the caller's own (no language
 /// read changed it), so a plan error may say where it stood: a plain statement's (`spanned`), a script's statement's
 /// (`codes::placed`), and one statement's as a plain statement's (`spanned`), E1.
-async fn ran(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn ran<'a>(app: &'a App, req: Request, how: How<'a>, who: Who, takes: Takes<'a>, as_sent: bool) -> futures::future::BoxFuture<'a, Result<Ran>> {
+    Box::pin(ran_body(app, req, how, who, takes, as_sent))
+}
+
+/// `ran`'s body, as its box polls it.
+async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>, as_sent: bool) -> Result<Ran> {
     if let Some(seg) = how.after {
         let mut hwm = app.lake.hwm.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), async { while app.lake.visible() < seg { hwm.changed().await.ok()?; } Some(()) }).await;
@@ -295,7 +299,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         // (a `dyn` future, as `routines::one_boxed` is: its locking read's and plan's drop glue made once, here)
         let read: futures::future::BoxFuture<'_, Result<Option<crate::answer::Answer>>> = Box::pin(async {
             match crate::txn::locked_read(app, &one.text, &who.scope).await? {
-                Some(rows) => Ok(Some(written(rows, takes, &app.lake)?.1)),
+                Some(rows) => Ok(Some(written(crate::app::cut(rows, who.scope.max_rows())?.0, takes, &app.lake)?.1)), // (`MAX_ROWS`: a door's answer, cut as a query's is)
                 None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
         });
@@ -678,7 +682,7 @@ impl Lookup {
 /// key are combined with a filter and a GROUP BY on one thread. Its columns as `SELECT *` shows them. No rows: no such key.
 #[cfg(feature = "doors")]
 pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
-    crate::rights::may_here(crate::rights::Action::SelectAll, crate::rights::Object::Table(name))?; // (a user's: the whole row)
+    crate::rights::may_via(None, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
     let meta = lake.table_meta(name).await?;
     anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
     // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
@@ -1430,7 +1434,7 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     let applying = crate::protect::APPLYING.try_with(|_| ()).is_ok();
     let applied = async move { if applying { crate::protect::APPLYING.scope((), go).await } else { go.await } };
     // (a lent token's code holds a slot: what it calls takes none; traced with PONDRA_TRACE_QUERY; boxed where it is made: `query::told`)
-    let statement = Box::pin(crate::query::traced(crate::python::holder(vars.is_some(), applied)));
+    let statement = Box::pin(crate::query::traced(crate::routines::holder(vars.is_some(), applied)));
     // (what it said before its first piece is in the header; what it says later goes with its answer's End)
     match crate::query::told(&node, statement, true, ended).await {
         (crate::query::Told::Done(out), heard) => Said { reply: settled(out).await, heard, session },
@@ -1489,7 +1493,8 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
     let lent = crate::auth::lent(&app.lake, crate::auth::Credential::of_headers(&headers).token()).is_some();
     let depth = headers.get("x-pondra-depth").filter(|_| lent).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
     let who = Who { depth, ..Who::signed(by, role, owner(&app.lake, &app.auth, &headers)) };
-    let how = How { job: p.job.as_deref(), spread: p.spread.as_deref(), after: p.after, stale: p.stale_ms.map(Duration::from_millis), read: None, placed: false, types: false };
+    let trace = headers.get("traceparent").and_then(|v| v.to_str().ok());
+    let how = How { job: p.job.as_deref(), spread: p.spread.as_deref(), after: p.after, stale: p.stale_ms.map(Duration::from_millis), read: None, placed: false, types: false, trace };
     crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows }).await
 }
 

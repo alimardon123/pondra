@@ -323,6 +323,11 @@ where
 /// those first). Stored views read a table by name, so they keep working, as after a rename.
 pub(crate) async fn replaceable(lake: &Lake, name: &str) -> Result<()> {
     ensure!(lake.cat.get::<StoredView>(&query_key(name)).await?.is_none(), "{name} is a view: CREATE OR REPLACE VIEW changes a view");
+    if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
+        if let Some(f) = m.kept_by() {
+            return Err(TableMeta::kept_elsewhere(name, f, "its rows are Iceberg's: a key or a replace would change only Pondra's record"));
+        }
+    }
     table_only(lake, name, "replaced").await?;
     ensure!(!crate::sys::hidden(name), "{name} is written by Pondra alone");
     no_followers(lake, name, "they keep rows derived from what it holds").await
@@ -385,7 +390,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let (mut puts, shares, aside) = match &old {
         // (a keyed table published since it began to keep its past let versions go unkept (`tier::keeps_past`): set aside
         // unpublished, its past isn't whole, so AT before the replace refuses it)
-        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry }, kept).await?,
+        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry }, kept, false).await?,
         None => (vec![], vec![], None),
     };
     let stamp = |m: &mut TableMeta| {
@@ -418,14 +423,15 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         }
     }
     let dropped: Vec<String> = crate::outside::all().into_iter().map(|v| v.name.to_string()).filter(|f| !new.publish.contains(f)).collect();
-    let dropped = crate::delta::Copies::of(lake, name, &folder, &dropped).await?; // (the formats the new table doesn't publish)
+    let dropped = crate::outside::Copies::of(lake, name, &folder, &dropped).await?; // (the formats the new table doesn't publish)
     gone.extend(dropped.keys());
-    let mut stale = vec![]; // (the snapshots Iceberg let go: deleted once the new version is written)
-    if new.publish.iter().any(|f| f == "iceberg") {
-        let key = crate::delta::state_key(name, "iceberg");
-        if let Some((reset, objects)) = crate::iceberg::reset(lake, name, lake.cat.get_raw(&key).await?.as_deref(), old.as_ref(), &folder)? {
-            puts.push((key, reset));
-            stale = objects;
+    let mut stale: Vec<String> = vec![]; // (the objects a format's reset let go, Iceberg's snapshots: deleted once the new version is written)
+    for view in crate::outside::all().into_iter().filter(|v| new.publish.iter().any(|f| f == v.name)) {
+        let Some(reset) = view.reset else { continue };
+        let key = crate::outside::state_key(name, view);
+        if let Some((state, objects)) = reset(lake, name, lake.cat.get_raw(&key).await?.as_deref(), old.as_ref(), &folder)? {
+            puts.push((key, state));
+            stale.extend(objects);
         }
     }
     gone.retain(|k| !puts.iter().any(|(p, _)| p == k));
@@ -444,14 +450,14 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     for format in &new.publish {
         before.push((format.clone(), state_bytes(lake, name, format).await));
     }
-    let round = crate::delta::publish_all(lake).await;
+    let round = crate::outside::publish_all(lake).await;
     if let Err(e) = &round {
         eprintln!("publishing {name}, which was replaced: {e:#}"); // (the replace has happened: the next round publishes it)
     }
-    let unpublishable = crate::delta::publishable(lake, &new).await.map_or(true, |p| p.is_none());
+    let unpublishable = crate::outside::publishable(lake, &new).await.map_or(true, |p| p.is_none());
     for (format, was) in before {
         if (round.is_err() || unpublishable) && state_bytes(lake, name, &format).await == was {
-            if let Err(e) = crate::delta::unpublish(lake, name, &format).await {
+            if let Err(e) = crate::outside::unpublish(lake, name, &format).await {
                 eprintln!("replacing {name}: taking its {format} copy out: {e:#}");
             }
         }
@@ -471,7 +477,8 @@ async fn written_since(lake: &Lake, name: &str, at: u64) -> Result<bool> {
 
 /// A table's published state in `format` as the catalog holds it now (None: none).
 async fn state_bytes(lake: &Lake, table: &str, format: &str) -> Option<Vec<u8>> {
-    lake.cat.get_raw(&crate::delta::state_key(table, format)).await.ok().flatten().map(|b| b.to_vec())
+    let view = crate::outside::named(format)?;
+    lake.cat.get_raw(&crate::outside::state_key(table, view)).await.ok().flatten().map(|b| b.to_vec())
 }
 
 /// Staged tables a node left behind (killed between its definition and its replace) are let go once older than

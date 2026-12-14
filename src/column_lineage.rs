@@ -115,7 +115,11 @@ pub(crate) async fn of_query(lake: &Lake, sql: &str, scope: &crate::rights::Scop
     let df = crate::engine::sql(&ctx, sql).await.ok()?;
     let catalog = ctx.state().config().options().catalog.clone();
     let names = df.schema().fields().iter().map(|f| f.name().clone());
-    Some(names.zip(origins(df.logical_plan(), &catalog)).collect())
+    // (the session's temporary tables are planned over the lake's of their names (`temp::register`), so a column read from
+    // one names a lake table it never read: left out, as a temporary table is none of the lake's. 12-11 audit L8)
+    let temps: Vec<String> = crate::temp::listed().0.into_iter().filter_map(|(n, _)| local(&TableReference::bare(n), &catalog)).collect();
+    let lakes = |s: Sources| s.into_iter().filter(|(o, _)| !temps.contains(o)).collect::<Sources>();
+    Some(names.zip(origins(df.logical_plan(), &catalog).into_iter().map(lakes)).collect())
 }
 
 /// What a write fills its target's columns from: its rows' query, and the target's columns they go to, by place (an
@@ -156,8 +160,8 @@ impl crate::lake_state::LakeState for Noted {
 
 /// After `w` ran and committed (`write::on_node_listed`, or its transaction's COMMIT: `txn::fed_at_commit`): the columns
 /// its query reads that its target's entry doesn't name yet, added by the leader (`Ddl::Fed`), planned under the writer's
-/// `scope`, so a write that was refused, or rolled back, notes nothing. Best kept: a query that doesn't plan here (a
-/// session's temporary table) notes nothing, and never stops the write.
+/// `scope`, so a write that was refused, or rolled back, notes nothing; a session's temporary table it reads is none of the
+/// lake's (`of_query`). Best kept: a query that doesn't plan here notes nothing, and never stops the write.
 pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights::Scope) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -262,8 +266,7 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
     let mut own: HashMap<(String, String), Vec<(String, Option<String>)>> = HashMap::new();
     let mut edges: Vec<((String, String), Sources)> = vec![];
     let mut queries: Vec<(String, String)> = vec![]; // (views' and materialized views' names and queries)
-    for (k, meta) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = k[2..].to_string();
+    for (name, meta) in crate::store::TABLES.all(&lake.cat).await? {
         for c in meta.list().columns.iter().filter(|c| !c.dropped) {
             if let Some(about) = &c.about {
                 own.insert((name.clone(), c.name.clone()), crate::store::tags(about).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect());
@@ -273,15 +276,14 @@ pub(crate) async fn inherited(lake: &Lake) -> Result<HashMap<(String, String), B
             }
         }
     }
-    for (k, v) in lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
-        let name = k[2..].to_string();
+    for (name, v) in crate::ddl::QUERIES.all(&lake.cat).await? {
         for (column, about) in &v.about {
             own.insert((name.clone(), column.clone()), crate::store::tags(about).map(|(t, v)| (t.to_string(), v.map(str::to_string))).collect());
         }
         queries.push((name, v.sql));
     }
-    for (k, v) in lake.cat.scan::<crate::views::View>("v/", "v0").await? {
-        queries.push((k[2..].to_string(), v.sql));
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        queries.push((name, v.sql));
     }
     own.retain(|_, tags| !tags.is_empty());
     // (a view's query is planned only once it may read a column that has a tag, set or taken: most read none)

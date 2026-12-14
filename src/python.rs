@@ -7,6 +7,7 @@
 //! time or grow past their memory. Python never runs inside the node: a crashing library can't
 //! take it down, and the binary stays one file for glibc 2.17.
 use anyhow::{bail, ensure, Context, Result};
+use crate::routines::holding;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,16 +23,24 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-static EXE: OnceLock<Option<String>> = OnceLock::new();
+/// What the node gave at start (`init`): its `--python`, and the pondra program it runs (`Lifecycle::program`), beside
+/// which pip puts a Python (`candidates`).
+struct Given {
+    python: Option<String>,
+    program: Option<std::path::PathBuf>,
+}
 
-/// The Python this node runs routines with (`--python`), set once at start.
-pub fn init(exe: Option<String>) {
-    let _ = EXE.set(exe);
+static EXE: OnceLock<Given> = OnceLock::new();
+
+/// The Python this node runs routines with (`--python`), and the program it runs (`Lifecycle::program`: None where
+/// there is none, a page's), set once at start.
+pub fn init(python: Option<String>, program: Option<std::path::PathBuf>) {
+    let _ = EXE.set(Given { python, program });
     crate::needs::offer_python(runs()); // (what a statement's `needs` reads)
 }
 
 /// Does this node run Python (`--python`)?
-pub fn runs() -> bool { EXE.get().is_some_and(|e| e.is_some()) }
+pub fn runs() -> bool { EXE.get().is_some_and(|e| e.python.is_some()) }
 
 /// Started with Python, and (with `--python auto`) one was found: a routine made on a node with
 /// none is checked when it is first used instead, where the error says why.
@@ -63,7 +72,7 @@ static CHOSEN: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 /// The Python to run workers with, looked for the first time it is needed.
 async fn exe() -> Result<String> {
-    let given = EXE.get().and_then(|e| e.as_deref()).context("it was started without --python (start it with --python <python>, or --python auto)")?;
+    let given = EXE.get().and_then(|e| e.python.as_deref()).context("it was started without --python (start it with --python <python>, or --python auto)")?;
     if let Some(p) = CHOSEN.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
         return Ok(p);
     }
@@ -98,7 +107,7 @@ async fn candidates() -> Vec<String> {
     out.extend(kept_choice().and_then(|f| std::fs::read_to_string(f).ok()).map(|p| p.trim().into()));
     let names: &[&str] = if cfg!(windows) { &["python.exe", "python3.exe"] } else { &["python3", "python"] };
     let bin = if cfg!(windows) { "" } else { "bin" };
-    if let Some(dir) = crate::node::exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())) {
+    if let Some(dir) = EXE.get().and_then(|e| e.program.as_deref()?.parent()) {
         out.extend(names.iter().map(|n| dir.join(n)));
         out.extend(names.iter().filter_map(|n| Some(dir.parent()?.join(n)))); // (a Windows install's Scripts\ is beside its python.exe)
     }
@@ -155,7 +164,7 @@ async fn probe(paths: Vec<String>) -> Vec<Value> {
 
 /// The Python in use, and how it came to be: for the console's Python menu.
 pub fn current() -> Value {
-    let given = EXE.get().and_then(|e| e.clone());
+    let given = EXE.get().and_then(|e| e.python.clone());
     json!({"python": CHOSEN.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().or_else(|| given.clone().filter(|g| g != "auto")), "given": given, "worker": PYTHON.get()})
 }
 
@@ -239,25 +248,6 @@ static PYTHON: OnceLock<Value> = OnceLock::new();
 pub enum Use {
     Function,
     Procedure { nested: bool },
-}
-
-tokio::task_local! {
-    /// Set in what a Python procedure, a session's cell or a file's run calls while it holds one of
-    /// the node's slots for them (its calls back come with its lent token: `statement::sql`): those
-    /// take none, since they would wait for their caller's. Anything else takes one, however deep
-    /// it is called (a SQL procedure calling a Python one took none, so there was no limit).
-    static HELD: ();
-}
-
-/// Does the work under way run for one that holds a procedure's slot?
-pub fn holding() -> bool { HELD.try_with(|_| ()).is_ok() }
-
-/// `f`, run for one that holds a procedure's slot if `yes`.
-pub async fn holder<F: std::future::Future>(yes: bool, f: F) -> F::Output {
-    match yes {
-        true => HELD.scope((), f).await,
-        false => f.await,
-    }
 }
 
 /// The workers of one set of packages (`WITH (packages = …)`; most routines: none).
@@ -660,6 +650,14 @@ fn interrupt_in(w: &Workers, session: &str) -> &'static str {
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Kernel>>>;
+
+/// What the engine asks of Python (`routines::Python`), added by `pyfn::PYTHON`.
+pub(crate) const HOOK: crate::routines::Python = crate::routines::Python {
+    found: || Box::pin(found()),
+    ready,
+    ask: |lake, packages, nested, head, parts, limit, notice| Box::pin(ask(lake, packages, Use::Procedure { nested }, head, parts, limit, notice)),
+    ask_session: |lake, session, head, parts, limit, notice| Box::pin(ask_session(lake, session, head, parts, limit, notice)),
+};
 
 /// A cell of `session`'s, on its worker (made now if it has none), and its answer.
 pub async fn ask_session(lake: &crate::store::Lake, session: &str, head: Value, parts: Vec<Vec<u8>>, limit: Option<Duration>, notice: &mut (dyn FnMut(String) + Send)) -> Result<(Value, Vec<Vec<u8>>)> {

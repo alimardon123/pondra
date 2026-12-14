@@ -24,7 +24,10 @@ then makes the same database again on a branch, a test server or production.
 - `seeds/`: the rows a new database starts with (`INSERT …`), loaded once when an apply makes it, in
   name order. A branch has its base's rows instead;
 - `tests/`: queries; any row one returns is a failure. They run after every apply (`--no-test` skips
-  them).
+  them). `pondra init` writes one, `views_kept_from_the_change.sql`: it fails on each materialized
+  view that [runs its whole query again](/pondra/guides/views/#see-how-it-would-be-kept) as its
+  tables change, naming it and why (one on a `SCHEDULE` or `AFTER` a task is left out). Delete it to
+  allow one.
 
 `pondra init` also writes a `.gitignore` that leaves out `lake/`, the folder that
 [`pondra apply local`](#pondratoml) uses for this machine's own database.
@@ -43,13 +46,13 @@ pondra apply --url http://127.0.0.1:8080
 ```
 
 ```text
-a project in shop: pondra.toml, objects/, migrations/, seeds/, tests/, .gitignore
+a project in shop: pondra.toml, objects/, migrations/, seeds/, tests/views_kept_from_the_change.sql, .gitignore
 local: apply 1
   + schema     sales                 made
   + table      sales.orders          made
   + view       sales.big             made
   ▶ seed       001-first-orders.sql  loaded
-  ✓ tests      1 passed
+  ✓ tests      2 passed
   console: http://127.0.0.1:8080/
 ```
 
@@ -155,7 +158,7 @@ pondra apply --url http://127.0.0.1:8080
 local: apply 2
   ~ table      sales.orders  ADD COLUMN channel VARCHAR
   ~ view       sales.big     replaced
-  ✓ tests      1 passed
+  ✓ tests      2 passed
   console: http://127.0.0.1:8080/
 ```
 

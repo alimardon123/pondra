@@ -71,14 +71,14 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
 /// `EMIT FINAL`: a session view if the GROUP BY has `SESSION(ts, gap)`, else a view whose
 /// window is its time bucket (`views::create` under `{name}$open`, with the table `name`).
 pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crate::rights::Scope) -> Result<()> {
-    if crate::pattern::wanted(sql) {
-        return crate::matches::create(lake, name, sql, o, scope).await; // (a MATCH_RECOGNIZE has no GROUP BY time bucket: `matches.rs`)
+    if let Some(m) = crate::views::Matchings::get().filter(|m| (m.wanted)(sql)) {
+        return (m.create)(lake, name, sql, o, scope).await; // (a MATCH_RECOGNIZE has no GROUP BY time bucket: `matches.rs`)
     }
     final_options(&o, "each group once, when it's over")?;
     let (select, mut stmt) = select(sql)?;
     if let Some((time, gap_secs, rest)) = session(&select, &mut stmt)? {
         let s = Sessions { time, gap_secs, lateness_secs: o.lateness_secs, keys: vec![], idle_secs: o.idle_secs };
-        return Box::pin(crate::views::made(lake, name, &rest, &rest, Options { sessions: Some(s), from: o.from.clone(), ..Default::default() }, scope)).await; // (its `from` in its one commit: `create` won't write it again)
+        return crate::views::made(lake, name, &rest, &rest, Options { sessions: Some(s), from: o.from.clone(), ..Default::default() }, scope).await; // (its `from` in its one commit: `create` won't write it again)
     }
     if let Some(v) = lake.cat.get::<View>(&crate::views::view_key(&open(name))).await? {
         ensure!(v.once.is_some(), "view {name} already exists");
@@ -93,11 +93,11 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
         }
         crate::format::require(lake, crate::format::WINDOWS, "a sliding window (HOP)").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
         let once = Once { into: name.to_string(), column: hop.start, time: hop.time, bucket: hop.bucket, lateness_secs: o.lateness_secs, idle_secs: o.idle_secs, hop: Some(hop.hop) };
-        return Box::pin(crate::views::made(lake, &open(name), &panes, &panes, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope)).await;
+        return crate::views::made(lake, &open(name), &panes, &panes, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope).await;
     }
     let (column, time, bucket) = window(&select, &src)?;
     let once = Once { into: name.to_string(), column, time, bucket, lateness_secs: o.lateness_secs, idle_secs: o.idle_secs, hop: None };
-    Box::pin(crate::views::made(lake, &open(name), sql, sql, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope)).await // (its `from` in its one commit: `create` won't write it again)
+    crate::views::made(lake, &open(name), sql, sql, Options { keep: Some(once), from: o.from.clone(), ..Default::default() }, scope).await // (its `from` in its one commit: `create` won't write it again)
 }
 
 /// What `hop` finds: the view's window start column, the source's time column, the pane each row is in (over `"time"`,

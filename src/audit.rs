@@ -274,33 +274,43 @@ pub(crate) fn guarded<S: Stream>(flag: Arc<AtomicBool>, s: S) -> impl Stream<Ite
     })
 }
 
-/// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE).
+/// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE). Flight's statements fail as `anyhow::Error`s,
+/// whose code `flight::Worded::status` turns into the gRPC code and `x-pondra-sqlstate`.
 pub trait Refusal {
-    fn refusal(code: &str, message: String) -> Self;
+    fn refusal(code: &'static str, message: String) -> Self;
+    /// The SQLSTATE of an error a statement failed with, for its span (`telemetry::statement_ended`); None where it has none.
+    fn sqlstate(&self) -> Option<String>;
 }
 
 impl Refusal for anyhow::Error {
-    fn refusal(_: &str, message: String) -> Self { anyhow::anyhow!(message) }
+    // (coded, so HTTP, MCP and Flight answer the code too: a timeout is 57014 at every door, as Postgres's says, not XX000)
+    fn refusal(code: &'static str, message: String) -> Self { crate::codes::coded(code, message) }
+    fn sqlstate(&self) -> Option<String> { Some(crate::codes::of(self).to_string()) }
 }
 
 #[cfg(feature = "doors")]
 impl Refusal for pgwire::error::PgWireError {
-    fn refusal(code: &str, message: String) -> Self { pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".into(), code.into(), message))) }
-}
-
-#[cfg(feature = "doors")]
-impl Refusal for tonic::Status {
-    fn refusal(_: &str, message: String) -> Self { tonic::Status::resource_exhausted(message) }
+    fn refusal(code: &'static str, message: String) -> Self { pgwire::error::PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new("ERROR".into(), code.into(), message))) }
+    fn sqlstate(&self) -> Option<String> {
+        match self {
+            pgwire::error::PgWireError::UserError(info) => Some(info.code.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// A statement dropped before it ended, its client gone (a Stop, a closed tab, a timeout): a row of
 /// the history all the same, `stopped`.
-struct Stopped<'a>(Option<(&'a App, Option<&'a Principal>, &'static str, &'a str, Instant)>);
+struct Stopped<'a>(Option<(&'a App, Option<&'a Principal>, &'static str, &'a str, Instant, Option<crate::telemetry::Begun>)>);
 
 impl Drop for Stopped<'_> {
     fn drop(&mut self) {
-        if let Some((app, by, class, sql, start)) = self.0.take() {
+        if let Some((app, by, class, sql, start, begun)) = self.0.take() {
             crate::history::ended(app, by, class, sql, "stopped", Some("its client stopped waiting".into()), start.elapsed(), Default::default());
+            if let Some(begun) = begun {
+                let ended = crate::telemetry::Ended { door: by.map_or("node", |p| p.door), outcome: "stopped", code: None, rows: None, took: start.elapsed() };
+                crate::telemetry::statement_ended(&app.lake, begun, sql, ended);
+            }
         }
     }
 }
@@ -320,16 +330,19 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     if app.members.cut_off() {
         return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into())); // (cannot_connect_now: every door's clients retry elsewhere)
     }
+    let _asked = app.lake.node.drain.asked(); // (a client's statement, counted while it runs: `cluster::Cluster::yields`)
     let (class, start, quota) = (class(sql), Instant::now(), crate::users::quota(&app.lake, by));
-    let mut stopped = Stopped(Some((app, by, class, sql, start)));
-    let ((out, note), unseen) = crate::rights::noting(crate::history::noted(crate::ext::rooted(&app.lake.url, INSIDE.scope((), crate::authored::door(sql, async {
+    let begun = crate::telemetry::begin(&app.lake); // (its span, when tracing is on and sampled; a statement inside this one has none of its own)
+    let open = begun.as_ref().and_then(|b| crate::telemetry::open(app, b)); // (what a model call it makes joins: `telemetry::carry`)
+    let mut stopped = Stopped(Some((app, by, class, sql, start, begun)));
+    let ((out, note), unseen) = crate::rights::noting(crate::history::noted(crate::ext::rooted(&app.lake.url, INSIDE.scope((), crate::authored::door(sql, crate::context::scope_span(open, async {
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)
         let flag = Arc::new(AtomicBool::new(false)); // (set if the work is dropped first: a timeout drops it, inside the timeout)
         match quota.timeout {
             Some(t) => tokio::time::timeout(t, stoppable(flag, f)).await.unwrap_or_else(|_| Err(E::refusal("57014", timed_out(&quota, t)))),
             None => stoppable(flag, f).await,
         }
-    })))))
+    }))))))
     .await;
     stopped.0 = None;
     let took = start.elapsed();
@@ -345,6 +358,11 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     let logged = if out.is_err() && unseen { "refused" } else { outcome };
     if on() && (written(class) || logged == "refused" || (class == "write" && Box::pin(writes(app)).await)) { // (boxed: the statement's future stays small)
         log(app, by, class, redacted(sql, class), logged, message.clone(), Some(took.as_millis() as i64));
+    }
+    if let Some(begun) = begun {
+        let code = out.as_ref().err().and_then(Refusal::sqlstate);
+        let ended = crate::telemetry::Ended { door: by.map_or("node", |p| p.door), outcome, code: code.as_deref(), rows: note.rows(), took };
+        crate::telemetry::statement_ended(&app.lake, begun, sql, ended);
     }
     crate::history::ended(app, by, class, sql, outcome, message, took, note); // (`pondra.history`)
     out
@@ -375,6 +393,7 @@ pub struct Held {
     end: Option<Option<String>>,
     unseen: bool, // (told that a table it holds no privilege on isn't there: `rights::noting`)
     written: bool, // (its class is written: a COPY's in a protected database too, `writes`)
+    _asked: crate::node_state::Asked, // (counted while it is held: a long COPY is a busy node's, as a statement is)
 }
 
 impl Held {
@@ -383,11 +402,12 @@ impl Held {
         if app.members.cut_off() {
             return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into()));
         }
+        let _asked = app.lake.node.drain.asked();
         let quota = crate::users::quota(&app.lake, Some(by));
         let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
         let class = class(sql);
         let written = written(class) || (class == "write" && Box::pin(writes(app)).await);
-        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class, start: Instant::now(), stop, _turn: None, end: None, unseen: false, written };
+        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class, start: Instant::now(), stop, _turn: None, end: None, unseen: false, written, _asked };
         match quota.turn().await {
             Ok(turn) => held._turn = turn,
             Err(m) => {

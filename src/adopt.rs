@@ -13,6 +13,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Can another engine's files be the table's as they are? Not a table with renamed or dropped
 /// columns: Delta readers match a file's columns by name, and the table's files keep the stored
@@ -23,17 +25,98 @@ use futures::{StreamExt, TryStreamExt};
 /// (audit 11-21 M1). (A keyed table's: not yet.) Not a table with checks: no footer says a row holds a condition (a NOT NULL
 /// its null counts do, `footer`), so its rows are copied through them (`write::write_files`): a row that breaks a CHECK is
 /// refused (23514), and what the others find commits with them. Not a table with FOREIGN KEYs checked on writes either (`links`),
-/// nor one with a `varchar(n)` column: no footer says a value's length, and the Postgres port sends `n` as the column's typmod
-/// (`pg::typmod`), so its rows are copied through `rules::checked` (22001, or cut to `n`).
+/// nor one with a column of a held type (`rules::typed::held`): no footer says a `varchar(n)` value's length, which the
+/// Postgres port sends as the column's typmod (`pg::typmod`), nor that a uuid is spelled the one way, a json value parses
+/// or a jsonb one has its keys sorted and once, all of which `=`, GROUP BY and DISTINCT count on, so their rows are copied
+/// through `rules::checked` (22001, 22P02, or written the one way; 12-11 audit M5). Nor one with an enum column, named or
+/// inline: no footer says a value is one of its labels, and the Postgres port sends a named one as its type (22P02).
 pub fn fits_as_written(meta: &TableMeta) -> bool {
-    !meta.mapped() && meta.key.is_empty() && crate::iceberg::Layout::followable(meta) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() && meta.links().next().is_none()
-        && !meta.list().columns.iter().any(|c| c.held.as_deref().and_then(crate::rules::typed::length).is_some())
+    !meta.mapped() && meta.key.is_empty() && (meta.partition.is_none() || Recordings::get().is_some_and(|c| (c.followable)(meta))) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() && meta.links().next().is_none()
+        && !meta.list().columns.iter().any(|c| c.labels.is_some() || c.held.as_deref().is_some_and(crate::rules::typed::held))
 }
 
 /// Is a field of the table's partition spec a bucket?
 fn bucketed(meta: &TableMeta) -> bool {
     let spec = meta.partition.as_deref().and_then(|p| crate::partition::Spec::parse(p).ok());
     spec.is_some_and(|s| s.fields.iter().any(|f| matches!(f.transform, crate::partition::Transform::Bucket(_))))
+}
+
+/// Another engine's commit, as the leader records it (`record`).
+#[derive(Serialize, Deserialize)]
+pub struct Commit {
+    pub table: String,
+    pub snapshot: i64, // the writer's snapshot id: the version published for it carries it
+    pub(crate) summary: serde_json::Map<String, Value>,
+    pub(crate) uuid: Option<String>,        // assert-table-uuid
+    pub(crate) parent: Option<Option<i64>>, // assert-ref-snapshot-id on main (Some(None): no snapshot yet)
+    pub(crate) incoming: Vec<DataFile>,     // the writer's data files (paths in the lake, rows, bytes)
+    pub(crate) cleanup: Vec<String>,        // its manifest list and the manifests it added
+    /// The files become the table's as written (`adopt.rs`), their footers read and checked.
+    #[serde(default)]
+    pub(crate) adopt: bool,
+    /// The table's files it takes out (a copy-on-write change: ADR-029 §2), paths in the lake.
+    #[serde(default)]
+    pub(crate) removed: Vec<String>,
+    /// Those rows as the table's own files, written by the node that took the commit (a table
+    /// whose files the writer can't lay out as its own: `adopt::fits_as_written`).
+    pub(crate) written: Option<crate::write::Files>,
+    /// Its position-delete files (merge-on-read: ADR-029 §4), paths in the lake, rows, bytes…
+    #[serde(default)]
+    pub(crate) deletes: Vec<DataFile>,
+    /// …the table's files each one names, as the node that took the commit read them (a file's
+    /// path, the delete naming it, how many of its rows)…
+    #[serde(default)]
+    pub(crate) deleted: Vec<(String, crate::scan::Delete, u64)>,
+    /// …and the delete files it takes out (those of the files it takes out).
+    #[serde(default)]
+    pub(crate) undeleted: Vec<String>,
+    /// Its equality-delete files, each with the field ids it deletes by (a keyed table's key).
+    #[serde(default)]
+    pub(crate) equality: Vec<(DataFile, Vec<i64>)>,
+    /// A keyed table's change as rows for the log (`keyed`): Arrow IPC, base64; how many of them are
+    /// delete markers.
+    #[serde(default)]
+    pub(crate) rows: Option<String>,
+    #[serde(default)]
+    pub(crate) marked: u64,
+}
+
+impl Commit {
+    pub(crate) fn job(&self) -> String { format!("iceberg:{}:{}", self.table, self.snapshot) }
+}
+
+/// The leader's answer when the table changed since the writer read it: 409, so it retries.
+pub const CONFLICT: &str = "the table changed since the writer read it";
+
+/// What the Iceberg part does with other engines' commits (`iceberg.rs`): one, or none. Without it no engine commits, and a
+/// partitioned table's appends are copied (no writer lays its files out by the table's spec).
+pub struct Recording {
+    /// Can a writer follow a partitioned table's spec, so that each file it writes holds one partition value
+    /// (`iceberg::Layout::followable`)?
+    pub followable: fn(&TableMeta) -> bool,
+    /// Leader, under the lake's lock: record other engines' commits, all or none (`iceberg::record`).
+    pub record: for<'a> fn(&'a Lake, &'a crate::log::Sequencer, Vec<Commit>, &'a [String], &'a str, u64) -> futures::future::BoxFuture<'a, Result<serde_json::Value>>,
+}
+
+/// The registry's Iceberg part, for other engines' commits: one, or none.
+#[derive(Default)]
+pub struct Recordings(Option<&'static Recording>);
+
+impl crate::registry::Section for Recordings {
+    const NAME: &'static str = "iceberg commits";
+}
+
+impl Recordings {
+    pub fn set(&mut self, c: &'static Recording) { self.0 = Some(c) }
+    /// This build's Iceberg part, if it has one.
+    pub fn get() -> Option<&'static Recording> { crate::registry::get().find::<Recordings>().and_then(|c| c.0) }
+}
+
+/// Leader, under the lake's lock: other engines' commits recorded (`Recording::record`); refused by name in a build without
+/// the Iceberg part.
+pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commit>, nodes: &[String], me: &str, retain_ms: u64) -> Result<serde_json::Value> {
+    let c = Recordings::get().ok_or_else(|| crate::codes::coded("0A000", "this build has no Iceberg part: another engine's commit needs it"))?;
+    (c.record)(lake, seq, commits, nodes, me, retain_ms).await
 }
 
 #[cfg(test)]
@@ -63,16 +146,32 @@ mod as_written_tests {
         assert!(!fits_as_written(&meta));
     }
 
-    /// A table with a `varchar(n)` column takes another engine's files through its rules too: no footer says a value's
-    /// length, and the Postgres port sends `n` as the column's typmod. A plain text column or a uuid doesn't stop it.
+    /// A table with a column of a held type takes another engine's files through its rules too: no footer says a value's
+    /// length, a uuid's spelling or a jsonb value's key order (12-11 audit M5: a Spark append of an upper-case uuid was kept
+    /// as written, and `=` then told it from Pondra's own). A plain text column doesn't stop it.
     #[test]
     fn a_varchar_tables_appends_are_copied_through_its_rules() {
         let made = |held: &str| {
             let columns = vec![("id".into(), "Int64".into()), ("s".into(), "Utf8".into())];
             TableMeta::made(crate::store::Made { columns, sql_types: [("s".to_string(), held.to_string())].into(), ..Default::default() })
         };
-        assert!(!fits_as_written(&made("varchar(3)")));
-        assert!(fits_as_written(&made("uuid")));
+        for held in ["varchar(3)", "uuid", "json", "jsonb"] {
+            assert!(!fits_as_written(&made(held)), "{held}");
+        }
+        let plain = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into()), ("s".into(), "Utf8".into())], ..Default::default() });
+        assert!(fits_as_written(&plain));
+    }
+
+    /// A table with an enum column, named or inline, takes another engine's files through its rules: no footer says a value
+    /// is one of its labels.
+    #[test]
+    fn an_enum_tables_appends_are_copied_through_its_rules() {
+        let made = |of: Option<&str>| {
+            let columns = vec![("id".into(), "Int64".into()), ("m".into(), "Utf8".into())];
+            let labels = crate::table_record::Enum { of: of.map(String::from), labels: vec!["sad".into(), "ok".into()] };
+            TableMeta::made(crate::store::Made { columns, enums: [("m".to_string(), labels)].into(), ..Default::default() })
+        };
+        assert!(!fits_as_written(&made(Some("mood"))) && !fits_as_written(&made(None)));
     }
 }
 
@@ -182,6 +281,26 @@ pub(crate) fn same(file: &DataType, table: &DataType) -> bool {
     plain(file) == plain(table)
 }
 
+/// An own table's pointer moved (I9d, `CREATE TABLE … USING iceberg`'s): from the metadata file its writer wrote on top of, to
+/// the one it wrote, `job`'s, both lake-relative (`data/{folder}/metadata/…`). The leader moves it only while the table's entry
+/// names `from` (`write::record_pointer`, `file`), in one commit with the job's mark.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)] // (a leader refuses what it doesn't know rather than drop it: `txn::Commit::sent`, 12-14 audit H1)
+pub struct Pointer {
+    pub table: String,
+    pub job: String,
+    pub from: String,
+    pub to: String,
+    /// The columns the metadata at `to` adds to its schema, (name, type) as the record types them: appended to the entry's in
+    /// the same commit (I9 piece 10, `iceberg_own::add_columns`), so its reads see every field the metadata has.
+    #[serde(default)]
+    pub columns: Vec<(String, String)>,
+    /// The rows its snapshot added, which a COPY's load record keeps (`copy::entries`, 12-14 audit M3). None: not said (a REST
+    /// commit's, a transaction's, a node's from before), which a load record counts 0 of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u64>,
+}
+
 /// One table's part of a file commit (`file`): the files it puts in, the files it takes out, and
 /// the rows of its files it deletes by position (a file's path, the delete that names it, how
 /// many rows), once (`job`). `new`: the table, if the commit makes it (a bulk INSERT's).
@@ -201,6 +320,13 @@ pub struct FileCommit {
     /// Rows its files' checks derived (their counts and the rows they left out: `write::Files::findings`), committed with its
     /// job's mark, once (`log::Append::also`).
     pub also: Vec<(String, RecordBatch)>,
+    /// An own table's metadata pointer moved, (from, to) (I9d, `Pointer`): its entry's `ext.urls[0]`, checked to be `from` under
+    /// the lake's lock and set to `to` in this commit, which adds, removes and deletes no file.
+    pub pointer: Option<(String, String)>,
+    /// …and the columns its new metadata adds, (name, type), appended to the entry after the pointer's check (`Pointer::columns`).
+    pub columns: Vec<(String, String)>,
+    /// …and the rows its snapshot added (`Pointer::rows`), which its job's load record keeps in place of its files' (it has none).
+    pub rows: Option<u64>,
 }
 
 impl FileCommit {
@@ -221,7 +347,13 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
     crate::views::LOCKED.scope(true, file_locked(lake, seq, commits)).await
 }
 
-async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn file_locked<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, commits: &'a [FileCommit]) -> futures::future::BoxFuture<'a, Result<Option<u64>>> {
+    Box::pin(file_locked_body(lake, seq, commits))
+}
+
+/// `file_locked`'s body, as its box polls it.
+async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
     use crate::log::{Append, Filing, Outcome, Src};
     let mut added = vec![];
     for c in commits {
@@ -235,6 +367,23 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
                 Some(m) => m,
                 None => c.new.clone().with_context(|| format!("no table {}", c.table))?,
             };
+            if let Some(f) = meta.kept_by().filter(|_| !c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty()) {
+                return Err(TableMeta::kept_elsewhere(&c.table, f, "a file added, removed or deleted here isn't in its versions"));
+            }
+            if let Some((from, to)) = &c.pointer {
+                // (I9d: moved only from where its writer read it, else 40001; `write::record_pointer` says where it is first)
+                match meta.ext.as_mut().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first_mut()) {
+                    Some(at) if *at == *from => *at = to.clone(),
+                    _ => return Err(crate::codes::coded("40001", format!("could not serialize the write into {}: its metadata moved from {from} while it was written. Run it again", c.table))),
+                }
+            }
+            anyhow::ensure!(c.columns.is_empty() || c.pointer.is_some(), "{}: columns added with no metadata of theirs", c.table);
+            for (name, dtype) in &c.columns {
+                if meta.live().any(|(_, n, _)| n == name) {
+                    return Err(crate::codes::coded("42701", format!("column {name} of {} exists", c.table)));
+                }
+                meta.add_column(name, dtype, None, None);
+            }
             if !c.added.is_empty() {
                 crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
             }
@@ -280,7 +429,7 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
             marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
             let (record, lost) = match crate::copy::load_of(&c.job) {
-                Some(load) => crate::copy::entries(lake, &load, &c.job, c.added.iter().map(|f| f.rows).sum()).await?,
+                Some(load) => crate::copy::entries(lake, &load, &c.job, c.rows.unwrap_or_else(|| c.added.iter().map(|f| f.rows).sum())).await?,
                 None => (vec![], vec![]),
             };
             filings.push(Filing { table: c.table.clone(), meta, added: files, removed: gone, deleted: hit, also: record, gone: lost });
@@ -313,6 +462,9 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
 pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows: RecordBatch, job: &str) -> Result<bool> {
     use crate::log::{Append, Outcome, Src};
     if let Some(m) = lake.cat.meta(&table_key(table)).await? {
+        if let Some(f) = m.kept_by() {
+            return Err(TableMeta::kept_elsewhere(table, f, "another engine's change to it doesn't come in through Pondra's log"));
+        }
         // (a looked-up table's rows packed by another engine's change would come back stale, `log::commit`, and be dropped)
         if m.looked_up {
             return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));
@@ -397,7 +549,7 @@ async fn carry(lake: &Lake, table: &str, meta: &TableMeta, c: &FileCommit) -> Re
         }
     }
     let here = |p: &str| live.iter().any(|f| f.path == p);
-    let old = |p: &str| meta.replaced.iter().find(|f| f.path == p).cloned().with_context(|| format!("{}: {p} is no longer {table}'s (removed since the writer read it)", crate::iceberg::CONFLICT));
+    let old = |p: &str| meta.replaced.iter().find(|f| f.path == p).cloned().with_context(|| format!("{}: {p} is no longer {table}'s (removed since the writer read it)", CONFLICT));
     let (mut removed, mut deleted, mut ids) = (vec![], vec![], vec![]);
     for p in c.removed.iter().filter(|p| !here(p)) {
         let f = old(p)?;
@@ -429,7 +581,7 @@ async fn carry(lake: &Lake, table: &str, meta: &TableMeta, c: &FileCommit) -> Re
         let (path, rows, bytes) = crate::tier::write_positions(lake, meta.folder(table), at.iter().map(|i| (lake.full(&f.path), *i)).collect()).await?;
         deleted.push((f.path.clone(), Delete::Positions { path, file: lake.full(&f.path), rows, bytes }, at.len() as u64));
     }
-    ensure!(found == ids.len(), "{}: {} of the rows it changes were changed since the writer read it", crate::iceberg::CONFLICT, ids.len() - found);
+    ensure!(found == ids.len(), "{}: {} of the rows it changes were changed since the writer read it", CONFLICT, ids.len() - found);
     Ok((removed, deleted))
 }
 
@@ -450,7 +602,7 @@ async fn mark(lake: &Lake, table: &str, meta: &mut TableMeta, deleted: &[(String
     }
     crate::manifest::unseal(lake, table, meta, list, &sealed).await?;
     let missing: Vec<&&str> = named.iter().filter(|p| !meta.files.iter().any(|f| f.path == **p)).collect();
-    ensure!(missing.is_empty(), "{}: {} is no longer {table}'s (merged or removed since the writer read it)", crate::iceberg::CONFLICT, missing[0]);
+    ensure!(missing.is_empty(), "{}: {} is no longer {table}'s (merged or removed since the writer read it)", CONFLICT, missing[0]);
     let mut out = vec![];
     for f in meta.files.iter_mut().filter(|f| named.contains(f.path.as_str())) {
         let before = f.clone();
@@ -496,7 +648,7 @@ async fn take_out(lake: &Lake, table: &str, meta: &mut TableMeta, removed: &[Str
     }
     crate::manifest::unseal(lake, table, meta, list, &sealed).await?;
     let gone: Vec<&String> = removed.iter().filter(|p| !meta.files.iter().any(|f| f.path == **p)).collect();
-    ensure!(gone.is_empty(), "{}: {} is no longer {table}'s (merged or removed since the writer read it)", crate::iceberg::CONFLICT, gone[0]);
+    ensure!(gone.is_empty(), "{}: {} is no longer {table}'s (merged or removed since the writer read it)", CONFLICT, gone[0]);
     let out: Vec<DataFile> = meta.files.iter().filter(|f| removed.contains(&f.path)).cloned().collect();
     meta.files.retain(|f| !removed.contains(&f.path));
     meta.discard(&out);

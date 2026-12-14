@@ -19,10 +19,117 @@ use crate::clock::Instant;
 use std::time::Duration;
 
 /// A link to another node: round trip (s), bytes per second.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Link {
     pub rtt: f64,
     pub rate: f64,
+}
+
+/// Whether a query's choice is made to run it (`Run`: links probed, times and counts kept, decisions printed) or only said
+/// (`Explain`: no link probed, nothing counted, nothing printed).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Look { Run, Explain }
+
+/// Why a query runs where it does: one reason's words (`Display`), kept in this one place.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Why {
+    // The app's checks (`App::here_only_why`)
+    SpreadOff,
+    Params,
+    Sent,
+    ListNow,
+    TempTable,
+    TempCall(String),
+    Secrets,
+    Past,
+    Changes,
+    Parts,
+    Txn,
+    Settings,
+    Variables,
+    Pinned,
+    Grants,
+    CurrentPath,
+    // The spread's checks (`spmd::ready`, `spmd::sliced`)
+    OneNode,
+    FasterHere,
+    NotOneQuery,
+    LocalFiles,
+    NoAppendTable,
+    TooSmall { table: String, files: usize, bytes: u64 },
+    OtherRelease,
+    NoOtherOffers,
+    LinkUnmeasured,
+    NotMeasuredYet,
+    NotLearned,
+    WouldntPay,
+    NoSplit,
+    RowsDontSplit,
+    Failed(String),
+    // Spreading, as the statement asked or as its times say
+    Forced,
+    Pays,
+    FasterSpread,
+    Shuffle,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::SpreadOff => write!(f, "?spread=0"),
+            Why::Params => write!(f, "typed parameters: the members are sent its text, which doesn't carry them"),
+            Why::Sent => write!(f, "rows sent with the request, which only this node has"),
+            Why::ListNow => write!(f, "it reads a list read now (pondra.metrics), gathered here from every member"),
+            Why::TempTable => write!(f, "it reads a temporary table or view of this session"),
+            Why::TempCall(name) => write!(f, "it calls {name}, a temporary function of this session"),
+            Why::Secrets => write!(f, "the session holds temporary secrets, which only this node has"),
+            Why::Past => write!(f, "it reads a table as it was"),
+            Why::Changes => write!(f, "it reads a table's changes"),
+            Why::Parts => write!(f, "it reads a materialized view's parts"),
+            Why::Txn => write!(f, "the session's transaction is open"),
+            Why::Settings => write!(f, "the session has settings of its own (SET)"),
+            Why::Variables => write!(f, "it reads pondra.variables, the session's own"),
+            Why::Pinned => write!(f, "it reads a Python table function, or calls an extension's function that reads files"),
+            Why::Grants => write!(f, "its asker may read some tables only, checked where it is planned"),
+            Why::CurrentPath => write!(f, "a view it reads names current_*() under the session's own path"),
+            Why::OneNode => write!(f, "one node"),
+            Why::FasterHere => write!(f, "it ran both ways, and runs faster here"),
+            Why::NotOneQuery => write!(f, "not a single query"),
+            Why::LocalFiles => write!(f, "it reads files on this machine"),
+            Why::NoAppendTable => write!(f, "no append table to slice"),
+            Why::TooSmall { table, files, bytes } => write!(f, "{table} is too small ({files} files, {bytes} bytes)"),
+            Why::OtherRelease => write!(f, "every other member runs another release"),
+            Why::NoOtherOffers => write!(f, "no other live member offers what it needs"),
+            Why::LinkUnmeasured => write!(f, "a node's link can't be measured"),
+            Why::NotMeasuredYet => write!(f, "not measured yet: a link to a member is measured (8 MB) when a query may spread, and kept 10 minutes"),
+            Why::NotLearned => write!(f, "not learned yet: it hasn't run here, and this node has no read rate yet"),
+            Why::WouldntPay => write!(f, "it wouldn't pay"),
+            Why::NoSplit => write!(f, "no split of its plan is correct, or pays"),
+            Why::RowsDontSplit => write!(f, "its rows don't split over the nodes as they are"),
+            Why::Failed(e) => write!(f, "its spread failed: {e}"),
+            Why::Forced => write!(f, "?spread=1"),
+            Why::Pays => write!(f, "it pays"),
+            Why::FasterSpread => write!(f, "it ran both ways, and runs faster spread"),
+            Why::Shuffle => write!(f, "a shuffle: its run plans each way (Ranged, Broadcast, Partitioned, Sliced) and weighs that"),
+        }
+    }
+}
+
+/// What `weigh` found for a query: the numbers `pays` decides by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Weighed {
+    pub moved: u64,
+    pub steps: usize,
+    pub read: u64,
+    pub nodes: usize,
+    pub link: Link,
+    pub given: bool,                     // the link given by PONDRA_LINK
+    pub here: Option<f64>,               // seconds here; None: not learned
+    pub learned: bool,                   // from its own runs here; else guessed from the read rate
+    pub both: Option<(f64, f64, usize)>, // ran both ways: here, spread, spread runs
+    pub cost: f64,
+    pub saved: f64,
+    pub pays: bool,
 }
 
 const PROBE: usize = 8 << 20; // bytes a link is measured with
@@ -72,19 +179,44 @@ pub fn probe(bytes: usize) -> Vec<u8> {
 /// shuffle waits for it. Measured every 10 minutes, or given (`PONDRA_LINK=ms,MB/s`); None when a
 /// node can't be measured.
 pub async fn slowest(lake: &crate::store::Lake, nodes: &[String], me: &str) -> Option<Link> {
-    if let Some((ms, mb)) = crate::env::get("PONDRA_LINK").and_then(|v| Some((v.split_once(',')?.0.parse::<f64>().ok()?, v.split_once(',')?.1.parse::<f64>().ok()?))) {
-        return Some(Link { rtt: ms / 1e3, rate: mb * 1e6 }); // (`ms,MB/s`: a network known, or one to pretend)
+    if let Some(l) = given_link() {
+        return Some(l); // (a network known, or one to pretend)
     }
     let links = futures::future::join_all(nodes.iter().filter(|n| *n != me).map(|n| link(lake, n))).await;
+    fold(links.into_iter())
+}
+
+/// `slowest` as it is known now, for a query only said (`Look::Explain`): `PONDRA_LINK`, else the links measured in the
+/// last ten minutes. None if one is not known. It never calls a member.
+pub fn known_slowest(lake: &crate::store::Lake, nodes: &[String], me: &str) -> Option<Link> {
+    if let Some(l) = given_link() {
+        return Some(l);
+    }
+    let seen = lake.state::<Seen>().ok()?;
+    fold(nodes.iter().filter(|n| *n != me).map(|n| cached(&seen, n)))
+}
+
+/// `PONDRA_LINK` (`ms,MB/s`) as a link, if it is set and reads.
+fn given_link() -> Option<Link> {
+    let (ms, mb) = crate::env::get("PONDRA_LINK").and_then(|v| Some((v.split_once(',')?.0.parse::<f64>().ok()?, v.split_once(',')?.1.parse::<f64>().ok()?)))?;
+    Some(Link { rtt: ms / 1e3, rate: mb * 1e6 })
+}
+
+/// The slowest of some links: the longest round trip, the lowest rate. None if any is missing.
+fn fold(links: impl Iterator<Item = Option<Link>>) -> Option<Link> {
     links.into_iter().try_fold(Link { rtt: 0.0, rate: f64::MAX }, |a, l| Some(Link { rtt: a.rtt.max(l?.rtt), rate: a.rate.min(l?.rate) }))
+}
+
+/// The link to `node` measured in the last ten minutes, if any.
+fn cached(seen: &Seen, node: &str) -> Option<Link> {
+    let links = seen.links.lock().unwrap();
+    links.get(node).filter(|(_, at)| at.elapsed() < Duration::from_secs(600)).map(|(l, _)| *l)
 }
 
 async fn link(lake: &crate::store::Lake, node: &str) -> Option<Link> {
     let Ok(seen) = lake.state::<Seen>() else { return None };
-    if let Some((l, at)) = seen.links.lock().unwrap().get(node) {
-        if at.elapsed() < Duration::from_secs(600) {
-            return Some(*l);
-        }
+    if let Some(l) = cached(&seen, node) {
+        return Some(l);
     }
     let get = |bytes: usize| async move {
         let t = Instant::now();
@@ -187,24 +319,109 @@ pub fn settled(lake: &crate::store::Lake, sql: &str) -> Option<bool> {
 /// over `link`, to share out a query over tables of `bytes` among `n` nodes? No if nothing has run
 /// here yet.
 pub fn pays(lake: &crate::store::Lake, sql: &str, link: Link, moved: u64, steps: usize, bytes: u64, n: usize) -> bool {
-    let Ok(seen) = lake.state::<Seen>() else { return false };
-    let known = best(&seen.took, sql);
-    let learned = !crate::env::is_set("PONDRA_LINK"); // (a network pretended: the model alone)
-    if let (Some(here), (Some(spread), runs), true) = (known, spread_runs(&seen, sql), learned) {
-        if spread < here || runs >= 2 {
-            if crate::env::is_set("PONDRA_DEBUG_SPREAD") {
-                eprintln!("spread: ran both ways, here {here:.3}s, spread {spread:.3}s ({runs} runs)");
+    let w = weigh(lake, sql, link, moved, steps, bytes, n);
+    if crate::env::is_set("PONDRA_DEBUG_SPREAD") {
+        match (&w.both, w.here) {
+            (Some((here, spread, runs)), _) => eprintln!("spread: ran both ways, here {here:.3}s, spread {spread:.3}s ({runs} runs)"),
+            (None, Some(here)) => {
+                let (saved, cost) = (w.saved, w.cost);
+                eprintln!("spread: here ~{here:.3}s, spread saves ~{saved:.3}s, costs ~{cost:.3}s ({:.1} MB in {steps} steps; {link:?})", moved as f64 / 1e6);
             }
-            return spread < here; // (it ran both ways: no need to guess)
+            (None, None) => {}
         }
     }
-    let Some(here) = known.or_else(|| seen.here.lock().unwrap().map(|rate| bytes as f64 / rate)) else { return false };
+    w.pays
+}
+
+/// What `pays` weighs for query `sql`: moving `moved` bytes in `steps` steps over `link`, to share out a query over tables
+/// of `bytes` among `n` nodes. Prints nothing; `Weighed::pays` is `pays`' answer.
+pub fn weigh(lake: &crate::store::Lake, sql: &str, link: Link, moved: u64, steps: usize, bytes: u64, n: usize) -> Weighed {
+    let mut w = Weighed { moved, steps, read: bytes, nodes: n, link, given: crate::env::is_set("PONDRA_LINK"), here: None, learned: false, both: None, cost: 0.0, saved: 0.0, pays: false };
+    let Ok(seen) = lake.state::<Seen>() else { return w };
+    let known = best(&seen.took, sql);
+    w.learned = known.is_some();
+    let model_too = !w.given; // (a network pretended: the model alone)
+    if let (Some(here), (Some(spread), runs), true) = (known, spread_runs(&seen, sql), model_too) {
+        if spread < here || runs >= 2 {
+            w.here = Some(here);
+            w.both = Some((here, spread, runs));
+            w.pays = spread < here; // (it ran both ways: no need to guess)
+            return w;
+        }
+    }
+    let Some(here) = known.or_else(|| seen.here.lock().unwrap().map(|rate| bytes as f64 / rate)) else { return w };
     let saved = here * (1.0 - 1.0 / n as f64);
     let cost = link.rtt * (2.0 + ROUND_TRIPS * steps as f64) + moved as f64 / WIRE / link.rate;
-    if crate::env::is_set("PONDRA_DEBUG_SPREAD") {
-        eprintln!("spread: here ~{here:.3}s, spread saves ~{saved:.3}s, costs ~{cost:.3}s ({:.1} MB in {steps} steps; {link:?})", moved as f64 / 1e6);
+    w.here = Some(here);
+    w.saved = saved;
+    w.cost = cost;
+    w.pays = cost < saved;
+    w
+}
+
+/// Where a query runs, and why (`Choice`'s `place`): here, or spread over `n` nodes (`Maybe`: if its run finds it pays).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place { Here, Spread(usize), Maybe(usize) }
+
+/// One stage of a spread query: what runs where, what it does, and where its rows go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stage { pub runs: String, pub does: String, pub to: String }
+
+/// A query's place, with the reason and the numbers behind it, and its stages when it spreads (`App::choice`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice { pub place: Place, pub why: Why, pub weighed: Option<Weighed>, pub stages: Vec<Stage> }
+
+impl Choice {
+    /// A query that stays here, for `why`.
+    pub fn here(why: Why) -> Choice { Choice { place: Place::Here, why, weighed: None, stages: vec![] } }
+
+    /// The rows a plain EXPLAIN adds after DataFusion's: `where`, then `guard` (when it weighed), then `stage n` (not when here).
+    pub fn rows(&self) -> Vec<(String, String)> {
+        let place = match &self.place {
+            Place::Here => format!("here: {}", self.why),
+            Place::Spread(n) => format!("spread over {n} nodes: {}", self.why),
+            Place::Maybe(n) => format!("spread over {n} nodes if its run finds it pays: {}", self.why),
+        };
+        let mut rows = vec![("where".to_string(), place)];
+        if let Some(w) = &self.weighed {
+            rows.push(("guard".to_string(), guard_words(w)));
+        }
+        if self.place != Place::Here {
+            for (i, s) in self.stages.iter().enumerate() {
+                rows.push((format!("stage {}", i + 1), format!("runs: {}\ndoes: {}\nrows to: {}", s.runs, s.does, s.to)));
+            }
+        }
+        rows
     }
-    cost < saved
+}
+
+/// The `guard` row's words: the link, then what the numbers say (`Weighed`).
+fn guard_words(w: &Weighed) -> String {
+    let mut out = format!(
+        "moves {:.1} MB in {} steps over its slowest link ({:.1} ms, {:.0} MB/s, {})",
+        w.moved as f64 / 1e6,
+        w.steps,
+        w.link.rtt * 1e3,
+        w.link.rate / 1e6,
+        if w.given { "given by PONDRA_LINK" } else { "measured" }
+    );
+    if w.both.is_none() && w.here.is_some() {
+        out.push_str(&format!(": ~{:.3} s", w.cost));
+    }
+    out.push('\n');
+    match (w.both, w.here) {
+        (Some((here, spread, runs)), _) => out.push_str(&format!("ran both ways: here {here:.3} s, spread {spread:.3} s ({runs} spread runs): that decides, not the model")),
+        (None, Some(here)) => {
+            let known = match w.learned {
+                true => "learned: its own runs here".to_string(),
+                false => format!("guessed: {:.1} MB at this node's read rate", w.read as f64 / 1e6),
+            };
+            let verdict = if w.pays { "so it pays" } else { "so it wouldn't pay" };
+            out.push_str(&format!("here ~{here:.3} s ({known}), a node's share ~{:.3} s: spreading saves ~{:.3} s, {verdict}", here / w.nodes as f64, w.saved));
+        }
+        (None, None) => out.push_str("here: not learned yet"),
+    }
+    out
 }
 
 /// What `plan` puts out, in bytes, as DataFusion estimates it (rows × a row's width where it knows
@@ -247,5 +464,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         Ok(())
+    }
+
+    /// Each reason says its words, and the ones the spread's code says are the code's own.
+    #[test]
+    fn each_reason_says_its_words() {
+        assert_eq!(Why::Forced.to_string(), "?spread=1");
+        assert_eq!(Why::WouldntPay.to_string(), "it wouldn't pay");
+        assert_eq!(Why::NoSplit.to_string(), "no split of its plan is correct, or pays");
+        assert_eq!(Why::FasterHere.to_string(), "it ran both ways, and runs faster here");
+        assert_eq!(Why::OtherRelease.to_string(), "every other member runs another release");
+        assert_eq!(Why::NoOtherOffers.to_string(), "no other live member offers what it needs");
+        assert_eq!(Why::TooSmall { table: "orders".into(), files: 4, bytes: 5 << 20 }.to_string(), "orders is too small (4 files, 5242880 bytes)");
+        assert_eq!(Why::Failed("x".into()).to_string(), "its spread failed: x");
+        assert_eq!(Why::TempCall("f".into()).to_string(), "it calls f, a temporary function of this session");
+    }
+
+    /// A query that has not run here has no time, and no read rate: it is not learned, and it stays here.
+    #[tokio::test]
+    async fn a_query_not_run_here_is_not_learned_yet() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-e1-guard-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let link = Link { rtt: 0.001, rate: 1e9 };
+        let w = weigh(&lake, "select 2", link, 0, 0, 0, 3);
+        assert_eq!(w.here, None);
+        assert!(!w.pays);
+        assert!(!pays(&lake, "select 2", link, 0, 0, 0, 3));
+        let rows = Choice::here(Why::NotLearned).rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "where");
+        assert!(rows[0].1.starts_with("here: not learned yet"), "{}", rows[0].1);
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A time run here is learned; the read rate of one run guesses a query not run yet.
+    #[tokio::test]
+    async fn a_time_run_here_is_learned_and_a_read_rate_is_a_guess() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-e1-guard-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let link = Link { rtt: 0.001, rate: 1e9 };
+        ran_here(&lake, "select 1", 0, Duration::from_millis(50));
+        let w = weigh(&lake, "select 1", link, 0, 0, 0, 3);
+        assert!(w.learned);
+        assert_eq!(w.here, Some(0.05));
+        ran_here(&lake, "select 5 from big", 64 << 20, Duration::from_secs(1));
+        let w = weigh(&lake, "select 6 from other", link, 0, 0, 128 << 20, 3);
+        assert!(!w.learned);
+        assert!((w.here.unwrap() - 2.0).abs() < 1e-6, "{:?}", w.here);
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A query that ran both ways is decided by its times, not by the model.
+    #[tokio::test]
+    async fn a_query_run_both_ways_is_decided_by_its_times() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-e1-guard-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let link = Link { rtt: 0.001, rate: 1e9 };
+        ran_here(&lake, "select 4", 0, Duration::from_millis(50));
+        ran_spread(&lake, "select 4", Duration::from_millis(100));
+        ran_spread(&lake, "select 4", Duration::from_millis(100));
+        let w = weigh(&lake, "select 4", link, 0, 0, 0, 3);
+        assert!(w.both.is_some());
+        assert!(!w.pays);
+        assert_eq!(w.cost, 0.0);
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// EXPLAIN reads only the links measured in the last ten minutes: it never probes one.
+    #[tokio::test(start_paused = true)]
+    async fn explain_reads_only_links_measured_in_the_last_ten_minutes() {
+        let seen = Seen::default();
+        assert!(cached(&seen, "b").is_none());
+        seen.links.lock().unwrap().insert("b".to_string(), (Link { rtt: 0.01, rate: 1e8 }, Instant::now()));
+        assert!(cached(&seen, "b").is_some());
+        tokio::time::advance(Duration::from_secs(601)).await;
+        assert!(cached(&seen, "b").is_none());
+    }
+
+    /// A spread choice's rows: `where`, `guard`, then a stage per stage; a choice that stays here has `where` alone.
+    #[test]
+    fn a_choice_says_where_its_numbers_and_its_stages() {
+        let stage = Stage { runs: "each of 3 members".into(), does: "AggregateExec".into(), to: "the coordinator (here)".into() };
+        let weighed = Weighed { moved: 0, steps: 0, read: 0, nodes: 3, link: Link { rtt: 0.0008, rate: 4.12e8 }, given: false, here: Some(0.91), learned: true, both: None, cost: 0.002, saved: 0.607, pays: true };
+        let c = Choice { place: Place::Spread(3), why: Why::Pays, weighed: Some(weighed), stages: vec![stage.clone(), stage.clone()] };
+        let types: Vec<String> = c.rows().into_iter().map(|r| r.0).collect();
+        assert_eq!(types, ["where", "guard", "stage 1", "stage 2"]);
+        let here = Choice { place: Place::Here, why: Why::OneNode, weighed: None, stages: vec![stage] };
+        assert_eq!(here.rows().len(), 1);
     }
 }

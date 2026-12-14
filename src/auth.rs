@@ -285,7 +285,7 @@ static MACHINE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(s
 static MACHINE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| None);
 
 /// The lake's own records: what was done and by whom, which no writer but the nodes may add to.
-const RECORDS: [&str; 3] = ["pondra$audit", "pondra$history", "pondra$runs"];
+const RECORDS: [&str; 4] = ["pondra$audit", "pondra$history", "pondra$runs", crate::records::MONITORS];
 
 /// What the nodes' own write routes (`/cluster/commit`, `/cluster/files`) take from a caller that
 /// isn't an admin (a `pondra sql` writer on another machine, with a write token): rows into tables
@@ -448,6 +448,9 @@ impl Auth {
             "stats" | "healthz" | "ready" => Role::None, // (health checks: load balancers and the tests poll them)
             "login" | "whoami" | "sso" | ".well-known" => Role::None, // (signing in, and where to: ADR-074; and who one is)
             "secrets" => Role::None, // (a procedure's lent token only: `server::secret`)
+            // (a table's scan planned, a page of its plan, a request to its files signed: reads, each asking the table's own
+            // rights, so a reader's engine reads through them; a POST to a table itself, named `plan` or not, is its commit)
+            "v1" if method == "POST" && matches!(path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..], ["v1", "namespaces", _, "tables", _, "plan" | "tasks" | "sign"]) => Role::Read,
             "v1" if method == "POST" || method == "DELETE" => Role::Write, // (another engine's append: ADR-028; its tables made, dropped and renamed: ADR-029, as the SQL's rights say)
             "sql" | "lookup" | "watch" | "live" | "sessions" | "mcp" | "v1" | "metrics" | "routines" | "objects" | "kinds" | "plan" | "apply" | "test" | "status" | "capture" | "export" => Role::Read, // (MCP writes are checked by `allows`; v1: the Iceberg REST catalog; an apply, not its plan, needs an admin: `apply::ask`)
             "append" | "insert" => Role::Write,
@@ -764,9 +767,51 @@ impl Credential {
     }
 }
 
+/// OAUTHBEARER's first message (RFC 7628, from Kafka's clients and psql 18): `n,,` then
+/// `\x01auth=Bearer <token>\x01\x01`, its token. None: not that message, or one with no `auth` (psql 18 asks with
+/// `auth=` empty first, to be told where the provider is).
+#[cfg(feature = "doors")]
+pub fn bearer(message: &[u8]) -> Option<String> {
+    let value = sasl_pair(message, "auth")?;
+    Credential::of_header(Some(value)).token().map(String::from) // (as an Authorization header is read)
+}
+
+/// The value of `key=` in an RFC 7628 first message (`n,`/`y,` first, then `\x01`-separated `key=value` pairs, UTF-8):
+/// `bearer` reads `auth` this way, and a database server reads OAUTHBEARER's `database` extension (Kafka's
+/// `extension_database`, librdkafka's `sasl.oauthbearer.extensions`). The key must match exactly. An empty value is Some("").
+#[cfg(feature = "doors")]
+pub fn sasl_pair<'a>(message: &'a [u8], key: &str) -> Option<&'a str> {
+    if !(message.starts_with(b"n,") || message.starts_with(b"y,")) {
+        return None;
+    }
+    let text = std::str::from_utf8(message).ok()?;
+    text.split('\x01').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(feature = "doors")]
+    fn bearers() {
+        // (RFC 7628's first message: Kafka's clients and psql 18; psql's first asks with `auth=` empty)
+        assert_eq!(bearer(b"n,,\x01auth=Bearer eyJ.a.b\x01\x01").as_deref(), Some("eyJ.a.b"));
+        assert_eq!(bearer(b"n,a=ana,\x01host=h\x01auth=bearer t\x01\x01").as_deref(), Some("t"));
+        assert_eq!(bearer(b"n,,\x01auth=\x01\x01"), None);
+        assert_eq!(bearer(b"\0ana\0secret"), None); // (PLAIN's)
+        assert_eq!(bearer(b"n,,\x01auth=Basic YQ==\x01\x01"), None);
+    }
+
+    #[test]
+    #[cfg(feature = "doors")]
+    fn sasl_pairs() {
+        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01database=Sales\x01\x01", "database"), Some("Sales"));
+        assert_eq!(sasl_pair(b"n,,\x01databases=x\x01\x01", "database"), None); // (the key matches exactly)
+        assert_eq!(sasl_pair(b"n,,\x01database=\x01\x01", "database"), Some(""));
+        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01\x01", "database"), None);
+        assert_eq!(sasl_pair(b"\0ana\0database=x", "database"), None); // (PLAIN's: not an RFC 7628 message)
+    }
+
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
     use crate::clock::Instant;

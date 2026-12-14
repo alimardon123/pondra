@@ -5,8 +5,9 @@
 //! extension that takes its words in 1.1 replaces its refusal. A pipeline's STEP, PARALLEL and WAIT FOR are refused
 //! where a statement starts: here, and in a script before any of it runs (`script.rs`, with its line). A statement that
 //! starts with no entry's first word is not read further, and a query pays nothing.
-//! The names kept free for later (`CREATE TABLE … USING x`, `HALFVEC(n)` and the other AI types) are refused here too, by name, and only a
-//! statement that spells one of them is tokenised. The list also holds what Postgres has and Pondra doesn't yet: advisory
+//! The names kept free for later (`HALFVEC(n)` and the other AI types) are refused here too, by name, and only a
+//! statement that spells one of them is tokenised. `CREATE TABLE … USING x` is refused by name too, except for `USING iceberg`
+//! and `USING pondra` (taken: layout.rs), and `USING delta` is refused naming 1.1. The list also holds what Postgres has and Pondra doesn't yet: advisory
 //! locks, and LISTEN, UNLISTEN and NOTIFY. Migration tools send those first, so the answer says what to write instead. A
 //! function is looked for anywhere in a statement, but only one that spells `advisory`, `pg_notify` or a name of `FUNCTIONS`
 //! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`): refused where one is called or made, and as the name
@@ -17,8 +18,15 @@ use crate::registry::BuiltIn;
 use crate::text::contains_ci;
 use datafusion::sql::sqlparser::tokenizer::Token;
 
-/// What a table's `USING x` says, where a table is made; `{}` is the format named.
-const USING: &str = "CREATE TABLE … USING {}: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)";
+/// What a table's `USING x` says, where a table is made or given in a format not taken here (`using_refused`), `said` the
+/// statement's words before it: when tables kept in it come, as planned (11-09): Delta in 1.1, any other format with extensions (1.2).
+fn using_said(said: &str, format: &str) -> String {
+    let when = match format.to_lowercase().as_str() {
+        "delta" => "tables kept as Delta come in 1.1",
+        _ => "tables kept in another format come with extensions (1.2)",
+    };
+    format!("{said} {format}: {when}; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)")
+}
 /// The types kept free for after 1.0 (ADR-051), each a word written before `(`, and what it says: a vector is VECTOR(n)
 /// (`friendly::vector`: FLOAT[n]) and a tensor FLOAT[] until then. 1.1 gives them their meaning without changing what
 /// anything meant (designs/ai-data-plan.md).
@@ -111,6 +119,16 @@ static REFUSED: &[Refused] = &[
     kept(&["NOTIFY"], LISTEN),
 ];
 
+/// `ALTER TABLE … SET USING` (`set_using_said`: the moving forms) and `SET ACCESS METHOD` (`set_access_said`: a format no table
+/// is kept in). The reader is layout's (`layout::set_using`); the plain forms run. A lake build only: the formats it checks are the lake's.
+#[cfg(feature = "lake")]
+static SET_USING: &[Refused] = &[
+    Refused { words: &["ALTER", "TABLE", "*", "SET", "USING"], says: Says::Read(set_using_said, "ALTER TABLE t SET USING iceberg LOCATION DEFAULT"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["ALTER", "TABLE", "IF", "EXISTS", "*", "SET", "USING"], says: Says::Read(set_using_said, "ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2'"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["ALTER", "TABLE", "*", "SET", "ACCESS", "METHOD"], says: Says::Read(set_access_said, "ALTER TABLE t SET ACCESS METHOD lance"), code: "0A000", extension: EXTENSION },
+    Refused { words: &["ALTER", "TABLE", "IF", "EXISTS", "*", "SET", "ACCESS", "METHOD"], says: Says::Read(set_access_said, "ALTER TABLE IF EXISTS t SET ACCESS METHOD lance"), code: "0A000", extension: EXTENSION },
+];
+
 /// The extension this module's refused entries are of.
 const EXTENSION: &str = "kept";
 
@@ -125,6 +143,10 @@ pub static KEPT: BuiltIn = BuiltIn {
     requires: &[],
     register: |r| {
         for e in REFUSED {
+            r.section_mut::<Refusals>().add(e);
+        }
+        #[cfg(feature = "lake")]
+        for e in SET_USING {
             r.section_mut::<Refusals>().add(e);
         }
         for n in TYPES.iter().chain(FUNCTIONS) {
@@ -160,8 +182,8 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
         return None;
     }
     let tokens = crate::text::tokens(sql)?.solid_tokens();
-    if let Some(format) = table_using(&tokens) {
-        return Some(USING.replace("{}", &format));
+    if let Some(why) = table_using(&tokens).and_then(|f| using_refused("CREATE TABLE … USING", &f)) {
+        return Some(why);
     }
     let typed = |i: usize| matches!(tokens.get(i + 1), Some(Token::LParen)) && !names_a_relation(&tokens, i);
     (0..tokens.len()).filter(|&i| typed(i)).find_map(|i| TYPES.iter().find(|t| is_word(&tokens[i], t.name))).map(|t| t.said())
@@ -249,6 +271,40 @@ fn table_using(tokens: &[Token]) -> Option<String> {
         }
     }
     None
+}
+
+/// What a table's `USING x` is refused with, `said` the statement's words before it (`CREATE TABLE … USING` here, `ALTER TABLE … SET
+/// USING` in `write::set_using`); None for a format a table is kept in here (`layout.rs` takes it).
+pub(crate) fn using_refused(said: &str, format: &str) -> Option<String> {
+    match format.to_ascii_lowercase().as_str() {
+        "pondra" | "iceberg" => None,
+        _ => Some(using_said(said, format)),
+    }
+}
+
+/// What moving a table's files says (`LOCATION DEFAULT` or `LOCATION '@place'`): it comes in 1.1, as `MOVE FILES`. Also the
+/// backstop's answer in `layout::clauses`.
+pub(crate) const MOVING: &str = "ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are";
+
+/// What `ALTER TABLE … SET USING` says (`SET_USING`): moving the files is 1.1's, and the plain form is not refused here (None: main
+/// runs it, or refuses its format in its own words). A statement `layout::set_using` can't read is None too, so the reader raises
+/// its syntax error (42601) rather than this list's 0A000.
+#[cfg(feature = "lake")]
+fn set_using_said(sql: &str) -> Option<String> {
+    match crate::layout::set_using(sql) {
+        Ok(Some(crate::layout::SetUsing { location: crate::layout::Location::Here, .. })) | Ok(None) | Err(_) => None,
+        Ok(Some(_)) => Some(MOVING.to_string()),
+    }
+}
+
+/// What `ALTER TABLE … SET ACCESS METHOD` says (`SET_USING`): the access method's format a table can't be kept in is refused as
+/// `USING` refuses it, with the statement's words. `heap` is Pondra's, and a statement the reader can't read is None (42601).
+#[cfg(feature = "lake")]
+fn set_access_said(sql: &str) -> Option<String> {
+    match crate::layout::set_using(sql) {
+        Ok(Some(crate::layout::SetUsing { format, .. })) => using_refused("ALTER TABLE … SET ACCESS METHOD", &format),
+        Ok(None) | Err(_) => None,
+    }
 }
 
 /// Is `t` the unquoted word `name`, in any case.
@@ -450,11 +506,17 @@ mod tests {
     /// refused by name, with the words that say when they come. `VECTOR(n)` is a type now (FLOAT[n]), not refused here.
     #[test]
     fn names_the_types_kept_free() {
-        let using = "CREATE TABLE … USING delta: tables kept in another format come with extensions (1.2)";
-        assert!(refusal("CREATE TABLE t (id INT, name VARCHAR) USING delta").unwrap().starts_with(using));
+        // (when each format comes: Delta in 1.1, any other with extensions in 1.2; Iceberg and Pondra are taken, layout.rs)
+        assert!(refusal("CREATE TABLE t (id INT, name VARCHAR) USING delta").unwrap().starts_with("CREATE TABLE … USING delta: tables kept as Delta come in 1.1;"));
+        assert!(refusal("CREATE TABLE t (id INT) USING lance").unwrap().starts_with("CREATE TABLE … USING lance: tables kept in another format come with extensions (1.2);"));
+        assert!(refusal("CREATE TABLE t (id INT) USING ICEBERG").is_none());
         assert!(refusal("create or replace table if not exists t (a int) using Lance").unwrap().starts_with("CREATE TABLE … USING Lance: tables kept"));
         assert!(refusal("CREATE TABLE t USING parquet AS SELECT 1 AS a").unwrap().starts_with("CREATE TABLE … USING parquet: tables kept"));
-        assert!(refusal("CREATE TABLE t (a INT) USING delta").unwrap().ends_with("published as Delta or Iceberg with WITH (publish = …)"));
+        assert!(refusal("CREATE TABLE t (a INT) USING lance").unwrap().ends_with("published as Delta or Iceberg with WITH (publish = …)"));
+        assert!(refusal("CREATE TABLE t (a INT) USING delta").unwrap().starts_with("CREATE TABLE … USING delta: tables kept as Delta come in 1.1"));
+        for sql in ["CREATE TABLE t (a INT) USING iceberg", "create table t (a int) using Pondra", "CREATE TABLE t USING iceberg AS SELECT 1 AS a"] {
+            assert!(refusal(sql).is_none(), "{sql}: a format a table is made in here");
+        }
         for sql in ["CREATE TABLE t (id INT, v VECTOR(3))", "ALTER TABLE t ADD COLUMN v VECTOR(3)", "SELECT CAST(x AS VECTOR(3)) FROM t"] {
             assert!(refusal(sql).is_none(), "{sql}: VECTOR(n) is a type (FLOAT[n])");
         }
@@ -563,5 +625,22 @@ mod tests {
         assert!(spark_function("spark_lcase", false).is_some(), "a rule's name a Spark SQL view keeps");
         assert_eq!(spark_function("pmod", true), None);
         assert_eq!(spark_function("length", false), None);
+    }
+
+    /// The moving forms are refused by name, with what comes in 1.1; the plain form is not refused here (L1's I12 runs it, and
+    /// until it lands main answers as it does), nor is `SET ACCESS METHOD heap`.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn refuses_the_moving_forms_by_name() {
+        for sql in ["ALTER TABLE t SET USING iceberg LOCATION DEFAULT", "ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2/sales'", "alter table t set using pondra location '@lake2'"] {
+            assert_eq!(refusal(sql).as_deref(), Some(MOVING), "{sql}");
+        }
+        for sql in ["ALTER TABLE t SET USING iceberg", "ALTER TABLE IF EXISTS t SET USING pondra", "ALTER TABLE t SET ACCESS METHOD heap"] {
+            assert!(refusal(sql).is_none(), "{sql}: the plain form is not this entry's");
+        }
+        // (a form the reader can't read is None here: layout's reader raises it, 42601, in its words)
+        assert_eq!(refusal("ALTER TABLE t SET USING iceberg LOCATION 'plain/path'"), None);
+        assert_eq!(refusal("ALTER TABLE t SET USING iceberg LOCATION"), None);
+        assert!(refusal("ALTER TABLE t SET ACCESS METHOD lance").unwrap().starts_with("ALTER TABLE … SET ACCESS METHOD lance: tables kept"));
     }
 }

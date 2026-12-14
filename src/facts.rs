@@ -10,7 +10,7 @@ use crate::ddl::{query_key, Ddl, StoredView};
 use crate::store::{json, table_key, Lake, TableMeta};
 use crate::write::Stmt;
 use crate::text::{first_word, object};
-use crate::measures::{joins_checked, shape, Definition, MARK};
+use crate::measure_views::{Definition, Semantics, MARK};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use datafusion::common::DFSchema;
 use datafusion::sql::sqlparser::{ast::{self, AlterTableOperation, ObjectName, SetExpr, Statement, TableConstraint, TableFactor}, dialect::GenericDialect, parser::Parser};
@@ -205,7 +205,7 @@ pub fn fit(view: &str, facts: Vec<Constraint>, columns: &[String]) -> Result<Vec
 
 /// A query's columns as a view shows them: its schema's names, but a measure is no column.
 fn shown_columns(sql: &str, names: impl Iterator<Item = String>) -> Vec<String> {
-    let measures: Vec<String> = crate::measures::listed(sql).into_iter().map(|(n, _)| n).collect();
+    let measures: Vec<String> = crate::measure_views::listed(sql).into_iter().map(|(n, _)| n).collect();
     names.filter(|n| !measures.contains(n)).collect()
 }
 
@@ -423,15 +423,15 @@ pub fn in_list(facts: &[Constraint]) -> String {
 /// Checks a view with measures where it is made: `sql` is its SELECT as stored. Its shape is checked, and each join of its FROM
 /// must be onto a key of the table it joins.
 pub async fn measures_checked(lake: &Lake, sql: &str) -> Result<()> {
-    if !sql.contains(MARK) {
-        return Ok(());
-    }
+    // (no semantic part: its measures are plain columns, `measure_views::Semantic`, so there is nothing to check, nor to refuse:
+    // silent by design, E0-12)
+    let Some(s) = Semantics::get().filter(|_| sql.contains(MARK)) else { return Ok(()) };
     let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
     let [Statement::Query(query)] = stmts.as_slice() else { bail!("a view with measures is one SELECT") };
     let Some(d) = Definition::of(query)? else { return Ok(()) };
-    shape(&d, query)?;
+    (s.shape)(&d, query)?;
     let keys = join_keys(lake, query).await?;
-    joins_checked(&d, &|name: &ObjectName| keys.get(&object(name)).cloned())
+    (s.joins)(&d, &|name: &ObjectName| keys.get(&object(name)).cloned())
 }
 
 /// The keys of each table a SELECT joins, by the name the query gives it.

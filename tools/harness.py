@@ -1165,6 +1165,7 @@ def outside():
     with psycopg.connect(f"host=127.0.0.1 port={pgp} user=admin password=a dbname=lake", autocommit=True) as c:
         c.execute("COPY (SELECT 2 AS b) TO 's3://ext/out/pg.parquet'")
     checks["…from the Postgres port too"] = pq.read_table(io.BytesIO(got("out/pg.parquet"))).to_pylist() == [{"b": 2}]
+    checks.update(remote_signed(s3p, s3))
     [n.kill() for n in nodes]
     sim.kill()
     server.shutdown()
@@ -1174,6 +1175,100 @@ def outside():
     if not all(checks.values()):
         sys.exit(1)
     return f"files outside the lake (S3, a web server, this machine), secrets: all {len(checks)} checks pass"
+
+
+def remote_signed(s3p, s3):
+    """Remote signing (the catalog review's C3): a lake in a bucket, whose node holds the bucket's key, and engines that
+    hold none. PyIceberg reads and appends to a table through the catalog's signer, as its load answer says; a reader's
+    token reads and its append is refused; a user with no SELECT on the table has its files' signing refused (403). The
+    node signs as botocore would with the bucket's key, a whole PUT and a multipart upload's end never overwrite, an
+    engine's own S3 settings (an ACL, a lock, a class, an encryption) aren't signed, a reader's data file is one a
+    version names, and a delete, a copy, another table's file and another bucket's are refused."""
+    import datetime, urllib.request, pyarrow as pa, botocore.auth as ba
+    from botocore.awsrequest import AWSRequest
+    from botocore.config import Config
+    from botocore.credentials import Credentials
+    from pyiceberg.catalog import load_catalog
+    s3.create_bucket(Bucket="signed")
+    port, lake_at = A.port + 53, f"signed/lake-{uuid.uuid4().hex[:8]}"
+    env = {"PONDRA_OWNER_KEY": uuid.uuid4().hex, "AWS_ENDPOINT": f"http://127.0.0.1:{s3p}", "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s",
+           "AWS_REGION": "us-east-1", "AWS_ALLOW_HTTP": "true"}
+    node = Node(f"s3://{lake_at}", port, env=env, admin_token="a", write_token="w", read_token="r").start()
+    q = lambda s, t="a": call(port, "POST", "/sql", s.encode(), headers={"authorization": f"Bearer {t}"})
+    q("CREATE TABLE sig (id BIGINT, name VARCHAR) WITH (publish = 'iceberg')")
+    q("CREATE TABLE other (id BIGINT) WITH (publish = 'iceberg')")
+    q("INSERT INTO sig VALUES (1, 'a'), (2, 'b')")
+    call(port, "POST", "/tier", headers={"authorization": "Bearer a"}, timeout=600)  # (its rows in its files, which engines read)
+    q("CREATE USER ann PASSWORD 'ann-password-1'")
+    ann = call(port, "POST", "/login", json.dumps({"user": "ann", "password": "ann-password-1"}).encode())["token"]
+    rest = lambda t: {"authorization": f"Bearer {t}", "content-type": "application/json"}
+    config = call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest("w"))["config"]
+    checks = {"C3. a table in a bucket: its load answer has the engine sign through the catalog, at the table's own route":
+              config.get("s3.remote-signing-enabled") == "true" and config.get("s3.signer.endpoint") == "v1/namespaces/default/tables/sig/sign"
+              and config.get("s3.endpoint") == f"http://127.0.0.1:{s3p}" and config.get("s3.path-style-access") == "true"}
+    # (no s3.access-key-id: PyIceberg's files are signed by the catalog, with the token it signs in with)
+    writer = load_catalog("signer_w", type="rest", uri=f"http://127.0.0.1:{port}", token="w").load_table("default.sig")
+    checks["C3. PyIceberg with none of the bucket's keys reads the table's rows"] = sorted(writer.scan().to_arrow().column("id").to_pylist()) == [1, 2]
+    writer.append(pa.table({"id": pa.array([3, 4], pa.int64()), "name": ["c", "d"]}))
+    checks["C3. …and appends to it (its files written through signed requests)"] = until(lambda: q("SELECT count(*) AS n, sum(id) AS s FROM sig"), [{"n": 4, "s": 10}], 30) == [{"n": 4, "s": 10}]
+    reader = load_catalog("signer_r", type="rest", uri=f"http://127.0.0.1:{port}", token="r").load_table("default.sig")
+    said = _raises_text(lambda: reader.append(pa.table({"id": pa.array([5], pa.int64()), "name": ["e"]})))
+    checks["C3. a reader's token reads the rows, and its append's files aren't signed (403)"] = len(reader.scan().to_arrow()) == 4 and "403" in said and q("SELECT count(*) AS n FROM sig") == [{"n": 4}]
+    data = next(t.file.file_path for t in writer.refresh().scan().plan_files())
+    base = f"http://127.0.0.1:{s3p}/{lake_at}"
+    url = data.replace(f"s3://{lake_at}", base)
+    sign = lambda t, method, u=url, headers=None, table="sig": call(port, "POST", f"/v1/namespaces/default/tables/{table}/sign", json.dumps(
+        {"region": "us-east-1", "method": method, "uri": u, "headers": {k: [v] for k, v in (headers or {}).items()}}).encode(), headers=rest(t))
+    got = sign("w", "GET", headers={"Range": "bytes=0-3"})
+    h = {k: ", ".join(v) for k, v in got["headers"].items()}
+    redo = AWSRequest(method="GET", url=url, headers={"Range": "bytes=0-3"})
+    redo.context["client_config"] = Config(s3={"payload_signing_enabled": False})
+    was = ba.get_current_datetime
+    ba.get_current_datetime = lambda *a, **k: datetime.datetime.strptime(h["x-amz-date"], "%Y%m%dT%H%M%SZ")
+    try:
+        ba.S3SigV4Auth(Credentials("k", "s"), "s3", "us-east-1").add_auth(redo)
+    finally:
+        ba.get_current_datetime = was
+    fetched = urllib.request.urlopen(urllib.request.Request(got["uri"], headers=h), timeout=10).read()
+    checks["C3. the node signs a read as botocore does with the bucket's key, and the bucket answers it"] = \
+        h["Authorization"].split("Signature=")[1] == redo.headers["Authorization"].split("Signature=")[1] and fetched == b"PAR1"
+    put = sign("w", "PUT", url.rsplit("/", 1)[0] + "/new.parquet")
+    refused = lambda f: _raises_text(f).startswith("403")
+    checks["C3. a whole PUT never overwrites (If-None-Match), and a delete, a copy, a reader's PUT are refused"] = put["headers"].get("If-None-Match") == ["*"] \
+        and refused(lambda: sign("w", "DELETE")) and refused(lambda: sign("w", "PUT", headers={"x-amz-copy-source": f"/{lake_at}/x"})) and refused(lambda: sign("r", "PUT"))
+    fresh = url.rsplit("/", 1)[0] + "/new.parquet"
+    checks["C3. of S3's own headers an engine sends its payload's alone: an ACL, a lock, a class, tags, its own encryption are refused"] = all(
+        refused(lambda h=h: sign("w", "PUT", fresh, headers=h)) and refused(lambda h=h: sign("w", "POST", fresh + "?uploads", headers=h)) for h in
+        [{"x-amz-acl": "public-read"}, {"x-amz-object-lock-mode": "COMPLIANCE"}, {"x-amz-storage-class": "GLACIER"}, {"x-amz-tagging": "a=b"},
+         {"x-amz-server-side-encryption": "AES256"}, {"x-amz-server-side-encryption-customer-algorithm": "AES256"}]) \
+        and "x-amz-checksum-crc32" in sign("w", "PUT", fresh, headers={"x-amz-checksum-crc32": "AAAAAA==", "x-amz-sdk-checksum-algorithm": "CRC32"})["headers"]
+
+    def send(method, u, body=b""):  # (a writer's request, signed by the node and sent to the bucket as the engine would)
+        got = sign("w", method, u, headers={"Content-Type": "application/octet-stream"})  # (not urllib's form type, which moto won't take)
+        return urllib.request.urlopen(urllib.request.Request(got["uri"], data=body if method in ("PUT", "POST") else None, method=method,
+                                                             headers={k: ", ".join(v) for k, v in got["headers"].items()}), timeout=10)
+    upload = urllib.parse.quote(re.search(rb"<UploadId>([^<]+)</UploadId>", send("POST", url + "?uploads").read()).group(1).decode(), safe="")
+    etag = send("PUT", f"{url}?partNumber=1&uploadId={upload}", b"x" * 10).headers["ETag"]
+    over = _raises_text(lambda: send("POST", f"{url}?uploadId={upload}", f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>".encode()))
+    aborted = send("DELETE", f"{url}?uploadId={upload}").status
+    kept = q("SELECT count(*) AS n, sum(id) AS s FROM sig") == [{"n": 4, "s": 10}] and sorted(writer.refresh().scan().to_arrow().column("id").to_pylist()) == [1, 2, 3, 4]
+    checks["C3. a multipart upload's end never overwrites either: a writer's over a committed file is refused by the bucket (412), its rows kept"] = \
+        "412" in over and aborted == 204 and kept
+    # (a reader's data file is one a version it may still read names: a stray file in the folder, which no commit made the
+    # table's, isn't signed for its bytes, even for the writer that put it there; the table's metadata is)
+    stray = url.rsplit("/", 1)[0] + "/stray.parquet"
+    send("PUT", stray, b"PAR1 rows no commit made the table's")
+    meta_at = call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest("r"))["metadata-location"].replace(f"s3://{lake_at}", base)
+    checks["C3. a reader is signed the data files a version names and the table's metadata, not a stray file in its folder"] = \
+        refused(lambda: sign("r", "GET", stray)) and refused(lambda: sign("w", "GET", stray)) and sign("r", "HEAD", stray)["uri"] == stray \
+        and sign("r", "GET", meta_at)["uri"] == meta_at and sign("r", "GET")["uri"] == url
+    unknown = lambda f: (lambda e: e.startswith("404") and "no table sig" in e)(_raises_text(f))
+    checks["C3. a user without SELECT: the table's files aren't signed for it (no such table, as its load answers)"] = \
+        unknown(lambda: sign(ann, "GET")) and unknown(lambda: sign(ann, "HEAD")) and unknown(lambda: call(port, "GET", "/v1/namespaces/default/tables/sig", headers=rest(ann)))
+    checks["C3. another table's file, the lake's records and another bucket's object: refused"] = refused(lambda: sign("w", "GET", table="other")) \
+        and refused(lambda: sign("w", "GET", f"{base}/z/signed")) and refused(lambda: sign("w", "GET", f"http://127.0.0.1:{s3p}/ext/drop/orders.csv"))
+    node.kill()
+    return checks
 
 
 def _unchunk(rfile):
@@ -2725,12 +2820,14 @@ def serverless_idle(port):
     code = ended(node, 30)
     checks["a used, then nobody for 2 s: it ends by itself (exit 0), saying why"] = code == 0 and "it stops (--idle-exit)" in open(node.log).read()
     quiet_s = round(time.time() - t, 2)
-    # b. the next start leads at once (the term was given back), and finds every row tiered (nothing was left in the log)
+    # b. the next start leads at once (the term was given back), and finds every row tiered (nothing was left in the log): t's
+    # rows all in its files. (Not the lake's untiered rows: a node that starts to lead sweeps the monitors at once, and its
+    # rows of pondra$monitors are in the log for a moment, as any write's are.)
     t = time.time()
     plain = Node(lake, port + 1).start()
-    stats = call(plain.port, "GET", "/stats")
+    filed = sql(plain.port, "SELECT rows_in_files AS n FROM pondra.tables WHERE name = 't'")
     checks["b the next node leads at once and finds the rows tiered"] = (time.time() - t < 10 and "pondra leader" in open(plain.log).read()
-                                                                        and stats.get("untiered_rows") == 0
+                                                                        and filed == [{"n": 5000}]
                                                                         and sql(plain.port, "SELECT count(*) AS n FROM t") == [{"n": 5000}])
     # c. a task on a schedule keeps the leader up (it runs only while a node does), said once; suspended, the node ends
     sql(plain.port, "CREATE TASK hourly SCHEDULE '1 hour' AS SELECT 1")
@@ -3007,7 +3104,11 @@ def clients():
     tables = {t["table"] for t in tool("r-tok", "list_tables")["tables"]}
     wrote = tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1")
     feed = tool("r-tok", "changes", table="docs", after=0)
-    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind"] and {"users", "docs", "sales.orders"} <= tables \
+    health = tool("r-tok", "health", table="docs")
+    checks["MCP health: a table's facts, its own row first, with the query it ran"] = health is not None and health["rows"][0]["fact"] == "object" \
+        and health["rows"][0]["name"] == "table" and health["sql"].startswith("SELECT fact, column_name, name, detail, rows, at, ok, next_action FROM pondra.health WHERE table_name = 'docs'") \
+        and tool("r-tok", "health", table="no_such_table")["rows"] == []
+    checks["MCP"] = init["serverInfo"]["name"] == "pondra" and names == ["list_tables", "query", "page", "write", "changes", "find", "questions", "values", "describe", "measures", "rows_behind", "health"] and {"users", "docs", "sales.orders"} <= tables \
         and tool("r-tok", "query", sql="SELECT count(*) AS n FROM docs")["rows"] == [{"n": 3}] and tool("r-tok", "write", sql="DELETE FROM docs") is None \
         and wrote == {"rows": 1} and tool("w-tok", "write", sql="INSERT INTO docs VALUES (4, 'trucks', [0.0, 0.1, 0.9])", job="mcp-1") == {"duplicate": True} \
         and len(feed["rows"]) == 5 and any(r.get("_deleted") for r in feed["rows"]) and feed["position"] > 0
@@ -4282,6 +4383,33 @@ def refreshed():
         "never": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r8 SCHEDULE 'now and then' AS SELECT count(*) AS n FROM orders")),
         "two schedules": _raises_text(lambda: q("CREATE MATERIALIZED VIEW r9 AFTER load_more, moves_yearly AS SELECT count(*) AS n FROM orders")),
     }
+    # (J8 piece 2: a GROUP BY over tables joined on equal columns that moves at ticks is kept by key: each tick works out the
+    # groups its tables' changes touched, or runs whole where that reads fewer rows, and == its query after each)
+    q("CREATE TABLE jo (region VARCHAR, customer VARCHAR, coupon VARCHAR, amount DOUBLE, ts TIMESTAMP)")
+    q("CREATE TABLE jt (customer VARCHAR, tier VARCHAR)")
+    q("INSERT INTO jo " + ORDER_ROWS.format(1, 300))
+    q("INSERT INTO jt SELECT 'c' || CAST(value AS VARCHAR), CASE WHEN value % 2 = 0 THEN 'gold' ELSE 'plain' END FROM generate_series(0, 12)")
+    joined = {
+        "j_dist": ("SELECT t.tier, count(DISTINCT o.customer) AS n, median(o.amount) AS m FROM jo o JOIN jt t ON o.customer = t.customer GROUP BY t.tier", "1"),
+        "j_med": ("SELECT o.customer, t.tier, median(o.amount) AS m, count(*) AS n FROM jo o JOIN jt t ON o.customer = t.customer GROUP BY o.customer, t.tier", "1, 2"),
+        "j_left": ("SELECT t.customer, count(DISTINCT o.region) AS n FROM jt t LEFT JOIN jo o ON o.customer = t.customer GROUP BY t.customer", "1"),
+    }
+    for name, (query, _) in joined.items():
+        q(f"CREATE MATERIALIZED VIEW {name} SCHEDULE '1 minute' AS {query}")
+    joined_way = {r["name"]: (r["refresh"], r["reason"]) for r in q("SELECT name, refresh, reason FROM pondra.flows WHERE name IN ('j_dist', 'j_med', 'j_left')")}
+    joined_same = []
+    for step in ([], ["INSERT INTO jo " + ORDER_ROWS.format(301, 330)], ["INSERT INTO jo VALUES ('east', 'c11', NULL, 5.5, TIMESTAMP '2026-11-01 00:00:00')"],
+                 ["UPDATE jt SET tier = 'gold' WHERE customer = 'c1'"], ["DELETE FROM jo WHERE customer = 'c2'"], ["INSERT INTO jt VALUES ('c99', 'gold')"],
+                 ["INSERT INTO jo " + ORDER_ROWS.format(331, 360), "CHECKPOINT"]):
+        for s in step:
+            q(s)
+        for name, (query, by) in joined.items():
+            q(f"REFRESH MATERIALIZED VIEW {name}")
+            # (its tick's pick, from its keys or whole, for the dump: the rows are the check)
+            joined_same.append([step[:1], name, q(f"SELECT why FROM pondra.flows WHERE name = '{name}'")[0]["why"], _bykey_same(q, name, query, by, secs=5)])
+    for name in joined:
+        q(f"DROP MATERIALIZED VIEW {name}")
+    q("DROP TABLE jo"); q("DROP TABLE jt")
     q("DROP MATERIALIZED VIEW after_load"); q("DROP MATERIALIZED VIEW at_minute"); q("DROP MATERIALIZED VIEW r5"); q("DROP TASK load_more"); q("DROP TASK moves_yearly")
     # SUSPEND holds a view that runs its query again still, REFRESH still runs it, RESUME lets it move; one kept in each commit refused
     q("CREATE MATERIALIZED VIEW held AS SELECT count(*) AS n FROM loaded")
@@ -4368,6 +4496,9 @@ def refreshed():
         "SUSPEND holds a view still, REFRESH still runs it, RESUME lets it move; pondra.flows says suspended; one kept in each commit refused (501), no such view 404, an unknown word 400":
             held_rows == [[{"n": 3}], [{"suspended": True}], [{"n": 4}], [{"n": 4}], [{"n": 5}], [{"suspended": False}], [501, 404, 400]],
         "a schedule on a GROUP BY view kept from each change keeps it by key (M17)": scheduled_way[0]["refresh"] == "by key" and scheduled_way[0]["moves"] == "SCHEDULE '1 minute'" and "SCHEDULE '1 minute'" in scheduled_way[0]["reason"],
+        "a GROUP BY over tables joined on equal columns that moves at ticks is kept by key (J8 piece 2): == its query after each REFRESH, past inserts, a padded group's first row, the joined table's update, a delete, a joined row no order meets and a CHECKPOINT":
+            len(joined_way) == 3 and all(w == "by key" and "the groups a change touches are worked out again" in why for w, why in joined_way.values())
+            and len(joined_same) == 21 and all(s[-1] for s in joined_same),
         "refused by name: AFTER no task, SCHEDULE and AFTER both, a schedule that isn't one, AFTER two tasks on two schedules (as CREATE TASK says it)":
             "no task nobody" in moves_refused["no task"] and "SCHEDULE or AFTER" in moves_refused["both"] and "now and then" in moves_refused["never"]
             and "2 different schedules" in moves_refused["two schedules"],
@@ -4397,7 +4528,7 @@ def refreshed():
     if not ok:
         print(json.dumps({"made": made, "inserted": inserted, "changed": changed, "before": before, "after": after, "first": first, "listed": listed,
                           "shown": shown, "refused": refused, "asked_now": asked_now, "moved": moved, "moves": moves, "shown_moves": shown_moves,
-                          "kept_task": kept_task, "moves_refused": moves_refused, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
+                          "kept_task": kept_task, "moves_refused": moves_refused, "joined_way": joined_way, "joined_same": joined_same, "held": held_rows, "burst_s": burst, "first_runs": first_runs}, indent=1, default=str)[-12000:])
         sys.exit(1)  # (`all` counts a section that ends so as failed: without it, a false check here passed CI)
     return "views run whole again: ORDER BY/LIMIT, windows, DISTINCT, subqueries, joins, now(): == ad hoc, changes, restart, three nodes"
 
@@ -6392,6 +6523,16 @@ def guard():
             if learned[-1] is False:
                 print(f"guard: {s[:40]!r} took {here:.3f}s here, {spread:.3f}s spread, and went {'spread' if went else 'here'}; its node said:",
                       *[l.rstrip() for l in open(third.log) if l.startswith("spread: ")][-4:], sep="\n  ")
+    # E1: a plain EXPLAIN says where its query would run, and why, as a run decides it: the query runs once first (its time
+    # is learned here), then EXPLAIN says it spreads over the three (over the fast link, PONDRA_LINK given), and running it again spreads.
+    e1 = "SELECT count(*) AS n, sum(v) AS s FROM f WHERE p < 3"
+    q(e1, fast.port)
+    explained = q("EXPLAIN " + e1, fast.port)  # (`q` answers the rows, parsed)
+    where = [r["plan"] for r in explained if r["plan_type"] == "where"]
+    guard_rows = [r["plan"] for r in explained if r["plan_type"] == "guard"]
+    before = spreads(fast.port)
+    q(e1, fast.port)
+    explain_said = (bool(where) and where[0].startswith("spread over 3 nodes: it pays"), bool(guard_rows) and "given by PONDRA_LINK" in guard_rows[0], spreads(fast.port) > before)
     [n.kill() for n in (slow, fast, third)]
     checks = {"the same answers every way": all(r["slow"][0] and r["fast"][0] and r["forced"][0] for r in out.values()),
               "a query nothing is known about stays on one node": all(r["slow"][2] and r["fast"][2] for r in out.values()),
@@ -6401,7 +6542,8 @@ def guard():
               "?spread=1 spreads anyway": all(r["forced"][1] for r in out.values()),
               "one spread run slower than here doesn't decide alone: the query spreads again": again[1] or not again[0],
               "a query that ran both ways goes the faster way": all(learned),
-              "an aggregate of a few groups is known to move little (under 1 MB)": few_mb is not None and few_mb < 1}
+              "an aggregate of a few groups is known to move little (under 1 MB)": few_mb is not None and few_mb < 1,
+              "a plain EXPLAIN says where its query would run, and its run agrees": all(explain_said)}
     ok = all(checks.values())
     print(json.dumps({"guard": checks, "ok": ok, "learned": learned, "again": again, "few_groups_mb": few_mb}, indent=1))
     if not ok:
@@ -7086,7 +7228,16 @@ def columns():
     diff = [] if ok else sorted(set(want) ^ set(got(A.port)))[:8]
     for n in nodes:
         n.kill()
-    print(json.dumps({"columns": checks, "rows": len(model), "outside_readers": theirs, "expected": [len(model), total, notes], "ok": ok}, indent=1))
+    # (cat1212 C7: a published table stands alone: its folder read again with every node stopped, by DuckDB's Iceberg and
+    # Delta scans and PyIceberg's static table, so leaving Pondra or registering it elsewhere always works)
+    alone = {}
+    for name, scan in (("duckdb/delta", f"delta_scan('{lake}/data/events')"), ("duckdb/iceberg", f"iceberg_scan('{open_check.iceberg_metadata(lake, 'events')}')")):
+        alone[name] = _try(lambda: list(open_check.duck(lake).execute(f"SELECT count(*), sum(total), count(note) FROM {scan}").fetchone()))
+    alone["pyiceberg"] = _try(lambda: (lambda t: [t.num_rows, pa.compute.sum(t["total"]).as_py(), t.num_rows - t["note"].null_count])(
+        StaticTable.from_metadata(open_check.iceberg_metadata(lake, "events"), properties=open_check.iceberg_props(lake) if A.s3 else {}).scan().to_arrow()))
+    checks["published as Iceberg and Delta, the table stands alone: its folder read with every node stopped"] = all(v == [len(model), total, notes] for v in alone.values())
+    ok = all(checks.values())
+    print(json.dumps({"columns": checks, "rows": len(model), "outside_readers": theirs, "stopped": alone, "expected": [len(model), total, notes], "ok": ok}, indent=1))
     if not ok:
         print(diff)
         sys.exit(1)
@@ -8465,6 +8616,35 @@ def writes():
     checks["a keyed table replaced with rows through the catalog: the new rows"] = q("SELECT k, v FROM kswap ORDER BY k") == [{"k": 1, "v": "x"}, {"k": 2, "v": "y"}]
     checks["refused by name: " + (", ".join(refused) or "(on R2, nothing to try)")] = all(said[k] in v for k, v in refused.items()) \
         and (outside is None or os.path.exists(outside)) and q("SELECT count(*) AS n FROM events WHERE id < 10") == [{"n": 2}]
+    # (the catalog's comments and properties, and a sort order made default: a namespace's comment made, updated and refused
+    # for another key; a table's comment and another engine's property kept; the table's sort order; an expiry with none old enough)
+    import datetime as dt
+    from pyiceberg.exceptions import BadRequestError
+    def refused_as(f, kind):
+        try:
+            f()
+        except Exception as e:
+            return isinstance(e, kind)
+        return False
+    cat.create_namespace("c1ns", {"comment": "x"})
+    checks["a namespace made with a comment: the catalog reads the comment back"] = cat.load_namespace_properties("c1ns").get("comment") == "x"
+    cat.update_namespace_properties("c1ns", updates={"comment": "y"})
+    checks["a namespace's comment updated through the catalog: read back as the new one"] = cat.load_namespace_properties("c1ns").get("comment") == "y"
+    checks["a namespace property that isn't its comment is refused by the catalog (400)"] = refused_as(lambda: cat.update_namespace_properties("c1ns", updates={"team": "a"}), BadRequestError)
+    with cat.load_table("default.events").transaction() as tx:
+        tx.set_properties({"owner_team": "fin", "comment": "events"})
+    reloaded = cat.load_table("default.events")
+    checks["a table's properties through the catalog: another engine's key kept, and its comment is the table's comment"] = \
+        reloaded.properties.get("owner_team") == "fin" and reloaded.properties.get("comment") == "events"
+    from pyiceberg.transforms import IdentityTransform
+    with cat.load_table("default.events").update_sort_order() as u:
+        u.asc("id", IdentityTransform())
+    sorted_t = cat.load_table("default.events")
+    checks["a sort order made default through the catalog: the table's sort order is that column"] = \
+        [f.source_id for f in sorted_t.sort_order().fields] == [sorted_t.schema().find_field("id").field_id]
+    made_before = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)  # (before the table was made: no snapshot old enough)
+    checks["an expiry of no snapshot (none old enough) is answered as an empty commit, not refused"] = \
+        _raises_text(lambda: cat.load_table("default.events").maintenance.expire_snapshots().older_than(made_before).commit()) == ""
     [x.kill() for x in (a, b, o, c)]
     ok = all(checks.values())
     print(json.dumps({"writes": checks, "ok": ok}, indent=1))
@@ -8541,6 +8721,15 @@ def planned():
         and len(either) == len(plan["file-scan-tasks"])
     checks["a date's partition is named as a date, a day of a time as a date, a tag as itself"] = plan["status"] == "completed" and parts >= {("2024-01-30",), ("2024-02-09",)} \
         and all(len(h) == 2 and h[0] in ("x", "y") and _re.fullmatch(r"\d{4}-\d{2}-\d{2}", h[1]) for h in hours)
+    # (a NULL partition value, cat1212 C4: planned as null, as the specification and Iceberg's Java write it; PyIceberg 0.12's
+    # model takes no null there, so the docs tell its users to plan on the client, which reads every row)
+    q("CREATE TABLE pn (id BIGINT, tag VARCHAR) WITH (partition_by = 'tag', publish = 'iceberg')")
+    q("INSERT INTO pn VALUES (1, 'a'), (2, NULL), (3, NULL)")
+    q("CHECKPOINT")
+    until(lambda: _try(lambda: own.load_table("default.pn").scan().to_arrow().num_rows), 3, 30)
+    nulls = [t["data-file"]["partition"] for t in call(A.port + 1, "POST", "/v1/namespaces/default/tables/pn/plan", b"{}")["file-scan-tasks"]]
+    checks["a NULL partition value is planned as null (as Iceberg's Java writes it), and PyIceberg planning on its own reads every row"] = \
+        [None] in nulls and ["a"] in nulls and by_id(own.load_table("default.pn").scan().to_arrow()) == [{"id": 1, "tag": "a"}, {"id": 2, "tag": None}, {"id": 3, "tag": None}]
     if not A.s3:  # (the manifests of a table on disk, taken away: only the plan from the catalog's record still reads it)
         avro = g.glob(f"{lake}/data/p/metadata/*.avro")
         for f in avro:
@@ -8556,6 +8745,148 @@ def planned():
         print(want, same, counted, sorted(parts)[:5], sorted(hours)[:5], len(plan["file-scan-tasks"]), len(high), len(one_day), len(either), sorted(fetched), len(paths(fetched)), unknown[:200])
         sys.exit(1)
     return f"planned: PyIceberg plans its scans on the server, from the catalog: all {len(checks)} checks pass"
+
+
+def own_iceberg():
+    """Other engines' commits on Pondra's own Iceberg tables (I9 piece 10: `CREATE TABLE … USING iceberg`, whose versions
+    Iceberg's metadata keeps), on two nodes, PyIceberg through the follower: its load is the table's own metadata (where
+    the entry points); an append, a copy-on-write delete and an overwrite are verified and taken, each moving the entry's
+    pointer, and Pondra's next read, PyIceberg's planning on the server and its own agree, every snapshot by id too;
+    Pondra's INSERT after them goes on top; a column added (update_schema) is the table's column, read and written by both;
+    two writers at once, one retrying on 409, each in once; refused by name: an expiry of snapshots, a change of
+    partitioning, a required column, a file outside the table's folder."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from pyiceberg.catalog import load_catalog
+    from pyiceberg.types import LongType, StringType
+    lake = new_lake()
+    a = Node(lake, A.port, tier_secs=0.5).start()
+    b = Node(lake, A.port + 1, tier_secs=0.5).start()
+    q = lambda s, port=A.port: sql(port, s)
+    io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
+          "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}
+    server = load_catalog("planned", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **io)
+    own = load_catalog("own", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **{"scan-planning-mode": "client", **io})
+    checks = {}
+    q("CREATE TABLE ice (id BIGINT, name VARCHAR) USING iceberg")
+    q("INSERT INTO ice SELECT value, 'own' FROM generate_series(1, 100)")
+    rows = lambda lo, hi, name: pa.table({"id": pa.array(range(lo, hi), pa.int64()), "name": [name] * (hi - lo)})
+    counted = lambda: q("SELECT count(*) AS n, sum(id) AS s FROM ice")[0]
+    theirs = lambda cat: (lambda t: (t.num_rows, pa.compute.sum(t["id"]).as_py()))(cat.load_table("default.ice").scan().to_arrow())
+    until(lambda: _try(lambda: server.load_table("default.ice")) is not None, True, 15)  # (the follower sees it a moment later)
+    t = server.load_table("default.ice")
+    first = t.metadata_location
+    checks["PyIceberg's load is the table's own metadata, in its folder, Pondra's rows its snapshot's"] = \
+        "/data/ice/metadata/" in first and first.endswith(".metadata.json") and theirs(own) == (100, 5050)
+    t.append(rows(1000, 2000, "theirs"))
+    want = (1100, 5050 + sum(range(1000, 2000)))
+    got = until(lambda: (lambda c: (c["n"], c["s"]))(counted()), want, 15)
+    moved = server.load_table("default.ice").metadata_location
+    checks["an append through the follower: verified, taken, the pointer moved, Pondra's next read has its rows"] = got == want and moved != first
+    server.load_table("default.ice").delete("id <= 50")  # (PyIceberg: copy-on-write, a file rewritten)
+    server.load_table("default.ice").overwrite(rows(5000, 5010, "over"), overwrite_filter="id >= 1900")
+    want = (1100 - 50 - 100 + 10, 5050 - sum(range(1, 51)) + sum(range(1000, 1900)) + sum(range(5000, 5010)))
+    got = until(lambda: (lambda c: (c["n"], c["s"]))(counted()), want, 15)
+    checks["a copy-on-write delete and an overwrite with a filter: the files they took out gone from Pondra's read, theirs in"] = got == want
+    checks["PyIceberg planning on the server and on its own read what Pondra reads"] = theirs(server) == want == theirs(own)
+    tc, ts = own.load_table("default.ice"), server.load_table("default.ice")
+    by_id = lambda tbl: sorted(tbl.to_pylist(), key=lambda r: r["id"])
+    ids = [s.snapshot_id for s in tc.metadata.snapshots]
+    checks["every snapshot, read by id: the server's plan gives the rows the client's own planning gives"] = \
+        len(ids) >= 5 and all(by_id(ts.scan(snapshot_id=i).to_arrow()) == by_id(tc.scan(snapshot_id=i).to_arrow()) for i in ids)
+    q("INSERT INTO ice VALUES (9000, 'after')")
+    checks["Pondra's INSERT after the engine's commits goes on top: both read it"] = \
+        counted()["n"] == want[0] + 1 and until(lambda: theirs(own)[0], want[0] + 1, 15) == want[0] + 1
+    with server.load_table("default.ice").update_schema() as s:
+        s.add_column("score", LongType())
+    shape = [r["column_name"] for r in q("SELECT column_name FROM information_schema.columns WHERE table_name = 'ice' ORDER BY ordinal_position")]
+    q("INSERT INTO ice (id, name, score) VALUES (9001, 'scored', 7)")
+    server.load_table("default.ice").append(pa.table({"id": pa.array([9002], pa.int64()), "name": ["theirs"], "score": pa.array([8], pa.int64())}))
+    scored = q("SELECT id, score FROM ice WHERE score IS NOT NULL ORDER BY id")
+    read = sorted((r["id"], r["score"]) for r in own.load_table("default.ice").scan(row_filter="score >= 0").to_arrow().to_pylist())
+    checks["a column added through the catalog (update_schema) is the table's: Pondra and PyIceberg read and write it"] = \
+        shape == ["id", "name", "score"] and scored == [{"id": 9001, "score": 7}, {"id": 9002, "score": 8}] and read == [(9001, 7), (9002, 8)]
+    before = counted()["n"]
+    one, two = server.load_table("default.ice"), server.load_table("default.ice")
+    one.append(rows(20000, 20010, "one"))
+    two.append(rows(30000, 30010, "two"))  # (on the snapshot before: 409, then PyIceberg retries on top)
+    checks["two writers at once: the second gets 409, retries, and each append is in once"] = counted()["n"] == before + 20
+    refused = {}
+    t = server.load_table("default.ice")
+    refused["an expiry of snapshots"] = _raises_text(lambda: t.maintenance.expire_snapshots().by_id(t.metadata.snapshots[0].snapshot_id).commit())
+    refused["a change of partitioning"] = _raises_text(lambda: server.load_table("default.ice").update_spec().add_identity("name").commit())
+    # (PyIceberg refuses a required column itself unless told it may: then Pondra's words, not its)
+    refused["a required column"] = _raises_text(lambda: server.load_table("default.ice").update_schema(allow_incompatible_changes=True).add_column("must", StringType(), required=True).commit())
+    if not A.s3:  # (in the lake, not in the table's folder)
+        outside = f"{lake}/stray.parquet"
+        pq.write_table(pa.table({"id": pa.array([1], pa.int64()), "name": ["zz"]}), outside)
+        refused["a file outside the table's folder"] = _raises_text(lambda: server.load_table("default.ice").add_files([outside]))
+    said = {"an expiry of snapshots": "expiry", "a change of partitioning": "partitioning", "a required column": "added required", "a file outside the table's folder": "folder"}
+    checks["refused by name: " + ", ".join(refused)] = all(said[k] in v for k, v in refused.items()) and counted()["n"] == before + 20
+    [x.kill() for x in (a, b)]
+    ok = all(checks.values())
+    print(json.dumps({"own_iceberg": checks, "ok": ok}, indent=1))
+    if not ok:
+        print(json.dumps({"first": first, "moved": moved, "got": got, "want": want, "ids": len(ids), "shape": shape, "scored": scored, "read": read, "refused": {k: v[:200] for k, v in refused.items()}}, default=str))
+        sys.exit(1)
+    return f"own_iceberg: other engines commit to Pondra's own Iceberg tables through its catalog: all {len(checks)} checks pass"
+
+
+def registered():
+    """A table another engine wrote in the lake made Pondra's own through the REST door's register (C2: PyIceberg's `register_table`,
+    as `CREATE TABLE t USING iceberg FROM '…'` makes it): PyIceberg writes a table into the lake's folder with a catalog of its own
+    (SQLite), registers its metadata file with Pondra's catalog, and from then on both read and write it there: Pondra's read is the
+    engine's rows, an append through the door is in Pondra's next read, Pondra's INSERT is in PyIceberg's. Refused by name: a second
+    table on the same folder, a name that is there, a file outside the lake (ATTACH named), overwrite."""
+    import pyarrow as pa
+    from pyiceberg.catalog import load_catalog
+    from pyiceberg.catalog.sql import SqlCatalog
+    lake = new_lake()
+    a = Node(lake, A.port).start()
+    q = lambda s: sql(A.port, s)
+    io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
+          "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}
+    rows = lambda lo, hi: pa.table({"id": pa.array(range(lo, hi), pa.int64()), "name": pa.array([f"n{i}" for i in range(lo, hi)], pa.string())})
+    elsewhere = tempfile.mkdtemp(prefix="pondra-engine-")
+    engine = SqlCatalog("engine", uri=f"sqlite:///{elsewhere}/catalog.db", warehouse=f"file://{elsewhere}", **io)
+    engine.create_namespace("x")
+    root = lake if A.s3 else f"file://{lake}"
+    t = engine.create_table("x.ev", schema=rows(0, 1).schema, location=f"{root}/data/ev")
+    t.append(rows(1, 101))
+    t.append(rows(101, 201))
+    given = t.metadata_location
+    pondra = load_catalog("pondra", type="rest", uri=f"http://127.0.0.1:{A.port}", **{"scan-planning-mode": "client", **io})
+    checks = {}
+    r = pondra.register_table("default.ev", given)
+    counted = lambda: (lambda c: (c["n"], c["s"]))(q("SELECT count(*) AS n, sum(id) AS s FROM ev")[0])
+    theirs = lambda: (lambda t: (t.num_rows, pa.compute.sum(t["id"]).as_py()))(pondra.load_table("default.ev").scan().to_arrow())
+    want = (200, sum(range(1, 201)))
+    checks["register_table answers the table's load, and Pondra's read is the engine's rows"] = \
+        r.metadata_location.endswith(".metadata.json") and "/data/ev/metadata/" in r.metadata_location and counted() == want == theirs()
+    shape = [c["column_name"] for c in q("SELECT column_name FROM information_schema.columns WHERE table_name = 'ev' ORDER BY ordinal_position")]
+    checks["its columns are the metadata's"] = shape == ["id", "name"]
+    pondra.load_table("default.ev").append(rows(1000, 1010))
+    want = (want[0] + 10, want[1] + sum(range(1000, 1010)))
+    checks["an append through Pondra's catalog is in Pondra's next read"] = until(counted, want, 15) == want
+    q("INSERT INTO ev VALUES (5000, 'pondra')")
+    want = (want[0] + 1, want[1] + 5000)
+    checks["Pondra's INSERT is in PyIceberg's read"] = counted() == want and until(theirs, want, 15) == want
+    refused = {}
+    refused["a second table on the same folder"] = _raises_text(lambda: pondra.register_table("default.ev_again", given))
+    refused["a name that is there"] = _raises_text(lambda: pondra.register_table("default.ev", given))
+    out = engine.create_table("x.out", schema=rows(0, 1).schema, location=f"file://{elsewhere}/out")
+    out.append(rows(1, 3))
+    refused["a file outside the lake"] = _raises_text(lambda: pondra.register_table("default.out", out.metadata_location))
+    said = {"a second table on the same folder": "is ev's", "a name that is there": "exists", "a file outside the lake": "ATTACH"}
+    checks["refused by name: " + ", ".join(refused)] = all(said[k] in v for k, v in refused.items()) and counted() == want
+    a.kill()
+    shutil.rmtree(elsewhere, ignore_errors=True)
+    ok = all(checks.values())
+    print(json.dumps({"registered": checks, "ok": ok}, indent=1))
+    if not ok:
+        print(json.dumps({"given": given, "loaded": r.metadata_location, "counted": counted(), "want": want, "shape": shape, "refused": {k: v[:300] for k, v in refused.items()}}, default=str))
+        sys.exit(1)
+    return f"registered: a table PyIceberg wrote in the lake, registered through Pondra's catalog, read and written by both: all {len(checks)} checks pass"
 
 
 def files_asked():
@@ -8693,6 +9024,10 @@ def every_table():
     con.execute(f"ATTACH 'pondra' AS rest (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{A.port}', AUTHORIZATION_TYPE 'none')")
     duck_n = con.execute("SELECT count(*) FROM rest.default.s").fetchone()[0]
     checks["DuckDB through the catalog (the leader's load, of the same objects) reads Pondra's rows"] = duck_n == want
+    if not A.s3:  # (cat1212 C4: DuckDB writes a staged table's manifest into its metadata folder itself, which the node makes on a lake on disk)
+        made = _raises_text(lambda: con.execute("CREATE TABLE rest.default.duck_ctas AS SELECT * FROM range(5) t(i)"))
+        checks["DuckDB's CREATE TABLE … AS SELECT through the catalog, on a lake on disk: the table made with its rows"] = \
+            made == "" and until(lambda: _try(lambda: q("SELECT count(*) AS n, sum(i) AS s FROM duck_ctas")), [{"n": 5, "s": 10}], 30) == [{"n": 5, "s": 10}]
     if not A.s3:
         names = meta("s")
         listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
@@ -8839,6 +9174,18 @@ def adopted():
     held = _raises_text(lambda: cat.load_table("default.checked").append(pa.table({"id": pa.array([4], pa.int64()), "v": pa.array([9], pa.int64())})))
     checks["a row that breaks a CHECK refused by name (the files copied through the table's checks, never taken as written); rows that hold it land"] = \
         "check constraint" in broke and held == "" and q("SELECT id FROM checked ORDER BY id") == [{"id": 1}, {"id": 4}]
+    # (a varchar(n) or an enum column: no footer says a value's length or that it is one of the labels, so those files are
+    # copied through the table's rules too, `adopt::fits_as_written`; the Postgres port sends n and the enum's type)
+    q("CREATE TYPE adopted_mood AS ENUM ('sad', 'ok')")
+    q("CREATE TABLE typed_in (id BIGINT, s VARCHAR(3), m adopted_mood) WITH (publish = 'iceberg')")
+    q("INSERT INTO typed_in VALUES (1, 'ab', 'ok')")
+    until(lambda: _try(lambda: cat.load_table("default.typed_in")) is not None, True, 30)
+    typed_in = lambda i, s, m: _raises_text(lambda: cat.load_table("default.typed_in").append(pa.table({"id": pa.array([i], pa.int64()), "s": pa.array([s], pa.string()), "m": pa.array([m], pa.string())})))
+    typed_appends = [typed_in(2, "abcd", "ok"), typed_in(3, "a", "angry"), typed_in(4, "xyz  ", "sad")]
+    typed_rows = q("SELECT id, s, m FROM typed_in ORDER BY id")
+    checks["a value longer than a varchar(n) and one not among an enum's labels refused by name (the files copied through the table's rules); trailing spaces cut to n"] = \
+        "character varying(3)" in typed_appends[0] and "invalid input value for enum" in typed_appends[1] and typed_appends[2] == "" and \
+        typed_rows == [{"id": 1, "s": "ab", "m": "ok"}, {"id": 4, "s": "xyz", "m": "sad"}]
     cat.rename_table("default.small", "default.smaller")
     renamed = q("SELECT count(*) AS n FROM smaller")
     cat.drop_table("default.smaller")
@@ -8858,7 +9205,7 @@ def adopted():
     ok = all(checks.values())
     print(json.dumps({"adopted": checks, "ok": ok, "cpu_s": {"adopted": adopt_cpu, "copied": copy_cpu, "rows": n}}, indent=1))
     if not ok:
-        print(json.dumps({"got": got, "files": files[:3], "delta": delta, "ids": ids[:3], "days": days, "refused": refused[:300], "kv": kv, "nulls": nulls[:300], "renamed": renamed}, default=str))
+        print(json.dumps({"got": got, "files": files[:3], "delta": delta, "ids": ids[:3], "days": days, "refused": refused[:300], "kv": kv, "nulls": nulls[:300], "renamed": renamed, "typed_in": [typed_appends, typed_rows]}, default=str))
         sys.exit(1)
     return f"adopted: other engines' appends recorded as written ({adopt_cpu:.2f} s of the node's CPU against a copy's {copy_cpu:.2f} s for {n:,} rows), layout published, tables made through the catalog: all {len(checks)} checks pass"
 
@@ -8887,8 +9234,11 @@ def ids():
     q("INSERT INTO t VALUES (300)")
     q("INSERT INTO t SELECT value FROM generate_series(1000, 1999)")  # (a bulk INSERT: files, a block of its own)
     after = q("SELECT (SELECT _row_id >> 32 FROM t WHERE i = 300) AS restarted, (SELECT min(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_lo, (SELECT max(_row_id >> 32) FROM t WHERE i >= 1000) AS bulk_hi")
-    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart the next, a bulk INSERT the one after"] = hwm >= 300 and first == [{"lo": b0, "hi": b0, "n": 300}] \
-        and after == [{"restarted": b0 + 1, "bulk_lo": b0 + 2, "bulk_hi": b0 + 2}]
+    # (later, not next: a node that starts to lead sweeps the monitors at once, through a producer of its own, whose block
+    # may come first: monitors.rs, #1489)
+    a = after[0]
+    checks[f"row ids from blocks of their own: {hwm} commits took one block, a restart a later one, a bulk INSERT one of its own after that"] = hwm >= 300 \
+        and first == [{"lo": b0, "hi": b0, "n": 300}] and b0 < a["restarted"] < a["bulk_lo"] == a["bulk_hi"]
     if not A.s3:
         big = (1 << 24) + 10
         q("CREATE TABLE wide (i BIGINT)")
@@ -9536,6 +9886,13 @@ def temps():
         and next(r["_row_id"] for r in got if r["id"] == 1) == before[1]
     run("CREATE TEMP TABLE top AS SELECT who, sum(amount) AS total FROM orders GROUP BY who")
     run("CREATE TEMP VIEW mine AS SELECT o.* FROM orders o JOIN picked USING (id)")
+    try:  # (a name given twice: refused as CREATE VIEW refuses it, 42701)
+        run("CREATE TEMP VIEW twice AS SELECT * FROM (SELECT 1 AS x) a CROSS JOIN (SELECT 2 AS x) b")
+        twice = None
+    except Exception as e:
+        twice = (getattr(e, "sqlstate", None), str(e))
+    checks["CREATE TEMP VIEW refuses a name given twice (42701, as CREATE VIEW does)"] = \
+        twice is not None and twice[0] == "42701" and 'column "x" specified more than once' in twice[1]
     joined = rows("SELECT count(*) AS n FROM mine")
     spread = [call(A.port, "POST", f"/sql?spread={s}", b"SELECT count(*) AS n, sum(o.amount) AS s FROM orders o JOIN picked USING (id)", headers={"x-pondra-session": db.session}) for s in (0, 1)]
     checks["TEMP VIEW, CTAS; a query spread over three nodes reading one runs on its node, with the same answer"] = \
@@ -10320,6 +10677,11 @@ def history():
         checks["pondra.table_metrics: a table's versions as its files tell them, rows rising with each file written; a column's range"] = \
             len(tm) >= 6 and [r["rows"] for r in tm] == sorted(r["rows"] for r in tm) and max(r["rows"] for r in tm) >= 60000 \
             and all(r["change"] in ("write", "rewrite") for r in tm) and [r["max"] for r in k] == ["59999"]
+        # pondra.anomalies (step 12, Q2): the seasonal detector says nothing of a table with no weeks behind it, and nothing
+        # was kept of it yet (the monitors' sweep ran as the node started, before it was made)
+        an = q("SELECT kind, what FROM pondra.anomalies WHERE table_name = 't'")
+        seen["anomalies"] = an
+        checks["pondra.anomalies: nothing said of a table with no history"] = an == []
         # Q4 (step 12): in a protected database, a column the history saw read is neither dropped nor renamed (2BP01, naming
         # who read it); one no one read goes; once a deprecated date on it has passed, it goes
         db = (q("SELECT current_database() AS d") or [{}])[0].get("d")
@@ -11856,15 +12218,16 @@ def vieworder():
     # CREATE OR REPLACE of the same query with its columns in another order keeps the rows; anything else makes it again
     ids = lambda t: sorted(r["_row_id"] for r in q(f"SELECT _row_id FROM {t}"))
     m1_ids = ids("m1")
+    in_place = lambda a: isinstance(a, dict) and str(a.get("rows", "")).startswith("kept")  # (its rows kept: CREATE's notice says how every view is kept, M17c)
     kept1 = q("CREATE OR REPLACE MATERIALIZED VIEW m1 AS SELECT x, y, g FROM s WHERE x > 0")
     kept3 = q("CREATE OR REPLACE MATERIALIZED VIEW m3 AS SELECT avg(x) AS ax, g, max(y) AS my FROM s GROUP BY g HAVING count(*) > 0")
     again4 = q("CREATE OR REPLACE MATERIALIZED VIEW m4 AS SELECT median(x::DOUBLE) AS med, g FROM s GROUP BY g")
     again2 = q("CREATE OR REPLACE MATERIALIZED VIEW m2 SCHEDULE '1 hour' AS SELECT g, sum(x) AS sx, count(*) AS n FROM s GROUP BY g")
     want_names.update({"m1": ["x", "y", "g"], "m3": ["ax", "g", "my"], "m4": ["med", "g"], "m2": ["g", "sx", "n"]})
     checks["CREATE OR REPLACE of the same query in another order keeps its rows (the same row ids), a plain one and an avg one"] = \
-        "kept" in str(kept1) and "kept" in str(kept3) and names("m1") == ["x", "y", "g"] and ids("m1") == m1_ids and names("m3") == ["ax", "g", "my"] \
+        in_place(kept1) and in_place(kept3) and names("m1") == ["x", "y", "g"] and ids("m1") == m1_ids and names("m3") == ["ax", "g", "my"] \
         and rows("m1", ["y", "g", "x"]) == want["m1"] and rows("m3", ["g", "my", "ax"]) == want["m3"]
-    checks["a new name or new options make it again, with the same answers"] = "kept" not in str(again4) and "kept" not in str(again2) \
+    checks["a new name or new options make it again, with the same answers"] = not in_place(again4) and not in_place(again2) \
         and until(lambda: rows("m4", ["med", "g"]), want["m4"], 20) == want["m4"] and until(lambda: rows("m2", ["n", "g", "sx"]), want["m2"], 20) == want["m2"] \
         and names("m4") == ["med", "g"] and names("m2") == ["g", "sx", "n"]
     # Refused by name
@@ -12451,7 +12814,7 @@ def viewtext():
     checks["the second node gives the moved text"] = until(lambda: shown("MATERIALIZED VIEW", "mm", A.port + 1), mm_after, 10) == mm_after
     mm_ids = ids("mm")
     replaced = q("CREATE OR REPLACE MATERIALIZED VIEW mm AS\nSELECT g, -- first now\n  sum(x) AS sx,\n  count(*) AS n\nFROM s\nGROUP BY g")
-    checks["CREATE OR REPLACE in another order keeps its rows and shows its own text"] = "kept" in str(replaced) and ids("mm") == mm_ids \
+    checks["CREATE OR REPLACE in another order keeps its rows and shows its own text"] = isinstance(replaced, dict) and str(replaced.get("rows", "")).startswith("kept") and ids("mm") == mm_ids \
         and shown("MATERIALIZED VIEW", "mm") == "CREATE MATERIALIZED VIEW mm AS\nSELECT g, -- first now\n  sum(x) AS sx,\n  count(*) AS n\nFROM s\nGROUP BY g;"
     # The Postgres port keeps it too
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pgp:
@@ -13587,7 +13950,7 @@ def users():
         "boss_tables": as_(A.port, boss, "SELECT name, definition FROM pondra.tables WHERE name IN ('v_orders', 'm_orders') ORDER BY name"),
         "parts": as_(A.port, vee, "SELECT kind, name, definition FROM pondra.parts WHERE object = 'v_orders' ORDER BY name"),
         "boss_parts": as_(A.port, boss, "SELECT kind, name, definition FROM pondra.parts WHERE object = 'v_orders' ORDER BY name"),
-        "flows": as_(A.port, vee, "SELECT name, definition, follows, reads FROM pondra.flows WHERE name = 'sales.m_orders'"),
+        "flows": as_(A.port, vee, "SELECT name, definition, follows, reads, how FROM pondra.flows WHERE name = 'sales.m_orders'"),  # (how: the plan's shape is its code's too, 12-11 audit L7)
         "boss_flows": as_(A.port, boss, "SELECT name, definition, follows FROM pondra.flows WHERE name = 'sales.m_orders'"),
         "location": as_(A.port, vee, "SELECT location FROM pondra.databases"), "boss_location": as_(A.port, boss, "SELECT location FROM pondra.databases"),
         "show_tables": as_(A.port, vee, "SHOW ALL TABLES"),
@@ -14013,12 +14376,19 @@ def read_only():
         except Exception as e:
             return f"ERROR {e}"[:400]
 
-    def mcp_write(auth, q):
-        r = as_(auth, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write", "arguments": {"sql": q}}}), path="/mcp")
+    def mcp_write(auth, q, tool="write"):
+        r = as_(auth, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"sql": q}}}), path="/mcp", timeout=60)
         try:
             return r["result"]["content"][0]["text"]
         except Exception:
             return str(r)[:400]
+
+    def told(auth, body, path="/sql", timeout=60):  # (status, SQLSTATE, words) as the HTTP door answers, a refusal included
+        import http.client as web  # (this mode's `http` is the HTTP door's answers)
+        c = web.HTTPConnection("127.0.0.1", A.port, timeout=timeout)
+        c.request("POST", path, body.encode(), {"Authorization": auth})
+        r = c.getresponse()
+        return r.status, r.getheader("x-pondra-sqlstate"), r.read().decode(errors="replace")
 
     def produce(who, password, topic, value):
         pr = KafkaProducer(bootstrap_servers=f"127.0.0.1:{A.port + 20}", security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN",
@@ -14096,6 +14466,10 @@ def read_only():
     checks["Flight SQL's writes are refused, naming READ ONLY"] = "is READ ONLY" in doors["flight insert"] and "is READ ONLY" in doors["flight delete"]
     checks["MCP's write tool is refused, naming READ ONLY"] = "is READ ONLY" in doors["mcp write"]
     checks["a Kafka produce into notes is refused: it is not delivered"] = doors["kafka produce"].startswith("ERROR")
+    # Rows through /append: refused at the door as every write is, 403 with 42501 and naming READ ONLY (L6's set C probes, 12-12)
+    appended = told(bot, json.dumps({"id": 3, "body": "append"}), path="/append/notes")
+    checks["its rows through /append are refused: 403, x-pondra-sqlstate 42501, naming READ ONLY"] = \
+        appended[:2] == (403, "42501") and "is READ ONLY" in appended[2]
     # CALL: a procedure that only reads runs; one that writes is refused at its INSERT, each statement checked as the caller's
     called = {"peek": as_(bot, "CALL peek()"), "jot": as_(bot, "CALL jot()")}
     checks["a CALL runs for a READ ONLY user when the procedure only reads"] = "ERROR" not in str(called["peek"])
@@ -14104,8 +14478,11 @@ def read_only():
     kept = as_(boss, "SELECT id, body FROM notes ORDER BY id")
     checks["every refused write changed nothing: notes still holds its one row"] = kept == [{"id": 1, "body": "first"}]
     # The role's one-second STATEMENT_TIMEOUT reaches its member
-    slow = as_(bot, "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)", timeout=60)
-    checks["bot's long query is stopped by its role's one-second STATEMENT_TIMEOUT, with a message starting quota:"] = "quota:" in str(slow)
+    long = "SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)"
+    slow, mcp_slow = told(bot, long), mcp_write(bot, long, tool="query")
+    checks["bot's long query is stopped by its role's one-second STATEMENT_TIMEOUT, with a message starting quota:, and 57014 as over "
+           "Postgres: HTTP 503 with x-pondra-sqlstate 57014, MCP's SQLSTATE 57014"] = \
+        slow[:2] == (503, "57014") and "quota:" in slow[2] and mcp_slow.startswith("SQLSTATE 57014") and "quota:" in mcp_slow
     # A superuser holding the role takes no option from it
     boss_in = as_(boss, "INSERT INTO notes VALUES (7, 'boss')")
     checks["a superuser holding the role takes no option from it: its INSERT into notes works"] = isinstance(boss_in, dict) and boss_in.get("rows") == 1
@@ -14116,7 +14493,7 @@ def read_only():
     back = as_(bot, "INSERT INTO notes VALUES (8, 'back')")
     checks["after ALTER ROLE agent READ WRITE, bot's INSERT into notes works"] = "ERROR" not in str(altered) and isinstance(back, dict) and back.get("rows") == 1
     info = {"setup": setup, "reads": reads, "http": http, "pg": pg_refused, "temp": temp, "var": var, "doors": doors, "called": called,
-            "kept": kept, "slow": str(slow)[:300], "boss_in": boss_in, "flags": flags, "altered": altered, "back": back}
+            "kept": kept, "slow": str(slow)[:300], "mcp_slow": mcp_slow[:300], "appended": appended, "boss_in": boss_in, "flags": flags, "altered": altered, "back": back}
     a.kill()
     ok = all(v is True for v in checks.values())
     print(json.dumps({"read_only": checks, "ok": ok, "info": info}, indent=1, default=str))
@@ -14130,7 +14507,8 @@ def max_rows():
     tightest (smallest nonzero) of its own and its roles' MAX_ROWS, a superuser to none; any answer SENT TO A CLIENT has at most
     n rows, and when it had more it is cut and the door says so (x-pondra-cut and a WARNING notice over HTTP, pondra.cut in an
     Arrow or Flight SQL schema, "cut" in a typed body, a WARNING notice over Postgres, notices over MCP); a cut answer is never
-    served from a cache unmarked; a write runs whole; a bad MAX_ROWS is refused with a message saying why."""
+    served from a cache unmarked; a write runs whole, and its own answer (RETURNING, a writing WITH's) is cut too; a stream of a
+    table's rows whole (which has no end to cut at) is refused at every door; a bad MAX_ROWS is refused with a message saying why."""
     import base64, psycopg
     import adbc_driver_flightsql.dbapi as adbc
     import pyarrow.ipc as ipc
@@ -14339,6 +14717,78 @@ def max_rows():
     info["writes fed"] = fed
     checks["a write reads whole: ann's writing WITH and a script's FOR loop each insert all 10 rows into u (11-20 audit H1)"] = \
         all(f["count"] == [{"n": 10}] for f in fed.values())
+    # (12-12, set C of the agent benchmark: a write's own answer is a door's answer too, cut as a query's is, `app::cut`. Before,
+    # ann's RETURNING and a writing WITH's answer sent her all 10 rows. Its write still runs whole; Postgres's tag counts the
+    # rows sent, as pgwire counts any rows)
+    returned = {}
+    for name, q in [("RETURNING", "INSERT INTO u SELECT id FROM t RETURNING id"),
+                    ("a WITH's query", "WITH ins AS (INSERT INTO u SELECT id FROM t RETURNING id) SELECT id FROM ins ORDER BY id"),
+                    ("a WITH's RETURNING", "WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")]:
+        as_(boss, "DELETE FROM u")
+        sr, hr, br = raw(ann, q)
+        returned[name] = {"status": sr, "rows": jload(br), "cut": hr.get("x-pondra-cut"), "notices": notes_of(hr), "count": as_(boss, "SELECT count(*) AS n FROM u")}
+    pg_returned = {}
+    try:
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        pc.add_notice_handler(lambda d: pg_returned.setdefault("notices", []).append((d.severity, d.message_primary)))
+        cur = pc.execute("INSERT INTO u SELECT id FROM t RETURNING id")
+        pg_returned.update(rows=cur.fetchall(), tag=cur.statusmessage)
+        pc.close()
+    except Exception as e:
+        pg_returned["error"] = str(e)[:300]
+    pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    pg_with = {}  # (the 12-14 audit M9: a writing WITH's RETURNING counts as a bare one does)
+    try:
+        as_(boss, "DELETE FROM u")
+        pc = pg()
+        cur = pc.execute("WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")
+        pg_with.update(rows=len(cur.fetchall()), tag=cur.statusmessage)
+        pc.close()
+    except Exception as e:
+        pg_with["error"] = str(e)[:300]
+    pg_with["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    fl_returned = {}  # (the 12-13 audit M6's Flight half, and the 12-14 audit M9's WITH: an update's count is the rows written, `statement::run_count`)
+    for form, q in [("bare", "INSERT INTO u SELECT id FROM t RETURNING id"), ("with", "WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")]:
+        got = fl_returned[form] = {}
+        try:
+            as_(boss, "DELETE FROM u")
+            conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW}, autocommit=True)  # (else ADBC opens a transaction, rolled back at close)
+            try:
+                cur = conn.cursor()  # (held: a cursor let go closes its statement)
+                cur.adbc_statement.set_sql_query(q)
+                got["update count"] = cur.adbc_statement.execute_update()
+                cur.close()
+            finally:
+                conn.close()
+        except Exception as e:
+            got["error"] = str(e)[:300]
+        got["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    locked = {}  # (L3's review: SELECT … FOR UPDATE in a transaction is answered by txn::locked_read, not run_query)
+    try:
+        as_(boss, "GRANT UPDATE ON u TO ann")  # (FOR UPDATE asks UPDATE, as Postgres's does; u holds the 10 rows just written)
+        pc = pg(autocommit=False)
+        pc.add_notice_handler(lambda d: locked.setdefault("notices", []).append((d.severity, d.message_primary)))
+        locked["rows"] = pc.execute("SELECT id FROM u FOR UPDATE").fetchall()
+        pc.rollback()
+        pc.close()
+    except Exception as e:
+        locked["error"] = str(e)[:300]
+    finally:
+        as_(boss, "REVOKE UPDATE ON u FROM ann")
+    info["returned"] = {"http": returned, "pg": pg_returned, "pg with": pg_with, "flight": fl_returned, "locked": locked}
+    checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
+        all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
+            and r["count"] == [{"n": 10}] for r in returned.values())
+    checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), all 10 inserted"] = \
+        len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] \
+        and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
+    checks["...and a writing WITH's RETURNING over Postgres: 3 rows sent, its tag INSERT 0 10 (the count its write kept, `Status::rows`), all 10 inserted"] = \
+        pg_with.get("rows") == 3 and pg_with.get("tag") == "INSERT 0 10" and pg_with["count"] == [{"n": 10}]
+    checks["...and over Flight SQL: INSERT … RETURNING and a writing WITH's RETURNING, as updates, count the 10 rows they wrote, not the 3 they may send (`Status::written`), all 10 inserted"] = \
+        all(r.get("update count") == 10 and r["count"] == [{"n": 10}] for r in fl_returned.values())
+    checks["...and a SELECT … FOR UPDATE in a transaction (ann granted UPDATE on u) sends 3 rows after the WARNING"] = \
+        len(locked.get("rows") or []) == 3 and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in locked.get("notices", []))
     # (11-22 audit M1: a live query's answer is a door's answer too, cut as the others are, and its line says so)
     c = http.client.HTTPConnection("127.0.0.1", A.port, timeout=30)
     try:
@@ -14352,6 +14802,41 @@ def max_rows():
     info["live"] = live_line
     checks["GET /live as ann answers 3 rows, its line saying \"cut\": 3 (11-22 audit M1)"] = \
         isinstance(live_line, dict) and live_line.get("cut") == 3 and [r["id"] for r in live_line.get("rows", [])] == [1, 2, 3]
+
+    # (12-12, set C of the agent benchmark: a stream of a table's rows has no end to cut at, so ann may not read one whole,
+    # at any door: `rights::uncut`. Before, /watch and MCP's changes sent her all 10. A key's one row is still hers)
+    for q in ["CREATE TABLE k (id BIGINT PRIMARY KEY, v VARCHAR)", "INSERT INTO k VALUES (1, 'a'), (2, 'b')", "GRANT SELECT ON k TO ann"]:
+        as_(boss, q)
+    whole = {"watch": as_(ann, "", "GET", "/watch/t?after=0", timeout=5), "lookup": as_(ann, "", "GET", "/lookup/k/1"),
+             "iceberg": as_(ann, "", "GET", "/v1/namespaces/default/tables/t")}
+    mc = as_(ann, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "changes", "arguments": {"table": "t", "after": 0}}}), path="/mcp")
+    whole["mcp changes"] = mc["result"]["content"][0]["text"] if isinstance(mc, dict) and mc.get("result", {}).get("isError") else f"not refused: {str(mc)[:300]}"
+    try:
+        import pyarrow.flight as pafl
+        fc = pafl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}")
+        fopts = pafl.FlightCallOptions(headers=[fc.authenticate_basic_token("ann", PW)])
+        whole["flight follow"] = f"not refused: {fc.do_get(pafl.Ticket(json.dumps({'table': 't', 'after': 0, 'follow': False}).encode()), fopts).read_all().num_rows} rows"
+    except Exception as e:
+        whole["flight follow"] = f"{type(e).__name__}: {e}"
+    try:
+        import kafka as kp
+        kc = kp.KafkaConsumer(bootstrap_servers=f"127.0.0.1:{A.port + 20}", security_protocol="SASL_PLAINTEXT", sasl_mechanism="PLAIN",
+                              sasl_plain_username="ann", sasl_plain_password=PW, group_id=None, enable_auto_commit=False, consumer_timeout_ms=3000)
+        ktp = kp.TopicPartition("t", 0)
+        kc.assign([ktp])
+        kc.seek_to_beginning(ktp)
+        try:
+            whole["kafka fetch"] = f"not refused: {len(list(kc))} messages"
+        finally:
+            kc.close()
+    except Exception as e:
+        whole["kafka fetch"] = f"{type(e).__name__}: {e}"
+    info["whole"] = whole
+    capped_said = "MAX_ROWS 3 holds ann (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at"
+    checks["a stream of a table's rows whole is refused at every door, saying MAX_ROWS has no end to cut it at: /watch, the Iceberg catalog, MCP's changes, Flight's follow"] = \
+        all(capped_said in str(whole[d]).replace("\\'", "'") for d in ("watch", "iceberg", "mcp changes", "flight follow"))
+    checks["...and a key's one row, which MAX_ROWS never cuts, is served: /lookup/k/1 answers its row"] = whole["lookup"] == [{"id": 1, "v": "a"}]
+    checks["...and Kafka's fetch, TOPIC_AUTHORIZATION_FAILED: no message of t"] = "TopicAuthorization" in whole["kafka fetch"]
 
     # A superuser takes no option from a role
     sb, hb, body_b = raw(boss, "SELECT id FROM t ORDER BY id")
@@ -15194,6 +15679,205 @@ def agent_branch():
     if not ok:
         sys.exit(1)
     return f"agent_branch: WRITES TO BRANCH sends a user's writes to its own branch (bot_agent), every door and main's refusals included, EXPIRING drops it (keeping one with writes for UNDROP), READ ONLY wins, a superuser takes no option, all {len(checks)} checks pass"
+
+
+def telemetry_traces(a, d, small, fport, spans_posts):
+    """The spans of `telemetry` (its node a, the sampler's d, the small queue's e): each statement's span joins the trace its
+    caller named (HTTP's header, MCP's `_meta`, Flight's metadata) under that parent; an untraced statement starts its own
+    trace with no parent; a failed statement's span has its SQLSTATE and the error status; no span from d; e's queue counts
+    its drops and answers every statement; a model call (ai_complete, ai_embed) in a traced statement is a client span under
+    that statement's span, with the usage the stub endpoint reports. Returns its checks."""
+    import pyarrow.flight as fl
+    checks = {}
+    def spans_of(g):
+        return [s for rs in g["json"]["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]]
+    def found(pred):
+        return [s for g in spans_posts() for s in spans_of(g) if pred(s)]
+    def attr(s, k):
+        v = next((a["value"] for a in s.get("attributes", []) if a["key"] == k), None)
+        return None if v is None else v.get("stringValue", v.get("intValue"))
+    def service(g):
+        return {x["key"]: x["value"]["stringValue"] for x in g["json"]["resourceSpans"][0]["resource"]["attributes"]}.get("service.name")
+    tp_http = ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331")
+    tp_mcp = ("1af7651916cd43dd8448eb211c80319d", "c7ad6b7169203332")
+    tp_flight = ("2af7651916cd43dd8448eb211c80319e", "d7ad6b7169203333")
+    call(a.port, "POST", "/sql", b"SELECT 7 AS traced_http", headers={"traceparent": f"00-{tp_http[0]}-{tp_http[1]}-01"})
+    checks["an HTTP statement with a traceparent: its span has that trace and parent, the name SELECT, the door http"] = until(
+        lambda: bool(found(lambda s: s["traceId"] == tp_http[0] and s.get("parentSpanId") == tp_http[1] and s["name"] == "SELECT" and attr(s, "pondra.door") == "http")), True, 25)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query", "arguments": {"sql": "SELECT 21 AS traced_mcp"},
+                       "_meta": {"traceparent": f"00-{tp_mcp[0]}-{tp_mcp[1]}-01"}}}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{a.port}/mcp", data=body, headers={"content-type": "application/json"})
+    mcp_ok = "result" in json.loads(urllib.request.urlopen(req).read())
+    checks["an MCP tools/call with _meta.traceparent answers"] = mcp_ok
+    checks["an MCP statement with _meta.traceparent: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_mcp[0] and s.get("parentSpanId") == tp_mcp[1])), True, 25)
+    opts = fl.FlightCallOptions(headers=[(b"traceparent", f"00-{tp_flight[0]}-{tp_flight[1]}-01".encode())])
+    fl.FlightClient(f"grpc://127.0.0.1:{fport}").do_get(fl.Ticket(json.dumps({"sql": "SELECT 33 AS traced_flight"}).encode()), options=opts).read_all()
+    checks["a Flight statement with the traceparent metadata: its span has that trace"] = until(lambda: bool(found(lambda s: s["traceId"] == tp_flight[0] and s.get("parentSpanId") == tp_flight[1])), True, 25)
+    try:
+        call(a.port, "POST", "/sql", b"SELECT * FROM no_such_table")
+    except RuntimeError:
+        pass  # (the statement fails: its span is the check)
+    checks["a failing statement's span: db.response.status_code 42P01 and status 2"] = until(lambda: bool(found(
+        lambda s: attr(s, "db.response.status_code") == "42P01" and s.get("status", {}).get("code") == 2)), True, 25)
+    sql(a.port, "SELECT 11 AS untraced")
+    tp_ai = ("3af7651916cd43dd8448eb211c80319f", "e7ad6b7169203334")
+    tp_emb = ("4af7651916cd43dd8448eb211c80319a", "f7ad6b7169203335")
+    call(a.port, "POST", "/sql", b"SELECT ai_complete(x) AS a FROM (VALUES ('hi')) t(x)", headers={"traceparent": f"00-{tp_ai[0]}-{tp_ai[1]}-01"})
+    call(a.port, "POST", "/sql", b"SELECT ai_embed(x) AS e FROM (VALUES ('hi')) t(x)", headers={"traceparent": f"00-{tp_emb[0]}-{tp_emb[1]}-01"})
+    def statement_ids(tp):  # the SELECT spans of the caller's trace that are children of the caller's span
+        return {s["spanId"] for s in found(lambda s: s["traceId"] == tp[0] and s.get("parentSpanId") == tp[1] and s["name"] == "SELECT")}
+    def model_call(tp, name, **attrs):  # a client span named `name` in the trace, a child of its statement's span, with `attrs`
+        ids = statement_ids(tp)
+        return found(lambda s: s["traceId"] == tp[0] and s["name"] == name and s.get("kind") == 3 and s.get("parentSpanId") in ids
+                     and all(attr(s, k) == v for k, v in attrs.items()))
+    checks["ai_complete in a traced statement: its model call is a client span named chat llama3.2, a child of the statement's span, with 5 input and 7 output tokens and the response model stub-model"] = until(
+        lambda: bool(model_call(tp_ai, "chat llama3.2", **{"gen_ai.usage.input_tokens": "5", "gen_ai.usage.output_tokens": "7", "gen_ai.response.model": "stub-model"})), True, 25)
+    checks["ai_embed in a traced statement: its model call is a client span named embeddings nomic-embed-text, a child of the statement's span, with 3 input tokens"] = until(
+        lambda: bool(model_call(tp_emb, "embeddings nomic-embed-text", **{"gen_ai.usage.input_tokens": "3"})), True, 25)
+    checks["a statement with no traceparent starts its own trace: no parent, a 32-digit trace"] = until(lambda: bool(found(
+        lambda s: "parentSpanId" not in s and len(s["traceId"]) == 32 and s["traceId"] not in (tp_http[0], tp_mcp[0], tp_flight[0]) and attr(s, "pondra.door") == "http")), True, 25)
+    sql(d.port, "SELECT 1 AS sampled_off")
+    # (a model call in a statement whose span isn't kept makes none: d keeps no trace, and a's caller says "not sampled")
+    checks["ai_complete on a node that keeps no trace answers (its model call made)"] = sql(d.port, "SELECT ai_complete(x) AS a FROM (VALUES ('hi')) t(x)") == [{"a": "ok"}]
+    tp_off = ("5af7651916cd43dd8448eb211c80319b", "a7ad6b7169203336")
+    call(a.port, "POST", "/sql", b"SELECT ai_complete(x) AS a FROM (VALUES ('off')) t(x)", headers={"traceparent": f"00-{tp_off[0]}-{tp_off[1]}-00"})
+    time.sleep(12)
+    checks["a node with OTEL_TRACES_SAMPLER=always_off sends no span, not even for a model call"] = not any(service(g) == "sampled-off" for g in spans_posts())
+    checks["a model call in a statement its caller didn't sample makes no span: nothing in that trace"] = not found(lambda s: s["traceId"] == tp_off[0])
+    checks["the small queue answers every statement"] = all(sql(small.port, f"SELECT {i} AS n") == [{"n": i}] for i in range(20))
+    checks["a node with OTEL_BSP_MAX_QUEUE_SIZE=2 counts the spans it drops (pondra_spans_dropped_total >= 1)"] = until(
+        lambda: metrics_of(small.port).get("pondra_spans_dropped_total", 0) >= 1, True, 30)
+    return checks
+
+
+def telemetry():
+    """OpenTelemetry (`OTEL_*`, OTLP/HTTP JSON): a node pushes the metrics GET /metrics says to the collector its environment
+    names, to `/v1/metrics`, with the headers and resource its variables give and the content type JSON; a node with no
+    endpoint sends nothing; a collector that refuses or can't be reached counts a failed job (background_failures_total
+    {job="telemetry"}) and the node goes on answering SQL. Its spans (`/v1/traces`): a statement a caller sent with a
+    traceparent (HTTP's header, MCP's `_meta`, Flight's metadata) joins that trace under that parent; a statement with none
+    starts its own; a failed one's span carries its SQLSTATE and error status; the sampler and the queue's size decide
+    which spans go, and a full queue is counted (pondra_spans_dropped_total)."""
+    import socket, http.server
+    def free_port(start):  # (a port nothing binds, below 32768)
+        for p in range(start, 32768):
+            with socket.socket() as s:
+                try:
+                    s.bind(("127.0.0.1", p))
+                    return p
+                except OSError:
+                    pass
+        raise RuntimeError("no free port below 32768")
+    got = []  # each POST the receiver took: its path, its headers (lower case) and its JSON
+
+    class Receiver(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            got.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "json": json.loads(raw) if raw else None})
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    rp = free_port(A.port + 40)
+    recv = http.server.ThreadingHTTPServer(("127.0.0.1", rp), Receiver)
+    threading.Thread(target=recv.serve_forever, daemon=True).start()
+    closed = free_port(rp + 1)  # (nothing listens on it: a push there is refused)
+    posts = lambda: [g for g in got if g["path"] == "/v1/metrics"]
+    pushed = lambda name: [m for g in posts()[-1:] for rm in g["json"]["resourceMetrics"] for sm in rm["scopeMetrics"] for m in sm["metrics"] if m["name"] == name]
+    tposts_of = lambda got_: [g for g in got_ if g["path"] == "/v1/traces"]
+    def resource(g):
+        return {a["key"]: a["value"]["stringValue"] for a in g["json"]["resourceMetrics"][0]["resource"]["attributes"]}
+    checks, info = {}, {"exceptions": []}
+    class Model(http.server.BaseHTTPRequestHandler):  # a stub OpenAI-compatible endpoint: a chat reply and an embeddings reply
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if self.path == "/v1/chat/completions":
+                out = {"model": "stub-model", "choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}
+            elif self.path == "/v1/embeddings":
+                out = {"model": "stub-embed", "data": [{"index": i, "embedding": [0.1, 0.2]} for i, _ in enumerate(body["input"])], "usage": {"prompt_tokens": 3}}
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    ai_port = free_port(A.port + 80)  # (the stub endpoint node a's ai_complete and ai_embed call: PONDRA_AI_URL)
+    ai_srv = http.server.ThreadingHTTPServer(("127.0.0.1", ai_port), Model)
+    threading.Thread(target=ai_srv.serve_forever, daemon=True).start()
+    A_env = {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_METRIC_EXPORT_INTERVAL": "1000", "OTEL_EXPORTER_OTLP_HEADERS": "x-key=abc%20d",
+             "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=test", "OTEL_SERVICE_NAME": "pondra", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "",
+             "PONDRA_AI_URL": f"http://127.0.0.1:{ai_port}/v1"}
+    # (an empty value is no value: nothing of the environment's OTEL_* is read by mistake)
+    none = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "", "OTEL_SERVICE_NAME": "other-service"}
+    fport = free_port(A.port + 60)  # (a's Flight port: its statements' spans through the metadata `traceparent`)
+    a = Node(new_lake(), A.port, env=A_env, flight=f"127.0.0.1:{fport}").start()
+    b = Node(new_lake(), A.port + 1, env=none).start()
+    c = Node(new_lake(), A.port + 2, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{closed}", "OTEL_METRIC_EXPORT_INTERVAL": "1000"}).start()
+    # d samples nothing (always_off: no span at all); e's queue holds two spans, so a run of twenty drops the rest and counts them
+    d = Node(new_lake(), A.port + 3, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "sampled-off", "OTEL_TRACES_SAMPLER": "always_off",
+                                           "PONDRA_AI_URL": f"http://127.0.0.1:{ai_port}/v1"}).start()
+    small = Node(new_lake(), A.port + 4, env={**none, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{rp}", "OTEL_SERVICE_NAME": "queue-two", "OTEL_BSP_MAX_QUEUE_SIZE": "2"}).start()
+    try:
+        checks["a POST to /v1/metrics within 25 s"] = until(lambda: bool(posts()), True, 25)
+        if posts():
+            g = posts()[0]
+            checks["the content type is JSON"] = g["headers"].get("content-type", "").startswith("application/json")
+            checks["the x-key header is 'abc d' (its value percent-decoded)"] = g["headers"].get("x-key") == "abc d"
+            res = resource(g)
+            checks["the resource has service.name = pondra"] = res.get("service.name") == "pondra"
+            checks["the resource has deployment.environment = test (OTEL_RESOURCE_ATTRIBUTES)"] = res.get("deployment.environment") == "test"
+            said = {k.split("{")[0] for k in metrics_of(A.port)}
+            sent = {m["name"] for g in posts() for rm in g["json"]["resourceMetrics"] for sm in rm["scopeMetrics"] for m in sm["metrics"]}
+            checks["every metric name pushed is a name GET /metrics says"] = bool(sent) and sent <= said
+            info["pushed names"] = sorted(sent)
+            # A write moves rows_in; a push after it carries the value GET /metrics gives now.
+            sql(A.port, "CREATE TABLE t (x BIGINT)")
+            n0 = len(posts())
+            sql(A.port, "INSERT INTO t VALUES (1)")
+            checks["a push after an INSERT comes (a later one than the first)"] = until(lambda: len(posts()) >= n0 + 2, True, 25)
+            now = metrics_of(A.port)["pondra_rows_in_total"]
+            got_rows = [m["sum"]["dataPoints"][0]["asDouble"] for m in pushed("pondra_rows_in_total")]
+            checks["pondra_rows_in_total in the latest push equals GET /metrics' value"] = got_rows == [now] and now >= 1
+            info["rows_in_total"] = {"pushed": got_rows, "metrics": now}
+    except Exception as e:
+        info["exceptions"].append(f"telemetry: {e}"[:300])
+    try:
+        checks.update(telemetry_traces(a, d, small, fport, lambda: tposts_of(got)))
+    except Exception as ex:
+        info["exceptions"].append(f"telemetry traces: {ex}"[:300])
+    try:
+        time.sleep(3)
+        checks["a node with no endpoint sends nothing: the receiver gets nothing from it in 3 s"] = not any(
+        (resource(g) if "resourceMetrics" in g["json"] else {}).get("service.name") == "other-service" for g in got)
+        checks["the node with no endpoint still answers SQL"] = sql(b.port, "SELECT 1 AS one") == [{"one": 1}]
+        key = 'pondra_background_failures_total{job="telemetry"}'
+        checks["a collector at a closed port counts a failed telemetry job within 30 s"] = until(lambda: metrics_of(c.port).get(key, 0) >= 1, True, 30)
+        info["failures"] = metrics_of(c.port).get(key)
+        checks["the node with a closed collector answers SQL"] = sql(c.port, "SELECT 1 AS one") == [{"one": 1}]
+    except Exception as e:
+        info["exceptions"].append(f"telemetry: {e}"[:300])
+    finally:
+        for n in (a, b, c, d, small):
+            n.stop()
+        recv.shutdown()
+        ai_srv.shutdown()
+    ok = all(v is True for v in checks.values()) and not info["exceptions"]
+    print(json.dumps({"telemetry": checks, "ok": ok, "info": info}, indent=1, default=str))
+    if not ok:
+        sys.exit(1)
+    return f"telemetry: a node pushes its metrics as OTLP JSON to the collector its environment names, and sends nothing without one; all {len(checks)} checks pass"
 
 
 def idle_cost():
@@ -20444,11 +21128,14 @@ def begin():
             c.execute(f"INSERT INTO {t('w')} VALUES (1)")
             noted = any("before this write" in m for m in notes)
             c.execute("ROLLBACK")
-            r["written"] = (noted, rows(o, t("w")))
+            # (the hidden tk and w go a moment after their answers: the lake's count waits for rolled's n0 and the three kept
+            # (s, pt and the other session's tk), so the follower's `made` and T9 count from a lake without them. The follower
+            # once read its n0 while the leader's w was still counted; w's drop and its own hidden table left it n0: 0, not 1)
+            r["written"] = (noted, rows(o, t("w")), settled(n0 + 3))
         t10[door] = r
     info["t10"] = t10
     want10 = {"made": (([], "42P01", 1), [], [(1, "a")], True), "rolled": ("42P01", "42P01", True, "42P01"), "again": ([(1, 5)], None),
-              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (False, "42P01")}
+              "partitioned": ("42P01", [(1, 2)]), "taken": ("42P07", []), "written": (False, "42P01", True)}
     checks["A CREATE TABLE with a key, an identity, a CHECK or partitions in a transaction is its own until COMMIT (T10, leader and follower): others read no table until COMMIT, then the table, its identity numbering from 1; ROLLBACK leaves neither the table nor its sequence; no notice; another session's CREATE of its name meanwhile refuses the COMMIT (42P07)"] = \
         all(t10[d] == want10 for d in ("leader", "follower"))
     # (step 10, T9) A write to a table the transaction's CREATE TABLE made under a hidden name is kept under the name, as any
@@ -35359,10 +36046,15 @@ def doors():
                         out.append(None)
                         continue
                     cur.execute(st)
+                    if cur.description is None:  # (a statement that gives no columns gives no rows: None, as HTTP's answer is)
+                        out.append(None)
+                        continue
                     try:
                         out.append([list(r) for r in cur.fetchall()])
-                    except Exception:
-                        out.append(None)
+                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words; any other fetch error is reported)
+                        if not txn and "reads only" in str(e):
+                            return "refused: " + str(e).splitlines()[0][:160]
+                        raise
         except Exception as e:
             meta = {(k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v) for k, v in (getattr(e, "details", None) or [])}  # (ADBC: the status's metadata)
             return meta.get("x-pondra-sqlstate") or "refused: " + str(e).splitlines()[0][:160]
@@ -35413,7 +36105,7 @@ finally {{ await db.close?.(); }}"""
             elif table is not None and table["borders"] == 2 and line.startswith("|"):
                 cells = [c.strip() for c in line.strip().strip("|").split("|")]
                 table["rows"].append([int(c) if re.fullmatch(r"-?\d+", c) else c for c in cells])
-            elif line.strip() and table is None:
+            elif line.strip() and table is None and line.lstrip().startswith("{"):  # (an outcome; a notice is text, before it)
                 out.append(None)
         return out
     # The shell prints its errors without a SQLSTATE (the header `x-pondra-sqlstate` carries it), so the
@@ -35460,7 +36152,10 @@ finally {{ await db.close?.(); }}"""
     browser = chromium(pw)
     via = {"http": via_http, "python": via_python, "postgres": via_postgres, "flight": via_flight, "javascript": via_javascript, "mcp": via_mcp, "cli": via_cli, "console": via_console}
     matrix, checks = {}, {}
-    no_session = {"USE a schema": {"flight"}}  # (USE needs a session: Flight SQL has none, so it's refused by name there)
+    # (USE needs a session: Flight SQL has none, so it's refused by name there. Both this and docs/doors.json's temporary
+    # functions and secrets at flight rest on that rule, but they test different statements: USE is no statement entry
+    # (`pondra.statements` lists none), so no generated row can list it, and this hand feature is its check at Flight.)
+    no_session = {"USE a schema": {"flight"}}
     for i, door in enumerate(DOORS):
         for name, (stmts, right) in features(i + 1).items():
             try:
@@ -35475,6 +36170,104 @@ finally {{ await db.close?.(); }}"""
             refused = isinstance(got, str) and ("session" in got or got.startswith("refused") or got == "0A000")
             cell = "ok" if ok else ("refused" if refused and door in no_session.get(name, ()) else "WRONG")
             matrix.setdefault(name, {})[door] = cell if cell != "WRONG" else f"WRONG: {str(got)[:120]}"
+    # The generated rows (D1): `pondra.statements`, read over HTTP once. Each refused entry's words (its example if it has
+    # one, else its statement with each `…` as `d_x`) run at every door, which must answer its code and, where the door
+    # gives the message, its words (HTTP's: the entry's `refused` text). Each taken entry's example runs at every door, in
+    # one session a door, with `{n}` a name of that door's (`g<door><row>`). HTTP's answers are the reference, and a door
+    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with RESET ALL
+    # and a marker after each script (a session's USE or SET leaks into no other example); a batch that errs runs each of its
+    # scripts again alone. HTTP's last answer of an example must be rows, or the example shows nothing and fails.
+    listing = q("SELECT statement, refused, example, code FROM pondra.statements")
+    doors_json = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "doors.json")))
+    listed = {(d["door"], d["statement"]): d for d in doors_json["differences"]}
+    refused_rows = [r for r in listing if r.get("refused") is not None]
+    taken_rows = [r for r in listing if r.get("refused") is None and r.get("example") is not None]
+    without_example = sum(1 for r in listing if r.get("refused") is None and r.get("example") is None)
+    def norm(answers):  # (a door's answers as text cells: a door that gives an integer as text reads alike)
+        return [None if a is None else [[str(c) for c in r] for r in a] for a in answers]
+    def cell_of(name, door, reference, got, words=None):
+        d = listed.get((door, name))
+        if isinstance(reference, str):  # (a refusal: the code, or the words of the refusal)
+            same = got == reference or (words is not None and isinstance(got, str) and got.startswith("refused") and words in got)
+        else:
+            def counted(a, h):  # (a statement with no rows is None at HTTP; a door may say what it wrote instead: n, or [[n]])
+                return h is None and (isinstance(a, int) or a is None or (isinstance(a, list) and len(a) == 1 and len(a[0]) == 1 and str(a[0][0]).isdigit()))
+            try:
+                same = isinstance(got, list) and len(got) == len(reference) and all(
+                    counted(a, h) or norm([a]) == norm([h]) for a, h in zip(got, reference))
+            except (TypeError, ValueError):  # (an answer that is no rows: shown as it came)
+                return f"WRONG: answers {str(got)[:120]}"
+        if same:
+            return "WRONG: listed, but it no longer differs" if d else "ok"
+        if d and (got == d["code"] or (d.get("words") and isinstance(got, str) and d["words"] in got)):
+            return "listed"
+        return f"WRONG: {str(got)[:120]}"
+    def run(door, script):
+        try:
+            return via[door](script)
+        except Exception as e:
+            return "error: " + str(e)[:160]
+    def named(stmts, i, j, again=""):  # (the statements of one example with its names: door i's, row j's; `again` marks a script run again alone)
+        return [s.replace("{n}", f"g{i}{j}{again}") for s in stmts]
+    gen_matrix, gen_passed, gen_total = {}, 0, 0
+    looked = set()  # (door, statement) of each listing a row ran: a listing none runs is stale (below)
+    for r in refused_rows:
+        script = [r.get("example")] if r.get("example") else [r["statement"].replace("…", "d_x")]
+        reference = run("http", script)
+        looked.update((door, r["statement"]) for door in DOORS)
+        words = r.get("refused")[:100]  # (the lake's words, as a door's text cuts them short)
+        gen_total += 1
+        row = {door: cell_of(r["statement"], door, reference, run(door, script), words) for door in DOORS}
+        if reference != r.get("code"):  # (HTTP itself doesn't refuse it by the code the entry says)
+            row = {door: f"WRONG: HTTP answers {reference}, not {r['code']}" for door in DOORS}
+        gen_matrix[f"refused: {r['statement']}"] = row
+        gen_passed += all(v in ("ok", "listed") for v in row.values())
+    marker = lambda k: f"SELECT 'entry {k}' AS pondra_entry"
+    def batched(door, i):
+        stmts = []
+        for j, r in enumerate(taken_rows):  # (RESET ALL before each marker: a USE or SET of one example is not the next one's; its answer comes before the marker)
+            stmts += named(r.get("example").split(";\n"), i, j) + ["RESET ALL", marker(j)]
+        got = run(door, stmts)
+        if not isinstance(got, list):
+            print(f"generated rows: {door}'s one-process run answered {str(got)[:300]!r}: each script runs alone", file=sys.stderr)
+            return None
+        segments, cur, k = [], [], 0
+        for ans in got:
+            if ans == [["entry %d" % k]]:
+                segments.append(cur[:-1])  # (without RESET ALL's answer, the last before the marker: `{"command":"RESET"}` in the shell)
+                cur, k = [], k + 1
+            else:
+                cur.append(ans)
+        return segments if len(segments) == len(taken_rows) else None
+    batches = {door: batched(door, i) for i, door in enumerate(DOORS) if door in ("cli", "console")}
+    print("generated rows: the shell and the console ran in one process each: " + ", ".join(f"{d} {'batched' if b is not None else 'run script by script'}" for d, b in batches.items()), file=sys.stderr)
+    references = {j: run("http", named(r.get("example").split(";\n"), 0, j)) for j, r in enumerate(taken_rows)}
+    for j, r in enumerate(taken_rows):
+        gen_total += 1
+        reference = references[j]
+        looked.update((door, r["statement"]) for door in DOORS)
+        row = {}
+        for i, door in enumerate(DOORS):
+            if isinstance(reference, str):
+                row[door] = f"WRONG: HTTP refuses the example: {reference}"
+                continue
+            if not reference or reference[-1] is None:  # (HTTP's last answer must be rows: an example that shows nothing fails)
+                row[door] = f"WRONG: HTTP's last answer is no rows, so the example shows nothing"
+                continue
+            if door == "http":  # (the reference itself: its names are already made)
+                got = reference
+            elif batches.get(door) is not None:
+                got = batches[door][j]
+            else:  # (a batched door whose one-process run failed: its objects of the batch are there, so each script runs under names of its own)
+                got = run(door, named(r.get("example").split(";\n"), i, j, "r" if door in batches else ""))
+            row[door] = cell_of(r["statement"], door, reference, got)
+        gen_matrix[r["statement"]] = row
+        gen_passed += all(v in ("ok", "listed") for v in row.values())
+    for name, row in gen_matrix.items():
+        checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
+    stale = [f"{door} {name}" for door, name in listed if (door, name) not in looked]  # (a listing that no row looks up: its example went or was renamed)
+    checks["docs/doors.json: every listing is looked up by a row" + (f" (listed, but no row runs it: {'; '.join(stale)})" if stale else "")] = not stale
+    checks[f"generated rows: {gen_passed} of {gen_total} pass ({without_example} taken entries have no example)"] = gen_passed == gen_total
     browser.close()
     pw.stop()
     shutil.rmtree(shell_dir, ignore_errors=True)
@@ -35486,7 +36279,10 @@ finally {{ await db.close?.(); }}"""
     print(f"{'':{width}}  " + "  ".join(f"{d:10}" for d in DOORS), file=sys.stderr)
     for n, row in matrix.items():
         print(f"{n:{width}}  " + "  ".join(f"{(row[d] if len(row[d]) < 10 else 'WRONG'):10}" for d in DOORS), file=sys.stderr)
-    print(json.dumps({"doors": checks, "ok": ok, "matrix": matrix}, indent=1))
+    print("generated rows (each statement's example, or refused words, at every door):", file=sys.stderr)
+    for n, row in gen_matrix.items():
+        print(f"{n:{width}}  " + "  ".join(f"{(row[d] if len(row[d]) < 10 else 'WRONG'):10}" for d in DOORS), file=sys.stderr)
+    print(json.dumps({"doors": checks, "ok": ok, "matrix": matrix, "generated": gen_matrix}, indent=1))
     if not ok:
         sys.exit(1)
 
@@ -39650,7 +40446,7 @@ def memorylake():
 SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, "hot": 88, "stopped": 77, "guesses": 76,
         "waits": 72, "serverless": 70, "compacting": 70, "upkeep": 150, "kafkas": 50, "crash": 40, "guarded": 39, "answers_big": 38, "kafka": 38,
         "served": 38, "functions": 36, "backpressure": 35, "server": 35, "copies": 32, "finals": 32, "behind": 30,
-        "users": 29, "pace": 25, "found": 24, "doors": 23, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
+        "users": 29, "pace": 25, "found": 24, "doors": 197, "objects": 22, "tails": 21, "fence": 20, "flows": 20,
         "load": 20, "table_checks": 20, "whole_rules": 20, "references": 20, "begin": 18, "live": 17, "refreshed": 16, "fills": 15, "secrets": 15, "history": 14, "lateral": 14,
         "reader": 14, "workspace": 14, "listings": 13, "clients": 12, "publishing": 12, "clusters": 11, "columns": 11,
         "followers": 11, "measures": 11, "sessions": 11, "alter": 10, "catalogs": 10, "files": 10, "procedures": 10,
@@ -39670,7 +40466,7 @@ SECS = {"memory": 240, "patterns": 170, "scale": 143, "matches": 94, "sso": 89, 
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked, own_iceberg, registered, telemetry)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -39890,7 +40686,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "registered", "telemetry"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -39904,7 +40700,7 @@ if __name__ == "__main__":
     ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked, "own_iceberg": own_iceberg, "registered": registered, "telemetry": telemetry}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

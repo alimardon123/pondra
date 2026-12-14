@@ -325,10 +325,18 @@ pub struct Status {
     /// What the statement was, as Postgres's command tag names it (`Kind`): set by the statement's dispatcher
     /// (`routines::one_of`, `one_in`). None: a query (SELECT).
     pub kind: Option<Kind>,
-    /// The tag's count where it isn't rows sent: MOVE's rows moved. (A write's count is `said`'s `rows`.)
+    /// The tag's count where it isn't rows sent: MOVE's rows moved, a RETURNING's rows written (`MAX_ROWS` may send fewer:
+    /// `pg::counted`). (A write with no rows answer counts in `said`'s `rows`.)
     pub rows: Option<u64>,
     /// How the statement changed its session's transaction (BEGIN, COMMIT…), which Postgres's status byte shows.
     pub txn: Option<Txn>,
+}
+
+impl Status {
+    /// The rows its statement wrote, as a door counts them: a write's own count (`said`'s `rows`), else its tag's (`rows`: a
+    /// RETURNING's rows written, a bare one's or a writing WITH's, whatever `MAX_ROWS` sent). None: it said none (a query, a
+    /// CALL). The one rule of Flight SQL's update count (`statement::run_count`) and Postgres's command tag (`pg::done`).
+    pub fn written(&self) -> Option<u64> { self.said.as_ref().and_then(|s| s["rows"].as_u64()).or(self.rows) }
 }
 
 /// An answer taken whole.
@@ -1799,5 +1807,17 @@ mod tests {
         let v = agent_of(&[b], AGENT_BYTES);
         assert_eq!(v["rows"], j!([[null, 1.5, null], [2, null, true]]));
         Ok(())
+    }
+
+    /// The rows a statement wrote, as every door counts them (12-14 audit M9): a write's own count, else a RETURNING's rows
+    /// written (a bare one's or a writing WITH's: its End's `rows`), else none (a query, a CALL).
+    #[test]
+    fn a_statements_rows_written_are_its_own_count_else_its_tags() {
+        let said = |n: u64| Some(j!({"rows": n}));
+        assert_eq!(Status { said: said(4), ..Default::default() }.written(), Some(4), "a write's own count");
+        assert_eq!(Status { rows: Some(10), ..Default::default() }.written(), Some(10), "a RETURNING's rows written, not the rows sent");
+        assert_eq!(Status { said: said(4), rows: Some(10), ..Default::default() }.written(), Some(4), "a write's count first");
+        assert_eq!(Status { said: Some(j!({"job": "x"})), ..Default::default() }.written(), None, "said, but no rows");
+        assert_eq!(Status::default().written(), None, "a query, a CALL");
     }
 }

@@ -142,6 +142,18 @@ tokio::task_local! {
 /// write, a script's loop, a variable or a procedure reads, runs whole, wherever it runs (11-20 audit H1).
 pub async fn answering<F: std::future::Future>(f: F) -> F::Output { ANSWERING.scope((), f).await }
 
+/// A door's answer under `MAX_ROWS n` (`cap`): its first n rows, and when it had more, its batches saying so and the cut
+/// said at every door (`answer::cut`, `answer::cut_said`), and true. The one cut: a query's (`App::run_query`), a write's
+/// RETURNING's and a writing WITH's (`routines::one_of`).
+pub fn cut(batches: Vec<RecordBatch>, cap: Option<u64>) -> anyhow::Result<(Vec<RecordBatch>, bool)> {
+    let Some(n) = cap else { return Ok((batches, false)) };
+    let (batches, cut) = crate::answer::cut(batches, n)?;
+    if cut {
+        crate::routines::heard(crate::answer::cut_said(n));
+    }
+    Ok((batches, cut))
+}
+
 /// The node's turns for queries: `PONDRA_QUERIES` run at once (4 a core, 16 at least), in the order
 /// they asked, and a query that waits `PONDRA_QUEUE_SECS` (60) for one is refused (53300). Without
 /// them a burst of clients ran at once, and the memory they used was DataFusion's to count only in
@@ -270,8 +282,98 @@ impl App {
     /// that reads a list read now (`pondra.metrics`), whose rows this node gathers from every member
     /// (`each_node`). `here_only_for`, for a query planned for `scope`.
     pub async fn here_only_for(&self, query: &str, scope: &crate::rights::Scope) -> bool {
-        crate::query::sent() || crate::lists::now(query) || crate::temp::mentioned(query) || crate::temp::called(query).is_some() || crate::temp::holds_secrets() || crate::past_names::mentioned(query) || crate::change_feed::read(query) || crate::finish::reads_parts(query) || crate::txn::open() || crate::set::any() || crate::vars::mentioned(query) || crate::routines::pinned(&self.lake, query, scope).await || !scope.whole()
-            || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await)
+        self.here_only_why(query, scope).await.is_some()
+    }
+
+    /// The reason `here_only_for` holds for `query`, the first check that does (in its order), with its words (`guard::Why`).
+    pub(crate) async fn here_only_why(&self, query: &str, scope: &crate::rights::Scope) -> Option<crate::guard::Why> {
+        use crate::guard::Why;
+        if crate::query::sent() {
+            return Some(Why::Sent);
+        }
+        if crate::lists::now(query) {
+            return Some(Why::ListNow);
+        }
+        if crate::temp::mentioned(query) {
+            return Some(Why::TempTable);
+        }
+        if let Some(name) = crate::temp::called(query) {
+            return Some(Why::TempCall(name));
+        }
+        if crate::temp::holds_secrets() {
+            return Some(Why::Secrets);
+        }
+        if crate::past_names::mentioned(query) {
+            return Some(Why::Past);
+        }
+        if crate::change_feed::read(query) {
+            return Some(Why::Changes);
+        }
+        if crate::finish::reads_parts(query) {
+            return Some(Why::Parts);
+        }
+        if crate::txn::open() {
+            return Some(Why::Txn);
+        }
+        if crate::set::any() {
+            return Some(Why::Settings);
+        }
+        if crate::vars::mentioned(query) {
+            return Some(Why::Variables);
+        }
+        if crate::routines::pinned(&self.lake, query, scope).await {
+            return Some(Why::Pinned);
+        }
+        if !scope.whole() {
+            return Some(Why::Grants);
+        }
+        if crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await {
+            return Some(Why::CurrentPath);
+        }
+        None
+    }
+
+    /// Where `query` runs, decided once (`spmd::Chosen`): the run path's checks in their order (`spread` "0", typed
+    /// parameters, `here_only_why`, one node), then `spmd::ready`'s. `look`: `Run` probes, counts and prints as a run does;
+    /// `Explain` only says. `tree`: its parse, for the parts planned here (`spmd::Slice::tree`).
+    pub(crate) async fn choose(&self, query: &str, tree: Option<&crate::context::Parsed>, params: &crate::engine::Params, spread: Option<&str>, look: crate::guard::Look, scope: &crate::rights::Scope) -> anyhow::Result<crate::spmd::Chosen> {
+        use crate::guard::Why;
+        use crate::spmd::Chosen;
+        if spread == Some("0") {
+            return Ok(Chosen::Here(Why::SpreadOff));
+        }
+        // (typed parameters: here only, as the nodes it would be sent to are sent its text, which doesn't carry them)
+        if !params.is_empty() {
+            return Ok(Chosen::Here(Why::Params));
+        }
+        if let Some(why) = self.here_only_why(query, scope).await {
+            return Ok(Chosen::Here(why));
+        }
+        let over = match crate::spmd::Over::of(&*self.members, &self.lake, query, tree).await {
+            Ok(over) => over,
+            Err(e) => return Ok(Chosen::Refused(e)),
+        };
+        if over.live < 2 {
+            return Ok(Chosen::Here(Why::OneNode));
+        }
+        // (boxed: a query on one node carries none of its future)
+        match Box::pin(crate::spmd::ready(&self.lake, &over, self.members.me(), query, tree, spread == Some("1"), look, scope)).await? {
+            Ok(ready) => Ok(Chosen::May(over, ready)),
+            Err(why) => Ok(Chosen::Here(why)),
+        }
+    }
+
+    /// Where a plain EXPLAIN's query would run, and why, said without running anything (`choose` as `Look::Explain`, then
+    /// `spmd::would`). It never fails the EXPLAIN: an error is its reason (`Why::Failed`).
+    pub(crate) async fn choice(&self, query: &str, params: &crate::engine::Params, spread: Option<&str>, scope: &crate::rights::Scope) -> crate::guard::Choice {
+        use crate::spmd::Chosen;
+        let said = match self.choose(query, None, params, spread, crate::guard::Look::Explain, scope).await {
+            Ok(Chosen::Here(why)) => return crate::guard::Choice::here(why),
+            Ok(Chosen::May(over, ready)) => Box::pin(crate::spmd::would(&self.lake, &over, ready, self.members.me(), query, scope)).await,
+            Ok(Chosen::Refused(e)) => Err(e),
+            Err(e) => Err(e),
+        };
+        said.unwrap_or_else(|e| crate::guard::Choice::here(crate::guard::Why::Failed(format!("{e:#}"))))
     }
 
     /// A query on one of the node's turns (`TURNS`): a query run inside another one this task runs
@@ -306,21 +408,35 @@ impl App {
             // (a plain EXPLAIN ANALYZE spreads as its query would, and answers what each member's steps ran: step 11.2)
             let analyzed = crate::explain::analyzed(query, tree);
             let spread_sql = analyzed.as_deref().unwrap_or(query);
-            // (typed parameters: here only, as the nodes it would be sent to are sent its text, which doesn't carry them)
-            let over = if spread == Some("0") || !params.is_empty() || self.here_only_for(spread_sql, scope).await { crate::spmd::Over::here() } else { crate::spmd::Over::of(&*self.members) };
-            // (boxed, and only with nodes to spread over: its future is 300 KB, which every query on one node carried)
-            let spread_out = match over.live > 1 {
-                // (the parse goes along for the parts planned here (`spmd::Slice::tree`); an EXPLAIN ANALYZE spreads
-                // its query, another text, parsed where it is planned)
-                true => Box::pin(crate::spmd::query(&self.lake, &over, self.members.me(), spread_sql, tree.filter(|_| analyzed.is_none()), spread == Some("1"), analyzed.is_some(), scope)).await,
-                false => Ok(None),
+            // (a plain EXPLAIN on a cluster says where its query would run, and why: `choice`, said and not run (E1))
+            let told: Option<Vec<(String, String)>> = match explained && analyzed.is_none() && self.members.nodes().len() > 1 {
+                true => match crate::explain::plain(query, tree) {
+                    Some(q) => Some(Box::pin(self.choice(&q, params, spread, scope)).await.rows()), // (rows at once: 24 B held, not a Choice)
+                    None => None,
+                },
+                false => None,
+            };
+            let me = self.members.me();
+            // (the parse goes along for the parts planned here (`spmd::Slice::tree`); an EXPLAIN ANALYZE spreads its query,
+            // another text, parsed where it is planned)
+            let spread_tree = tree.filter(|_| analyzed.is_none());
+            // (`choose` keeps it here, or says where it may spread; the spread is boxed, and only with nodes to spread over: its
+            // future is 300 KB, which every query on one node carried)
+            let (over, spread_out) = match self.choose(spread_sql, spread_tree, params, spread, crate::guard::Look::Run, scope).await {
+                Ok(crate::spmd::Chosen::May(over, ready)) => {
+                    let out = Box::pin(crate::spmd::query(&self.lake, &over, me, spread_sql, spread_tree, ready, analyzed.is_some(), scope)).await;
+                    (over, out)
+                }
+                Ok(crate::spmd::Chosen::Here(_)) => (crate::spmd::Over::here(), Ok(None)),
+                Ok(crate::spmd::Chosen::Refused(e)) => return Err(e), // (refused by name, before any work: not run here)
+                Err(e) => (crate::spmd::Over::here(), Err(e)),
             };
             match spread_out {
                 Ok(Some(batches)) => {
                     crate::chosen::note(|| format!("spread over {} nodes", over.nodes.len()));
                     crate::guard::ran_spread(&self.lake, spread_sql, start.elapsed()); // (an EXPLAIN ANALYZE's time is its query's: it ran its spread plan)
                     crate::history::spread(over.nodes.len());
-                    return Ok((batches, true));
+                    return Ok((batches, true, None));
                 }
                 Ok(None) => crate::chosen::note(|| "here".into()),
                 Err(e) => {
@@ -341,8 +457,7 @@ impl App {
             let out = crate::query::frugally(&self.lake.node, &ctx, |ctx| async move {
                 let df = crate::engine::sql_from(&ctx, query, parse.get(), params).await?; // (from its parse, handed down or made for what it names)
                 crate::query::mark("parsed to logical plan");
-                let (state, logical) = df.into_parts();
-                crate::history::named_columns(&logical); // (as SQL named them, before the planner's rules moved any)
+                let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
                 let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
                 let logical = state.optimize(&logical)?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
                 crate::query::mark("optimized plan");
@@ -367,7 +482,7 @@ impl App {
                 };
                 crate::guard::ran_here(&self.lake, query, bytes, took);
             }
-            Ok((out, false))
+            Ok((out, false, told))
         });
         let requests = crate::requests::Requests::within_current(); // (its bucket requests, its statement's too: EXPLAIN ANALYZE says them)
         let run = crate::requests::counting(requests.clone(), run);
@@ -375,29 +490,25 @@ impl App {
         add(&m.queries, 1);
         add(&m.query_us, start.elapsed().as_micros() as u64);
         match out {
-            Ok((batches, spread)) => {
+            Ok((batches, spread, told)) => {
                 let handed = crate::query::handed(); // (rows sent in pieces: the batches went to the door, which holds none here)
                 if handed.is_none() {
                     crate::learned::ran(&self.lake, query, planned, start.elapsed()); // (never worse: facts that made it slower twice are set aside)
                 }
                 add(&m.spread, spread as u64);
                 crate::history::rows(handed.unwrap_or_else(|| batches.iter().map(|b| b.num_rows() as u64).sum()));
+                // (a plain EXPLAIN's rows where its query would run, after DataFusion's: before `answered`, so its files' names read)
+                let batches = match &told {
+                    Some(rows) => crate::explain::with_rows(batches, rows)?,
+                    None => batches,
+                };
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
                 // (a spread one's members made theirs, which aren't known here: none said, not a part)
                 let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts())? } else { batches };
                 // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
                 // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
                 debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
-                let batches = match cap {
-                    Some(n) => match crate::answer::cut(batches, n)? {
-                        (batches, true) => {
-                            crate::routines::heard(crate::answer::cut_said(n)); // (said at every door: `answer::cut`)
-                            batches
-                        }
-                        (batches, false) => batches,
-                    },
-                    None => batches,
-                };
+                let (batches, _) = cut(batches, cap)?;
                 Ok(batches.into_iter().map(crate::answer::compact).collect()) // (an answer kept or sent holds only its own strings)
             }
             Err(e) => {
@@ -434,11 +545,22 @@ impl App {
     }
 
     /// Another engine's append (`iceberg_rest::update`), recorded by the leader under the lake's lock.
-    pub async fn record_iceberg(&self, c: Vec<crate::iceberg::Commit>) -> anyhow::Result<Value> {
+    pub async fn record_iceberg(&self, c: Vec<crate::adopt::Commit>) -> anyhow::Result<Value> {
         let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Iceberg(c)).await };
         let _guard = self.lock.lock().await;
         let nodes = self.workers();
-        crate::iceberg::record(&self.lake, seq, c, &nodes, self.members.me(), self.retain_ms).await
+        crate::adopt::record(&self.lake, seq, c, &nodes, self.members.me(), self.retain_ms).await
+    }
+
+    /// An own table's metadata pointer moved (I9d, `write_outside::own`): checked and committed here under the lake's lock when
+    /// this node leads, else asked of the leader (`/cluster/pointer`).
+    pub async fn record_pointer(&self, p: crate::adopt::Pointer) -> anyhow::Result<Value> { self.record_pointers(vec![p]).await }
+
+    /// Own tables' pointers moved together (a REST transaction's, I9 piece 10): all of them, or none (`write::record_pointer`).
+    pub async fn record_pointers(&self, ps: Vec<crate::adopt::Pointer>) -> anyhow::Result<Value> {
+        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Pointer(ps)).await };
+        let _guard = self.lock.lock().await;
+        crate::write::record_pointer(&self.lake, seq, ps).await
     }
 
     /// Where this node gets commit numbers (`log::To::reserve`): its own sequencer, or the leader's.
@@ -472,11 +594,11 @@ impl App {
         crate::tier::expire_with(&self.lake, self.retain_ms, &briefs, Some(&mut *self.log_pass.lock().await)).await
     }
 
-    /// What changed published for other engines (`delta::publish_all`), under the lake's lock its caller holds
+    /// What changed published for other engines (`outside::publish_all`), under the lake's lock its caller holds
     /// (`iceberg::record`). A table whose publish fails is named by `publish_all`; it mustn't stop the step's other work
     /// (storage would grow with no way out), so its error joins `failed` and the step carries on.
     async fn publish(&self, failed: &mut Vec<String>) {
-        if let Err(e) = crate::delta::publish_all(&self.lake).await {
+        if let Err(e) = crate::outside::publish_all(&self.lake).await {
             failed.push(format!("publish: {e:#}"));
             self.lake.node.metrics.job_failed("publish");
         }
@@ -563,6 +685,7 @@ impl App {
         if crate::backup::frozen(&self.lake) {
             return Ok((Duration::ZERO, Duration::ZERO)); // (its tables never change: the tier step tends its clones' pins)
         }
+        crate::tier::own_upkeeps(&self.lake, &self.lock, self.retain_ms).await; // (I9g: the own tables the last hourly sweep queued, kept up outside the lake's lock, which each move takes)
         crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since: a tier step's folds too)
         let untidy: Vec<String> = {
             // Tables with files to merge or seal (bulk INSERTs don't go through the log), or history to let go.
@@ -594,7 +717,13 @@ impl App {
     /// for other engines, then merge and expire what everything has consumed (leader): the tier step, then the
     /// compaction step (`tier_step`, `compact_step`). A tier step that fails outright ends the round, as it always has.
     /// Its tier step leaves no table out, and may let a merge in flight go: that merge goes again at the next compaction step.
-    pub async fn tier_all(&self, min_rows: u64) -> anyhow::Result<u64> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    pub fn tier_all(&self, min_rows: u64) -> futures::future::BoxFuture<'_, anyhow::Result<u64>> {
+        Box::pin(self.tier_all_body(min_rows))
+    }
+
+    /// `tier_all`'s body, as its box polls it.
+    async fn tier_all_body(&self, min_rows: u64) -> anyhow::Result<u64> {
         let mut failed = vec![];
         let (rows, tiered, publish) = self.tier_step(min_rows, false, &mut failed).await?;
         let (merges, expire) = self.compact_step(&mut failed).await?;
@@ -652,24 +781,24 @@ impl App {
         let (mut purged, mut skipped, nodes) = (vec![], vec![], self.workers());
         {
             let _guard = self.lock.lock().await;
-            for (k, m) in self.lake.cat.scan::<TableMeta>("t/", "t0").await? {
+            for (name, m) in crate::store::TABLES.all(&self.lake.cat).await? {
                 // (changed rows out of the files; keyed tables that publish, compacted)
                 let done = match m.key.is_empty() {
                     true if !m.changed => Ok(false),
-                    true => crate::tier::purge(&self.lake, &k[2..], &nodes, self.members.me(), self.retain_ms, true).await,
-                    false => crate::tier::maintain(&self.lake, &k[2..], &nodes, self.members.me(), true, None).await, // (under the lock held here)
+                    true => crate::tier::purge(&self.lake, &name, &nodes, self.members.me(), self.retain_ms, true).await,
+                    false => crate::tier::maintain(&self.lake, &name, &nodes, self.members.me(), true, None).await, // (under the lock held here)
                 };
                 // (a table this build can't rewrite, one in a file format it wasn't built with, is named and left as it
                 // is: it stops no other table's round)
                 match done {
-                    Ok(true) => purged.push(k[2..].to_string()),
+                    Ok(true) => purged.push(name.clone()),
                     Ok(false) => {}
-                    Err(e) if crate::codes::of(&e) == "0A000" => skipped.push(j!({"table": &k[2..], "error": format!("{e:#}")})),
+                    Err(e) if crate::codes::of(&e) == "0A000" => skipped.push(j!({"table": &name, "error": format!("{e:#}")})),
                     Err(e) => return Err(e),
                 }
             }
             if !purged.is_empty() {
-                crate::delta::publish_all(&self.lake).await?; // (publishing happens under the lock: `iceberg::record`)
+                crate::outside::publish_all(&self.lake).await?; // (publishing happens under the lock: `iceberg::record`)
             }
         }
         match one_off {
@@ -698,8 +827,8 @@ impl App {
             self.lake.cat.tidy(8, Duration::from_secs(60), true).await?;
         }
         let hwm = *self.lake.hwm.borrow();
-        let tables = self.lake.cat.scan::<TableMeta>("t/", "t0").await?;
-        let marks: std::collections::BTreeMap<&str, u64> = tables.iter().map(|(k, m)| (&k[2..], m.tiered)).collect();
+        let tables = crate::store::TABLES.all(&self.lake.cat).await?;
+        let marks: std::collections::BTreeMap<&str, u64> = tables.iter().map(|(t, m)| (t.as_str(), m.tiered)).collect();
         let waiting = crate::tier::waiting(&self.lake, marks.values().copied().min().unwrap_or(hwm), None, |t| marks.get(t).copied()).await?;
         // (the log a reader replays: from the least mark of the tables with rows still to tier, as `tier::expire` holds it)
         let from = marks.iter().filter(|(t, _)| waiting.contains_key(**t)).map(|(_, m)| *m).min().unwrap_or(hwm);
@@ -735,7 +864,13 @@ impl App {
     }
 
     /// The leader's turn at its views: each filled from the rows already there, stream joins, views kept by key.
-    async fn keep_views(&self) -> anyhow::Result<()> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn keep_views(&self) -> futures::future::BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(self.keep_views_body())
+    }
+
+    /// `keep_views`'s body, as its box polls it.
+    async fn keep_views_body(&self) -> anyhow::Result<()> {
         match &self.seq {
             Some(seq) => {
                 crate::views::fill_all(self).await?; // (the leader: views filled from the rows already there)
@@ -756,11 +891,18 @@ impl App {
     }
 
     /// `wait`, while a guest that leads its lake for a moment takes the views' turns itself (`settle`): what a
-    /// `REFRESH MATERIALIZED VIEW` waits for is such a turn.
-    pub(crate) async fn keeping<T>(&self, wait: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-        if !(self.lake.node.life.one_off() && self.seq.is_some()) {
-            return wait.await;
+    /// `REFRESH MATERIALIZED VIEW` waits for is such a turn. A plain fn, so a node's `wait` is held once and the guest's turns
+    /// (`turns_while`, on the heap) cost it nothing: as an async fn it held `wait` twice beside the turns' loop (rust-futures
+    /// rule 4: a DDL's settle 73 KB).
+    pub(crate) fn keeping<'a, T, W: std::future::Future<Output = anyhow::Result<T>> + 'a>(&'a self, wait: W) -> impl std::future::Future<Output = anyhow::Result<T>> + use<'a, T, W> {
+        match self.lake.node.life.one_off() && self.seq.is_some() {
+            false => futures::future::Either::Left(wait),
+            true => futures::future::Either::Right(Box::pin(self.turns_while(wait))),
         }
+    }
+
+    /// `wait`, with a guest's turns of the views beside it (`keeping`).
+    async fn turns_while<T>(&self, wait: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
         let tasks = async {
             // (a failing turn backs off as a node's view runs do, 1 s doubling to 30 s, and its error is logged once)
             let mut failed = crate::jobs::Failures::default();

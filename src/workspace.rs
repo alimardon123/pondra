@@ -13,8 +13,13 @@ use datafusion::sql::sqlparser::ast::FunctionArg;
 use serde_json::{json as j, Value};
 use std::sync::LazyLock;
 
-/// Is a `CALL`'s procedure this one: `run`, or `pondra.run`?
-pub fn is_run(name: &str) -> bool { matches!(name.to_ascii_lowercase().as_str(), "run" | "pondra.run") }
+/// `CALL run('etl/orders.sql', …)`, one of Pondra's own procedures (`routines::OwnProcedures`), also started (`START CALL run(…)`).
+pub const RUN: crate::routines::OwnProcedure = crate::routines::OwnProcedure {
+    names: crate::routines::RUN_NAMES,
+    reserved: "run is Pondra's own procedure (CALL run('etl/orders.sql') runs a file of the lake's)",
+    call: |app, _, args, who, job, id| Box::pin(run(app, args, who, job, id)),
+    start: Some(|app, args, scope| Box::pin(async move { arguments(app, args, scope).await.map(|_| ()) })),
+};
 
 const USAGE: &str = "run('etl/orders.sql', day => DATE '2026-09-29'): the file, then its parameters by name";
 
@@ -326,4 +331,41 @@ fn literal_type(v: &str) -> Option<String> {
         _ => return None,
     };
     Some(t.to_string())
+}
+
+/// `pondra.parameters('etl/orders.sql')` in a query: the file's parameters, as rows (name, type,
+/// default, required, description) put in its place where SQL comes in.
+pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<String> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"parameters")) {
+        return Ok(sql.to_string());
+    }
+    let mut out = String::new();
+    let mut last = 0;
+    for (at, args) in crate::find::calls_of(sql, "parameters") {
+        let [Token::SingleQuotedString(file)] = &args[..] else {
+            return Err(crate::codes::coded("42601", "pondra.parameters('path'): a file's path, in quotes"));
+        };
+        let path = crate::lake_files::under_files(file)?;
+        let (bytes, _) = lake.file(&path).await.map_err(|e| match e.downcast_ref::<object_store::Error>() {
+            Some(object_store::Error::NotFound { .. }) => anyhow::anyhow!("pondra.parameters: no file {path}"),
+            _ => e,
+        })?;
+        let text = String::from_utf8(bytes.to_vec()).with_context(|| format!("pondra.parameters: {path} is not text"))?;
+        out.push_str(&sql[last..at.start]);
+        out.push_str(&rows(&parameters(&path, &text)?.unwrap_or_default()));
+        last = at.end;
+    }
+    out.push_str(&sql[last..]);
+    Ok(out)
+}
+
+/// Parameters as a subquery of rows, in the file's order (one VALUES list: one batch).
+fn rows(all: &[crate::vars::Param]) -> String {
+    let s = |v: &Option<String>| v.as_ref().map_or("CAST(NULL AS VARCHAR)".to_string(), |t| format!("CAST('{}' AS VARCHAR)", t.replace('\'', "''")));
+    let none = [crate::vars::Param { name: String::new(), ty: None, default: None, required: false, description: None, declared: false }];
+    let each = match all.is_empty() { true => &none[..], false => all };
+    let values = each.iter().map(|p| format!("({}, {}, {}, {}, {})", s(&Some(p.name.clone())), s(&p.ty), s(&p.default), p.required, s(&p.description))).collect::<Vec<_>>().join(", ");
+    let only = if all.is_empty() { " WHERE false" } else { "" };
+    format!("(SELECT * FROM (VALUES {values}) AS parameters(name, type, \"default\", required, description){only})")
 }

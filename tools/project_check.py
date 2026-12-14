@@ -7,7 +7,8 @@
 - a renamed column is refused with the migration to write, and passes with it; a new database made after it
   records the migration instead of running it, and loads the seed;
 - a materialized view changed is made again with what follows it;
-- a failed test fails the apply; a plan shown before someone else applied is refused;
+- a failed test fails the apply, and `pondra init`'s fails on a view that runs its whole query again (not on a
+  scheduled one); a plan shown before someone else applied is refused;
 - another project can't change this one's objects; a second project's first apply loads its seeds, and its view over a
   topic applied again has nothing to change; a pipeline in YAML or Python under objects/ is refused by name (1.1);
 - `pondra export` of prod, applied into an empty database, exports the same;
@@ -186,11 +187,14 @@ def project_check(bin, work, port, checks):
 
     os.makedirs(proj)
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=proj, env=env, check=True)
-    pondra("init")
+    inited = pondra("init")
     with open(os.path.join(proj, "pondra.toml")) as f:
         toml = f.read()
     checks["pondra init: pondra.toml (named after the folder), objects/, migrations/, seeds/, tests/, a .gitignore leaving out /lake/"] = 'name = "sales"' in toml \
         and all(os.path.isdir(os.path.join(proj, d)) for d in ["objects", "migrations", "seeds", "tests"]) and "/lake/" in open(os.path.join(proj, ".gitignore")).read().split()
+    kept_test = os.path.join(proj, "tests", "views_kept_from_the_change.sql")
+    checks["pondra init: tests/views_kept_from_the_change.sql, the test of views run whole, named in its answer"] = os.path.isfile(kept_test) \
+        and "FROM pondra.flows WHERE refresh = 'full' AND moves IS NULL" in open(kept_test).read() and "views_kept_from_the_change.sql" in inited
     base_toml = f'[project]\nname = "sales"\nserver = "{base}"\n\n[env.prod]\nvalues = {{ big = 100 }}\n\n[env.dev]\nvalues = {{ big = 50 }}\n'
     write("pondra.toml", base_toml)
     write("objects/schemas.sql", "CREATE SCHEMA sales;\n")
@@ -218,7 +222,7 @@ def project_check(bin, work, port, checks):
     checks["pondra apply prod: every object made, the seed's rows, the view's value, the tests passed"] = \
         rows("prod", "SELECT count(*) FROM sales.orders") == [(20,)] and rows("prod", "SELECT count(*) FROM sales.big") == [(11,)] \
         and rows("prod", "SELECT sum(n) FROM sales.rollup") == [(20,)] and rows("prod", "SELECT sales.double(21) AS d") == [(42,)] \
-        and "✓ tests      1 passed" in out and "apply 1" in out
+        and "✓ tests      2 passed" in out and "apply 1" in out
     d = q("prod", "SELECT id, project, env, commit, status FROM pondra.applies ORDER BY id")
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=proj, env=env, capture_output=True, text=True).stdout.strip()
     checks["pondra.applies: the apply, its project, environment, commit and status"] = [tuple(r.values()) for r in d] == [(1, "sales", "prod", head, "ok")]
@@ -336,8 +340,22 @@ def project_check(bin, work, port, checks):
     write("tests/at_most_ten.sql", "SELECT count(*) FROM sales.orders HAVING count(*) > 10\n")
     failed = pondra("apply", "prod", ok=False)
     last = q("prod", "SELECT status, tests FROM pondra.applies ORDER BY id DESC LIMIT 1")[0]
-    checks["a failed test: the apply exits 1, its row says tests failed, and which"] = "1 of 2 failed" in failed and "at_most_ten.sql" in failed and last["status"] == "tests_failed"
+    checks["a failed test: the apply exits 1, its row says tests failed, and which"] = "1 of 3 failed" in failed and "at_most_ten.sql" in failed and last["status"] == "tests_failed"
     os.remove(os.path.join(proj, "tests/at_most_ten.sql"))
+    # pondra init's test: a view that runs its whole query again as its table changes (ORDER BY … LIMIT) fails it, naming
+    # the view and why; a scheduled one that runs whole at each tick is left out; pruned, the tests pass again.
+    write("objects/sales/top.sql", "CREATE MATERIALIZED VIEW sales.top3 AS SELECT id, total FROM sales.orders ORDER BY total DESC LIMIT 3;\n"
+          "CREATE MATERIALIZED VIEW sales.hourly_big SCHEDULE '1 hour' AS SELECT id, total FROM sales.orders WHERE total > 100;\n")
+    whole = pondra("apply", "prod", ok=False)
+    failing = next((l for l in whole.splitlines() if "views_kept_from_the_change.sql:" in l), "")  # (its line: the plan's lines name the views too)
+    scheduled = rows("prod", "SELECT count(*) FROM pondra.flows WHERE refresh = 'full' AND moves IS NOT NULL")
+    os.remove(os.path.join(proj, "objects", "sales", "top.sql"))
+    unwhole = pondra("apply", "prod", "--prune")
+    name = "pondra init's test: a view run whole (ORDER BY … LIMIT) fails it, by name and why, a scheduled one run whole doesn't; dropped, the tests pass"
+    checks[name] = "1 of 2 failed" in whole and "1 rows back" in failing and "top3" in failing and "ORDER BY or LIMIT" in failing \
+        and scheduled == [(1,)] and "✓ tests      2 passed" in unwhole and rows("prod", "SELECT count(*) FROM pondra.flows WHERE refresh = 'full'") == [(0,)]
+    if not checks[name]:
+        checks["(whole)"] = [whole[-800:], scheduled, unwhole[-800:]]
     files = {}
     for root, dirs, names in os.walk(proj):
         dirs[:] = [d for d in dirs if d != "lake"]  # (apply local's lake: rows, not the project's files)

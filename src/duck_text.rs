@@ -173,12 +173,28 @@ impl ScalarUDFImpl for Pair {
                     Ok(if score < cut { 0.0 } else { score })
                 })?))
             }
-            Which::Damerau => Arc::new(Int64Array::from(rows(&cols, n, |i| Ok(strsim::generic_damerau_levenshtein(a.value(i).as_bytes(), b.value(i).as_bytes()) as i64))?)),
+            Which::Damerau => Arc::new(Int64Array::from(rows(&cols, n, |i| damerau(a.value(i), b.value(i)))?)),
             Which::Hamming => Arc::new(Int64Array::from(rows(&cols, n, |i| hamming(a.value(i), b.value(i)))?)),
             Which::Jaccard => Arc::new(Float64Array::from(rows(&cols, n, |i| jaccard(a.value(i), b.value(i)))?)),
         };
         answer(array, one_row)
     }
+}
+
+/// The most cells `damerau_levenshtein`'s table may have (64 MB of them): two texts of about 2,900 bytes each.
+const DAMERAU_CELLS: usize = 1 << 23;
+
+/// The Damerau-Levenshtein distance of two texts' bytes, as DuckDB's: any two letters swapped count one edit, wherever
+/// they stand, so the table is both lengths multiplied (strsim's, as DuckDB's). Past `DAMERAU_CELLS` it is refused (54000)
+/// before any of it is made: two 100,000-byte texts would ask for 80 GB (12-11 audit H2).
+fn damerau(x: &str, y: &str) -> Result<i64> {
+    let cells = (x.len() + 2).saturating_mul(y.len() + 2);
+    if cells > DAMERAU_CELLS {
+        return Err(for_datafusion(coded("54000", format!(
+            "damerau_levenshtein compares two texts through a table of their lengths multiplied: {} and {} bytes make {cells} cells, past its {DAMERAU_CELLS}: compare shorter texts, or use levenshtein, which keeps two rows",
+            x.len(), y.len()))));
+    }
+    Ok(strsim::generic_damerau_levenshtein(x.as_bytes(), y.as_bytes()) as i64)
 }
 
 /// Jaro or Jaro-Winkler similarity over the texts' bytes, as strsim computes them.
@@ -378,6 +394,11 @@ mod tests {
             assert_eq!(ask(&ctx, sql).await.expect(sql), "true", "{sql}");
         }
         assert!(refused(&ctx, "SELECT hamming('héllo', 'hello')").await.contains("Mismatch Function: Strings must be of equal length!"));
+        // (its table is both lengths multiplied: past its line refused before any of it is made, 12-11 audit H2)
+        let e = anyhow::Error::from(ctx.sql("SELECT damerau_levenshtein(repeat('a', 100000), repeat('b', 100000))").await.unwrap().collect().await.unwrap_err());
+        assert_eq!(crate::codes::of(&e), "54000", "{e:#}");
+        assert!(format!("{e:#}").contains("100000 and 100000 bytes"), "{e:#}");
+        number("SELECT damerau_levenshtein(repeat('a', 2000), repeat('b', 2000))", 2000.0).await;
         assert!(refused(&ctx, "SELECT hamming('', '')").await.contains("Mismatch Function: Strings must be of length > 0!"));
         assert!(refused(&ctx, "SELECT jaccard('', 'abc')").await.contains("Jaccard Function: An argument too short!"));
     }

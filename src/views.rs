@@ -20,12 +20,14 @@
 //!   of `gap_secs` between them, each emitted once, when the watermark passes its last row plus
 //!   the gap. A row that falls inside a session already emitted is late, and left out.
 use crate::codes::coded;
+use crate::records::Of;
 use crate::query::{first_table, over, session_for};
 use crate::store::*;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -68,7 +70,7 @@ pub struct View {
     pub rerun: Option<crate::rerun::Rerun>,
     /// A MATCH_RECOGNIZE with EMIT FINAL (`matches.rs`): each match written once, when it is decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matches: Option<crate::matches::Matches>,
+    pub matches: Option<Matches>,
     /// The tables a GROUP BY view joins besides its source (`joined`, M18b): a write to one, and a change under its source,
     /// works the groups it touches out again in its commit (`rework`), as a change it can't take from its rows does
     /// (M18a). Each is `TableMeta::looked_up`, so its INSERTs are carried out as changes. (A view made before M18b has none:
@@ -96,6 +98,40 @@ pub struct View {
     /// `MATCH_RECOGNIZE` (kept by their own rules), and for one an older Pondra made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub how: Vec<String>,
+}
+
+/// The state of a view made from a MATCH_RECOGNIZE with EMIT FINAL: the id of this view (one made again under the name is
+/// another), the time column the watermark follows and its lateness and idle time, P (the most rows a PREV reaches back),
+/// the PARTITION BY columns, whether the pattern has WITHIN, and the query in open mode (`inner`) and over the matches
+/// (`outer`, None when there is nothing to do over them).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Matches {
+    pub id: String,
+    pub time: String,
+    pub lateness_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    pub look: u64,
+    pub part: Vec<String>,
+    pub within: bool,
+    pub inner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer: Option<String>,
+}
+
+impl Matches {
+    pub(crate) fn held_of(name: &str) -> String { format!("{name}$held") }
+
+    pub(crate) fn resume_of(name: &str) -> String { format!("{name}$resume") }
+
+    /// The producers a matches view's rows and progress are written under by its id (`views::job_id`; what goes when it is dropped or
+    /// detached): its matches, its held rows, its resume rows and its late rows. (The state tables are keyed: their deletes are rows of theirs.)
+    pub fn producers(job: &str) -> Vec<String> {
+        ["", "$held", "$resume", "$late"].iter().map(|p| format!("match:{job}{p}")).collect()
+    }
+
+    /// The state tables a matches view keeps besides its own: its held rows and its resume rows.
+    pub fn tables(name: &str) -> Vec<String> { vec![Self::held_of(name), Self::resume_of(name)] }
 }
 
 /// A view that keeps each group once, when it's over (`EMIT FINAL`). Its GROUP BY has one
@@ -210,7 +246,9 @@ pub struct Sessions {
     pub idle_secs: Option<u64>,
 }
 
-pub fn view_key(name: &str) -> String { format!("v/{name}") }
+/// A materialized view (`View`): its query's result, kept current.
+pub const VIEWS: Of<View> = Of::new("v/");
+pub fn view_key(name: &str) -> String { VIEWS.key(name) }
 
 /// The table a materialized view keeps beside its own, `entry` being its entry (`v/{entry}`): an EMIT FINAL view's groups
 /// (`Once::into`; its entry is `{into}$open`), or a window view's `{entry}_final` (`emit`: a view made with the options M16
@@ -293,9 +331,18 @@ impl View {
     pub fn inline(&self) -> bool { self.sessions.is_none() && self.join.is_none() && self.rerun.is_none() && self.matches.is_none() }
 }
 
-/// A view's stored text as it was written, with the measures' and MATCH_RECOGNIZE's rewrites taken back
-/// (`measures::written`, `pattern::shown`): what every door that shows a definition shows.
-pub fn shown(sql: &str) -> String { crate::pattern::shown(&crate::measures::written(sql)).into_owned() }
+/// A view's stored text as it was written, with the extensions' rewrites taken back (`TakenBack`: the measures', then
+/// MATCH_RECOGNIZE's): what every door that shows a definition shows.
+pub fn shown(sql: &str) -> String {
+    let taken = crate::registry::get().find::<TakenBack>().map_or(&[][..], |t| &t.0[..]);
+    let mut s = Cow::Borrowed(sql);
+    for (_, back) in taken {
+        if let Cow::Owned(o) = back(&s) {
+            s = Cow::Owned(o);
+        }
+    }
+    s.into_owned()
+}
 
 /// What a caller may see of a view's query, or of a name or expression taken from it: `text`, for a caller whose `scope` may see
 /// code (`rights::Scope::shows_code`), and nothing for any other user. A view's query names the tables under it and the filters
@@ -308,7 +355,7 @@ pub fn producers(job: &str) -> Vec<String> {
     let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
     p.extend(["expect", "rejects"].map(|kept| format!("fill:{job}:{kept}")));
     p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job))]);
-    p.extend(crate::matches::producers(job));
+    p.extend(Matches::producers(job));
     p
 }
 
@@ -320,6 +367,53 @@ pub struct Keeps(pub Vec<fn(&str) -> Result<Option<String>>>);
 
 impl crate::registry::Section for Keeps {
     const NAME: &'static str = "materialized view queries";
+}
+
+/// What the match_recognize part does for the lake (ADR-073; `matches.rs`, `pattern.rs`): one, or none.
+pub struct Matching {
+    /// Whether a text may hold a MATCH_RECOGNIZE: a look before anything is parsed (`pattern::wanted`).
+    pub wanted: fn(&str) -> bool,
+    /// An EMIT FINAL view's statement without its EMIT FINAL: None with no MATCH_RECOGNIZE, else whether a subquery stands
+    /// before one (`pattern::under_emit_final`).
+    pub under_emit_final: fn(&str) -> Option<bool>,
+    /// Registers the pattern's window functions with a session, last (`matcher::register`).
+    pub register: fn(&datafusion::prelude::SessionContext),
+    /// CREATE MATERIALIZED VIEW … MATCH_RECOGNIZE … EMIT FINAL, as `once::create` hands it over (`matches::create`).
+    pub create: for<'a> fn(&'a Lake, &'a str, &'a str, Options, &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<()>>,
+    /// One run of a matches view, on the leader (`matches::run`).
+    pub run: for<'a> fn(&'a Lake, &'a std::sync::Arc<crate::log::Sequencer>, &'a std::sync::Arc<crate::lake_lock::LakeLock>, &'a str, &'a View, &'a Matches) -> futures::future::BoxFuture<'a, Result<crate::runs::Did>>,
+    /// The state of the matches views `views` no longer has (`matches::forget`).
+    pub forget: fn(&Lake, &[(String, View)]),
+}
+
+/// The registry's match_recognize part: one, or none.
+#[derive(Default)]
+pub struct Matchings(Option<&'static Matching>);
+
+impl crate::registry::Section for Matchings {
+    const NAME: &'static str = "match_recognize";
+}
+
+impl Matchings {
+    pub fn set(&mut self, m: &'static Matching) { self.0 = Some(m) }
+    /// This build's match_recognize part, if it has one.
+    pub fn get() -> Option<&'static Matching> { crate::registry::get().find::<Matchings>().and_then(|m| m.0) }
+}
+
+/// Each extension's reverse of its own rewrite of a stored view's text (`shown`), applied lowest order first, whatever the
+/// registration order (MATCH_RECOGNIZE registers before SEMANTIC, lib.rs ~428).
+#[derive(Default)]
+pub struct TakenBack(Vec<(u8, for<'a> fn(&'a str) -> Cow<'a, str>)>);
+
+impl crate::registry::Section for TakenBack {
+    const NAME: &'static str = "view text as written";
+}
+
+impl TakenBack {
+    pub fn add(&mut self, order: u8, back: for<'a> fn(&'a str) -> Cow<'a, str>) {
+        let at = self.0.partition_point(|(o, _)| *o <= order);
+        self.0.insert(at, (order, back));
+    }
 }
 
 /// `CREATE MATERIALIZED VIEW … WITH (lateness = '10 seconds', idle = '1 minute') AS … EMIT FINAL`,
@@ -875,7 +969,47 @@ pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
     if other.is_some() {
         return Err(coded("0A000", "a view follows a table of this lake"));
     }
+    if let Some(f) = lake.cat.get::<TableMeta>(&table_key(&source)).await?.as_ref().and_then(|m| m.kept_by()) {
+        return Err(TableMeta::kept_elsewhere(&source, f, "a view doesn't follow it: its rows aren't in Pondra's log"));
+    }
     Ok(source)
+}
+
+/// A view's feed (ADR-026): the record a materialized view over another Kafka cluster's topic keeps beside its table
+/// (`fd/{view}`). The statements keep it with its view (made, replaced, dropped, detached: `ddl`); the kafka extension
+/// makes it (`Feeder`) and runs it (`feeds.rs`).
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Feed {
+    pub topic: String, // the topic's table (an `ext:` name)
+    pub sql: String,   // the view's query, over that table
+    #[serde(default)]
+    pub latest: bool, // start from the records written after the view was made (else the earliest kept)
+}
+
+pub fn feed_key(view: &str) -> String { format!("fd/{view}") } // (`f/` is the functions')
+
+/// What makes a topic's view: its table and its feed (`CREATE MATERIALIZED VIEW` over a topic, and a replace's trial).
+/// Its extension adds it (`Feeders`); a build without it refuses such a view by name.
+pub struct Feeder {
+    #[allow(clippy::type_complexity)]
+    pub create: for<'a> fn(&'a Lake, &'a str, &'a str, &'a str, &'a BTreeMap<String, String>) -> futures::future::BoxFuture<'a, Result<()>>,
+}
+
+/// The registry's maker of topics' views: one, or none.
+#[derive(Default)]
+pub struct Feeders(Option<&'static Feeder>);
+
+impl crate::registry::Section for Feeders {
+    const NAME: &'static str = "topics' views";
+}
+
+impl Feeders {
+    pub fn set(&mut self, f: &'static Feeder) { self.0 = Some(f) }
+}
+
+/// The maker of topics' views, or why there is none.
+pub fn feeder() -> Result<&'static Feeder> {
+    crate::registry::get().find::<Feeders>().and_then(|f| f.0).ok_or_else(|| crate::registry::left_out("a view of a Kafka topic needs the Kafka door"))
 }
 
 /// The Kafka topic a materialized view's query reads, when the view is that topic's feed (`feeds::create`): its one
@@ -917,7 +1051,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &
     let (written_in, from) = writing_in(lake, sql, scope).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
     o.from = from.clone(); // (made with what `as_written` sets after it, so the view is whole in its first commit)
     o.written = (written_in != sql).then(|| sql.to_string());
-    Box::pin(made(lake, name, &written_in, sql, o, scope)).await?;
+    made(lake, name, &written_in, sql, o, scope).await?;
     if written_in != sql {
         as_written(lake, name, sql, from).await?;
     }
@@ -945,11 +1079,17 @@ async fn as_written(lake: &Lake, name: &str, sql: &str, from: Vec<String>) -> Re
 
 /// The materialized views made from plain view `name` (`View::from`), as a refusal names them.
 pub(crate) async fn made_from(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    Ok(lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.from.iter().any(|f| f == name)).map(|(k, _)| format!("materialized view {}", k[2..].strip_suffix("$open").unwrap_or(&k[2..]))).collect())
+    Ok(VIEWS.all(&lake.cat).await?.into_iter().filter(|(_, v)| v.from.iter().any(|f| f == name)).map(|(view, _)| format!("materialized view {}", view.strip_suffix("$open").unwrap_or(&view))).collect())
 }
 
 /// `create`'s view, of its query with its CTEs and plain views written in (`sql`); `as_written` is the query as written.
-pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Options, scope: &crate::rights::Scope) -> Result<()> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn made<'a>(lake: &'a Lake, name: &'a str, sql: &'a str, as_written: &'a str, o: Options, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(made_body(lake, name, sql, as_written, o, scope))
+}
+
+/// `made`'s body, as its box polls it.
+async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Options, scope: &crate::rights::Scope) -> Result<()> {
     use crate::rules_of_change::{Rule, Step};
     if o.once {
         return crate::once::create(lake, name, sql, o, scope).await; // (`EMIT FINAL`)
@@ -1018,6 +1158,7 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     // (a table's columns are the types the query runs with, not the planner's: it types `1e15` as a negative scale)
     let typed = |p: &LogicalPlan| -> Result<Vec<(String, String)>> { Ok(crate::query::run_schema(&ctx, p)?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect()) };
     let shown = typed(&plan)?; // (the view's columns, as it is read)
+    crate::friendly::planned_twice(shown.iter().map(|(n, _)| n.as_str()))?; // (one of each name, 42701)
     let written = sql;
     // Its query run again (ADR-056, ADR-059) when the rows alone can't keep it, or when it moves at ticks: by
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
@@ -1040,11 +1181,20 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
     }.await;
     // (its way: from a walk of its plan and what it reads of its source, kept from each change, by key or run whole, and
     // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
-    let seen = crate::rules_of_change::Source {
+    let mut seen = crate::rules_of_change::Source {
         name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
-        joins: crate::rerun::joins(lake, &plan, written, &source).await.is_ok(),
+        joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
+        ticks: moves.words(lag_secs).is_some(),
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
+    // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until
+    // then it runs whole at each tick, as it did before #1651, and CREATE says so; 12-13 audit L11)
+    let waits = seen.ticks && crate::rerun::over_joins(&plan) && crate::rules_of_change::fits_by_key(&plan, &seen)
+        && !crate::format::reached(lake, crate::format::JOINED_KEYS).await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    seen.ticks &= !waits;
+    if let Some(words) = moves.words(lag_secs).filter(|_| waits) {
+        crate::routines::heard(crate::answer::Notice::notice(format!("{name} reads more than one table: it is worked out by key at each tick ({words}) once every node runs a release that knows the lake's format {}; until then its whole query runs again at each tick. Make it again then to work it out by key", crate::format::JOINED_KEYS)));
+    }
     let way = crate::rules_of_change::way(&plan, &seen);
     let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
     // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
@@ -1078,7 +1228,14 @@ pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o
         }
         let (rule, why) = match by_key {
             true => (Rule::ByKey, format!("{words}: the groups the commits since its last tick touched are worked out again")),
-            false => (Rule::Whole, format!("{words}: the whole query is run again at each tick")),
+            false => {
+                // (12-11 audit L4: no key to work out by, so each tick reruns the whole query and compares its rows: said at
+                // CREATE, not only in EXPLAIN and pondra.flows)
+                if !waits {
+                    crate::routines::heard(crate::answer::Notice::notice(format!("{name} has no key to work out by: at each tick ({words}) its whole query is run again and its rows compared; a GROUP BY gives it keys")));
+                }
+                (Rule::Whole, format!("{words}: the whole query is run again at each tick"))
+            }
         };
         return rerun(rule, Some(why), said).await;
     }
@@ -1276,8 +1433,8 @@ pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(S
     if v.looks_up.is_empty() && source.is_none() {
         return Ok(vec![]);
     }
-    let views = lake.cat.scan::<View>("v/", "v0").await?;
-    let others = || views.iter().filter(|(k, _)| k[2..] != *name).map(|(_, o)| o);
+    let views = VIEWS.all(&lake.cat).await?;
+    let others = || views.iter().filter(|(view, _)| view != name).map(|(_, o)| o);
     let mut puts = vec![];
     for t in v.looks_up.iter().filter(|t| !others().any(|o| o.looks_up.contains(t))) {
         if let Some(mut m) = lake.cat.get::<TableMeta>(&table_key(t)).await? {
@@ -1720,7 +1877,7 @@ pub fn failing(lake: &Lake, view: &str, of: &str) -> Option<String> {
 /// whatever their kind). Only names are compared here: a view made again under a name starts afresh at its next turn, as
 /// `turn_of` sees that its identity differs.
 fn forget_runs(lake: &Lake, views: &[(String, View)]) {
-    let names: std::collections::HashSet<&str> = views.iter().map(|(k, _)| &k[2..]).collect();
+    let names: std::collections::HashSet<&str> = views.iter().map(|(name, _)| name.as_str()).collect();
     if let Ok(k) = lake.state::<Kept>() {
         k.runs.retain(|name| names.contains(name));
     }
@@ -1802,21 +1959,26 @@ fn aside(lake: &Arc<Lake>, turn: Turn, run: impl std::future::Future<Output = Re
 /// another node with a free slot where there is one (`hand_out_away`).
 pub async fn emit_all(app: &crate::app::App) -> Result<()> {
     let (lake, Some(log), Some(seq)) = (&app.lake, &app.log, &app.seq) else { return Ok(()) };
-    let views = lake.cat.scan::<View>("v/", "v0").await?;
+    let views = VIEWS.all(&lake.cat).await?;
     forget_runs(lake, &views);
-    crate::matches::forget(lake, &views);
-    for (key, v) in views {
+    if let Some(m) = Matchings::get() {
+        (m.forget)(lake, &views)
+    }
+    for (view, v) in views {
         if v.matches.is_none() && v.once.is_none() {
             if v.emit.is_some() || v.sessions.is_some() {
-                hand_out_away(app, &key[2..], identity(&v), format!("emit:{}", job_id(&key[2..], &v)));
+                hand_out_away(app, &view, identity(&v), format!("emit:{}", job_id(&view, &v)));
             }
             continue;
         }
         let (log, seq, lock) = (log.clone(), seq.clone(), app.lock.clone());
-        let job = format!("{}:{}", if v.matches.is_some() { "match" } else { "emit" }, job_id(&key[2..], &v));
-        hand_out(app, &key[2..], identity(&v), "emission of", "view.emit", job, move |lake, name, v| async move {
+        let job = format!("{}:{}", if v.matches.is_some() { "match" } else { "emit" }, job_id(&view, &v));
+        hand_out(app, &view, identity(&v), "emission of", "view.emit", job, move |lake, name, v| async move {
             match (&v.matches, &v.once) {
-                (Some(m), _) => crate::matches::run(&lake, &log, &seq, &lock, &name, &v, m).await,
+                (Some(m), _) => match Matchings::get() {
+                    Some(h) => (h.run)(&lake, &seq, &lock, &name, &v, m).await,
+                    None => Err(coded("0A000", format!("{name}: a MATCH_RECOGNIZE view runs only in a build with the match_recognize part"))),
+                },
                 (_, Some(o)) => crate::once::emit(&lake, &log, &name, &v, o).await,
                 _ => Ok(crate::runs::Did::Nothing),
             }
@@ -1892,7 +2054,7 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
             let Some((upto, done)) = due(lake, &name, &v).await? else { return Ok(crate::runs::Did::Nothing) };
             // (as of a commit after the one its watermark read: the rows of every window it ends are there)
             let away = Away { view: name.clone(), of: identity(&v).to_string(), at: lake.cat.committed(), run: Run::Emit { upto, done } };
-            let ran = match placed(&app, &away, lake.state::<Kept>()?.bound(&name)).await? {
+            let ran = match placed(&app, &away, &v.sql, lake.state::<Kept>()?.bound(&name)).await? {
                 Some(ran) => ran,
                 None => {
                     let _slot = slot(lake).await;
@@ -1912,18 +2074,23 @@ fn hand_out_away(app: &crate::app::App, name: &str, of: &str, job: String) {
     });
 }
 
-/// Where the leader's run `a` goes: the next live member of its release in turn (`Kept::next`) that takes it, else None
-/// and the caller runs it here once a slot of its own is free (the leader also takes every write and commit, so its
-/// members go first). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
+/// Where the leader's run `a` of a view whose text is `sql` goes: the next live member of its release that offers what its
+/// functions need (`spmd::offering`) in turn (`Kept::next`) that takes it, else None and the caller runs it here once a slot
+/// of its own is free (the leader also takes every write and commit, so its members go first; with no member offering what
+/// a function needs, its run here refuses it by name). A member that is busy or behind (53300: 429), stopping or catching up (503), or not reached is
 /// passed by, and so is one past `bound` (`Kept::bound`) that no longer beats (it left the live members); one that
 /// still beats is waited for, up to `WAITS` bounds, since a run started over elsewhere does its work again (L7's
 /// Nexmark on GCP, 12-01: q18's first run on a member took over 30 s, was started over on another, and ended last). Any
 /// other failure is the run's, tried again at its next turn. A run passed by after it began is safe to do again: its
 /// rows go in once (its producer's seq and prev), so of two that both finish, one fails.
-pub(crate) async fn placed(app: &crate::app::App, a: &Away, bound: std::time::Duration) -> Result<Option<Ran>> {
+pub(crate) async fn placed(app: &crate::app::App, a: &Away, sql: &str, bound: std::time::Duration) -> Result<Option<Ran>> {
     let lake = &app.lake;
     let me = app.members.me().to_string();
-    let others: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
+    let alike: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|n| *n != me).collect();
+    if alike.is_empty() {
+        return Ok(None); // (alone: nothing to hand it to, and no function's needs read)
+    }
+    let (others, ..) = crate::spmd::offering(&*app.members, lake, sql, None, alike).await?;
     let kept = lake.state::<Kept>()?;
     let first = kept.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for i in 0..others.len() {
@@ -2275,7 +2442,7 @@ pub async fn not_taken_back(lake: &Lake, table: &str, meta: &TableMeta) -> Resul
     if !meta.taken_back {
         return Ok(());
     }
-    let names: Vec<String> = lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.source == table).map(|(k, v)| v.shown(&k[2..]).to_string()).collect();
+    let names: Vec<String> = VIEWS.all(&lake.cat).await?.into_iter().filter(|(_, v)| v.inline() && v.source == table).map(|(view, v)| v.shown(&view).to_string()).collect();
     Err(crate::codes::coded("0A000", format!("{table} is keyed, and views kept from each change follow it ({}): another engine's change to it doesn't reach them, which take back the rows each change replaces. Write its rows through Pondra (INSERT, MERGE, COPY or a loader)", names.join(", "))))
 }
 
@@ -2283,8 +2450,8 @@ pub async fn not_taken_back(lake: &Lake, table: &str, meta: &TableMeta) -> Resul
 /// again, so what follows them takes a change of their rows, as `can_follow` asks of a change (and marks those that rework).
 pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
     let (mut not, mut reworked) = (vec![], vec![]);
-    for (k, _) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.inline() && v.looks_up.iter().any(|t| t == table)) {
-        let (n, r) = follows(lake, &k[2..], true, true, &mut vec![]).await?;
+    for (view, _) in VIEWS.all(&lake.cat).await?.into_iter().filter(|(_, v)| v.inline() && v.looks_up.iter().any(|t| t == table)) {
+        let (n, r) = follows(lake, &view, true, true, &mut vec![]).await?;
         not.extend(n);
         reworked.extend(r);
     }
@@ -2303,10 +2470,16 @@ pub(crate) async fn cannot_follow(lake: &Lake, table: &str) -> Result<Vec<String
 /// `append`: `table` keeps rows as they come (a table's; a view's that isn't a GROUP BY's partial rows, or that works the groups a
 /// change touches out again); `old`: the change hands its followers the rows it takes back (a table's `$deleted`, a
 /// keyed table's as `Append::followed` gives them; a view's, as `append`). `read`: the views whose entries it read, added to.
-async fn follows(lake: &Lake, table: &str, append: bool, old: bool, read: &mut Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn follows<'a>(lake: &'a Lake, table: &'a str, append: bool, old: bool, read: &'a mut Vec<String>) -> futures::future::BoxFuture<'a, Result<(Vec<String>, Vec<String>)>> {
+    Box::pin(follows_body(lake, table, append, old, read))
+}
+
+/// `follows`'s body, as its box polls it.
+async fn follows_body(lake: &Lake, table: &str, append: bool, old: bool, read: &mut Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
     let (mut not, mut reworked) = (vec![], vec![]);
-    for (k, v) in lake.cat.scan::<View>("v/", "v0").await?.into_iter().filter(|(_, v)| v.follows(table)) {
-        let name = &k[2..];
+    for (view, v) in VIEWS.all(&lake.cat).await?.into_iter().filter(|(_, v)| v.follows(table)) {
+        let name = view.as_str();
         read.push(name.to_string());
         let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
         match unfollowable(lake, &v, &meta, append).await? {
@@ -2317,15 +2490,15 @@ async fn follows(lake: &Lake, table: &str, append: bool, old: bool, read: &mut V
                     reworked.push(name.to_string());
                 }
                 let followed = rework || meta.merge.is_empty();
-                let (n, r) = Box::pin(follows(lake, name, followed, followed, read)).await?;
+                let (n, r) = follows(lake, name, followed, followed, read).await?;
                 not.extend(n);
                 reworked.extend(r);
             }
         }
     }
-    for (k, t) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+    for (task, t) in crate::tasks::STREAMS.all(&lake.cat).await? {
         if t.source == table {
-            not.push(format!("task {} (streaming tasks see new rows only)", &k[2..]));
+            not.push(format!("task {task} (streaming tasks see new rows only)"));
         }
     }
     Ok((not, reworked))
@@ -2386,12 +2559,12 @@ pub(crate) async fn unfollowable(lake: &Lake, v: &View, meta: &TableMeta, append
 /// The row-by-row views of `table` (`View::ids`), and theirs, with their tables: a change of its
 /// rows changes theirs.
 pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMeta)>> {
-    let all = lake.cat.scan::<View>("v/", "v0").await?;
+    let all = VIEWS.all(&lake.cat).await?;
     let (mut out, mut next) = (vec![], vec![table.to_string()]);
     while let Some(t) = next.pop() {
-        for (k, _) in all.iter().filter(|(_, v)| v.source == t && v.ids) {
-            out.push((k[2..].to_string(), lake.cat.get(&table_key(&k[2..])).await?.context("view without table")?));
-            next.push(k[2..].to_string());
+        for (name, _) in all.iter().filter(|(_, v)| v.source == t && v.ids) {
+            out.push((name.clone(), lake.cat.get(&table_key(name)).await?.context("view without table")?));
+            next.push(name.clone());
         }
     }
     Ok(out)
@@ -2441,13 +2614,13 @@ pub(crate) fn alone(p: &LogicalPlan, grouped: bool) -> bool {
 /// `runs` names each batch of `new` (same table, same place): its producer, whose job it names (`rejects::run`).
 /// A view that drops rows works out each run's rows on their own, so each reject names its own; any
 /// other view takes a table's new rows at once, as it did, and its rows name the runs it had.
-async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>) -> Result<Vec<(String, RecordBatch)>> {
+/// `views`: the lake's, `in_order` (`derive_hook` reads them).
+async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BTreeMap<String, Vec<String>>, views: Vec<(String, View)>) -> Result<Vec<(String, RecordBatch)>> {
     let (mut out, mut made) = (vec![], BTreeMap::<String, Vec<(RecordBatch, String)>>::new());
     let fed = |t: &str| -> Option<Vec<(RecordBatch, String)>> {
         let named = runs.get(t);
         new.get(t).map(|b| b.iter().enumerate().map(|(i, b)| (b.clone(), named.and_then(|r| r.get(i)).map_or(String::new(), |p| crate::rejects::run(p).to_string()))).collect())
     };
-    let views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
     let followed: std::collections::HashSet<String> = views.iter().map(|(_, v)| v.source.clone()).collect();
     for (target, v) in views {
         if !v.inline() {
@@ -2693,7 +2866,7 @@ fn by_run(rows: Vec<(RecordBatch, String)>, apart: bool) -> Vec<(String, Vec<Rec
 
 /// Views, each after the view it follows (by table name, without the `v/`).
 fn in_order(views: Vec<(String, View)>) -> Vec<(String, View)> {
-    let names: std::collections::HashSet<String> = views.iter().map(|(k, _)| k[2..].to_string()).collect();
+    let names: std::collections::HashSet<String> = views.iter().map(|(name, _)| name.clone()).collect();
     let (mut done, mut out, mut left) = (std::collections::HashSet::new(), vec![], views);
     while !left.is_empty() {
         let (ready, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, v)| !names.contains(&v.source) || done.contains(&v.source));
@@ -2701,11 +2874,11 @@ fn in_order(views: Vec<(String, View)>) -> Vec<(String, View)> {
             out.extend(rest); // (a loop: none can be made, as a view follows a table that exists)
             break;
         }
-        done.extend(ready.iter().map(|(k, _)| k[2..].to_string()));
+        done.extend(ready.iter().map(|(name, _)| name.clone()));
         out.extend(ready);
         left = rest;
     }
-    out.into_iter().map(|(k, v)| (k[2..].to_string(), v)).collect()
+    out
 }
 
 /// The views whose rows are derived as flushes are packed (`derive`): the sequencer holds every
@@ -2774,11 +2947,11 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
     let mut i = Inline::default();
     // (a table's checks' counts and the rows they leave out come with its appends, as parts no producer names: `Append::also`)
     i.tables.extend([EXPECTED.to_string(), crate::rejects::TABLE.to_string()]);
-    for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
+    for (name, v) in VIEWS.all(&lake.cat).await? {
         if !v.inline() {
             continue;
         }
-        let t = key[2..].to_string();
+        let t = name.clone();
         for read in std::iter::once(&v.source).chain(&v.looks_up) {
             i.by_source.entry(read.clone()).or_default().push(t.clone()); // (a GROUP BY view is owed the rows of the tables it joins too: M18b)
         }
@@ -2824,8 +2997,17 @@ pub fn hook() -> crate::log::CommitHook {
     crate::log::CommitHook { name: "views", derive: derive_hook, refused, commit: commit_hook, led: forget }
 }
 
+/// Every flush's: `derive`'s future, big and moved into its box whole, is made only for a flush whose rows feed an inline view,
+/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`).
 fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
-    Box::pin(derive(lake, new, by))
+    Box::pin(async move {
+        let views = in_order(VIEWS.all(&lake.cat).await?);
+        let fed = |t: &String| new.contains_key(t) || new.contains_key(&crate::sys::deleted(t));
+        if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
+            return Ok(vec![]);
+        }
+        Box::pin(derive(lake, new, by, views)).await
+    })
 }
 
 fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>)>> {
@@ -2866,9 +3048,9 @@ pub async fn holding(lake: &Lake, seq: &crate::log::Sequencer, pending: &[crate:
 
 /// A view still filling from its source's rows, if one follows `table` (changes of it wait).
 pub async fn filling(lake: &Lake, table: &str) -> Result<Option<String>> {
-    for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
-        if (v.source == table || v.looks_up.iter().any(|t| t == table)) && v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(&key[2..], &v)))).await?.is_none() {
-            return Ok(Some(key[2..].to_string()));
+    for (name, v) in VIEWS.all(&lake.cat).await? {
+        if (v.source == table || v.looks_up.iter().any(|t| t == table)) && v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(&name, &v)))).await?.is_none() {
+            return Ok(Some(name));
         }
     }
     Ok(None)
@@ -2886,11 +3068,10 @@ pub async fn filling(lake: &Lake, table: &str) -> Result<Option<String>> {
 /// on, and once it works the filling refuses a source folded past its end (`fill_one`).
 pub async fn fill_end(lake: &Lake, table: &str) -> Result<Option<(String, u64)>> {
     let mut end: Option<(String, u64)> = None;
-    for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
+    for (name, v) in VIEWS.all(&lake.cat).await? {
         let Some(upto) = v.fill.as_ref().and_then(|f| f.upto) else { continue }; // (one whose end isn't set: it is set past every commit there is)
-        let name = &key[2..];
-        if v.source == table && end.as_ref().is_none_or(|e| upto < e.1) && !failing_longer_than(lake, name, identity(&v), FILL_HOLD) && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(name, &v)))).await?.is_none() {
-            end = Some((name.to_string(), upto));
+        if v.source == table && end.as_ref().is_none_or(|e| upto < e.1) && !failing_longer_than(lake, &name, identity(&v), FILL_HOLD) && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(&name, &v)))).await?.is_none() {
+            end = Some((name, upto));
         }
     }
     Ok(end)
@@ -2924,10 +3105,10 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
     let (lake, lock) = (&app.lake, &app.lock);
     let (Some(seq), Some(log)) = (&app.seq, &app.log) else { return Ok(()) }; // (the leader's)
     let (mut waiting, mut ended) = (vec![], false);
-    for (key, v) in lake.cat.scan::<View>("v/", "v0").await? {
-        if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(&key[2..], &v)))).await?.is_none() {
+    for (name, v) in VIEWS.all(&lake.cat).await? {
+        if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(&name, &v)))).await?.is_none() {
             ended |= v.fill.as_ref().is_some_and(|f| f.upto.is_some());
-            waiting.push(key[2..].to_string());
+            waiting.push(name);
         }
     }
     if waiting.is_empty() {
@@ -2951,7 +3132,7 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
         let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}),
             crate::runs::Started { by: Some(format!("commit {upto}")), ..crate::runs::Started::of("view.fill") });
-        match fill_one(lake, log, name, &v, upto, producer).await {
+        match Box::pin(fill_one(lake, log, name, &v, upto, producer)).await { // (boxed: every commit wakes `fill_all`; only a view still filling gets here)
             // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
             // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
             Ok(Filling::Streams(filling)) => {
@@ -3078,7 +3259,7 @@ impl Streamed {
         // (a row view of the tables it joins carries its source rows' ids, as `written` writes them: M18c)
         let spread_files = match by_source(&v, &meta) {
             true => None,
-            false => spread(app, &name, &v, upto, &node).await,
+            false => spread(app, &name, &v, upto, &node).await?,
         };
         let (files, failed, rejected) = match spread_files {
             Some(files) => (files, vec![], vec![]), // (no expectations: `spread` takes only a view without them)
@@ -3174,25 +3355,31 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
 /// `upto`), where that writes what `written` would here: a view without row ids or expectations, whose query reads its
 /// source as of `upto` (`spread_text`). None: it is written here (one node, a plan that doesn't split or wouldn't pay,
 /// a text that can't be rewritten, or a spread that failed, which is logged: what it wrote is no commit's, the sweep's).
-async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Option<Vec<crate::store::DataFile>> {
+async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &crate::rights::Scope) -> Result<Option<Vec<crate::store::DataFile>>> {
     if v.ids || !v.expect.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let text = crate::sys::planned(&spread_text(&v.sql, &v.source, upto)?).ok()?.into_owned(); // (it names `_version`: read with the system columns)
-    let over = crate::spmd::Over::of(&*app.members);
+    let Some(sql) = spread_text(&v.sql, &v.source, upto) else { return Ok(None) };
+    let text = match crate::sys::planned(&sql) {
+        Ok(text) => text.into_owned(), // (it names `_version`: read with the system columns)
+        Err(_) => return Ok(None),
+    };
+    // (refused by name, before any work, where a function it calls needs a fact this member lacks: the view's run fails, as its
+    // statement would)
+    let over = crate::spmd::Over::of(&*app.members, &app.lake, &text, None).await?;
     // (not `write::settled`'s: a view's table has no links, so no self-reference to check over the nodes' rows)
     let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, None, Some(upto), node);
     // (spread where it pays, as an INSERT … SELECT is; a test's however small: `harness.py fills`' `fill_spread`)
     let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
     let out = if forced { crate::spmd::SPREAD.scope(true, insert).await } else { insert.await };
-    match out {
+    Ok(match out {
         Ok(Some(w)) => Some(w.files), // (a view's table has no checks of its own: its expectations are the view's, and `spread` takes none)
         Ok(None) => None,
         Err(e) => {
             eprintln!("filling {name} across the nodes failed, filling it from here: {e:#}");
             None
         }
-    }
+    })
 }
 
 /// A view's query (`sql`) as a text every node runs (`spread`): each reference to its source read as
@@ -3416,23 +3603,14 @@ fn null_sums(plan: &LogicalPlan) -> bool {
 /// own commit, so a change from then on works the groups it touches out again (`subtracts`), never taking a sum to 0 where
 /// SQL gives NULL (12-10 audit H1). Not asked which column it sums: one summing another column of `table` works its groups
 /// out again too after this rare ALTER, slower on a change of old rows, never wrong. A view of a materialized view reads its
-/// table's columns as nullable already (`not_null_read`), so it is not followed.
+/// table's columns as nullable already (`not_null_read`), so the walk follows plain views alone (`ddl::readers_through`).
 pub(crate) async fn sums_nullable(lake: &Lake, table: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let (mut puts, mut asked, mut follow) = (vec![], std::collections::BTreeSet::new(), vec![table.to_string()]);
-    while let Some(read) = follow.pop() {
-        for key in crate::ddl::reader_keys(lake, &read).await? {
-            if !asked.insert(key.clone()) {
-                continue;
-            }
-            if let Some(view) = key.strip_prefix("q/") {
-                follow.push(view.to_string()); // (a view of it: what reads that reads it too)
-            } else if let Some(view) = key.strip_prefix("v/") {
-                let at = table_key(view);
-                if let Some(mut m) = lake.cat.get::<TableMeta>(&at).await?.filter(|m| !m.null_sums && m.merge.values().any(|f| f == "sum")) {
-                    m.null_sums = true;
-                    puts.push((at, json(&m)));
-                }
-            }
+    let mut puts = vec![];
+    for view in crate::ddl::readers_through(lake, table, &["q/"]).await?.iter().filter_map(|k| k.strip_prefix("v/")) {
+        let at = table_key(view);
+        if let Some(mut m) = lake.cat.get::<TableMeta>(&at).await?.filter(|m| !m.null_sums && m.merge.values().any(|f| f == "sum")) {
+            m.null_sums = true;
+            puts.push((at, json(&m)));
         }
     }
     Ok(puts)
@@ -3534,15 +3712,15 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
 /// (`hand_out`: a slot, bounded, backed off after failures).
 pub async fn join_all(app: &crate::app::App) -> Result<()> {
     let (lake, log) = (&app.lake, app.log.as_ref().ok_or_else(|| anyhow::anyhow!("read-only node"))?);
-    let views = lake.cat.scan::<View>("v/", "v0").await?;
+    let views = VIEWS.all(&lake.cat).await?;
     forget_runs(lake, &views);
-    for (key, v) in views {
+    for (view, v) in views {
         if v.join.is_none() {
             continue;
         }
         let log = log.clone();
-        let job = format!("join:{}", job_id(&key[2..], &v));
-        hand_out(app, &key[2..], identity(&v), "stream join", "view.join", job, move |lake, name, v| async move {
+        let job = format!("join:{}", job_id(&view, &v));
+        hand_out(app, &view, identity(&v), "stream join", "view.join", job, move |lake, name, v| async move {
             match &v.join {
                 Some(j) => join(&lake, &log, &name, &v, j).await,
                 None => Ok(crate::runs::Did::Nothing),
@@ -3648,7 +3826,7 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
 pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Vec<(&'static str, std::sync::Arc<dyn datafusion::catalog::TableProvider>)>> {
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray};
     use datafusion::datasource::MemTable;
-    let mut views = in_order(lake.cat.scan::<View>("v/", "v0").await?);
+    let mut views = in_order(VIEWS.all(&lake.cat).await?);
     views.retain(|(name, v)| scope.sees(crate::rights::Object::Table(v.shown(name))) && !crate::sys::staged_view(name)); // (a staged view is a leftover's or a replace's: not listed)
     let (mut kinds, mut histories) = (vec![], std::collections::HashSet::new());
     for (name, v) in &views {
@@ -3693,11 +3871,12 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         ("kind", s(&|i, _| Some(kinds[i].to_string()))),
         ("refresh", s(&|_, (_, v)| Some(v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string()))),
         ("reason", s(&|_, (_, v)| v.rerun.as_ref().map(|b| b.reason.clone()))),
-        ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none)
+        ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none, and for a reader who can't see its code: the plan's shape is its code's, 12-11 audit L7)
             let mut how = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
             for (_, v) in &views {
-                v.how.iter().for_each(|n| how.values().append_value(n));
-                how.append(!v.how.is_empty());
+                let shown = code_for_caller(scope, || &v.how).filter(|h| !h.is_empty());
+                shown.into_iter().flatten().for_each(|n| how.values().append_value(n));
+                how.append(shown.is_some());
             }
             std::sync::Arc::new(how.finish()) as datafusion::arrow::array::ArrayRef
         }),
@@ -3728,8 +3907,8 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     }
     // (a table's checks: those that must hold, which no row written breaks, then those that keep or leave out a row, each
     // counted under its own id, and its whole-table rules, which count no rows but hold or not)
-    let tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty() || m.constraints.iter().any(|c| c.kind == crate::constraints::Kind::ForeignKey));
-    for (n, m) in tables.map(|(k, m)| (k.trim_start_matches("t/").to_string(), m)).filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
+    let tables = crate::store::TABLES.all(&lake.cat).await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty() || m.constraints.iter().any(|c| c.kind == crate::constraints::Kind::ForeignKey));
+    for (n, m) in tables.filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
         let counts = scope.whole() || scope.reads_all(&n);
         let must = m.checks.iter().map(|(name, check)| (Expect { name: name.clone(), check: check.clone(), on: OnViolation::Fail, id: String::new() }, 0));
         for (x, c) in must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))) {

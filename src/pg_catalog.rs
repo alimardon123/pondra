@@ -149,7 +149,7 @@ pub fn reads(sql: &str) -> (bool, bool) { (asked(sql), listed(sql)) }
 async fn columns_from_files(lake: &Lake) -> bool {
     let lakes: Vec<Arc<Lake>> = std::iter::once(lake.arc()).chain(lake.attached.read().unwrap().iter().map(|(_, l)| l.clone())).collect();
     for l in lakes {
-        match l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await {
+        match crate::ddl::QUERIES.all(&l.cat).await {
             Ok(views) if !views.iter().any(|(_, v)| v.external || !crate::ext_names::names(&v.sql).is_empty()) => {}
             _ => return true,
         }
@@ -411,13 +411,13 @@ fn members_of(all: &[(String, crate::users::User)], user: &str, whole: bool) -> 
         let mut todo = vec![user.to_string(), "public".to_string()];
         while let Some(n) = todo.pop() {
             if seen.insert(n.clone()) {
-                todo.extend(all.iter().find(|(k, _)| &k[2..] == n).into_iter().flat_map(|(_, u)| u.roles.clone()));
+                todo.extend(all.iter().find(|(k, _)| k == &n).into_iter().flat_map(|(_, u)| u.roles.clone()));
             }
         }
         seen
     });
-    all.iter().filter(|(k, _)| visible.as_ref().is_none_or(|v| v.contains(&k[2..]))).map(|(k, u)| Member {
-        name: k[2..].to_string(), login: u.login, superuser: u.superuser, roles: u.roles.clone(), grants: u.grants.clone(),
+    all.iter().filter(|(k, _)| visible.as_ref().is_none_or(|v| v.contains(k))).map(|(k, u)| Member {
+        name: k.clone(), login: u.login, superuser: u.superuser, roles: u.roles.clone(), grants: u.grants.clone(),
     }).collect()
 }
 
@@ -500,7 +500,7 @@ const CATALOG: &[(&str, u32)] = &[("pg_class", 1259), ("pg_namespace", 2615), ("
 async fn log_rows(lake: &Lake, metas: &[(String, TableMeta)]) -> Result<BTreeMap<String, u64>> {
     const FAR: u64 = 100_000;
     let mut out = BTreeMap::new();
-    let shown = metas.iter().filter(|(k, _)| !crate::sys::hidden(&k[2..]));
+    let shown = metas.iter().filter(|(t, _)| !crate::sys::hidden(t));
     let (Some(from), to) = (shown.clone().map(|(_, m)| m.tiered).min(), lake.visible()) else { return Ok(out) };
     let from = from.max(to.saturating_sub(FAR)); // (an idle table's mark stays where it was, `tier::expire`: the log after it holds none of its rows)
     if from >= to {
@@ -508,10 +508,10 @@ async fn log_rows(lake: &Lake, metas: &[(String, TableMeta)]) -> Result<BTreeMap
     }
     let segs = lake.cat.segments(&crate::store::seg_key(from + 1), &crate::store::seg_key(to + 1)).await?;
     let numbered: Vec<(u64, &crate::store::Segment)> = segs.iter().filter_map(|(k, s)| Some((k[2..].parse().ok()?, s.as_ref()))).collect();
-    for (k, m) in shown {
-        let n: u64 = numbered.iter().filter(|(at, _)| *at > m.tiered).map(|(_, s)| s.rows_of(&k[2..])).sum();
+    for (t, m) in shown {
+        let n: u64 = numbered.iter().filter(|(at, _)| *at > m.tiered).map(|(_, s)| s.rows_of(t)).sum();
         if n > 0 {
-            out.insert(k[2..].to_string(), n);
+            out.insert(t.clone(), n);
         }
     }
     Ok(out)
@@ -549,7 +549,13 @@ fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ 
 
 /// `lake`'s catalog as `scope` may see it. `attached`: the name it is attached by here (under `USE`), whose tables only
 /// grants naming them as `name.t` give.
-async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &crate::rights::Scope, attached: Option<&str>) -> Result<Lakes> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn lakes<'a>(lake: &'a Lake, user: &'a str, columns: bool, counts: bool, scope: &'a crate::rights::Scope, attached: Option<&'a str>) -> futures::future::BoxFuture<'a, Result<Lakes>> {
+    Box::pin(lakes_body(lake, user, columns, counts, scope, attached))
+}
+
+/// `lakes`'s body, as its box polls it.
+async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &crate::rights::Scope, attached: Option<&str>) -> Result<Lakes> {
     let schemas = crate::ddl::schemas(lake).await?;
     // (a materialized view's query as it was written: `pg_matviews.definition` and `pg_get_viewdef`, as `View::definition` gives it)
     let mvs: BTreeMap<String, String> = lake.cat.scan::<serde_json::Value>("v/", "v0").await?.into_iter().map(|(k, v)| {
@@ -557,15 +563,15 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         (k[2..].to_string(), crate::views::shown(sql))
     }).collect();
     let types = enum_types(lake).await?;
-    let members = members_of(&lake.cat.scan::<crate::users::User>("u/", "u0").await?, user, scope.whole());
+    let members = members_of(&crate::users::USERS.all(&lake.cat).await?, user, scope.whole());
     // COMMENT ON, as `objects.rs` keeps it (`cm/relation/{name}`, `cm/column/{name}/{stored column}`).
     let notes: BTreeMap<String, String> = lake.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
     let mut rels = vec![];
-    let mut metas = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    let mut metas = crate::store::TABLES.all(&lake.cat).await?;
     // (the tables this session's transaction made: its own listings name them, nobody else's: `txn::made_in`)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (and none it dropped)
-    let made: Vec<_> = made.into_iter().filter_map(|t| Some((crate::store::table_key(&t), (*crate::txn::made_in(lake, &t)?).clone()))).collect();
-    metas.retain(|(k, _)| !dropped.iter().any(|d| k[2..] == **d) && !made.iter().any(|(m, _)| m == k));
+    let made: Vec<_> = made.into_iter().filter_map(|t| Some((t.clone(), (*crate::txn::made_in(lake, &t)?).clone()))).collect();
+    metas.retain(|(name, _)| !dropped.iter().any(|d| name == d) && !made.iter().any(|(m, _)| m == name));
     if !made.is_empty() {
         metas.extend(made);
         metas.sort_by(|a, b| a.0.cmp(&b.0)); // (in the catalog's order, as the scan gives it)
@@ -573,8 +579,8 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let logged = if counts { log_rows(lake, &metas).await? } else { BTreeMap::new() };
     crate::query::mark("catalog's records read");
     let mut read = HashMap::new(); // (the types read: `table_columns`)
-    for (k, m) in metas {
-        let name = &k[2..];
+    for (name, m) in metas {
+        let name = name.as_str();
         if crate::sys::hidden(name) {
             continue;
         }
@@ -599,10 +605,10 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
             true => l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("{column_notes}{}", m.stored(c)?))?.clone()))).collect(),
             false => BTreeMap::new(),
         };
-        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: Some(rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes });
+        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: m.kept_by().is_none().then(|| rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes }); // (another format keeps its rows: unknown)
     }
     crate::query::mark("catalog's tables listed");
-    let views = lake.cat.scan::<crate::ddl::StoredView>("q/", "q0").await?;
+    let views = crate::ddl::QUERIES.all(&lake.cat).await?;
     // (a view's columns are its query's: planned only when a client asks for columns, in a
     // session that has every table)
     // (planned in one copy of its state, typed as `query::run_schema` types them, with no frame made: a frame and
@@ -612,7 +618,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
     let every = match columns && !views.is_empty() {
         true => {
             let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
-            let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(&k[2..]); format!("{}.{}", quoted(schema), quoted(view)) }).collect();
+            let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(k); format!("{}.{}", quoted(schema), quoted(view)) }).collect();
             let ctx = match crate::query::session_for(lake, &format!("SELECT * FROM {}", named.join(", ")), "", None, scope).await {
                 Ok(ctx) => ctx,
                 Err(_) => crate::query::session_for(lake, "information_schema", "", None, scope).await?,
@@ -622,7 +628,7 @@ async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &cra
         false => None,
     };
     for (k, v) in views {
-        let name = &k[2..];
+        let name = k.as_str();
         let (schema, view) = crate::text::split(name);
         let cols: Vec<(String, DataType, bool, Option<String>)> = match &every {
             Some(state) => match state.create_logical_plan(&format!("SELECT * FROM \"{schema}\".\"{view}\" LIMIT 0")).await
@@ -1979,7 +1985,13 @@ const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information
 
 /// The session's functions as DataFusion's own `information_schema` lists them (`Functions`): the statement's session
 /// registered every one (`engine::Calls::every`: it names `information_schema` or `pg_proc`).
-async fn functions(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<Arc<Functions>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn functions<'a>(ctx: &'a SessionContext, lake: &'a Lake, l: &'a Lakes) -> futures::future::BoxFuture<'a, Result<Arc<Functions>>> {
+    Box::pin(functions_body(ctx, lake, l))
+}
+
+/// `functions`'s body, as its box polls it.
+async fn functions_body(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<Arc<Functions>> {
     let (names, kept) = (names(ctx), lake.state::<Listed>()?);
     if let Some((at, listed)) = &*kept.0.lock().unwrap() {
         if *at == names {
@@ -2232,7 +2244,7 @@ fn column_name(e: &ast::Expr) -> Option<String> {
 /// (`1 2`). SQLAlchemy splits that text to read an index's keys, which a list can't give it. Only a
 /// column projected alone changes; inside an expression it stays a list.
 fn vector_as_text(item: &mut ast::SelectItem) {
-    let text = |e: &ast::Expr| expr(&format!("array_to_string({e}, ' ')"));
+    let text = |e: &ast::Expr| expr(&format!("array_to_string({}, ' ')", crate::text::print(e)));
     let new = match item {
         ast::SelectItem::UnnamedExpr(e) if vector(e) => match (text(e), column_name(e)) {
             (Some(t), Some(n)) => ast::SelectItem::ExprWithAlias { expr: t, alias: ast::Ident::new(n) },
@@ -2295,15 +2307,15 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     if outer.is_empty() {
         return None;
     }
-    let when = outer.iter().map(|c| format!("({c})")).collect::<Vec<_>>().join(" AND ");
+    let when = outer.iter().map(|c| format!("({})", crate::text::print(c))).collect::<Vec<_>>().join(" AND ");
     if let ast::SetExpr::Select(sel) = q.body.as_mut() {
         if let (1, Some(ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. })) = (sel.projection.len(), sel.projection.first_mut()) {
             if !aggregated(item) {
-                *item = expr(&format!("max({item})"))?;
+                *item = expr(&format!("max({})", crate::text::print(&*item)))?;
             }
         }
     }
-    expr(&format!("CASE WHEN {when} THEN ({q}) END"))
+    expr(&format!("CASE WHEN {when} THEN ({}) END", crate::text::print(&*q)))
 }
 
 /// SQLAlchemy's identity query for a column: a scalar subquery of `pg_sequence` correlated through
@@ -2432,14 +2444,14 @@ fn array_of_rows(q: &ast::Query) -> Option<ast::Expr> {
     if !plain || q.limit_clause.is_some() || q.fetch.is_some() {
         return None;
     }
-    let order = q.order_by.as_ref().map(|o| format!(" {o}")).unwrap_or_default();
-    let agg = expr(&format!("array_agg({item}{order})"))?;
+    let order = q.order_by.as_ref().map(|o| format!(" {}", crate::text::print(o))).unwrap_or_default();
+    let agg = expr(&format!("array_agg({}{order})", crate::text::print(item)))?;
     let mut out = q.clone();
     out.order_by = None;
     if let ast::SetExpr::Select(s) = out.body.as_mut() {
         s.projection = vec![ast::SelectItem::UnnamedExpr(agg)];
     }
-    expr(&format!("COALESCE(({out}), make_array())"))
+    expr(&format!("COALESCE(({}), make_array())", crate::text::print(&out)))
 }
 
 impl VisitorMut for Rewriter<'_> {
@@ -2471,7 +2483,7 @@ impl VisitorMut for Rewriter<'_> {
                 n if SCALAR_IN_FROM.contains(&n) => {
                     let named = alias.as_ref().map_or_else(|| ast::Ident::new(n), |a| a.name.clone());
                     let column = alias.as_ref().and_then(|a| a.columns.first()).map_or_else(|| named.clone(), |c| c.name.clone());
-                    let given = args.args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+                    let given = args.args.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
                     factor(&format!("(SELECT {name}({given}) AS {column}) AS {named}"))
                 }
                 "aclexplode" => factor(&format!("({NO_ACL}) AS {}", alias.as_ref().map_or("aclexplode".into(), |a| a.name.to_string()))),
@@ -2544,7 +2556,7 @@ impl VisitorMut for Rewriter<'_> {
         let replaced = match inner {
             ast::Expr::Function(f) if f.name.to_string().to_lowercase().ends_with("_pg_expandarray") => {
                 let arg = match &f.args {
-                    ast::FunctionArguments::List(l) => l.args.first().map(|a| a.to_string()),
+                    ast::FunctionArguments::List(l) => l.args.first().map(crate::text::print),
                     _ => None,
                 };
                 match (field.as_str(), arg) {
@@ -2579,7 +2591,7 @@ impl VisitorMut for Rewriter<'_> {
             ast::Expr::Case { conditions, .. } => {
                 for w in conditions.iter_mut() {
                     if let ast::Expr::InSubquery { expr: x, subquery, negated: false } = &w.condition {
-                        if let Some(held) = expr(&format!("array_has((SELECT array_agg(pondra_in) FROM ({subquery}) AS pondra_in_q (pondra_in)), {x})")) {
+                        if let Some(held) = expr(&format!("array_has((SELECT array_agg(pondra_in) FROM ({}) AS pondra_in_q (pondra_in)), {})", crate::text::print(subquery.as_ref()), crate::text::print(x.as_ref()))) {
                             w.condition = held;
                         }
                     }
@@ -2658,18 +2670,20 @@ impl VisitorMut for Rewriter<'_> {
             ast::Expr::Cast { expr: inner, data_type, .. } => {
                 let t = data_type.to_string().to_lowercase();
                 let t = t.trim_start_matches("pg_catalog.").trim_matches('"');
+                // (the operand as the front reads it back, a literal holding `''` kept: `text::print`)
+                let cast = |to: &str| expr(&format!("CAST({} AS {to})", crate::text::print(inner.as_ref())));
                 match t {
-                    "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" => expr(&format!("pondra_{}({inner})", if t == "regprocedure" { "regproc" } else { t })),
-                    "oid" | "regrole" | "xid" | "cid" => expr(&format!("CAST({inner} AS INT UNSIGNED)")),
-                    "name" | "char" | "bpchar" | "int2vector" | "oidvector" | "aclitem[]" | "pg_node_tree" | "text" | "varchar" => expr(&format!("CAST({inner} AS TEXT)")),
-                    "int2" => expr(&format!("CAST({inner} AS SMALLINT)")),
-                    "int4" | "int" => expr(&format!("CAST({inner} AS INT)")),
-                    "int8" => expr(&format!("CAST({inner} AS BIGINT)")),
-                    "bool" => expr(&format!("CAST({inner} AS BOOLEAN)")),
-                    "float4" => expr(&format!("CAST({inner} AS REAL)")),
-                    "float8" => expr(&format!("CAST({inner} AS DOUBLE)")),
-                    "text[]" | "name[]" | "_text" => expr(&format!("CAST({inner} AS VARCHAR[])")),
-                    "oid[]" | "_oid" | "regtype[]" => expr(&format!("CAST({inner} AS INT UNSIGNED[])")), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
+                    "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" => expr(&format!("pondra_{}({})", if t == "regprocedure" { "regproc" } else { t }, crate::text::print(inner.as_ref()))),
+                    "oid" | "regrole" | "xid" | "cid" => cast("INT UNSIGNED"),
+                    "name" | "char" | "bpchar" | "int2vector" | "oidvector" | "aclitem[]" | "pg_node_tree" | "text" | "varchar" => cast("TEXT"),
+                    "int2" => cast("SMALLINT"),
+                    "int4" | "int" => cast("INT"),
+                    "int8" => cast("BIGINT"),
+                    "bool" => cast("BOOLEAN"),
+                    "float4" => cast("REAL"),
+                    "float8" => cast("DOUBLE"),
+                    "text[]" | "name[]" | "_text" => cast("VARCHAR[]"),
+                    "oid[]" | "_oid" | "regtype[]" => cast("INT UNSIGNED[]"), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
                     _ => None,
                 }
             }
@@ -2687,7 +2701,7 @@ impl VisitorMut for Rewriter<'_> {
             // (`current_role`, which sqlparser reads as a name, not a call: who signed in, as `current_user` is)
             ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_role") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
             ast::Expr::Function(f) if f.name.to_string().to_lowercase().ends_with("_pg_expandarray") => match &f.args {
-                ast::FunctionArguments::List(l) => l.args.first().and_then(|a| expr(&format!("unnest({a})"))),
+                ast::FunctionArguments::List(l) => l.args.first().and_then(|a| expr(&format!("unnest({})", crate::text::print(a)))),
                 _ => None,
             },
             ast::Expr::Function(f) => {
@@ -2696,14 +2710,14 @@ impl VisitorMut for Rewriter<'_> {
                     f.name = ast::ObjectName::from(vec![ast::Ident::new(parts[1].clone())]);
                 }
                 let bare = matches!(f.args, ast::FunctionArguments::None);
-                let args = match &f.args {
-                    ast::FunctionArguments::List(l) => l.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-                    _ => vec![],
+                let first = match &f.args {
+                    ast::FunctionArguments::List(l) => l.args.first(),
+                    _ => None,
                 };
                 match parts.last().map(String::as_str) {
                     Some("current_user" | "session_user" | "current_role" | "user") if bare => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
                     // (beside `unnest(a)` in a select list, each element's place: zipped, as Postgres does)
-                    Some("generate_subscripts") if !args.is_empty() => expr(&format!("unnest(generate_series(1, cardinality({})))", args[0])),
+                    Some("generate_subscripts") => first.and_then(|a| expr(&format!("unnest(generate_series(1, cardinality({})))", crate::text::print(a)))),
                     Some("current_schema") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.schema.to_string()).into())),
                     Some("current_database" | "current_catalog") => None,
                     _ => None,
@@ -2721,7 +2735,7 @@ impl VisitorMut for Rewriter<'_> {
                     if sel.projection.len() == 1 && !grouped && q.limit_clause.is_none() {
                         if let ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. } = &mut sel.projection[0] {
                             if !aggregated(item) {
-                                if let Some(m) = expr(&format!("max({item})")) {
+                                if let Some(m) = expr(&format!("max({})", crate::text::print(&*item))) {
                                     *item = m;
                                 }
                             }
@@ -2798,6 +2812,26 @@ mod tests {
         assert!(e.contains("CAST(NULL AS INT UNSIGNED) AS g") && !e.contains("aclexplode"), "{e}");
     }
 
+    /// A form the rewrite builds again from text keeps a literal holding `''` as it was written: what goes into that text is
+    /// printed as the front reads it back (`text::print`), not as sqlparser prints it (`'a''''b'`, the value `a''b`, would
+    /// come back `'a''b'`, the value `a'b`).
+    #[test]
+    fn a_rewritten_forms_literal_keeps_its_value() {
+        for (sql, form) in [
+            ("SELECT 'a''''b'::text", "CAST("),
+            ("SELECT 'a''''b'::regclass", "pondra_regclass("),
+            ("SELECT CASE WHEN x IN (SELECT 'a''''b') THEN 0 END FROM t", "array_has("),
+            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "array_agg("),
+            ("SELECT (SELECT 'a''''b' || relname FROM pg_class)", "max("),
+            ("SELECT generate_subscripts(ARRAY['a''''b'], 1)", "generate_series("),
+            ("SELECT (pg_catalog._pg_expandarray(ARRAY['a''''b'])).x", "unnest("),
+            ("SELECT * FROM string_to_array('a''''b', ',') s", "AS s) AS s"),
+        ] {
+            let r = rewrite(sql, "ann", "public");
+            assert!(r.contains(form) && r.contains("'a''''b'"), "{sql}: {r}");
+        }
+    }
+
     /// A relation of the sample lake, as `lakes()` makes one from the catalog.
     fn rel(name: &str, kind: char, rows: u64) -> Rel {
         let (schema, table) = crate::text::split(name);
@@ -2815,9 +2849,9 @@ mod tests {
     fn sample() -> Lakes {
         let grant = |privilege: &str, on: On, columns: &[&str]| Grant { privilege: privilege.into(), on, columns: columns.iter().map(|c| c.to_string()).collect(), rows: None };
         let users = vec![
-            ("u/pondra".to_string(), User { login: true, superuser: true, ..Default::default() }),
-            ("u/analyst".to_string(), User { grants: vec![grant("select", On::Table("sales".into()), &[]), grant("select", On::Schema("crm".into()), &[])], ..Default::default() }),
-            ("u/u".to_string(), User { login: true, roles: vec!["analyst".into()], grants: vec![grant("insert", On::Table("sales".into()), &[]), grant("select", On::Table("sales".into()), &["region"])], ..Default::default() }),
+            ("pondra".to_string(), User { login: true, superuser: true, ..Default::default() }),
+            ("analyst".to_string(), User { grants: vec![grant("select", On::Table("sales".into()), &[]), grant("select", On::Schema("crm".into()), &[])], ..Default::default() }),
+            ("u".to_string(), User { login: true, roles: vec!["analyst".into()], grants: vec![grant("insert", On::Table("sales".into()), &[]), grant("select", On::Table("sales".into()), &["region"])], ..Default::default() }),
         ];
         let sequence = SeqRel {
             oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(),

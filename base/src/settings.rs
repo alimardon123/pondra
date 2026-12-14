@@ -21,6 +21,9 @@ pub enum Who {
     Test,
     /// A session's own (`search_path`): `SET`, or what a client sends as its session starts, never the environment.
     Session,
+    /// A variable another standard names, read as that standard does (OpenTelemetry's `OTEL_*`): its name is the standard's,
+    /// not `PONDRA_*`, and a node reads it from its environment or the line it was started with, never from `give`.
+    Standard,
 }
 
 /// What a value is.
@@ -236,6 +239,8 @@ pub const fn node(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(v
 pub const fn command(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Command, kind, unset) }
 pub const fn starter(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Starter, kind, unset) }
 pub const fn test(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Test, kind, unset) }
+/// A variable another standard names (`Who::Standard`), by its name there (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+pub const fn standard(var: &'static str, kind: Kind, unset: Unset) -> Setting { of(var, Who::Standard, kind, unset) }
 /// A session's own setting, by its name (`search_path`): `SET` sets it, and nothing reads it from the environment.
 pub const fn session(name: &'static str, kind: Kind, unset: Unset) -> Setting {
     Setting { scope: Scope::Session, change: Change::Own, session: true, ..of(name, Who::Session, kind, unset) }
@@ -335,6 +340,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_FILES_CACHE_MB", Mb, Is("512")),
     node("PONDRA_FILE_VERSIONS", Int, Is("50")),
     node("PONDRA_FILE_VERSIONS_DAYS", Days, Is("90")),
+    node("PONDRA_FOLLOW_DRAIN_SECS", Secs, Is("300")),
     node("PONDRA_FSYNC", Bool, No).flag("replicas", "With `--ack replicated`: followers flush each copy to disk before acknowledging \
         it, so an acked write survives a power loss of the follower too (costs a disk flush per change)."),
     node("PONDRA_FUNCTION_CACHE_MB", Mb, Is("256")),
@@ -347,6 +353,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_INLINE_KB", Kb, No), // (64, or 1024 while acks count followers' copies: `log::inline_bytes`)
     node("PONDRA_JOIN_ORDER", Int, Is("2")),
     node("PONDRA_KAFKA_GROUP_DAYS", Days, Is("7")),
+    node("PONDRA_MONITOR_DAYS", Days, Is("90")),
     test("PONDRA_KEEP_AT_ONCE", Int, No),
     test("PONDRA_KEEP_PARQUET", Text, No),
     node("PONDRA_KEYED_PAST", Text, No), // (on unless set off, as PONDRA_HISTORY: `tier::keyed_past_on`)
@@ -453,6 +460,7 @@ pub const CORE: &[Setting] = &[
     test("PONDRA_SIM_TRIPS", Switch, No),
     test("PONDRA_SPLIT_KEYS", Int, No),
     test("PONDRA_TEST_AUTOCOMMIT_PAUSE_MS", Ms, No),
+    test("PONDRA_TEST_EVERY_SECS", Int, No),
     test("PONDRA_TEST_FILL_PAUSE_MS", Ms, No),
     test("PONDRA_TEST_FILL_SPREAD", Switch, No),
     test("PONDRA_TEST_FORMAT", Int, No),
@@ -504,7 +512,7 @@ impl Settings {
 
 /// What checks a setting of one of a lake's installed extensions as a session sets it (`SET h3.resolution = 9`, step 15-4),
 /// which the frozen registry can't hold: a lake's extensions are its own records, and one process serves several lakes.
-/// The extension host gives it (`extension::EXT_HOST`); a build without one has none, and such a name is refused as any
+/// The installed extensions give it (`extension::INSTALLED_EXTENSIONS`); a build without one has none, and such a name is refused as any
 /// name with a dot no setting has (`set.rs`).
 #[derive(Default)]
 pub struct Installed(Option<Check>);
@@ -613,6 +621,12 @@ impl Values {
         debug_assert!(find(var).is_some_and(|s| s.scope == Scope::Node), "{var} isn't a node's setting in settings.rs");
         self.0.insert(var, value.into());
         self
+    }
+
+    /// A value given to one node (the sim's members: `sim::cluster::Cluster::set_setting`).
+    pub fn put(&mut self, var: &'static str, value: &str) {
+        debug_assert!(find(var).is_some_and(|s| s.scope == Scope::Node), "{var} isn't a node's setting in settings.rs");
+        self.0.insert(var, value.to_string());
     }
 
     /// Without a setting of the process's that isn't the node's (`--idle-exit`, for a node its host stops once idle).
@@ -812,7 +826,10 @@ mod tests {
     #[test]
     fn each_once() {
         let mut seen = std::collections::HashSet::new();
-        assert!(all().iter().all(|s| s.var.starts_with("PONDRA_") != (s.who == Who::Session) && seen.insert(s.var)), "each name once");
+        assert!(all().iter().all(|s| s.var.starts_with("PONDRA_") != matches!(s.who, Who::Session | Who::Standard) && seen.insert(s.var)), "each name once");
+        for s in all().iter().filter(|s| s.who == Who::Standard) {
+            assert!(s.scope == Scope::Node && s.change == Change::Start && !s.var.starts_with("PONDRA_"), "{} is a standard's, read by a node", s.var);
+        }
         for s in all().iter().filter(|s| s.who == Who::Session) {
             assert!((s.scope, s.change, s.session, s.flag.is_none()) == (Scope::Session, Change::Own, true, true), "{} is a session's alone", s.var);
             assert_eq!(s.var, s.name().as_str());
@@ -853,6 +870,19 @@ mod tests {
         assert_eq!(all()[..CORE.len()].iter().map(|s| s.var).collect::<Vec<_>>(), CORE.iter().map(|s| s.var).collect::<Vec<_>>());
         assert!(all().iter().all(|s| find(s.var).is_some_and(|f| f.var == s.var)));
         assert!(find("PONDRA_NOTHING_AT_ALL").is_none());
+    }
+
+    /// A standard's variable keeps its own name, read as the standard names it: no `PONDRA_` prefix, no short name a
+    /// session or an option could take.
+    #[test]
+    fn a_standards_name_is_its_own() {
+        let s = standard("OTEL_SERVICE_NAME", Kind::Text, Unset::Is("pondra"));
+        assert_eq!(s.name(), "OTEL_SERVICE_NAME");
+        assert_eq!(s.how(), "start the node with OTEL_SERVICE_NAME");
+        assert_eq!(s.default().as_deref(), Some("pondra"));
+        let mut table = Settings::default();
+        table.add(&[s]);
+        assert!(table.by_name.is_empty(), "no short name for a standard's variable");
     }
 
     #[test]

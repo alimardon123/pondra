@@ -48,11 +48,11 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 }
 
 /// DataFusion's state with Pondra's config (`optimize::config`: TIMESTAMPTZ in UTC, …) and its column types
-/// (`column_types::sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
+/// (`column_sql::Named`: INET, FILE, DuckDB's MAP(K, V) as a cast's type): the session every query starts from
 /// (`session`) and the one a CREATE TABLE's declared columns are read in (`write::declared`).
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
-    let types = Arc::new(crate::column_types::sql::Named(config.options().clone()));
+    let types = Arc::new(crate::column_sql::Named(config.options().clone()));
     SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
 }
 
@@ -62,7 +62,7 @@ pub fn typed(config: SessionConfig) -> SessionStateBuilder {
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     let state = typed(config.with_information_schema(true)).with_runtime_env(rt);
     let mut state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
-    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_types::sql::Compared)); // (ip = '10.0.0.1')
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_sql::Compared)); // (ip = '10.0.0.1')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
@@ -87,6 +87,15 @@ pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> {
         state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
     });
     &OWN
+}
+
+/// The registry's plan errors (`planned_in`): each entry rewords a plan error in its own part's terms, or answers None for one it
+/// leaves alone. The first that rewords one wins; a build with none keeps DataFusion's error as it is.
+#[derive(Default)]
+pub struct Rewords(pub Vec<fn(&datafusion::error::DataFusionError, &str) -> Option<anyhow::Error>>);
+
+impl crate::registry::Section for Rewords {
+    const NAME: &'static str = "plan errors";
 }
 
 /// The registry's functions section (designs/redesign/redesign.md §6): the sets of functions sessions have, each added by
@@ -123,12 +132,17 @@ pub enum Tier {
     /// `query::session_for`): the functions a lake's users make, read from its catalog (Flight's, Python's, an installed
     /// extension's).
     #[cfg(feature = "lake")]
-    Mentioned(Mentioned),
+    Mentioned(Mentioned, Option<(crate::needs::Need, Needing)>),
 }
 
 /// A mentioned set's `add`: it registers, in the statement's session, those of its functions that `Calls` asks for.
 #[cfg(feature = "lake")]
 pub type Mentioned = for<'a> fn(&'a crate::store::Lake, &'a SessionContext, &'a Calls<'a>) -> futures::future::BoxFuture<'a, anyhow::Result<()>>;
+
+/// A mentioned set's needing (`Functions::mentioned_needing`): of its functions, the first (by name) that the statement calls
+/// (`named`, its calls by their short names), as the refusal names it, or None where it calls none.
+#[cfg(feature = "lake")]
+pub type Needing = for<'a> fn(&'a crate::store::Lake, &'a (dyn Fn(&str) -> bool + Sync)) -> futures::future::BoxFuture<'a, anyhow::Result<Option<String>>>;
 
 /// What a statement asks of the mentioned sets (`Tier::Mentioned`). A function it calls that its session misses would fail
 /// it, or, where the function has a built-in's name, run the built-in: so where a call may be anywhere but its text and its
@@ -180,7 +194,12 @@ impl Functions {
 
     /// A set added only where a statement names it (`Tier::Mentioned`).
     #[cfg(feature = "lake")]
-    pub fn mentioned(&mut self, name: &'static str, add: Mentioned) { self.set(name, Tier::Mentioned(add)) }
+    pub fn mentioned(&mut self, name: &'static str, add: Mentioned) { self.set(name, Tier::Mentioned(add, None)) }
+
+    /// A set added only where a statement names one of its functions, which needs `need` of the node that runs it
+    /// (`needs`: a statement that calls one is spread only over the members that have it, `spmd::Over::of`).
+    #[cfg(feature = "lake")]
+    pub fn mentioned_needing(&mut self, name: &'static str, add: Mentioned, need: crate::needs::Need, needing: Needing) { self.set(name, Tier::Mentioned(add, Some((need, needing)))) }
 
     fn set(&mut self, name: &'static str, tier: Tier) {
         assert!(self.0.iter().all(|s| s.name != name), "two function sets are named {name}");
@@ -207,8 +226,23 @@ impl Functions {
     /// The mentioned sets (`Tier::Mentioned`), in order.
     #[cfg(feature = "lake")]
     pub fn of_mentioned(&self) -> impl Iterator<Item = Mentioned> + '_ {
-        self.0.iter().filter_map(|s| match s.tier { Tier::Mentioned(add) => Some(add), _ => None })
+        self.0.iter().filter_map(|s| match s.tier { Tier::Mentioned(add, _) => Some(add), _ => None })
     }
+}
+
+/// What a statement's calls need of the node that runs it (`Tier::Mentioned` sets added with `mentioned_needing`): each
+/// need with the refusal's words for the function the statement calls, in the order the sets are listed. `named` is the
+/// statement's calls (`Calls::named`).
+#[cfg(feature = "lake")]
+pub async fn needs(lake: &crate::store::Lake, named: &(dyn Fn(&str) -> bool + Sync)) -> anyhow::Result<Vec<(String, crate::needs::Need)>> {
+    let sets: Vec<(crate::needs::Need, Needing)> = crate::registry::get().section::<Functions>().0.iter().filter_map(|s| match s.tier { Tier::Mentioned(_, n) => n, _ => None }).collect();
+    let mut out = vec![];
+    for (need, needing) in sets {
+        if let Some(what) = needing(lake, named).await? {
+            out.push((what, need));
+        }
+    }
+    Ok(out)
 }
 
 impl Tier {
@@ -221,7 +255,7 @@ impl Tier {
             #[cfg(feature = "lake")]
             Tier::Session(_) => "session",
             #[cfg(feature = "lake")]
-            Tier::Mentioned(_) => "mentioned",
+            Tier::Mentioned(..) => "mentioned",
         }
     }
 }
@@ -253,7 +287,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")] // (how each kind of plan node takes a change, the aggregates that add up: `rules_of_change.rs`)
         crate::rules_of_change::register(r);
         #[cfg(feature = "lake")] // (the core's background jobs, `app::KINDS`; an extension adds its own)
-        crate::app::KINDS.iter().for_each(|k| r.section_mut::<crate::jobs::Kinds>().add(k));
+        crate::app::KINDS.iter().chain([&crate::monitors::KIND]).for_each(|k| r.section_mut::<crate::jobs::Kinds>().add(k));
         // (other databases' types and functions, refused by name where they are read: `friendly::spell`, `dialect_fns::call`)
         for n in crate::friendly::OTHER_TYPES.iter().chain(crate::dialect_fns::OURS) {
             r.section_mut::<crate::refusals::Refusals>().add_name(n);
@@ -286,8 +320,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::page_records::Counted>();
             states.add::<crate::ext::Stores>();
             states.add::<crate::ext::Tokens>();
+            states.add::<crate::table_formats::Current>(); // (the current metadata of the tables another format keeps, by file: table_formats.rs)
+            states.add::<crate::outside::Round>(); // (the publishing round's turn and what it last published: outside.rs)
             states.add::<crate::spmd::Shuffles>();
             states.add::<crate::history::History>();
+            states.add::<crate::monitors::Kept>();
             states.add::<crate::history::Writers>();
             states.add::<crate::query::FactsKept>();
             states.add::<crate::views::Kept>();
@@ -303,6 +340,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::users::SignIns>();
             states.add::<crate::users::Turns>();
             states.add::<crate::users::Memory>();
+            states.add::<crate::users::Providers>();
             states.add::<crate::temp::Sessions>();
             states.add::<crate::follow::Reads>();
             states.add::<crate::follow::Watched>();
@@ -406,7 +444,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
-    crate::column_types::sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
+    crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
     crate::dialect_fns::register(&ctx); // safe_divide(a, b): BigQuery's, typed by its arguments
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
     crate::fvar::register_parts(&ctx); // pondra_mean_parts(x), pondra_var_parts(x): what a view keeps for an average and a variance
@@ -645,14 +683,27 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 /// A user's query planned (`read_only`), with a higher-order function's `x -> …` as a lambda
 /// (`friendly::lambdas`: the generic dialect's text keeps it as JSON's arrow, so it is planned from
 /// the tree). A session in another dialect reads its own lambdas, and its own strings: read as the
-/// generic dialect, Databricks' `"a"` became a column.
+/// generic dialect, Databricks' `"a"` became a column. Pondra's own queries go through here; a statement's own query
+/// goes through `sql_from`, which also notes the columns it names.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    sql_from(ctx, sql, None, &[]).await
+    planned_sql(ctx, sql, None, &[]).await
 }
 
-/// `sql` for the front's statement (phase 6, step 8): planned from `tree`, the front's parse of `sql`, where it made one
-/// (`planned_from`), its placeholders bound to `params` (`bound`).
+/// A statement's own query, planned as `sql` plans it: a read's (the front's, phase 6, step 8, or a share of a read spread
+/// over the nodes) or a write's source query (an INSERT's rows, a MERGE's source, a CREATE TABLE … AS's query, a staged
+/// INSERT's), from `tree`, the front's parse of `sql`, where it made one (`planned_from`), its placeholders bound to
+/// `params` (`bound`). The one place the columns it names are noted for the statement's history (`history::named_columns`,
+/// as SQL named them, before the planner's rules moved any: 12-11 audit L9), so a new write path that plans its query here
+/// notes them too.
 pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    let df = planned_sql(ctx, sql, tree, params).await?;
+    #[cfg(feature = "lake")]
+    crate::history::named_columns(df.logical_plan());
+    Ok(df)
+}
+
+/// `sql` and `sql_from`'s plan.
+async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     let (plan, state) = planned_with(ctx, sql, tree).await?;
     let plan = bound(plan, params)?;
     read_only().verify_plan(&plan)?;
@@ -705,7 +756,10 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
-    let state = ctx.state();
+    #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
+    let mut state = ctx.state();
+    #[cfg(feature = "lake")]
+    crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
     Ok((planned_in(&state, sql, tree).await?, state))
 }
 
@@ -724,7 +778,7 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
-    // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `pattern::reworded`)
+    // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
     let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
@@ -744,7 +798,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
-        crate::pattern::reworded(crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str))), sql)
+        let e = crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str)));
+        let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
+        rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
     Ok(plan)
 }

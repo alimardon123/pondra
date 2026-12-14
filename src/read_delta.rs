@@ -7,6 +7,7 @@
 //! In the core over `reach::Reach`, so a page reads a lake's published Delta tables too; a node's `TableMeta` is made
 //! from what it finds (`ext::table_meta`).
 use crate::data_file::DataFile;
+use crate::ext::Found;
 use crate::ledger::ByteLru;
 use crate::reach::Reach;
 use crate::scan::{Delete, Outside};
@@ -31,7 +32,7 @@ pub static DELTA: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::outside::Views>().add(&crate::delta::VIEW);
         r.section_mut::<crate::store::Published>().add("delta logs", crate::delta::delta_log); // (written, never read: `store::published`)
         r.section_mut::<crate::lake_state::Registered>().add::<Logs>();
-        r.section_mut::<crate::lake_state::Registered>().add::<crate::delta::Publishing>(); // (its publishing's turn, and what it last published)
+        r.section_mut::<crate::lake_state::Registered>().add::<crate::delta::Heads>(); // (each table's Delta log as this node last wrote it)
         #[cfg(feature = "doors")] // (how the sharing door reads a shared table: `objects::shared_version`)
         r.section_mut::<crate::objects::SharedReader>().set(shared_version);
     },
@@ -144,7 +145,9 @@ impl Logs {
 /// replayed (`Logs`) until the record changes, and a file's deletion vector is made again only once more of its rows
 /// are deleted. None: a table Delta can't carry (a keyed table's files before they are merged, a type Delta has none of).
 pub async fn served(lake: &crate::store::Lake, table: &str, meta: &crate::store::TableMeta, at: Option<u64>) -> anyhow::Result<Option<Arc<Log>>> {
-    use crate::delta::{add, columns, load, metadata, name, protocol, publishable, table_schema, vector};
+    use crate::delta::{add, load, metadata, name, protocol, table_schema, vector};
+    use crate::outside::columns;
+    use crate::outside::publishable;
     use crate::stamps::{files_at, held_at, newest, rewound};
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
     let Some(schema) = table_schema(meta, meta.mapped()) else { return Ok(None) };
@@ -207,18 +210,6 @@ pub async fn served(lake: &crate::store::Lake, table: &str, meta: &crate::store:
     Ok(Some(log))
 }
 
-/// A table as its log says it at a version: its columns (name and type), the names of its renamed columns, and its
-/// files. A node makes its own table from it (`ext::table_meta`).
-pub struct Found {
-    /// (physical name, the files' type), as `TableMeta::made` takes them.
-    pub columns: Vec<(String, String)>,
-    pub names: BTreeMap<String, String>,
-    /// A column's type as SQL reads it, where its files hold another: a mapped table's struct, its fields under their
-    /// physical names in the files (`Col::sql_type`).
-    pub logical_types: BTreeMap<String, String>,
-    pub files: Vec<DataFile>,
-}
-
 /// The table at `root` (its latest version, or `version`), as a table of files.
 /// Delta's table format (`table_formats`): `delta_scan('…')`, a folder's Delta log. (`USING delta` comes in 1.1.)
 #[cfg(feature = "lake")]
@@ -235,6 +226,12 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     },
     prime: None,
     splits: None,
+    first: None,
+    given: None,
+    upkeep: None,
+    hint: None,
+    registered: None,
+    write: Some(&crate::write_delta::WRITE),
 };
 
 pub async fn resolve(reach: &impl Reach, root: &str, version: Option<i64>) -> Result<Found> {

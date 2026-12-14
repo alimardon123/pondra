@@ -63,6 +63,31 @@ pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, delet
 #[cfg(feature = "doors")]
 pub fn may_commit(who: Option<&Principal>, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
 
+/// What another engine's commit does to a table beyond the rows it adds, once it is read (`may_commit_changes`).
+#[derive(Clone, Copy, Default)]
+pub struct Changes {
+    /// A keyed table's rows replace their keys' (the published path's, `iceberg::prepare_as`): UPDATE.
+    pub replaces: bool,
+    /// Rows go: a file taken out, a delete file in or out: DELETE.
+    pub deletes: bool,
+    /// Its definition changes (an own table's schema or properties): DEFINE.
+    pub defines: bool,
+}
+
+/// May `who` (None: the request being served's) commit what another engine's commit does to `table` (`changes`), as a door
+/// asks it (`Via::Door`, which refuses DELETE under a row filter): a published table's (`iceberg::prepare_as`) and an own
+/// table's (`iceberg_own::prepare`) alike. The door asked INSERT first (`may_commit`), before it read the commit; SQL's
+/// ALTER TABLE … ADD COLUMN (`iceberg_own::add_columns`) asks DEFINE alone.
+pub fn may_commit_changes(who: Option<&Principal>, table: &str, changes: Changes) -> Result<()> {
+    use crate::rights::Action;
+    for (asks, action) in [(changes.replaces, Action::Update), (changes.deletes, Action::Delete), (changes.defines, Action::Define)] {
+        if asks {
+            crate::rights::may_via(who, action, crate::rights::Object::Table(table), crate::rights::Via::Door)?;
+        }
+    }
+    Ok(())
+}
+
 /// May `who` make `table` for its rows, or drop it to make it again (ADBC's ingest, modes create and replace): DEFINE on it
 /// (`rights::may`). A door that makes the table a load goes into asks it before it reads a row (`define_for_load`,
 /// `drop_for_load`).
@@ -155,7 +180,8 @@ pub async fn audited<T, E>(app: &App, who: &Principal, door: &str, table: &str, 
 /// Pondra's own: a replace's staged table is made here by the node its statement runs on, a follower too
 /// (`replace::replacing_with`), under the name its job gives it (`sys::staged`), and by no other. A caller that isn't the
 /// cluster's own (`cluster` false: a user's sign-in) is refused a protected database's table (`protect::check_table`),
-/// since it may add columns to one.
+/// since it may add columns to one. A spec that names no format takes its schema's or database's default (`write::with_default_format`),
+/// unless the cluster's own sent it (`cluster`: a follower's, as SQL's CREATE resolved it).
 #[cfg(feature = "doors")]
 pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> Result<serde_json::Value> {
     let staged = crate::sys::staged_for(name).is_some_and(|t| serde_json::from_str::<serde_json::Value>(body).ok().and_then(|s| s["made_by"].as_str().map(|job| crate::sys::staged(t, job) == name)).unwrap_or(false));
@@ -164,9 +190,18 @@ pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> R
     }
     if !cluster {
         crate::protect::check_table(&app.lake, name).await?; // (it may add columns to a project's table)
+        // (a table made on another engine's metadata is checked where its statement is planned, and its leader takes the check as said:
+        // made by SQL's CREATE alone, on a node, C2)
+        if serde_json::from_str::<serde_json::Value>(body).ok().is_some_and(|s| !s["registered"].is_null()) {
+            return Err(crate::codes::coded("0A000", format!("POST /tables/{name} makes no table on another engine's metadata: CREATE TABLE {name} USING iceberg FROM '…' does, as the Iceberg REST catalog's register")));
+        }
     }
     let _guard = app.lock.lock().await;
-    crate::write::create_table(&app.lake, name, body).await
+    let body = match cluster {
+        true => body.to_string(),
+        false => crate::write::with_default_format(&app.lake, name, body).await?,
+    };
+    crate::write::create_table(&app.lake, name, &body).await
 }
 
 /// A task made from its JSON (`tasks::Task`: `{"source", "target", "sql"}`) for `scope`, its SQL expanded as `scope` reads
@@ -473,6 +508,14 @@ pub struct Writer {
     ask: Ask,
 }
 
+/// A table's rules for a row door or Kafka's produce, or why its rows don't go through Pondra's log, by name (12-13 audit L12).
+pub(crate) fn door_rules(table: &str, meta: &Arc<TableMeta>) -> Result<Arc<crate::rules::Table>> {
+    match meta.kept_by() {
+        Some(f) => Err(TableMeta::kept_elsewhere(table, f, "rows a row door sends (Flight, /append, /insert, Kafka, COPY FROM STDIN) aren't taken on it yet: INSERT or COPY INTO writes them")),
+        None => meta.rules(),
+    }
+}
+
 impl Writer {
     /// `table` for `who`, written as `how` says. The caller's rights come first, so a caller without them learns
     /// nothing of the table, not even whether it is there. Then its entry (a follower catches up first: `table_meta`),
@@ -487,7 +530,7 @@ impl Writer {
         let (other, local) = crate::ddl::resolve(&app.lake, table).await.map_err(Refused::Table)?;
         let Some(other) = other else {
             let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
-            let rules = meta.rules().map_err(Refused::Table)?;
+            let rules = door_rules(table, &meta).map_err(Refused::Table)?;
             return Self::with(app, who, table, meta, rules, how, ask);
         };
         let scope = caller(who.as_ref()).map_or_else(crate::rights::Scope::nothing, |p| p.scope.clone());
@@ -497,7 +540,7 @@ impl Writer {
         let actions = ask.actions(&meta, false);
         crate::users::named_there(ns, &local, &actions, &scope).map_err(Refused::Rights)?; // (as SQL's: `users::across_write`)
         unfiltered_there(&scope, table, &actions)?;
-        let rules = meta.rules().map_err(Refused::Table)?;
+        let rules = door_rules(&local, &meta).map_err(Refused::Table)?;
         let mut w = Self::with(app, who, table, meta, rules, how, ask)?;
         w.there = Some((other, local));
         Ok(w)
@@ -634,7 +677,8 @@ impl Writer {
         if let Some((other, table)) = &self.there {
             // (another database's: through its leader's log, answered once in, so its ack is ready)
             let placed = crate::log::placed_for(&self.table); // (a COPY's without a column list: by the order of the columns there)
-            let ack = crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec()).await.map_err(Refused::Log)?;
+            // (its future on the heap: 66 KB, which every door's write would hold for this rare one)
+            let ack = Box::pin(crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec())).await.map_err(Refused::Log)?;
             return Ok(Queued { ack: Box::pin(std::future::ready(Ok(ack))), src, rows: shaped });
         }
         let log = self.app.log().map_err(Refused::Log)?;

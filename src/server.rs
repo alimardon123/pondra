@@ -217,10 +217,10 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     let vouched = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>().is_some_and(|c| c.0.signed || c.0.own(req.headers())); // (`users::nodes_key`)
     if let Some(axum::extract::ConnectInfo(peer)) = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>() {
         if !peer.allowed() {
-            return (StatusCode::FORBIDDEN, crate::tls::PLAIN).into_response(); // (`tls.rs`)
+            return (StatusCode::FORBIDDEN, crate::net::PLAIN).into_response(); // (`tls.rs`)
         }
         if matches!(credential, crate::auth::Credential::Password { .. }) && !peer.may_send_password() {
-            return (StatusCode::FORBIDDEN, crate::tls::PASSWORD_PLAIN).into_response(); // (under PONDRA_TLS=optional: a token may cross, a password never)
+            return (StatusCode::FORBIDDEN, crate::net::PASSWORD_PLAIN).into_response(); // (under PONDRA_TLS=optional: a token may cross, a password never)
         }
         if pn && !peer.may_be_node() {
             return (StatusCode::UNAUTHORIZED, "the nodes' key is taken only with a certificate the nodes' authority signed (PONDRA_TLS_CA)").into_response();
@@ -294,12 +294,16 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
             crate::auth::Role::None if header.is_none() && !app.auth.on() && crate::signin::signed(&app.lake).await => (StatusCode::UNAUTHORIZED, "this lake has been served with tokens: start the node with them (--admin-token, --write-token, --read-token), or sign in as a user").into_response(),
             crate::auth::Role::None => challenge(&app, req.uri().path(), req.headers(), (StatusCode::UNAUTHORIZED, "sign in: a token, or a user's name and password").into_response()).await,
             _ => {
+                // (insufficient_privilege at every door: 42501 rides along, and a READ ONLY user is told why, as a statement is)
                 let why = match pin {
-                    true => "a pin needs CLONE on this database or a schema of it (GRANT CLONE ON DATABASE … TO …)",
-                    false => "this needs more rights than this token's or user's",
+                    true => "a pin needs CLONE on this database or a schema of it (GRANT CLONE ON DATABASE … TO …)".to_string(),
+                    false => (needed == crate::auth::Role::Write)
+                        .then(|| who.scope.read_only_refusal(&who.name, "write"))
+                        .flatten()
+                        .unwrap_or_else(|| "this needs more rights than this token's or user's".to_string()),
                 };
-                attempt.denied(&who.name, why).await;
-                (StatusCode::FORBIDDEN, why).into_response()
+                attempt.denied(&who.name, &why).await;
+                error_response(Some(StatusCode::FORBIDDEN), &crate::codes::coded("42501", why))
             }
         };
     }
@@ -310,7 +314,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     if req.uri().path().starts_with("/cluster/") && !(who.operator || open) && !crate::auth::Auth::users_reach(req.uri().path()) {
         let why = "this route is the nodes' own: a user's sign-in, a superuser's too, reaches the cluster's routes only for a branch's pin";
         attempt.denied(&who.name, why).await; // (audited, as every refusal is)
-        return (StatusCode::FORBIDDEN, why).into_response();
+        return error_response(Some(StatusCode::FORBIDDEN), &crate::codes::coded("42501", why));
     }
     // (a change a node sends its leader for a user runs as that user: `auth::AS_USER`. Only from the nodes (their key, the
     // admin token, the program that started this one) and only to `/cluster/*`; any other caller is itself, so a token
@@ -374,7 +378,7 @@ async fn login(State(app): State<App>, axum::extract::ConnectInfo(peer): axum::e
     let b: Value = serde_json::from_slice(&body).unwrap_or_default(); // (JSON, whatever its content type says)
     let (user, password) = (b["user"].as_str().unwrap_or_default(), b["password"].as_str().unwrap_or_default());
     if !peer.may_send_password() {
-        return (StatusCode::FORBIDDEN, crate::tls::PASSWORD_PLAIN).into_response(); // (`tls.rs`)
+        return (StatusCode::FORBIDDEN, crate::net::PASSWORD_PLAIN).into_response(); // (`tls.rs`)
     }
     // (a user's own password, which a session is made from: no token. Locked out, counted and audited as at every door)
     let attempt = crate::signin::Attempt { app: &app, door: "http", from: Some(peer.addr), client: Some(peer.client(&headers)), what: "sign in".into(), vouched: false, plain: false };

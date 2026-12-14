@@ -57,6 +57,12 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     },
     prime: Some(|lake, spec, meta, scope| Box::pin(async move { if spec.options.contains_key("namespace") { crate::catalogs::prime(lake, spec, meta, scope).await } else { Ok(()) } })),
     splits: Some(crate::table_formats::by_offsets),
+    first: Some(crate::iceberg::first),
+    given: Some(|lake, name, meta, made| Box::pin(crate::iceberg::given(lake, name, meta, made))),
+    upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
+    hint: Some(crate::iceberg::version_hint),
+    registered: Some(|lake, name, given| Box::pin(registered(lake, name, given))),
+    write: Some(&crate::write_iceberg::WRITE),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {
@@ -94,8 +100,8 @@ pub fn schema_of(meta: &Value) -> Result<(Value, Vec<(String, i64, DataType)>)> 
 }
 
 /// Commit a folder's table's next metadata: the file after `at` (put if absent), then its
-/// version hint. False: another writer's is there.
-pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: &crate::rights::Scope) -> Result<bool> {
+/// version hint. None: another writer's is there. Some: the full URL of the file it put (I9d: an own table's pointer moves to it).
+pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: &crate::rights::Scope) -> Result<Option<String>> {
     let name = at.rsplit('/').next().unwrap_or_default();
     let (hinted, number) = match name.strip_prefix('v') {
         Some(rest) => (true, rest.split('.').next().and_then(|n| n.parse::<i64>().ok())),
@@ -105,13 +111,140 @@ pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: 
     let file = if hinted { format!("v{n}.metadata.json") } else { format!("{n:05}-{}.metadata.json", uuid::Uuid::new_v4()) };
     let dir = &at[..at.len() - name.len()];
     if !crate::write_outside::put_new(lake, &format!("{dir}{file}"), serde_json::to_vec_pretty(next)?, scope).await? {
-        return Ok(false);
+        return Ok(None);
     }
     if hinted {
         let (store, path) = crate::ext::store(lake, &format!("{dir}version-hint.text"), scope).await?;
         object_store_df::ObjectStoreExt::put(&store, &path, n.to_string().into_bytes().into()).await.with_context(|| format!("writing {url}'s version hint"))?;
     }
-    Ok(true)
+    Ok(Some(format!("{dir}{file}")))
+}
+
+/// `commit_file` of the metadata after `meta` (read at `at`) with `snap` made its current snapshot (`next_metadata`): a folder's
+/// next file, and an own table's (I9d).
+pub async fn commit_snapshot(lake: &Lake, url: &str, at: &str, meta: &Value, snap: &Value, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    let updates = [serde_json::json!({"action": "add-snapshot", "snapshot": snap}), serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snap["snapshot-id"]})];
+    let next = next_metadata(meta, at, &updates, snap["timestamp-ms"].as_i64().unwrap_or(0)).map_err(anyhow::Error::msg)?;
+    commit_file(lake, url, at, &next, scope).await
+}
+
+/// The metadata after `meta` (read at `at`) with Iceberg's commit `updates` applied in order, at `now` (ms): one function for
+/// every writer of a metadata file (`commit_snapshot`, and an own table's commit through the REST door, `iceberg_own`).
+/// add-snapshot, set-snapshot-ref (main, a branch), add-schema, set-current-schema (-1: the schema added last),
+/// set-properties and remove-properties, set-statistics and remove-statistics; the file read at `at` joins the metadata log. Any other update is the caller's to
+/// refuse first: it is refused here too, by its name.
+pub fn next_metadata(meta: &Value, at: &str, updates: &[Value], now: i64) -> Result<Value, String> {
+    use serde_json::json;
+    let mut next = meta.clone();
+    let mut added_schema = None;
+    for u in updates {
+        match u["action"].as_str().unwrap_or_default() {
+            "add-snapshot" => {
+                let snap = &u["snapshot"];
+                next["last-sequence-number"] = snap["sequence-number"].clone();
+                push(&mut next, "snapshots", snap.clone());
+            }
+            "set-snapshot-ref" if u["ref-name"] == "main" && u["type"] == "branch" => {
+                let id = u["snapshot-id"].clone();
+                let at_ms = next["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"] == id).map_or(json!(now), |s| s["timestamp-ms"].clone());
+                next["current-snapshot-id"] = id.clone();
+                // (the ref as the update sends it, its retention too: Java's SetSnapshotRef replaces the whole ref, L1 N7)
+                let mut main = json!({"snapshot-id": id, "type": "branch"});
+                for k in ["max-ref-age-ms", "max-snapshot-age-ms", "min-snapshots-to-keep"] {
+                    if !u[k].is_null() {
+                        main[k] = u[k].clone();
+                    }
+                }
+                next["refs"]["main"] = main;
+                push(&mut next, "snapshot-log", json!({"snapshot-id": id, "timestamp-ms": at_ms}));
+            }
+            "add-schema" => {
+                let mut schema = u["schema"].clone();
+                let had = |id: i64| next["schemas"].as_array().into_iter().flatten().any(|s| s["schema-id"].as_i64() == Some(id));
+                let id = match schema["schema-id"].as_i64().filter(|id| *id >= 0) {
+                    Some(id) if had(id) => return Err(format!("add-schema {id}: the table has a schema {id} already")), // (one id, one schema: readers index them by it)
+                    Some(id) => id,
+                    None => next["schemas"].as_array().into_iter().flatten().filter_map(|s| s["schema-id"].as_i64()).max().map_or(0, |m| m + 1),
+                };
+                schema["schema-id"] = json!(id);
+                next["last-column-id"] = json!(highest_id(&schema["fields"]).max(next["last-column-id"].as_i64().unwrap_or(0)));
+                push(&mut next, "schemas", schema);
+                added_schema = Some(id);
+            }
+            "set-current-schema" => {
+                let id = match u["schema-id"].as_i64() {
+                    Some(-1) => added_schema.ok_or("set-current-schema -1 with no schema added before it")?,
+                    Some(id) => id,
+                    None => return Err("set-current-schema without its schema-id".into()),
+                };
+                if !next["schemas"].as_array().into_iter().flatten().any(|s| s["schema-id"].as_i64() == Some(id)) {
+                    return Err(format!("set-current-schema {id}: no such schema"));
+                }
+                next["current-schema-id"] = json!(id);
+            }
+            "set-properties" => {
+                for (k, v) in u["updates"].as_object().into_iter().flatten() {
+                    next["properties"][k] = v.clone();
+                }
+            }
+            "remove-properties" => {
+                for k in u["removals"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(p) = next["properties"].as_object_mut() {
+                        p.remove(k);
+                    }
+                }
+            }
+            // (a snapshot's statistics file, one a snapshot: set replaces its, remove takes it out)
+            "set-statistics" | "remove-statistics" => {
+                let id = match u["action"] == "set-statistics" { true => u["statistics"]["snapshot-id"].clone(), false => u["snapshot-id"].clone() };
+                let mut list: Vec<Value> = next["statistics"].as_array().cloned().unwrap_or_default();
+                list.retain(|s| s["snapshot-id"] != id);
+                if u["action"] == "set-statistics" {
+                    list.push(u["statistics"].clone());
+                }
+                next["statistics"] = Value::Array(list);
+            }
+            a => return Err(format!("{a}: not an update this writer applies")),
+        }
+    }
+    push(&mut next, "metadata-log", json!({"metadata-file": at, "timestamp-ms": meta["last-updated-ms"]}));
+    // (never before a snapshot it adds, as Iceberg's builder keeps it: a reader refuses a table updated before its snapshot)
+    let latest = updates.iter().filter(|u| u["action"] == "add-snapshot").filter_map(|u| u["snapshot"]["timestamp-ms"].as_i64()).max().unwrap_or(i64::MIN);
+    next["last-updated-ms"] = json!(now.max(latest));
+    Ok(next)
+}
+
+/// The highest field id in `fields`, nested ones too (`field_ids`).
+pub fn highest_id(fields: &Value) -> i64 { field_ids(fields).into_iter().max().unwrap_or(0) }
+
+/// Every field id in `fields`, in order, nested ones too: a struct's fields', a list's element's, a map's key's and value's.
+pub fn field_ids(fields: &Value) -> Vec<i64> {
+    fn of_type(t: &Value, out: &mut Vec<i64>) {
+        if !t.is_object() {
+            return; // (a primitive's name, or no type: nothing nested)
+        }
+        out.extend([&t["element-id"], &t["key-id"], &t["value-id"]].into_iter().filter_map(Value::as_i64));
+        for inner in [&t["element"], &t["key"], &t["value"]] {
+            of_type(inner, out);
+        }
+        of_fields(&t["fields"], out);
+    }
+    fn of_fields(fields: &Value, out: &mut Vec<i64>) {
+        for f in fields.as_array().into_iter().flatten() {
+            out.extend(f["id"].as_i64());
+            of_type(&f["type"], out);
+        }
+    }
+    let mut out = vec![];
+    of_fields(fields, &mut out);
+    out
+}
+
+fn push(v: &mut Value, key: &str, item: Value) {
+    match v[key].as_array_mut() {
+        Some(a) => a.push(item),
+        None => v[key] = serde_json::json!([item]),
+    }
 }
 
 /// Commit a snapshot through a REST catalog, asserting the one it follows. False: another
@@ -251,6 +384,237 @@ async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Re
     Ok(e)
 }
 
+/// The most past metadata files an own table's log keeps (I9g, `upkeep`): Iceberg's own default (`write.metadata.previous-versions-max`).
+const METADATA_KEPT: usize = 100;
+
+fn snapshot_id(s: &Value) -> i64 { s["snapshot-id"].as_i64().unwrap_or(-1) }
+
+/// An own table's upkeep (I9g, `TableFormat::upkeep`: CREATE TABLE … USING iceberg), on the metadata its entry points at. Its snapshots
+/// no longer current by `keep.snapshots_from` go: on its main line (the current snapshot, then each one's parent), the first whose next
+/// one came by then, and every one before it; never the current one or one a ref names, and one off the main line stays (none is, today).
+/// Its next metadata file (`to`) leaves them out, and its log keeps the past metadata files current by `keep.metadata_from`, the newest
+/// `METADATA_KEPT`: written only when a snapshot goes or the log is longer than that, so an idle table is left as it is. `gone`: what only
+/// the snapshots let go name, and the past metadata files that left the log no longer current by then (one only the cap took out stays,
+/// for the orphan pass); a snapshot's statistics file goes with it. Read and written with the lake's own client, in the table's folder only: a path its metadata names elsewhere is
+/// neither deleted nor counted. The caller points the entry at `to` (`tier::own_point`, under the lake's lock; this runs outside it).
+async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_formats::Keep) -> Result<crate::table_formats::Upkept> {
+    use std::collections::HashSet;
+    let (pointer, folder) = crate::table_formats::own_pointer(name, meta)?;
+    let (_, current) = crate::table_formats::own_metadata(lake, name, pointer).await?;
+    let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(&folder));
+    let snaps: Vec<Value> = current["snapshots"].as_array().cloned().unwrap_or_default();
+    // (its main line, newest first)
+    let mut line: Vec<&Value> = vec![];
+    let mut at = current["current-snapshot-id"].as_i64().filter(|i| *i >= 0);
+    while let Some(s) = at.and_then(|i| snaps.iter().find(|s| snapshot_id(s) == i)) {
+        if line.iter().any(|l| snapshot_id(l) == snapshot_id(s)) {
+            break; // (a loop: none in a table its own writer wrote)
+        }
+        line.push(s);
+        at = s["parent-snapshot-id"].as_i64();
+    }
+    let refs: HashSet<i64> = current["refs"].as_object().into_iter().flatten().filter_map(|(_, r)| r["snapshot-id"].as_i64()).collect();
+    let mut let_go: HashSet<i64> = HashSet::new();
+    let mut next_came: Option<i64> = None; // (when the one after it came: None for the current one)
+    for s in line.iter().copied() {
+        if !let_go.is_empty() || next_came.is_some_and(|t| t <= keep.snapshots_from as i64) {
+            let_go.insert(snapshot_id(s));
+        }
+        next_came = s["timestamp-ms"].as_i64();
+    }
+    let_go.retain(|i| !refs.contains(i));
+    // (its past is whole from its oldest snapshot kept on the main line, once one before it went)
+    let past_from_ms = match line.iter().any(|s| let_go.contains(&snapshot_id(s))) {
+        true => line.iter().copied().take_while(|s| !let_go.contains(&snapshot_id(s))).last().and_then(|s| s["timestamp-ms"].as_u64()),
+        false => None,
+    };
+    // (its metadata log, with the file the entry points at now: each current from its time until the next one's)
+    let mut log: Vec<Value> = current["metadata-log"].as_array().cloned().unwrap_or_default();
+    let logged = log.len();
+    log.push(serde_json::json!({"metadata-file": lake.full(pointer), "timestamp-ms": current["last-updated-ms"]}));
+    let now = crate::clock::wall_ms() as i64;
+    let ends: Vec<i64> = (0..log.len()).map(|i| log.get(i + 1).map_or(now, |e| e["timestamp-ms"].as_i64().unwrap_or(0))).collect();
+    let from = (0..log.len()).rev().take_while(|i| ends[*i] > keep.metadata_from as i64).last().unwrap_or(log.len()).max(log.len().saturating_sub(METADATA_KEPT));
+    let write = !let_go.is_empty() || logged > METADATA_KEPT;
+    let mut up = crate::table_formats::Upkept { past_from_ms, ..Default::default() };
+    if !write && !keep.named {
+        return Ok(up); // (nothing to let go, nothing asked: its metadata alone read)
+    }
+    let kept: Vec<&Value> = snaps.iter().filter(|s| !let_go.contains(&snapshot_id(s))).collect();
+    for s in kept.iter().copied() {
+        up.named.extend(snapshot_objects(lake, &folder, s).await?);
+    }
+    // (a snapshot's statistics file, an engine's `set-statistics`: named while its snapshot is kept, gone with it)
+    let stats = current["statistics"].as_array().cloned().unwrap_or_default();
+    let of = |st: &Value| st["snapshot-id"].as_i64().unwrap_or(-1);
+    up.named.extend(stats.iter().filter(|st| !let_go.contains(&of(st))).filter_map(|st| ours(st["statistics-path"].as_str()?)));
+    if !write {
+        up.named.extend(log.iter().filter_map(|e| ours(e["metadata-file"].as_str()?))); // (the pointer's file is the log's last here)
+        return Ok(up);
+    }
+    let mut gone: HashSet<String> = HashSet::new();
+    for s in snaps.iter().filter(|s| let_go.contains(&snapshot_id(s))) {
+        gone.extend(snapshot_objects(lake, &folder, s).await?);
+    }
+    gone.extend(stats.iter().filter(|st| let_go.contains(&of(st))).filter_map(|st| ours(st["statistics-path"].as_str()?)));
+    gone.retain(|p| !up.named.contains(p)); // (never what a kept snapshot names)
+    gone.extend(log[..from].iter().zip(&ends).filter(|(_, end)| **end <= keep.metadata_from as i64).filter_map(|(e, _)| ours(e["metadata-file"].as_str()?)));
+    let mut next = current.clone();
+    next["snapshots"] = Value::Array(kept.iter().map(|s| (*s).clone()).collect());
+    next["snapshot-log"] = Value::Array(current["snapshot-log"].as_array().into_iter().flatten().filter(|e| e["snapshot-id"].as_i64().is_some_and(|i| !let_go.contains(&i))).cloned().collect());
+    if !stats.is_empty() {
+        next["statistics"] = Value::Array(stats.iter().filter(|st| !let_go.contains(&of(st))).cloned().collect());
+    }
+    next["metadata-log"] = Value::Array(log[from..].to_vec());
+    next["last-updated-ms"] = serde_json::json!(now);
+    let number: u64 = pointer.rsplit('/').next().and_then(|f| f.split('-').next()).and_then(|n| n.parse().ok()).with_context(|| format!("{pointer}: which version is this metadata?"))?;
+    let to = format!("{folder}metadata/{:05}-{}.metadata.json", number + 1, uuid::Uuid::new_v4());
+    lake.put(&to, serde_json::to_vec_pretty(&next)?).await?;
+    up.named.insert(to.clone());
+    up.named.extend(log[from..].iter().filter_map(|e| ours(e["metadata-file"].as_str()?)));
+    gone.retain(|p| !up.named.contains(p));
+    up.gone = gone.into_iter().collect();
+    up.to = Some(to);
+    Ok(up)
+}
+
+/// The objects an own table's snapshot names, lake-relative, in `folder` only (I9g, `upkeep`): its manifest list, the manifests in it,
+/// and every file those name (data and deletes, whatever their entries' status).
+async fn snapshot_objects(lake: &Lake, folder: &str, s: &Value) -> Result<Vec<String>> {
+    let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(folder));
+    let Some(list) = s["manifest-list"].as_str().and_then(ours) else { return Ok(vec![]) };
+    let mut out = vec![];
+    for m in crate::avro::records(&lake.object(&list).await?)? {
+        let Some(path) = m["manifest_path"].as_str().and_then(ours) else { continue };
+        out.extend(own_manifest(lake, &path).await?.iter().filter_map(|e| e["data_file"]["file_path"].as_str().and_then(ours)));
+        out.push(path);
+    }
+    out.push(list);
+    Ok(out)
+}
+
+/// A table registered on a metadata file another engine wrote in the lake (C2, `TableFormat::registered`: `CREATE TABLE t USING iceberg FROM
+/// '…'`, the REST door's register), `given` as its URL or lake-relative: a metadata file of a folder under `data/`, the folder one part as
+/// every table's is (the orphan pass lists `data/` a part deep), the file's `location` that folder, Iceberg's format v2 (an own table's, in
+/// 1.0), its columns of types a read takes, and every snapshot it has (each one a read `AT` may ask) naming its manifest list and manifests
+/// in the folder's `metadata/` and files in the folder that an own table takes (`file_taken`) and that are there (one listing: the orphan pass
+/// sweeps a folder of no table's files once they are a day old, so the refusal says to register within a day), each manifest read once. A file not named as
+/// Pondra's writers name the next (`00003-….metadata.json`, as `commit_file` and the upkeep count them: a Hadoop catalog's `v3.metadata.json`)
+/// gets a copy so named, of its number, which the entry points at. Refused by name (0A000; a file that isn't there, 58P01). Nothing is
+/// written: it runs where the statement is planned, outside the lake's lock, and the leader writes the copy once nothing refused it, and
+/// refuses another table of the folder (`write::kept_registered`).
+async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table_formats::Registered> {
+    use std::collections::HashSet;
+    let said = |why: String| crate::codes::coded("0A000", format!("CREATE TABLE {name} USING iceberg FROM '{given}': {why}"));
+    let path = match given.contains("://") || given.starts_with('/') || given.starts_with("file:") {
+        true => lake.inside(given),
+        false => Some(given.to_string()).filter(|p| !p.split('/').any(|part| part.is_empty() || part == "." || part == "..") && !crate::lake_files::leaves(p)),
+    };
+    let path = path.ok_or_else(|| said("the file isn't in the lake: a table elsewhere is ATTACH 'url' AS name (TYPE iceberg), or its rows copied in with CREATE TABLE … AS SELECT * FROM iceberg_scan('…')".into()))?;
+    let file = path.rsplit('/').next().unwrap_or_default().to_string();
+    let folder = path.strip_prefix("data/").and_then(|p| p.strip_suffix(&format!("/metadata/{file}"))).filter(|f| !f.contains('/') && file.ends_with(".metadata.json"));
+    let folder = folder.ok_or_else(|| said(format!("{path} isn't the metadata file of a table's folder in the lake: data/<folder>/metadata/<file>.metadata.json, its folder one name")))?.to_string();
+    let bytes = match lake.object(&path).await {
+        Err(e) if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })) => {
+            return Err(crate::codes::coded("58P01", format!("CREATE TABLE {name} USING iceberg FROM '{given}': there is no file {path} in the lake")));
+        }
+        r => r?,
+    };
+    let meta: Value = serde_json::from_slice(&bytes).map_err(|e| said(format!("{path} isn't Iceberg metadata: {e}")))?;
+    let version = meta["format-version"].as_i64().unwrap_or(1);
+    if version != 2 {
+        return Err(said(format!("its table is Iceberg format v{version}: an own table is v2 in 1.0 (its engine upgrades a v1 table: format-version = 2)")));
+    }
+    let root = format!("data/{folder}/");
+    let location = meta["location"].as_str().unwrap_or_default();
+    if lake.inside(location.trim_end_matches('/')).as_deref() != Some(&root[..root.len() - 1]) {
+        return Err(said(format!("its metadata's location {location} isn't its folder {}", lake.full(&root[..root.len() - 1]))));
+    }
+    let (_, columns) = schema_of(&meta).map_err(|e| said(format!("{e:#}")))?;
+    let columns = columns.into_iter().map(|(c, _, t)| (c, crate::answer::type_name(&t))).collect();
+    let ours = |uri: &Value, under: &str, what: &str| -> Result<String> {
+        let uri = uri.as_str().unwrap_or_default();
+        lake.inside(uri).filter(|p| p.starts_with(under)).ok_or_else(|| said(format!("it names {uri}, {what}")))
+    };
+    let metadata = format!("{root}metadata/");
+    let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
+    let ids: HashSet<i64> = snaps.iter().map(snapshot_id).collect();
+    if meta["current-snapshot-id"].as_i64().is_some_and(|i| i >= 0 && !ids.contains(&i)) {
+        return Err(said("its current snapshot isn't one it has".into()));
+    }
+    if let Some((r, _)) = meta["refs"].as_object().into_iter().flatten().find(|(_, v)| v["snapshot-id"].as_i64().is_none_or(|i| !ids.contains(&i))) {
+        return Err(said(format!("its ref {r} names a snapshot it doesn't have")));
+    }
+    let (mut read, mut files): (HashSet<String>, std::collections::BTreeSet<String>) = Default::default();
+    for s in &snaps {
+        let list = ours(&s["manifest-list"], &metadata, "a manifest list outside its folder's metadata/")?;
+        for m in crate::avro::records(&lake.object(&list).await?)? {
+            let at = ours(&m["manifest_path"], &metadata, "a manifest outside its folder's metadata/")?;
+            if !read.insert(at.clone()) {
+                continue;
+            }
+            for e in own_manifest(lake, &at).await?.iter() {
+                let d = &e["data_file"];
+                files.insert(ours(&d["file_path"], &root, "a file outside its folder: an own table's files are in it")?);
+                file_taken(name, d).map_err(said)?;
+            }
+        }
+    }
+    // (one listing of its folder: the orphan pass sweeps the files of a folder under data/ that is no table's once they are a day old)
+    let listed: Vec<object_store::ObjectMeta> = futures::TryStreamExt::try_collect(lake.store.list(Some(&object_store::path::Path::from(&root[..root.len() - 1])))).await?;
+    let there: HashSet<String> = listed.into_iter().map(|o| o.location.to_string()).collect();
+    if let Some(gone) = files.iter().find(|f| !there.contains(&object_store::path::Path::from(f.as_str()).to_string())) {
+        return Err(crate::codes::coded("58P01", format!("CREATE TABLE {name} USING iceberg FROM '{given}': its file {gone} isn't there: the files of a folder under data/ that no table has are swept once they are a day old (its metadata/ stays), so register a table within a day of its engine writing it, or write it outside data/ and ATTACH it")));
+    }
+    let numbered = file.split_once('-').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let pointer = match numbered {
+        true => path.clone(),
+        false => {
+            // (a stem with no number, `abc.metadata.json`, is 00000: the next is 00001 whatever its history, which only names the files)
+            let n: u64 = file.strip_prefix('v').and_then(|f| f.strip_suffix(".metadata.json")).and_then(|n| n.parse().ok()).unwrap_or(0);
+            format!("{metadata}{n:05}-{}.metadata.json", uuid::Uuid::new_v4())
+        }
+    };
+    let hash = crate::text::hex(&crate::text::sha256(&bytes));
+    Ok(crate::table_formats::Registered { file: path, hash, pointer, folder, columns })
+}
+
+/// Whether an own table takes a file a manifest names (its `data_file`), as an engine wrote it: Parquet data files and deletes by position.
+/// Equality deletes and deletion vectors are refused by name (an own table is v2 in 1.0), and every other format. One rule for a commit's
+/// snapshots (`iceberg_own::verified`) and a registered table's (`registered`).
+pub(crate) fn file_taken(name: &str, d: &Value) -> std::result::Result<(), String> {
+    let format = d["file_format"].as_str().unwrap_or_default().to_ascii_uppercase();
+    match (d["content"].as_i64().unwrap_or(0), format.as_str()) {
+        (0 | 1, "PARQUET") => Ok(()),
+        (1, "PUFFIN") => Err(format!("{name}: {}: a deletion vector, which Iceberg's format v3 has: an own table is v2 in 1.0, and takes deletes by position in Parquet", d["file_path"])),
+        (2, _) => Err(format!("{name}: {}: an equality-delete file: an own table takes deletes by position (Spark writes those: write.delete.mode = merge-on-read), or its files rewritten (copy-on-write)", d["file_path"])),
+        (_, f) => Err(format!("{name}: {}: a {f} file: an own table's are Parquet", d["file_path"])),
+    }
+}
+
+/// An own table's manifest (lake-relative), read with the lake's own client and kept as `manifest` keeps one, by its full URL (I9g).
+pub(crate) async fn own_manifest(lake: &Lake, path: &str) -> Result<Arc<Vec<Value>>> {
+    let kept = lake.state::<Manifests>()?;
+    let key = lake.full(path);
+    if let Some(e) = kept.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Ok(e);
+    }
+    let e = Arc::new(crate::avro::records(&lake.object(path).await?)?);
+    let bytes = e.iter().map(crate::ledger::json_bytes).sum();
+    let left = kept.0.lock().unwrap_or_else(|e| e.into_inner()).put(key, e.clone(), bytes);
+    drop(left); // (let go of outside the lock)
+    Ok(e)
+}
+
+/// The metadata file a version hint names: a file name as it is (`.metadata.json`, `.gz`), else a stem (`00001-{uuid}`, as own
+/// tables' hints name theirs), with `.metadata.json` added.
+fn hinted_file(hint: &str) -> String {
+    match hint.ends_with(".metadata.json") || hint.ends_with(".metadata.json.gz") {
+        true => hint.to_string(),
+        false => format!("{hint}.metadata.json"),
+    }
+}
+
 /// The metadata file: the one named, the one `version` names, the one `version-hint.text` names,
 /// or the newest in `metadata/`.
 pub async fn metadata(lake: &Lake, url: &str, version: Option<&str>, scope: &crate::rights::Scope) -> Result<(String, Value)> {
@@ -273,7 +637,7 @@ pub async fn metadata(lake: &Lake, url: &str, version: Option<&str>, scope: &cra
             match hint.trim().parse::<i64>() {
                 Ok(v) => Some(v),
                 Err(_) => {
-                    let at = format!("{url}/metadata/{}", hint.trim());
+                    let at = format!("{url}/metadata/{}", hinted_file(hint.trim()));
                     crate::ext::check_url(lake, &at, scope).await?; // (the hint names a file, which may be anywhere: `..`, or a whole URL in it)
                     return read(at).await;
                 }
@@ -296,18 +660,18 @@ fn current_schema(meta: &Value) -> Option<Value> {
 }
 
 /// The snapshot to read: current, or the one asked for by id or time.
-fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Result<Option<Value>> {
+pub(crate) fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Result<Option<Value>> {
     let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
     if let Some(id) = options.get("snapshot_from_id") {
         let id: i64 = id.parse().with_context(|| format!("snapshot_from_id is a number, not {id}"))?;
-        return Ok(Some(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)).with_context(|| format!("no snapshot {id}"))?));
+        return Ok(Some(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)).ok_or_else(|| crate::codes::coded("22023", format!("no snapshot {id}")))?));
     }
     if let Some(t) = options.get("snapshot_from_timestamp") {
         let ms = match ScalarValue::Utf8(Some(t.clone())).cast_to(&DataType::Timestamp(TimeUnit::Millisecond, None)) {
             Ok(ScalarValue::TimestampMillisecond(Some(ms), _)) => ms,
             _ => bail!("snapshot_from_timestamp: a time, as '2026-09-28 12:00:00', not {t}"),
         };
-        return Ok(Some(snaps.into_iter().filter(|s| s["timestamp-ms"].as_i64().is_some_and(|at| at <= ms)).max_by_key(|s| s["timestamp-ms"].as_i64()).with_context(|| format!("no snapshot as early as {t}"))?));
+        return Ok(Some(snaps.into_iter().filter(|s| s["timestamp-ms"].as_i64().is_some_and(|at| at <= ms)).max_by_key(|s| s["timestamp-ms"].as_i64()).ok_or_else(|| crate::codes::coded("22023", format!("no snapshot as early as {t}")))?));
     }
     let Some(id) = meta["current-snapshot-id"].as_i64().filter(|id| *id >= 0) else { return Ok(None) };
     Ok(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)))
@@ -399,5 +763,17 @@ fn in_bounds(delete: &Value, path: &str) -> bool {
     match (text(&delete["lower_bounds"]), text(&delete["upper_bounds"])) {
         (Some(lo), Some(hi)) => lo.as_str() <= path && path <= hi.as_str(),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hinted_file;
+
+    #[test]
+    fn a_hint_holding_a_stem_reads_that_metadata_file() {
+        assert_eq!(hinted_file("00001-6f1c"), "00001-6f1c.metadata.json");
+        assert_eq!(hinted_file("00002-6f1c.metadata.json"), "00002-6f1c.metadata.json");
+        assert_eq!(hinted_file("00002-6f1c.metadata.json.gz"), "00002-6f1c.metadata.json.gz");
     }
 }

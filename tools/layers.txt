@@ -96,6 +96,7 @@ row_stamps catalog
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
 adopt engine
 agent engine
+applies engine # (an apply's record, as the lake keeps it: the project extension makes them)
 app engine
 asof engine
 audit engine
@@ -108,7 +109,9 @@ authored engine
 avg engine
 branch engine
 backup engine
+memory engine  # (a lake in memory moving out: ALTER DATABASE … SET LOCATION's copy and settle; the host only stops and starts the node)
 casts engine
+column_sql engine
 change engine
 chosen engine
 change_feed engine
@@ -148,6 +151,7 @@ explain engine
 explain_view engine
 ext engine
 ext_names engine
+extension engine
 table_formats engine
 outside engine
 facts engine
@@ -156,6 +160,7 @@ questions engine
 find engine
 describe engine
 measure_query engine
+measure_views engine
 finish engine
 few_groups engine
 fresh engine
@@ -191,6 +196,10 @@ column_lineage engine
 usage engine
 read_by engine
 table_metrics engine
+monitors engine
+anomalies engine
+health engine
+seasonal engine
 lifted engine
 type_names base
 literals engine
@@ -233,11 +242,13 @@ serve engine
 served engine
 set engine
 set_all engine
+shares engine # (a share's and a recipient's records, their statements and their upkeep: the lake's, as users' providers; the door and the client are the sharing extension's)
 join_filters engine
 place engine
 skew engine
 spill engine
 node_metrics engine
+telemetry engine
 each_node engine
 spmd engine
 statement engine
@@ -265,9 +276,30 @@ view_when engine
 with_writes engine
 wrap_order engine
 write engine
+write_outside engine
 writer engine
 zeros_in engine
 zones engine
+
+# engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,
+# casts and text forms, the column types it names at every door (`statement::Stamps`) and its catalog, the SQL door's
+# information_schema, all registered by the `postgres` built-in (`pg_functions::POSTGRES`). The Postgres door itself (its
+# listener and wire: pg, pg_values, pg_copy) stays on the extensions floor, as `postgres`.
+duck_json engine
+pg_bytea engine
+pg_casts engine
+pg_catalog engine
+pg_column_types engine
+pg_formats engine
+pg_functions engine
+pg_json engine
+pg_json_edit engine
+pg_json_make engine
+pg_json_sets engine
+pg_names engine
+pg_text engine
+pg_trace engine
+pg_types engine
 
 # extensions, built in
 ai extensions:ai
@@ -280,13 +312,16 @@ workspace extensions:project
 console extensions:console door
 delta extensions:delta
 read_delta extensions:delta
+write_delta extensions:delta
 iceberg extensions:iceberg
+iceberg_own extensions:iceberg
 iceberg_rest extensions:iceberg door
+iceberg_sign extensions:iceberg
 read_iceberg extensions:iceberg
+write_iceberg extensions:iceberg
 avro extensions:iceberg
 catalogs extensions:iceberg
-write_outside extensions:outside_writes
-extension extensions:ext_host
+ext_host extensions:ext_host
 wasm extensions:ext_host
 feeds extensions:kafka
 kafka extensions:kafka
@@ -308,28 +343,12 @@ across extensions:semantic
 publish extensions:semantic
 ossie extensions:semantic
 pg extensions:postgres
-pg_bytea extensions:postgres
-pg_casts extensions:postgres
-pg_catalog extensions:postgres
 pg_copy extensions:postgres
-pg_formats extensions:postgres
-pg_functions extensions:postgres
-pg_column_types extensions:postgres
-duck_json extensions:postgres
-pg_json extensions:postgres
-pg_json_edit extensions:postgres
-pg_json_make extensions:postgres
-pg_json_sets extensions:postgres
-pg_names extensions:postgres
-pg_text extensions:postgres
-pg_trace extensions:postgres
-pg_types extensions:postgres
 pg_values extensions:postgres
 pyfn extensions:python
 python extensions:python
 sharing extensions:sharing door
 sharing_client extensions:sharing
-shares extensions:sharing
 vend extensions:sharing
 sparksql extensions:spark
 sso extensions:sso
@@ -348,7 +367,6 @@ lib hosts
 library hosts
 sim hosts
 main hosts
-memory hosts
 memory_lake catalog
 node hosts
 page hosts

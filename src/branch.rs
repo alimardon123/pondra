@@ -16,9 +16,9 @@ use serde_json::{json as j, Value};
 use object_store::ObjectStoreExt;
 use std::collections::BTreeMap;
 
-/// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `apply::bind` binds it.
+/// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `applies::bind` binds it.
 pub(crate) const IDENTITY: &str = "z/identity";
-/// The environment every branch sends (`project::section`; `apply::bind`): a branch's own database is `dev`'s.
+/// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database is `dev`'s.
 pub(crate) const BRANCH_ENV: &str = "dev";
 
 /// Which environment a database is, and the ones it may never be. Its id is random and made with the record.
@@ -279,7 +279,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let gone = crate::ddl::let_go(&dir, name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: this one takes its place)
     if crate::ddl::has_catalog(&dir, Some(&lake.node.reaches)).await? {
         ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from);
-        let attached = Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await?; // (an ATTACH plans nothing)
+        let attached = crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await?; // (an ATTACH plans nothing)
         if let Some(a) = &of.agent {
             crate::agent::keep(lake, name, a).await?; // (the node's own, at a sign-in: an agent's branch kept for its EXPIRING again, `agent::ready`)
         }
@@ -326,7 +326,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         let urls: Vec<String> = lakes.values().filter(|b| b.read_only).map(|b| b.url.clone()).collect();
         let secrets = crate::ext::lent(lake, &urls).await?;
         let make = Make { base: base.clone(), me: dir.clone(), lakes, schemas, data: of.data, secrets, owner, owner_name, agent: of.agent.clone() };
-        Box::pin(crate::write::send(&dir, Request::Ddl(Ddl::Branch(make)), &lake.node)).await
+        Box::pin(crate::write::send(&dir, Request::Ddl(Ddl::Branch(make), None), &lake.node)).await
     }.await;
     let made = match made {
         Ok(v) => v,
@@ -339,7 +339,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
             return Err(e.context(format!("cloning {}", of.from)));
         }
     };
-    let attached = Box::pin(crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node())).await?;
+    let attached = crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await?;
     let mut out = j!({"database": name, "cloned": of.from, "tables": made["tables"], "dir": attached["dir"]});
     if let Some(n) = gone {
         out["notice"] = n.into();
@@ -400,7 +400,7 @@ struct Pinned {
 async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Option<&str>, lease: bool, asker: Option<&crate::auth::Principal>) -> Result<Pinned> {
     let v = match at == lake.url {
         true => pin(lake, branch, ms, lease, None, asker).await?,
-        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None }), key, &lake.node)).await?, // (the receiver stamps its release)
+        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None }, None), key, &lake.node)).await?, // (the receiver stamps its release)
     };
     Ok(Pinned {
         ms: v["ms"].as_u64().context("a pin's time")?,
@@ -413,7 +413,7 @@ async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Optio
 async fn unpin_in(lake: &Lake, at: &str, branch: &str, key: Option<&str>) -> Result<()> {
     match at == lake.url {
         true => drop(unpin(lake, branch).await?),
-        false => drop(Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Unpin { lake: branch.into() }), key, &lake.node)).await?),
+        false => drop(Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Unpin { lake: branch.into() }, None), key, &lake.node)).await?),
     }
     Ok(())
 }
@@ -762,6 +762,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             "t" if !totals.contains(k) && (name.starts_with("pondra$") || !wanted(name)) => {} // (the run log, audit, history: the branch's own)
             "t" => {
                 let mut meta: TableMeta = serde_json::from_slice(v).with_context(|| k.clone())?;
+                if let Some(f) = meta.kept_by() {
+                    return Err(TableMeta::kept_elsewhere(name, f, "a branch of its database comes in a later piece")); // (a branch reads no table's files another format keeps)
+                }
                 match m.data {
                     true => listed(&mut meta, &id),
                     false => (meta.files, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], None, end, vec![], false, Default::default(), 0),
@@ -823,6 +826,11 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     let defs = definitions(puts.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
     let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone(), made: Some(MadeWith { n, defs }) };
     puts.push((BASES.into(), json(&me)));
+    // (the base's entries are written for its format: the branch starts there, or is refused while a node from before runs, 12-13 audit L11)
+    let at = snap.get("format").and_then(|v| serde_json::from_slice::<crate::format::Stamp>(v).ok()).map_or(0, |s| s.format);
+    if at > crate::format::of(&lake.cat).await?.format {
+        crate::format::require(lake, at, &format!("a branch of a database at format {at}")).await?;
+    }
     if m.lakes.values().any(|b| b.sealed.is_some()) || m.secrets.iter().any(|(_, s)| s.lent) {
         // (a release before it finds no key in a base, and can't renew its pin; and would let a statement use a lent key)
         crate::format::require(lake, crate::users::SEALED, "a branch's keys, sealed and lent").await?;
@@ -998,12 +1006,18 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
 /// counters first move past the base's, so what b writes next numbers after what it took (a newer
 /// keyed file's `ord` is greater: invariant 5). A view of them that b defines otherwise than its
 /// base, or one keeping state of its own (a window, sessions, a stream join), is refused by name. `asker`: who asks.
-pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, database: Option<String>, tables: Vec<String>, asker: &crate::auth::Principal) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn refresh<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, lock: &'a crate::lake_lock::LakeLock, database: Option<String>, tables: Vec<String>, asker: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(refresh_body(lake, seq, lock, database, tables, asker))
+}
+
+/// `refresh`'s body, as its box polls it.
+async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, database: Option<String>, tables: Vec<String>, asker: &crate::auth::Principal) -> Result<Value> {
     if let Some(db) = database.filter(|d| *d != crate::ddl::lake_name(lake)) {
         // (another database's: its own leader does it, and this lake's lock isn't held meanwhile)
         let url = lake.attached.read().unwrap().iter().find(|(n, _)| *n == db).map(|(_, l)| l.url.clone());
         let url = url.with_context(|| format!("no database {db} here"))?;
-        return Box::pin(crate::write::send(&url, Request::Ddl(Ddl::Refresh { database: None, tables }), &lake.node)).await;
+        return Box::pin(crate::write::send(&url, Request::Ddl(Ddl::Refresh { database: None, tables }, None), &lake.node)).await;
     }
     let me: Bases = lake.cat.get(BASES).await?.with_context(|| format!("{} isn't a branch: REFRESH brings a branch's tables up to its base's", crate::ddl::lake_name(lake)))?;
     // A version of the base from after this statement: the pin written again (its time kept: the
@@ -1019,7 +1033,7 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     // The tables named, then whatever follows them, there or here: views, views of those, …
     let mut theirs: BTreeMap<String, View> = snap.range("v/".to_string().."v0".to_string()).map(|(k, v)| Ok((k[2..].to_string(), serde_json::from_slice(v)?))).collect::<Result<_>>()?;
     theirs.retain(|n, _| took(&me.schemas, n)); // (the base's views outside the schemas taken are never brought)
-    let ours: BTreeMap<String, View> = lake.cat.scan::<View>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), v)).collect();
+    let ours: BTreeMap<String, View> = crate::views::VIEWS.all(&lake.cat).await?.into_iter().collect();
     let view = |n: &str| theirs.get(n).or_else(|| ours.get(n));
     let mut set: Vec<String> = vec![];
     if tables.is_empty() {
@@ -1076,6 +1090,9 @@ pub async fn refresh(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let mut metas = vec![];
     for t in &all {
         let mut meta: TableMeta = serde_json::from_slice(&snap[&table_key(t)]).with_context(|| t.clone())?;
+        if let Some(f) = meta.kept_by() {
+            return Err(TableMeta::kept_elsewhere(t, f, "a branch of its database comes in a later piece"));
+        }
         let tail = match meta.tiered < end {
             true => crate::tier::fold_into(&base, lake, t, &meta, meta.tiered, end, &asker.scope).await?,
             false => vec![],

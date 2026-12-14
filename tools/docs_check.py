@@ -29,6 +29,8 @@ import argparse, difflib, json, os, re, shutil, socket, subprocess, sys, tempfil
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from layers import SOURCES  # (the crates' source folders, once: the root's, base/src/, platform/src/ and catalog/src/)
 BIN = os.environ.get("PONDRA_BIN") or os.path.join(ROOT, "target", "release", "pondra")
 DOC_PORTS = {"http": 8080, "pg": 5432, "kafka": 9092, "flight": 8815}  # (what the docs say)
 PORTS = dict(DOC_PORTS)  # (where this run's node listens: --offset moves them, for runs side by side)
@@ -357,6 +359,12 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         ("Metric", "Kind", "What it counts"),
         lambda r: (code_span("pondra_" + r["name"]), r["kind"], prose(r["help"])),
     ),
+    "spans": (
+        os.path.join(DOCS, "guides", "observability.mdx"),
+        "SELECT span, kind, made_for, attributes FROM pondra.span_kinds ORDER BY kind DESC, span",
+        ("Span", "Kind", "Made for", "Attributes"),
+        lambda r: (prose(r["span"]), r["kind"], prose(r["made_for"]), prose(r["attributes"])),
+    ),
 }
 # The guide for AI agents (reference/agent-guide.mdx): its tables are written from the same lists, the MCP door's tools
 # from the node's own `tools/list` (`MCP_TOOLS`), and the page itself, as Markdown, is served as llms.txt and as an Agent
@@ -616,7 +624,7 @@ def _settings():
     """The settings tables (src/settings.rs's CORE, an extension's SETTINGS beside its code), together every PONDRA_* name a
     node reads: {name: who}."""
     out = {}
-    for base, _, files in [w for d in (os.path.join(ROOT, "src"), os.path.join(ROOT, "base", "src")) for w in os.walk(d)]:  # (the base floor's crate too)
+    for base, _, files in [w for d in SOURCES for w in os.walk(d)]:  # (the base floor's crate too)
         for f in files:
             if f.endswith(".rs"):
                 text = open(os.path.join(base, f), encoding="utf-8").read()
@@ -629,7 +637,7 @@ def _settings():
 def _was():
     """Every name a setting had (`.was(&["PONDRA_…"])` in a settings table): {old: new}."""
     out = {}
-    for base, _, files in [w for d in (os.path.join(ROOT, "src"), os.path.join(ROOT, "base", "src")) for w in os.walk(d)]:  # (the base floor's crate too)
+    for base, _, files in [w for d in SOURCES for w in os.walk(d)]:  # (the base floor's crate too)
         for f in files:
             if f.endswith(".rs"):
                 text = open(os.path.join(base, f), encoding="utf-8").read()

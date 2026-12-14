@@ -169,7 +169,7 @@ pub async fn undrop(lake: &Lake, kind: &str, name: &str, by: &crate::auth::Princ
             anyhow::bail!("{name}'s definition doesn't read back as a statement: {}", kept.made);
         };
         for d in ds {
-            Box::pin(crate::ddl::apply(lake, d, by)).await.with_context(|| format!("making {kind} {name} again"))?;
+            crate::ddl::apply(lake, d, by).await.with_context(|| format!("making {kind} {name} again"))?;
         }
     }
     let puts = kept.records.into_iter().map(|(k, v)| (k, json(&v))).collect();
@@ -244,8 +244,8 @@ pub async fn expired(lake: &Lake, now: u64) -> Result<Vec<String>> {
 
 /// A materialized view's statement as SHOW CREATE wrote it before M17b, without the `refresh = 'full' | 'by key'` it wrote
 /// for a view asked to be kept so (`views::retired` refuses it now: the way is chosen from the query). Only the words
-/// before its `AS` change; its query is as it was.
-fn unasked(made: &str) -> String {
+/// before its `AS` change; its query is as it was. UNDROP reads a kept statement so, and `apply` an exported file's.
+pub(crate) fn unasked(made: &str) -> String {
     let Some((head, query)) = made.split_once(" AS\n") else { return made.to_string() };
     let mut head = head.to_string();
     for way in ["full", "by key"] {

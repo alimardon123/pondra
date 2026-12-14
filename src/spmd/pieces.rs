@@ -272,7 +272,7 @@ async fn write(store: &Store, path: &object_store::path::Path, body: impl future
 impl Pieces for InStore {
     fn put<'a>(&'a self, _: &'a Job, sh: &'a Shuffle, made: Vec<Vec<Spill>>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let writes = made.into_iter().enumerate().map(|(to, parts)| async move { write(&self.0, &at(&sh.id, sh.step, sh.me, to), super::reply("", parts, None)).await });
+            let writes = made.into_iter().enumerate().map(|(to, parts)| async move { write(&self.0, &at(&sh.id, sh.step, sh.me, to), super::reply("", parts, ())).await });
             futures::future::try_join_all(writes).await?;
             Ok(())
         })
@@ -323,7 +323,7 @@ mod tests {
             s
         };
         let framed = |parts: Vec<Spill>| async move {
-            let frames: Vec<Vec<u8>> = super::super::reply("", parts, None).try_collect().await.unwrap();
+            let frames: Vec<Vec<u8>> = super::super::reply("", parts, ()).try_collect().await.unwrap();
             frames.concat()
         };
         let body = |bytes: Vec<u8>| futures::stream::iter([Ok(bytes::Bytes::from(bytes))]).boxed();

@@ -90,7 +90,7 @@ pub use crate::frozen::{frozen, refused};
 /// What a backup's leader still takes: a run, pins (a clone of it, a backup of it), and a backup of
 /// it somewhere else.
 pub fn allowed(req: &Request) -> bool {
-    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }))
+    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }, _))
 }
 
 /// A statement a backup's nodes take: one that only reads it (COPY … TO files outside it, a backup
@@ -155,7 +155,7 @@ pub async fn statement(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d
                     crate::ddl::apply(lake, attach, &crate::auth::Principal::node()).await?; // (the node's own: it attaches what it restored)
                 }
                 None => {
-                    Box::pin(crate::write::send(&lake.url, Request::Ddl(attach), &lake.node)).await?; // (the leader attaches it, under its lock; boxed: `send` leads back here)
+                    Box::pin(crate::write::send(&lake.url, Request::Ddl(attach, None), &lake.node)).await?; // (the leader attaches it, under its lock; boxed: `send` leads back here)
                 }
             }
             out["attached"] = name.into();
@@ -180,7 +180,13 @@ pub(crate) fn apart(lake: &Lake, to: &str) -> Result<()> {
 
 /// `BACKUP DATABASE [name] TO 'url'`: the database pinned (by its leader: this one, or an attached
 /// database's), the run asked of the backup's leader, the pin let go.
-async fn backup(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database: Option<&str>, to: &str, retention_days: Option<u64>, scope: &crate::rights::Scope) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn backup<'a>(lake: &'a Lake, lock: Option<&'a crate::lake_lock::LakeLock>, database: Option<&'a str>, to: &'a str, retention_days: Option<u64>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(backup_body(lake, lock, database, to, retention_days, scope))
+}
+
+/// `backup`'s body, as its box polls it.
+async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database: Option<&str>, to: &str, retention_days: Option<u64>, scope: &crate::rights::Scope) -> Result<Value> {
     let source = match database.map(crate::text::database) {
         None => lake.arc(),
         Some(n) if n == crate::ddl::lake_name(lake) => lake.arc(),
@@ -210,7 +216,7 @@ async fn backup(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database
                 let _guard = lock.lock().await;
                 crate::ddl::apply(lake, d, &crate::auth::Principal::node()).await // (a pin: the node's own, as a leader takes it)
             }
-            None => Box::pin(crate::write::send(&source.url, Request::Ddl(d), &lake.node)).await,
+            None => Box::pin(crate::write::send(&source.url, Request::Ddl(d, None), &lake.node)).await,
         }
     };
     let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None }).await.with_context(|| format!("pinning {}", source.url))?;
@@ -226,7 +232,7 @@ async fn backup(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, database
     };
     let out = tokio::select! {
         // (a lake held in this process's memory is taken here: no `pondra lead` of its own can reach it)
-        out = async { if crate::memory_lake::in_memory(&source.url) { take_here(&to, take, &lake.node).await } else { Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take)), &lake.node)).await } } => out, // (boxed: `send` leads back here through `deliver`)
+        out = async { if crate::memory_lake::in_memory(&source.url) { take_here(&to, take, &lake.node).await } else { Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), &lake.node)).await } } => out, // (boxed: `send` leads back here through `deliver`)
         _ = renew => unreachable!(),
     };
     if let Err(e) = ask(Ddl::Unpin { lake: pin.clone() }).await {
@@ -294,7 +300,7 @@ pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Ar
     ensure!(!crate::ddl::has_catalog(&to, reaches).await?, "a lake is at {to} already: restore into a new place");
     ensure!(empty(&to, reaches).await?, "{to} holds other things: restore into a new place (or an empty folder)");
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
-    let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take)), node)).await;
+    let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), node)).await;
     if out.is_err() {
         let _ = crate::ddl::delete_lake(&to, reaches).await; // (nothing half made stays)
     }
@@ -510,12 +516,12 @@ const FILE: Wanted = Wanted { bytes: 0, needed: true, log: false };
 async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<String, Wanted>> {
     let mut out = BTreeMap::new();
     let all = tables(cat)?;
-    for meta in &all {
-        for (p, w) in table_objects(lake, meta).await? {
+    for (name, meta) in &all {
+        for (p, w) in table_objects(lake, name, meta).await? {
             out.insert(p, w);
         }
     }
-    let floor = all.iter().map(|m| m.tiered).min().unwrap_or(0);
+    let floor = all.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
     for (k, v) in cat.range("s/".to_string().."s0".to_string()) {
         let seg: Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
         segment_objects(&seg, k[2..].parse::<u64>().unwrap_or(0) > floor, &mut out);
@@ -523,21 +529,32 @@ async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<St
     Ok(out)
 }
 
-/// Every table entry of a catalog: the live ones, and those kept to be undropped.
-fn tables(cat: &BTreeMap<String, Bytes>) -> Result<Vec<TableMeta>> {
+/// Every table entry of a catalog, by its name: the live ones, and those kept to be undropped (and their `$deleted`).
+fn tables(cat: &BTreeMap<String, Bytes>) -> Result<Vec<(String, TableMeta)>> {
     let mut out = vec![];
     for (k, v) in cat.range("dt/".to_string().."dt0".to_string()) {
         let d: crate::ddl::Dropped = serde_json::from_slice(v).with_context(|| k.clone())?;
-        out.push(d.meta);
-        out.extend(d.deleted);
+        let name = k[3..].rsplit_once('/').map_or(&k[3..], |(n, _)| n).to_string();
+        out.extend(d.deleted.map(|m| (crate::sys::deleted(&name), m)));
+        out.push((name, d.meta));
     }
     for (k, v) in cat.range("t/".to_string().."t0".to_string()) {
-        out.push(serde_json::from_slice(v).with_context(|| k.clone())?);
+        out.push((k[2..].to_string(), serde_json::from_slice(v).with_context(|| k.clone())?));
     }
     Ok(out)
 }
 
-async fn table_objects(lake: &Lake, meta: &TableMeta) -> Result<Vec<(String, Wanted)>> {
+/// The objects under a table folder whose format keeps the table's versions (`kept_by`): its data and metadata, all of them
+/// (only that format's manifests name them, so a table's files and manifests don't).
+async fn kept_objects(lake: &Lake, folder: &str) -> Result<Vec<(String, Wanted)>> {
+    let objects: Vec<object_store::ObjectMeta> = lake.store.list(Some(&Path::from(format!("data/{folder}")))).try_collect().await?;
+    Ok(objects.into_iter().map(|o| (o.location.as_ref().to_string(), Wanted { bytes: o.size, ..FILE })).collect())
+}
+
+async fn table_objects(lake: &Lake, name: &str, meta: &TableMeta) -> Result<Vec<(String, Wanted)>> {
+    if meta.kept_by().is_some() {
+        return kept_objects(lake, meta.folder(name)).await;
+    }
     let mut out = vec![];
     if let Some(s) = &meta.sealed {
         out.push((s.list.clone(), FILE));
@@ -603,7 +620,7 @@ async fn placed(source: &Lake, snap: &BTreeMap<String, Bytes>, target: &Store) -
             (e.1.needed, e.1.log, e.1.bytes) = (e.1.needed | w.needed, e.1.log | w.log, e.1.bytes.max(w.bytes)); // (a table's file a log segment names too)
         }
     };
-    let floor = tables(snap)?.iter().map(|m| m.tiered).min().unwrap_or(0);
+    let floor = tables(snap)?.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
     for (k, v) in snap {
         if own(k) {
             continue;
@@ -652,6 +669,11 @@ async fn placed(source: &Lake, snap: &BTreeMap<String, Bytes>, target: &Store) -
 
 /// A table's entry as the backup keeps it (nothing the source has yet to delete), and what it names.
 async fn table_placed(source: &Lake, name: &str, mut meta: TableMeta, target: &Store, written: &mut Vec<String>) -> Result<(TableMeta, Vec<(String, Wanted)>)> {
+    if meta.kept_by().is_some() {
+        let objects = kept_objects(source, meta.folder(name)).await?; // (its folder as it is: a format's, and nothing of ours to place)
+        (meta.garbage, meta.garbage_deletes) = Default::default();
+        return Ok((meta, objects));
+    }
     let list = crate::manifest::list(source, &meta).await?;
     let mut sealed = vec![];
     for m in &list {
@@ -834,5 +856,36 @@ mod tests {
         assert_eq!(refused(Ddl::Replacing { name: "b".into(), then: Box::new(Ddl::Backup(run(false, true))) }), "42501", "a restore, OR REPLACE");
         assert!(sent(&Ddl::Backup(run(false, false))).is_ok(), "a later run of a backup");
         assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }).is_ok(), "another Ddl");
+    }
+
+    /// I9a (worker A): a table whose versions another format keeps is copied whole, its folder's objects (data and metadata),
+    /// by `table_objects` (the restore's and the `have` list) and `table_placed` (what a backup copies), and its entry as it is.
+    #[tokio::test]
+    async fn a_kept_tables_whole_folder_is_what_a_backup_copies() -> Result<()> {
+        use crate::store::{json, table_key, TableMeta};
+        let dir = std::env::temp_dir().join(format!("pondra-backup-kept-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "ice", r#"{"columns": [["id", "Int64"]]}"#).await?;
+        let mut meta = lake.cat.get::<TableMeta>(&table_key("ice")).await?.unwrap();
+        let folder = format!("data/{}", meta.folder("ice"));
+        meta.ext = Some(crate::table_record::Spec { format: "iceberg".into(), urls: vec![format!("{folder}/metadata/00001-x.metadata.json")], options: Default::default() });
+        meta.files.clear();
+        lake.cat.commit(vec![(table_key("ice"), json(&meta))], &[]).await?;
+        let objects = [format!("{folder}/data/f.parquet"), format!("{folder}/metadata/00001-x.metadata.json")];
+        for p in &objects {
+            lake.store.put(&Path::from(p.as_str()), Bytes::from_static(b"xy").into()).await?;
+        }
+        let want: Vec<String> = objects.to_vec();
+        let mut got: Vec<String> = table_objects(&lake, "ice", &meta).await?.into_iter().map(|(p, _)| p).collect();
+        got.sort();
+        assert_eq!(got, want, "the folder's objects, not its (empty) files");
+        let (placed, copying) = table_placed(&lake, "ice", meta.clone(), &lake.store, &mut vec![]).await?;
+        let mut copied: Vec<(String, u64)> = copying.iter().map(|(p, w)| (p.clone(), w.bytes)).collect();
+        copied.sort();
+        assert_eq!(copied, want.iter().map(|p| (p.clone(), 2)).collect::<Vec<_>>(), "what a backup copies: each object, its size");
+        assert!(placed.ext.is_some() && placed.files.is_empty(), "its entry as it is");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

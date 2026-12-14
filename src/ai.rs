@@ -16,6 +16,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float32Builder, Float64
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float32Type, Float64Type};
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::common::config::ConfigOptions;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use serde_json::{json, Value};
@@ -23,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock};
 use std::time::Duration;
 use crate::settings::{node, Kind, Setting, Settings, Unset};
+use crate::telemetry::{kv, kv_int, SpanKind};
 
 const EMBEDS: usize = 64; // texts in one embeddings request
 const TRIES: u32 = 5; // a call, and four more after a 429, a 5xx or a lost connection
@@ -43,13 +45,23 @@ pub static AI: crate::registry::BuiltIn = crate::registry::BuiltIn {
         });
         r.section_mut::<Settings>().add(SETTINGS);
         r.section_mut::<crate::node_metrics::Entries>().add(&REQUESTS);
+        r.section_mut::<crate::telemetry::SpanKinds>().add(&MODEL_CALL_SPAN);
     },
+};
+
+/// A model call's span (`telemetry::call`, `pondra.span_kinds`): each request to the endpoint, in a statement whose span is kept.
+const MODEL_CALL_SPAN: SpanKind = SpanKind {
+    span: "`chat` or `embeddings`, then the model's name (`chat llama3.2`)",
+    kind: "client",
+    made_for: "each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span. A query spread across nodes makes none: its steps run on the session's own options, not the statement's",
+    attributes: "`gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, `unreached` when the request never reached the endpoint, else `_OTHER`)",
 };
 
 /// Its requests to the endpoint, a metric of the node's (`node_metrics`): the process's counts, as the endpoint is.
 static REQUESTS: crate::node_metrics::Metric = crate::node_metrics::Metric {
     name: "ai_requests_total",
     kind: crate::node_metrics::Kind::Counter,
+    most: 3, // (answered, failed, retried)
     help: "requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again",
     read: |_| [("answered", &CALLS), ("failed", &FAILED), ("retried", &RETRIED)].into_iter().map(|(r, c)| (vec![("result", r.to_string())], c.load(Relaxed) as f64)).collect(),
     process: true, // (the process\'s: every lake it serves)
@@ -137,7 +149,7 @@ impl AsyncScalarUDFImpl for Ai {
         }).collect();
         let mut questions: Vec<(&str, &str)> = vec![("", ""); asked.len()];
         asked.into_iter().for_each(|(q, n)| questions[n] = q);
-        let answers = ask(self.embed, &questions).await;
+        let answers = ask(self.embed, &questions, &args.config_options).await;
         let answer = |i: usize| row[i].and_then(|n| answers[n].as_ref());
         Ok(ColumnarValue::Array(match self.embed {
             true => vectors((0..input.len()).map(answer)),
@@ -151,8 +163,9 @@ impl AsyncScalarUDFImpl for Ai {
 }
 
 /// Every question's answer, in order (`None` where its call failed): embeddings `EMBEDS` texts to a
-/// request (by model), completions one each, at most `PONDRA_AI_CALLS` requests in flight on the node.
-async fn ask(embed: bool, questions: &[(&str, &str)]) -> Vec<Option<Value>> {
+/// request (by model), completions one each, at most `PONDRA_AI_CALLS` requests in flight on the node. `options` are the
+/// plan's, which carry the statement's span (`telemetry::call`).
+async fn ask(embed: bool, questions: &[(&str, &str)], options: &ConfigOptions) -> Vec<Option<Value>> {
     let mut models: Vec<Vec<usize>> = Vec::new(); // (each model's questions)
     for (n, (model, _)) in questions.iter().enumerate() {
         match models.iter_mut().find(|m| questions[m[0]].0 == *model) {
@@ -163,7 +176,7 @@ async fn ask(embed: bool, questions: &[(&str, &str)]) -> Vec<Option<Value>> {
     let size = if embed { EMBEDS } else { 1 };
     let requests: Vec<Vec<usize>> = models.iter().flat_map(|texts| texts.chunks(size).map(<[usize]>::to_vec)).collect();
     let mut out = vec![None; questions.len()];
-    let mut done = futures::stream::iter(requests.into_iter().map(|texts| request(embed, questions, texts))).buffer_unordered(usize::MAX);
+    let mut done = futures::stream::iter(requests.into_iter().map(|texts| request(embed, questions, texts, options))).buffer_unordered(usize::MAX);
     while let Some(answered) = done.next().await {
         answered.into_iter().for_each(|(n, a)| out[n] = a);
     }
@@ -171,17 +184,17 @@ async fn ask(embed: bool, questions: &[(&str, &str)]) -> Vec<Option<Value>> {
 }
 
 /// One request's answers (its questions all of one model), each with its question's number.
-async fn request(embed: bool, questions: &[(&str, &str)], texts: Vec<usize>) -> Vec<(usize, Option<Value>)> {
+async fn request(embed: bool, questions: &[(&str, &str)], texts: Vec<usize>, options: &ConfigOptions) -> Vec<(usize, Option<Value>)> {
     let model = questions[texts[0]].0;
     let inputs: Vec<&str> = texts.iter().map(|&n| questions[n].1).collect();
     let _turn = turns().acquire().await;
-    let answers = match call(embed, &inputs, model).await {
+    let answers = match spanned(options, embed, &inputs, model).await {
         Ok(answers) => answers.into_iter().map(Some).collect(),
         Err(e) if inputs.len() > 1 && refused(&e) => {
             // (an endpoint that takes one text a request: each alone)
             let mut out = Vec::new();
             for &text in &inputs {
-                out.push(call(embed, &[text], model).await.map_err(|e| failed(embed, &e)).ok().and_then(|a| a.into_iter().next()));
+                out.push(spanned(options, embed, &[text], model).await.map_err(|e| failed(embed, &e)).ok().and_then(|a| a.into_iter().next()));
             }
             out
         }
@@ -191,6 +204,66 @@ async fn request(embed: bool, questions: &[(&str, &str)], texts: Vec<usize>) -> 
         }
     };
     texts.into_iter().zip(answers).collect::<Vec<_>>()
+}
+
+/// `call` for one request, in its span when its statement has one (`telemetry::call`): named for its operation and model,
+/// with the endpoint's address, what the reply said, and `error.type` when it failed.
+async fn spanned(options: &ConfigOptions, embed: bool, inputs: &[&str], model: &str) -> anyhow::Result<Vec<Value>> {
+    let traced = crate::telemetry::call(options);
+    let reply = call(embed, inputs, model).await;
+    if let Some(traced) = traced {
+        let op = if embed { "embeddings" } else { "chat" };
+        let mut attributes = vec![kv("gen_ai.operation.name", op.into()), kv("gen_ai.request.model", model.to_string())];
+        attributes.extend(endpoint());
+        match &reply {
+            Ok((_, said)) => attributes.extend(said.attributes()),
+            Err(e) => attributes.push(kv("error.type", failure_type(e))),
+        }
+        traced.ended(&format!("{op} {model}"), attributes, reply.is_err());
+    }
+    reply.map(|(answers, _)| answers)
+}
+
+/// What a reply says about itself, for its span: the model it answered with, and its token counts (either may be missing).
+#[derive(Debug, Default, PartialEq)]
+struct Said {
+    model: Option<String>,
+    input: Option<u64>,
+    output: Option<u64>,
+}
+
+impl Said {
+    /// The span attributes for what the reply said (`gen_ai.response.model`, the usage's two counts), those it has.
+    fn attributes(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        out.extend(self.model.as_ref().map(|m| kv("gen_ai.response.model", m.clone())));
+        out.extend(self.input.map(|n| kv_int("gen_ai.usage.input_tokens", n)));
+        out.extend(self.output.map(|n| kv_int("gen_ai.usage.output_tokens", n)));
+        out
+    }
+}
+
+/// What an OpenAI-shaped reply says (`model`, `usage.prompt_tokens`, `usage.completion_tokens`): each where it is.
+fn said_by(out: &Value) -> Said {
+    Said { model: out["model"].as_str().map(str::to_string), input: out["usage"]["prompt_tokens"].as_u64(), output: out["usage"]["completion_tokens"].as_u64() }
+}
+
+/// `PONDRA_AI_URL`'s host and port, as the span's `server.address` and `server.port`; none when the URL doesn't parse.
+fn endpoint() -> Vec<Value> {
+    let Ok(url) = reqwest::Url::parse(&crate::env::text("PONDRA_AI_URL")) else { return vec![] };
+    let host = url.host_str().map(|h| kv("server.address", h.to_string()));
+    let port = url.port_or_known_default().map(|p| kv_int("server.port", u64::from(p)));
+    host.into_iter().chain(port).collect()
+}
+
+/// What a failed call's `error.type` is: the HTTP status it got; `unreached` when the request never reached the endpoint
+/// (`fetch::unreached`); else `_OTHER`, as the conventions name the rest (a reply with no answer in it, one that isn't JSON).
+fn failure_type(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<reqwest::Error>().map(|r| (r.status(), r)) {
+        Some((Some(status), _)) => status.as_u16().to_string(),
+        Some((None, r)) if crate::fetch::unreached(r) => "unreached".to_string(),
+        _ => "_OTHER".to_string(),
+    }
 }
 
 /// A batch the endpoint wouldn't take as it was sent (or answered only in part).
@@ -218,10 +291,10 @@ fn turns() -> &'static tokio::sync::Semaphore {
     TURNS.get_or_init(|| tokio::sync::Semaphore::new(crate::env::value::<usize>("PONDRA_AI_CALLS").max(1)))
 }
 
-/// One request to the endpoint: the answers' texts, or the embeddings as JSON arrays, one per input.
-/// A 429, a 5xx or a request that never reached it is tried again, after what `Retry-After` says or
+/// One request to the endpoint: the answers' texts, or the embeddings as JSON arrays, one per input, and what the reply said
+/// (`said_by`). A 429, a 5xx or a request that never reached it is tried again, after what `Retry-After` says or
 /// half a second doubling each time; anything else (a 400: the model's name, say) fails at once.
-async fn call(embed: bool, inputs: &[&str], model: &str) -> anyhow::Result<Vec<Value>> {
+async fn call(embed: bool, inputs: &[&str], model: &str) -> anyhow::Result<(Vec<Value>, Said)> {
     let url = crate::env::text("PONDRA_AI_URL");
     let (path, body) = match embed {
         true => ("embeddings", json!({"model": model, "input": inputs})),
@@ -255,6 +328,7 @@ async fn call(embed: bool, inputs: &[&str], model: &str) -> anyhow::Result<Vec<V
         }
         let out: Value = reply?.error_for_status()?.json().await?;
         CALLS.fetch_add(1, Relaxed);
+        let said = said_by(&out);
         let answers: Vec<Value> = match embed {
             true => {
                 let mut data = out["data"].as_array().cloned().unwrap_or_default();
@@ -264,7 +338,7 @@ async fn call(embed: bool, inputs: &[&str], model: &str) -> anyhow::Result<Vec<V
             false => vec![out["choices"][0]["message"]["content"].clone()],
         };
         anyhow::ensure!(answers.len() == inputs.len() && answers.iter().all(|a| !a.is_null()), "no answer in {out}");
-        return Ok(answers);
+        return Ok((answers, said));
     }
     unreachable!()
 }
@@ -433,6 +507,16 @@ fn sum<N: Copy + Into<f64>>(x: &[N], y: &[N], f: impl Fn(f64, f64) -> f64) -> f6
 
 #[cfg(test)]
 mod tests {
+    /// A reply's model and token counts are read where it has them, and a reply with no usage says none.
+    #[test]
+    fn a_reply_says_its_model_and_its_tokens_where_it_has_them() {
+        let reply = serde_json::json!({"model": "m1", "choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}});
+        assert_eq!(super::said_by(&reply), super::Said { model: Some("m1".into()), input: Some(5), output: Some(7) });
+        let no_usage = serde_json::json!({"choices": [{"message": {"content": "x"}}]});
+        assert_eq!(super::said_by(&no_usage), super::Said::default(), "no model, no counts");
+        assert_eq!(super::said_by(&serde_json::json!({"usage": {"prompt_tokens": 3}})), super::Said { input: Some(3), ..Default::default() });
+    }
+
     /// The extension's settings are the build's, each found by its name and read with its default.
     #[test]
     fn its_settings_are_the_builds() {

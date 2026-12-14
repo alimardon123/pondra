@@ -9,8 +9,8 @@
 //! - A follower's: it says the oldest start of its own in its beat (`HEADER`), and the leader keeps it with the beat
 //!   (`heard`) for as long as the follower's beats come (`LEASE`). A follower's view, with the changes streamed over it,
 //!   can be a moment behind its leader's, and the two clocks can differ: its start counts `SLACK` earlier.
-//! - A new leader needs no word from before it led: a node starts again when its leader changes (`cluster::follow`,
-//!   `watch_leader`), so no statement planned against the old one still runs.
+//! - A node that follows a newer term restarts once its running statements answer, telling the new leader meanwhile what they
+//!   read (`cluster::Cluster::before_following`). A new leader's first retention round can still come before that word.
 //! - A statement past a day (`CAP`) holds no longer, so a session kept by mistake can't hold the lake's files for ever:
 //!   `/metrics` counts each (`readings_past_a_day_total`).
 //!

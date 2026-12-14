@@ -23,7 +23,6 @@ use crate::auth::Role;
 use crate::log::{Ack, Src};
 use crate::answer::schema;
 use crate::app::App;
-use crate::sso;
 use crate::tls::{Conn, Peer};
 use crate::store::{seg_key, table_key, Segment, TableMeta};
 use crate::kafka_wire::{MOST, decompress, Rd, put_str, put_nstr, put_len, put_varint, crc32c};
@@ -91,7 +90,7 @@ const SASL_FAILED: i16 = 58;
 /// The largest request taken before a client signs in: ApiVersions, SaslHandshake and Metadata are all small. A
 /// bigger one is a sign-in's or a produce's only once signed in, and a database server hands it over by its size.
 const BEFORE_SIGN_IN: i32 = 1 << 20;
-/// What a password sent in the clear from another machine is told (`tls::may_send_password`).
+/// What a password sent in the clear from another machine is told (`net::Listening::may_send_password`).
 const PASSWORD_PLAIN: &str = "a password crosses only TLS from another machine: connect with SASL_SSL, or sign in with a token";
 const INVALID_RECORD: i16 = 87;
 const POLICY_VIOLATION: i16 = 44;
@@ -366,7 +365,7 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
         Some(names) => {
             let mut topics = Vec::with_capacity(names.len());
             for n in names {
-                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some(); // (as produce and fetch find it)
+                let there = shown(&n) && app.lake.cat.meta(&table_key(&n)).await?.is_some_and(|m| m.kept_by().is_none()); // (as produce and fetch find it; another format's table is no topic)
                 topics.push((n, there));
             }
             topics
@@ -432,14 +431,14 @@ fn sasl_handshake(r: &mut Rd) -> Result<Vec<u8>> {
 
 /// SASL/PLAIN: "\0user\0password": a user and its password, or any name and a token, which signs in the
 /// token's principal (`signin::Attempt`, as every door signs in). As on HTTP, a password crosses
-/// only TLS from another machine, a token may under `PONDRA_TLS=optional` (`tls::may_send_password`), and
+/// only TLS from another machine, a token may under `PONDRA_TLS=optional` (`net::Listening::may_send_password`), and
 /// past ten failures a minute for a user from one address, that pair is refused (`auth::guessing`).
 async fn sasl_authenticate(app: &App, who: &mut crate::auth::Principal, said: &mut Option<Said>, peer: &Peer, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
     let auth = r.nbytes()?.unwrap_or_default();
     let epoch = app.lake.cat.rights_version(); // (before it is asked: a change after it moves the version past it)
     let made = |p: crate::auth::Principal| crate::auth::Principal { epoch: p.epoch.max(epoch), ..p };
     // (read alike at every door: `auth::Credential`. OAUTHBEARER's token, else PLAIN's name and password)
-    let credential = match sso::bearer(&auth) {
+    let credential = match crate::auth::bearer(&auth) {
         Some(token) => crate::auth::Credential::Token(token),
         None => crate::auth::Credential::of_sasl_plain(&auth),
     };
@@ -528,7 +527,7 @@ fn early(buf: &Bytes) -> Option<Vec<u8>> {
 }
 
 /// The database a request names and the request to hand on. For a SaslAuthenticate: with OAUTHBEARER (an RFC 7628
-/// message), the `database` extension (`sso::sasl_pair`), the frame unchanged; with PLAIN, the user name's part before
+/// message), the `database` extension (`auth::sasl_pair`), the frame unchanged; with PLAIN, the user name's part before
 /// its first `/` (`sales/ann` signs in as `ann` in `sales`), and the frame rebuilt with the rest of the name. Anything
 /// else, or a sign-in naming no database, is `None` and the frame as it was.
 fn database_of(buf: Bytes) -> (Option<String>, First) {
@@ -543,7 +542,7 @@ fn database_of(buf: Bytes) -> (Option<String>, First) {
         return (None, First::Frame(buf)); // (SaslAuthenticate's body is one bytes field, and nothing after it)
     }
     if auth.starts_with(b"n,") || auth.starts_with(b"y,") {
-        let db = sso::sasl_pair(&auth, "database").map(crate::text::database).filter(|d| !d.is_empty());
+        let db = crate::auth::sasl_pair(&auth, "database").map(crate::text::database).filter(|d| !d.is_empty());
         return (db, First::Frame(buf));
     }
     let crate::auth::Credential::Password { user, password } = crate::auth::Credential::of_sasl_plain(&auth) else {
@@ -595,7 +594,7 @@ async fn produce(app: &App, who: &crate::auth::Principal, ver: i16, r: &mut Rd) 
     for _ in 0..r.len()? {
         let name = r.str()?;
         let meta = app.lake.cat.meta(&table_key(&name)).await?; // (the stored entry: its JSON fields are SQL's names too, ADR-022)
-        let rules = meta.as_ref().map(|m| m.rules());
+        let rules = meta.as_ref().map(|m| crate::writer::door_rules(&name, m));
         let not_yours = format!("this {} may not write {name}", if who.scope.whole() { "token" } else { "user" });
         let may = crate::writer::may(Some(who), &crate::auth::catalog_name(&name), None, false).map_err(|e| e.to_string()); // (the row doors' one check)
         let mut parts = vec![];
@@ -1309,7 +1308,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal,
         let (visible, first) = (app.lake.visible(), oldest(app).await?);
         let (mut answers, mut budget, mut any) = (vec![], req.max_bytes, false);
         for (name, parts) in &req.topics {
-            let meta = app.lake.cat.meta(&table_key(name)).await?;
+            let meta = app.lake.cat.meta(&table_key(name)).await?.filter(|m| m.kept_by().is_none()); // (another format keeps its versions: no topic)
             let mut out = vec![];
             for &(index, offset, limit) in parts {
                 // An offset before the oldest segment still kept reads from that one: its rows went

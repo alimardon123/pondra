@@ -34,6 +34,7 @@ use crate::routines::Who;
 use crate::expander::{Kind, Routine};
 use crate::app::App;
 use crate::store::{json, table_key, Lake, TableMeta};
+use crate::records::Of;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Datelike, TimeZone, Timelike};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -182,17 +183,14 @@ pub(crate) fn ran(app: &App, how: Started, routine: &str, job: &str, began: u64,
 /// A job kind's run (`ran`) as `run` ends, its row written as it ends with its statements' peak (`query::peaked`); how it
 /// went stays its caller's.
 pub(crate) async fn recorded(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<Did>>) -> Result<()> {
-    recorded_why(app, how, routine, job, async { run.await.map(|d| (d, None)) }).await
+    recorded_why(app, how, routine, job, async { (run.await, None) }).await
 }
 
-/// `recorded`, for a kind whose run says why it went its way (view.rerun: `rerun::to_run`'s pick), written as its row's `why`.
-pub(crate) async fn recorded_why(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = Result<(Did, Option<String>)>>) -> Result<()> {
+/// `recorded`, for a kind whose run says why it went its way (view.rerun: `rerun::to_run`'s pick), written as its row's `why`:
+/// a failed run's too, where it failed after its pick (12-11 audit L5).
+pub(crate) async fn recorded_why(app: &App, how: Started, routine: &str, job: &str, run: impl std::future::Future<Output = (Result<Did>, Option<String>)>) -> Result<()> {
     let began = now_ms();
-    let (got, peak) = crate::query::peaked(&app.lake.rt.memory_pool, run).await;
-    let (out, why) = match got {
-        Ok((did, why)) => (Ok(did), why),
-        Err(e) => (Err(e), None),
-    };
+    let ((out, why), peak) = crate::query::peaked(&app.lake.rt.memory_pool, run).await;
     ran(app, how, routine, job, began, peak, &out, why.as_deref());
     out.map(|_| ())
 }
@@ -776,11 +774,15 @@ impl Tick {
     fn as_owner(&self, lake: &Lake, name: &str, task: &Task) -> bool { owners(lake, task.owner.as_deref(), &task.what(name)) && owners(lake, self.owner.as_deref(), &self.what(name)) }
 }
 
-pub fn task_key(name: &str) -> String { format!("j/{name}") }
-fn tick_key(name: &str) -> String { format!("jt/{name}") }
+/// A task (`Task`), by name: a statement run on a schedule, or after other tasks.
+pub const TASKS: Of<Task> = Of::new("j/");
+pub fn task_key(name: &str) -> String { TASKS.key(name) }
+/// A task's last tick (`Tick`): when it last ran, and how.
+const LAST_TICKS: Of<Tick> = Of::new("jt/");
+fn tick_key(name: &str) -> String { LAST_TICKS.key(name) }
 
 /// The tasks' runs in the catalog (`records`), beside the task kind's `j/`.
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "jt/", owner: "runs", holds: "a task's last tick: when it last ran (tick_key)" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: LAST_TICKS.prefix, owner: "runs", holds: "a task's last tick: when it last ran (tick_key)" }];
 
 /// `what`, signed with the key of the program that started this process's node on `lake` (`Lake::owner_key`), as hex;
 /// None when no program did. The lake's URL is signed too, so a mark copied into a restored or branched lake holds there
@@ -1127,7 +1129,7 @@ pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
             return Ok(all.clone());
         }
     }
-    let all = Arc::new(lake.cat.scan::<Task>("j/", "j0").await?.into_iter().map(|(k, t)| (k[2..].to_string(), t)).collect::<Vec<_>>());
+    let all = Arc::new(TASKS.all(&lake.cat).await?);
     if let Some(v) = version {
         *kept.tasks.lock().unwrap() = Some((v, all.clone()));
     }
@@ -1596,9 +1598,9 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         bytes: Option<u64>,
         by: String,
     }
-    let mut gone: Vec<Gone> = crate::ddl::dropped(lake).await?.into_iter().map(|(name, d)| Gone {
-        rows: Some(d.meta.files.iter().map(|f| f.rows).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.rows)),
-        bytes: Some(d.meta.files.iter().map(|f| f.bytes).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.bytes)),
+    let mut gone: Vec<Gone> = crate::ddl::dropped(lake).await?.into_iter().filter(|(_, d)| !d.given).map(|(name, d)| Gone {
+        rows: d.meta.kept_by().is_none().then(|| d.meta.files.iter().map(|f| f.rows).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.rows)), // (an own table's: its format's, unknown here)
+        bytes: d.meta.kept_by().is_none().then(|| d.meta.files.iter().map(|f| f.bytes).sum::<u64>() + d.meta.sealed.as_ref().map_or(0, |s| s.bytes)),
         kind: "table".into(), at_ms: d.at_ms, until: d.at_ms + d.keep_ms, by: d.by, name,
     }).collect();
     // (a database's own record keeps only its attachment here: its folder's mark is what lists it, `undrop::LAKE_MARK`)
@@ -1628,33 +1630,39 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         ("dropped_by", text(&|d| Some(d.by.clone()).filter(|b| !b.is_empty()))),
         ("undrop", text(&|d| Some(crate::undrop::statement(&d.kind, &d.name)))),
     ])?;
-    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::apply::table(lake).await?)?)])
+    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::applies::table(lake).await?)?)])
 }
 
 /// `pondra.runs` as `scope` reads it (12-10 audit M4): a whole scope, every row. Else a view's runs (`view.…`) only where it
-/// sees the view, and a streaming task's (`stream_task`) only where it sees the table the task writes, as `pondra.tables`
-/// lists only what it may read; a call's and a scheduled task's rows as before. A run log from before step 11 has no `kind`
-/// and holds no view's or streaming task's rows: read as it is.
+/// sees the view, by its id (each such row's job is `{what}:{id}`, `views::job_id`: a view dropped and another made under
+/// its name shows the new one's runs alone, 12-11 audit L2), and a streaming task's (`stream_task`) only where it sees the
+/// table the task writes, as `pondra.tables` lists only what it may read; a call's and a scheduled task's rows as before. A
+/// run log from before step 11 has no `kind` and holds no view's or streaming task's rows: read as it is.
 pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: Arc<dyn datafusion::catalog::TableProvider>, scope: &crate::rights::Scope) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     use datafusion::prelude::{col, lit};
     use crate::rights::Object;
     if scope.whole() || table.schema().field_with_name("kind").is_err() {
         return Ok(table);
     }
-    let mut seen: Vec<datafusion::prelude::Expr> = vec![];
-    for (k, _) in lake.cat.scan::<serde_json::Value>("v/", "v0").await? {
-        if scope.sees(Object::Table(&k[2..])) {
-            seen.push(lit(k[2..].to_string()));
+    use datafusion::functions::unicode::expr_fn::{strpos, substr};
+    let (mut views, mut tasks): (Vec<datafusion::prelude::Expr>, Vec<datafusion::prelude::Expr>) = (vec![], vec![]);
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
+        if scope.sees(Object::Table(&name)) {
+            views.push(lit(crate::views::job_id(&name, &v).to_string()));
         }
     }
-    for (k, task) in lake.cat.scan::<crate::tasks::Task>("k/", "k0").await? {
+    for (name, task) in crate::tasks::STREAMS.all(&lake.cat).await? {
         if scope.sees(Object::Table(&task.target)) {
-            seen.push(lit(k[2..].to_string()));
+            tasks.push(lit(name));
         }
     }
     let mut shown = col("kind").is_null().or(col("kind").in_list(vec![lit("call"), lit("task")], false));
-    if !seen.is_empty() {
-        shown = shown.or(col("routine").in_list(seen, false));
+    if !views.is_empty() {
+        let id = substr(col("job"), strpos(col("job"), lit(":")) + lit(1)); // (`{what}:{id}`: what follows the first colon)
+        shown = shown.or(col("kind").like(lit("view.%")).and(id.in_list(views, false)));
+    }
+    if !tasks.is_empty() {
+        shown = shown.or(col("kind").not_like(lit("view.%")).and(col("routine").in_list(tasks, false)));
     }
     Ok(ctx.read_table(table)?.filter(shown)?.into_view())
 }

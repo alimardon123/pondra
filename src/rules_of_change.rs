@@ -5,7 +5,7 @@
 use crate::registry::{Registry, Section};
 use crate::store::TableMeta; // (G1a-1b)
 use crate::views::View; // (G1a-1b)
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::catalog::TableProvider;
 use datafusion::common::{Column, TableReference};
 use datafusion::logical_expr::{Aggregate, Distinct, Expr, JoinType, LogicalPlan};
@@ -205,15 +205,42 @@ static AGGREGATES: &[AggregateRule] = &[
     AggregateRule { names: &[crate::fvar::VAR_PARTS], kept: Partial::State, extension: "engine" },
 ];
 
-/// Each node of `plan`, top down, subqueries included (`apply_with_subqueries`, as `across` walks), with its rule; `of`
-/// is the view's source, which `Node::reads` marks.
+/// Each node of `plan`, top down, subqueries included (`visit_with_subqueries`, as `across` walks), with its rule; `of`
+/// is the view's source, which `Node::reads` marks. A scan of no name (`?table?`) whose nearest alias names `of` reads it
+/// too: a table read through `query::named` (a column renamed, dropped, moved or read as another type) is its plan inlined
+/// under its name, over such a scan, which is its source's, not another table's. Only the scan: the other nodes of a plan
+/// inlined under `of`'s name (a written table's rows then and now, `rerun::after_writes`) keep their own reads, which
+/// `across` and `topped` choose a view's way by.
 fn walk(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Vec<Node> {
-    let mut nodes = vec![];
-    let _ = plan.apply_with_subqueries(|n| {
-        nodes.push(ruled(n, rules, of));
-        Ok(TreeNodeRecursion::Continue)
-    });
-    nodes
+    struct Walk<'a> {
+        rules: &'a ChangeRules,
+        of: &'a TableReference,
+        nodes: Vec<Node>,
+        /// The aliases the walk is under, innermost last: whether each names `of`.
+        aliases: Vec<bool>,
+    }
+    impl<'n> TreeNodeVisitor<'n> for Walk<'_> {
+        type Node = LogicalPlan;
+        fn f_down(&mut self, n: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
+            let mut node = ruled(n, self.rules, self.of);
+            match n {
+                LogicalPlan::TableScan(s) if s.table_name.table() == datafusion::logical_expr::UNNAMED_TABLE => node.reads |= self.aliases.last() == Some(&true),
+                LogicalPlan::SubqueryAlias(_) => self.aliases.push(crate::rerun::names(n, self.of)),
+                _ => {}
+            }
+            self.nodes.push(node);
+            Ok(TreeNodeRecursion::Continue)
+        }
+        fn f_up(&mut self, n: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
+            if let LogicalPlan::SubqueryAlias(_) = n {
+                self.aliases.pop();
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }
+    }
+    let mut w = Walk { rules, of, nodes: vec![], aliases: vec![] };
+    let _ = plan.visit_with_subqueries(&mut w);
+    w.nodes
 }
 
 /// A node of a view's plan, with its rule (`walk`).
@@ -227,7 +254,7 @@ pub struct Node {
     pub why: Option<String>,
     /// How a reason names it: its entry's `words`, or its kind when it has none.
     pub words: String,
-    /// It reads the view's source: a scan of it, itself or under it.
+    /// It reads the view's source: a scan of it, itself or under it, or a scan of no name its nearest alias names (`walk`).
     pub reads: bool,
 }
 
@@ -273,9 +300,11 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
 /// this): reading it twice, or below the view's own GROUP BY if it has one (`views::top_aggregate`), the first node that reads it and
 /// whose rule isn't row by row or the join's ("a window function over o looks across its rows").
 pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> Option<String> {
+    // (each read of `of` once: its scan, or the alias of its plan inlined with no scan of it under it, as a table read
+    // through `query::named` is: a column renamed, dropped, moved or read as another type)
     let mut scans = 0;
     let _ = plan.apply_with_subqueries(|n| {
-        scans += matches!(n, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(of)) as usize;
+        scans += (crate::rerun::names(n, of) && !n.inputs().iter().any(|i| reads(i, of))) as usize;
         Ok(TreeNodeRecursion::Continue)
     });
     if scans > 1 {
@@ -284,11 +313,12 @@ pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> O
     walk(rules, crate::views::top_aggregate(plan).map_or(plan, |a| a.inputs()[0]), of).into_iter().find(|n| n.reads && !matches!(n.rule, Rule::OnChange | Rule::Join)).map(|n| format!("{} over {of} looks across its rows", n.words))
 }
 
-/// Does `n` read table `of`: a scan of it, `n` or under it, subqueries included (`across`' test)?
+/// Does `n` read table `of`: a scan of it or the alias of its plan inlined (`rerun::names`), `n` or under it,
+/// subqueries included (`across`' test)?
 fn reads(n: &LogicalPlan, of: &TableReference) -> bool {
     let mut found = false;
     let _ = n.apply_with_subqueries(|p| {
-        found = matches!(p, LogicalPlan::TableScan(t) if t.table_name.resolved_eq(of));
+        found = crate::rerun::names(p, of);
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found
@@ -340,8 +370,11 @@ pub struct Source {
     pub upstream: Option<View>,
     /// The view kept by key whose replaced rows reach it (`views::replaced`).
     pub replaced_by: Option<String>,
-    /// The tables its windows join can be followed by key (`rerun::joins` is Ok).
-    pub joins: bool,
+    /// Whether the tables it joins can be followed by key (`rerun::joins`), or why not, in its words.
+    pub joins: Result<(), String>,
+    /// Whether it moves at ticks (`SCHEDULE`, `AFTER`, a lag: `Moves::words`): a GROUP BY over joins is kept by key only
+    /// then (J8 piece 2, Q6).
+    pub ticks: bool,
     /// What the view's table keeps as rows come (`views::finished`, then `views::merges`): the plan it keeps (its partial
     /// query's, when reads finish it) and how each aggregate column merges; or why it can't, as made words it (a reason
     /// takes the words to their first colon).
@@ -452,10 +485,11 @@ fn read_on_both_sides(plan: &LogicalPlan, table: &str) -> bool {
     found
 }
 
-/// What `rerun::create` takes by key: the plan has keys, and the source is keyed by nothing, keeps no partial rows and is not finished or history.
+/// What `rerun::create` takes by key: the plan has keys, and the source is keyed by nothing, keeps no partial rows and is not finished or history,
+/// and, a GROUP BY over joins, it moves at ticks (Q6).
 pub(crate) fn fits_by_key(plan: &LogicalPlan, source: &Source) -> bool {
     let src = &source.meta;
-    crate::rerun::keys(plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins
+    crate::rerun::keys(plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins.is_ok() && (source.ticks || !crate::rerun::over_joins(plan))
 }
 
 /// `way`'s choice: the view's rule, why, the check that picked it and its words (made's checks, in made's order and words:
@@ -492,8 +526,13 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
                     _ if !src.key.is_empty() => format!("{name} is keyed (a new row says nothing of the group its key's old row was in)"),
                     _ if !src.merge.is_empty() || src.finish.is_some() => format!("{name} keeps partial rows"),
                     _ if src.history.is_some() => format!("{name} is a history view (its versions are worked out as it is read)"),
+                    // (a GROUP BY over joins that moves with every commit: whole, in its words of before, Q6)
+                    _ if !source.ticks && crate::rerun::over_joins(plan) => "it reads more than one table".to_string(),
                     Err(e) => format!("{e:#}"),
-                    Ok(_) => format!("{name} cuts sessions as they close"),
+                    Ok(_) => match &source.joins {
+                        Err(e) => e.clone(),
+                        Ok(()) => format!("{name} cuts sessions as they close"),
+                    },
                 }), Step::Kept, e.clone()),
                 (None, _) => whole(e.split(": ").next().unwrap_or_default().to_string(), Step::Kept, e.clone()),
             };
@@ -565,10 +604,9 @@ pub fn again(source: &str, by: &str) -> String {
 /// NULL (M18d): each of its rows still holds exactly one source row.
 pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
     use datafusion::common::tree_node::TreeNode;
-    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
     let mut top = plan;
     while matches!(top, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)) {
-        if top.expressions().iter().any(subquery) {
+        if top.expressions().iter().any(holds_subquery) {
             return false;
         }
         top = top.inputs()[0];
@@ -577,23 +615,34 @@ pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
         LogicalPlan::Aggregate(a) => a.input.as_ref(),
         _ => top, // (a row view's: what an aggregate below would be is refused there)
     };
-    let below = input.exists(|p| {
-        let node = match p {
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
-            // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
-            LogicalPlan::Join(j) if crate::asof::marked(j) => false,
-            LogicalPlan::Join(j) => match j.join_type {
-                JoinType::Inner => true,
-                // (an outer join: its NULL-padded rows come and go with the other side's matches, `delta`; a row view's
-                // every row holds one source row, so never with its source on the side that comes out NULL)
-                JoinType::Left | JoinType::Right | JoinType::Full => rows_of.is_none_or(|s| !nulls(j, s)),
-                _ => false,
-            },
+    let below = input.exists(|p| Ok(!plain_join_node(p, rows_of)));
+    !top.expressions().iter().any(holds_subquery) && matches!(below, Ok(false))
+}
+
+/// A node a plain join's plan may hold (`plain_joins`; P3's `rerun::stacked` below its first join): a projection, filter,
+/// alias or scan, an inner join, or an outer join (a row view's, `rows_of`, never with its source on the side that comes
+/// out NULL), none of whose expressions holds a subquery.
+pub(crate) fn plain_join_node(p: &LogicalPlan, rows_of: Option<&str>) -> bool {
+    let node = match p {
+        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => true,
+        // (an as-of join looks each row up as of its own time, as it arrives: never worked out again, `asof.rs`)
+        LogicalPlan::Join(j) if crate::asof::marked(j) => false,
+        LogicalPlan::Join(j) => match j.join_type {
+            JoinType::Inner => true,
+            // (an outer join: its NULL-padded rows come and go with the other side's matches, `delta`; a row view's
+            // every row holds one source row, so never with its source on the side that comes out NULL)
+            JoinType::Left | JoinType::Right | JoinType::Full => rows_of.is_none_or(|s| !nulls(j, s)),
             _ => false,
-        };
-        Ok(!node || p.expressions().iter().any(subquery))
-    });
-    !top.expressions().iter().any(subquery) && matches!(below, Ok(false))
+        },
+        _ => false,
+    };
+    node && !p.expressions().iter().any(holds_subquery)
+}
+
+/// Does `e` hold a subquery (scalar, EXISTS or IN)? Yes when it can't be walked.
+fn holds_subquery(e: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
 }
 
 /// The words of the first outer join of `plan` that gives rows without one of `table`'s (`table` on its side that comes
@@ -693,17 +742,9 @@ fn join_delta(j: datafusion::logical_expr::Join, table: &str, written: &Arc<dyn 
     let Some(changed) = delta(s.as_ref().clone(), table, written, was, is)? else { return Ok(None) };
     let changed = Arc::new(changed);
     let nulled = nulls(&j, table);
-    // (J's `on` and filter with `build` as the join's left input and `probe` as its right: DataFusion hashes the left
-    // (`rerun::kept_as_written`), so the small side is built. `of_s`: `build` is `table`'s side; otherwise J's pairs
-    // swap, since the built side is then on J's right)
-    let join = |build: Arc<LogicalPlan>, probe: Arc<LogicalPlan>, of_s: bool, join_type: JoinType| -> datafusion::common::Result<LogicalPlan> {
-        let mut k = j.clone();
-        if of_s != left {
-            k.on = k.on.iter().map(|(l, r)| (r.clone(), l.clone())).collect();
-        }
-        (k.left, k.right, k.join_type) = (build, probe, join_type);
-        LogicalPlan::Join(k).recompute_schema()
-    };
+    // (J built from `build` and probed with `probe` (`built`). `of_s`: `build` is `table`'s side, which stands where
+    // J's right input was when `s` is J's right; otherwise `build` is `o`, J's right when `s` is its left)
+    let join = |build: Arc<LogicalPlan>, probe: Arc<LogicalPlan>, of_s: bool, join_type: JoinType| built(&j, build, probe, of_s != left, join_type);
     let kept = match (j.join_type, nulled) {
         (t, false) => t,
         (JoinType::Full, true) => if left { JoinType::Left } else { JoinType::Right },
@@ -763,6 +804,18 @@ fn join_delta(j: datafusion::logical_expr::Join, table: &str, written: &Arc<dyn 
     Ok(Some(LogicalPlan::Projection(Projection::try_new(named, Arc::new(LogicalPlan::Union(all)))?)))
 }
 
+/// Join `j` (its `on` and filter) of `build` and `probe`: `build` its left input, which DataFusion hashes
+/// (`rerun::kept_as_written`), so the small side is built. `from_right`: `build` stands where J's right input was, so
+/// J's pairs swap. Its columns are the new inputs', in their order.
+pub(crate) fn built(j: &datafusion::logical_expr::Join, build: Arc<LogicalPlan>, probe: Arc<LogicalPlan>, from_right: bool, join_type: JoinType) -> datafusion::common::Result<LogicalPlan> {
+    let mut k = j.clone();
+    if from_right {
+        k.on = k.on.iter().map(|(l, r)| (r.clone(), l.clone())).collect();
+    }
+    (k.left, k.right, k.join_type) = (build, probe, join_type);
+    LogicalPlan::Join(k).recompute_schema()
+}
+
 // ---------------------------------------------------------------- each run's pick (G1d)
 
 /// What a run of a view kept by key reads, in rows, from the lake's records without reading a file (`rerun::sized`): what
@@ -781,12 +834,22 @@ pub struct Change {
     /// A row written may touch no key: a WHERE (or an unnest) under the view's keys, through which `rerun::touched` reads
     /// them, may leave it out, so the touched keys' rows needn't hold it (`rerun::cuts_keys`).
     pub cut: bool,
+    /// Rows a GROUP BY over joins' steps read of the tables beside each one's change (J8 piece 2, `rerun::joined_reads`):
+    /// those their files' bounds can't rule out, a keyed table's all. 0 for a view of one table.
+    pub others: u64,
+    /// Rows a GROUP BY over joins' work-out reads of its tables at the touched keys (`rerun::joined_reads`), counted alike.
+    pub at_keys: u64,
 }
 
 impl Change {
     /// What a run from the change reads at least: the change (`rerun::touched`), then the touched keys' rows, among them
-    /// each row written that is still there (at least `wrote - took`), unless a row written may touch no key (`cut`).
-    pub fn from_change(&self) -> u64 { self.wrote + self.took + if self.cut { 0 } else { self.wrote.saturating_sub(self.took) } }
+    /// each row written that is still there (at least `wrote - took`), unless a row written may touch no key (`cut`). A
+    /// GROUP BY over joins reads besides what its steps read beside the change (`others`) and its work-out (`at_keys`).
+    /// The sum saturates: a count past `u64` reads as the most there is, never as a small one.
+    pub fn from_change(&self) -> u64 {
+        let again = if self.cut { 0 } else { self.wrote.saturating_sub(self.took) };
+        [self.took, self.others, self.at_keys, again].into_iter().fold(self.wrote, u64::saturating_add)
+    }
 
     /// What a whole run reads at most: every row of the tables, and of the view (`rerun::old_rows`, every key).
     pub fn whole(&self) -> u64 { self.tables + self.view }
@@ -802,15 +865,34 @@ pub enum Pick {
 }
 
 /// How a run of a view kept by key goes, by what it reads (`Change`), and why, as the run says it: from the change, or
-/// whole when the change's reads pass a whole run's (a change that is most of its tables), so no run reads more than a
-/// whole one; a tie stays with the change. `rerun::to_run` asks it when the change keeps no first rows (`rerun::added`:
-/// those read the change and the view's rows, never more than whole). No session, no read, as `way`.
+/// whole when the change's reads pass three quarters of a whole run's (a change that is most of its tables), so no run
+/// reads more than a whole one; a tie stays with the change. Three quarters, not all: a run from the change also reads the
+/// old rows of the keys it touches, in its tables and in the view's, which the records can't count, and a change near a
+/// whole run's touches most keys (the never-slower bench, 2026-12-13: a window view's 300,000 rows written into 200,000,
+/// at least 0.86 of a whole run's rows, read 1.31 times its bytes). Whole is never slower than whole; a run from the
+/// change gives up at most a quarter of it there. `rerun::to_run` asks it when the change keeps no first rows
+/// (`rerun::added`: those read the change and the view's rows, never more than whole). No session, no read, as `way`.
 pub fn pick(c: &Change) -> (Pick, String) {
     let (change, whole) = (c.from_change(), c.whole());
     let said = format!("{} rows written and {} taken out since its last run", c.wrote, c.took);
-    match change > whole {
+    match change.saturating_mul(4) > whole.saturating_mul(3) {
         true => (Pick::Whole, format!("{said}, most of what it reads: run whole (at most {whole} rows read; from the change, at least {change})")),
         false => (Pick::Change, format!("{said}: the keys they touch are worked out again (at least {change} rows read; whole, at most {whole})")),
+    }
+}
+
+/// Whether a GROUP BY over joins reads its log's part of its change to weigh a run from it further (`rerun::by_steps`,
+/// J8 P9), once its records' bound (no row read) sends it whole and `read` of its change's rows sit in its log: those are
+/// read only where they are at most a fifth of a whole run's (P8: a read of the change alone was 147 ms of a 187 ms tick
+/// whose whole run took 40; a change of 0.11-0.17 of whole still ran faster from its keys). A weighing that runs whole
+/// holds the next ones off (`rerun::Timings::weighed`), and one whose rows, at the last such read's cost a row, would take
+/// more than half the last whole run's time (a fifth after a weighing that ran whole; never under 10 ms) isn't read
+/// either (`rerun::Timings::costly`). A tie stays with the change.
+pub fn weighable(read: u64, c: &Change) -> (Pick, String) {
+    let whole = c.whole();
+    match read > whole / 5 {
+        true => (Pick::Whole, format!("{} rows written and {} taken out since its last run: weighing its joins would read {read} rows of its log, more than a fifth of a whole run's ({whole}): run whole", c.wrote, c.took)),
+        false => (Pick::Change, String::new()),
     }
 }
 
@@ -954,7 +1036,7 @@ mod tests {
         let doubling = BuiltIn { name: "doubling", requires: &["engine"], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "Doubled", rule: Rule::OnChange, words: "doubled rows", extension: "doubling" }) };
         let (bare, with) = (Registry::build(&[&engine]), Registry::build(&[&engine, &doubling]));
         let plan = LogicalPlan::Extension(datafusion::logical_expr::Extension { node: Arc::new(Doubled { input: planned("SELECT id, g FROM o").await? }) });
-        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: true, kept: Ok((plan.clone(), BTreeMap::new())) };
+        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, kept: Ok((plan.clone(), BTreeMap::new())) };
 
         let way = way_in(bare.section::<ChangeRules>(), &plan, &source);
         assert_eq!((way.refresh(), way.reason.as_deref()), ("full", Some("Doubled over o looks across its rows: the whole query is run again")));
@@ -969,7 +1051,7 @@ mod tests {
 
     /// What `views::made` reads before it decides, for a view's query as its CREATE carries it: the plan and the
     /// `Source`, read as made reads them (the test's own reading: a change to made's reads that `way` doesn't follow
-    /// shows here), and the tables it would look up, kept from each change (`note`'s).
+    /// shows here), and the tables it would look up, kept from each change (`note`'s) (every view as one that moves with every commit: `ticks` false).
     async fn seen(lake: &Lake, sql: &str) -> Result<(LogicalPlan, Source, Vec<String>)> {
         let node = crate::auth::Principal::node();
         let scope = &node.scope;
@@ -982,7 +1064,7 @@ mod tests {
         let planned = crate::sys::planned(&sql)?;
         let ctx = crate::query::session_for(lake, &planned, "", None, scope).await?;
         let plan = crate::engine::sql(&ctx, &planned).await?.logical_plan().clone();
-        let joins = crate::rerun::joins(lake, &plan, &sql, &name).await.is_ok();
+        let joins = crate::rerun::joins(lake, &plan, &sql, &name, scope).await.map(|_| ()).map_err(|e| format!("{e:#}"));
         let kept = async {
             let (kept, planned) = match crate::views::finished(lake, &ctx, &sql, &plan, scope).await? {
                 Some(_) if partial => anyhow::bail!("{name} is a GROUP BY view, whose table keeps partial rows"), // (made's words, to their first colon)
@@ -994,7 +1076,7 @@ mod tests {
         }.await.map_err(|e| e.to_string());
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
-        let source = Source { name, meta, upstream, replaced_by, joins, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        let source = Source { name, meta, upstream, replaced_by, joins, ticks: false, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
         // (made reads what it looks up only once `way` keeps the view from each change: a view run again, a keyed one's
         // wrapped query among them, may read what no plan of its tables holds)
         let changes = matches!(way(&plan, &source).view, Rule::OnChange | Rule::AddsUp | Rule::Join);
@@ -1016,6 +1098,7 @@ mod tests {
             ("o", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["c", "Utf8"], ["amount", "Int64"], ["ts", "Timestamp(Microsecond, None)"]]}"#),
             ("m", r#"{"columns": [["g", "Utf8"], ["who", "Utf8"]]}"#),
             ("orders", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["buyer", "Utf8"], ["amount", "Int64"], ["status", "Utf8"]]}"#),
+            ("ro", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#),
             ("customer_changes", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["city", "Utf8"], ["op", "Utf8"], ["at", "Int64"]]}"#),
             ("k", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["v", "Int64"]], "key": ["id"]}"#),
             ("person", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["email_address", "Utf8"], ["credit_card", "Utf8"], ["city", "Utf8"], ["state", "Utf8"], ["extra", "Utf8"], ["date_time", "Timestamp(Microsecond, None)"]]}"#),
@@ -1025,7 +1108,7 @@ mod tests {
         for (name, spec) in tables {
             crate::write::create_table(&lake, name, spec).await?;
         }
-        for setup in ["CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes", "CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL"] {
+        for setup in ["ALTER TABLE ro RENAME COLUMN amount TO total", "CREATE MATERIALIZED VIEW customers_history (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT id, name, city, op, at FROM customer_changes", "CREATE MATERIALIZED VIEW q5_counts AS SELECT window_start AS w, auction, count(*) AS num FROM bid GROUP BY auction, HOP(date_time, INTERVAL '2 seconds', INTERVAL '10 seconds') EMIT FINAL"] {
             let Some(Stmt::Ddl(ds)) = crate::write::parse(setup) else { panic!("{setup}") };
             crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
         }
@@ -1081,6 +1164,9 @@ mod tests {
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),
             ("running_total", "SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM o", "full", w("a window function over o looks across its rows")),
             ("ordered", "SELECT id, amount FROM o ORDER BY id", "full", w("ORDER BY or LIMIT over o looks across its rows")),
+            // (a table with a renamed column is read through `query::named`'s view: its source seen all the same)
+            ("ranked_renamed", "SELECT id, total FROM ro ORDER BY total DESC LIMIT 2", "full", k("ORDER BY or LIMIT over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
+            ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", w("a window function over ro looks across its rows")),
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
             ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "incremental", None),
@@ -1103,7 +1189,7 @@ mod tests {
             ("q8", "SELECT p.id, p.name, p.w AS starttime FROM (SELECT id, name, date_bin(INTERVAL '10 seconds', date_time) AS w FROM person GROUP BY 1, 2, 3) p JOIN (SELECT seller, date_bin(INTERVAL '10 seconds', date_time) AS w FROM auction GROUP BY 1, 2) a ON p.id = a.seller AND p.w = a.w", "full", w("a GROUP BY under it over person looks across its rows")),
             ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a change touches are worked out again")),
             ("q13", "SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON b.auction % 10000 = s.id", "incremental", None),
-            // random_views.py's joins (`{x}` = 50, `{c}` = 'a'; its "full" label on the join's GROUP BY is stale: M18b keeps it)
+            // random_views.py's joins (`{x}` = 50, `{c}` = 'a')
             ("j_rows", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> 'a'", "incremental", None),
             ("j_left", "SELECT o.id, o.amount, m.who FROM o LEFT JOIN m ON o.g = m.g WHERE o.amount > 50", "incremental", None),
             ("j_distinct", "SELECT DISTINCT m.who, o.c FROM o JOIN m ON o.g = m.g", "incremental", None),
@@ -1177,20 +1263,75 @@ mod tests {
         Ok(())
     }
 
+    /// J8 piece 2 (P7, Q6): a GROUP BY over joins that needs every row of a group is kept by key when it moves at ticks
+    /// (`Source::ticks`); one that moves with every commit runs whole, in its words of before; one joining a plain view
+    /// too (Q8): written in (`views::written_in`, as `views::made` reads it), the view's table is the query's own, cut like
+    /// any (`rerun::joins` refuses only a stored view it still reads through, planned as its session opens).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_by_over_joins_is_kept_by_key_at_ticks() -> Result<()> {
+        let lake = Lake::open(&format!("memory://joined-ticks-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "o", r#"{"columns": [["id", "Int64"], ["g", "Utf8"], ["amount", "Int64"]]}"#).await?;
+        crate::write::create_table(&lake, "m", r#"{"columns": [["g", "Utf8"], ["who", "Utf8"]]}"#).await?;
+        let Some(Stmt::Ddl(ds)) = crate::write::parse("CREATE VIEW sm AS SELECT g, who FROM m") else { panic!("a plain view") };
+        crate::ddl::apply(&lake, ds.into_iter().next().unwrap(), &crate::auth::Principal::node()).await?;
+        let said = |w: Way| (w.refresh().to_string(), w.reason);
+        let need = "median() needs every row of a group";
+        let (plan, mut source, _) = seen(&lake, "SELECT m.who, median(o.amount) AS med FROM o JOIN m ON o.g = m.g GROUP BY m.who").await?;
+        assert_eq!(said(way(&plan, &source)), ("full".to_string(), Some(format!("{need}, and it reads more than one table: the whole query is run again"))), "with every commit");
+        source.ticks = true;
+        assert_eq!(said(way(&plan, &source)), ("by key".to_string(), Some(format!("{need}: the groups a change touches are worked out again"))), "at ticks");
+        let (plan, mut source, _) = seen(&lake, "SELECT sm.who, median(o.amount) AS med FROM o JOIN sm ON o.g = sm.g GROUP BY sm.who").await?;
+        source.ticks = true;
+        assert_eq!(said(way(&plan, &source)), ("by key".to_string(), Some(format!("{need}: the groups a change touches are worked out again"))), "through a plain view");
+        Ok(())
+    }
+
     /// G1d: from the change a run reads at least the change and its written rows again (once, when a WHERE under the view's
-    /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes the second.
+    /// keys may leave them out), whole at most its tables' rows and the view's: whole only when the first passes three
+    /// quarters of the second.
     #[test]
     fn pick_runs_whole_when_the_change_is_most_of_the_table() {
-        let c = |wrote, took, tables, view| Change { wrote, took, tables, view, cut: false };
+        let c = |wrote, took, tables, view| Change { wrote, took, tables, view, ..Default::default() };
         let (p, why) = pick(&c(900, 0, 1_000, 10));
         assert_eq!((p, why.as_str()), (Pick::Whole, "900 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 1010 rows read; from the change, at least 1800)"));
         let (p, why) = pick(&c(100, 0, 1_000, 10));
         assert_eq!((p, why.as_str()), (Pick::Change, "100 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 200 rows read; whole, at most 1010)"));
-        let (p, why) = pick(&Change { cut: true, ..c(900, 0, 1_000, 10) });
-        assert_eq!((p, why.as_str()), (Pick::Change, "900 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 900 rows read; whole, at most 1010)"), "a WHERE under its keys: the rows written count once");
+        let (p, why) = pick(&Change { cut: true, ..c(700, 0, 1_000, 10) });
+        assert_eq!((p, why.as_str()), (Pick::Change, "700 rows written and 0 taken out since its last run: the keys they touch are worked out again (at least 700 rows read; whole, at most 1010)"), "a WHERE under its keys: the rows written count once");
+        assert_eq!(pick(&c(700, 0, 1_000, 10)).0, Pick::Whole, "the same rows, each read again at its keys");
         assert_eq!(pick(&c(1_000, 1_000, 1_000, 10)).0, Pick::Whole, "another engine rewrote every file: each taken out and put in again");
         assert_eq!(pick(&c(200, 200, 1_000, 100)).0, Pick::Change, "a fifth of its rows replaced");
-        assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Change, "a tie stays with the change");
+        assert_eq!(pick(&c(150, 0, 300, 100)).0, Pick::Change, "three quarters of a whole run's is a tie: it stays with the change");
+        assert_eq!(pick(&c(151, 0, 300, 100)).0, Pick::Whole, "past three quarters");
+        assert_eq!(pick(&c(250, 0, 400, 100)).0, Pick::Whole, "even with a whole run: the touched keys' old rows, uncounted, would pass it");
+        let (p, why) = pick(&c(300_000, 0, 500_601, 200_201));
+        assert_eq!((p, why.as_str()), (Pick::Whole, "300000 rows written and 0 taken out since its last run, most of what it reads: run whole (at most 700802 rows read; from the change, at least 600000)"), "the never-slower bench's window view (it read 1.31 times a whole run's bytes from its change)");
         assert_eq!(pick(&c(0, 1_000, 0, 10)).0, Pick::Whole, "another engine took every file out: the view's rows go, read whole");
+    }
+
+    /// J8 piece 2 (P6): a GROUP BY over joins from its change reads, besides the change, what its steps read beside it
+    /// (`others`) and its work-out at the touched keys (`at_keys`): whole once those pass three quarters of a whole run; a
+    /// tie stays with the change.
+    #[test]
+    fn pick_weighs_what_a_joins_steps_and_work_out_read() {
+        let c = Change { wrote: 3, took: 2, tables: 1_000, view: 100, cut: true, ..Default::default() };
+        assert_eq!(c.from_change(), 5);
+        assert_eq!(pick(&Change { others: 50, at_keys: 770, ..c }).0, Pick::Change, "825 against 1,100: three quarters");
+        assert_eq!(pick(&Change { others: 50, at_keys: 771, ..c }).0, Pick::Whole);
+        let (p, why) = pick(&Change { others: 10, at_keys: 30, ..c });
+        assert!(p == Pick::Change && why.contains("at least 45 rows read; whole, at most 1100"), "{why}");
+        assert_eq!(Change { others: u64::MAX, at_keys: 1, ..c }.from_change(), u64::MAX, "saturates, never wraps");
+    }
+
+    /// J8 P9 (P8's finding): a GROUP BY over joins reads its log's part of its change to weigh it only where that read is
+    /// at most a fifth of a whole run's; a tie stays with the change.
+    #[test]
+    fn a_joins_change_is_read_to_weigh_only_below_a_fifth_of_whole() {
+        let c = Change { wrote: 60, took: 40, tables: 900, view: 100, cut: true, ..Default::default() };
+        assert_eq!(weighable(200, &c).0, Pick::Change, "200 against a fifth of 1,000");
+        assert_eq!(weighable(201, &c).0, Pick::Whole, "201 against 200");
+        let (p, why) = weighable(700, &c);
+        assert_eq!((p, why.as_str()), (Pick::Whole, "60 rows written and 40 taken out since its last run: weighing its joins would read 700 rows of its log, more than a fifth of a whole run's (1000): run whole"));
+        assert_eq!(weighable(u64::MAX, &c).0, Pick::Whole);
     }
 }

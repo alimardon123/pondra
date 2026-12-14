@@ -1,8 +1,8 @@
-//! The listing of every object a lake holds, as a user's scope may see it (`list`, `lakes`, one lister per kind in `FAMILIES`),
+//! The listing of every object a lake holds, as a user's scope may see it (`list`, `lakes`, one lister per family, registered in the `Listers` section),
 //! and what the statements say of them: SHOW CREATE (`show_create`), COMMENT ON (`comment_of`) and `CREATE OR ALTER TABLE`
 //! (`Op`). Comments are kept apart (`cm/{family}/{name}`, and follow a rename or go with a drop, from `ddl::apply`). The kinds
 //! themselves, their prefixes and the registry's `kinds` section are in `kinds.rs`, which this module re-exports.
-//! A new kind is an entry in the registry's kinds section and its family's lister in `FAMILIES`.
+//! A new kind is an entry in the registry's kinds section and, for a new family, its lister in `Listers`, registered by the extension that owns the kind.
 use crate::branch::{Bases, BASES};
 /// The catalog's one listing (step 13-1): every table and view of a lake and those attached to it, as a scope may see them,
 /// with the lake each is in and what each holds. A door serves it from here (step 13-10's gate, `tools/layers.py`).
@@ -94,7 +94,7 @@ pub struct Object {
 }
 
 impl Object {
-    fn new(kind: &'static str, lake: &str, name: &str, definition: Option<String>) -> Object {
+    pub(crate) fn new(kind: &'static str, lake: &str, name: &str, definition: Option<String>) -> Object {
         let (schema, name) = match self::kind(kind).map(|k| k.family) {
             Some("relation" | "routine" | "task" | "type") => split(name),
             _ => ("", name),
@@ -106,24 +106,72 @@ impl Object {
     fn family(&self) -> &'static str { kind(self.kind).map_or("", |k| k.family) }
 }
 
-type Lister = for<'a> fn(&'a Lake, &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>>;
+/// What a listing is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Form {
+    /// Every lake's objects, as SHOW CREATE and pondra.objects show them (`list`).
+    Shown,
+    /// The same objects, with no relation's definition written: `tables()` when a query reads no object's row.
+    /// This replaces the `BARE` task-local, which goes.
+    Bare,
+    /// This lake's alone, each with the statement that makes it again in a project's files (`apply::current`, export).
+    Made,
+}
 
-/// Each family's objects, read from the catalog alone (no query run).
-static FAMILIES: &[(&str, Lister)] = &[("schema", schemas), ("relation", relations), ("relation", sequences), ("relation", indexes), ("type", types), ("routine", routines), ("task", tasks), ("secret", secrets), ("user", users), ("database", databases),
-    ("share", shares), ("recipient", recipients), ("identity provider", providers), ("extension", extensions)];
+/// A family's lister, registered by the extension whose kind it is (`Listers`).
+pub struct Lister {
+    pub family: &'static str,
+    pub list: for<'a> fn(&'a Lake, &'a Scope, Form) -> BoxFuture<'a, Result<Vec<Object>>>,
+}
+
+#[derive(Default)]
+pub struct Listers(pub Vec<&'static Lister>);
+impl Listers {
+    pub fn add(&mut self, l: &'static Lister) { self.0.push(l) }
+}
+impl crate::registry::Section for Listers {
+    const NAME: &'static str = "listers";
+    fn check(&self, r: &crate::registry::Registry) -> Result<(), String> {
+        let kinds = r.find::<crate::kinds::Kinds>();
+        match self.0.iter().find(|l| !kinds.is_some_and(|k| k.0.iter().any(|k| k.family == l.family))) {
+            Some(l) => Err(format!("a lister of family {} has no kind of that family", l.family)),
+            None => Ok(()),
+        }
+    }
+}
 
 /// Every object of this lake and the lakes attached to it, with its comment, as the caller may see
 /// them (a user limited by grants: the tables it may read, and no secrets, users or roles).
-pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
+pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> { listing(lake, scope, Form::Shown).await }
+
+/// This lake's objects, each with the statement that makes it again (`Form::Made`): what `apply::current` reads.
+pub(crate) async fn made(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> { listing(lake, scope, Form::Made).await }
+
+/// The listing of `form`: each registered lister, families in the order their kinds are (a family's first kind in
+/// `all_kinds`), a family's listers in registration order. That is the order the families were listed in.
+pub(crate) async fn listing(lake: &Lake, scope: &Scope, form: Form) -> Result<Vec<Object>> {
+    let mut listers: Vec<&'static Lister> = crate::registry::get().section::<Listers>().0.clone();
+    let mut families: Vec<&str> = vec![];
+    for k in all_kinds() {
+        if !families.contains(&k.family) {
+            families.push(k.family);
+        }
+    }
+    listers.sort_by_key(|l| families.iter().position(|f| *f == l.family).unwrap_or(usize::MAX));
+    // (`Made` reads only the families a project declares a kind of: no database's, share's or provider's record is read for it)
+    listers.retain(|l| form != Form::Made || declared(l.family));
     let mut all = vec![];
-    for (_, lister) in FAMILIES {
-        all.extend(lister(lake, scope).await?);
+    for l in listers {
+        all.extend((l.list)(lake, scope, form).await?);
     }
     // (a user limited by grants sees no secret, and none of an extension's objects until step 6's `may` says which)
     if scope.whole() {
-        all.extend(defined(lake, scope).await?);
+        all.extend(defined(lake, scope, form).await?);
     } else {
         all.retain(|o| o.kind != "secret");
+    }
+    if form == Form::Made {
+        return Ok(all);
     }
     // (nor what an agent's branch holds: a superuser reads it from here to review it, `users::across`, but it is the node's,
     // made again at the agent's next sign-in, as `databases` leaves the branch itself out. Its agent's own is listed to it,
@@ -136,7 +184,7 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     }
     all.retain(|o| !agents.contains(&o.lake));
     let mut notes = HashMap::new();
-    for (name, l) in lakes(lake, scope).await {
+    for (name, l) in lakes_for(lake, scope, form).await {
         let cm: BTreeMap<String, String> = l.cat.scan::<String>("cm/", "cm0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect();
         notes.insert(name, cm);
     }
@@ -145,13 +193,24 @@ pub async fn list(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     }
     // (what an object of another kind means, on its own record: `about::of_kind`)
     let mut meant: HashMap<String, BTreeMap<String, About>> = HashMap::new();
-    for (name, l) in lakes(lake, scope).await {
+    for (name, l) in lakes_for(lake, scope, form).await {
         meant.insert(name, l.cat.scan::<About>("ab/", "ab0").await?.into_iter().map(|(k, v)| (k[3..].to_string(), v)).collect());
     }
     for o in all.iter_mut().filter(|o| o.about.is_none()) {
         o.about = meant.get(&o.lake).and_then(|m| m.get(&format!("{}/{}", o.family(), o.local()))).cloned();
     }
     Ok(all)
+}
+
+/// Does a project declare a kind of `family` (`Kind::project`)?
+fn declared(family: &str) -> bool { all_kinds().any(|k| k.family == family && k.project.is_none()) }
+
+/// The lakes a listing reads: for `Form::Made` this lake alone, otherwise `lakes`.
+pub(crate) async fn lakes_for(lake: &Lake, scope: &Scope, form: Form) -> Vec<(String, Arc<Lake>)> {
+    match form {
+        Form::Made => vec![(crate::naming::lake_name(lake), lake.arc())],
+        _ => lakes(lake, scope).await,
+    }
 }
 
 /// This lake and the lakes attached to it that `scope` may use, by name: one that signs in on
@@ -169,12 +228,12 @@ pub(crate) async fn lakes(lake: &Lake, scope: &Scope) -> Vec<(String, Arc<Lake>)
 
 /// Schemas of this lake and those attached. (An attached lake's schemas, routines and tasks are made
 /// by a node of that lake: their statements are shown there.)
-fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn schemas<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         let prefix = kind("schema").map_or("ns/", |k| k.prefix);
-        for (name, l) in lakes(lake, scope).await {
+        for (name, l) in lakes_for(lake, scope, form).await {
             // (what each means, on its entry: `about.rs`)
             let mut meant: HashMap<String, About> = HashMap::new();
             for (k, e) in l.cat.scan::<Value>(prefix, &format!("{}0", prefix.trim_end_matches('/'))).await? {
@@ -191,29 +250,22 @@ fn schemas<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
     })
 }
 
-tokio::task_local! {
-    /// A listing made only for its objects' parts or tags (`tables`): no relation's definition is written, as none is read
-    /// (a table's `CREATE TABLE` text, for each of a lake's tables).
-    static BARE: bool;
-}
-
-fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn relations<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
-        let bare = BARE.try_with(|b| *b).unwrap_or(false);
         let mut views = HashMap::new();
         let mut kept = HashMap::new(); // (one kept by another record: a topic's feed)
-        let mut facts = HashMap::new(); // (a stored view's key facts, shown in its definition: ADR-065 §2, and its query as written)
-        for (name, l) in lakes(lake, scope).await {
+        let mut facts = HashMap::new(); // (a stored view's key facts, shown in its definition: ADR-065 §2, its query as written, and its stored SQL)
+        for (name, l) in lakes_for(lake, scope, form).await {
             for (k, v) in l.cat.scan::<crate::views::View>("v/", "v0").await? {
                 views.insert((name.clone(), k[2..].to_string()), v);
             }
             kept.extend(kept_views(&l).await?.into_iter().map(|(k, v)| ((name.clone(), k), v)));
             for (k, v) in l.cat.scan::<crate::ddl::StoredView>("q/", "q0").await? {
-                facts.insert((name.clone(), k[2..].to_string()), (v.facts, v.authored));
+                facts.insert((name.clone(), k[2..].to_string()), (v.facts, v.authored, v.sql));
             }
         }
         let here = crate::naming::lake_name(lake);
-        let all = listed_for(lake, scope).await?;
+        let all = crate::ddl::listed_in(lake, scope, form != Form::Made).await?; // (`Made`: this lake's alone)
         Ok(all.into_iter().map(|o| {
             let local = join(&o.schema, &o.name);
             let named = if o.lake == here { name_sql(&local) } else { format!("{}.{}.{}", ident(&o.lake), ident(&o.schema), ident(&o.name)) };
@@ -221,16 +273,22 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
             // user granted only some of them gets none)
             let catalog = if o.lake == here { local.clone() } else { format!("{}.{local}", o.lake) };
             let partial = (if o.lake == here { scope.columns(&catalog) } else { scope.columns_named(&catalog) }) != Some(None); // (another lake's: the grants naming it)
+            // (`Made` writes each again as a project's files do: a table from its entry, a view from its stored query, as
+            // export writes a view; a materialized view from its entry. Shown writes what SHOW CREATE shows)
+            let made = form == Form::Made;
+            let mv_meta = if made { o.entry.as_deref() } else { o.meta.as_ref() };
             let def = match o.kind {
-                _ if bare => None,
+                _ if form == Form::Bare => None,
+                "table" if made => o.entry.as_deref().map(|e| table_sql(&named, &e.logical())),
                 "table" => o.meta.as_ref().map(|m| table_sql(&named, m)),
+                "view" | "external table" if made => facts.get(&(o.lake.clone(), local.clone())).map(|(kept, _, sql)| format!("CREATE VIEW {named}{} AS\n{}", crate::facts::in_list(kept), crate::views::shown(sql.trim()))),
                 "view" => o.sql.as_ref().map(|s| {
-                    let (kept, authored) = facts.get(&(o.lake.clone(), local.clone())).map_or((&[][..], None), |(f, a)| (f.as_slice(), crate::authored::Authored::of(a, s)));
+                    let (kept, authored) = facts.get(&(o.lake.clone(), local.clone())).map_or((&[][..], None), |(f, a, _)| (f.as_slice(), crate::authored::Authored::of(a, s)));
                     format!("CREATE VIEW {named}{} AS\n{}", crate::facts::in_list(kept), authored.unwrap_or(s))
                 }),
-                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, o.meta.as_ref()))
+                "materialized view" => scope.shows_code().then(|| views.get(&(o.lake.clone(), local.clone())).or_else(|| views.get(&(o.lake.clone(), crate::once::open(&local)))).map(|v| materialized_sql(&named, v, mv_meta))
                     .or_else(|| kept.get(&(o.lake.clone(), local.clone())).and_then(|k| k.written(&named)).map(|(sql, _)| sql))).flatten(),
-                _ => None, // (an external table's statement isn't kept as written; a window view's `_final` table is made with it)
+                _ => None, // (an external table's statement isn't kept as written, as shown; a window view's `_final` table is made with it)
             };
             let def = def.filter(|_| !partial);
             let kind = all_kinds().find(|k| k.name == o.kind).map_or("table", |k| k.name);
@@ -240,11 +298,11 @@ fn relations<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
 }
 
 /// Sequences of this lake and those attached; an identity column's is its table's, not listed.
-fn sequences<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn sequences<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
-        for (name, l) in lakes(lake, scope).await {
+        for (name, l) in lakes_for(lake, scope, form).await {
             for (k, s) in l.cat.scan::<crate::seq::Sequence>("sq/", "sq0").await?.into_iter().filter(|(_, s)| s.owned.is_none()) {
                 let named = if name == here { name_sql(&k[3..]) } else { format!("{}.{}", ident(&name), name_sql(&k[3..])) };
                 all.push(Object::new("sequence", &name, &k[3..], Some(crate::seq::create_sql(&named, &s))));
@@ -255,11 +313,11 @@ fn sequences<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<O
 }
 
 /// Indexes of this lake and those attached, each in its table's schema.
-fn indexes<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn indexes<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
-        for (name, l) in lakes(lake, scope).await {
+        for (name, l) in lakes_for(lake, scope, form).await {
             for (k, i) in l.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
                 if !(if name == here { scope.sees(crate::rights::Object::Table(&i.table)) } else { scope.sees_named(&format!("{name}.{}", i.table)) }) {
                     continue;
@@ -275,11 +333,11 @@ fn indexes<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
 }
 
 /// Types of this lake and those attached (`types.rs`: enums), each in its schema.
-fn types<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn types<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
-        for (name, l) in lakes(lake, scope).await {
+        for (name, l) in lakes_for(lake, scope, form).await {
             for (k, t) in l.cat.scan::<crate::types::Type>("ty/", "ty0").await? {
                 let named = if name == here { name_sql(&k[3..]) } else { format!("{}.{}", ident(&name), name_sql(&k[3..])) };
                 all.push(Object::new("type", &name, &k[3..], Some(crate::types::create_sql(&named, &t))));
@@ -289,11 +347,11 @@ fn types<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Objec
     })
 }
 
-fn routines<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn routines<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut out = vec![];
-        for (name, l) in lakes(lake, scope).await {
+        for (name, l) in lakes_for(lake, scope, form).await {
             let all = crate::routines::listed(&l).await?;
             let mut names: Vec<&String> = all.keys().collect();
             names.sort();
@@ -306,11 +364,11 @@ fn routines<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Ob
     })
 }
 
-fn tasks<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn tasks<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut out = vec![];
-        for (name, l) in lakes(lake, scope).await {
+        for (name, l) in lakes_for(lake, scope, form).await {
             for (k, t) in l.cat.scan::<crate::runs::Task>("j/", "j0").await? {
                 out.push(Object::new("task", &name, &k[2..], (name == here && scope.shows_code()).then(|| task_sql(&name_sql(&k[2..]), &t))));
             }
@@ -319,10 +377,13 @@ fn tasks<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Objec
     })
 }
 
-fn secrets<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn secrets<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
+        if form == Form::Made {
+            return Ok(vec![]); // (a secret has no statement a project's files make, and its record is read only where secrets are listed)
+        }
         let mut out = vec![]; // (their names and scopes are an admin's to see: `list` keeps them from a limited user)
-        for (name, l) in lakes(lake, scope).await {
+        for (name, l) in lakes_for(lake, scope, form).await {
             out.extend(crate::ext::list(&l).await?.into_iter().map(|(n, _)| Object::new("secret", &name, &n, None))); // (values are never shown)
         }
         Ok(out)
@@ -331,10 +392,10 @@ fn secrets<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Obj
 
 /// The objects of every kind an extension adds (`Kind::shown`), from the definitions kept under its prefix: this lake's
 /// with the statement that makes each again, an attached lake's by name (a node of that lake shows its statements).
-async fn defined(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
-    let all = lakes(lake, scope).await; // (this lake first)
+async fn defined(lake: &Lake, scope: &Scope, form: Form) -> Result<Vec<Object>> {
+    let all = lakes_for(lake, scope, form).await; // (this lake first)
     let mut out = vec![];
-    for k in all_kinds().filter(|k| k.shown.is_some()) {
+    for k in all_kinds().filter(|k| k.shown.is_some() && (form != Form::Made || k.project.is_none())) {
         let end = format!("{}0", k.prefix.trim_end_matches('/')); // (`cn/` to `cn0`: every key under the prefix)
         for (i, (name, l)) in all.iter().enumerate() {
             let here = i == 0;
@@ -348,28 +409,18 @@ async fn defined(lake: &Lake, scope: &Scope) -> Result<Vec<Object>> {
     Ok(out)
 }
 
-/// Installed extensions of this lake and those attached (`extension.rs`): by name, their records are read with `SHOW EXTENSIONS`.
-fn extensions<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
-    Box::pin(async move {
-        let mut out = vec![];
-        for (name, l) in lakes(lake, scope).await {
-            out.extend(crate::extension::listed(&l).await?.into_iter().map(|(n, _)| Object::new("extension", &name, &n, None)));
-        }
-        Ok(out)
-    })
-}
-
-fn providers<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+/// The identity providers of this lake, each with the statement that makes it (their records are the users': `users::providers`).
+fn providers<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         if !scope.sees(crate::rights::Object::Lake) {
             return Ok(vec![]); // (an admin's to list, as users are)
         }
         let here = crate::naming::lake_name(lake);
-        Ok(crate::sso::all(lake).await?.iter().map(|(n, p)| Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
+        Ok(crate::users::providers(lake).await?.iter().map(|(n, p)| Object::new("identity provider", &here, n, Some(p.sql(n)))).collect())
     })
 }
 
-fn users<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn users<'a>(lake: &'a Lake, scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         if !scope.sees(crate::rights::Object::Lake) {
@@ -383,7 +434,7 @@ fn users<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Objec
     })
 }
 
-fn databases<'a>(lake: &'a Lake, _scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
+fn databases<'a>(lake: &'a Lake, _scope: &'a Scope, _form: Form) -> BoxFuture<'a, Result<Vec<Object>>> {
     Box::pin(async move {
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
@@ -452,35 +503,11 @@ fn branched(lake: &Lake, name: &str, dir: &str, branch: Bases) -> Option<String>
     Some(format!("CREATE DATABASE {}{location} CLONE {}{schemas}{data}", ident(name), ident(&base)))
 }
 
-fn shares<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
-    Box::pin(async move {
-        if !scope.sees(crate::rights::Object::Lake) {
-            return Ok(vec![]); // (an admin's, as pondra.shares is)
-        }
-        let here = crate::naming::lake_name(lake);
-        let mut all = vec![];
-        for (n, s) in crate::shares::shares(lake).await? {
-            all.push(Object::new("share", &here, &n, Some(share_sql(lake, &n, &s).await?)));
-        }
-        Ok(all)
-    })
-}
-
-fn recipients<'a>(lake: &'a Lake, scope: &'a Scope) -> BoxFuture<'a, Result<Vec<Object>>> {
-    Box::pin(async move {
-        if !scope.sees(crate::rights::Object::Lake) {
-            return Ok(vec![]);
-        }
-        let here = crate::naming::lake_name(lake);
-        Ok(crate::shares::recipients(lake).await?.into_iter().map(|(n, _)| Object::new("recipient", &here, &n, None)).collect()) // (its token was shown once)
-    })
-}
-
 // ---------------------------------------------------------------- definitions
 
 
 /// A string literal.
-fn literal(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+pub(crate) fn literal(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 
 /// A body between dollar quotes that it doesn't hold itself.
 fn dollar(body: &str) -> String {
@@ -525,6 +552,7 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     parts.extend(m.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e)))); // (EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)
     parts.extend(m.constraints.iter().map(|c| c.sql(&ident)));
     let mut s = format!("CREATE TABLE {name} (\n  {}\n)", parts.join(",\n  "));
+    if let Some(f) = m.kept_by() { s += &format!("\nUSING {f}"); } // (I9c: Pondra's own prints none, so goldens stay)
     if let Some(p) = &m.partition {
         match crate::partition::Spec::parse(p).is_ok_and(|s| s.fields.len() > 1) {
             true => s += &format!("\nPARTITION BY ({p})"),
@@ -676,30 +704,6 @@ pub(crate) fn routine_sql(name: &str, r: &crate::expander::Routine) -> String {
     }
 }
 
-/// `CREATE SHARE`, the tables it hands out (their partitions, the names they are shared as, their
-/// history) and the recipients it is granted to.
-async fn share_sql(lake: &Lake, name: &str, s: &crate::shares::Share) -> Result<String> {
-    let mut script = vec![format!("CREATE SHARE {}", ident(name))];
-    for t in &s.tables {
-        let mut add = format!("ALTER SHARE {} ADD TABLE {}", ident(name), name_sql(&t.table));
-        if !t.partitions.is_empty() {
-            let column = lake.cat.meta(&table_key(&t.table)).await?.and_then(|m| m.sql_partition()).unwrap_or_default();
-            add += &format!(" PARTITION {}", t.partitions.iter().map(|v| format!("({} = {})", ident(&column), literal(v))).collect::<Vec<_>>().join(", "));
-        }
-        if (t.schema.as_str(), t.name.as_str()) != split(&t.table) {
-            add += &format!(" AS {}.{}", ident(&t.schema), ident(&t.name));
-        }
-        if t.history {
-            add += " WITH HISTORY";
-        }
-        script.push(add);
-    }
-    if !s.recipients.is_empty() {
-        script.push(format!("GRANT SELECT ON SHARE {} TO RECIPIENT {}", ident(name), list_sql(&s.recipients)));
-    }
-    Ok(script.join(";\n"))
-}
-
 /// `CREATE TASK`: when, after what, on what condition and with what options it runs.
 pub(crate) fn task_sql(name: &str, t: &crate::runs::Task) -> String {
     let mut s = format!("CREATE TASK {name}");
@@ -821,11 +825,8 @@ async fn there(lake: &Lake, key: &str) -> Result<bool> {
         "user" => has(format!("u/{name}")).await?,
         // (this lake's own too: its COMMENT is what MCP's opening words end with, `own_comment`, A2)
         "database" => name == crate::naming::lake_name(lake) || has(crate::ddl::attachment_key(name)).await? || has(format!("o/{name}")).await?,
-        "share" => has(crate::shares::share_key(name)).await?,
-        "recipient" => has(crate::shares::recipient_key(name)).await?,
-        "identity provider" => has(crate::sso::key(name)).await?,
-        family => match all_kinds().find(|k| k.family == family && k.shown.is_some()) {
-            Some(k) => has(format!("{}{name}", k.prefix)).await?, // (an extension's kind: its definitions under its prefix)
+        family => match all_kinds().find(|k| k.family == family && (k.shown.is_some() || k.verbs.contains(&"COMMENT ON"))) {
+            Some(k) => has(format!("{}{name}", k.prefix)).await?, // (an extension's kind, or a kind with a COMMENT ON: its definitions under its prefix)
             None => false,
         },
     })
@@ -965,8 +966,8 @@ fn view_columns<'a>(lake: &'a Lake, view: &'a str, scope: &'a Scope) -> BoxFutur
 /// Does carrying out `d` drop or rename something a comment may be on?
 pub fn moves(d: &Ddl) -> bool {
     matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
-        | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_)
-        | Ddl::Shares(crate::shares::Change::DropShare { .. } | crate::shares::Change::DropRecipient { .. }) | Ddl::Entry { .. })
+        | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_) | Ddl::Entry { .. })
+        || matches!(d, Ddl::Shares(c) if c.drops())
 }
 
 /// The key a comment at `{prefix}{rest}` moves to when `family`'s `from` is renamed `to`: `{family}/{from}` as it is, and for a
@@ -1213,7 +1214,13 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
 
 /// The statements that make `o` again, its comments and what it means included, as `SHOW CREATE` gives them (`name`:
 /// as it was asked for, for what is said when they aren't shown).
-pub async fn script(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Result<String> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn script<'a>(lake: &'a Lake, o: &'a Object, name: &'a str, scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<String>> {
+    Box::pin(script_body(lake, o, name, scope))
+}
+
+/// `script`'s body, as its box polls it.
+async fn script_body(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Result<String> {
     let here = crate::naming::lake_name(lake);
     let def = o.definition.as_ref().with_context(|| format!("{} {name}: {}", o.kind, match o.kind {
         _ if o.lake != here && o.family() != "relation" => "it is made by a node of its own lake: SHOW CREATE it there",
@@ -1414,9 +1421,10 @@ pub async fn tables(lake: &Lake, text: &str, scope: &Scope) -> Result<Vec<(&'sta
     }
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
     // (each object's row, what it means beside it, `about.rs`; its parts' and the tags when a query names them. A query that
-    // reads no object's row (no `objects` in it or a view it reads) gets no definition written: `BARE`)
+    // reads no object's row (no `objects` in it or a view it reads) gets no definition written: `Form::Bare`)
     let s = text.to_lowercase();
-    let all = BARE.scope(!s.contains("objects"), list(lake, scope)).await?;
+    let form = if s.contains("objects") { Form::Shown } else { Form::Bare };
+    let all = listing(lake, scope, form).await?;
     crate::find::batches(lake, &all, (s.contains("pondra.parts"), s.contains("pondra.tags")), scope).await?.into_iter().map(|(name, b)| Ok((name, mem(b)?))).collect()
 }
 
@@ -1449,7 +1457,25 @@ pub fn kinds() -> Value { Value::Array(rows(crate::registry::get())) }
 /// (`Publishers`) are the engine's.
 pub(crate) fn register(r: &mut crate::registry::Registry) {
     r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "kinds", columns: COLUMNS, rows: crate::lists::Rows::Built(rows) });
+    // (the engine's floor, in the families' order: each lister of a kind an extension adds is its extension's to register)
+    let listers = r.section_mut::<Listers>();
+    for l in [&SCHEMAS, &RELATIONS, &SEQUENCES, &INDEXES, &TYPES, &ROUTINES, &TASKS, &SECRETS, &USERS, &DATABASES, &PROVIDERS] {
+        listers.add(l);
+    }
 }
+
+// (each family's lister: the engine's floor here, the rest in the extension that owns the kind)
+const SCHEMAS: Lister = Lister { family: "schema", list: schemas };
+const RELATIONS: Lister = Lister { family: "relation", list: relations };
+const SEQUENCES: Lister = Lister { family: "relation", list: sequences };
+const INDEXES: Lister = Lister { family: "relation", list: indexes };
+const TYPES: Lister = Lister { family: "type", list: types };
+const ROUTINES: Lister = Lister { family: "routine", list: routines };
+const TASKS: Lister = Lister { family: "task", list: tasks };
+const SECRETS: Lister = Lister { family: "secret", list: secrets };
+const USERS: Lister = Lister { family: "user", list: users };
+const DATABASES: Lister = Lister { family: "database", list: databases };
+const PROVIDERS: Lister = Lister { family: "identity provider", list: providers };
 
 /// `GET /objects`'s answer, at every door (the HTTP door, a page): what the console's catalog and its details panel show of
 /// each table and view of this lake and the lakes attached to it — its kind, key, layout, formats and size, and a view's

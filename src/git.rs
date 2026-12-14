@@ -375,7 +375,7 @@ fn batch(rows: &[[String; 4]]) -> Result<RecordBatch> {
 }
 
 /// `pondra.git_status('sales')` in a query: the folder's rows, put in its place where SQL comes in
-/// (as `vars::parameters_in` puts a file's parameters).
+/// (as `workspace::parameters_in` puts a file's parameters).
 pub async fn status_in(lake: &Lake, sql: &str) -> Result<String> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"git_status")) {
@@ -496,11 +496,13 @@ fn paths_of(v: &Value) -> Option<Vec<String>> {
 
 // ---------------------------------------------------------------- the procedures
 
-/// `CALL git_checkout('sales', …)` and the other four (with `pondra.` in front, any case).
-pub fn is_own(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(lower.strip_prefix("pondra.").unwrap_or(lower.as_str()), "git_checkout" | "git_status" | "git_commit" | "git_pull" | "git_pull_request")
-}
+/// `CALL git_checkout('sales', …)` and the other four: Pondra's own procedures (`routines::OwnProcedures`).
+pub const PROCEDURES: crate::routines::OwnProcedure = crate::routines::OwnProcedure {
+    names: crate::routines::GIT_NAMES,
+    reserved: "git_checkout, git_status, git_commit, git_pull and git_pull_request are Pondra's own procedures (CALL git_commit('sales', 'message'))",
+    call: |app, name, args, who, _, _| Box::pin(call(app, name, args, who)),
+    start: None,
+};
 
 /// The named arguments each procedure takes (`secret` is every one's).
 fn named_by(verb: &str) -> &'static [&'static str] {

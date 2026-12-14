@@ -1517,7 +1517,7 @@ mod tests {
         }
     }
 
-    /// DuckDB's `MAP(K, V)` as a cast's type (`column_types::sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.
+    /// DuckDB's `MAP(K, V)` as a cast's type (`column_sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.
     #[tokio::test]
     async fn a_map_type_is_the_type_a_map_literal_has() {
         use datafusion::arrow::array::Array as _;

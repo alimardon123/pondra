@@ -150,6 +150,11 @@ pub fn get() -> &'static Registry {
     REGISTRY.get_or_init(|| Registry::build(pondra_built_in().extensions))
 }
 
+/// The refusal of what needs a part this build leaves out, in its one form (his 12-09 rule: name the part, and the one fix):
+/// 0A000, as a feature this build lacks, ending as every lean refusal does (`codes::IN_THE_STANDARD_BUILD`). `needs` says what
+/// was asked and the part it needs (`ATTACH … needs Iceberg's catalogs`); every hook's miss that refuses calls this.
+pub fn left_out(needs: &str) -> anyhow::Error { crate::codes::coded("0A000", format!("{needs}, which this build leaves out: {}", crate::codes::IN_THE_STANDARD_BUILD)) }
+
 /// Is this program a floor's own unit tests (`Built::unit_tests`)? Only they take a test's fixed machine
 /// (`machine::process`); a program built with the `testing` feature for its integration tests runs as a host's would.
 #[cfg(any(test, feature = "testing"))]
@@ -158,8 +163,6 @@ pub fn unit_tests() -> bool { pondra_built_in().unit_tests }
 /// Base's own unit tests link no program: their extensions are base's own.
 #[cfg(test)]
 mod built_in {
-    use super::BuiltIn;
-
     #[unsafe(no_mangle)]
     fn pondra_built_in() -> &'static super::Built {
         // (a static: a reference to a static isn't promoted out of a function's body)
@@ -167,37 +170,38 @@ mod built_in {
             extensions: &[
                 &crate::settings::SETTINGS,
                 #[cfg(feature = "lake")]
-                &DIALS,
+                &super::NO_MEMBERS,
             ],
             unit_tests: true,
         };
         &BUILT
     }
-
-    /// Base's own tests run nodes that reach no other member: the hosts' dial (`dial.rs`) is a floor above.
-    #[cfg(feature = "lake")]
-    struct NoMembers;
-
-    #[cfg(feature = "lake")]
-    impl crate::calls::Dial for NoMembers {
-        fn url(&self, to: &str) -> String { to.to_string() }
-        fn call<'a>(&'a self, _node: &'a crate::node_state::NodeState, _to: &'a str, _call: crate::calls::Call) -> futures::future::BoxFuture<'a, anyhow::Result<crate::calls::Reply>> {
-            Box::pin(async { anyhow::bail!("base's own tests reach no other member") })
-        }
-        fn unreached(&self, _e: &anyhow::Error) -> bool { true }
-    }
-
-    #[cfg(feature = "lake")]
-    fn no_members() -> std::sync::Arc<dyn crate::calls::Dial> { std::sync::Arc::new(NoMembers) }
-
-    /// The node's dial section, as the hosts fill it, for base's tests: the members reach no other one (`no_members`).
-    #[cfg(feature = "lake")]
-    static DIALS: BuiltIn = BuiltIn {
-        name: "base_tests",
-        requires: &[],
-        register: |r| r.section_mut::<crate::calls::Dials>().native = Some(no_members),
-    };
 }
+
+/// Base's own tests run nodes that reach no other member: the hosts' dial (`dial.rs`) is a floor above.
+#[cfg(all(feature = "lake", any(test, feature = "testing")))]
+struct NoMembers;
+
+#[cfg(all(feature = "lake", any(test, feature = "testing")))]
+impl crate::calls::Dial for NoMembers {
+    fn url(&self, to: &str) -> String { to.to_string() }
+    fn call<'a>(&'a self, _node: &'a crate::node_state::NodeState, _to: &'a str, _call: crate::calls::Call) -> futures::future::BoxFuture<'a, anyhow::Result<crate::calls::Reply>> {
+        Box::pin(async { anyhow::bail!("base's own tests reach no other member") })
+    }
+    fn unreached(&self, _e: &anyhow::Error) -> bool { true }
+}
+
+#[cfg(all(feature = "lake", any(test, feature = "testing")))]
+fn no_members() -> std::sync::Arc<dyn crate::calls::Dial> { std::sync::Arc::new(NoMembers) }
+
+/// The node's dial section, as the hosts fill it, for a floor's own tests: the members reach no other one (`no_members`).
+/// Base's own tests and the crates that build on base (the catalog's) take it in their `Built`.
+#[cfg(all(feature = "lake", any(test, feature = "testing")))]
+pub static NO_MEMBERS: BuiltIn = BuiltIn {
+    name: "base_tests",
+    requires: &[],
+    register: |r| r.section_mut::<crate::calls::Dials>().native = Some(no_members),
+};
 
 #[cfg(test)]
 mod tests {

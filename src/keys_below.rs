@@ -503,6 +503,13 @@ fn under_partial(plan: &Arc<dyn ExecutionPlan>, input: &Arc<dyn ExecutionPlan>) 
 #[derive(Debug)]
 pub struct KeysUnused;
 
+/// It changes a `KeysExec` and nothing else.
+impl crate::optimize::PhysicalLooks for KeysUnused {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<KeysExec>().is_some())
+    }
+}
+
 impl PhysicalOptimizerRule for KeysUnused {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         // (the filters of the joins that build in parts, which are done once their builds are: a TopK's isn't; the module's doc)
@@ -544,6 +551,13 @@ impl PhysicalOptimizerRule for KeysUnused {
 /// Gives a hash join's bare-NULL keys a type where NULL matches NULL (the module's doc).
 #[derive(Debug)]
 pub struct TypedNulls;
+
+/// It changes a join whose NULLs meet and nothing else.
+impl crate::optimize::PhysicalLooks for TypedNulls {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<HashJoinExec>().is_some_and(|j| j.null_equality() == NullEquality::NullEqualsNull))
+    }
+}
 
 impl PhysicalOptimizerRule for TypedNulls {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {

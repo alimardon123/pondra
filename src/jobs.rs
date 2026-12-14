@@ -171,15 +171,19 @@ pub(crate) enum On {
     Writers,
     /// The leader, where the node tiers by itself (`Paces::round`).
     Rounds,
+    /// Every node, readers too (the telemetry push: each node sends its own metrics).
+    Every,
 }
 
 /// The node's paces for its kinds: `quiet` (how long a `Commits` kind waits for a commit at most: the node's `task_ms`),
 /// and `round` (a tiering round's period: the node's `tier_secs`; None when the node tiers only when asked: /tier,
-/// CHECKPOINT).
+/// CHECKPOINT), and `every` (a test's cap on every `Every` and `CommitsOr` kind's period: `PONDRA_TEST_EVERY_SECS`; None
+/// on a node).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Paces {
     pub(crate) quiet: Duration,
     pub(crate) round: Option<Duration>,
+    pub(crate) every: Option<Duration>,
 }
 
 /// A run of a kind of job: its own future, on a clone of the node's `App`.
@@ -277,7 +281,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
         }
     };
     let kinds: Vec<&'static Kind> = crate::registry::get().section::<Kinds>().all().iter().copied()
-        .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader, On::Rounds => leader && paces.round.is_some() }).collect();
+        .filter(|k| match k.on { On::Leader => leader, On::Writers => !reader, On::Rounds => leader && paces.round.is_some(), On::Every => true }).collect();
     if kinds.is_empty() {
         return;
     }
@@ -288,7 +292,10 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
         loop {
             let now = crate::clock::now();
             let held = gated(&app.lake); // (a backup runs only the kinds that `backups`: the others are looked at again after `quiet`)
-            for k in kinds.iter().copied().filter(|k| !held || k.backups) {
+            // (a node waiting to restart to follow a newer leader (`cluster::Cluster::before_following`) starts nothing it couldn't
+            // commit: its runs going on finish or fail)
+            let following = app.lake.node.drain.following();
+            for k in kinds.iter().copied().filter(|k| !following && (!held || k.backups)) {
                 // (its turn when it is due and its backoff is over; the start noted: no commit since, started now)
                 let ready = |x: &mut Runs<Due>| {
                     let go = due(k.wakes, &x.own, now, &paces) && x.own.after.is_none_or(|t| t <= now);
@@ -300,8 +307,15 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 let Some(mut turn) = r.turns.take(k.name, k.name, std::mem::take, ready) else { continue };
                 let (a, r) = (app.clone(), r.clone());
                 app.lake.node.tasks.aside(crate::spawns::Node, async move {
+                    // (its span: a run of its own, not the telemetry kind's, whose pushes would fill the queue it empties)
+                    let begun = (k.name != "telemetry").then(|| crate::telemetry::begin_root(&a.lake)).flatten();
+                    let t = crate::clock::Instant::now();
                     let out = run_of(k, a.clone()).await;
+                    a.lake.node.metrics.job_ran(k.counted, t.elapsed());
                     let failed = out.is_err();
+                    if let Some(begun) = begun {
+                        crate::telemetry::job_ended(&a.lake, begun, k.name, failed, t.elapsed());
+                    }
                     if failed {
                         a.lake.node.metrics.job_failed(k.counted);
                     }
@@ -319,7 +333,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 });
             }
             // (the next wake: a commit, a run's end, or the soonest time a kind not running is due by)
-            let next = kinds.iter().filter(|k| !held || k.backups).filter_map(|k| r.turns.with(k.name, |x| if x.running { None } else { next_due(k.wakes, &x.own, &paces) }).flatten()).min();
+            let next = kinds.iter().filter(|k| !following && (!held || k.backups)).filter_map(|k| r.turns.with(k.name, |x| if x.running { None } else { next_due(k.wakes, &x.own, &paces) }).flatten()).min();
             let at = next.unwrap_or(now + paces.quiet).max(now + Duration::from_millis(20));
             tokio::select! {
                 changed = commits.changed() => match changed {
@@ -355,7 +369,7 @@ pub(crate) struct Due {
 fn period(wakes: Wakes, paces: &Paces) -> Duration {
     match wakes {
         Wakes::Commits => paces.quiet,
-        Wakes::Every(p) | Wakes::CommitsOr(p) => p,
+        Wakes::Every(p) | Wakes::CommitsOr(p) => paces.every.map_or(p, |e| e.min(p)),
         Wakes::Round => unreachable!("a round's pace is due's"),
     }
 }
@@ -498,29 +512,36 @@ pub(crate) async fn change(lake: &crate::store::Lake, input: &Input) -> anyhow::
 /// segment is read to know). One round of fetches (`query::tail_segments` asks 32 at a time), and the rows held in
 /// memory at once. Past either, the table's own files are read by version (`scanned`), as a view's run always did: a
 /// long lag or a suspended view (2,000 one-row commits, tiered: from the commits 113-468 bucket reads and 124-130 ms a
-/// run, by version 2-3 and 37-40 ms; L1's check of 12-10), or a range too big to hold.
+/// run, by version 2-3 and 37-40 ms; L1's check of 12-10), or a range too big to hold. So is a range whose rows are
+/// mostly in the files its commits added (an INSERT … SELECT's): a commit's read takes each of its files whole, every
+/// column, where a read by version takes only the columns the run's plan reads (a view of two columns kept from the
+/// change of a 300,000-row INSERT read 4.11 MB from the commit, against 3.38 MB for its query run whole: 12-14).
 const SEGMENTS: usize = 32;
 const BYTES: u64 = 64 << 20;
 
-/// Is `input`'s range within `change`'s line (`SEGMENTS`, `BYTES`)?
+/// Is `input`'s range within `change`'s line (`SEGMENTS`, `BYTES`), with no more of its bytes in the files its commits
+/// added than in the log's rows?
 pub(crate) async fn few(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<bool> {
     let Input { table, after, upto, by: By::Commits } = input;
     let begins = lake.cat.meta(&crate::store::table_key(table)).await?.map_or(0, |m| m.begins()); // (the log before it was made is another table's)
     let deleted = crate::sys::deleted(table);
-    let (mut segments, mut bytes) = (0, 0);
+    let (mut segments, mut bytes, mut logged, mut filed) = (0, 0, 0, 0);
     for (_, seg) in lake.cat.segments(&crate::store::seg_key((*after).max(begins) + 1), &crate::store::seg_key(upto + 1)).await? {
-        let parts = [table, &deleted].into_iter().filter_map(|t| seg.parts.get(t.as_str())).flatten().map(|&(_, len, _)| len);
-        let files = seg.files.get(table.as_str()).into_iter().flat_map(|f| f.added.iter().chain(&f.removed).chain(f.deleted.iter().map(|(d, _)| d))).map(|d| d.bytes);
-        if !seg.parts.contains_key(table.as_str()) && !seg.parts.contains_key(&deleted) && !seg.files.contains_key(table.as_str()) {
+        let parts: u64 = [table, &deleted].into_iter().filter_map(|t| seg.parts.get(t.as_str())).flatten().map(|&(_, len, _)| len).sum();
+        let files = seg.files.get(table.as_str());
+        let added: u64 = files.into_iter().flat_map(|f| &f.added).map(|d| d.bytes).sum();
+        let out: u64 = files.into_iter().flat_map(|f| f.removed.iter().chain(f.deleted.iter().map(|(d, _)| d))).map(|d| d.bytes).sum();
+        if !seg.parts.contains_key(table.as_str()) && !seg.parts.contains_key(&deleted) && files.is_none() {
             continue;
         }
         segments += 1;
-        bytes += parts.chain(files).sum::<u64>();
+        bytes += parts + added + out;
+        (logged, filed) = (logged + parts, filed + added);
         if segments > SEGMENTS || bytes > BYTES {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(filed <= logged) // (mostly in files its commits added: by version, the plan's columns of them alone)
 }
 
 /// `change` read from the table's files by version, `_version` in (after, upto] (a commit's rows are those it wrote), with the
@@ -677,7 +698,7 @@ mod tests {
     fn a_kind_is_due_after_a_commit_or_its_time() {
         let now = crate::clock::now();
         let quiet = Duration::from_millis(1000);
-        let paces = Paces { quiet, round: None };
+        let paces = Paces { quiet, round: None, every: None };
         let mut d = Due::default();
         assert!(due(Wakes::Commits, &d, now, &paces), "never run: due");
         d.last = Some(now);
@@ -703,10 +724,22 @@ mod tests {
     }
 
     #[test]
+    fn a_test_pace_shortens_an_hourly_period() {
+        let now = crate::clock::now();
+        let hourly = Wakes::Every(Duration::from_secs(3600));
+        let paces = Paces { quiet: Duration::from_millis(50), round: None, every: Some(Duration::from_secs(1)) };
+        let d = Due { last: Some(now - Duration::from_millis(900)), ..Default::default() };
+        assert!(!due(hourly, &d, now, &paces), "900 ms of the 1 s test period: not due");
+        let d = Due { last: Some(now - Duration::from_secs(1)), ..Default::default() };
+        assert!(due(hourly, &d, now, &paces), "1 s after its last run: due, not an hour");
+        assert_eq!(next_due(hourly, &d, &paces), Some(now), "due at once: its test period is 1 s since the run");
+    }
+
+    #[test]
     fn a_round_waits_a_round_then_a_loud_commit_or_five() {
         let now = crate::clock::now();
         let round = Duration::from_millis(500);
-        let paces = Paces { quiet: Duration::from_millis(50), round: Some(round) };
+        let paces = Paces { quiet: Duration::from_millis(50), round: Some(round), every: None };
         let run = |began: u64, ended: u64, dirty: bool| Due {
             dirty,
             began: Some(now - Duration::from_millis(began)),
@@ -724,7 +757,7 @@ mod tests {
         let d = run(3000, 1000, false);
         assert!(!due(Wakes::Round, &d, now, &paces), "a long round rests four rounds after its end");
         assert_eq!(next_due(Wakes::Round, &d, &paces), Some(now + Duration::from_millis(1000)), "its end + 2 s");
-        let none = Paces { quiet: Duration::from_millis(50), round: None };
+        let none = Paces { quiet: Duration::from_millis(50), round: None, every: None };
         assert!(!due(Wakes::Round, &run(3000, 1000, true), now, &none), "no round: never due");
         assert_eq!(next_due(Wakes::Round, &run(3000, 1000, true), &none), None, "no round: no time of its own");
         let mut backed = run(400, 300, true);
@@ -735,7 +768,7 @@ mod tests {
     #[test]
     fn next_due_waits_out_the_backoff() {
         let now = crate::clock::now();
-        let paces = Paces { quiet: Duration::from_millis(50), round: None };
+        let paces = Paces { quiet: Duration::from_millis(50), round: None, every: None };
         let d = Due { dirty: false, last: Some(now), after: Some(now + Duration::from_secs(2)), ..Default::default() };
         assert_eq!(next_due(Wakes::Every(Duration::from_millis(500)), &d, &paces), Some(now + Duration::from_secs(2)));
         let d = Due { dirty: false, last: Some(now), after: None, ..Default::default() };

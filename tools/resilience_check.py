@@ -1321,10 +1321,12 @@ def cli(a):
             rows = lambda port: call(port, "POST", "/sql", b"SELECT count(*) AS n FROM t", timeout=60)[0]["n"]
 
             def killed():
+                """The INSERT killed halfway through: when."""
                 p = subprocess.Popen(big, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 time.sleep(whole / 2)
                 p.kill()
                 p.wait()
+                return time.time()
 
             killed()
             t0 = time.time()
@@ -1339,13 +1341,18 @@ def cli(a):
             load = Load([nd], writers=4, readers=2).start()
             time.sleep(1)
             t0 = time.time()
-            killed()
-            time.sleep(1)
+            k = killed()
+            time.sleep(4)
+            t1 = time.time()
             load.finish()
             after = rows(nd.port)
             info[f"{where}, a node taking writes: of the killed INSERT"] = {got: "nothing applied", got + n: "everything applied"}.get(after, after)
+            # (judged from the kill on: while the INSERT runs, its writes and the node's acks share one disk, and on a CI
+            # runner's an ack waited 3.5 s behind a 60M-row INSERT's (12-11, #1627), where a faster disk shows none)
+            waits = {"while the INSERT ran": load.stall(t0, k), "after its kill": load.stall(k, t1)}
+            info[f"{where}, a node taking writes: the longest wait for an ack (s)"] = waits
             check(f"{where}, a node taking writes: pondra sql killed mid-INSERT; none of it or all of it, the node's writers go on",
-                  after in (got, got + n) and load.since(t0) and load.stall(t0, time.time()) < 3 and nd.alive(), (after, load.stall(t0, time.time())))
+                  after in (got, got + n) and load.since(k) and waits["after its kill"] < 3 and nd.alive(), (after, waits))
             load.exactly_once(f"{where}, a node taking writes")
             if s3:  # (SlateDB tries again for as long as a bucket says no)
                 t0 = time.time()

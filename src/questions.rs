@@ -33,7 +33,7 @@ pub struct Question {
 pub struct Change {
     pub on: On,
     pub name: String,
-    pub op: Op,
+    pub change: Op,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -82,7 +82,7 @@ fn read_in(w: &mut Words) -> Result<Change> {
         let question = w.part()?;
         w.sym(';');
         w.done()?;
-        return Ok(Change { on, name, op: Op::Drop { name: question, if_exists } });
+        return Ok(Change { on, name, change: Op::Drop { name: question, if_exists } });
     }
     w.expect_all(&["add", "question"])?;
     let if_not_exists = w.begins(&["IF", "NOT", "EXISTS"]);
@@ -97,7 +97,7 @@ fn read_in(w: &mut Words) -> Result<Change> {
         return Err(crate::codes::coded("42601", format!("question {question}: AS and the query that answers it come next ({form}), {}", w.near())));
     }
     let sql = w.rest().trim().trim_end_matches(';').trim_end().to_string();
-    let c = Change { on, name, op: Op::Add { question: Question { name: question, text, sql }, if_not_exists } };
+    let c = Change { on, name, change: Op::Add { question: Question { name: question, text, sql }, if_not_exists } };
     answered(&c)?;
     Ok(c)
 }
@@ -105,7 +105,7 @@ fn read_in(w: &mut Words) -> Result<Change> {
 /// An added question's query is one query that names its numbers with `MEASURE(…)`, so the question never writes out what
 /// a number means itself (§5); the leader plans it too (`apply`).
 fn answered(c: &Change) -> Result<()> {
-    let Op::Add { question: q, .. } = &c.op else { return Ok(()) };
+    let Op::Add { question: q, .. } = &c.change else { return Ok(()) };
     let stmts = crate::dialect::parse(&q.sql).0.map_err(|e| crate::codes::coded("42601", format!("question {}: its query doesn't read: {e}", q.name)))?;
     let not = match stmts.as_slice() {
         [ast::Statement::Query(_)] => None,
@@ -130,7 +130,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     let (key, mut entry) = entry(lake, &c).await?;
     let mut questions: Vec<Question> = serde_json::from_value(entry["questions"].take()).unwrap_or_default();
     let named = c.named();
-    let done = match &c.op {
+    let done = match &c.change {
         Op::Add { question, if_not_exists } => {
             if questions.iter().any(|q| q.name == question.name) {
                 if *if_not_exists {
@@ -204,7 +204,7 @@ fn listed(questions: &[Question]) -> String {
 
 /// The answer: the schema or view, the question, and what became of it.
 fn answer(c: &Change, done: &str) -> Value {
-    let question = match &c.op {
+    let question = match &c.change {
         Op::Add { question, .. } => &question.name,
         Op::Drop { name, .. } => name,
     };
@@ -227,16 +227,29 @@ mod tests {
         (crate::codes::of(&e).to_string(), format!("{e:#}"))
     }
 
+    /// A follower forwards a question's change to the leader as a `Ddl`, whose wire tag is `op`: the change's own field must
+    /// not be `op` too (a duplicate field, refused by the leader), and the JSON must come back as it went.
+    #[test]
+    fn a_question_ddl_has_one_op_and_comes_back_equal() {
+        for sql in ["ALTER SCHEMA crm ADD QUESTION q 'Revenue?' AS SELECT MEASURE(revenue) FROM sales", "ALTER VIEW sales DROP QUESTION IF EXISTS q"] {
+            let d = crate::ddl::Ddl::Question(read(sql).unwrap());
+            let j = serde_json::to_string(&d).unwrap();
+            assert_eq!(j.matches("\"op\":").count(), 1, "{j}");
+            let back: crate::ddl::Ddl = serde_json::from_str(&j).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), j);
+        }
+    }
+
     /// ADD QUESTION and DROP QUESTION on a schema and a view, their IF forms, and what is refused by name.
     #[test]
     fn a_question_is_read_with_its_words_and_query() {
         let c = read("ALTER SCHEMA crm ADD QUESTION Top_Regions 'Which regions grew most?' AS SELECT region, MEASURE(revenue) FROM crm.sales GROUP BY region;").unwrap();
         assert_eq!((c.on, c.name.as_str()), (On::Schema, "crm"));
-        assert_eq!(c.op, Op::Add { question: Question { name: "top_regions".into(), text: "Which regions grew most?".into(), sql: "SELECT region, MEASURE(revenue) FROM crm.sales GROUP BY region".into() }, if_not_exists: false });
+        assert_eq!(c.change, Op::Add { question: Question { name: "top_regions".into(), text: "Which regions grew most?".into(), sql: "SELECT region, MEASURE(revenue) FROM crm.sales GROUP BY region".into() }, if_not_exists: false });
         let c = read("alter view sales add question if not exists \"Q1\" 'Revenue?' as select measure(revenue) from sales").unwrap();
-        assert!(matches!(&c.op, Op::Add { question, if_not_exists: true } if question.name == "Q1"));
-        assert_eq!(read("ALTER VIEW sales DROP QUESTION IF EXISTS q1").unwrap().op, Op::Drop { name: "q1".into(), if_exists: true });
-        assert_eq!(read("ALTER SCHEMA crm DROP QUESTION q1;").unwrap().op, Op::Drop { name: "q1".into(), if_exists: false });
+        assert!(matches!(&c.change, Op::Add { question, if_not_exists: true } if question.name == "Q1"));
+        assert_eq!(read("ALTER VIEW sales DROP QUESTION IF EXISTS q1").unwrap().change, Op::Drop { name: "q1".into(), if_exists: true });
+        assert_eq!(read("ALTER SCHEMA crm DROP QUESTION q1;").unwrap().change, Op::Drop { name: "q1".into(), if_exists: false });
         let refused = |sql: &str| said(sql).1;
         assert!(refused("ALTER VIEW sales ADD QUESTION q AS SELECT 1").starts_with("question q: the question in words comes next, quoted"));
         assert!(refused("ALTER VIEW sales ADD QUESTION q 'Revenue?' SELECT 1").starts_with("question q: AS and the query that answers it come next"));

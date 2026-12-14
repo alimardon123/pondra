@@ -227,8 +227,10 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 |---|---|---|
 | `pondra_ack_copies` | gauge | the copies of a write its acknowledgement waits for now, the leader's among them: 1 is the bucket's alone (`--ack durable`, or `auto` in a lake of fewer than 3 nodes), 2 or more that many nodes, the bucket a moment later (`replicated`); its label is the node's `--ack` |
 | `pondra_ai_requests_total` | counter | requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again |
-| `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints) that failed; a rising count is a stall to look at |
-| `pondra_background_seconds_total` | counter | time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE |
+| `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes) that failed; a rising count is a stall to look at |
+| `pondra_background_run_seconds_total` | counter | the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
+| `pondra_background_runs_total` | counter | background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
+| `pondra_background_seconds_total` | counter | time its merges, compactions and key counts ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later ones waited it out), by kind; see PONDRA_BACKGROUND_SHARE |
 | `pondra_bucket_turns` | gauge | requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter) |
 | `pondra_bucket_turns_most` | gauge | the most requests it had at once there so far |
 | `pondra_cache_bytes` | gauge | what each bounded cache holds now: objects' byte ranges, decoded log rows, tables' tails, row groups for lookups, the catalog's blocks, Parquet footers, files' statistics, remembered answers, planning facts' manifest lists, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys lookups index, a shuffle's buckets kept in memory for a step run again |
@@ -254,6 +256,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_readings_past_a_day_total` | counter | statements still reading a day after they began, whose files expiry no longer keeps: a session kept by mistake, or a query a day long |
 | `pondra_resident_bytes` | gauge | resident memory of the process |
 | `pondra_rows_in_total` | counter | rows taken into the log here |
+| `pondra_series_cut` | gauge | series an entry's samples had past its cap at its last read, by metric: an extension whose labels keep growing; each metric's cap is its entry's `most` |
 | `pondra_shuffle_disk_bytes` | gauge | shuffle buckets on this node's disk now |
 | `pondra_shuffle_join_filters_total` | counter | shuffled joins whose probe side's scans were given every member's build keys as one filter |
 | `pondra_shuffle_joins_broadcast_total` | counter | shuffled joins gone broadcast after all: one side came out small, so it went whole to every node and the other stayed where it was hashed |
@@ -266,12 +269,110 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_shuffle_wait_seconds_total` | counter | time this node's steps waited for other nodes' buckets |
 | `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
-| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead |
+| `pondra_spans_dropped_total` | counter | spans not sent: the queue was full (OTEL_BSP_MAX_QUEUE_SIZE), or the collector refused or could not be reached |
+| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `needs`, members lacking a fact the statement's functions need left out (a Python function, on a member without Python); `planned`, a shuffle whose members planned it apart, run here instead |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
 | `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
 | `pondra_visible_segment` | gauge | newest log segment readable here |
 | `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |
 {/* /metrics */}
+
+## OpenTelemetry
+
+A node can also push the same metrics to an OpenTelemetry collector, over OTLP with JSON. Nothing is sent
+unless an endpoint is set. The variables are OpenTelemetry's own, and the node reads them as the standard does:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | the collector's base URL. The node posts its metrics to `/v1/metrics` under it |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | none | the full URL the metrics are posted to, taken as it is. It wins over the base URL |
+| `OTEL_EXPORTER_OTLP_HEADERS` | none | headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d`. A push follows a redirect only on its endpoint's own scheme, host and port, so these headers never reach another host |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | how often a node pushes, in milliseconds |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | how long a push may take, in milliseconds |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/json` | the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each metrics push, or for the spans sends none, saying so once in the node's log; the message names the variable |
+| `OTEL_SDK_DISABLED` | `false` | `true` sends nothing, whatever else is set |
+| `OTEL_SERVICE_NAME` | `pondra` | the service's name in the resource |
+| `OTEL_RESOURCE_ATTRIBUTES` | none | more resource attributes, as `k=v,k2=v2` |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | none | the full URL the spans are posted to, taken as it is. It wins over the base URL, under which the spans go to `/v1/traces` |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | `2048` | how many finished spans may wait to be sent. One more is dropped and counted |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `512` | the most spans one POST carries; once this many wait, they are sent at once, not at the next 10-second look |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | which traces are kept: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` or `parentbased_traceidratio`. Any other name is the default |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | the share of traces the ratio samplers keep, from 0 to 1 |
+
+The metrics are the ones `GET /metrics` gives, with the same names (`pondra_` and the name): a counter is sent as a
+cumulative sum that starts at the node's start, and a gauge as a gauge, each with its labels. The resource carries
+`service.name`, `service.version`, `service.instance.id` (the node's id), `pondra.lake` (the lake's name) and the
+attributes of `OTEL_RESOURCE_ATTRIBUTES`, whose values are percent-decoded as the headers' are. The node's own keys win
+over that list's, except `service.name`: it is `OTEL_SERVICE_NAME` when that is set, else the list's, else `pondra`.
+The node looks at the clock every 10 seconds and pushes once the export interval has passed since its last push, so
+with the default a collector gets a push a minute. A node that serves several lakes pushes for each lake, told apart by
+`pondra.lake`, as `GET /metrics` answers for each: the node-wide entries come once in each lake's push. The push goes out with the
+system's certificates and proxy settings, and never with the node's tokens.
+
+A collector that refuses a push, or can't be reached, does not stop the node. The failure counts in
+`pondra_background_failures_total{job="telemetry"}`, and the push waits, 1 second and then twice as long each
+time, up to 30 seconds, before it tries again.
+
+```bash norun
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+export OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20abc123'
+export OTEL_METRIC_EXPORT_INTERVAL=30000
+pondra serve --dir s3://my-bucket/lake
+```
+
+A collector that takes OTLP over HTTP on port 4318 needs its receiver turned on:
+
+```yaml norun
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug: {}
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+### Traces
+
+A node also sends spans to the same collector, over OTLP with JSON: one for each statement a door was sent, and one for each
+background job's run that did work. Nothing is sent unless an endpoint is set. The spans go to the traces endpoint
+(`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, as it is), else to the base URL's `/v1/traces`, with the headers and the resource the
+metrics have.
+
+{/* spans */}
+| Span | Kind | Made for | Attributes |
+|---|---|---|---|
+| the letters its statement starts with, upper case (`SELECT`, `INSERT`; `STATEMENT` when it starts with none) | server | each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own | `db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE |
+| `pondra.job` followed by the job's kind | internal | each background job's run that failed or took 10 ms or more, but the telemetry push's own. A run that finds nothing to do takes far less, and an idle node makes about ten a second | `pondra.job` (the kind) |
+| `chat` or `embeddings`, then the model's name (`chat llama3.2`) | client | each request `ai_complete` and `ai_embed` make to the model's endpoint, in a statement whose span is kept: a child of the statement's span. Its tries again (after a 429, a 5xx or a lost connection) are in the same span. A query spread across nodes makes none: its steps run on the session's own options, not the statement's | `gen_ai.operation.name` (`chat` or `embeddings`), `gen_ai.request.model`, `gen_ai.response.model` when the endpoint names it, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` when it counts them, `server.address` and `server.port` (`PONDRA_AI_URL`'s), and on a failure `error.type` (the HTTP status, `unreached` when the request never reached the endpoint, else `_OTHER`) |
+{/* /spans */}
+
+A span whose statement failed has the status error. Neither the statement's text nor an error's message is sent: the text is
+opt-in in the database conventions, and an error can quote data.
+
+A model call's span has the status error when its call failed. Its prompt and the model's answer are never sent, as a
+statement's text is not.
+
+A request can name its trace. Its statement's span then belongs to the caller's trace and is a child of the caller's span.
+The caller sends a W3C `traceparent` in the `traceparent` header at HTTP, in `_meta.traceparent` of an MCP `tools/call`, and
+as the `traceparent` gRPC metadata of an Arrow Flight call. A statement without one starts its own trace, as does every
+statement of the Postgres port, which takes no `traceparent` yet.
+
+`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` decide which traces are kept. A parent-based sampler follows the caller's
+sampling flag where there is a caller. A trace that is not kept makes no span at all.
+
+The finished spans wait in a queue of `OTEL_BSP_MAX_QUEUE_SIZE` (2048 by default), and each push, every 10 seconds, sends
+what is queued, at most `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` spans (512) a POST. Once that many wait, the push runs at once, so a burst of statements
+is sent as it comes. A statement never waits for the queue. A span that finds the queue full is dropped, and so is a batch whose
+send failed; both are counted in `pondra_spans_dropped_total`.
 
 ## The state of a node: GET /stats
 

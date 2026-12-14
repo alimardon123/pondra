@@ -38,7 +38,28 @@
 # such as sqlparser's derived `eq`, `clone` and drop glue, is copied into each unit that uses it); 278,980,800 with base in
 # one unit (Cargo.toml's `profile.release.package.pondra-base`), +1.8 MB (0.65%). The dist profile has one unit already.
 # Raised on the owner's go-ahead (12-08). Again about 2% for growth.
-linux-x64 182200000 65800000
+# 12-12, #1638 (step 16's platform cut: the platform floor as its own crate, pondra-platform; a new workspace member
+# changes the lock file, so it is held to this line): its dist build (run 48934143649) is 183,628,608 bytes, its download
+# 66,358,543, 1.4 MB and 559 KB past the line. The cut's own, measured on release builds of this branch and main: the
+# program 381,450,344 against 381,577,216 (127 KB smaller), the download 112,020,341 against 111,948,756 (+71 KB). So the
+# bytes over are main's own growth since the line was set (12-08, #1465: 178,629,120 and 64,507,028), over the merges of
+# 12-08 to 12-12 (steps 5, 8, 11, 12, 13 and 14). Raised on the owner's go-ahead (12-12, on a card). Again about 2% for
+# growth.
+# 12-13, #1681 (step 16's catalog cut: the catalog floor as its own crate, pondra-catalog; a new workspace member
+# changes the lock file, so it is held to this line): its dist build (run 49075873843, at ed13b8210) is 187,526,640
+# bytes, its download 67,875,477, 227 KB and 175 KB past the line. Main was last measured on dist at a5a81b6f
+# (184,478,224 and 66,950,935), so the bytes over are main's growth since and the cut's: a second copy, in the catalog
+# crate, of each generic instance both crates use (the dist profile has one codegen unit per crate). Its release build
+# is 383,490,192 against main's 381,658,512 (+0.48%), after the catalog crate went to one codegen unit (Cargo.toml's
+# `profile.release.package.pondra-catalog`) and the column types' SQL reading moved back to the engine. Raised on the
+# owner's go-ahead (12-13, on a card) to 188,000,000 and 68,100,000.
+# 12-13, at a5ff9909 (main's own run 49168695676): the program 188,046,320 bytes, its download 68,404,251, 46 KB and
+# 304 KB past the line. Main has been red on it since b04b10e3 (14:33, run 49122192659: the download 68,241,734, 142 KB
+# over) and on both since b199b486 (run 49161345019), growing with each merge since the catalog cut (12-13: steps 5, 8
+# and 11, L1's own Iceberg tables): no one change is large, and no merge since changed the lock file, so the bytes are
+# our own code. The catalog cut's raise left 0.25% for growth, used up in four hours. Raised on the owner's go-ahead
+# (12-13, on a card). Again about 2% for growth.
+linux-x64 191800000 69700000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the

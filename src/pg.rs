@@ -39,10 +39,10 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Accept Postgres clients on `addr`.
-pub async fn serve(app: App, addr: String) -> anyhow::Result<()> {
+/// Accept Postgres clients on `addr`, with the TLS its host hands it (`Door::new`).
+pub async fn serve(app: App, addr: String, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    let door = Door::new(app);
+    let door = Door::new(app, tls, listening);
     loop {
         let (socket, _) = listener.accept().await?;
         door.take(socket);
@@ -54,16 +54,18 @@ pub async fn serve(app: App, addr: String) -> anyhow::Result<()> {
 /// one registry, where a cancel request finds its connection by its key.
 pub struct Door {
     app: App,
-    tls: Option<tokio_rustls::TlsAcceptor>, // (sslmode=require: `tls.rs`)
+    tls: Option<tokio_rustls::TlsAcceptor>, // (sslmode=require: its host's TLS, `tls::pg`)
+    listening: crate::net::Listening, // (what a plain connection may carry: `tls::listening`)
     parser: Arc<Parser>,
     cancels: Arc<ConnectionManager>,
     cancel: Arc<DefaultCancelHandler>,
 }
 
 impl Door {
-    pub fn new(app: App) -> Door {
+    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by.
+    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> Door {
         let cancels = Arc::new(ConnectionManager::new());
-        Door { app, tls: crate::tls::pg(), parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
+        Door { app, tls, listening, parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
     }
 
     /// A new connection's handlers, and its session: a connection is a session, whose temporary tables end with it
@@ -74,7 +76,7 @@ impl Door {
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
         let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default() });
-        let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer };
+        let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
 
@@ -202,6 +204,7 @@ struct Startup {
     oauth: tokio::sync::Mutex<Option<Bearer>>, // (a token asked for by OAUTHBEARER, psql 18's)
     cancels: Arc<ConnectionManager>, // (the server's connections, by the key a cancel request names)
     peer: Option<Peer>, // (a client its host passed on: `peer`)
+    listening: crate::net::Listening, // (its door's: `Door::new`)
 }
 
 /// A client's address, and whether it came over TLS.
@@ -327,7 +330,7 @@ impl Startup {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let Some((issuer, scope)) = crate::sso::oauth_for(&self.backend.app.lake, listed).await else { return Ok(false) };
+        let Some((issuer, scope)) = crate::users::oauth_for(&self.backend.app.lake, listed).await else { return Ok(false) };
         *self.oauth.lock().await = Some(Bearer { issuer, scope, told: None });
         let mechanisms = vec!["OAUTHBEARER".into(), "SCRAM-SHA-256".into()];
         client.send(PgWireBackendMessage::Authentication(pgwire::messages::startup::Authentication::SASL(mechanisms))).await?;
@@ -358,7 +361,7 @@ impl Startup {
             return Err(fatal(why));
         }
         let discovery = format!("{}/.well-known/openid-configuration", bearer.issuer);
-        let why = match crate::sso::bearer(first.data.as_deref().unwrap_or_default()).filter(|t| !t.is_empty()) {
+        let why = match crate::auth::bearer(first.data.as_deref().unwrap_or_default()).filter(|t| !t.is_empty()) {
             None => format!("{user} signs in with a token from the identity provider ({discovery})"),
             // (one sign-in at every door, `signin::Attempt::bearer`: whom the token signs in, the audit, 400 ms, never counted)
             Some(token) => match crate::signin::Attempt::at(app, "postgres", from).bearer(&user, &token).await {
@@ -392,8 +395,8 @@ impl StartupHandler for Startup {
         let attempt = crate::signin::Attempt::at(app, "postgres", from); // (counted by the client's address: `peer`)
         match message {
             PgWireFrontendMessage::Startup(ref startup) => {
-                if !crate::tls::pg_allowed(secure, at) {
-                    return Err(fatal(crate::tls::PLAIN.into()));
+                if !self.listening.allowed(secure, at.ip().is_loopback()) {
+                    return Err(fatal(crate::net::PLAIN.into()));
                 }
                 pgwire::api::auth::protocol_negotiation(client, startup).await?;
                 pgwire::api::auth::save_startup_parameters_to_metadata(client, startup);
@@ -417,7 +420,7 @@ impl StartupHandler for Startup {
                 if no_password && !tokens && self.ask_oauth(client, listed).await? {
                     return Ok(());
                 }
-                let tokens_only = listed || (no_password && crate::tls::may_send_password(secure, at) && crate::sso::anyone(&app.lake).await);
+                let tokens_only = listed || (no_password && self.listening.may_send_password(secure, at.ip().is_loopback()) && crate::users::anyone(&app.lake).await);
                 *self.plain.lock().await = tokens_only;
                 client.send(PgWireBackendMessage::Authentication(if tokens_only { Authentication::CleartextPassword } else { Authentication::SASL(vec!["SCRAM-SHA-256".into()]) })).await?;
             }
@@ -426,9 +429,9 @@ impl StartupHandler for Startup {
                 let user = client.metadata().get("user").cloned().unwrap_or_default();
                 let password = m.into_password()?.password;
                 let token = crate::users::is_token(&app.auth, &user, &password); // (a session's `ps_` too: 11-22 audit H1)
-                // (a user's password crosses only TLS from another machine; a token may, as `tls.rs` says)
-                if !token && !crate::tls::may_send_password(secure, at) {
-                    return Err(fatal(crate::tls::PASSWORD_PLAIN.into()));
+                // (a user's password crosses only TLS from another machine; a token may: `net::Listening`)
+                if !token && !self.listening.may_send_password(secure, at.ip().is_loopback()) {
+                    return Err(fatal(crate::net::PASSWORD_PLAIN.into()));
                 }
                 // (signed in as at every door, `signin::Attempt`: the lock, whom it signs in, the count, 400 ms, the audit)
                 let credential = crate::auth::Credential::Password { user: user.clone(), password: password.clone() };
@@ -697,7 +700,8 @@ impl Backend {
     }
 
     /// A statement's whole answer as the door sends it: rows typed as the client wrote the statement (`shape_of`), under its
-    /// kind's tag where it counts and isn't SELECT (`rows_tag`: pgwire adds the count); else what it did (`done`). An empty
+    /// kind's tag where it counts and isn't SELECT (`rows_tag`: pgwire adds the count, or the door's writer a write's own,
+    /// `counted`); else what it did (`done`). An empty
     /// answer with no columns (a plan that made no batch, a remembered empty answer) is planned for them (`planned_columns`).
     async fn response(&self, whole: crate::answer::Whole, sql: &str, user: &str, format: &Format) -> PgWireResult<Response> {
         if !whole.is_rows() {
@@ -713,6 +717,11 @@ impl Backend {
         let mut answer = rows(&schema, batches, format)?;
         if let Some(prefix) = rows_tag(status.kind.as_ref()) {
             answer.command_tag = prefix;
+            if status.rows.is_some() {
+                // (a count of its own, a RETURNING's rows written: kept as its End, so the door's writer (`rows_out`) tags it so)
+                let counts = crate::answer::Status { kind: status.kind, rows: status.rows, ..Default::default() };
+                *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(counts))));
+            }
         }
         Ok(Response::Query(answer))
     }
@@ -756,6 +765,7 @@ impl Backend {
     /// says after its first row goes with its End (`rows_out`).
     async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, format: &Format, streams: bool) -> PgWireResult<Response> {
         let t0 = crate::clock::Instant::now();
+        *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
         let who = self.signed().await?;
@@ -775,10 +785,7 @@ impl Backend {
             let _ = client.feed(notice(n)).await; // (a client gone: the answer fails too)
         }
         let out = match ended {
-            Ok(done) => {
-                *self.ended.lock().unwrap() = None;
-                done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m))))
-            }
+            Ok(done) => done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))),
             Err(answer) => {
                 // (its columns as the client wrote the statement, read in the statement's session and sign-in: `shape_of`)
                 let shape = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), self.shape_of(sql))).await;
@@ -1225,7 +1232,7 @@ fn done(status: &crate::answer::Status, sql: &str) -> Response {
         return Response::EmptyQuery; // (only comments: Postgres's EmptyQueryResponse, D6)
     }
     let kind = status.kind.clone().unwrap_or_else(|| Kind::new(crate::text::first_words(sql, 1).concat()));
-    let rows = status.rows.or_else(|| status.said.as_ref().and_then(|s| s["rows"].as_u64())).unwrap_or(0);
+    let rows = status.written().unwrap_or(0);
     let tag = tag(&kind, Some(rows));
     match status.txn {
         Some(crate::answer::Txn::Started) => Response::TransactionStart(tag),
@@ -1375,14 +1382,9 @@ fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
         Some(show) if *t == DataType::Utf8 => show(c),
-        _ => match typmod(f) {
-            // (a `varchar(n)` row a write kept before writes cut trailing spaces to `n`: cut so here, as its typmod says)
-            m if m >= 4 => {
-                let c = cast(c, t)?;
-                Ok(crate::rules::typed::cut_all(&c, (m - 4) as usize)?.unwrap_or(c))
-            }
-            _ => cast(c, t).map_err(anyhow::Error::from),
-        },
+        // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
+        // as written, not cut here alone. 12-11 audit L6)
+        _ => cast(c, t).map_err(anyhow::Error::from),
     };
     match b.columns().iter().zip(fields.iter().zip(types)).map(sent).collect::<anyhow::Result<Vec<_>>>() {
         Ok(cols) => (0..b.num_rows()).map(|i| row(&cols, i)).collect(),
@@ -1415,8 +1417,8 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
     }
 }
 
-/// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value of one is at
-/// most `n` characters: `rules::typed`, and `each_row` for a row kept before writes cut trailing spaces); -1 for the rest.
+/// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value written since
+/// writes cut trailing spaces is at most `n` characters: `rules::typed`); -1 for the rest.
 fn typmod(f: &datafusion::arrow::datatypes::Field) -> i32 {
     // (a varchar(n)'s mark is its held text, `varchar(n)`: read as it is, with no `Ty` made, since each batch asks)
     match f.metadata().get(crate::column_types::MARK).and_then(|m| crate::rules::typed::length(m)) {
@@ -2143,7 +2145,8 @@ impl SimpleQueryHandler for Backend {
             return Ok(vec![Response::EmptyQuery]); // (a query of nothing but comments or blanks: Postgres's EmptyQueryResponse)
         }
         // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
-        // makes it, written here; each of several is collected, as before answers streamed)
+        // makes it, written here, as one with a count of its own is (`counted`); each of several is collected, as before
+        // answers streamed, and its tag counts the rows sent)
         let streams = statements.len() == 1;
         for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
             let one = Box::pin(async {
@@ -2172,7 +2175,7 @@ impl SimpleQueryHandler for Backend {
 }
 
 /// Writes an answer's rows as its plan makes them, then what its statement said after them (`ended`: its End's
-/// `answer::Status::notices`, in order), and returns how many rows. For a lone simple query and an Execute with no row
+/// `answer::Status::notices`, in order), and returns the count its tag carries (`counted`). For a lone simple query and an Execute with no row
 /// limit; pgwire's portal would first collect every row (`Portal::fetch`, outside the query's memory) and, on an error
 /// after some, drop them all. Here the rows before an error reach the client, then the error, as in Postgres.
 async fn rows_out<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>) -> PgWireResult<usize>
@@ -2185,11 +2188,23 @@ where
         client.feed(PgWireBackendMessage::DataRow(row?)).await?;
         n += 1;
     }
-    let said = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).map(|s| s.notices).unwrap_or_default();
-    for n in said {
+    let status = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_default();
+    let count = counted(&status, n);
+    for n in status.notices {
         client.feed(notice(n)).await?;
     }
-    Ok(n)
+    Ok(count)
+}
+
+/// The count a rows answer's tag carries: the rows sent, but a write's own where its End has one (`Status::rows`), a
+/// RETURNING's rows written, of which `MAX_ROWS` may have sent fewer. psycopg's and JDBC's rowcount is the tag's, and it
+/// says what the write did, as in Postgres. (An answer pgwire writes itself, one of several statements in a simple query
+/// or a portal read a few rows an Execute, counts the rows sent.)
+fn counted(status: &crate::answer::Status, sent: usize) -> usize {
+    match (rows_tag(status.kind.as_ref()), status.rows) {
+        (Some(_), Some(n)) => n as usize,
+        _ => sent,
+    }
 }
 
 /// A notice as Postgres sends it, with its own severity and code.
@@ -2753,7 +2768,8 @@ mod tests {
 
     /// A `varchar(n)` column goes as character varying with its typmod `n + 4`, and a named enum's as its type's oid, as
     /// `pg_type` lists it, in a statement's Describe and in its run alike; a value kept longer only by trailing spaces (a
-    /// row written before writes cut them) is cut to `n` as it is sent, so the typmod holds. Any other column's typmod is -1.
+    /// row written before writes cut them) is sent as kept, as every other door sends it (12-11 audit L6). Any other
+    /// column's typmod is -1.
     #[test]
     fn a_varchar_and_an_enum_go_as_their_types() {
         let plain = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true), Field::new("m", DataType::Utf8, true), Field::new("t", DataType::Utf8, true)]));
@@ -2766,7 +2782,7 @@ mod tests {
         let b = RecordBatch::try_new(schema.clone(), ["ab     ", "ok", "ab     "].iter().map(|v| Arc::new(datafusion::arrow::array::StringArray::from(vec![Some(*v), None])) as ArrayRef).collect()).unwrap();
         let rows: Vec<Vec<Option<String>>> = each_row(&b, schema.fields(), &types, |cols, i| Ok(cols.iter().map(|c| c.is_valid(i).then(|| c.as_string::<i32>().value(i).to_string())).collect()))
             .into_iter().map(|r| r.unwrap()).collect();
-        assert_eq!(rows, [vec![Some("ab ".to_string()), Some("ok".to_string()), Some("ab     ".to_string())], vec![None, None, None]]);
+        assert_eq!(rows, [vec![Some("ab     ".to_string()), Some("ok".to_string()), Some("ab     ".to_string())], vec![None, None, None]]);
     }
 
     /// A COPY option's boolean in Postgres's other words (`FREEZE on`, pgbench -i's; `HEADER 1`, `HEADER off`) reads as TRUE and FALSE do.
@@ -2989,6 +3005,18 @@ mod tests {
         for k in [Some("SELECT"), Some("CALL"), Some("DO"), None] {
             assert_eq!(t(k), None, "{k:?}");
         }
+    }
+
+    /// The count is the rows sent, but a write's own where its End has one: a RETURNING `MAX_ROWS` cut to 3 rows of the 10 it
+    /// wrote is tagged `INSERT 0 10`, as psycopg's and JDBC's rowcount read it (`counted`).
+    #[test]
+    fn a_writes_tag_counts_the_rows_it_wrote() {
+        let at = |k: &'static str, rows| crate::answer::Status { kind: Some(Kind::new(k)), rows, ..Default::default() };
+        assert_eq!(counted(&at("INSERT", Some(10)), 3), 10);
+        assert_eq!(counted(&at("DELETE", Some(10)), 3), 10);
+        assert_eq!(counted(&at("INSERT", None), 3), 3);
+        assert_eq!(counted(&at("SELECT", Some(10)), 3), 3);
+        assert_eq!(counted(&Default::default(), 3), 3);
     }
 
     /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here (COMMIT PREPARED,

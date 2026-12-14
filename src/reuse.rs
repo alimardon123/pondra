@@ -61,6 +61,17 @@ const SHARE: usize = 8;
 #[derive(Debug)]
 pub struct Reuse;
 
+/// A copy is of a part that two scans read alike (`hold`): a plan with fewer than two scans has none.
+impl crate::optimize::PhysicalLooks for Reuse {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        let mut scans = 0;
+        crate::optimize::any_exec(plan, &mut |p| {
+            scans += usize::from(p.children().is_empty());
+            scans > 1
+        })
+    }
+}
+
 impl PhysicalOptimizerRule for Reuse {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         if plan.exists(|p| Ok(p.is::<ReuseExec>()))? {

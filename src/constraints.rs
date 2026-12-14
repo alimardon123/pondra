@@ -139,62 +139,49 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
 
 /// Is one of these keys (`keys`: the key columns in the table's key order, named as SQL names them, one
 /// row per key) held by a live row of `table`, as this node has it now? A deleted key is free. A table
-/// without `order` and up to 1,000 keys of types the point lookup reads (integers, text) are looked up one
-/// by one (`serve::lookup_versioned`, on the stored `meta`: the log tail, then the files by their key
+/// without `order` and up to `POINT_KEYS` keys of types the point lookup reads (integers, text) are one
+/// batched lookup (`serve::held_many`, on the stored `meta`: the log tail, then the files by their key
 /// ranges); more keys, or an `order` table (its lookups go through SQL: invariant 79), are one query, the
 /// keys as a table of their own, so the files' key ranges prune. Returns the first key held, as Postgres's
 /// DETAIL writes it.
 pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch) -> Result<Option<String>> {
     if pointable(meta, keys.num_rows()) {
-        // (the lookups LOOKUPS at a time, in order: the first held is named, as one after another named it; 12-08 audit L6)
-        use futures::{StreamExt, TryStreamExt};
-        let mut each = futures::stream::iter(0..keys.num_rows()).map(|i| async move { Ok::<_, anyhow::Error>(point_held(lake, table, meta, keys, i).await?.then_some(i)) }).buffered(LOOKUPS);
-        while let Some(held) = each.try_next().await? {
-            if let Some(i) = held {
-                return Ok(Some(shown(keys.columns(), i)));
-            }
-        }
-        return Ok(None);
+        // (the first key held, in order, is the one named, as the keys' one-by-one lookups named it; 12-08 audit L6)
+        let stored = crate::txn::stored_as(lake, table);
+        let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
+        return Ok(held.iter().position(|h| *h).map(|i| shown(keys.columns(), i)));
     }
     let found = holders(lake, table, keys, lake.visible(), " LIMIT 1").await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
 }
 
-/// Point lookups a key or link check runs at once (`held`, `held_now`), each a read of the log tail and of the files whose
-/// ranges hold its key: a write's keys, up to 1,000, no longer wait one after another (12-08 audit L6).
-pub(crate) const LOOKUPS: usize = 16;
+/// The most keys one batched lookup takes (`serve::found_many`, `held_many`): more are one query, where the keys as a table of
+/// their own let the files' key ranges prune.
+const POINT_KEYS: usize = 1_000;
 
-/// Can `rows` keys of `meta`'s table be looked up one by one (`serve::lookup_versioned`), each a point read of the log tail
+/// Can `rows` keys of `meta`'s table be looked up at once (`serve::found_many`, `held_many`), each a point read of the log tail
 /// and the files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text, and at
-/// most 1,000 keys (more are one query).
+/// most `POINT_KEYS` keys (more are one query).
 pub(crate) fn pointable(meta: &TableMeta, rows: usize) -> bool {
-    meta.ids && meta.order.is_none() && rows <= 1000 && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)))
-}
-
-/// Does a live row of `table` hold row `i` of `keys` (its key's columns, in the key's order), looked up as `pointable` says.
-/// A table a transaction's CREATE TABLE made under a hidden name is read there: its rows in the log are (step 10, T9).
-async fn point_held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, i: usize) -> Result<bool> {
-    let stored = crate::txn::stored_as(lake, table);
-    let values = keys.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i)).collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(crate::serve::lookup_versioned(lake, stored.as_deref().unwrap_or(table), meta, &values).await?.is_some())
+    meta.ids && meta.order.is_none() && rows <= POINT_KEYS && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)))
 }
 
 /// Which rows of `values` (a FOREIGN KEY's, one per key, its columns named as `on`, the parent's SQL names, none NULL) a live
-/// row of `table` (its entry `meta`) holds now. Where `on` is the table's PRIMARY KEY in its order and `pointable`, each is
-/// a point lookup, as a key's check is (`held`): a one-row write asks no query. Else one query (`held_of`).
+/// row of `table` (its entry `meta`) holds now. Where `on` is the table's PRIMARY KEY in its order, `pointable`, and each column
+/// an integer or text (a FOREIGN KEY may join a DOUBLE or a DECIMAL child column to an integer parent key: a cast would truncate
+/// 5.7 to 5 and call it held, where `=` refuses it; those take `held_of`), one batched lookup, as a key's check is (`held`): a
+/// one-row write asks no query. Else one query (`held_of`).
 pub async fn held_now(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch, on: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
-    if !(pointable(meta, values.num_rows()) && sql_key(meta) == on) {
+    use datafusion::arrow::datatypes::DataType::{Int16, Int32, Int64, Int8, LargeUtf8, UInt16, UInt32, UInt64, UInt8, Utf8, Utf8View};
+    let plain = |c: &str| values.column_by_name(c).is_some_and(|a| matches!(a.data_type(), Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Utf8 | LargeUtf8 | Utf8View));
+    if !(pointable(meta, values.num_rows()) && sql_key(meta) == on && on.iter().all(|c| plain(c.as_str()))) {
         return held_of(lake, table, values, on, lake.visible()).await;
     }
     let keys = RecordBatch::try_from_iter(on.iter().map(|c| Ok((c.as_str(), values.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?)?;
-    use futures::{StreamExt, TryStreamExt};
-    let keys = &keys;
-    let out: Vec<bool> = futures::stream::iter(0..keys.num_rows())
-        .map(|i| async move { Ok::<_, anyhow::Error>(keys.columns().iter().all(|c| c.is_valid(i)) && point_held(lake, table, meta, keys, i).await?) })
-        .buffered(LOOKUPS)
-        .try_collect()
-        .await?;
-    Ok(datafusion::arrow::array::BooleanArray::from(out))
+    let stored = crate::txn::stored_as(lake, table);
+    // (a key with a NULL in it is held by none: `held_many` finds no such key)
+    let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
+    Ok(datafusion::arrow::array::BooleanArray::from(held))
 }
 
 /// Which rows of `rows` a live row of `table` holds the `on` columns of (as SQL names them), as of `upto`: an upsert's whose
@@ -428,7 +415,8 @@ pub(crate) async fn may_reference(lake: &Lake, table: &str, c: &Constraint, scop
 
 /// Each FOREIGN KEY a statement adds, CREATE TABLE's and ALTER TABLE … ADD CONSTRAINT's, asked of its maker (`may_reference`);
 /// CREATE OR ALTER TABLE's, every link it names, kept or new; CREATE TABLE … CLONE's, every link its source has (the clone
-/// takes them whole: 12-09 audit M10). A CREATE whose constraints don't read is left to its own refusal, later.
+/// takes them whole: 12-09 audit M10), with IF NOT EXISTS too. A CREATE whose constraints don't read is left to its own
+/// refusal, later.
 pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
     match stmt {
         crate::write::Stmt::Create(c) => {
@@ -440,7 +428,11 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
             }
         }
         crate::write::Stmt::Ddl(ds) => {
-            for d in ds {
+            for mut d in ds {
+                // (what IF NOT EXISTS and OR REPLACE wrap is asked as it is: `CREATE TABLE IF NOT EXISTS c CLONE t`, 12-10 audit M3)
+                while let crate::ddl::Ddl::Unless { then, .. } | crate::ddl::Ddl::Replacing { then, .. } = d {
+                    d = &**then;
+                }
                 match d {
                     crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => may_reference(lake, table, k, scope).await?,
                     // (CREATE TABLE … CLONE: the source's constraints come with the copy, so each link it has is asked of the clone)
@@ -484,6 +476,9 @@ async fn kept_then_settled(lake: &Lake, puts: Vec<(String, Vec<u8>)>) -> Result<
 pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_json::Value> {
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.ok_or_else(|| anyhow::anyhow!("relation \"{table}\" does not exist"))?;
+    if let Some(f) = m.kept_by() {
+        return Err(TableMeta::kept_elsewhere(table, f, "its constraints are Iceberg's: a constraint would change only Pondra's record"));
+    }
     ensure!(!crate::sys::hidden(table) && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_none(), "{table} is a view's: a constraint is on a table");
     let change = match change {
         Change::AddRule(mut e) => {
@@ -671,10 +666,9 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
 /// `DROP INDEX name` of a unique index made as a constraint: the table in `schema` holding a UNIQUE of
 /// that name, if one does.
 pub async fn index_of(lake: &Lake, schema: &str, name: &str) -> Result<Option<String>> {
-    for (key, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let table = &key[2..];
-        if crate::text::split(table).0 == schema && m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique) {
-            return Ok(Some(table.to_string()));
+    for (table, m) in crate::store::TABLES.all(&lake.cat).await? {
+        if crate::text::split(&table).0 == schema && m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique) {
+            return Ok(Some(table));
         }
     }
     Ok(None)
@@ -1134,10 +1128,17 @@ mod tests {
         let mut orders = TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
         orders.constraints = vec![link("customers", keep)];
         lake.cat.commit(vec![put("customers", customers), put("orders", orders)], &[]).await?;
-        let clone = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Clone { name: "orders2".into(), from: "orders".into() }]);
-        let err = may_reference_in(&lake, &clone, &none).await.expect_err("a clone's maker that doesn't read the parent");
-        assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
-        may_reference_in(&lake, &clone, &crate::rights::Scope::everything()).await?;
+        // (and wrapped: IF NOT EXISTS as it parses, 12-10 audit M3, and any wrapper, OR REPLACE's included, however deep)
+        let bare = crate::ddl::Ddl::Clone { name: "orders2".into(), from: "orders".into() };
+        let quiet = crate::write::parse("CREATE TABLE IF NOT EXISTS orders2 CLONE orders").expect("a statement");
+        assert!(matches!(&quiet, crate::write::Stmt::Ddl(ds) if matches!(ds.as_slice(), [crate::ddl::Ddl::Unless { .. }])), "IF NOT EXISTS wraps it");
+        let replacing = crate::ddl::Ddl::Replacing { name: "orders2".into(), then: Box::new(bare.clone()) };
+        let nested = crate::ddl::Ddl::Unless { name: "orders2".into(), kind: "relation".into(), then: Box::new(replacing.clone()) };
+        for clone in [crate::write::Stmt::Ddl(vec![bare]), quiet, crate::write::Stmt::Ddl(vec![replacing]), crate::write::Stmt::Ddl(vec![nested])] {
+            let err = may_reference_in(&lake, &clone, &none).await.expect_err("a clone's maker that doesn't read the parent");
+            assert_eq!(crate::codes::of(&err), "42501", "{}", crate::codes::words(&err));
+            may_reference_in(&lake, &clone, &crate::rights::Scope::everything()).await?;
+        }
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

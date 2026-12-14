@@ -78,14 +78,55 @@ struct State {
 
 struct Col {
     arrays: Arc<Vec<ArrayRef>>,
-    ranges: Option<Ranges>,
+    ranges: Option<crate::scan::Bounds>,
     bytes: usize,
+    sizes: Arc<Sizes>,
     read: Instant,
 }
 
-/// A column's least and greatest value in each batch of a file (null: none known), and each
-/// batch's nulls and rows, as Parquet's statistics give them for a row group.
-type Ranges = Arc<[ArrayRef; 4]>;
+/// A held column's memory by batch, worked out once as it is held, so a statement's statistics (`statistics_of`) count
+/// it without building each array's data again: its buffers, each once (`whole` keeps the one its batches share once: the
+/// page of their strings), which of them each batch holds, and each batch's nulls.
+struct Sizes {
+    bytes: Vec<usize>,    // each buffer's, by where its allocation starts
+    holds: Vec<Vec<u32>>, // each batch's buffers, as indexes into `bytes`
+    nulls: Vec<usize>,    // each batch's nulls
+}
+
+impl Sizes {
+    fn of(arrays: &[ArrayRef]) -> Sizes {
+        let (mut at, mut bytes) = (HashMap::new(), vec![]);
+        let holds = arrays
+            .iter()
+            .map(|a| {
+                let mut holds = vec![];
+                buffers(&a.to_data(), &mut |b| {
+                    let i = *at.entry(b.data_ptr().as_ptr() as usize).or_insert_with(|| {
+                        bytes.push(b.capacity());
+                        bytes.len() as u32 - 1
+                    });
+                    holds.push(i);
+                });
+                holds.sort_unstable();
+                holds.dedup();
+                holds
+            })
+            .collect();
+        let nulls = arrays.iter().map(|a| a.logical_nulls().map_or(0, |n| n.null_count())).collect();
+        Sizes { bytes, holds, nulls }
+    }
+
+    fn total(&self) -> usize { self.bytes.iter().sum() }
+}
+
+/// Each of `d`'s buffers, its children's too.
+fn buffers(d: &ArrayData, f: &mut dyn FnMut(&datafusion::arrow::buffer::Buffer)) {
+    d.buffers().iter().for_each(&mut *f);
+    if let Some(n) = d.nulls() {
+        f(n.buffer());
+    }
+    d.child_data().iter().for_each(|c| buffers(c, f));
+}
 
 /// A file's hot columns as one scan takes them: each column's arrays (a batch each), each batch's rows, and the
 /// ranges of the columns that have them. A batch is put together only when the scan reads it (`HotSource::open`),
@@ -93,8 +134,9 @@ type Ranges = Arc<[ArrayRef; 4]>;
 #[derive(Clone)]
 struct Held {
     columns: Vec<Arc<Vec<ArrayRef>>>,
+    sizes: Vec<Arc<Sizes>>, // (each column's)
     rows: Arc<Vec<usize>>,
-    ranges: Arc<HashMap<String, Ranges>>,
+    ranges: Arc<HashMap<String, crate::scan::Bounds>>,
 }
 
 impl Held {
@@ -103,7 +145,7 @@ impl Held {
     fn rows_only(rows: u64) -> Held {
         let rows = rows as usize;
         let batches: Vec<usize> = (0..rows).step_by(BATCH).map(|at| BATCH.min(rows - at)).collect();
-        Held { columns: vec![], rows: Arc::new(batches), ranges: Default::default() }
+        Held { columns: vec![], sizes: vec![], rows: Arc::new(batches), ranges: Default::default() }
     }
 
     /// The i-th batch of the columns `projection` names (indexes into `columns`), under `projected`, the source's
@@ -240,7 +282,7 @@ impl Hot {
         let mut s = self.state.lock().unwrap();
         let rows = s.rows.get(file)?.clone();
         let now = Instant::now();
-        let (mut columns, mut ranges) = (vec![], HashMap::new());
+        let (mut columns, mut sizes, mut ranges) = (vec![], vec![], HashMap::new());
         for f in schema.fields() {
             let c = s.cols.get_mut(&(file.to_string(), f.name().clone()))?;
             if c.arrays.iter().any(|a| a.data_type() != f.data_type() || (!f.is_nullable() && a.null_count() > 0)) {
@@ -248,11 +290,12 @@ impl Hot {
             }
             c.read = now;
             columns.push(c.arrays.clone());
+            sizes.push(c.sizes.clone());
             if let Some(r) = &c.ranges {
                 ranges.insert(f.name().clone(), r.clone());
             }
         }
-        Some(Held { columns, rows, ranges: Arc::new(ranges) })
+        Some(Held { columns, sizes, rows, ranges: Arc::new(ranges) })
     }
 
     /// Decode `file`'s columns among `fields` that aren't here yet, in the background, if they
@@ -317,17 +360,18 @@ impl Hot {
             if s.rows.get(&key).is_some_and(|r| **r != rows) {
                 return; // (batches cut differently: can't be combined)
             }
-            let sizes: Vec<usize> = arrays.iter().map(|a| size(a)).collect();
-            let bytes: usize = sizes.iter().sum();
+            let sizes: Vec<Sizes> = arrays.iter().map(|a| Sizes::of(a)).collect();
+            let bytes: usize = sizes.iter().map(Sizes::total).sum();
             if !s.room(bytes, room) {
                 s.needs(key.clone(), bytes); // (the next scan waits for this much room before it decodes the file again)
                 return;
             }
             s.need.remove(&key);
             s.rows.insert(key.clone(), Arc::new(rows));
-            for (((f, arrays), ranges), bytes) in fields.iter().zip(arrays).zip(ranges).zip(sizes) {
+            for (((f, arrays), ranges), sizes) in fields.iter().zip(arrays).zip(ranges).zip(sizes) {
+                let bytes = sizes.total();
                 s.used += bytes;
-                s.cols.insert((key.clone(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, read: Instant::now() });
+                s.cols.insert((key.clone(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, sizes: Arc::new(sizes), read: Instant::now() });
             }
             drop(s);
             if let Some(line) = &line {
@@ -403,24 +447,25 @@ impl Hot {
         if cut.iter().any(|c| lens(c) != rows) {
             return;
         }
-        let held: Vec<(Vec<ArrayRef>, Option<Ranges>, usize)> = cut
+        let held: Vec<(Vec<ArrayRef>, Option<crate::scan::Bounds>, Sizes)> = cut
             .into_iter()
             .map(|c| {
-                let ranges = ranges(&c);
+                let ranges = crate::scan::bounds(&c);
                 let arrays = whole(c);
-                let bytes = size(&arrays);
-                (arrays, ranges, bytes)
+                let sizes = Sizes::of(&arrays);
+                (arrays, ranges, sizes)
             })
             .collect();
-        let total: usize = held.iter().map(|h| h.2).sum();
+        let total: usize = held.iter().map(|h| h.2.total()).sum();
         let mut s = self.state.lock().unwrap();
         if s.rows.contains_key(path) || !s.room(total, room) {
             return;
         }
         s.rows.insert(path.to_string(), Arc::new(rows));
-        for (f, (arrays, ranges, bytes)) in fields.iter().zip(held) {
+        for (f, (arrays, ranges, sizes)) in fields.iter().zip(held) {
+            let bytes = sizes.total();
             s.used += bytes;
-            s.cols.insert((path.to_string(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, read: Instant::now() });
+            s.cols.insert((path.to_string(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, sizes: Arc::new(sizes), read: Instant::now() });
         }
         drop(s);
         crate::oom::wake(); // (the columns are in: the watch may need to give some back)
@@ -501,16 +546,7 @@ impl State {
 fn held_elsewhere(arrays: &Arc<Vec<ArrayRef>>) -> bool { Arc::strong_count(arrays) > 1 || arrays.iter().any(|a| Arc::strong_count(a) > 1) }
 
 /// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
-fn size(arrays: &[ArrayRef]) -> usize {
-    let mut seen = HashSet::new();
-    arrays.iter().map(|a| unseen_bytes(&a.to_data(), &mut seen)).sum()
-}
-
-/// The bytes of `d`'s buffers that `seen` hasn't counted yet (by where each allocation starts), counted now.
-fn unseen_bytes(d: &ArrayData, seen: &mut HashSet<usize>) -> usize {
-    let own: usize = d.buffers().iter().chain(d.nulls().map(|n| n.buffer())).filter(|b| seen.insert(b.data_ptr().as_ptr() as usize)).map(|b| b.capacity()).sum();
-    own + d.child_data().iter().map(|c| unseen_bytes(c, seen)).sum::<usize>()
-}
+fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays).total() }
 
 /// A file's name here: its path, and for a file read without its deleted rows, which deletes it
 /// has (more rows deleted since: another entry, decoded again).
@@ -606,7 +642,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
         if rows.get_or_insert_with(|| n.clone()) != &n {
             anyhow::bail!("{}: its columns read in batches of other sizes", f.name());
         }
-        ranged[i] = ranges(&a);
+        ranged[i] = crate::scan::bounds(&a);
         out[i] = whole(a);
     }
     // The batches' rows (a file none of whose fields are read: from a read of no column), and the fields made, not read.
@@ -617,7 +653,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
     for (i, f) in fields.iter().enumerate().filter(|(i, _)| roots[*i].is_none()) {
         let mut batches = rows.iter().map(|&n| Ok(RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?));
         let a = arrays(f, &mut batches, &mut vec![])?;
-        ranged[i] = ranges(&a);
+        ranged[i] = crate::scan::bounds(&a);
         out[i] = whole(a);
     }
     let mut at = 0u64;
@@ -633,7 +669,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
 }
 
 /// What `decode` gives: each batch's rows, each column's arrays (a batch each), and each column's ranges.
-type Decoded = (Vec<usize>, Vec<Vec<ArrayRef>>, Vec<Option<Ranges>>);
+type Decoded = (Vec<usize>, Vec<Vec<ArrayRef>>, Vec<Option<crate::scan::Bounds>>);
 
 /// A file's batches of one column copied into one allocation of their own (invariant 212), each buffer a piece of
 /// it that says its own size. Kept in the decoder's buffers, the columns sat among its short-lived
@@ -651,13 +687,6 @@ fn whole(arrays: Vec<ArrayRef>) -> Vec<ArrayRef> {
     use datafusion::arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer};
     const ALIGN: usize = 64;
     let datas: Vec<ArrayData> = arrays.iter().map(|a| a.to_data()).collect();
-    fn each(d: &ArrayData, f: &mut dyn FnMut(&Buffer)) {
-        d.buffers().iter().for_each(&mut *f);
-        if let Some(n) = d.nulls() {
-            f(n.buffer());
-        }
-        d.child_data().iter().for_each(|c| each(c, f));
-    }
     let key = |b: &Buffer| (b.as_ptr() as usize, b.len());
     // A buffer that repeats one 16-byte piece is fixed by its length and that piece, so two such buffers
     // with the same ones hold the same bytes (Arrow buffers are immutable), and one copy serves both.
@@ -668,7 +697,7 @@ fn whole(arrays: Vec<ArrayRef>) -> Vec<ArrayRef> {
     let (mut at, mut distinct, mut total) = (HashMap::new(), vec![], 0);
     let mut repeated: HashMap<(usize, [u8; 16]), usize> = HashMap::new();
     datas.iter().for_each(|d| {
-        each(d, &mut |b| {
+        buffers(d, &mut |b| {
             at.entry(key(b)).or_insert_with(|| {
                 let piece = repeats(b.as_slice());
                 if let Some(&offset) = piece.and_then(|p| repeated.get(&(b.len(), p))) {
@@ -737,47 +766,6 @@ fn numbers(a: &ArrayRef) -> Option<datafusion::arrow::array::Float64Array> {
         _ => a.clone(),
     };
     Some(cast(&wide, &DataType::Float64).ok()?.as_primitive::<datafusion::arrow::datatypes::Float64Type>().clone())
-}
-
-/// Each batch's least and greatest value, for a column whose order can rule a batch out: not
-/// floats (a NaN sorts apart, invariant 65) or strings (rarely in order, and costly to keep).
-fn ranges(arrays: &[ArrayRef]) -> Option<Ranges> {
-    use datafusion::arrow::array::AsArray;
-    use datafusion::arrow::compute::{max, min};
-    use datafusion::arrow::datatypes::*;
-    use datafusion::common::ScalarValue;
-    fn ends<T: ArrowPrimitiveType>(a: &ArrayRef) -> Option<(ScalarValue, ScalarValue)>
-    where
-        T::Native: datafusion::arrow::datatypes::ArrowNativeTypeOp,
-    {
-        let p = a.as_primitive::<T>();
-        Some((ScalarValue::new_primitive::<T>(min(p), a.data_type()).ok()?, ScalarValue::new_primitive::<T>(max(p), a.data_type()).ok()?))
-    }
-    let one = |a: &ArrayRef| match a.data_type() {
-        DataType::Int8 => ends::<Int8Type>(a),
-        DataType::Int16 => ends::<Int16Type>(a),
-        DataType::Int32 => ends::<Int32Type>(a),
-        DataType::Int64 => ends::<Int64Type>(a),
-        DataType::UInt8 => ends::<UInt8Type>(a),
-        DataType::UInt16 => ends::<UInt16Type>(a),
-        DataType::UInt32 => ends::<UInt32Type>(a),
-        DataType::UInt64 => ends::<UInt64Type>(a),
-        DataType::Date32 => ends::<Date32Type>(a),
-        DataType::Date64 => ends::<Date64Type>(a),
-        DataType::Timestamp(TimeUnit::Second, _) => ends::<TimestampSecondType>(a),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => ends::<TimestampMillisecondType>(a),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => ends::<TimestampMicrosecondType>(a),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => ends::<TimestampNanosecondType>(a),
-        DataType::Time32(TimeUnit::Second) => ends::<Time32SecondType>(a),
-        DataType::Time32(TimeUnit::Millisecond) => ends::<Time32MillisecondType>(a),
-        DataType::Time64(TimeUnit::Microsecond) => ends::<Time64MicrosecondType>(a),
-        DataType::Time64(TimeUnit::Nanosecond) => ends::<Time64NanosecondType>(a),
-        DataType::Decimal128(..) => ends::<Decimal128Type>(a),
-        _ => None,
-    };
-    let (lo, hi): (Vec<_>, Vec<_>) = arrays.iter().map(one).collect::<Option<Vec<_>>>()?.into_iter().unzip();
-    let count = |n: fn(&ArrayRef) -> usize| Arc::new(datafusion::arrow::array::UInt64Array::from_iter_values(arrays.iter().map(|a| n(a) as u64))) as ArrayRef;
-    Some(Arc::new([ScalarValue::iter_to_array(lo).ok()?, ScalarValue::iter_to_array(hi).ok()?, count(|a| a.null_count()), count(|a| a.len())]))
 }
 
 /// A field of `batch`, whose first row is the file's `at`-th: a system column from the file's
@@ -1070,6 +1058,9 @@ struct HotSource {
     shown: Arc<Vec<Arc<dyn PhysicalExpr>>>,
     /// Whether the batches hold a column in about its order (`in_order`), by name, once worked out: the copies share it.
     ordered: Arc<Mutex<HashMap<String, bool>>>,
+    /// The rows each partition gave as it ran, past the batches it skipped (`output_rows`, as a file's scan counts them):
+    /// EXPLAIN ANALYZE shows them, and a view's run adds them up under PONDRA_TRACE_RERUN (`rerun::scans_read`).
+    ran: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
 }
 
 impl HotSource {
@@ -1091,6 +1082,7 @@ impl HotSource {
             metrics,
             shown: Default::default(),
             ordered: Default::default(),
+            ran: Default::default(),
         }
     }
 
@@ -1154,19 +1146,29 @@ impl std::fmt::Debug for HotSource {
 /// The statistics slots of a source: one per partition, and one for all of them.
 fn stats_for(partitions: usize) -> Arc<[std::sync::OnceLock<Arc<Statistics>>]> { (0..=partitions).map(|_| std::sync::OnceLock::new()).collect() }
 
-/// The rows, bytes and each projected column's nulls of the batches `list` names, worked out from the held arrays (no
-/// batch is built). The bytes are what the arrays hold, each buffer once (`whole`): the batches of a file share their
-/// strings' page, which each batch counted as its own made the page count once for each batch (and a table of 100,000
-/// short strings not light, `query::light`).
+/// The rows, bytes and each projected column's nulls of the batches `list` names, worked out from what each column
+/// counted as it was held (`Sizes`: no batch or array data is built). The bytes are what the arrays hold, each buffer
+/// once (`whole`): the batches of a file share their strings' page, which each batch counted as its own made the page
+/// count once for each batch (and a table of 100,000 short strings not light, `query::light`).
 fn statistics_of(files: &[Held], list: impl Iterator<Item = (u32, u32)>, projection: &[usize]) -> Statistics {
-    let (mut rows, mut bytes, mut nulls, mut seen) = (0, 0, vec![0; projection.len()], HashSet::new());
+    let (mut rows, mut bytes, mut nulls) = (0, 0, vec![0; projection.len()]);
+    let mut listed: Vec<Vec<usize>> = vec![vec![]; files.len()]; // (each file's batches in the list)
     for (file, batch) in list {
-        let (held, batch) = (&files[file as usize], batch as usize);
-        rows += held.rows[batch];
+        rows += files[file as usize].rows[batch as usize];
+        listed[file as usize].push(batch as usize);
+    }
+    for (held, batches) in files.iter().zip(&listed).filter(|(_, b)| !b.is_empty()) {
         for (n, &c) in nulls.iter_mut().zip(projection) {
-            let array = &held.columns[c][batch];
-            bytes += unseen_bytes(&array.to_data(), &mut seen);
-            *n += array.logical_nulls().map_or(0, |nulls| nulls.null_count());
+            let sizes = &held.sizes[c];
+            let mut counted = vec![false; sizes.bytes.len()];
+            for &b in batches {
+                *n += sizes.nulls[b];
+                for &i in &sizes.holds[b] {
+                    if !std::mem::replace(&mut counted[i as usize], true) {
+                        bytes += sizes.bytes[i as usize];
+                    }
+                }
+            }
         }
     }
     Statistics {
@@ -1208,6 +1210,7 @@ impl DataSource for HotSource {
             _ => None,
         };
         let (mut left, mut at) = (self.fetch, 0); // (the rows a fetch has left, and the next batch of the list)
+        let output = datafusion::physical_plan::metrics::MetricBuilder::new(&self.ran).output_rows(partition);
         let batches = std::iter::from_fn(move || loop {
             if left == Some(0) {
                 return None;
@@ -1228,6 +1231,7 @@ impl DataSource for HotSource {
                 _ => batch,
             };
             left = left.map(|n| n.saturating_sub(rows));
+            output.add(batch.num_rows());
             return Some(Ok(batch));
         });
         let stream = datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.projected_schema.clone(), futures::stream::iter(batches));
@@ -1286,6 +1290,7 @@ impl DataSource for HotSource {
         }
         Ok(slot.get_or_init(|| Arc::new(s)).clone())
     }
+    fn metrics(&self) -> datafusion::physical_plan::metrics::ExecutionPlanMetricsSet { self.ran.clone() }
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn DataSource>> { Some(Arc::new(HotSource { fetch: limit, ..self.clone() })) }
     fn fetch(&self) -> Option<usize> { self.fetch }
     fn try_swapping_with_projection(&self, projection: &datafusion::physical_expr::projection::ProjectionExprs) -> datafusion::error::Result<Option<Arc<dyn DataSource>>> {
@@ -1324,7 +1329,7 @@ impl DataSource for HotSource {
     fn try_pushdown_filters(&self, filters: Vec<Arc<dyn PhysicalExpr>>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<FilterPushdownPropagation<Arc<dyn DataSource>>> {
         let below = vec![PushedDown::No; filters.len()];
         let schema = self.schema.clone();
-        let skips = |f: &Arc<dyn PhysicalExpr>| DynamicFilterTracking::classify(f).contains_dynamic_filter() || datafusion::physical_expr::utils::collect_columns(f).iter().any(|c| schema.field_with_name(c.name()).is_ok_and(|f| ranges(&[new_null_array(f.data_type(), 0)]).is_some()));
+        let skips = |f: &Arc<dyn PhysicalExpr>| DynamicFilterTracking::classify(f).contains_dynamic_filter() || datafusion::physical_expr::utils::collect_columns(f).iter().any(|c| schema.field_with_name(c.name()).is_ok_and(|f| crate::scan::has_bounds(f.data_type())));
         let useful: Vec<_> = filters.into_iter().filter(skips).collect();
         if useful.is_empty() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(below));
@@ -1428,7 +1433,7 @@ struct Skip {
     keep: Option<Vec<bool>>,
     next: usize, // (the batch from which a moved filter is looked at again)
     gap: usize,
-    stats: Mutex<HashMap<String, Option<Ranges>>>, // (the partition's ranges of a column, made when first asked)
+    stats: Mutex<HashMap<String, Option<crate::scan::Bounds>>>, // (the partition's ranges of a column, made when first asked)
     metrics: Arc<crate::metrics::Metrics>, // (its node's: the batches skipped are counted there)
 }
 
@@ -1460,13 +1465,13 @@ impl Skip {
     }
 
     /// The partition's batches' ranges of `column` (one per batch), if it has them.
-    fn ranges(&self, column: &str) -> Option<Ranges> {
+    fn ranges(&self, column: &str) -> Option<crate::scan::Bounds> {
         let mut stats = self.stats.lock().unwrap();
         stats
             .entry(column.to_string())
             .or_insert_with(|| {
                 // (a run of one file's batches in order is one slice: a partition holds hundreds)
-                let mut runs: Vec<(&Ranges, usize, usize)> = Vec::new();
+                let mut runs: Vec<(&crate::scan::Bounds, usize, usize)> = Vec::new();
                 for &(file, batch) in &self.list {
                     let r = self.files[file as usize].ranges.get(column)?;
                     let batch = batch as usize;
@@ -1883,13 +1888,47 @@ mod tests {
         assert!(out.iter().all(|a| a.len() == 8192 && a.as_string_view().iter().all(|s| s == Some(""))));
     }
 
+    /// What a statement's statistics count from the sizes a column kept as it was held is what walking the listed
+    /// batches' buffers counts, each once: for every partition and for all, nulls too.
+    #[test]
+    fn statistics_count_from_the_held_sizes_what_the_listed_batches_hold() {
+        let strings: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..3000).map(|i| format!("a string of row {i:04}"))));
+        let ints: ArrayRef = Arc::new(Int64Array::from_iter((0..3000).map(|i| (i % 7 != 0).then_some(i))));
+        let file = |from: usize, n: usize| {
+            let cut = |a: &ArrayRef| whole((0..n).map(|b| a.slice(from + b * 500, 500)).collect());
+            let columns = vec![cut(&ints), cut(&strings)];
+            Held { sizes: columns.iter().map(|c| Arc::new(Sizes::of(c))).collect(), columns: columns.into_iter().map(Arc::new).collect(), rows: Arc::new(vec![500; n]), ranges: Default::default() }
+        };
+        let files = vec![file(0, 3), file(1500, 3)];
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8View, false)]));
+        let source = HotSource::new(schema, files.clone(), 4, Default::default(), Default::default());
+        let all: Vec<(u32, u32)> = source.parts.iter().flatten().copied().collect();
+        for (partition, list) in source.parts.iter().enumerate().map(|(i, l)| (Some(i), l.clone())).chain([(None, all)]) {
+            let (mut seen, mut bytes, mut nulls) = (HashSet::new(), 0, 0);
+            for &(f, b) in &list {
+                for c in &files[f as usize].columns {
+                    buffers(&c[b as usize].to_data(), &mut |buffer| {
+                        if seen.insert(buffer.data_ptr().as_ptr() as usize) {
+                            bytes += buffer.capacity();
+                        }
+                    });
+                }
+                nulls += files[f as usize].columns[0][b as usize].null_count();
+            }
+            let s = source.partition_statistics(partition).unwrap();
+            assert_eq!(s.total_byte_size, Precision::Exact(bytes), "{partition:?}");
+            assert_eq!(s.column_statistics[0].null_count, Precision::Exact(nulls), "{partition:?}");
+            assert_eq!(s.num_rows, Precision::Exact(list.len() * 500), "{partition:?}");
+        }
+    }
+
     #[test]
     fn a_sources_bytes_count_the_strings_its_batches_share_once() {
         // Four batches of 1,000 strings of 20 bytes, their views pointing into the same pages (as the Parquet reader's do).
         let all: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..4000).map(|i| format!("a string of row {i:04}"))));
         let arrays = whole((0..4).map(|b| all.slice(b * 1000, 1000)).collect());
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, false)]));
-        let held = Held { columns: vec![Arc::new(arrays.clone())], rows: Arc::new(vec![1000; 4]), ranges: Default::default() };
+        let held = Held { columns: vec![Arc::new(arrays.clone())], sizes: vec![Arc::new(Sizes::of(&arrays))], rows: Arc::new(vec![1000; 4]), ranges: Default::default() };
         let source = HotSource::new(schema, vec![held], 2, Default::default(), Default::default());
         // Each batch's views and the pages once: what the arrays hold, not the pages once for each batch.
         assert_eq!(source.partition_statistics(None).unwrap().total_byte_size, Precision::Exact(size(&arrays)));
@@ -1925,7 +1964,7 @@ mod tests {
                     array
                 })
                 .collect();
-            Held { columns: vec![Arc::new(arrays)], rows: Arc::new(sizes.to_vec()), ranges: Default::default() }
+            Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(sizes.to_vec()), ranges: Default::default() }
         };
         let files = vec![file(0, &[4, 4, 2]), file(10, &[3, 5])];
         // Batch i goes to partition i % 2 in turn: file 0's batches 0 and 2 and file 1's batch 1, then file 0's 1 and file 1's 0.
@@ -1956,8 +1995,8 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)]));
         let file = |from: i64| {
             let arrays: Vec<ArrayRef> = (0..2i64).map(|b| Arc::new(Int64Array::from_iter_values(from + 4 * b..from + 4 * b + 4)) as ArrayRef).collect();
-            let ranges_of = HashMap::from([("i".to_string(), ranges(&arrays).expect("a range for i"))]);
-            Held { columns: vec![Arc::new(arrays)], rows: Arc::new(vec![4, 4]), ranges: Arc::new(ranges_of) }
+            let ranges_of = HashMap::from([("i".to_string(), crate::scan::bounds(&arrays).expect("a range for i"))]);
+            Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![4, 4]), ranges: Arc::new(ranges_of) }
         };
         let files = vec![file(0), file(8)];
         // Batches 0 and 2 go to partition 0 (0..4 and 8..12), batches 1 and 3 to partition 1 (4..8 and 12..16).
@@ -1981,6 +2020,8 @@ mod tests {
         assert_eq!(rows(filtered, 1), [12, 13, 14, 15]); // (4..8 is skipped; 12..16 is kept whole, as no filter above it runs here)
         assert!(matches!(filtered.pruning.get(), Some(Some(_)))); // (built by the first partition read, and the second shares it)
         assert_eq!(metrics.hot_skipped.load(std::sync::atomic::Ordering::Relaxed), 3, "the three batches skipped, counted on the source's node");
+        let given = filtered.metrics().clone_inner().output_rows();
+        assert_eq!(given, Some(4), "the rows its partitions gave, past the skipped batches (`output_rows`, as EXPLAIN ANALYZE shows it)");
     }
 
     /// A join's keys skip the batches of a hot column held in their order, as Parquet's row groups do: the source shows
@@ -2007,8 +2048,8 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let held = |key: &dyn Fn(i64) -> i64| {
             let arrays: Vec<ArrayRef> = (0..64i64).map(|b| Arc::new(Int64Array::from_iter_values((b * 1000..b * 1000 + 1000).map(key))) as ArrayRef).collect();
-            let ranges_of = HashMap::from([("k".to_string(), ranges(&arrays).expect("a range for k"))]);
-            vec![Held { columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
+            let ranges_of = HashMap::from([("k".to_string(), crate::scan::bounds(&arrays).expect("a range for k"))]);
+            vec![Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
         };
         let small = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(5000..5010))])?;
         for (name, files, skipped) in [("in order", held(&|k| k), true), ("spread", held(&|k| k * 7919 % 64_000), false)] {

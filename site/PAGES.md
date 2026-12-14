@@ -74,6 +74,7 @@ Pages marked *(planned)* aren't written yet.
 | `other-engines.mdx` | publishing Delta and Iceberg, other engines reading them, the Iceberg REST catalog, other engines writing through it | `docs/lake-format.md`, ADR-028, ADR-029 |
 | `ai-and-files.mdx` | vectors and search, model calls in SQL, files in the lake (`files()`, `file_read`), JSON functions | ADR-013, ADR-051 |
 | `agents.mdx` | AI agents through MCP: connecting Claude, Cursor and others, their token, procedures as tools | `src/mcp.rs` |
+| `agent-traces.mdx` | keeping AI agents' spans: the table named after OpenTelemetry's span fields and AI conventions, questions over it, spans that arrive in parts | `tools/bench/agent_traces.py` (the same workload, measured) |
 
 ### Operate (`guides/`)
 
@@ -130,7 +131,7 @@ Pages marked *(planned)* aren't written yet.
 | `iceberg-rest.mdx` | the Iceberg REST catalog: routes, namespaces, what writers may commit | `src/iceberg.rs` |
 | `mcp.mdx` | MCP's look-up: the tools, the wire, errors (connecting an agent is `guides/agents.mdx`'s) | `src/mcp.rs` |
 | `environment.mdx` | every `PONDRA_*` environment variable, with its default | `grep -rn 'PONDRA_' src python js` |
-| `stability.mdx` | what 1.x keeps stable, what may change in any release, how something is deprecated, which releases get fixes | `src/format.rs`, `tools/upgrade_check.py` |
+| `stability.mdx` | what 1.x keeps stable, what may change in any release, how something is deprecated, which releases get fixes | `catalog/src/format.rs`, `tools/upgrade_check.py` |
 
 ## Who owns a topic that many pages touch
 

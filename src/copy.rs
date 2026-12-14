@@ -69,9 +69,9 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         }
     }
     let query = crate::routines::expand(lake, query, scope).await?; // (the files, macros and FROM-first queries it reads)
-    if to.starts_with("kafka://") {
+    if let Some(copy_to) = crate::ext::sink(to) {
         let df = crate::engine::sql(&crate::query::session_for(lake, &query, "", None, scope).await?, &query).await?;
-        return crate::kafka_client::copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
+        return copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
     }
     ensure!(!options.contains_key("key"), "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')");
     let format = match options.get("format") {
@@ -222,7 +222,13 @@ fn own<T: datafusion::config::ConfigField>(mut o: T, format: &str, options: &BTr
 }
 
 /// A query's rows written to the target, from this node: how many.
-pub async fn write(mut df: DataFrame, t: &Target) -> Result<u64> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn write<'a>(df: DataFrame, t: &'a Target) -> futures::future::BoxFuture<'a, Result<u64>> {
+    Box::pin(write_body(df, t))
+}
+
+/// `write`'s body, as its box polls it.
+async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
     let options = &t.options;
     if !t.partition.is_empty() {
         // A folder a value, as text; NULL's folder as Hive and Spark name it (DataFusion's is empty).
@@ -951,8 +957,7 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
         return Ok(vec![]);
     }
     let mut by_folder: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (key, m) in lake.cat.scan::<TableMeta>("t/", "t0").await? {
-        let name = key[2..].to_string();
+    for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
         let folder = m.folder(&name).to_string();
         let (schema, table) = crate::text::split(&name);
         by_folder.entry(folder).or_default().push((schema.to_string(), table.to_string()));
