@@ -39,10 +39,10 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Accept Postgres clients on `addr`.
-pub async fn serve(app: App, addr: String) -> anyhow::Result<()> {
+/// Accept Postgres clients on `addr`, with the TLS its host hands it (`Door::new`).
+pub async fn serve(app: App, addr: String, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    let door = Door::new(app);
+    let door = Door::new(app, tls, listening);
     loop {
         let (socket, _) = listener.accept().await?;
         door.take(socket);
@@ -54,16 +54,18 @@ pub async fn serve(app: App, addr: String) -> anyhow::Result<()> {
 /// one registry, where a cancel request finds its connection by its key.
 pub struct Door {
     app: App,
-    tls: Option<tokio_rustls::TlsAcceptor>, // (sslmode=require: `tls.rs`)
+    tls: Option<tokio_rustls::TlsAcceptor>, // (sslmode=require: its host's TLS, `tls::pg`)
+    listening: crate::net::Listening, // (what a plain connection may carry: `tls::listening`)
     parser: Arc<Parser>,
     cancels: Arc<ConnectionManager>,
     cancel: Arc<DefaultCancelHandler>,
 }
 
 impl Door {
-    pub fn new(app: App) -> Door {
+    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by.
+    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> Door {
         let cancels = Arc::new(ConnectionManager::new());
-        Door { app, tls: crate::tls::pg(), parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
+        Door { app, tls, listening, parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
     }
 
     /// A new connection's handlers, and its session: a connection is a session, whose temporary tables end with it
@@ -74,7 +76,7 @@ impl Door {
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
         let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default() });
-        let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer };
+        let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
 
@@ -202,6 +204,7 @@ struct Startup {
     oauth: tokio::sync::Mutex<Option<Bearer>>, // (a token asked for by OAUTHBEARER, psql 18's)
     cancels: Arc<ConnectionManager>, // (the server's connections, by the key a cancel request names)
     peer: Option<Peer>, // (a client its host passed on: `peer`)
+    listening: crate::net::Listening, // (its door's: `Door::new`)
 }
 
 /// A client's address, and whether it came over TLS.
@@ -327,7 +330,7 @@ impl Startup {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let Some((issuer, scope)) = crate::sso::oauth_for(&self.backend.app.lake, listed).await else { return Ok(false) };
+        let Some((issuer, scope)) = crate::users::oauth_for(&self.backend.app.lake, listed).await else { return Ok(false) };
         *self.oauth.lock().await = Some(Bearer { issuer, scope, told: None });
         let mechanisms = vec!["OAUTHBEARER".into(), "SCRAM-SHA-256".into()];
         client.send(PgWireBackendMessage::Authentication(pgwire::messages::startup::Authentication::SASL(mechanisms))).await?;
@@ -358,7 +361,7 @@ impl Startup {
             return Err(fatal(why));
         }
         let discovery = format!("{}/.well-known/openid-configuration", bearer.issuer);
-        let why = match crate::sso::bearer(first.data.as_deref().unwrap_or_default()).filter(|t| !t.is_empty()) {
+        let why = match crate::auth::bearer(first.data.as_deref().unwrap_or_default()).filter(|t| !t.is_empty()) {
             None => format!("{user} signs in with a token from the identity provider ({discovery})"),
             // (one sign-in at every door, `signin::Attempt::bearer`: whom the token signs in, the audit, 400 ms, never counted)
             Some(token) => match crate::signin::Attempt::at(app, "postgres", from).bearer(&user, &token).await {
@@ -392,8 +395,8 @@ impl StartupHandler for Startup {
         let attempt = crate::signin::Attempt::at(app, "postgres", from); // (counted by the client's address: `peer`)
         match message {
             PgWireFrontendMessage::Startup(ref startup) => {
-                if !crate::tls::pg_allowed(secure, at) {
-                    return Err(fatal(crate::tls::PLAIN.into()));
+                if !self.listening.allowed(secure, at.ip().is_loopback()) {
+                    return Err(fatal(crate::net::PLAIN.into()));
                 }
                 pgwire::api::auth::protocol_negotiation(client, startup).await?;
                 pgwire::api::auth::save_startup_parameters_to_metadata(client, startup);
@@ -417,7 +420,7 @@ impl StartupHandler for Startup {
                 if no_password && !tokens && self.ask_oauth(client, listed).await? {
                     return Ok(());
                 }
-                let tokens_only = listed || (no_password && crate::tls::may_send_password(secure, at) && crate::sso::anyone(&app.lake).await);
+                let tokens_only = listed || (no_password && self.listening.may_send_password(secure, at.ip().is_loopback()) && crate::users::anyone(&app.lake).await);
                 *self.plain.lock().await = tokens_only;
                 client.send(PgWireBackendMessage::Authentication(if tokens_only { Authentication::CleartextPassword } else { Authentication::SASL(vec!["SCRAM-SHA-256".into()]) })).await?;
             }
@@ -426,9 +429,9 @@ impl StartupHandler for Startup {
                 let user = client.metadata().get("user").cloned().unwrap_or_default();
                 let password = m.into_password()?.password;
                 let token = crate::users::is_token(&app.auth, &user, &password); // (a session's `ps_` too: 11-22 audit H1)
-                // (a user's password crosses only TLS from another machine; a token may, as `tls.rs` says)
-                if !token && !crate::tls::may_send_password(secure, at) {
-                    return Err(fatal(crate::tls::PASSWORD_PLAIN.into()));
+                // (a user's password crosses only TLS from another machine; a token may: `net::Listening`)
+                if !token && !self.listening.may_send_password(secure, at.ip().is_loopback()) {
+                    return Err(fatal(crate::net::PASSWORD_PLAIN.into()));
                 }
                 // (signed in as at every door, `signin::Attempt`: the lock, whom it signs in, the count, 400 ms, the audit)
                 let credential = crate::auth::Credential::Password { user: user.clone(), password: password.clone() };

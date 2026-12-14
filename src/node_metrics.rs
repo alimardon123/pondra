@@ -63,14 +63,23 @@ impl Section for Entries {
 }
 
 impl Entries {
+    /// Adds `metric`, before `series_cut` once that is in: it says what the reads before it cut, so a reader that reads the
+    /// entries in order (both doors, the OTLP push) reads it last and gives each cut at the read that made it, an
+    /// extension's too (12-13 audit L6).
     pub fn add(&mut self, metric: &'static Metric) {
-        self.0.push(metric);
+        match self.0.last() {
+            Some(last) if last.name == SERIES_CUT => self.0.insert(self.0.len() - 1, metric),
+            _ => self.0.push(metric),
+        }
     }
 
     pub fn all(&self) -> &[&'static Metric] {
         &self.0
     }
 }
+
+/// The entry that says which entries' samples were cut (`samples`), read after every other one (`Entries::add`).
+const SERIES_CUT: &str = "series_cut";
 
 /// One unlabelled sample.
 fn one(v: f64) -> Vec<Sample> {
@@ -152,7 +161,7 @@ static CORE: &[Metric] = &[
             by("op", [("write", get(&m.object_writes)), ("list", get(&m.object_lists)), ("delete", get(&m.object_deletes)), ("read", get(&m.object_reads))])
         },
     ),
-    counter("background_seconds_total", (crate::pace::KINDS.len() * 2) as u16, "time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
+    counter("background_seconds_total", (crate::pace::KINDS.len() * 2) as u16, "time its merges, compactions and key counts ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later ones waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
         l.node.pacer.times().into_iter().flat_map(|(kind, ran, rested)| [(vec![("kind", kind.to_string()), ("spent", "ran".to_string())], ran), (vec![("kind", kind.to_string()), ("spent", "rested".to_string())], rested)]).collect()
     }),
     counter("merges_total", 3, "merges and compactions by how they met the lake's writes: run outside its lock and `swapped` in, or `let_go` because a file they read changed meanwhile (a purge's deletes, another merge) and done again by a later round; or run `under_lock`, writers waiting (a table with struct ids to check, a CHECKPOINT's). A `let_go` that keeps rising is a table whose upkeep never lands", |l| {
@@ -214,7 +223,7 @@ static CORE: &[Metric] = &[
         |l| by("cache", l.cached_bytes().into_iter().map(|(c, b)| (c, b as f64))),
     ),
     of_process(gauge("resident_bytes", 1, "resident memory of the process", |l| one(l.node.machine.resident().unwrap_or(0) as f64))),
-    gauge("series_cut", 64, "series an entry's samples had past its cap at its last read, by metric: an extension whose labels keep growing; each metric's cap is its entry's `most`", |l| {
+    gauge(SERIES_CUT, 64, "series an entry's samples had past its cap at its last read, by metric: an extension whose labels keep growing; each metric's cap is its entry's `most`", |l| {
         by("metric", l.node.metrics.cut.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (*k, *v as f64)).collect::<Vec<_>>())
     }),
 ];
@@ -370,6 +379,21 @@ mod tests {
         lake.node.metrics.rows_in.store(1, Relaxed);
         assert_eq!(samples(m, &lake).len(), 1);
         assert!(lake.node.metrics.cut.lock().unwrap().get("test_cut").is_none(), "a read within the cap takes the record back");
+    }
+
+    /// `series_cut` stays the last entry, whatever is added after the core's: an extension's cut is told at the same read.
+    #[test]
+    fn series_cut_is_read_after_every_other_entry() {
+        let mut entries = Entries::default();
+        for m in CORE {
+            entries.add(m);
+        }
+        let late: &'static Metric = Box::leak(Box::new(Metric { name: "test_late", kind: Kind::Gauge, most: 1, help: "a test", read: |_| vec![], process: false }));
+        entries.add(late);
+        let names: Vec<&str> = entries.all().iter().map(|m| m.name).collect();
+        assert_eq!(names.last(), Some(&SERIES_CUT), "{names:?}");
+        assert_eq!(names[names.len() - 2], "test_late", "an entry added later goes just before it");
+        assert_eq!(crate::registry::get().section::<Entries>().all().last().map(|m| m.name), Some(SERIES_CUT), "the build's, every extension's added");
     }
 
     /// On a test lake every core entry's samples are within its cap, and none is cut.

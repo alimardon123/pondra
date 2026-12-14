@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use futures::StreamExt;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The variables OpenTelemetry names, which a node reads as the standard does (the registry's settings section).
@@ -66,8 +66,42 @@ pub const TELEMETRY: registry::BuiltIn = registry::BuiltIn {
         r.section_mut::<jobs::Kinds>().add(&KIND);
         r.section_mut::<crate::lake_state::Registered>().add::<Pushed>();
         r.section_mut::<Entries>().add(&SPANS_DROPPED);
+        r.section_mut::<SpanKinds>().add(&STATEMENT_SPAN);
+        r.section_mut::<SpanKinds>().add(&JOB_SPAN);
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "span_kinds", columns: &[("span", crate::lists::Cell::Text), ("kind", crate::lists::Cell::Text), ("made_for", crate::lists::Cell::Text), ("attributes", crate::lists::Cell::Text)], rows: crate::lists::Rows::Built(span_rows) });
     },
 };
+
+/// A kind of span this build makes (`pondra.span_kinds`, and the table of spans on the observability page written from
+/// it): its name, its OTLP kind, what it is made for and its attributes, as the page says them.
+pub(crate) struct SpanKind { pub span: &'static str, pub kind: &'static str, pub made_for: &'static str, pub attributes: &'static str }
+
+/// The registry's section of span kinds: the core's (a statement's, a job run's) and each extension's (`ai`'s model calls).
+#[derive(Default)]
+pub(crate) struct SpanKinds(Vec<&'static SpanKind>);
+impl crate::registry::Section for SpanKinds { const NAME: &'static str = "span kinds"; }
+impl SpanKinds { pub(crate) fn add(&mut self, k: &'static SpanKind) { self.0.push(k); } }
+
+/// A statement's span (`statement_ended`), as the observability page's table says it.
+const STATEMENT_SPAN: SpanKind = SpanKind {
+    span: "the statement's first word, upper case (`SELECT`, `INSERT`)",
+    kind: "server",
+    made_for: "each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own",
+    attributes: "`db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE",
+};
+
+/// A job run's span (`job_ended`), as the observability page's table says it.
+const JOB_SPAN: SpanKind = SpanKind {
+    span: "`pondra.job` followed by the job's kind",
+    kind: "internal",
+    made_for: "each background job's run that failed or took 10 ms or more, but the telemetry push's own. A run that finds nothing to do takes far less, and an idle node makes about ten a second",
+    attributes: "`pondra.job` (the kind)",
+};
+
+/// `pondra.span_kinds`: every span kind the registry's section gives.
+fn span_rows(r: &crate::registry::Registry) -> Vec<Value> {
+    r.section::<SpanKinds>().0.iter().map(|k| json!({"span": k.span, "kind": k.kind, "made_for": k.made_for, "attributes": k.attributes})).collect()
+}
 
 /// The push, every 10 s on every node, readers too (`On::Every`). A run with no endpoint, or before the export interval has
 /// passed, returns at once.
@@ -88,7 +122,7 @@ pub(crate) const KIND: jobs::Kind = jobs::Kind {
 pub(crate) struct Pushed {
     last: Mutex<Option<crate::clock::Instant>>,
     began: OnceLock<u64>,
-    traces: Option<Tracing>, // (made only when a traces endpoint is set: with none, a statement pays nothing for tracing)
+    traces: Option<Arc<Tracing>>, // (made only when a traces endpoint is set: with none, a statement pays nothing for tracing)
 }
 
 impl LakeState for Pushed {
@@ -106,7 +140,7 @@ impl LakeState for Pushed {
             }
         });
         let traces = url.map(|url| {
-            Tracing::new(url, env::value::<usize>("OTEL_BSP_MAX_QUEUE_SIZE"), env::value::<usize>("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"), Sampler::of(&env::text("OTEL_TRACES_SAMPLER"), env::value::<f64>("OTEL_TRACES_SAMPLER_ARG")))
+            Arc::new(Tracing::new(url, env::value::<usize>("OTEL_BSP_MAX_QUEUE_SIZE"), env::value::<usize>("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"), Sampler::of(&env::text("OTEL_TRACES_SAMPLER"), env::value::<f64>("OTEL_TRACES_SAMPLER_ARG"))))
         });
         Pushed { last: Mutex::new(None), began: OnceLock::new(), traces }
     }
@@ -251,7 +285,7 @@ fn decoded(text: &str) -> Vec<(String, String)> {
     pairs(text).into_iter().map(|(k, v)| (k, percent_decode_str(&v).decode_utf8_lossy().into_owned())).collect()
 }
 
-fn kv(key: &str, value: String) -> Value {
+pub(crate) fn kv(key: &str, value: String) -> Value {
     json!({"key": key, "value": {"stringValue": value}})
 }
 
@@ -520,8 +554,71 @@ fn span(begun: &Begun, name: &str, kind: u8, took: Duration, attributes: Vec<Val
     span
 }
 
-fn kv_int(key: &str, value: u64) -> Value {
+pub(crate) fn kv_int(key: &str, value: u64) -> Value {
     json!({"key": key, "value": {"intValue": value.to_string()}})
+}
+
+/// A statement's open span, as its plan carries it to the tasks that run it (`carry`): its own span, its tracer and its lake.
+pub(crate) struct Open { begun: Begun, tracing: Arc<Tracing>, lake: Arc<Lake> }
+
+/// The open span of the statement `app` runs, as `context::scope_span` keeps it; None when the lake has no traces.
+pub(crate) fn open(app: &App, begun: &Begun) -> Option<crate::context::Handed> {
+    let tracing = app.lake.state::<Pushed>().ok()?.traces.clone()?;
+    Some(Arc::new(Open { begun: *begun, tracing, lake: app.lake.clone() }))
+}
+
+/// A statement's open span in its plan's options: the extension `pondra_span`, which the plan's tasks find there (`call`).
+#[derive(Clone)]
+struct Carried(Arc<Open>);
+
+impl std::fmt::Debug for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "pondra_span {}", hex(&self.0.begun.trace)) }
+}
+
+impl datafusion::common::config::ExtensionOptions for Carried {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    fn cloned(&self) -> Box<dyn datafusion::common::config::ExtensionOptions> { Box::new(self.clone()) }
+    fn set(&mut self, _: &str, _: &str) -> datafusion::common::Result<()> {
+        Err(datafusion::common::DataFusionError::Configuration("pondra_span is not a setting".into()))
+    }
+    fn entries(&self) -> Vec<datafusion::common::config::ConfigEntry> { vec![] } // (so `SHOW ALL` lists nothing)
+}
+
+impl datafusion::common::config::ConfigExtension for Carried {
+    const PREFIX: &'static str = "pondra_span";
+}
+
+/// The statement running here's open span, if it has one, into the state's options, so the plan's tasks have it (`call`).
+/// Only then is the config touched: `options_mut` copies the options, and a statement with no span must pay nothing. The
+/// span stays in the plan this state runs: a spread query runs its steps, the leader's own too, on the session's task context
+/// (`spmd`), and another node's on its own options (`Carried` lists no entries, so none is sent), so a spread query's model
+/// calls have no span. A plan kept past its statement (a portal's rows fetched later) makes its model calls under that
+/// statement's span, ended by then: a child after its parent, as OTLP allows. Nothing keys on the options (no plan or answer
+/// cache reads them), so a carried span changes no plan and no remembered answer. (L1's review of #1727.)
+pub(crate) fn carry(state: &mut datafusion::execution::SessionState) {
+    let Some(open) = crate::context::span().and_then(|s| s.downcast::<Open>().ok()) else { return };
+    state.config_mut().options_mut().extensions.insert(Carried(open));
+}
+
+/// A model call's span, begun before the call and finished after it (`ended`): a child of its statement's span.
+pub(crate) struct Call { open: Arc<Open>, span: [u8; 8], start_ns: u64, t: crate::clock::Instant }
+
+/// The span of a model call made for a plan with `options` (`carry`), begun now; None when its statement has none.
+pub(crate) fn call(options: &datafusion::common::config::ConfigOptions) -> Option<Call> {
+    let open = options.extensions.get::<Carried>()?.0.clone();
+    Some(Call { open, span: random::<8>()?, start_ns: crate::clock::wall_us() * 1000, t: crate::clock::now() })
+}
+
+impl Call {
+    /// The call's span, finished and queued as a CLIENT span named `name` (`chat <model>`): its attributes as given, and a
+    /// status of error when `failed`. Its trace is its statement's, and its parent the statement's span.
+    pub(crate) fn ended(self, name: &str, attributes: Vec<Value>, failed: bool) {
+        let begun = Begun { trace: self.open.begun.trace, span: self.span, parent: Some(self.open.begun.span), start_ns: self.start_ns };
+        if self.open.tracing.queued(span(&begun, name, 3, self.t.elapsed(), attributes, failed)) {
+            jobs::ask(&self.open.lake, KIND.name); // (a batch waits: as `queue` does)
+        }
+    }
 }
 
 /// The shortest job run that has a span of its own when it did not fail (`job_ended`).
@@ -699,6 +796,36 @@ mod tests {
         let ok = span(&Begun { parent: None, ..begun }, "SELECT", 2, Duration::from_nanos(500), attributes, false);
         assert!(ok["status"].is_null() && ok["parentSpanId"].is_null(), "{ok}");
         assert!(!ok.to_string().contains("db.query.text"), "the text is never sent");
+    }
+
+    /// A model call's span is a CLIENT span in its statement's trace, a child of the statement's span, with the attributes
+    /// given; a plan with no statement span gives none, and `carry` puts one into the options only when the statement has one.
+    #[tokio::test]
+    async fn a_model_call_is_a_client_span_under_its_statements() {
+        let lake = Lake::open(&format!("memory://telemetry-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
+        let tracing = Arc::new(Tracing::new("http://c.example/v1/traces".into(), 10, 512, Sampler::AlwaysOn));
+        let (trace, statement) = ([0x11; 16], [0x22; 8]);
+        let open = Open { begun: Begun { trace, span: statement, parent: None, start_ns: 1_000 }, tracing: tracing.clone(), lake };
+        let handed: crate::context::Handed = Arc::new(open);
+        let mut state = datafusion::prelude::SessionContext::new().state();
+        carry(&mut state);
+        assert!(state.config_options().extensions.get::<Carried>().is_none(), "no statement, no span");
+        crate::context::scope_span(Some(handed), async {
+            carry(&mut state);
+            let options = state.config_options().clone();
+            let c = call(&options).expect("the statement's span is in the options");
+            c.ended("chat llama3.2", vec![kv("gen_ai.operation.name", "chat".into()), kv_int("gen_ai.usage.input_tokens", 5)], false);
+        })
+        .await;
+        assert!(call(&datafusion::common::config::ConfigOptions::default()).is_none());
+        let queue = tracing.queue.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(queue.len(), 1, "one span queued");
+        let s = &queue[0];
+        assert_eq!((s["traceId"].as_str(), s["parentSpanId"].as_str()), (Some(hex(&trace).as_str()), Some(hex(&statement).as_str())));
+        assert_eq!((s["kind"].as_u64(), s["name"].as_str()), (Some(3), Some("chat llama3.2")));
+        assert_eq!(s["attributes"][0]["value"]["stringValue"], "chat");
+        assert_eq!(s["attributes"][1]["value"]["intValue"], "5");
+        assert!(s["status"].is_null(), "ok, no status");
     }
 
     /// The queue keeps `most` spans, drops the rest and counts them; a sent batch leaves the queue empty.

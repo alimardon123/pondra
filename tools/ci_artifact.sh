@@ -25,7 +25,9 @@ for _ in $(seq ${WAIT_MINUTES:-75}); do
   if [ -n "$id" ]; then
     mkdir -p dist
     gh api "repos/$repo/actions/artifacts/$id/zip" > "pondra-$platform.zip"
-    unzip -qo "pondra-$platform.zip" -d dist && rm "pondra-$platform.zip"
+    # (Git Bash on windows-latest has had no unzip since its 12-07 image: there, the job's Python)
+    if command -v unzip > /dev/null; then unzip -qo "pondra-$platform.zip" -d dist; else python -m zipfile -e "pondra-$platform.zip" dist; fi
+    rm "pondra-$platform.zip"
     echo "pondra-$platform from https://github.com/$repo/actions/runs/$run:" && ls dist
     exit 0
   fi

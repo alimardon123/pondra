@@ -76,7 +76,9 @@ use std::time::Duration;
 /// 28: a GROUP BY over joins kept by key (`Rerun::joins` its tables, its ticks from its steps' keys, J8 piece 2), which a
 /// node from before runs as windows over a join and refuses at each tick (`JOINED_KEYS`).
 /// 29: a table another format keeps (`TableMeta::kept_by`: CREATE TABLE … USING iceberg, I9c, or ALTER TABLE … SET USING iceberg, I12a), or a schema's or the database's default_table_format naming one, which a node from before reads and writes as Pondra's own (`OWN_TABLES`).
-pub const FORMAT: u32 = 29;
+/// 30: an own table's INSERT in a transaction (`txn::Commit::own`, I9t), whose pointer's move a leader from before drops unread
+/// while it answers COMMIT (`OWN_TXNS`, 12-14 audit H1).
+pub const FORMAT: u32 = 30;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -212,6 +214,13 @@ pub const JOINED_KEYS: u32 = 28;
 /// at the first CREATE TABLE … USING iceberg (`write::kept_refused` on the node, `write::kept_first` on the leader), or ALTER TABLE … SET USING iceberg (`ddl::give_out`, on the leader), and as such a
 /// default is stored. (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const OWN_TABLES: u32 = 29;
+
+/// The format whose transactions write own tables (I9t: `txn::Commit::own`, each one's pointer moved at COMMIT). A leader from
+/// before it but after step 10 takes such a commit by `Commit::kept`'s route and drops `own` unread: the rows never land, and
+/// the client is told COMMIT (12-14 audit H1). A lake moves to it only by `require`, at a transaction's first INSERT into an
+/// own table (`txn::own_kept`, through `write::raised`: a follower only finds it raised). (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main
+/// moved first.)
+pub const OWN_TXNS: u32 = 30;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

@@ -2668,7 +2668,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    counts as signed. `/stats` says `signed`. `harness.py signed`: "a node started without the tokens
    its lake was served with answers no one unsigned…", "…on the network with no token: still no one
    unsigned, and it makes no user".
-380. **A password crosses only TLS from another machine** (`tls::may_send_password`,
+380. **A password crosses only TLS from another machine** (`net::Listening::may_send_password`,
    `Peer::may_send_password`; `server::guard`, `login`; `dbserver::plain`). Under `PONDRA_TLS=optional`,
    a plain connection from another machine may carry a token, never a password. HTTP Basic and
    `POST /login` there get 403 naming https, at a node and at `pondra serve --lakes`, whose databases'
@@ -2872,7 +2872,7 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    provider, to 5; and Pondra 0.33.0 then refuses it by name".
 
 413. **psql 18 signs in through the provider, and a connection is asked one way** (`pg.rs`'s
-   `ask_oauth` and `oauth_step`, `sso::oauth_for`, ADR-074 §4a). With `POSTGRES 'oauth'`, the Postgres
+   `ask_oauth` and `oauth_step`, `users::oauth_for`, ADR-074 §4a). With `POSTGRES 'oauth'`, the Postgres
    port asks a user with no password for `OAUTHBEARER` (RFC 7628), then `SCRAM-SHA-256` only so that an
    older client, which takes it, is refused naming the way out (psql 18 with the issuer, or `POSTGRES
    'password'`): such a user has no password, so SCRAM never signs it in. It is asked so through the first
