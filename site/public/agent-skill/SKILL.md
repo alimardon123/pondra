@@ -44,6 +44,14 @@ the body of `POST /sql`; the answer is JSON rows. Over the Postgres port, any Po
 
 ## Find your way first
 
+MCP's opening words tell you where to start, in this order:
+
+- For a business number (revenue, a count, a rate), call `questions` first: a query the owners checked answers it as they meant it.
+- If none answers it, ask `measures` of the view that defines the number (`find` with kind measure finds one): it is worked out as its owners defined it, never written out again in your own SQL.
+- Read a table or view tagged certified before one that isn't. One tagged deprecated says in its tag's value what replaces it, and a query that reads it is told the same: read that one instead.
+- Before you quote a number, call `describe` on its measure or view: what it means, whether it is certified, how current it is. `rows_behind` gives the rows it is made of.
+- For anything else, `list_tables` lists every table and view with its columns, and `find` looks one up by its name or by what its owners wrote of it.
+
 Before you write a query, look at what is there, and read what the owners wrote about it:
 
 - What the owners wrote of the whole database (`COMMENT ON DATABASE`) ends MCP's opening words, after "About this
