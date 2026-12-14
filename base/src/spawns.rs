@@ -36,6 +36,10 @@ pub fn queries() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// The queries' runtime where there is one, to run a request on apart from its door's (`panics::apart`): None on one loop (a
+/// page's), whose requests run in place.
+pub fn queries_runtime() -> Option<tokio::runtime::Handle> { queries_here(false) }
+
 /// The queries' runtime, where there is one (a page has one loop, and no such runtime); with `off`, only when the caller
 /// runs on another runtime of many threads (`off_node`).
 fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
