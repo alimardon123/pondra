@@ -1288,7 +1288,13 @@ pub(crate) fn called(answer: Answer) -> Answer { answer.kinded(crate::answer::Ki
 /// One statement's outcome. `door`: its answer is the one its door is sent, which `MAX_ROWS` cuts (`app::cut`), a query's
 /// as a RETURNING's or a writing WITH's; a writing WITH's own parts (`with_writes::steps`) are read whole, as the parts after
 /// them read their rows.
-pub(crate) async fn one_of(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn one_of<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<String>, door: bool) -> futures::future::BoxFuture<'a, Result<Answer>> {
+    Box::pin(one_of_body(app, sql, who, job, door))
+}
+
+/// `one_of`'s body, as its box polls it.
+async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {
@@ -1613,7 +1619,7 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
         }
-        last = Some(Box::pin(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true)).await?);
+        last = Some(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true).await?);
     }
     last.context("no statement to run")
 }
