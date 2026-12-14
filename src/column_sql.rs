@@ -185,8 +185,34 @@ fn utf8(t: &DataType) -> DataType {
 fn sql_type(t: &ast::DataType, options: &Arc<ConfigOptions>) -> Result<FieldRef> {
     let cast = ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(ast::Expr::value(ast::Value::Null)), data_type: t.clone(), array: false, format: None };
     let none = DFSchema::empty();
-    let e = SqlToRel::new(&Types(options.clone())).sql_to_expr(cast, &none, &mut PlannerContext::new())?;
+    let e = SqlToRel::new(&Asked(&Types(options.clone()))).sql_to_expr(cast, &none, &mut PlannerContext::new())?;
     Ok(e.to_field(&none)?.1)
+}
+
+/// A session as DataFusion's SQL planner asks it, behind one type. `SqlToRel<S>` is generic over its session, so each
+/// session type of ours (`Types`, `literals::Literals`) built the whole planner once more in the crate, about 200 K lines of
+/// IR each (step 16). Through this one it is built once for all of ours; DataFusion's own session builds its own.
+pub(crate) struct Asked<'a>(pub &'a dyn ContextProvider);
+
+impl ContextProvider for Asked<'_> {
+    fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>> { self.0.get_table_source(name) }
+    fn get_file_type(&self, ext: &str) -> Result<Arc<dyn datafusion::common::file_options::file_type::FileType>> { self.0.get_file_type(ext) }
+    fn get_table_function_source(&self, name: &str, args: Vec<Expr>) -> Result<Arc<dyn TableSource>> { self.0.get_table_function_source(name, args) }
+    fn create_cte_work_table(&self, name: &str, schema: datafusion::arrow::datatypes::SchemaRef) -> Result<Arc<dyn TableSource>> { self.0.create_cte_work_table(name, schema) }
+    fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] { self.0.get_expr_planners() }
+    fn get_relation_planners(&self) -> &[Arc<dyn datafusion::logical_expr::planner::RelationPlanner>] { self.0.get_relation_planners() }
+    fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> { self.0.get_type_planner() }
+    fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> { self.0.get_function_meta(name) }
+    fn get_higher_order_meta(&self, name: &str) -> Option<Arc<HigherOrderUDF>> { self.0.get_higher_order_meta(name) }
+    fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> { self.0.get_aggregate_meta(name) }
+    fn get_window_meta(&self, name: &str) -> Option<Arc<WindowUDF>> { self.0.get_window_meta(name) }
+    fn get_variable_type(&self, names: &[String]) -> Option<DataType> { self.0.get_variable_type(names) }
+    fn get_variable_field(&self, names: &[String]) -> Option<FieldRef> { self.0.get_variable_field(names) }
+    fn options(&self) -> &ConfigOptions { self.0.options() }
+    fn udf_names(&self) -> Vec<String> { self.0.udf_names() }
+    fn higher_order_function_names(&self) -> Vec<String> { self.0.higher_order_function_names() }
+    fn udaf_names(&self) -> Vec<String> { self.0.udaf_names() }
+    fn udwf_names(&self) -> Vec<String> { self.0.udwf_names() }
 }
 
 /// What planning a type asks of a session: its options and this planner; no table or function.

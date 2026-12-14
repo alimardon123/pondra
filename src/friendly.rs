@@ -4373,7 +4373,7 @@ fn shallow_names(e: &Expr) -> Vec<String> {
         }
     }
     let mut n = Names(vec![], 0);
-    let _ = e.visit(&mut n);
+    let _ = crate::walk::visit(e, &mut n);
     n.0
 }
 
