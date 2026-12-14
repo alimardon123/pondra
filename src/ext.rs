@@ -37,7 +37,7 @@ tokio::task_local! {
     /// old size.
     static LISTED: std::cell::RefCell<Statement>;
     /// An own table's folder, lake-relative (`data/<folder>/`), while `table_formats::current` reads its metadata (I9b), and while its
-    /// writer puts its files (I9d, `write_outside::Way::kept`, never around a query it plans). The lake's own files under it need no
+    /// writer puts its files (I9d, `write_iceberg::Way::kept`, never around a query it plans). The lake's own files under it need no
     /// secret of the caller's (the session checks its SELECT). Only those paths set it: `iceberg_scan('<lake>/data/t/')`
     /// is checked as any URL is.
     static KEPT_FOLDER: String;
