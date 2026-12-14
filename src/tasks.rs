@@ -37,6 +37,11 @@ pub struct Task {
     /// ones they filled before, by name from then on. None: SQL's first ones, in SQL's order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<String>>,
+    /// The lake's last commit as it was made (`create`, whatever its JSON said): its runs read only later ones, so a row of
+    /// the run log of a task of this name started at a commit past it is this one's (`runs::visible`, 12-12 audit L6).
+    /// None: made before that, its rows matched by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<u64>,
 }
 
 fn one() -> u32 { 1 }
@@ -283,6 +288,7 @@ pub async fn create(lake: &Lake, name: &str, task: &Task, scope: &crate::rights:
     let ctx = session_for(lake, &task.sql, "", None, scope).await?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(&task.sql)?).await?;
     let out = crate::query::run_schema(&ctx, df.logical_plan())?.as_arrow().clone(); // (the types as the query runs, not as the planner first typed them: the table takes them)
+    let task = &Task { made: Some(lake.visible()), ..task.clone() }; // (on the leader: past a DROP of a task of its name)
     let mut puts = vec![(task_key(name), json(task))];
     if lake.cat.get::<TableMeta>(&table_key(&task.target)).await?.is_none() {
         let columns = out.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
@@ -322,12 +328,12 @@ mod tests {
     fn a_task_renamed_moves_its_source_target_and_sql_and_keeps_the_rest() {
         let t = Task {
             source: "ev".into(), target: "ev_out".into(), sql: "SELECT * FROM ev".into(), key: vec!["id".into()], shards: 2,
-            shard_by: Some("id".into()), columns: Some(vec!["id".into(), "n".into()]),
+            shard_by: Some("id".into()), columns: Some(vec!["id".into(), "n".into()]), made: Some(7),
         };
         let names = |n: &str| match n { "ev" => "ev2".to_string(), "ev_out" => "ev_out2".to_string(), other => other.to_string() };
         let r = t.tables_renamed(&|s| Some(s.replace("FROM ev", "FROM ev2")), &names).expect("renamed");
         assert_eq!((r.source.as_str(), r.target.as_str(), r.sql.as_str()), ("ev2", "ev_out2", "SELECT * FROM ev2"));
-        assert!(r.key == t.key && r.shards == 2 && r.shard_by == t.shard_by && r.columns == t.columns);
+        assert!(r.key == t.key && r.shards == 2 && r.shard_by == t.shard_by && r.columns == t.columns && r.made == Some(7), "the commit it was made after too");
         assert!(t.tables_renamed(&|_| None, &names).is_none(), "a sql that can't be edited refuses the task");
         assert_eq!(t.source, "ev", "the task it came from is not changed");
     }

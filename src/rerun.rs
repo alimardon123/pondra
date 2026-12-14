@@ -1114,11 +1114,12 @@ fn bound_at(e: &Expr, ms: u64, options: &Arc<datafusion::config::ConfigOptions>)
     }
 }
 
-/// Whether view `v`'s answer may have moved between its run that began at `ran_ms` and `now_ms` (wall ms) with nothing it
-/// reads written since (12-10 audit M5): false (skip) only where its query reads its source alone, a plain table of this
-/// lake, in UTC, and turns on time only through `time_bounds`, its source's log holds no row past its files' mark, and
-/// for each bound no file whose bounds meet the span from the bound then to the bound now holds a row. `upto`: the
-/// commit the run is as of. True (run) at every doubt.
+/// Whether view `v`'s answer may have moved between its run whose `now()` read `ran_ms` (its session's start, `worked_out_at`)
+/// and `now_ms` (wall ms) with nothing it reads written since (12-10 audit M5): false (skip) only where its query reads its
+/// source alone, a plain table of this lake, in UTC, and turns on time only through `time_bounds`, its source's log holds no
+/// row past its files' mark, and for each bound no file whose bounds meet the span from the bound then to the bound now
+/// holds a row. `upto`: the commit the run is as of. True (run) at every doubt. (`now_ms` is Pondra's clock, never behind
+/// the machine's that a run's `now()` reads: at worst a wider span, so a run, 12-12 audit L9.)
 pub(crate) async fn ages_out(lake: &Lake, v: &View, upto: u64, ran_ms: u64, now_ms: u64) -> Result<bool> {
     let alone = read_through(lake, &v.sql).await?.is_some_and(|r| !r.unread && !r.views && matches!(&r.objects[..], [(None, t)] if *t == v.source));
     let plain = lake.cat.meta(&table_key(&v.source)).await?.is_some_and(|m| unfollow(&m).is_none());
@@ -1468,7 +1469,7 @@ impl Timings {
     /// run from its keys was noted; at `AGAIN` of those that run is let go.
     fn ran(&mut self, work: &Work, took: Duration) {
         match work {
-            Work::Keys(_) => (self.keys, self.since, self.this_run) = (Some(took), 0, None),
+            Work::Keys(..) => (self.keys, self.since, self.this_run) = (Some(took), 0, None),
             Work::Every => {
                 self.whole = Some(took.saturating_sub(self.this_run.take().unwrap_or_default()));
                 self.since += self.keys.is_some() as u32;
@@ -1971,8 +1972,10 @@ pub(crate) async fn held(lake: &Lake, tables: &[&str], upto: u64) -> Result<Vec<
 /// their files' marks (`tier::waiting`), which reads of them read anyway (`query::tail_segments`). No data file, no row.
 /// And whether another engine's file commit in that range took files out of one of `tables` or deleted rows of their files
 /// by position (`filed_out`): those rows go to no `$deleted`, so a read as of `after` (`query::session_as_of`) lacks them, and
-/// a run of a GROUP BY over joins works every key out (`to_run`, J8 piece 2 F1 item 6).
-pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64, upto: u64) -> Result<(bool, Change, bool)> {
+/// a run of a GROUP BY over joins works every key out (`to_run`, J8 piece 2 F1 item 6). And, when one moved, what each of
+/// `tables` holds (`held`, in their order): the run reads it here once, and its pick and work-out take it from there
+/// (`by_steps`, `Work::Keys`).
+pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64, upto: u64) -> Result<(bool, Change, bool, Vec<Held>)> {
     let (mut moved_any, mut c, mut filed_out) = (false, Change::default(), false);
     for (_, s) in lake.cat.segments(&seg_key(after + 1), &seg_key(upto + 1)).await? {
         for t in tables {
@@ -1985,15 +1988,15 @@ pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64
         }
     }
     if !moved_any {
-        return Ok((false, c, filed_out)); // (nothing it reads changed: no run, and no entry read)
+        return Ok((false, c, filed_out, vec![])); // (nothing it reads changed: no run, and no entry read)
     }
     // (what a whole run reads: each table, then the view's table, each with its old versions when changed, `held`)
     let names: Vec<&str> = tables.iter().map(String::as_str).chain([view]).collect();
-    let held = held(lake, &names, upto).await?;
+    let mut held = held(lake, &names, upto).await?;
     let all = |h: &Held| h.filed + h.rest;
-    c.tables = held[..tables.len()].iter().map(all).sum();
-    c.view = all(&held[tables.len()]);
-    Ok((true, c, filed_out))
+    c.view = held.pop().as_ref().map_or(0, all);
+    c.tables = held.iter().map(all).sum();
+    Ok((true, c, filed_out, held))
 }
 
 /// One run: the groups commits (done, now] touched (or every row, run whole), worked out again as
@@ -2033,8 +2036,10 @@ pub(crate) static FROM_CHANGE: std::sync::Mutex<std::collections::BTreeSet<Strin
 pub(crate) enum Work {
     /// Every group (a first run, a full run, changes no longer whole, or a run from before a rename it hasn't run since).
     Every,
-    /// The keys commits touched (`touched`).
-    Keys(Vec<RecordBatch>),
+    /// The keys commits touched (`touched`); for a GROUP BY over joins, also each table it joins' rows by the records as of
+    /// the run's commit, in `joined_cuts`' order, as its pick read them (`by_steps`), which its work-out builds each join
+    /// by (`work_plan`) without reading them again.
+    Keys(Vec<RecordBatch>, Option<Vec<u64>>),
     /// The keys commits touched, their rows read and worked out only within the span their window's frame reaches from
     /// the changed rows (`Span`, G1e).
     Span(Vec<RecordBatch>, Span),
@@ -2111,7 +2116,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                 return Ok(Some((Work::Every, "what changed since its last run is no longer whole in its tables (compacted since): every key worked out again".into())));
             }
             // (what changed, and what each way reads, from the records: `moved_since`'s segments first)
-            let (moved, change, filed_out) = sized(lake, view, &tables, d, now).await?;
+            let (moved, change, filed_out, holds) = sized(lake, view, &tables, d, now).await?;
             if !moved {
                 return Ok(None); // (nothing it reads changed: no run, no commit)
             }
@@ -2145,7 +2150,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                                 // `AGAIN` whole runs since, F5 item 4b)
                                 match slower(lake, view, r) {
                                     Some(why) => (Work::Every, why),
-                                    None => Box::pin(by_steps(lake, view, v, r, d, now, filed_out, change, &scope)).await?,
+                                    None => Box::pin(by_steps(lake, view, v, r, d, now, filed_out, change, &holds, &scope)).await?,
                                 }
                             } else {
                                 match or_whole(touched_in(lake, v, &ctx, &plan, d, now, true).await)? {
@@ -2156,7 +2161,7 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
                                         let why = format!("{why}; {}", s.said());
                                         (Work::Span(keys, s), why)
                                     }
-                                    Some((keys, None)) => (Work::Keys(keys), why),
+                                    Some((keys, None)) => (Work::Keys(keys, None), why),
                                 }
                             }
                         }
@@ -2179,12 +2184,13 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
 /// spans as the records bound them (`of_records`, J8 P9), no row read. The change is read once, by the run from
 /// its keys; a run sent whole reads none of it to weigh it but its log's part, and that only where it is little.
 #[allow(clippy::too_many_arguments)]
-async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, change: Change, scope: &crate::rights::Scope) -> Result<(Work, String)> {
+async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64, filed_out: bool, change: Change, holds: &[Held], scope: &crate::rights::Scope) -> Result<(Work, String)> {
     let every = |w: &str| (Work::Every, format!("{w}: every key worked out again"));
     if r.joins.is_empty() {
         return Ok(every("its query reads a join of tables it wasn't made to follow"));
     }
-    if !whole(lake, &follows(v), d, true).await? {
+    let tables = follows(v);
+    if !whole(lake, &tables, d, true).await? {
         return Ok(every("a table it joins can't be read as it was at its last run (made since, or keyed with no past kept)"));
     }
     if filed_out {
@@ -2200,7 +2206,9 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
         Ok(cut) => cut,
         Err(e) => return Ok(every(&format!("its joins can't be cut as it was made ({e:#})"))),
     };
-    let counts = held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?;
+    // (each one's `held` as `sized` read it for this run, `holds`, in `tables`' order: `joined_cuts` names only tables it follows)
+    let counts = names.iter().map(|n| tables.iter().position(|t| t == n).and_then(|i| holds.get(i).copied())).collect::<Option<Vec<_>>>()
+        .context("a table it joins that its run's sizes miss")?;
     let segments = lake.cat.segments(&seg_key(d + 1), &seg_key(now + 1)).await?;
     let steps = steps_in(v, &segments);
     let mut keyed = 0_u64;
@@ -2254,7 +2262,7 @@ async fn by_steps(lake: &Lake, view: &str, v: &View, r: &Rerun, d: u64, now: u64
     Ok(match or_whole(stepped(lake, v, d, now, &steps, moved, &c, &names, scope).await)? {
         None => every("a table it reads could not be read as of its last run (it moved meanwhile)"),
         Some(None) => every("a step of its change can't be taken through its joins (a table read on both sides of one)"),
-        Some(Some(keys)) => (Work::Keys(keys), why),
+        Some(Some(keys)) => (Work::Keys(keys, Some(counts.iter().map(|h| h.filed + h.rest).collect())), why),
     })
 }
 
@@ -2550,7 +2558,11 @@ async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> 
 /// own metrics, as `EXPLAIN ANALYZE` has them): the peaks a run's `peak_memory` is made of (J9), what each spilled and read,
 /// and the rows its scans read in all (`scans_read`), which tools/bench/ivm_batches.py adds up over a run (J8's P8).
 async fn collected(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
-    let frame = ctx.execute_logical_plan(plan).await?;
+    rows_of(ctx.execute_logical_plan(plan).await?).await
+}
+
+/// `collected`'s rows of a frame made.
+async fn rows_of(frame: datafusion::prelude::DataFrame) -> Result<Vec<RecordBatch>> {
     if !crate::env::is_set("PONDRA_TRACE_RERUN") {
         return Ok(frame.collect().await?);
     }
@@ -2624,7 +2636,7 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
 pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
     let keys = match work {
         Work::Every => return Ok((None, false)),
-        Work::Keys(t) | Work::Span(t, _) => t.clone(),
+        Work::Keys(t, _) | Work::Span(t, _) => t.clone(),
         Work::Top(_, added) if added.iter().all(|b| b.num_rows() == 0) => return Ok((None, true)),
         Work::Top(t, _) if t.by.is_empty() => return Ok((None, false)),
         Work::Top(t, added) => {
@@ -2640,6 +2652,7 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
     // (a span's run reads and works out its keys' rows within it: `restrict`, `old_rows`)
     let scanned = scanned.map(|t| match work {
         Work::Span(_, s) => Touched { span: Some(s.clone()), ..t },
+        Work::Keys(_, rows) => Touched { rows: rows.clone(), ..t },
         _ => t,
     });
     let none = scanned.is_none();
@@ -2647,12 +2660,13 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
 }
 
 /// What a run as of `now` changes: the rows worked out, the version of the view's rows it compared
-/// them with (`seen`), the view's table then, and what came out different (`diff`).
+/// them with (`seen`), the view's table then, what came out different (`diff`), and the wall ms its work-out's `now()`
+/// read, where it worked rows out (`worked_out_at`).
 #[allow(clippy::too_many_arguments)]
-async fn changes(lake: &Lake, view: &str, v: &View, r: &Rerun, now: u64, work: &Work, scanned: Option<&Touched>, none: bool, tr: &(dyn Fn(&str) + Sync)) -> Result<(Vec<RecordBatch>, u64, TableMeta, (RecordBatch, RecordBatch))> {
-    let new = match (none, work) {
-        (true, _) | (_, Work::Top(..)) => vec![], // (first rows: worked out from the view's rows, below)
-        _ => worked_out(lake, v, now, scanned).await?,
+async fn changes(lake: &Lake, view: &str, v: &View, r: &Rerun, now: u64, work: &Work, scanned: Option<&Touched>, none: bool, tr: &(dyn Fn(&str) + Sync)) -> Result<(Vec<RecordBatch>, u64, TableMeta, (RecordBatch, RecordBatch), Option<u64>)> {
+    let (new, at_ms) = match (none, work) {
+        (true, _) | (_, Work::Top(..)) => (vec![], None), // (first rows: worked out from the view's rows, below)
+        _ => worked_out_at(lake, v, now, scanned).await?,
     };
     tr(&format!("worked out {} rows", new.iter().map(|b| b.num_rows()).sum::<usize>()));
     let seen = lake.visible();
@@ -2664,7 +2678,7 @@ async fn changes(lake: &Lake, view: &str, v: &View, r: &Rerun, now: u64, work: &
     tr(&format!("old rows {}", read.iter().map(|b| b.num_rows()).sum::<usize>()));
     let changed = kept_diff(&before, r, work, none, &read, &new)?;
     tr("diff");
-    Ok((new, seen, before, changed))
+    Ok((new, seen, before, changed, at_ms))
 }
 
 /// What a run changes in the view's rows `read` (`diff`): to `new` as worked out, or for first rows kept from the change
@@ -2741,14 +2755,14 @@ pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Op
     let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view} (for the leader): {w} {:.3} s", t0.elapsed().as_secs_f64()) };
     let Some((work, why)) = to_run(lake, view, v, r, done, now, false, due).await? else { return Ok(None) };
     tr(&why);
-    if let Work::Keys(keys) = &work {
-        if let Split::Done(changed) = split(app, view, v, at, now, keys, &why).await? {
+    if let Work::Keys(keys, rows) = &work {
+        if let Split::Done(changed) = split(app, view, v, at, now, keys, rows.as_deref(), &why).await? {
             timing(lake, view, r, &work, t0.elapsed());
             return Ok(changed);
         }
     }
     let (scanned, none) = as_scan(&work).await?;
-    let (_, seen, _, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
+    let (_, seen, _, changed, _) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
     timing(lake, view, r, &work, t0.elapsed()); // (its read and work-out, for J8 piece 2's guard: `slower`)
     Ok(Some(Changed::of(seen, changed, Some(why))?))
 }
@@ -2763,7 +2777,8 @@ enum Split { Whole, Done(Option<Changed>) }
 /// own and every part not worked out there worked out here in one go, and the parts unioned into the one `Changed` the
 /// leader commits. `Split::Whole` when the run doesn't split:
 /// fewer keys than the line (`split_line`), or fewer than two members to split over.
-async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], why: &str) -> Result<Split> {
+#[allow(clippy::too_many_arguments)]
+async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], rows: Option<&[u64]>, why: &str) -> Result<Split> {
     let n: usize = keys.iter().map(|b| b.num_rows()).sum();
     if n == 0 || n < split_line() {
         return Ok(Split::Whole);
@@ -2796,7 +2811,7 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     }
     let (own_is_empty, parts_count) = (own.is_empty(), own.len() + sent.len());
     let bound = crate::views::part_bound(&app.lake, view);
-    let own_part = async { if own.is_empty() { Ok(None) } else { worked_part_of(&app.lake, view, v, now, own).await.map(Some) } };
+    let own_part = async { if own.is_empty() { Ok(None) } else { worked_part_of(&app.lake, view, v, now, own, rows.map(<[u64]>::to_vec)).await.map(Some) } };
     let (answers, own_changed) = tokio::join!(crate::views::fanned(app, away, bound), own_part);
     let mut got = vec![];
     if let Some(c) = own_changed? {
@@ -2816,7 +2831,7 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
         }
     }
     if !back.is_empty() {
-        got.push(worked_part_of(&app.lake, view, v, now, back).await?);
+        got.push(worked_part_of(&app.lake, view, v, now, back, rows.map(<[u64]>::to_vec)).await?);
     }
     let (mut seen, mut olds, mut news) = (u64::MAX, vec![], vec![]);
     for c in got {
@@ -2834,21 +2849,21 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
 
 /// A member's part of a split run (`views::Run::Part`): the keys given, worked out as of `now`, without a `to_run` of its own.
 pub(crate) async fn worked_part(lake: &Lake, view: &str, v: &View, now: u64, keys: &str) -> Result<Changed> {
-    worked_part_of(lake, view, v, now, vec![read_batch(keys)?]).await
+    worked_part_of(lake, view, v, now, vec![read_batch(keys)?], None).await
 }
 
 /// `keys` worked out as of `now` (a split run's part, `worked_part`, or the keys a refused part left here, `split`): the
-/// same checks and steps as `worked` after its `to_run`.
-async fn worked_part_of(lake: &Lake, view: &str, v: &View, now: u64, keys: Vec<RecordBatch>) -> Result<Changed> {
+/// same checks and steps as `worked` after its `to_run`, with its joined tables' rows where this node's pick read them (`Work::Keys`).
+async fn worked_part_of(lake: &Lake, view: &str, v: &View, now: u64, keys: Vec<RecordBatch>, rows: Option<Vec<u64>>) -> Result<Changed> {
     let r = v.rerun.as_ref().context("not run again")?;
     if lake.visible() < now {
         return Err(coded("53300", format!("this node's reads are behind the leader's version {now}: the leader runs {view}'s turn elsewhere")));
     }
     let t0 = Instant::now();
     let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view} (a part for the leader): {w} {:.3} s", t0.elapsed().as_secs_f64()) };
-    let work = Work::Keys(keys);
+    let work = Work::Keys(keys, rows);
     let (scanned, none) = as_scan(&work).await?;
-    let (_, seen, _, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
+    let (_, seen, _, changed, _) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
     Changed::of(seen, changed, None)
 }
 
@@ -2956,7 +2971,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     let rows = |bs: &[RecordBatch]| bs.iter().map(|b| b.num_rows()).sum::<usize>();
     let what = match &work {
         Work::Every => "every group".to_string(),
-        Work::Keys(t) | Work::Span(t, _) => format!("touched {} keys", rows(t)),
+        Work::Keys(t, _) | Work::Span(t, _) => format!("touched {} keys", rows(t)),
         Work::Top(_, added) => format!("first rows of the change {}", rows(added)),
     };
     tr(&format!("{what} ({why})"));
@@ -2966,7 +2981,9 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         // lock: a by-key run's take a second or two, and every other view's run waited for them.
         // Under the lock they stand when no commit has changed the view's table since (only its own
         // runs write it), else they are worked out again there.
-        let (new, seen, before, changed) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
+        let (new, seen, before, changed, at_ms) = changes(lake, view, v, r, now, &work, scanned.as_ref(), none, &tr).await?;
+        // (the run's mark keeps when its answer's `now()` was read, `ages_out`: its work-out's, else its start's)
+        let ran_ms = at_ms.unwrap_or(began_ms);
         timing(lake, view, r, &work, t0.elapsed()); // (its read and work-out, for J8 piece 2's guard: `slower`)
         // Under the lake's lock, as a change is (invariant 56): this view still the one this run is
         // for (dropped and made again meanwhile, it's another), and its rows as they are.
@@ -2990,7 +3007,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         };
         if fresh {
             if old.num_rows() == 0 && new.num_rows() == 0 {
-                turn.job.with(|runs| runs.own.ran = done.map(|d| (d, began_ms))); // (the table holds this run's answer, at its mark)
+                turn.job.with(|runs| runs.own.ran = done.map(|d| (d, ran_ms))); // (the table holds this run's answer, at its mark)
                 return Ok((crate::runs::Did::Nothing, Some(why.clone()))); // (a timed run, nothing new here, and the same answer: nothing to say)
             }
             // (its answer moved with time alone: a commit of its own to be as of, and again)
@@ -3003,7 +3020,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, old, new, done, now, waited).await?;
         tr("committed");
         if did != crate::runs::Did::Nothing {
-            turn.job.with(|runs| runs.own.ran = Some((now, began_ms))); // (its commit landed: the table holds this run's answer, at mark `now`)
+            turn.job.with(|runs| runs.own.ran = Some((now, ran_ms))); // (its commit landed: the table holds this run's answer, at mark `now`)
         }
         return Ok((did, Some(why)));
     }
@@ -3437,6 +3454,8 @@ pub(crate) struct Touched {
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
     /// With a window's frame, the span of its keys' rows a run reads and works out (`Span`, G1e).
     span: Option<Span>,
+    /// A GROUP BY over joins: each table it joins' rows as its run's pick read them (`Work::Keys`), else read in `work_plan`.
+    rows: Option<Vec<u64>>,
 }
 
 /// The touched keys as a table to join with: one batch of their own (a `DISTINCT`'s batches are
@@ -3445,7 +3464,7 @@ pub(crate) fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
     let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
     let ranges = rows.columns().iter().map(|c| prunes(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
     let t = datafusion::datasource::MemTable::try_new(rows.schema(), vec![vec![rows]])?;
-    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, ranges, span: None })
+    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, ranges, span: None, rows: None })
 }
 
 /// Do a column's values make a range a scan prunes files by (`Touched::ranges`, `spanned`): no NULL, and an order a file's
@@ -3487,8 +3506,17 @@ fn key(i: usize) -> Expr { Expr::Column(Column::new(Some(TOUCHED), format!("__k{
 /// The view's rows as of `now`: of the touched keys only (their rows, and nothing else, go into
 /// the `GROUP BY` or the windows), or of every key.
 pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<Vec<RecordBatch>> {
+    Ok(worked_out_at(lake, v, now, touched).await?.0)
+}
+
+/// `worked_out`, and the wall ms its `now()` read: its session's `query_execution_start_time`, as `write::write_rows_as`
+/// takes it, on the machine's clock, which DataFusion reads (Pondra's runs ahead of it in a test build under paused time,
+/// `clock::wall_us`). A timed run's mark keeps it (`ages_out`).
+pub(crate) async fn worked_out_at(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(Vec<RecordBatch>, Option<u64>)> {
     let (ctx, plan) = work_plan(lake, v, now, touched).await?;
-    collected(&ctx, plan).await
+    let (state, plan) = ctx.execute_logical_plan(plan).await?.into_parts(); // (its state read, not copied)
+    let at = state.execution_props().query_execution_start_time.and_then(|t| u64::try_from(t.timestamp_millis()).ok());
+    Ok((rows_of(datafusion::prelude::DataFrame::new(state, plan)).await?, at))
 }
 
 /// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e). A GROUP BY
@@ -3510,8 +3538,12 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
     kept_as_written(&ctx);
     let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
     let (mut c, names) = joined_cuts(lake, v, now, &scope).await?;
-    // (each table's rows by the records: a join neither side of which is cut is built from the side with fewer)
-    c.rows = held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?.iter().map(|h| h.filed + h.rest).collect();
+    // (each table's rows by the records: a join neither side of which is cut is built from the side with fewer; as the run's
+    // pick read them, else read here)
+    c.rows = match &t.rows {
+        Some(rows) if rows.len() == names.len() => rows.clone(),
+        _ => held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?.iter().map(|h| h.filed + h.rest).collect(),
+    };
     let plan = restrict(&plan, t, Some(&c))?;
     Ok((ctx, plan))
 }

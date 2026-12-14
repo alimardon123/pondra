@@ -888,13 +888,35 @@ def clients(a):
         info["calls acknowledged"] = dict(acked)
         info["reads"] = reads[0]
         check("no call failed, no read was torn", not failed and not torn, (failed + torn)[:4])
-        wrong = {}
-        for nd in nodes:
+        # (a write is on every node a few milliseconds after its acknowledgement, guides/clusters.mdx, so a node read as the
+        # writers stop may be short of the last ones: each node is read until it has them all, and how long that took is
+        # kept; a hole or a double is wrong at once)
+        wrong, caught = {}, {}
+
+        def read(nd):
+            """What node `nd` lacks of the acknowledged writes, and what it holds wrong: a hole or a double."""
             got = {r["producer"]: r for r in call(nd.port, "POST", "/sql", Load.Q.encode(), timeout=60)}
+            lacks, bad = {}, {}
             for p, seq in acked.items():
                 r = got.get(p, {"n": 0, "d": 0, "mx": 0})
-                if r["d"] != r["mx"] or r["n"] != r["mx"] * size or r["mx"] < seq:
-                    wrong[f"{nd.port}/{p}"] = {**r, "acked": seq}
+                if r["d"] != r["mx"] or r["n"] != r["mx"] * size:
+                    bad[f"{nd.port}/{p}"] = {**r, "acked": seq}
+                elif r["mx"] < seq:
+                    lacks[f"{nd.port}/{p}"] = {**r, "acked": seq}
+            return lacks, bad
+
+        for nd in nodes:
+            t0, last, reads_ = time.time(), [({f"{nd.port}": "never answered"}, {})], [0]  # (a read that fails keeps the one before)
+
+            def done(nd=nd, last=last, reads_=reads_):
+                reads_[0] += 1
+                last[0] = read(nd)
+                return bool(last[0][1]) or not last[0][0]
+
+            until(done, 10, every=0.05)
+            caught[nd.port] = {"s": round(time.time() - t0, 2), "reads": reads_[0]}
+            wrong.update(last[0][0] | last[0][1])
+        info["every acknowledged write on each node, after the writers stopped"] = caught
         check("every acknowledged append and INSERT is there once, on every node", not wrong, wrong)
 
         con = pondra.connect(urls, echo=False)
