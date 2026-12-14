@@ -258,11 +258,7 @@ Three short spellings read a measure over the time column. Each one is the `AT` 
 | `previous(m, 'year')` | `m AT (SET day = CURRENT day - INTERVAL '1 year')` |
 | `rolling(m, '12 months')` | `m AT (WHERE day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day)` |
 
-```sql
-SELECT day, MEASURE(views) AS views, ytd(views) AS this_year, rolling(views, '2 days') AS two_days,
-       previous(views, 'day') AS day_before
-FROM traffic GROUP BY day ORDER BY day;
-```
+<Ways sql={`SELECT day, MEASURE(views) AS views, ytd(views) AS this_year, rolling(views, '2 days') AS two_days, previous(views, 'day') AS day_before FROM traffic GROUP BY day ORDER BY day`} />
 
 ```text
 [{"day":"2026-03-01","views":2,"this_year":2,"two_days":2,"day_before":null},{"day":"2026-03-02","views":null,"this_year":2,"two_days":2,"day_before":2},{"day":"2026-03-03","views":1,"this_year":3,"two_days":1,"day_before":null}]
