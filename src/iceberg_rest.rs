@@ -783,12 +783,13 @@ fn schema_sql(name: &str, meta: &Value, asked: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// `DELETE /v1/namespaces/{ns}/tables/{table}`: `DROP TABLE`, its files with it (the catalog's
-/// `purgeRequested` or not: a Pondra table's files are its own).
-async fn drop_table(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>) -> Result<axum::http::StatusCode, Refusal> {
+/// `DELETE /v1/namespaces/{ns}/tables/{table}`: `DROP TABLE`. An own table's files go with its drop; a registered table's stay, its
+/// folder handed back, unless `purgeRequested` (`DROP TABLE … PURGE`).
+pub(crate) async fn drop_table(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Result<axum::http::StatusCode, Refusal> {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     there(&lake, &crate::text::join(&schema, &table), &format!("{}.{table}", parts.join("."))).await?;
-    as_caller(&app, &who, &format!("DROP TABLE {}", sql_name(&app, &parts, &lake, &schema, &table)), Doing::Other).await?;
+    let purge = if q.get("purgeRequested").is_some_and(|v| v == "true") { " PURGE" } else { "" };
+    as_caller(&app, &who, &format!("DROP TABLE {}{purge}", sql_name(&app, &parts, &lake, &schema, &table)), Doing::Other).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

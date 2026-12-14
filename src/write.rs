@@ -477,7 +477,11 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
     if let Some((path, bytes)) = &copy {
         lake.put(path, bytes.clone()).await?;
     }
-    if let Err(e) = lake.cat.commit(puts, &[]).await {
+    let released = match meta.registered {
+        true => vec![crate::ddl::released_key(meta.folder(name))], // (a folder its DROP handed back is taken again: `kept_registered`)
+        false => vec![],
+    };
+    if let Err(e) = lake.cat.commit(puts, &released).await {
         if let Some((path, _)) = &copy {
             // (named by nothing once the table wasn't made; a commit's error can be unsure, its entry landed, so not while it names the copy)
             let named = lake.cat.get::<TableMeta>(&table_key(name)).await.ok().flatten().is_some_and(|m| m.ext.as_ref().is_some_and(|e| e.urls.first() == Some(path)));
@@ -553,16 +557,17 @@ async fn confirmed(lake: &Lake, name: &str, format: Option<&str>, r: crate::tabl
 }
 
 /// A new table made on another engine's metadata file (C2, `confirmed`'s): its entry points at that file (or its copy) and keeps that
-/// folder, which no other table may have (a live one's, a clone's source's, a dropped one kept to be undropped: `ddl::folder_used`), the
-/// lake raised as for `kept_first`; published in nothing of Pondra's. The copy to write, if its pointer is one: the caller puts it just
+/// folder, which no other table may have (a live one's, a clone's source's, a dropped one kept to be undropped: `ddl::folder_used`), except one its
+/// registered table's DROP handed back (`Use::Released`): taken again, its `rf/` record goes with the entry. The lake raised as for `kept_first`; published in nothing of Pondra's. The copy to write, if its pointer is one: the caller puts it just
 /// before the entry's commit, and deletes it if that fails, so a refused register leaves no file behind.
 async fn kept_registered(lake: &Lake, name: &str, meta: &mut TableMeta, format: &str, (r, bytes): (crate::table_formats::Registered, Bytes)) -> Result<Option<(String, Bytes)>> {
-    if let Some((other, _)) = crate::ddl::folder_used(lake, &r.folder).await?.into_iter().next() {
+    if let Some((other, _)) = crate::ddl::folder_used(lake, &r.folder).await?.into_iter().find(|(_, how)| *how != crate::ddl::Use::Released) {
         return Err(crate::codes::coded("0A000", format!("CREATE TABLE {name} USING {format} FROM '…': its folder data/{}/ is {other}'s (a table's files are its own)", r.folder)));
     }
     meta.publish.clear();
     own_tables(lake).await?;
     let copy = (r.pointer != r.file).then(|| (r.pointer.clone(), bytes));
+    meta.registered = true;
     meta.folder = Some(r.folder);
     meta.ext = Some(crate::table_record::Spec { format: format.into(), urls: vec![r.pointer], options: Default::default() });
     Ok(copy)
