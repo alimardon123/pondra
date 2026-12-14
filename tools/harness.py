@@ -8786,7 +8786,8 @@ def own_iceberg():
     pointer, and Pondra's next read, PyIceberg's planning on the server and its own agree, every snapshot by id too;
     Pondra's INSERT after them goes on top; a column added (update_schema) is the table's column, read and written by both;
     two writers at once, one retrying on 409, each in once; refused by name: an expiry of snapshots, a change of
-    partitioning, a required column, a file outside the table's folder."""
+    partitioning, a required column, a file outside the table's folder; and its small manifests, merged by its upkeep after a
+    restart into a "replace" snapshot, read the same rows by both (12-14 audit M7)."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     from pyiceberg.catalog import load_catalog
@@ -8855,7 +8856,24 @@ def own_iceberg():
         refused["a file outside the table's folder"] = _raises_text(lambda: server.load_table("default.ice").add_files([outside]))
     said = {"an expiry of snapshots": "expiry", "a change of partitioning": "partitioning", "a required column": "added required", "a file outside the table's folder": "folder"}
     checks["refused by name: " + ", ".join(refused)] = all(said[k] in v for k, v in refused.items()) and counted()["n"] == before + 20
-    [x.kill() for x in (a, b)]
+    # (12-14 audit M7: a few INSERTs make small manifests, and then the nodes restart on the lake: a node's first orphan sweep
+    # queues the own tables' upkeep, which merges the small manifests into one "replace" snapshot with the same rows)
+    with server.load_table("default.ice").transaction() as tx:
+        tx.set_properties({"commit.manifest.min-count-to-merge": "3"})
+    for i in range(3):
+        q(f"INSERT INTO ice (id, name) VALUES ({9100 + i}, 'merge')")  # (score, added above, left null)
+    before_merge = (counted()["n"], counted()["s"])
+    [x.stop() for x in (b, a)]  # (stopped, not killed: a node back alone first waits for what a killed leader's followers held)
+    c = Node(lake, A.port, tier_secs=0.5).start()
+    own2 = load_catalog("own2", type="rest", uri=f"http://127.0.0.1:{A.port}", **{"scan-planning-mode": "client", **io})
+    server2 = load_catalog("planned2", type="rest", uri=f"http://127.0.0.1:{A.port}", **io)
+    def replaced():
+        snap = _try(lambda: own2.load_table("default.ice").current_snapshot())
+        return snap is not None and "replace" in str(snap.summary.operation).lower()
+    merged = until(replaced, True, 60)
+    checks["the upkeep merged the small manifests into a replace, with the same rows: PyIceberg's own read, the server's plan and Pondra's count agree"] = \
+        merged and theirs(own2) == theirs(server2) == (counted()["n"], counted()["s"]) == before_merge
+    c.kill()
     ok = all(checks.values())
     print(json.dumps({"own_iceberg": checks, "ok": ok}, indent=1))
     if not ok:
@@ -40520,14 +40538,14 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "attached": 5, "clouds": 5, "ddlgaps": 5, "guard": 5, "learn": 5, "memorylake": 5, "plans": 5, "rejects": 5,
         "scripts": 5, "tiering": 5, "upserts": 5, "use_path": 5, "across": 4, "changes": 4, "fills_big": 4,
         "finishes": 4, "first": 4, "ids": 4, "jsons": 4, "minmax": 4, "registry": 4, "upsert": 4, "bi": 3, "inets": 3,
-        "insert": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2, "external": 2,
-        "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2, "planned": 2,
-        "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2, "table_checks": 2,
-        "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1, "duckdb_forms": 1,
-        "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1, "names": 1, "onerow": 1,
-        "otherviews": 1, "own_iceberg": 1, "owned": 1, "point_upserts": 1, "pooled": 1, "prepared": 1, "registered": 1,
-        "remembered": 1, "rewrites": 1, "row_filters": 1, "signed": 1, "sqla": 1, "synced": 1, "transactions": 1,
-        "uuids": 1, "variables": 1, "vectors": 1, "versions": 1, "withwrites": 1}
+        "insert": 3, "own_iceberg": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2,
+        "external": 2, "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2,
+        "planned": 2, "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2,
+        "table_checks": 2, "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1,
+        "duckdb_forms": 1, "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1,
+        "names": 1, "onerow": 1, "otherviews": 1, "owned": 1, "point_upserts": 1, "pooled": 1, "prepared": 1,
+        "registered": 1, "remembered": 1, "rewrites": 1, "row_filters": 1, "signed": 1, "sqla": 1, "synced": 1,
+        "transactions": 1, "uuids": 1, "variables": 1, "vectors": 1, "versions": 1, "withwrites": 1}
 
 
 def all_tests():
