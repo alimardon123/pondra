@@ -22,7 +22,7 @@ scans src/rerun.rs 2
 scans src/routines.rs 1
 scans src/server.rs 1
 scans src/shares.rs 3
-scans src/tier.rs 4
+scans src/tier.rs 1
 scans src/txn.rs 1
 scans src/udf.rs 1
 scans src/undrop.rs 5
