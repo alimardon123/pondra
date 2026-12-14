@@ -13092,6 +13092,15 @@ mod tests {
             let e = run_sql(&app, &node, "CREATE TABLE r (a INT) USING delta").await.expect_err("a Delta table");
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
             assert!(format!("{e:#}").contains("tables kept as Delta come in 1.1"), "{e:#}");
+            for sql in ["ALTER TABLE r SET USING iceberg LOCATION DEFAULT", "ALTER TABLE IF EXISTS r SET USING iceberg LOCATION '@lake2/sales'"] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains("moving a table's files to another place comes in 1.1"), "{sql}: {e:#}");
+            }
+            // (the plain form is not those words: L1's I12 runs it, and until it lands main answers as it does)
+            if let Err(e) = run_sql(&app, &node, "ALTER TABLE r SET USING iceberg").await {
+                assert!(!format!("{e:#}").contains("moving a table's files"), "the plain form: {e:#}");
+            }
             let e = in_session(&app, "s1", "CREATE TEMPORARY TABLE tt (a INT) USING iceberg").await.expect_err("a temporary table");
             assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
             crate::format::as_if_a_node_knew(&lake, crate::format::OWN_TABLES);
@@ -14795,6 +14804,29 @@ mod tests {
             assert!(run_sql(&app, &node, "ALTER TABLE p USING iceberg").await.is_err(), "USING without SET isn't read");
             assert_eq!(kept_as(&app, "p").await, None);
             assert!(crate::format::of(&app.lake.cat).await.unwrap().format < crate::format::OWN_TABLES, "nothing raised the lake");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// SET ACCESS METHOD is read as SET USING is: `heap` is Pondra's, so on a Pondra table it changes nothing, as `SET USING pondra`
+    /// does (unchanged), and the statement runs through the door (its refusals first, then the reader), not main's parser alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_access_method_heap_runs_as_set_using_pondra_does() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE r (a INT)").await.unwrap();
+            let out = crate::write::on_node(&app, crate::write::parse("ALTER TABLE r SET USING pondra").unwrap(), None, &node).await.unwrap();
+            assert_eq!(out["unchanged"], true, "{out}");
+            let out = crate::write::on_node(&app, crate::write::parse("ALTER TABLE r SET ACCESS METHOD heap").unwrap(), None, &node).await.unwrap();
+            assert_eq!(out["unchanged"], true, "{out}");
+            run_sql(&app, &node, "ALTER TABLE IF EXISTS r SET ACCESS METHOD heap").await.expect("heap runs at the door");
+            let e = run_sql(&app, &node, "ALTER TABLE r SET ACCESS METHOD lance").await.expect_err("a format no table is kept in");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").starts_with("ALTER TABLE … SET ACCESS METHOD lance: tables kept"), "{e:#}");
+            assert_eq!(kept_as(&app, "r").await, None);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
