@@ -476,7 +476,7 @@ def project_check(bin, work, port, checks):
 
     # A skill in prod's workspace that says it uses sales.big (file_uses.rs): a branch is made with it and its uses, and
     # `pondra diff` names it once the branch changes sales.big, below.
-    call("PUT", "/db/prod/files/skills/big/SKILL.md", b"---\nname: big-orders\ndescription: Explain the big orders.\nmetadata:\n  uses: \"sales.big\"\n---\n")
+    call("PUT", "/db/prod/files/skills/big/SKILL.md", b"---\nname: big-orders\ndescription: Explain the big orders.\nmetadata:\n  upstream: \"sales.big\"\n---\n")
     # A branch: a Git branch and a database of its name, prod as it is; its own view and rows.
     made = pondra("branch", "orders-by-channel")
     checks["pondra branch: a git branch and a database named after it, prod as it is"] = "a branch with prod's data" in made \
