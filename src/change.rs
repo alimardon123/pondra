@@ -41,6 +41,7 @@ pub struct Merge {
 pub struct Upsert {
     pub columns: Vec<String>,                               // none: the table's, in order
     pub query: String,                                      // the rows
+    pub parsed: Box<ast::Query>,                            // `query` as parsed (`write::parse`'s tree): every look takes it, none parses `query` again
     pub row: Option<usize>, // its one row's width, when `query` is one row of VALUES that reads nothing but itself (`rules::rows::constant_width`)
     pub on: Vec<String>,                                    // none: the table's key
     pub update: Option<(Vec<(String, String)>, Option<String>)>, // DO UPDATE's column = expression, WHERE (None: DO NOTHING)
@@ -331,10 +332,10 @@ impl Merge {
         }
         if let Some(u) = &self.upsert {
             let (names, said): (Vec<String>, Said) = match u.columns.is_empty() {
-                true => (crate::write::implicit(&table, crate::rules::rows::rows_width(&u.query)).to_vec(), Said::Positional),
+                true => (crate::write::implicit(&table, crate::rules::rows::query_width(&u.parsed)).to_vec(), Said::Positional),
                 false => (u.columns.clone(), Said::Named),
             };
-            let kept: Vec<String> = names.iter().enumerate().filter(|(i, _)| !crate::rules::rows::defaulted(&u.query, *i)).map(|(_, n)| n.clone()).collect();
+            let kept: Vec<String> = names.iter().enumerate().filter(|(i, _)| !crate::rules::rows::defaulted(&u.parsed, *i)).map(|(_, n)| n.clone()).collect();
             if let Some((assigned, _)) = &u.update {
                 match assigned.is_empty() {
                     // (the names its rows give, minus the conflict key: a DEFAULT is not given, so not set either)
@@ -408,8 +409,8 @@ impl Merge {
     /// The name the target is given in the statement, which its SET and its rows call its columns by (`t.v`).
     pub fn alias(&self) -> &str { &self.alias }
 
-    /// The rows an `INSERT … ON CONFLICT` (or `INSERT OR …`) gives, as written; None for a MERGE.
-    pub fn upsert_query(&self) -> Option<&str> { self.upsert.as_ref().map(|u| u.query.as_str()) }
+    /// The rows an `INSERT … ON CONFLICT` (or `INSERT OR …`) gives, as written and as parsed; None for a MERGE.
+    pub fn upsert(&self) -> Option<&Upsert> { self.upsert.as_ref() }
 
     /// Is this a one-row upsert of one key that `txn` works out from the key's row (ADR-036 §6), and with what: the columns
     /// its row gives (`given`) and its SET (`update`). `name` is the table as its lake names it (`ddl::resolve`), `stored` its
@@ -525,7 +526,7 @@ impl Upsert {
     /// The columns the rows give: the statement's own, else the table's first columns, as many as the rows give (`write::implicit`).
     /// The rows must be as wide as those (42601, in Postgres's words, not DataFusion's), and must give the conflict's columns.
     fn given(&self, meta: &TableMeta, target: &str) -> Result<Vec<String>> {
-        let width = crate::rules::rows::rows_width(&self.query);
+        let width = crate::rules::rows::query_width(&self.parsed);
         let given: Vec<String> = match self.columns.is_empty() {
             true => crate::write::implicit(&meta.sql_names(), width).to_vec(), // (SQL's order)
             false => self.columns.clone(),
@@ -601,8 +602,8 @@ async fn session(lake: &Lake, sql: &str, upto: u64, scope: &crate::rights::Scope
 /// leave out a row decided on the rows the upsert writes, `decided`). Both paths of an upsert take them from here:
 /// `txn::upsert_point` for a one-row upsert, before its locks, and `merge`. `meta` is the table as SQL names it, `rules` its
 /// rules, `given` the columns the rows give (`Upsert::given`).
-pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, given: &[String], query: &str, at: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
-    let sql = crate::write::whole_rows_of(lake, name, meta, given, query, scope).await?;
+pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, given: &[String], upsert: &Upsert, at: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
+    let sql = crate::write::whole_rows_of(lake, name, meta, given, &upsert.query, Some(&upsert.parsed), scope).await?;
     let files = FILES.try_with(|f| *f).unwrap_or(false); // (as the planned MERGE reads its files: `session`)
     let (rows, _) = crate::write::rows_of(lake, lake, rules, name, &sql, Some(at), files, crate::rules::How::Proposed, scope).await?.into_parts();
     Ok(rows)
@@ -983,9 +984,9 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             let given = u.given(meta, &m.target)?; // (its width and conflict columns are checked before its rows are worked out)
             let on = u.on_columns(meta, &m.target)?;
             conflict = Some(on.clone());
-            let mut rows = proposed_rows(lake, table, meta, rules, &given, &u.query, upto, scope).await?;
+            let mut rows = proposed_rows(lake, table, meta, rules, &given, u, upto, scope).await?;
             // (one row of VALUES, an ORM's upsert, can't repeat a key: its rows aren't looked at for one)
-            if !crate::rules::rows::one_row(&u.query) && crate::rules::keys::twice(&rows, &on, &[])?.is_some() {
+            if !crate::rules::rows::one_row(&u.parsed) && crate::rules::keys::twice(&rows, &on, &[])?.is_some() {
                 // A DO UPDATE refuses a key a second time, as Postgres does; Postgres lets a second row through when the first
                 // one's DO UPDATE WHERE failed on the existing key, and so is this refusal too.
                 if u.update.is_some() {
@@ -1970,7 +1971,7 @@ mod tests {
     #[test]
     fn an_upsert_is_on_the_key_when_it_conflicts_on_the_key() {
         let k = table(&["id"], &["id", "v"]);
-        let upsert = |on: &[&str]| Upsert { columns: vec![], query: "SELECT 1 AS id, 'a' AS v".into(), row: None, on: on.iter().map(|c| c.to_string()).collect(), update: None };
+        let upsert = |on: &[&str]| Upsert { columns: vec![], query: "SELECT 1 AS id, 'a' AS v".into(), parsed: crate::rules::rows::query("SELECT 1 AS id, 'a' AS v").unwrap(), row: None, on: on.iter().map(|c| c.to_string()).collect(), update: None };
         assert!(upsert_of("k".into(), upsert(&[]), String::new()).on_key(&k), "no conflict target: the key");
         assert!(upsert_of("k".into(), upsert(&["id"]), String::new()).on_key(&k));
         assert!(!upsert_of("k".into(), upsert(&["v"]), String::new()).on_key(&k), "another column");

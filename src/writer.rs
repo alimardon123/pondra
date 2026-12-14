@@ -280,7 +280,7 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
     let query = crate::routines::expand(&app.lake, &query, scope).await?;
     // (a table that moved a column: the query's columns fill SQL's first ones, as an INSERT's do: `write::in_sql_order`)
     let query = match writer.as_ref().map(|w| w.meta()) {
-        Some(m) if m.moved() => crate::write::whole_rows_of(&app.lake, name, m, &crate::write::filled(&app.lake, m, name, &query, scope).await?, &query, scope).await?,
+        Some(m) if m.moved() => crate::write::whole_rows_of(&app.lake, name, m, &crate::write::filled(&app.lake, m, name, &query, scope).await?, &query, None, scope).await?,
         _ => query,
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;

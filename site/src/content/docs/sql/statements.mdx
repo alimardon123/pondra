@@ -894,7 +894,7 @@ A script's blocks, branches, loops, handlers and parallel statements are explain
 
 | Statement | Syntax |
 |---|---|
-| Create a schema | `CREATE SCHEMA [IF NOT EXISTS] s [AUTHORIZATION user]`: the `AUTHORIZATION` owner is accepted and not kept |
+| Create a schema | `CREATE SCHEMA [IF NOT EXISTS] s [AUTHORIZATION user]`: the `AUTHORIZATION` owner is accepted and not kept. Two names are kept (42939): `pondra`, the [system's schema](/pondra/sql/system-tables/), and `extensions`, kept for what extensions keep (their files, and the tables one declares). Neither can be a database's, an attached lake's or a branch's name either |
 | Drop a schema | `DROP SCHEMA [IF EXISTS] s [CASCADE]`. CASCADE also drops the views and materialized views outside it that read it (deepest first); a streaming task outside it refuses it (`2BP01`) before anything is dropped |
 | Make a new lake | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir']`: a lake beside this one, attached. On a [folder of lakes](/pondra/guides/server/) it makes a new served database, and `DROP DATABASE name` drops one, folder and all. A name starting with `_` is refused (42602): the server keeps those for its own folder, `_pondra` |
 | Branch a database | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir'] CLONE base [WITH (schemas = (s, …))] [WITH NO DATA]`: a whole database as `base` is now, no data file copied ([branches](/pondra/guides/environments/)) |

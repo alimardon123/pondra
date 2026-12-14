@@ -26,23 +26,37 @@ pub fn schema_key(s: &str) -> String { format!("ns/{s}") }
 /// The system's schema: `pondra.runs`, `pondra.tasks` and the rest (`query.rs` registers them). No schema of a user's may take
 /// its name (`CREATE SCHEMA`, here, the one step that makes a schema's key), so none of them is ever hidden by one.
 pub const SYSTEM_SCHEMA: &str = "pondra";
+/// The schema kept for what extensions keep: a volume each for their files, and the tables one declares, named after it
+/// (dashboards doc 3, D34). An extension's own step makes it; a user's CREATE SCHEMA doesn't, and nothing of a user's takes
+/// its name (`not_system`), so an extension's place is always free when the first one comes.
+pub const EXTENSIONS_SCHEMA: &str = "extensions";
+
+/// Is `s` a schema no user makes: the system's, or the one kept for extensions?
+pub(crate) fn kept_schema(s: &str) -> bool { s.eq_ignore_ascii_case(SYSTEM_SCHEMA) || s.eq_ignore_ascii_case(EXTENSIONS_SCHEMA) }
 /// What a schema that is not there says (`resolve`, `new_name`): `CREATE SCHEMA` makes one, but pondra is the system's and no one
 /// makes it, so its words name its tables (a write into them is read-only). `path::schema_in` says the same for pondra, and
 /// names the database for any other schema.
-/// Refuses `name` (42939) for a schema, a database or another engine's catalog when it is the system's schema's: any of
-/// them called pondra would hide `pondra.runs` and the rest. `then` says what to do instead.
+/// Refuses `name` (42939) for a schema, a database or another engine's catalog when it is a kept schema's (`kept_schema`):
+/// any of them called pondra would hide `pondra.runs` and the rest, and one called extensions the place extensions keep
+/// their things. `then` says what to do instead.
 pub(crate) fn not_system(name: &str, then: &str) -> Result<()> {
-    match name.eq_ignore_ascii_case(SYSTEM_SCHEMA) {
-        true => Err(crate::codes::coded("42939", format!("pondra is the system's schema (pondra.runs, pondra.tasks, …): {then}"))),
-        false => Ok(()),
+    if name.eq_ignore_ascii_case(SYSTEM_SCHEMA) {
+        return Err(crate::codes::coded("42939", format!("pondra is the system's schema (pondra.runs, pondra.tasks, …): {then}")));
     }
+    if name.eq_ignore_ascii_case(EXTENSIONS_SCHEMA) {
+        return Err(crate::codes::coded("42939", format!("extensions is kept for what extensions keep (their files, and the tables one declares): {then}")));
+    }
+    Ok(())
 }
 
 pub fn no_schema(s: &str) -> String {
-    match s.eq_ignore_ascii_case(SYSTEM_SCHEMA) {
-        true => "pondra is the system's schema: its tables (pondra.runs, pondra.tasks, …) are read-only".into(),
-        false => format!("no schema {s} (CREATE SCHEMA {s})"),
+    if s.eq_ignore_ascii_case(SYSTEM_SCHEMA) {
+        return "pondra is the system's schema: its tables (pondra.runs, pondra.tasks, …) are read-only".into();
     }
+    if s.eq_ignore_ascii_case(EXTENSIONS_SCHEMA) {
+        return "extensions is kept for what extensions keep: an extension makes it, with the tables it declares, and no one else makes anything in it".into();
+    }
+    format!("no schema {s} (CREATE SCHEMA {s})")
 }
 /// A stored view (`CREATE VIEW`) or an external table (`StoredView`): a query with a name, run where it is used.
 pub const QUERIES: Of<StoredView> = Of::new("q/");
@@ -5467,16 +5481,24 @@ mod tests {
         }
     }
 
-    /// A missing schema says how to make it, except pondra, which is the system's: no hint names a statement it refuses.
+    /// A missing schema says how to make it, except the kept ones, pondra (the system's) and extensions (kept for what
+    /// extensions keep): no hint names a statement it refuses.
     #[test]
-    fn a_missing_schema_says_how_to_make_it_but_pondras() {
+    fn a_missing_schema_says_how_to_make_it_but_the_kept_ones() {
         assert_eq!(no_schema("sales"), "no schema sales (CREATE SCHEMA sales)");
         assert_eq!(no_schema("Pondra"), "pondra is the system's schema: its tables (pondra.runs, pondra.tasks, …) are read-only");
         assert_eq!(no_schema("PONDRA"), no_schema("pondra"));
-        // (a schema, a database or another engine's catalog called pondra would hide the system's tables)
-        for name in ["pondra", "Pondra", "PONDRA"] {
+        assert!(no_schema("Extensions").starts_with("extensions is kept for what extensions keep"), "{}", no_schema("Extensions"));
+        assert!(!no_schema("extensions").contains("CREATE SCHEMA"));
+        // (a schema, a database or another engine's catalog called pondra would hide the system's tables; called extensions,
+        // the place extensions keep their things)
+        for name in ["pondra", "Pondra", "PONDRA", "extensions", "EXTENSIONS"] {
             assert_eq!(crate::codes::of(&not_system(name, "x").unwrap_err()), "42939", "{name}");
+            assert!(kept_schema(name), "{name}");
         }
-        not_system("pondras", "x").unwrap();
+        for name in ["pondras", "extension", "my_extensions"] {
+            not_system(name, "x").unwrap();
+            assert!(!kept_schema(name), "{name}");
+        }
     }
 }
