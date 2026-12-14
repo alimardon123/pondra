@@ -8608,8 +8608,8 @@ mod tests {
     }
 
     /// J8 piece 2 (P5): GROUP BYs over an inner join, a keyed table's join, LEFT JOINs (either side preserved), a FULL JOIN
-    /// under an inner one (jf: k its source, which no join pads, F2; c cut through k's equality above it, c's rows with no
-    /// order padded) and a chain of three
+    /// under an inner one (jf: c its source, which no join pads and no key keeps, F2; k cut through c's equality above it,
+    /// k's rows with no order padded) and a chain of three
     /// tables whose third comes in by a WHERE's equality (j3: o, c and k each cut through the one class; 12-12 audit L8),
     /// kept by key (`by_key_over_joins`), hold their queries' rows after each of ten ticks of random commits to every table: rows
     /// in and out, a row's join key moved (to NULL, or to no row's), a group's key moved, a keyed row replaced or deleted,
@@ -8631,7 +8631,7 @@ mod tests {
             ("jk", "tier, n, s", "SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier", "tier"),
             ("jl", "c_id, n, s", "SELECT c.c_id, count(o.o_id) AS n, sum(o.amt) AS s FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id", "c_id"),
             ("jl2", "c_id, seg, n, s", "SELECT o.c_id, c.seg, count(*) AS n, sum(o.amt) AS s FROM o LEFT JOIN c ON o.c_id = c.c_id GROUP BY o.c_id, c.seg", "c_id, seg"),
-            ("jf", "c_id, n, ns, s", "SELECT k.c_id, count(o.o_id) AS n, count(c.seg) AS ns, sum(o.amt) AS s FROM k JOIN (o FULL JOIN c ON o.c_id = c.c_id) ON k.c_id = c.c_id GROUP BY k.c_id", "c_id"),
+            ("jf", "c_id, n, nt, s", "SELECT c.c_id, count(o.o_id) AS n, count(k.tier) AS nt, sum(o.amt) AS s FROM c JOIN (o FULL JOIN k ON o.c_id = k.c_id) ON c.c_id = k.c_id GROUP BY c.c_id", "c_id"),
             ("j3", "c_id, tier, n, s", "SELECT c.c_id, k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id, k WHERE k.c_id = o.c_id GROUP BY c.c_id, k.tier", "c_id, tier"),
         ];
         crate::auth::as_node(async {
