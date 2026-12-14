@@ -1051,7 +1051,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &
     let (written_in, from) = writing_in(lake, sql, scope).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
     o.from = from.clone(); // (made with what `as_written` sets after it, so the view is whole in its first commit)
     o.written = (written_in != sql).then(|| sql.to_string());
-    Box::pin(made(lake, name, &written_in, sql, o, scope)).await?;
+    made(lake, name, &written_in, sql, o, scope).await?;
     if written_in != sql {
         as_written(lake, name, sql, from).await?;
     }
@@ -1083,7 +1083,13 @@ pub(crate) async fn made_from(lake: &Lake, name: &str) -> Result<Vec<String>> {
 }
 
 /// `create`'s view, of its query with its CTEs and plain views written in (`sql`); `as_written` is the query as written.
-pub(crate) async fn made(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Options, scope: &crate::rights::Scope) -> Result<()> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn made<'a>(lake: &'a Lake, name: &'a str, sql: &'a str, as_written: &'a str, o: Options, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(made_body(lake, name, sql, as_written, o, scope))
+}
+
+/// `made`'s body, as its box polls it.
+async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Options, scope: &crate::rights::Scope) -> Result<()> {
     use crate::rules_of_change::{Rule, Step};
     if o.once {
         return crate::once::create(lake, name, sql, o, scope).await; // (`EMIT FINAL`)
@@ -2464,7 +2470,13 @@ pub(crate) async fn cannot_follow(lake: &Lake, table: &str) -> Result<Vec<String
 /// `append`: `table` keeps rows as they come (a table's; a view's that isn't a GROUP BY's partial rows, or that works the groups a
 /// change touches out again); `old`: the change hands its followers the rows it takes back (a table's `$deleted`, a
 /// keyed table's as `Append::followed` gives them; a view's, as `append`). `read`: the views whose entries it read, added to.
-async fn follows(lake: &Lake, table: &str, append: bool, old: bool, read: &mut Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn follows<'a>(lake: &'a Lake, table: &'a str, append: bool, old: bool, read: &'a mut Vec<String>) -> futures::future::BoxFuture<'a, Result<(Vec<String>, Vec<String>)>> {
+    Box::pin(follows_body(lake, table, append, old, read))
+}
+
+/// `follows`'s body, as its box polls it.
+async fn follows_body(lake: &Lake, table: &str, append: bool, old: bool, read: &mut Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
     let (mut not, mut reworked) = (vec![], vec![]);
     for (view, v) in VIEWS.all(&lake.cat).await?.into_iter().filter(|(_, v)| v.follows(table)) {
         let name = view.as_str();
@@ -2478,7 +2490,7 @@ async fn follows(lake: &Lake, table: &str, append: bool, old: bool, read: &mut V
                     reworked.push(name.to_string());
                 }
                 let followed = rework || meta.merge.is_empty();
-                let (n, r) = Box::pin(follows(lake, name, followed, followed, read)).await?;
+                let (n, r) = follows(lake, name, followed, followed, read).await?;
                 not.extend(n);
                 reworked.extend(r);
             }

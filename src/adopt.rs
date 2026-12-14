@@ -285,6 +285,7 @@ pub(crate) fn same(file: &DataType, table: &DataType) -> bool {
 /// the one it wrote, `job`'s, both lake-relative (`data/{folder}/metadata/…`). The leader moves it only while the table's entry
 /// names `from` (`write::record_pointer`, `file`), in one commit with the job's mark.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)] // (a leader refuses what it doesn't know rather than drop it: `txn::Commit::sent`, 12-14 audit H1)
 pub struct Pointer {
     pub table: String,
     pub job: String,
@@ -294,6 +295,10 @@ pub struct Pointer {
     /// the same commit (I9 piece 10, `iceberg_own::add_columns`), so its reads see every field the metadata has.
     #[serde(default)]
     pub columns: Vec<(String, String)>,
+    /// The rows its snapshot added, which a COPY's load record keeps (`copy::entries`, 12-14 audit M3). None: not said (a REST
+    /// commit's, a transaction's, a node's from before), which a load record counts 0 of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u64>,
 }
 
 /// One table's part of a file commit (`file`): the files it puts in, the files it takes out, and
@@ -320,6 +325,8 @@ pub struct FileCommit {
     pub pointer: Option<(String, String)>,
     /// …and the columns its new metadata adds, (name, type), appended to the entry after the pointer's check (`Pointer::columns`).
     pub columns: Vec<(String, String)>,
+    /// …and the rows its snapshot added (`Pointer::rows`), which its job's load record keeps in place of its files' (it has none).
+    pub rows: Option<u64>,
 }
 
 impl FileCommit {
@@ -340,7 +347,13 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
     crate::views::LOCKED.scope(true, file_locked(lake, seq, commits)).await
 }
 
-async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn file_locked<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, commits: &'a [FileCommit]) -> futures::future::BoxFuture<'a, Result<Option<u64>>> {
+    Box::pin(file_locked_body(lake, seq, commits))
+}
+
+/// `file_locked`'s body, as its box polls it.
+async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
     use crate::log::{Append, Filing, Outcome, Src};
     let mut added = vec![];
     for c in commits {
@@ -416,7 +429,7 @@ async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCo
             marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
             let (record, lost) = match crate::copy::load_of(&c.job) {
-                Some(load) => crate::copy::entries(lake, &load, &c.job, c.added.iter().map(|f| f.rows).sum()).await?,
+                Some(load) => crate::copy::entries(lake, &load, &c.job, c.rows.unwrap_or_else(|| c.added.iter().map(|f| f.rows).sum())).await?,
                 None => (vec![], vec![]),
             };
             filings.push(Filing { table: c.table.clone(), meta, added: files, removed: gone, deleted: hit, also: record, gone: lost });

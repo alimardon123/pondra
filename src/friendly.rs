@@ -40,6 +40,14 @@ use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
 fn expr(sql: &str) -> Result<Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?) }
+/// An expression as the front reads it back (`text::print`), for the text a rewrite writes and parses again (`expr`):
+/// sqlparser's own print keeps a literal's `''` as it is, which reads back as another value (12-11 audit M2:
+/// `struct_pack(a := 'x''''y')` was `x'y`).
+struct Printed<'a>(&'a Expr);
+
+impl std::fmt::Display for Printed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&crate::text::print(self.0)) }
+}
 pub(crate) fn query(sql: &str) -> Result<Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
 pub(crate) fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 fn name(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
@@ -1743,7 +1751,7 @@ impl VisitorMut for Friendly {
         }).collect());
         let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
         let wanted = needed || s.projection.iter().any(|i| unnested(i).is_some());
-        let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
@@ -2351,8 +2359,8 @@ fn row_in(e: &Expr) -> Result<Option<String>> {
         return Err(crate::codes::coded("0A000", format!("({}) NOT IN (subquery): a NULL in the subquery changes NOT IN's answer, and NOT EXISTS doesn't keep that: write NOT EXISTS (SELECT 1 … WHERE …) with what a NULL means for you", items.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))));
     }
     let cols: Vec<String> = (1..=items.len()).map(|i| format!("__c{i}")).collect();
-    let same: Vec<String> = items.iter().zip(&cols).map(|(a, c)| format!("__in.{c} = {a}")).collect();
-    Ok(Some(format!("EXISTS (SELECT 1 FROM ({subquery}) AS __in({}) WHERE {})", cols.join(", "), same.join(" AND "))))
+    let same: Vec<String> = items.iter().zip(&cols).map(|(a, c)| format!("__in.{c} = {}", Printed(a))).collect();
+    Ok(Some(format!("EXISTS (SELECT 1 FROM ({}) AS __in({}) WHERE {})", crate::text::print(&**subquery), cols.join(", "), same.join(" AND "))))
 }
 
 /// DuckDB's names for types Pondra has under another name (each DuckDB's own alias: DATETIME is TIMESTAMP, …), by their
@@ -2972,7 +2980,7 @@ fn array_agg_limit(f: &mut Function) -> Option<String> {
     let FunctionArguments::List(l) = &mut f.args else { return None };
     let i = l.clauses.iter().position(|c| matches!(c, FunctionArgumentClause::Limit(_)))?;
     let FunctionArgumentClause::Limit(n) = l.clauses.remove(i) else { return None };
-    Some(format!("array_slice({f}, 1, {n})"))
+    Some(format!("array_slice({}, 1, {})", crate::text::print(&*f), Printed(&n)))
 }
 
 /// A string literal's text.
@@ -3080,6 +3088,8 @@ fn strftime_codes(f: &str, from: Codes, call: &str) -> Result<String> {
 /// `date_sub` (DuckDB's and MySQL's). The text each is, or None: Spark's own `date_add(d, n)` and `datediff(end, start)`
 /// stay as they are, `date_add`'s days as an INT (a literal is a BIGINT, which Spark's doesn't take).
 fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
+    // (each argument as the front reads it back, for the text a rewrite writes: `Printed`)
+    let t: Vec<Printed> = a.iter().map(|e| Printed(e)).collect();
     Ok(Some(match (name, a.len()) {
         // (each format's codes as chrono's: DuckDB's `%f` is microseconds, SQLite's seconds with milliseconds)
         // (a format with no code is its text, as DuckDB writes it: `to_char` would read it as a Postgres template, where
@@ -3087,9 +3097,9 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("strftime", 2) => {
             let (x, chrono) = match (string_of(a[0]), string_of(a[1])) {
                 (_, Some("")) => return Err(crate::codes::coded("22023", format!("{name}: the format is empty"))),
-                (Some(f), None) if f.contains('%') => (a[1], strftime_codes(f, Sqlite, name)?),
-                (_, Some(f)) => (a[0], strftime_codes(f, DuckDb, name)?),
-                _ => return Ok(Some(format!("to_char({}, {})", a[0], a[1]))),
+                (Some(f), None) if f.contains('%') => (&t[1], strftime_codes(f, Sqlite, name)?),
+                (_, Some(f)) => (&t[0], strftime_codes(f, DuckDb, name)?),
+                _ => return Ok(Some(format!("to_char({}, {})", t[0], t[1]))),
             };
             match chrono.contains('%') {
                 true => format!("to_char({x}, {})", quote(&chrono)),
@@ -3101,15 +3111,15 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a list of literal formats, DuckDB's: the first that fits, in order. Each is read as the one-format form reads it;
         // strptime's last one errors where none fits, as DuckDB's does, and the others and try_strptime's are NULL there)
         ("strptime" | "try_strptime", 2) => match (string_of(a[1]), literal_texts(a[1])) {
-            (Some(f), _) => format!("{}({}, {})", if name == "strptime" { "duck_strptime" } else { name }, a[0], quote(&strftime_codes(f, DuckDb, name)?)),
+            (Some(f), _) => format!("{}({}, {})", if name == "strptime" { "duck_strptime" } else { name }, t[0], quote(&strftime_codes(f, DuckDb, name)?)),
             (None, Some(fs)) if !fs.is_empty() => {
                 let last = fs.len() - 1;
                 let mut tries = Vec::new();
                 for (i, f) in fs.iter().enumerate() {
                     let codes = quote(&strftime_codes(f, DuckDb, name)?);
                     tries.push(match name == "strptime" && i == last {
-                        true => format!("duck_strptime({}, {codes})", a[0]),
-                        false => format!("try_strptime({}, {codes})", a[0]),
+                        true => format!("duck_strptime({}, {codes})", t[0]),
+                        false => format!("try_strptime({}, {codes})", t[0]),
                     });
                 }
                 match tries.len() {
@@ -3117,10 +3127,10 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                     _ => format!("coalesce({})", tries.join(", ")),
                 }
             }
-            _ if name == "strptime" => format!("to_timestamp({}, {})", a[0], a[1]),
+            _ if name == "strptime" => format!("to_timestamp({}, {})", t[0], t[1]),
             _ => return Err(crate::codes::coded("0A000", "try_strptime(s, format): the format is a literal, as DuckDB's codes are read")),
         },
-        ("epoch", 1) => format!("date_part('epoch', {})", a[0]),
+        ("epoch", 1) => format!("date_part('epoch', {})", t[0]),
         ("regexp_extract", 2..=4) => {
             // (the third argument a group's number, DuckDB's list of names for a struct of groups, or the options when it
             // is text: `regexp_extract(s, p, 'i')` is the whole match, case aside)
@@ -3138,11 +3148,11 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             // (a NULL pattern is a NULL answer, as a NULL text is)
             let (pattern, given) = match string_of(a[1]) {
-                Some(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", a[0])), // (the whole match is the first group: the pattern's own come after)
-                None => (format!("('(' || {} || ')')", a[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", a[0], a[1])), // (`||`, as concat would read a NULL as '')
+                Some(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", t[0])), // (the whole match is the first group: the pattern's own come after)
+                None => (format!("('(' || {} || ')')", t[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", t[0], t[1])), // (`||`, as concat would read a NULL as '')
             };
-            let flags = flags.map(|f| format!(", {f}")).unwrap_or_default();
-            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN {given} THEN '' END)", s = a[0]);
+            let flags = flags.map(|f| format!(", {}", Printed(f))).unwrap_or_default();
+            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN {given} THEN '' END)", s = t[0]);
             let Some(names) = names else { return Ok(Some(at(group as usize))) };
             // (a struct of the groups by those names, each `''` where nothing matches, NULL for a NULL text)
             if let Some(groups) = string_of(a[1]).and_then(|p| regex::Regex::new(p).ok()).map(|r| r.captures_len() - 1) {
@@ -3160,8 +3170,8 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             if part == "week" && matches!(a[0], Expr::Identifier(i) if i.quote_style.is_none()) {
                 return Err(crate::codes::coded("22023", format!("{name}(week, a, b) counts Sundays crossed in SQL Server and Mondays in Snowflake, so it isn't guessed: date_diff('week', a, b) counts whole weeks, as DuckDB does, and date_diff('day', date_trunc('week', a), date_trunc('week', b)) / 7 the Mondays crossed")));
             }
-            let (from, to) = (a[1], a[2]);
-            let at = |p: &str, x: &Expr| format!("date_part('{p}', {x})");
+            let (from, to) = (&t[1], &t[2]);
+            let at = |p: &str, x: &Printed| format!("date_part('{p}', {x})");
             let n = match part {
                 "year" => format!("{} - {}", at("year", to), at("year", from)),
                 "quarter" => format!("({} * 4 + {}) - ({} * 4 + {})", at("year", to), at("quarter", to), at("year", from), at("quarter", from)),
@@ -3188,14 +3198,14 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("dateadd" | "date_add" | "timestampadd" | "timeadd", 3) => {
             let Some(part) = part_word(a[0], name)? else { return Ok(None) };
             let (n, one) = match part {
-                "quarter" => (format!("CAST({} AS BIGINT) * 3", a[1]), "month"),
-                "week" => (format!("CAST({} AS BIGINT) * 7", a[1]), "day"),
-                p => (format!("CAST({} AS BIGINT)", a[1]), p),
+                "quarter" => (format!("CAST({} AS BIGINT) * 3", t[1]), "month"),
+                "week" => (format!("CAST({} AS BIGINT) * 7", t[1]), "day"),
+                p => (format!("CAST({} AS BIGINT)", t[1]), p),
             };
-            format!("({}) + {n} * INTERVAL '1 {one}'", a[2])
+            format!("({}) + {n} * INTERVAL '1 {one}'", t[2])
         }
-        ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_)) => format!("({}) {} {}", a[0], if name == "date_add" { "+" } else { "-" }, a[1]),
-        ("date_add" | "date_sub", 2) if !matches!(a[1], Expr::Cast { .. }) => format!("{name}({}, CAST({} AS INT))", a[0], a[1]),
+        ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_)) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
+        ("date_add" | "date_sub", 2) if !matches!(a[1], Expr::Cast { .. }) => format!("{name}({}, CAST({} AS INT))", t[0], t[1]),
         _ => return Ok(None),
     }))
 }
@@ -3351,8 +3361,8 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
                     ensure!(f.over.is_none(), "{n}(…) OVER (…): {window}");
                     let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
-                    let (x, by) = (a[0].to_string(), if matches!(n.as_str(), "max" | "min") { a[0].to_string() } else { a[1].to_string() });
-                    let mut only: Vec<String> = f.filter.iter().map(|w| format!("({w})")).collect();
+                    let (x, by) = (crate::text::print(a[0]), crate::text::print(if matches!(n.as_str(), "max" | "min") { a[0] } else { a[1] }));
+                    let mut only: Vec<String> = f.filter.iter().map(|w| format!("({})", Printed(w))).collect();
                     if !n.ends_with("_nulls_last") {
                         only.push(format!("({by}) IS NOT NULL"));
                     }
@@ -3362,7 +3372,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
                     let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
                     *e = grouped(expr(&match many {
-                        true => format!("array_slice(array_agg({x} ORDER BY {order}){only}, 1, {})", a[a.len() - 1]),
+                        true => format!("array_slice(array_agg({x} ORDER BY {order}){only}, 1, {})", Printed(a[a.len() - 1])),
                         false => format!("first_value({x} ORDER BY {order}){only}"),
                     })?);
                 }
@@ -3392,7 +3402,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("list_min" | "list_avg" | "list_product", 1) => f.name = ObjectName::from(vec![Ident::new(n.replacen("list_", "array_", 1))]),
                 // (DuckDB's sum and mean in floating point, a DOUBLE answer: its FILTER, OVER and DISTINCT kept)
                 ("fsum" | "sumkahan" | "kahan_sum" | "favg", 1) => {
-                    let x = format!("CAST({} AS DOUBLE)", a[0]);
+                    let x = format!("CAST({} AS DOUBLE)", Printed(a[0]));
                     f.name = ObjectName::from(vec![Ident::new(if n == "favg" { "avg" } else { "sum" })]);
                     if let FunctionArguments::List(l) = &mut f.args {
                         if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(v))) = l.args.first_mut() {
@@ -3404,7 +3414,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("struct_pack", _) => {
                     let FunctionArguments::List(l) = &f.args else { bail!("struct_pack(name := value, …): each field is a named argument") };
                     let fields = l.args.iter().map(|x| match x {
-                        FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. } => Ok(format!("{}, {v}", quote(&name.value))),
+                        FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. } => Ok(format!("{}, {}", quote(&name.value), Printed(v))),
                         _ => Err(crate::codes::coded("42601", "struct_pack(name := value, …): each field is a named argument, as struct_pack(a := 1, b := 'x')")),
                     }).collect::<Result<Vec<_>>>()?;
                     ensure!(!fields.is_empty(), "struct_pack(name := value, …): a struct has at least one field");
@@ -3414,8 +3424,8 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("struct_insert" | "struct_update", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
                     let FunctionArguments::List(l) = &f.args else { unreachable!() };
                     let parts = l.args.iter().enumerate().map(|(i, x)| match (i, x) {
-                        (0, FunctionArg::Unnamed(FunctionArgExpr::Expr(s))) => Ok(s.to_string()),
-                        (_, FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. }) if i > 0 => Ok(format!("{}, {v}", quote(&name.value))),
+                        (0, FunctionArg::Unnamed(FunctionArgExpr::Expr(s))) => Ok(crate::text::print(s)),
+                        (_, FunctionArg::Named { name, arg: FunctionArgExpr::Expr(v), .. }) if i > 0 => Ok(format!("{}, {}", quote(&name.value), Printed(v))),
                         _ => Err(crate::codes::coded("42601", format!("{n}(s, name := value, …): the struct first, then each field a named argument"))),
                     }).collect::<Result<Vec<_>>>()?;
                     *e = grouped(expr(&format!("{n}({})", parts.join(", ")))?);
@@ -3438,7 +3448,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                             _ => return Err(crate::codes::coded("42601", format!("unnest(x, …) takes recursive := true or false, and max_depth := n: not {x}"))),
                         }
                     }
-                    let x = a[0].to_string();
+                    let x = crate::text::print(a[0]);
                     let inner = match depth {
                         Some(n) => (1..n).fold(x, |x, _| format!("flatten({x})")),
                         None if every => format!("pondra_unnest_deep({x})"),
@@ -3464,8 +3474,8 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let keys = json_path(path)?.join(", ");
                     let call = if n == "json_extract" { "json_get_json" } else { "json_as_text" };
                     *e = grouped(expr(&match keys.is_empty() {
-                        true => a[0].to_string(),
-                        false => format!("{call}({}, {keys})", a[0]),
+                        true => crate::text::print(a[0]),
+                        false => format!("{call}({}, {keys})", Printed(a[0])),
                     })?);
                 }
                 // (Postgres's bytea-only functions read a string literal as their first argument as a bytea, of any
@@ -3559,10 +3569,10 @@ fn json_arrow(e: &Expr) -> Result<Option<String>> {
     }
     let keys = json_path(path)?.join(", ");
     let text = match (keys.is_empty(), matches!(op, BinaryOperator::LongArrow)) {
-        (true, false) => left.to_string(),
-        (true, true) => format!("json_as_text({left})"),
-        (false, false) => format!("json_get_json({left}, {keys})"),
-        (false, true) => format!("json_as_text({left}, {keys})"),
+        (true, false) => crate::text::print(&**left),
+        (true, true) => format!("json_as_text({})", Printed(left)),
+        (false, false) => format!("json_get_json({}, {keys})", Printed(left)),
+        (false, true) => format!("json_as_text({}, {keys})", Printed(left)),
     };
     Ok(Some(text))
 }
@@ -3674,7 +3684,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
                 (None, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) => s.clone(),
                 (None, e) => e.to_string(),
             };
-            (v.expr.to_string(), label)
+            (crate::text::print(&v.expr), label)
         }).collect(),
         (_, Some(found)) => found.into_iter().map(|c| (quote(&c.name), c.name)).collect(),
         (_, None) => bail!("PIVOT: no values found"),
@@ -3696,14 +3706,14 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
         for a in aggregate_functions {
             let Expr::Function(f) = &a.expr else { bail!("PIVOT's aggregates are calls: sum(x), count(*)") };
             let mut f = f.clone();
-            let only = format!("{col} = {v}");
+            let only = format!("{} = {v}", Printed(col));
             f.filter = Some(Box::new(expr(&match &f.filter {
-                Some(w) => format!("({w}) AND {only}"),
+                Some(w) => format!("({}) AND {only}", Printed(w)),
                 None => only,
             })?));
             let agg = match default_on_null {
-                Some(d) => format!("COALESCE({f}, {d})"),
-                None => f.to_string(),
+                Some(d) => format!("COALESCE({}, {})", crate::text::print(&f), Printed(d)),
+                None => crate::text::print(&f),
             };
             let named = match (&a.alias, aggregate_functions.len()) {
                 (Some(n), _) => format!("{label}_{}", n.value),
@@ -3714,7 +3724,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
         }
     }
     ensure!(!items.is_empty(), "PIVOT: no values to pivot on");
-    let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {table} GROUP BY ALL", used.join(", "), items.join(", ")))?;
+    let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {} GROUP BY ALL", used.join(", "), items.join(", "), crate::text::print(&**table)))?;
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
 }
 
@@ -5152,6 +5162,50 @@ mod tests {
         }
         // (beside a name, in one statement the hook reads: SQL Server's TOP stays)
         assert_eq!(crate::parsed::read("SELECT TOP 3 top.x FROM t AS top TABLESAMPLE 10%").unwrap(), generic("SELECT TOP 3 \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"));
+    }
+
+    /// A literal holding `''` keeps its value through each rewrite that writes its arguments as text and parses them again
+    /// (12-11 audit M2): `x''y` stays `x''y`, where sqlparser's own print made it `x'y`. Printed with `text::print`, which
+    /// writes that value back as `'x''''y'`.
+    #[test]
+    fn a_literal_holding_two_quotes_keeps_them_through_each_rewrite() {
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| crate::text::print(&e))
+        };
+        for sql in [
+            "strftime('x''''y', f)",
+            "strptime('x''''y', '%Y')",
+            "strptime('x''''y', f)",
+            "epoch('x''''y')",
+            "regexp_extract('x''''y', '(.)')",
+            "regexp_extract(s, '(.)', 'x''''y')",
+            "date_diff('day', 'x''''y', b)",
+            "dateadd(day, 1, 'x''''y')",
+            "date_add('x''''y', 1)",
+            "arg_max('x''''y', v)",
+            "arg_max(a, v) FILTER (WHERE b = 'x''''y')",
+            "fsum(length('x''''y'))",
+            "struct_pack(a := 'x''''y')",
+            "struct_insert(s, b := 'x''''y')",
+            "struct_insert(named_struct('a', 'x''''y'), b := 1)",
+            "unnest(['x''''y'], max_depth := 2)",
+            "json_extract_string('x''''y', '$.a')",
+            "json_extract_string('x''''y', '$')",
+            "('x''''y', b) IN (SELECT 1, 2)",
+            "(a, b) IN (SELECT 'x''''y', 2)",
+            "array_agg('x''''y' ORDER BY y LIMIT 2)",
+            "'x''''y' ->> '$.a'",
+            "'x''''y' -> '$'",
+        ] {
+            let out = call(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(out.contains("'x''''y'"), "{sql} is {out}");
+        }
+        // (a PIVOT's values and its default, as `pivot` writes its GROUP BY)
+        let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT * FROM t PIVOT (sum(x) FOR g IN ('x''''y') DEFAULT ON NULL ('x''''y'))").unwrap().parse_query().unwrap();
+        let SetExpr::Select(select) = &*q.body else { panic!("a select") };
+        let pivoted = crate::text::print(&pivot(&select.from[0].relation, None).unwrap());
+        assert_eq!(pivoted.matches("'x''''y'").count(), 2, "{pivoted}");
     }
 
     #[test]
