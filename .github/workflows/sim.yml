@@ -10,7 +10,9 @@ name: sim
 # runs every scenario once, each a cluster in one process on paused time: about 5 seconds of a runner's. Every seed
 # that failed is in the run's summary with the command that runs it again anywhere,
 # `PONDRA_SIM_SEED=<seed> cargo test --release --lib -p pondra sim::<scenario>`, and in its part's `sim-failed-<part>`
-# artifact. A pull request that changes this file or tools/sim_seeds.py runs it too, so a broken night shows first.
+# artifact. A part stops at 50 minutes (`--budget`), its last seeds named not run, so it reports before the job's hour
+# would cancel it with no word. A pull request that changes this file or tools/sim_seeds.py runs it too, so a broken
+# night shows first, on seeds of its own (YYYYMMDD5000 on: the night's are 0000 to 1999).
 # Beside it, the Vortex file format's tests (feature `vortex`, which no pull request's build has): its module's and a
 # Vortex table's, written and read back (`write::tests`).
 # By hand: Actions -> sim -> Run workflow (a session gets 403).
@@ -24,9 +26,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: sim
-  cancel-in-progress: false
+concurrency: # (a pull request's run never takes the night's place, and its next push stops it)
+  group: sim-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -50,8 +52,11 @@ jobs:
         name: The library's tests, built
         run: |
           cargo test --release --lib -p pondra --no-run --message-format=json-render-diagnostics > built.json
-          mkdir sim && cp "$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "pondra") | .executable' built.json)" sim/tests
-          echo "from=$(date -u +%Y%m%d)0000" >> "$GITHUB_OUTPUT" # (the night's first seed: every part counts from it)
+          bin=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "pondra") | .executable' built.json)
+          if [ -z "$bin" ] || [ "$(wc -l <<< "$bin")" != 1 ]; then echo "::error::not one test binary of the library in cargo's output: '$bin'"; exit 1; fi
+          mkdir sim && cp "$bin" sim/tests
+          # (the night's first seed, every part counting from it; a pull request's from 5000)
+          echo "from=$(date -u +%Y%m%d)$([ "${{ github.event_name }}" = pull_request ] && echo 5000 || echo 0000)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v6
         with:
           name: sim-tests
@@ -77,8 +82,8 @@ jobs:
         run: |
           chmod +x sim/tests
           from=$(( ${{ needs.build.outputs.from }} + (${{ matrix.part }} - 1) * 250 ))
-          python3 tools/sim_seeds.py --bin sim/tests --from "$from" --count 250 --timeout 300 --out sim-failed-${{ matrix.part }}.json
-      - if: failure()
+          python3 tools/sim_seeds.py --bin sim/tests --from "$from" --count 250 --timeout 300 --budget 3000 --out sim-failed-${{ matrix.part }}.json
+      - if: failure() || cancelled()
         uses: actions/upload-artifact@v6
         with:
           name: sim-failed-${{ matrix.part }}
