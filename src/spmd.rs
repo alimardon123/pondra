@@ -1131,7 +1131,13 @@ async fn planned(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result
 }
 
 /// The slice's query, its tables standing for just their parts.
-async fn shared(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<(SessionContext, datafusion::prelude::DataFrame)> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn shared<'a>(lake: &'a Lake, s: &'a Slice, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<(SessionContext, datafusion::prelude::DataFrame)>> {
+    Box::pin(shared_body(lake, s, scope))
+}
+
+/// `shared`'s body, as its box polls it.
+async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<(SessionContext, datafusion::prelude::DataFrame)> {
     // (as the node's own: a query spreads only when its caller sees everything, `App::here_only_for`; as whoever runs the
     // nodes when it does, so a database attached here that signs in on its own is read as where it was asked: `users::across`)
     let own = crate::auth::Principal::node().scope;

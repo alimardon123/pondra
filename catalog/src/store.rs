@@ -2850,7 +2850,13 @@ impl Lake {
     }
 
     /// `open_polled` and `open_on`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's store.
-    async fn open_with(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
+        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, node))
+    }
+
+    /// `open_with`'s body, as its box polls it.
+    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         let (url, store, bucket) = open_store(url, Some(&node.reaches))?;
         // (what the lake reads and writes, counted into its node's metrics: `Counted`)
         let (store, bucket) = (counted(store, &node.metrics), bucket.map(|(root, whole)| (root, counted(whole, &node.metrics))));
@@ -5089,7 +5095,13 @@ impl Catalog {
     }
 
     /// Write puts and deletes atomically and wait until committed (see `Lake::commits`).
-    pub async fn commit(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<()> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    pub fn commit<'a>(&'a self, puts: Vec<(String, Vec<u8>)>, deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(self.commit_body(puts, deletes))
+    }
+
+    /// `commit`'s body, as its box polls it.
+    async fn commit_body(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<()> {
         Ok(self.write(puts, deletes).await?.await?)
     }
 

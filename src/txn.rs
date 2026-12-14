@@ -435,7 +435,13 @@ impl Alter {
     /// Made to table `name`'s entry `m`, as at once but not written: the puts that go with it (an added column's, `column_added`;
     /// what reads the table by position, `keep_readers`), and those readers. None: it changes nothing (a column dropped IF EXISTS
     /// that isn't there, a type it has, a place it is at). Its `$deleted` table follows the entry the ALTERs make (`ddl::deleted_follows`).
-    async fn made(&self, lake: &Lake, name: &str, m: &mut TableMeta) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn made<'a>(&'a self, lake: &'a Lake, name: &'a str, m: &'a mut TableMeta) -> futures::future::BoxFuture<'a, Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>>> {
+        Box::pin(self.made_body(lake, name, m))
+    }
+
+    /// `made`'s body, as its box polls it.
+    async fn made_body(&self, lake: &Lake, name: &str, m: &mut TableMeta) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
         use crate::ddl::Change;
         let change = match self {
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
@@ -868,7 +874,13 @@ pub(crate) fn looked_up_in(lake: &Lake, ctx: datafusion::prelude::SessionContext
 /// and a transaction's COPY, `write_changes`). A point table's keys (`point_table`, `constraints::pointable`: up to `POINT_KEYS`)
 /// are read at once by `serve::found_many`, as of now; more, or another table, are one query (`by_query`). Both shaped as
 /// `current` shapes a row (`row_schema`), so `change::appends` meets one shape.
-pub(crate) async fn replaced_by(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn replaced_by<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, rows: &'a RecordBatch, at: u64) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
+    Box::pin(replaced_by_body(lake, table, meta, rows, at))
+}
+
+/// `replaced_by`'s body, as its box polls it.
+async fn replaced_by_body(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
     let (rows, _) = last_of_each(rows, key_texts(rows, &meta.key)?)?;
     let keys = rows.project(&meta.key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
     if !(point_table(table, meta) && crate::constraints::pointable(meta, keys.num_rows())) {
@@ -3661,14 +3673,20 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
 /// (12-04 audit M3): the tables made at once for it (a leader that publishes the tables it makes, `--publish`, where its node
 /// didn't: `write::entry_for`) are dropped again when it fails before its commit is in, so a failed COMMIT leaves none behind and
 /// the COMMIT sent again makes them.
-async fn write_changes(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn write_changes<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(write_changes_body(lake, seq, c, turn))
+}
+
+/// `write_changes`'s body, as its box polls it.
+async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
     let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
     let mut done = Done::default();
     let out = write_changes_in(lake, seq, c, turn, &mut done).await;
     if out.is_err() && !done.landed {
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
-            if let Err(e) = Box::pin(crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[])).await {
+            if let Err(e) = crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[]).await {
                 eprintln!("{name}: made at once for a COMMIT that failed, and not dropped again: {e:#}");
             }
         }
@@ -3684,7 +3702,13 @@ struct Done {
     landed: bool,
 }
 
-async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>, done: &mut Done) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn write_changes_in<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>, done: &'a mut Done) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(write_changes_in_body(lake, seq, c, turn, done))
+}
+
+/// `write_changes_in`'s body, as its box polls it.
+async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>, done: &mut Done) -> Result<Value> {
     // The own tables it wrote (I9t), first, before anything else is worked out: each still at the metadata its first INSERT read
     // (40001 otherwise, and nothing is written), its entry moved to the metadata its last INSERT wrote in the commit below
     // (`puts`, written whole or not at all), with a mark of no rows, as `adopt::file`'s, that makes this COMMIT sent again a
@@ -3719,7 +3743,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
                 return Err(moved_away(r));
             }
         }
-        Box::pin(write_changes(lake, seq, early, None)).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
+        write_changes(lake, seq, early, None).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
     }
     // The tables it dropped (step 10, T2), next: each still the table its DROP read (40001 otherwise), worked out as a DROP TABLE
     // outside a transaction is (its checks again, its rows into files and held there), and written in the commit below, so its
@@ -3821,7 +3845,7 @@ async fn write_changes_in(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commi
         };
         let had = m.expect.clone();
         for alter in &a.alters {
-            if let Some((puts, by_position)) = Box::pin(alter.made(lake, &a.name, &mut m)).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))? {
+            if let Some((puts, by_position)) = alter.made(lake, &a.name, &mut m).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))? {
                 alter_puts.extend(puts);
                 readers.extend(by_position);
             }
