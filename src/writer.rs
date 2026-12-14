@@ -63,6 +63,31 @@ pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, delet
 #[cfg(feature = "doors")]
 pub fn may_commit(who: Option<&Principal>, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
 
+/// What another engine's commit does to a table beyond the rows it adds, once it is read (`may_commit_changes`).
+#[derive(Clone, Copy, Default)]
+pub struct Changes {
+    /// A keyed table's rows replace their keys' (the published path's, `iceberg::prepare_as`): UPDATE.
+    pub replaces: bool,
+    /// Rows go: a file taken out, a delete file in or out: DELETE.
+    pub deletes: bool,
+    /// Its definition changes (an own table's schema or properties): DEFINE.
+    pub defines: bool,
+}
+
+/// May `who` (None: the request being served's) commit what another engine's commit does to `table` (`changes`), as a door
+/// asks it (`Via::Door`, which refuses DELETE under a row filter): a published table's (`iceberg::prepare_as`) and an own
+/// table's (`iceberg_own::prepare`) alike. The door asked INSERT first (`may_commit`), before it read the commit; SQL's
+/// ALTER TABLE … ADD COLUMN (`iceberg_own::add_columns`) asks DEFINE alone.
+pub fn may_commit_changes(who: Option<&Principal>, table: &str, changes: Changes) -> Result<()> {
+    use crate::rights::Action;
+    for (asks, action) in [(changes.replaces, Action::Update), (changes.deletes, Action::Delete), (changes.defines, Action::Define)] {
+        if asks {
+            crate::rights::may_via(who, action, crate::rights::Object::Table(table), crate::rights::Via::Door)?;
+        }
+    }
+    Ok(())
+}
+
 /// May `who` make `table` for its rows, or drop it to make it again (ADBC's ingest, modes create and replace): DEFINE on it
 /// (`rights::may`). A door that makes the table a load goes into asks it before it reads a row (`define_for_load`,
 /// `drop_for_load`).
@@ -165,6 +190,11 @@ pub async fn define_table(app: &App, name: &str, body: &str, cluster: bool) -> R
     }
     if !cluster {
         crate::protect::check_table(&app.lake, name).await?; // (it may add columns to a project's table)
+        // (a table made on another engine's metadata is checked where its statement is planned, and its leader takes the check as said:
+        // made by SQL's CREATE alone, on a node, C2)
+        if serde_json::from_str::<serde_json::Value>(body).ok().is_some_and(|s| !s["registered"].is_null()) {
+            return Err(crate::codes::coded("0A000", format!("POST /tables/{name} makes no table on another engine's metadata: CREATE TABLE {name} USING iceberg FROM '…' does, as the Iceberg REST catalog's register")));
+        }
     }
     let _guard = app.lock.lock().await;
     let body = match cluster {

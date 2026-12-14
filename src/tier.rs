@@ -1409,8 +1409,13 @@ pub async fn refresh(lake: &Lake, tables: &tokio::sync::Mutex<Tables>) -> Result
 /// Over every table's entry: `expire_with` over a round's briefs reads only those with garbage due.
 #[cfg(test)]
 pub async fn expire(lake: &Lake, grace_ms: u64) -> Result<()> {
-    let tables: Tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.iter().map(|(k, m)| (k[2..].to_string(), Brief::of(m))).collect();
-    expire_with(lake, grace_ms, &tables, None).await
+    expire_with(lake, grace_ms, &briefs(lake).await?, None).await
+}
+
+/// Every table's brief, from every table's entry read at once (a round's are `refresh`'s, a page at a time).
+#[cfg(test)]
+async fn briefs(lake: &Lake) -> Result<Tables> {
+    Ok(TABLES.all(&lake.cat).await?.into_iter().map(|(name, m)| (name, Brief::of(&m))).collect())
 }
 
 /// `expire`, over the tables as a round knows them (`tier::refresh`): their marks hold the log, and of their entries it
@@ -1484,7 +1489,7 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     deletes.extend(segs.iter().filter(|(_, s)| s.path.is_empty()).map(|(k, _)| data_key(k[2..].parse().unwrap_or(0))));
     // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on. An own table's folder goes whole first (below, I9e).
     #[derive(serde::Deserialize)]
-    struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta }
+    struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta, #[serde(default)] given: bool }
     let now = crate::log::now_ms();
     // (one dropped since a reader started stays: a branch may read its files)
     let dropped = lake.cat.scan::<Kept>("dt/", "dt0").await?;
@@ -1496,14 +1501,15 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     // entry, for the folders in use: only when a kept drop expired.)
     let folder = |k: &str, m: &TableMeta| m.folder.clone().unwrap_or_else(|| k[3..].rsplit_once('/').map_or(k[3..].to_string(), |(n, _)| n.to_string()));
     if dropped.iter().any(|(_, d)| expired(d)) {
-        let live = lake.cat.scan::<TableMeta>("t/", "t0").await?;
-        let used: std::collections::HashSet<String> = live.iter().filter(|(k, _)| !let_gone.contains(&k[2..])).map(|(k, m)| m.folder(&k[2..]).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
+        let live = TABLES.all(&lake.cat).await?;
+        let used: std::collections::HashSet<String> = live.iter().filter(|(n, _)| !let_gone.contains(n.as_str())).map(|(n, m)| m.folder(n).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
         // (I9e) An own table's folder (`TableMeta::kept_by`) holds files only its format's metadata names, which no sweep can
         // tell in use: it goes whole here, before this round's commit deletes the entry, which until then keeps the folder from
         // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
         // keeps its entry, and is tried again next round.
         let mut stays: Vec<String> = vec![];
-        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && d.meta.kept_by().is_some()) {
+        // (I12b: what a give-out kept aside is in its table's folder, its format's: once nothing uses the folder, it goes whole too)
+        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && (d.meta.kept_by().is_some() || d.given)) {
             let f = folder(k, &d.meta);
             if !used.contains(&f) && own_folder_gone(lake, &f, d.at_ms.saturating_add(d.keep_ms)).await.is_err() { // (R4: only what was there by the drop's end)
                 stays.push(k.clone());
@@ -1673,6 +1679,7 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
         Some(at) if at.as_str() == from => *at = to.clone(),
         _ => return Ok(false),
     }
+    crate::table_formats::own_folder(name, &entry, to)?; // (a metadata file in its folder, as every move is: `write::record_pointer`)
     if let Some(ms) = up.past_from_ms {
         let v = lake.visible();
         entry.past_from = Some(entry.past_from.map_or((v, ms), |(a, b)| (a.max(v), b.max(ms))));
@@ -1680,6 +1687,7 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
     let at = crate::log::now_ms();
     entry.garbage.extend(up.gone.iter().map(|p| (p.clone(), at)));
     lake.cat.commit(vec![(key, json(&entry))], &[]).await?;
+    crate::table_formats::hint_own(lake, name);
     Ok(true)
 }
 
@@ -1700,7 +1708,20 @@ async fn own_orphans(lake: &Lake, name: &str, named: &std::collections::HashSet<
     let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
     let pinned = held.map_or(0, |p| p.1) as i64;
     // (as the store lists a path)
-    let named: std::collections::HashSet<String> = named.iter().chain(entry.garbage.iter().map(|(p, _)| p)).map(|p| Path::from(p.as_str()).to_string()).collect();
+    let mut named: std::collections::HashSet<String> = named.iter().chain(entry.garbage.iter().map(|(p, _)| p)).map(|p| Path::from(p.as_str()).to_string()).collect();
+    if let Some((hint, _)) = crate::table_formats::hint_of(&entry, name) {
+        named.insert(Path::from(hint).to_string()); // (the hint readers of the folder read: `table_formats::hint_own`)
+    }
+    // (I12b) What the table had before ALTER TABLE … SET USING gave it to its format, kept aside while a moment before reads it (`ddl::give_out`,
+    // `past::table`), and what those it took the place of had (`in_place_of`): named while kept, as the orphan sweep names a kept drop's
+    // (`in_use`). Once one expires, what only it named goes here a day on.
+    let mut aside = entry.in_place_of.clone();
+    while let Some(key) = aside {
+        let Some(d) = lake.cat.get::<crate::ddl::Dropped>(&key).await? else { break };
+        let was = crate::ddl::aside_name(&key).unwrap_or(name).to_string();
+        in_use(lake, &was, &d.meta, &mut |p: &str| _ = named.insert(Path::from(p).to_string())).await?;
+        aside = d.meta.in_place_of.clone();
+    }
     let folder = format!("data/{}", entry.folder(name));
     let objects: Vec<object_store::ObjectMeta> = lake.store.list(Some(&Path::from(folder))).try_collect().await?;
     for o in objects {
@@ -1720,6 +1741,29 @@ async fn named_deletes(lake: &Lake, meta: &TableMeta) -> Result<std::collections
         named.extend(crate::manifest::files(lake, &m).await?.iter().flat_map(|f| f.delete_files().cloned()));
     }
     Ok(named)
+}
+
+/// (I12b) What entry `m` of table `name` has in use, each object handed to `add` (lake-relative): what an outside view of it keeps
+/// (`outside::View::in_use`), its manifests and the files and delete files they name, its sealed list, its inline and history files with
+/// theirs, its garbage. The orphan sweep's for every table and kept drop of a folder (`collect_orphans`), and an own table's for the entries
+/// its give-out kept aside (`own_orphans`). False: an outside view's couldn't be read (the sweep keeps its derived objects then).
+async fn in_use(lake: &Lake, name: &str, m: &TableMeta, add: &mut (dyn FnMut(&str) + Send)) -> Result<bool> {
+    let named = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
+    let mut read = true;
+    for view in crate::outside::all() {
+        match (view.in_use)(lake, name, m).await {
+            Ok(objects) => objects.iter().for_each(|p| add(p.as_str())),
+            Err(_) => read = false,
+        }
+    }
+    for manifest in crate::manifest::list(lake, m).await? {
+        crate::manifest::files(lake, &manifest).await?.iter().flat_map(named).for_each(|p| add(p.as_str()));
+        add(manifest.path.as_str());
+    }
+    m.sealed.iter().for_each(|s| add(s.list.as_str()));
+    m.files.iter().chain(&m.versions).flat_map(named).for_each(|p| add(p.as_str()));
+    m.garbage.iter().chain(&m.garbage_deletes).for_each(|(p, _)| add(p.as_str()));
+    Ok(read)
 }
 
 /// Delete objects that no catalog entry points to and that are a day old: segments a node wrote
@@ -1758,17 +1802,17 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
         let _ = object_store::ObjectStoreExt::delete(&lake.store, &f).await;
     }
     let key = |raw: &str| Path::from(raw).to_string(); // (a path as the store lists it: a few characters escaped)
-    let mut tables = lake.cat.scan::<TableMeta>("t/", "t0").await?;
-    queue_upkeeps(lake, tables.iter().filter(|(_, m)| m.kept_by().is_some()).map(|(k, m)| (k[2..].to_string(), m.folder(&k[2..]).to_string())).collect())?; // (I9g: the live own tables, before the dropped ones join `tables`: a dropped one's folder goes whole when its drop expires)
+    let mut tables = TABLES.all(&lake.cat).await?;
+    queue_upkeeps(lake, tables.iter().filter(|(_, m)| m.kept_by().is_some()).map(|(n, m)| (n.clone(), m.folder(n).to_string())).collect())?; // (I9g: the live own tables, before the dropped ones join `tables`: a dropped one's folder goes whole when its drop expires)
     for (n, d) in crate::ddl::dropped(lake).await? {
-        tables.push((format!("t/{n}"), d.meta)); // (kept to be undropped: its files are in use)
-        tables.extend(d.deleted.map(|m| (format!("t/{}", crate::sys::deleted(&n)), m)));
+        tables.push((n.clone(), d.meta)); // (kept to be undropped: its files are in use)
+        tables.extend(d.deleted.map(|m| (crate::sys::deleted(&n), m)));
     }
     // (a folder's files are listed by its table, a table kept under its old name's, and its clones)
     let mut folders: std::collections::HashMap<String, Vec<(&str, &TableMeta)>> = Default::default();
-    for (k, m) in &tables {
-        for f in std::iter::once(m.folder(&k[2..])).chain(m.shares.iter().map(String::as_str)) {
-            folders.entry(key(&format!("data/{f}"))).or_default().push((&k[2..], m));
+    for (n, m) in &tables {
+        for f in std::iter::once(m.folder(n)).chain(m.shares.iter().map(String::as_str)) {
+            folders.entry(key(&format!("data/{f}"))).or_default().push((n.as_str(), m));
         }
     }
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
@@ -1784,7 +1828,6 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     };
     for part in due {
         // A Bloom filter of the paths in use there, sized for them (a few megabytes for a million files: ADR-013).
-        let named = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
         // (an outside format's objects a table not published in it has in use, `outside::View::in_use`: Iceberg's that a
         // load of a table served from its record wrote, `d-…` under its metadata/; those of versions before the current one
         // go, as anything else not in use does; none while that fails)
@@ -1799,19 +1842,9 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
             (_, Some(all)) => {
                 let mut used = Seen::of(all.iter().map(|(_, m)| m.files.len() + m.versions.len() + m.garbage.len() + m.garbage_deletes.len() + m.sealed.as_ref().map_or(0, |s| s.files as usize) + 64).sum());
                 for (name, m) in all {
-                    for view in crate::outside::all() {
-                        match (view.in_use)(lake, name, m).await {
-                            Ok(objects) => objects.iter().for_each(|p| used.add(&key(p))),
-                            Err(_) => derived_kept = true,
-                        }
+                    if !in_use(lake, name, m, &mut |p: &str| used.add(&key(p))).await? {
+                        derived_kept = true;
                     }
-                    for manifest in crate::manifest::list(lake, m).await? {
-                        crate::manifest::files(lake, &manifest).await?.iter().flat_map(named).for_each(|p| used.add(&key(&p)));
-                        used.add(&key(&manifest.path));
-                    }
-                    m.sealed.iter().for_each(|s| used.add(&key(&s.list)));
-                    m.files.iter().chain(&m.versions).flat_map(named).for_each(|p| used.add(&key(&p)));
-                    m.garbage.iter().chain(&m.garbage_deletes).for_each(|(p, _)| used.add(&key(p)));
                 }
                 used
             }
@@ -2477,8 +2510,7 @@ mod tests {
         for i in 0..1000 {
             crate::write::create_table(&lake, &format!("t{i}"), r#"{"columns": [["x", "Int64"]]}"#).await?;
         }
-        let briefs = || async { anyhow::Ok(lake.cat.scan::<TableMeta>("t/", "t0").await?.iter().map(|(k, m)| (k[2..].to_string(), Brief::of(m))).collect::<Tables>()) };
-        expire_with(&lake, 0, &briefs().await?, None).await?; // (the first round sweeps for orphans, an hour's: every table's entry)
+        expire_with(&lake, 0, &briefs(&lake).await?, None).await?; // (the first round sweeps for orphans, an hour's: every table's entry)
         let from = lake.visible();
         // (written now: a replaced file stays while a segment kept from before it was let go may name it)
         let seg = Segment { parts: BTreeMap::from([("t0".to_string(), vec![(0, 0, 1)])]), ts_ms: crate::log::now_ms(), ..Default::default() };
@@ -2487,7 +2519,7 @@ mod tests {
         let mut t5 = lake.cat.get::<TableMeta>(&table_key("t5")).await?.unwrap();
         t5.garbage = vec![("data/t5/gone.parquet".into(), 1)]; // (let go long ago: past any grace)
         lake.cat.commit(vec![(table_key("t5"), json(&t5))], &[]).await?;
-        let briefs = briefs().await?;
+        let briefs = briefs(&lake).await?;
         let (reads, writes) = (|| lake.node.metrics.catalog_reads.load(Relaxed), || lake.node.metrics.catalog_writes.load(Relaxed));
         let (r, w) = (reads(), writes());
         expire_with(&lake, 0, &briefs, None).await?;

@@ -276,7 +276,7 @@ fn inlined(d: &Definition, name: &str, path: &mut Vec<String>) -> Result<Expr> {
     let mut aggregates = vec![];
     let mut e = expr.clone();
     let _ = crate::walk::visit_expressions_mut(&mut e, |x: &mut Expr| {
-        if matches!(x, Expr::Function(f) if crate::measures::aggregate(&f.name)) {
+        if matches!(x, Expr::Function(f) if crate::measure_views::aggregate(&f.name)) {
             aggregates.push(std::mem::replace(x, Expr::Identifier(Ident::new(format!("\u{1}{}", aggregates.len())))));
         }
         ControlFlow::<()>::Continue(())

@@ -248,6 +248,7 @@ place engine
 skew engine
 spill engine
 node_metrics engine
+telemetry engine
 each_node engine
 spmd engine
 statement engine
@@ -278,6 +279,26 @@ write engine
 writer engine
 zeros_in engine
 zones engine
+
+# engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,
+# casts and text forms, the column types it names at every door (`statement::Stamps`) and its catalog, the SQL door's
+# information_schema, all registered by the `postgres` built-in (`pg_functions::POSTGRES`). The Postgres door itself (its
+# listener and wire: pg, pg_values, pg_copy) stays on the extensions floor, as `postgres`.
+duck_json engine
+pg_bytea engine
+pg_casts engine
+pg_catalog engine
+pg_column_types engine
+pg_formats engine
+pg_functions engine
+pg_json engine
+pg_json_edit engine
+pg_json_make engine
+pg_json_sets engine
+pg_names engine
+pg_text engine
+pg_trace engine
+pg_types engine
 
 # extensions, built in
 ai extensions:ai
@@ -320,22 +341,7 @@ across extensions:semantic
 publish extensions:semantic
 ossie extensions:semantic
 pg extensions:postgres
-pg_bytea extensions:postgres
-pg_casts extensions:postgres
-pg_catalog extensions:postgres
 pg_copy extensions:postgres
-pg_formats extensions:postgres
-pg_functions extensions:postgres
-pg_column_types extensions:postgres
-duck_json extensions:postgres
-pg_json extensions:postgres
-pg_json_edit extensions:postgres
-pg_json_make extensions:postgres
-pg_json_sets extensions:postgres
-pg_names extensions:postgres
-pg_text extensions:postgres
-pg_trace extensions:postgres
-pg_types extensions:postgres
 pg_values extensions:postgres
 pyfn extensions:python
 python extensions:python

@@ -2012,7 +2012,7 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
     if now > 0 && done.is_none_or(|d| d < now) && r.versions.is_none() {
         // (`at`: a commit after the one `now` is in, which the member's reads take in first)
         let away = crate::views::Away::rerun(view, v, lake.cat.committed(), done, now, turn.due);
-        if let Some(ran) = crate::views::placed(app, &away, crate::views::run_bound(turn.took)).await? {
+        if let Some(ran) = crate::views::placed(app, &away, &v.sql, crate::views::run_bound(turn.took)).await? {
             turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
             return match ran.changed {
                 Some(c) => commit_away(lake, seq, &app.lock, view, job, r, done, now, c, &turn.waited).await,
@@ -2082,8 +2082,8 @@ pub(crate) fn ran_before(r: &Rerun, done: Option<u64>) -> bool {
 /// What a run as of `now` has to work out, from its last run's `done`: None when nothing (no run, no
 /// commit); else what commits (done, now] call for (`Work`), and why, as the run says it: a view kept by key whose change
 /// keeps no first rows goes from the change or whole by what each reads (`rules_of_change::pick`, G1d); a GROUP BY over joins
-/// from the keys its steps touch, or whole where they can't read its change exactly or would read more than a whole run
-/// (`by_steps`).
+/// from the keys its steps touch, or whole where they can't read its change exactly or would read past three quarters of a
+/// whole run (`by_steps`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: Option<u64>, now: u64, fresh: bool, due: bool) -> Result<Option<(Work, String)>> {
     if ran_before(r, done) {
@@ -2173,8 +2173,8 @@ pub(crate) async fn to_run(lake: &Lake, view: &str, v: &View, r: &Rerun, done: O
 /// touch (`touched_joined`), or every key, and why. Every key where its steps can't read its change exactly: it follows
 /// no table it joins, one can't be read as it was at its last run (`whole`: made since, or keyed with no past kept),
 /// another engine's commit took rows out of one since (`filed_out`, F1 item 6), one moved as the run read it (40001,
-/// F1 item 5), or the join rule can't take a step (`step_keys`). And where a run from its keys would read more than a
-/// whole run (`rules_of_change::pick`, F5): besides `change` (`sized`'s), a keyed table's change, read whole as it was
+/// F1 item 5), or the join rule can't take a step (`step_keys`). And where a run from its keys would read past three
+/// quarters of a whole run (`rules_of_change::pick`, F5): besides `change` (`sized`'s), a keyed table's change, read whole as it was
 /// and as it is (`moved_rows`); then what its steps read beside it and its work-out (`joined_reads`), from its change's
 /// spans as the records bound them (`of_records`, J8 P9), no row read. The change is read once, by the run from
 /// its keys; a run sent whole reads none of it to weigh it but its log's part, and that only where it is little.
@@ -2758,9 +2758,10 @@ pub(crate) async fn worked(app: &crate::app::App, view: &str, v: &View, done: Op
 enum Split { Whole, Done(Option<Changed>) }
 
 /// A big run's touched keys split by key range over the members that work runs (`Ranges` over the alike members but the
-/// leader, dealt once for the whole run, so a member that joins or leaves meanwhile can't split one key two ways): each
-/// other member's keys handed to it (`views::fanned`), this member's own and every part not worked out there worked out
-/// here in one go, and the parts unioned into the one `Changed` the leader commits. `Split::Whole` when the run doesn't split:
+/// leader that offer what its functions need, `spmd::offering`, dealt once for the whole run, so a member that joins or
+/// leaves meanwhile can't split one key two ways): each other member's keys handed to it (`views::fanned`), this member's
+/// own and every part not worked out there worked out here in one go, and the parts unioned into the one `Changed` the
+/// leader commits. `Split::Whole` when the run doesn't split:
 /// fewer keys than the line (`split_line`), or fewer than two members to split over.
 async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], why: &str) -> Result<Split> {
     let n: usize = keys.iter().map(|b| b.num_rows()).sum();
@@ -2769,7 +2770,9 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     }
     let me = app.members.me();
     let leader = app.members.leader().addr.clone();
-    let over: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
+    // (and of those, the ones that offer what its functions need, `spmd::offering`: a member without it can't work out its part)
+    let alike: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
+    let (over, ..) = crate::spmd::offering(&*app.members, &app.lake, &v.sql, None, alike).await?;
     if over.len() < 2 || !over.iter().any(|m| m == me) {
         return Ok(Split::Whole);
     }

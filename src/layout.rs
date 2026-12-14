@@ -24,15 +24,18 @@ use std::sync::LazyLock;
 static CREATE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^\s*CREATE\s+(OR\s+REPLACE\s+)?((GLOBAL|LOCAL)\s+)?((TEMP|TEMPORARY|UNLOGGED|TRANSIENT)\s+)?TABLE\b").expect("a regex"));
 static WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(PARTITION|PARTITIONED|CLUSTER|SEQUENCE|TTL|MERGE|USING)\b").expect("a regex"));
 static ALTER: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r#"(?is)^\s*ALTER\s+TABLE\s+(IF\s+EXISTS\s+)?([\w."-]+)\s+(?:(?:MODIFY|SET)\s+)?(TTL|SEQUENCE\s+BY)\s+(.+?)\s*;?\s*$"#).expect("a regex")
+    regex::Regex::new(r#"(?is)^\s*ALTER\s+TABLE\s+(IF\s+EXISTS\s+)?([\w."-]+)\s+(?:(MODIFY|SET)\s+)?(TTL|SEQUENCE\s+BY|USING)\s+(.+?)\s*;?\s*$"#).expect("a regex")
 });
 
 /// The statement with its layout clauses as `WITH (…)` options; as it was when it has none.
 pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
     if let Some(c) = ALTER.captures(sql) {
-        let (option, value) = match c[3].to_uppercase().as_str() {
-            "TTL" => ("ttl", ttl(&expr(&c[4])?)?),
-            _ => ("order_by", column(&expr(&c[4])?, "SEQUENCE BY")?),
+        let (option, value) = match c[4].to_uppercase().as_str() {
+            "TTL" => ("ttl", ttl(&expr(&c[5])?)?),
+            // (I12a: the format that keeps the table's versions from now on, `write::set_using`; said with SET, never without)
+            "USING" if c.get(3).is_some_and(|m| m.as_str().eq_ignore_ascii_case("SET")) => ("table_format", format_word(&c[5], "ALTER TABLE … SET USING")?),
+            "USING" => return Ok(Cow::Borrowed(sql)),
+            _ => ("order_by", column(&expr(&c[5])?, "SEQUENCE BY")?),
         };
         return Ok(Cow::Owned(format!("ALTER TABLE {}{} SET ({option} = {})", c.get(1).map_or("", |m| m.as_str()), &c[2], quoted(&value))));
     }
@@ -80,7 +83,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
         head = close;
     }
     // After them, up to the query (`AS …`) or the end: each clause runs to the next one.
-    const STARTS: [(&str, Option<&str>); 7] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("USING", None), ("WITH", None)];
+    const STARTS: [(&str, Option<&str>); 8] = [("PARTITION", Some("BY")), ("PARTITIONED", Some("BY")), ("CLUSTER", Some("BY")), ("SEQUENCE", Some("BY")), ("TTL", None), ("USING", None), ("FROM", None), ("WITH", None)];
     let starts = |k: usize| STARTS.iter().find(|(a, b)| is(k, a) && b.is_none_or(|b| is(k + 1, b)) && (*a != "WITH" || matches!(solid.get(k + 1).map(|t| &t.token), Some(Token::LParen)))).map(|(a, _)| *a);
     let (mut depth, mut found): (i32, Vec<(&str, usize)>) = (0, vec![]);
     let mut end = solid.len();
@@ -125,13 +128,12 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
             "CLUSTER" => add("cluster_by", exprs(body(2))?.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))?,
             "SEQUENCE" => add("order_by", column(&expr(body(2))?, "SEQUENCE BY")?)?,
             "TTL" => add("ttl", ttl(&expr(body(1))?)?)?,
-            "USING" => {
-                // (the format the table is kept in, I9c: `USING iceberg`, Spark's words; kept.rs refused the formats not made here)
-                let f = body(1).trim();
-                let (first, rest) = f.split_once(char::is_whitespace).map_or((f, ""), |(a, b)| (a, b.trim()));
-                ensure!(!first.is_empty() && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && rest.is_empty(), "CREATE TABLE … USING {first}: {rest} isn't taken here (a table's format is one word; its files stay in the lake)");
-                add("table_format", first.to_ascii_lowercase())?;
-            }
+            "USING" => add("table_format", format_word(body(1), "CREATE TABLE … USING")?)?, // (the format the table is kept in, I9c: `USING iceberg`, Spark's words; kept.rs refused the formats not made here)
+            // (C2: the metadata file another engine wrote in the lake that the table is made on, `USING iceberg FROM '…'`: one quoted path)
+            "FROM" => match solid.get(k + 1).map(|t| &t.token) {
+                Some(Token::SingleQuotedString(path)) if k + 2 == stop => add("metadata", path.clone())?,
+                _ => anyhow::bail!("CREATE TABLE … USING iceberg FROM: the metadata file it is made on, quoted: FROM 'data/t/metadata/00001-….metadata.json'"),
+            },
             _ => kept_with.extend(entries(&solid, *k + 1, &text)),
         }
         cut.push((solid[*k].start, if stop > *k { solid[stop - 1].end } else { solid[*k].start }));
@@ -236,6 +238,14 @@ fn exprs(text: &str) -> Result<Vec<ast::Expr>> {
 
 fn quoted(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 
+/// A table's format as USING names it (`said`: I9c's CREATE TABLE … USING, I12a's ALTER TABLE … SET USING): one word, lower case.
+fn format_word(f: &str, said: &str) -> Result<String> {
+    let f = f.trim();
+    let (first, rest) = f.split_once(char::is_whitespace).map_or((f, ""), |(a, b)| (a, b.trim()));
+    ensure!(!first.is_empty() && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && rest.is_empty(), "{said} {first}: {rest} isn't taken here (a table's format is one word; its files stay in the lake)");
+    Ok(first.to_ascii_lowercase())
+}
+
 /// A `WITH (a = 1, b = '…')` list's entries, as written.
 fn entries(solid: &[Solid], open: usize, text: &Text) -> Vec<String> {
     let Some(close) = closing(solid, open) else { return vec![] };
@@ -316,8 +326,19 @@ mod tests {
     fn using_is_the_table_format_option() {
         assert_eq!(with("CREATE TABLE t (a INT) USING iceberg"), "CREATE TABLE t (a INT) WITH (table_format = 'iceberg')");
         assert_eq!(with("CREATE TABLE t USING Iceberg PARTITION BY a AS SELECT 1 AS a"), "CREATE TABLE t WITH (table_format = 'iceberg', partition_by = 'a') AS SELECT 1 AS a");
+        // (C2: FROM the metadata file the table is made on)
+        assert_eq!(with("CREATE TABLE t USING iceberg FROM 'data/t/metadata/v1.metadata.json'"), "CREATE TABLE t WITH (table_format = 'iceberg', metadata = 'data/t/metadata/v1.metadata.json')");
+        assert_eq!(with("CREATE TABLE IF NOT EXISTS s.t USING iceberg FROM 's3://b/l/data/t/metadata/it''s.metadata.json';"), "CREATE TABLE IF NOT EXISTS s.t WITH (table_format = 'iceberg', metadata = 's3://b/l/data/t/metadata/it''s.metadata.json') ;");
+        assert!(clauses("CREATE TABLE t USING iceberg FROM data").is_err());
+        assert!(clauses("CREATE TABLE t USING iceberg FROM 'a' 'b'").is_err());
+        assert_eq!(with("CREATE TABLE t USING iceberg AS SELECT * FROM a"), "CREATE TABLE t WITH (table_format = 'iceberg') AS SELECT * FROM a");
         // (a join's USING is no table format: it comes after AS)
         assert_eq!(with("CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)"), "CREATE TABLE t AS SELECT * FROM a JOIN b USING (id)");
         assert!(clauses("CREATE TABLE t (a INT) USING iceberg COMMENT 'x'").is_err());
+        // (I12a: SET USING, and only with SET)
+        assert_eq!(with("ALTER TABLE s.t SET USING Iceberg;"), "ALTER TABLE s.t SET (table_format = 'iceberg')");
+        assert_eq!(with("ALTER TABLE IF EXISTS t SET USING delta"), "ALTER TABLE IF EXISTS t SET (table_format = 'delta')");
+        assert_eq!(with("ALTER TABLE t USING iceberg"), "ALTER TABLE t USING iceberg");
+        assert!(clauses("ALTER TABLE t SET USING iceberg now").is_err());
     }
 }

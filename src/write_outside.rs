@@ -214,8 +214,9 @@ async fn delta(lake: &Lake, root: &str, rows: Rows, job: &str, replace: bool, sc
                 if let Some(&v) = newer.txns.get(&app) {
                     return delta_duplicate(lake, root, &app, v, scope).await;
                 }
-                ensure!(newer.metadata["schemaString"] == last.metadata["schemaString"] && newer.metadata["partitionColumns"] == last.metadata["partitionColumns"] && newer.protocol == last.protocol,
-                        "{root}: the table's schema or protocol changed while this INSERT wrote: run it again");
+                if !(newer.metadata["schemaString"] == last.metadata["schemaString"] && newer.metadata["partitionColumns"] == last.metadata["partitionColumns"] && newer.protocol == last.protocol) {
+                    return Err(crate::codes::coded("40001", format!("could not serialize the write into {root}: the table's schema or protocol changed while this INSERT wrote. Run it again")));
+                }
                 version = newer.version + 1;
                 last = newer;
             }
@@ -583,10 +584,7 @@ struct Own<'a> {
 
 impl Own<'_> {
     /// The metadata at `pointer` (lake-relative), and its URL as the next metadata's `metadata-log` names it.
-    async fn read(&self, pointer: &str) -> Result<(String, Value)> {
-        let bytes = self.app.lake.object(pointer).await.with_context(|| format!("{}: reading its metadata {pointer}", self.table))?;
-        Ok((self.app.lake.full(pointer), serde_json::from_slice(&bytes)?))
-    }
+    async fn read(&self, pointer: &str) -> Result<(String, Value)> { crate::table_formats::own_metadata(&self.app.lake, self.table, pointer).await }
 
     /// The pointer moved from the metadata at `at` to `to`, the file `commit_file` put after it (both full URLs): the leader's
     /// answer (`App::record_pointer`).
@@ -607,14 +605,19 @@ impl Own<'_> {
 pub async fn own(app: &crate::app::App, name: &str, names: Option<Vec<String>>, query: Option<&str>, job: &str, scope: &crate::rights::Scope, base: Option<&str>) -> Result<Value> {
     let lake = &app.lake;
     let entry = lake.cat.meta(&crate::store::table_key(name)).await?.with_context(|| format!("no table {name}"))?;
-    let (Some(format), Some(pointer)) = (entry.kept_by(), entry.ext.as_ref().and_then(|s| s.urls.first())) else {
+    let Some(format) = entry.kept_by() else {
         return Err(crate::codes::coded("0A000", format!("{name}: not a table this lake keeps in another format")));
     };
     crate::table_formats::may(name, format, crate::table_formats::Ability::Insert)?; // (TRUNCATE too: its snapshot is this writer's replace, as COPY … TO's OVERWRITE)
-    let folder = format!("data/{}", entry.folder(name));
-    let pointer = base.unwrap_or(pointer.as_str());
-    ensure!(pointer.starts_with(&format!("{folder}/metadata/")) && pointer.ends_with(".metadata.json"), "{name}: {pointer} isn't a metadata file in its folder");
-    let o = Own { app, table: name, folder: format!("{folder}/"), location: lake.full(&folder), staged: base.is_some(), rules: Arc::new(entry.to_rules()?) };
+    let (current, folder) = crate::table_formats::own_pointer(name, &entry)?;
+    let pointer = match base {
+        Some(b) => {
+            crate::table_formats::own_folder(name, &entry, b)?; // (a staged write's base: a metadata file in its folder too)
+            b
+        }
+        None => current,
+    };
+    let o = Own { app, table: name, location: lake.full(folder.trim_end_matches('/')), folder, staged: base.is_some(), rules: Arc::new(entry.to_rules()?) };
     let way = Way::Own(&o);
     let (at, current) = way.kept(o.read(pointer)).await?;
     let rows = match query {
@@ -640,7 +643,8 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
         // (named by the table's metadata, wherever it likes: written only where the caller may write, as its files are read)
         Way::Outside(_) => crate::ext::check_urls(lake, &[format!("{location}/data/").as_str(), format!("{location}/metadata/").as_str()], scope).await?,
         // (an own table's: its own folder, whatever its metadata says)
-        Way::Own(o) => ensure!(location == o.location, "{url}: its metadata's location {location} isn't its folder {}", o.location),
+        // (as the lake reads a URI: an engine's `file:///…` or `s3a://…` names the folder `o.location` names as `/…` or `s3://…`, C2)
+        Way::Own(o) => ensure!(lake.inside(&location).as_deref() == Some(o.folder.trim_end_matches('/')), "{url}: its metadata's location {location} isn't its folder {}", o.location),
     }
     let (schema_json, columns) = crate::read_iceberg::schema_of(&meta)?;
     let df = match rows {
@@ -771,19 +775,21 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                 let (a, m, _) = crate::read_iceberg::current(lake, url, &spec.options, scope).await?;
                 (a, m)
             }
-            Way::Own(o) if o.staged => bail!("{}: the next metadata file it wrote was there already: run the INSERT again", o.table), // (a transaction's base isn't the entry's: never redone on another, I9t)
+            Way::Own(o) if o.staged => return Err(crate::codes::coded("40001", format!("could not serialize the write into {}: the next metadata file it wrote was there already. Run it again", o.table))), // (a transaction's base isn't the entry's: never redone on another, I9t)
             Way::Own(o) if !moved.is_empty() => way.kept(o.read(&moved)).await?,
             Way::Own(o) => {
                 let m = o.app.lake.cat.meta(&crate::store::table_key(o.table)).await?.with_context(|| format!("no table {}", o.table))?;
-                let head = m.ext.as_ref().and_then(|s| s.urls.first()).cloned().with_context(|| format!("{}: no metadata pointer", o.table))?;
-                way.kept(o.read(&head)).await? // (another file was put after `at`, unnamed yet: read where the entry points now)
+                let (head, _) = crate::table_formats::own_pointer(o.table, &m)?;
+                way.kept(o.read(head)).await? // (another file was put after `at`, unnamed yet: read where the entry points now)
             }
         };
         if let Some(s) = done(&meta, job) {
             return Ok(iceberg_duplicate(s));
         }
-        ensure!((meta["table-uuid"].clone(), meta["current-schema-id"].clone(), meta["default-spec-id"].as_i64().unwrap_or(0)) == wrote_for,
-                "{url}: the table was made again, or its schema or partitioning changed, while this INSERT wrote: run it again");
+        if (meta["table-uuid"].clone(), meta["current-schema-id"].clone(), meta["default-spec-id"].as_i64().unwrap_or(0)) != wrote_for {
+            // (40001 as adopt's moved pointer says it: a client runs it again on its own)
+            return Err(crate::codes::coded("40001", format!("could not serialize the write into {url}: the table was made again, or its schema or partitioning changed, while this INSERT wrote. Run it again")));
+        }
     }
 }
 

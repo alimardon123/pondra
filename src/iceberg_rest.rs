@@ -42,13 +42,14 @@ fn rest(_: &crate::statement::App) -> axum::Router<crate::statement::App> {
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}", "POST /v1/{prefix}/namespaces/{namespace}/properties",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
         "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks"];
+        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks", "POST /v1/{prefix}/namespaces/{namespace}/register"];
     axum::Router::new()
         .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {"scan-planning-mode": "server"}, "overrides": {}, "endpoints": endpoints})) }))
         .route("/v1/namespaces", get(namespaces).post(create_namespace))
         .route("/v1/namespaces/{ns}", get(namespace).head(namespace).delete(drop_namespace))
         .route("/v1/namespaces/{ns}/properties", post(namespace_properties))
         .route("/v1/namespaces/{ns}/tables", get(tables).post(create))
+        .route("/v1/namespaces/{ns}/register", post(register))
         .route("/v1/namespaces/{ns}/tables/{table}", get(load).head(exists).post(update).delete(drop_table))
         .route("/v1/namespaces/{ns}/tables/{table}/plan", post(plan))
         .route("/v1/namespaces/{ns}/tables/{table}/tasks", post(tasks))
@@ -351,6 +352,26 @@ async fn create(axum::extract::State(app): axum::extract::State<crate::statement
     Err(refused(500, "ServiceUnavailableException", format!("{name} was made, and isn't published yet: load it again")))
 }
 
+/// `POST /v1/namespaces/{ns}/register`: a table another engine wrote in the lake made Pondra's own, on its metadata file
+/// (`metadata-location`, C2), as `CREATE TABLE t USING iceberg FROM '…'` makes it, run as the caller (one function:
+/// `TableFormat::registered`): its columns that file's, every snapshot checked. The answer is its load. A name that is there is
+/// AlreadyExists; `overwrite` (a table there registered anew) is refused by name, and a file outside the lake names ATTACH.
+async fn register(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>, body: bytes::Bytes) -> Reply {
+    let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
+    let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the table: {e}")))?;
+    let table = asked["name"].as_str().filter(|n| !n.is_empty()).ok_or_else(|| bad("a table without its name".into()))?;
+    let at = asked["metadata-location"].as_str().filter(|m| !m.is_empty()).ok_or_else(|| bad(format!("{table}: register names its metadata-location")))?;
+    if asked["overwrite"].as_bool().unwrap_or(false) {
+        return Err(bad(format!("{table}: register with overwrite isn't taken: DROP TABLE it first, then register it")));
+    }
+    let name = crate::text::join(&schema, table);
+    let sql = format!("CREATE TABLE {} USING iceberg FROM '{}'", sql_name(&app, &parts, &lake, &schema, table), at.replace('\'', "''"));
+    as_caller(&app, &who, &sql, Doing::Other).await?;
+    let mut v = loaded(&lake, &name).await.map_err(|e| refused(500, "ServiceUnavailableException", format!("{name} was registered, and isn't loaded: load it again ({})", crate::codes::said(&e))))?;
+    signing(&mut v, &lake, &ns, table);
+    Ok(axum::Json(v))
+}
+
 /// A staged create's table as the catalog answers it before it is made (`create`): the request's schema with the field ids
 /// Pondra's table will give it (its columns 1…n in order, a list's elements `column::ELEMENTS` past their column's, a struct's fields
 /// `column::field_id`: `iceberg::fields`), its partition
@@ -503,7 +524,7 @@ fn aligned(schema: &Value) -> bool {
 async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, target: &str, lake: &std::sync::Arc<Lake>, name: &str, table: &str, current: &Value, asked: &Value) -> Reply {
     let meta = &current["metadata"];
     let uuid: Vec<Value> = asked["requirements"].as_array().into_iter().flatten().filter(|r| r["type"] == "assert-table-uuid").cloned().collect();
-    requirements(meta, &json!({"requirements": uuid})).map_err(door)?;
+    requirements(name, meta, &json!({"requirements": uuid})).map_err(door)?;
     let publish = crate::iceberg::publishes(lake, name).await;
     let request = replacement(table, asked, meta, &publish);
     let sql = create_sql(target, &request).map_err(|e| bad(crate::codes::said(&e)))?.replacen("CREATE TABLE", "CREATE OR REPLACE TABLE", 1);
@@ -627,6 +648,12 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
 #[cfg(test)]
 pub(crate) async fn update_as(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, table: &str, asked: &Value) -> Reply {
     update(axum::extract::State(app.clone()), axum::Extension(who.clone()), axum::extract::Path((ns.to_string(), table.to_string())), bytes::Bytes::from(asked.to_string())).await
+}
+
+/// The door's transaction as a test asks it (`transaction`).
+#[cfg(test)]
+pub(crate) async fn transaction_as(app: &crate::statement::App, who: &crate::auth::Principal, asked: &Value) -> Result<axum::http::StatusCode, Refusal> {
+    transaction(axum::extract::State(app.clone()), axum::Extension(who.clone()), bytes::Bytes::from(asked.to_string())).await
 }
 
 /// The door's create as a test asks it (`create`).
@@ -901,16 +928,15 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         return replaced(&app, &who, &sql_name(&app, &parts, &lake, &schema, &table), &lake, &name, &table, &current, &asked).await;
     }
     instead(&name, &asked).map_err(door)?;
-    let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
-    if asked["updates"].as_array().is_none_or(|u| u.iter().all(nothing)) {
+    if asked["updates"].as_array().is_none_or(|u| u.iter().all(crate::iceberg::changes_nothing)) {
         // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
         // removes none. Checked, and answered as the table is)
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         return Ok(axum::Json(current));
     }
     if let Some(to) = rollback(&current["metadata"], &asked) {
         let (id, back) = to.map_err(door)?;
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         if current["metadata"]["current-snapshot-id"].as_i64() == Some(id) {
             return Ok(axum::Json(current)); // (main is there already)
         }
@@ -927,12 +953,12 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         // (one engine's change of a table's definition at a time, the cluster over: its requirements are checked against
         // the table as it is once the lock is held, so two changes made from one version can't both pass, audit 12-13 L8)
         let wait = std::time::Duration::from_secs(10);
-        let _held = crate::iceberg::defining(&app, &lake, &name, wait).await.map_err(|e| match crate::codes::of(&e) {
+        let held = crate::iceberg::defining(&app, &lake, &name, wait).await.map_err(|e| match crate::codes::of(&e) {
             "55P03" => conflict(format!("{name}: another engine's change of its definition held it for {}s: send this one again", wait.as_secs())),
             code => exception(code, crate::codes::said(&e), Doing::Commit),
         })?;
         let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
         // (every statement worked out before any runs, each refusal its own; then the properties first, whose values
         // Pondra's SET reads, and the order by the columns as they are named now, ahead of the schema's change: a refusal
@@ -949,6 +975,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         let changed = !sql.is_empty();
         sql.extend(comments);
         for s in &sql {
+            held.renewed();
             as_caller(&app, &who, s, Doing::Commit).await?;
         }
         return published(&lake, &name, &current, changed).await;
@@ -979,7 +1006,7 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
 async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
-    let (mut ready, mut kinds) = (vec![], std::collections::BTreeSet::new());
+    let (mut ready, mut kinds, mut done, mut adds) = (vec![], std::collections::BTreeSet::new(), 0, false);
     for change in asked["table-changes"].as_array().into_iter().flatten() {
         let ns: Vec<&str> = change["identifier"]["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
         let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
@@ -999,8 +1026,13 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         let name = crate::text::join(&schema, table);
         crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
         if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
-            if let crate::iceberg_own::Prepared::Ready(r) = crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
-                ready.push(r);
+            match crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
+                crate::iceberg_own::Prepared::Ready(r) => {
+                    adds |= change["updates"].as_array().is_some_and(|us| us.iter().any(|u| u["action"] == "add-snapshot"));
+                    ready.push(r)
+                }
+                crate::iceberg_own::Prepared::Done(_) => done += 1,
+                crate::iceberg_own::Prepared::Unchanged(_) => {}
             }
             at = Some(lake);
             continue;
@@ -1014,6 +1046,13 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
             commits.push(c);
         }
         at = Some(lake);
+    }
+    // (a transaction's tables move together: some of its snapshots in already and others not is another commit's, as the
+    // leader says of such a batch, `write::record_pointer`. A change with no snapshot beside snapshots in already is the
+    // same transaction sent again, its answer lost: its job hashes the pointer its own move changed, so it reads as new,
+    // and goes in again as it did, 12-13 L1 M1)
+    if done > 0 && adds {
+        return Err(conflict(format!("some of the transaction's tables have its changes in already and others don't, so it isn't the one that went in: {CONFLICT}")));
     }
     if !ready.is_empty() {
         crate::iceberg_own::moved(&app, ready).await.map_err(door)?;
@@ -1110,7 +1149,37 @@ mod tests {
     fn a_default_sort_order_requirement_is_checked() {
         let meta = serde_json::json!({"default-sort-order-id": 1});
         let asked = |id: i64| serde_json::json!({"requirements": [{"type": "assert-default-sort-order-id", "default-sort-order-id": id}]});
-        assert!(crate::iceberg::requirements(&meta, &asked(1)).is_ok());
-        assert!(crate::iceberg::requirements(&meta, &asked(0)).is_err());
+        assert!(crate::iceberg::requirements("t", &meta, &asked(1)).is_ok());
+        assert!(crate::iceberg::requirements("t", &meta, &asked(0)).is_err());
+    }
+
+    /// A commit's requirements, one check for a published table's and an own table's (`iceberg::requirements`): each kind
+    /// Iceberg has, against the metadata, a 409 where one no longer holds; main's snapshot as its ref names it, none where
+    /// it has none; a ref other than main refused by name (400); `assert-create` a 409, the table being there.
+    #[test]
+    fn a_commits_requirements_are_checked_against_its_tables_metadata() {
+        use serde_json::json;
+        let meta = json!({"table-uuid": "u", "current-schema-id": 0, "default-spec-id": 0, "last-partition-id": 999, "last-column-id": 2,
+                          "default-sort-order-id": 0, "current-snapshot-id": 5, "refs": {"main": {"snapshot-id": 5, "type": "branch"}}});
+        let empty = json!({"table-uuid": "u", "current-snapshot-id": -1, "refs": {}});
+        let check = |meta: &serde_json::Value, r: serde_json::Value| crate::iceberg::requirements("t", meta, &json!({"requirements": [r]})).map_err(|(s, body)| (s.as_u16(), body["error"]["message"].as_str().unwrap_or_default().to_string()));
+        for (r, holds) in [
+            (json!({"type": "assert-table-uuid", "uuid": "u"}), true),
+            (json!({"type": "assert-table-uuid", "uuid": "v"}), false),
+            (json!({"type": "assert-current-schema-id", "current-schema-id": 0}), true),
+            (json!({"type": "assert-default-spec-id", "default-spec-id": 1}), false),
+            (json!({"type": "assert-last-assigned-partition-id", "last-assigned-partition-id": 999}), true),
+            (json!({"type": "assert-last-assigned-field-id", "last-assigned-field-id": 3}), false),
+            (json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 5}), true),
+            (json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 4}), false),
+        ] {
+            assert_eq!(check(&meta, r.clone()).map_err(|e| e.0), if holds { Ok(()) } else { Err(409) }, "{r}");
+        }
+        assert_eq!(check(&empty, json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null})), Ok(()), "no snapshot: none");
+        assert_eq!(check(&empty, json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 5})).map_err(|e| e.0), Err(409));
+        let (status, said) = check(&meta, json!({"type": "assert-ref-snapshot-id", "ref": "b1", "snapshot-id": 5})).unwrap_err();
+        assert_eq!((status, said.contains("main alone")), (400, true), "{said}");
+        assert_eq!(check(&meta, json!({"type": "assert-create"})).map_err(|e| e.0), Err(409));
+        assert_eq!(check(&meta, json!({"type": "assert-something"})).map_err(|e| e.0), Err(400));
     }
 }
