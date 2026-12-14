@@ -223,6 +223,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
 /// has the name; nothing is made.
 pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeSet<String>, freed: &BTreeSet<String>) -> Result<Result<(String, Index), String>> {
     let Change::Create { name, table, keys, using, include, predicate, with, if_not_exists } = c else { bail!("an index: not a CREATE INDEX") };
+    if let Some(f) = meta.kept_by() {
+        return Err(TableMeta::kept_elsewhere(&table, f, "an index on it isn't taken yet")); // (I12a: its files are its format's; an index is kept from Pondra's own)
+    }
     let stored = |n: &str| meta.stored(n).map(str::to_string).with_context(|| format!("column \"{n}\" does not exist in {table}"));
     let mut kept = vec![];
     for k in &keys {

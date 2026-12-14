@@ -312,7 +312,7 @@ pub fn definition_of(sql: &str) -> Result<Definition> {
             _ => return Err(refused("a * (name each column it shows)")),
         };
         let aggregate = crate::walk::visit_expressions(expr, |x: &Expr| match x {
-            Expr::Function(f) if crate::measures::aggregate(&f.name) => ControlFlow::Break(()),
+            Expr::Function(f) if crate::measure_views::aggregate(&f.name) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         });
         match aggregate.is_break() {
@@ -395,7 +395,7 @@ fn aggregates(d: &Definition, name: &str, path: &mut Vec<String>, out: &mut Vec<
     let label = crate::at::written_at(name, mods);
     let _ = crate::walk::visit_expressions(expr, |x: &Expr| {
         if let Expr::Function(f) = x {
-            if crate::measures::aggregate(&f.name) {
+            if crate::measure_views::aggregate(&f.name) {
                 let mut plain = f.clone();
                 plain.filter = None;
                 let mut reads = columns_in(&Expr::Function(plain));
@@ -412,7 +412,7 @@ fn aggregates(d: &Definition, name: &str, path: &mut Vec<String>, out: &mut Vec<
     // the measures it names, outside its aggregates
     let mut rest = expr.clone();
     let _ = crate::walk::visit_expressions_mut(&mut rest, |x: &mut Expr| {
-        if matches!(x, Expr::Function(f) if crate::measures::aggregate(&f.name)) {
+        if matches!(x, Expr::Function(f) if crate::measure_views::aggregate(&f.name)) {
             *x = Expr::value(ast::Value::Null);
         }
         ControlFlow::<()>::Continue(())
