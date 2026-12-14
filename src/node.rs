@@ -9742,8 +9742,9 @@ mod tests {
                     let who = crate::routines::Who::signed(node.clone(), node.role, false);
                     let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
                     let answer = answer?.expect("an answer");
-                    let parts: Vec<bytes::Bytes> = answer.encoded().try_collect().await?;
-                    anyhow::Ok((serde_json::from_slice::<serde_json::Value>(&parts.concat())?, chosen.iter().any(|c| c.starts_with("remembered"))))
+                    let body = answer.encoded().try_collect::<Vec<bytes::Bytes>>().await?.concat();
+                    let value = if body.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&body)? }; // (a write's answer: no body)
+                    anyhow::Ok((value, chosen.iter().any(|c| c.starts_with("remembered"))))
                 }
             };
             // (an expression value is never typed: bound into the text, not remembered at first, remembered once asked again)
