@@ -80,14 +80,9 @@ impl std::fmt::Debug for Metrics {
 impl TableProvider for Metrics {
     fn schema(&self) -> SchemaRef { self.schema.clone() }
     fn table_type(&self) -> TableType { TableType::Base }
-    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters.iter().map(|f| match named_tables(f) {
-            Some(_) => TableProviderFilterPushDown::Inexact, // (each still applied: the scan reads only the tables named)
-            None => TableProviderFilterPushDown::Unsupported,
-        }).collect())
-    }
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> { Ok(pushdown(filters)) }
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let wanted = filters.iter().filter_map(named_tables).reduce(|a, b| a.intersection(&b).cloned().collect::<HashSet<String>>()); // (None: every table)
+        let wanted = wanted(filters);
         let failed = |e: anyhow::Error| DataFusionError::External(e.into());
         let (rows, shown) = Box::pin(rows(&self.lake, &self.scope, wanted.as_ref())).await.map_err(failed)?;
         let mut batches = vec![record_batch(&rows).map_err(failed)?];
@@ -102,8 +97,24 @@ impl TableProvider for Metrics {
     }
 }
 
+/// How the `pondra.table_metrics`-style providers (`table_metrics`, `anomalies`, `health`'s keys) take a query's filters: one
+/// that names tables (`named_tables`) is `Inexact` (each still applied: the scan reads only the tables named), any other is
+/// left to DataFusion.
+pub(crate) fn pushdown(filters: &[&Expr]) -> Vec<TableProviderFilterPushDown> {
+    filters.iter().map(|f| match named_tables(f) {
+        Some(_) => TableProviderFilterPushDown::Inexact,
+        None => TableProviderFilterPushDown::Unsupported,
+    }).collect()
+}
+
+/// The tables a query's filters name, ANDed: `Some` of the names the scan reads (an empty set: none), None for every table
+/// (no filter names any).
+pub(crate) fn wanted(filters: &[Expr]) -> Option<HashSet<String>> {
+    filters.iter().filter_map(named_tables).reduce(|a, b| a.intersection(&b).cloned().collect::<HashSet<String>>())
+}
+
 /// The table names a filter names: `table_name = 'x'` (either side of the `=`) and `table_name IN ('a', 'b')`. None for any
-/// other filter, and for a NOT IN (every table stays).
+/// other filter, and for a NOT IN (every table stays). An OR of such filters names the tables of both sides.
 pub(crate) fn named_tables(e: &Expr) -> Option<HashSet<String>> {
     let is_col = |e: &Expr| matches!(e, Expr::Column(c) if c.name == "table_name");
     let text = |e: &Expr| match e {
@@ -111,6 +122,11 @@ pub(crate) fn named_tables(e: &Expr) -> Option<HashSet<String>> {
         _ => None,
     };
     match e {
+        // (DataFusion turns a short IN list into ORs of `=` before pushdown: the names of both sides, when both name tables)
+        Expr::BinaryExpr(b) if matches!(b.op, datafusion::logical_expr::Operator::Or) => match (named_tables(&b.left), named_tables(&b.right)) {
+            (Some(l), Some(r)) => Some(l.union(&r).cloned().collect()),
+            _ => None,
+        },
         Expr::BinaryExpr(b) if matches!(b.op, datafusion::logical_expr::Operator::Eq) => match (is_col(&b.left), text(&b.right), is_col(&b.right), text(&b.left)) {
             (true, Some(s), ..) | (.., true, Some(s)) => Some(HashSet::from([s])),
             _ => None,
@@ -162,6 +178,9 @@ struct Plan {
 /// and one dropped and added again has a new stored name, so it starts anew. The query's own session reads them (no name
 /// registered: its catalog is the query's).
 async fn kept_rows(state: &SessionState, kept: Arc<dyn TableProvider>, schema: &SchemaRef, shown: &HashMap<String, Shown>, wanted: Option<&HashSet<String>>) -> Result<Vec<(RecordBatch, BooleanArray, RecordBatch)>> {
+    if wanted.is_some_and(|w| w.is_empty()) {
+        return Ok(vec![]); // (no table named: nothing read, and no `IN ()`)
+    }
     let has_stored = kept.schema().field_with_name("stored").is_ok(); // (rows kept before stored names have none: NULL)
     let names: Vec<String> = columns().into_iter().map(|(c, _)| c).chain(has_stored.then(|| "stored".to_string())).collect();
     let mut read = SessionContext::new_with_state(state.clone()).read_table(kept)?.filter(col("fact").is_null())?;
@@ -224,14 +243,11 @@ fn stored_name(stored: Option<&str>, name: &str, columns: &HashMap<String, Strin
 async fn rows(lake: &Lake, scope: &Scope, wanted: Option<&HashSet<String>>) -> Result<(Vec<Row>, HashMap<String, Shown>)> {
     let me = crate::naming::lake_name(lake);
     let (mut rows, mut shown) = (vec![], HashMap::new());
-    for o in Box::pin(crate::ddl::listed_for(lake, scope)).await? { // (boxed: a big future)
+    for o in Box::pin(crate::ddl::listed_named(lake, scope, wanted)).await? { // (boxed: a big future; only the tables named, when a filter names some)
         if o.lake != me || o.kind != "table" || o.filtered {
             continue; // (another lake's records are its own; a view keeps no files; a filtered one tells nothing)
         }
         let name = crate::text::join(&o.schema, &o.name);
-        if wanted.is_some_and(|w| !w.contains(&name)) {
-            continue; // (a table no filter names is not read)
-        }
         let Some(meta) = lake.cat.meta(&crate::store::table_key(&name)).await? else { continue };
         rows.extend(versions(&name, &meta, &sealed(lake, &meta).await?, o.shown.as_ref()));
         // (the kept rows it may read: its own and its columns', from when it was made to the oldest its record tells)

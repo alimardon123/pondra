@@ -1781,6 +1781,11 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
 /// - 0 for the rest: views', tasks', Kafka's and `/append`'s producers, and the records of COPY INTO files
 ///   (`job:load:`) and of Iceberg snapshots (`job:iceberg:`), which their own code keeps or expires.
 ///
+/// An own Iceberg table's commit through the REST door (`job:rest:{uuid}:…`, `iceberg_own::job_of`) takes the retry
+/// window: an engine commits every few seconds, and its retry once the commit is in is answered from the table's metadata
+/// (its snapshots there), or is another change (the metadata it was asked on moved). One its caller named
+/// (`job:rest:{uuid}:job:{job}`) is kept as that job is.
+///
 /// The retry window was checked against the paths that send each kind again, not taken on trust:
 /// - an `auto-` id is resent only by its client's own retries (the clients' `retry_secs`, python/pondra/client.py,
 ///   js/index.js), by a fenced `pondra sql` starting over with its job (write.rs ~2299, `PONDRA_JOB` is passed on),
@@ -1810,6 +1815,9 @@ pub fn kept_ms(producer: &str, now: u64) -> u64 {
     }
     if producer.starts_with("job:load:") || producer.starts_with("job:iceberg:") {
         return 0;
+    }
+    if let Some(rest) = producer.strip_prefix("job:rest:") {
+        return rest.split_once(':').and_then(|(_, r)| r.strip_prefix("job:")).map_or_else(retry_ms, named);
     }
     if let Some(job) = producer.strip_prefix("job:") {
         return named(job);

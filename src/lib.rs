@@ -388,6 +388,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod writer;
 #[cfg(feature = "lake")] mod keep_load;
 #[cfg(feature = "lake")] mod write_outside;
+#[cfg(feature = "lake")] mod write_delta; // (the Delta part's writer of its tables, on write_outside's rows and files)
+#[cfg(feature = "lake")] mod write_iceberg; // (the Iceberg part's writer of its tables and of own tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod workspace;
 mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
 
@@ -415,8 +417,6 @@ pub(crate) fn built_in() -> &'static registry::Built {
         &read_delta::DELTA,
         #[cfg(feature = "lake")]
         &catalogs::ICEBERG,
-        #[cfg(feature = "lake")]
-        &write_outside::OUTSIDE_WRITES,
         #[cfg(feature = "lake")]
         &kafka_client::KAFKA,
         #[cfg(feature = "lake")]
