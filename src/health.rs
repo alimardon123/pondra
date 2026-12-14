@@ -90,7 +90,7 @@ pub(crate) async fn keys(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn
     // (each fact's newest row, and its newest that counted: (version, at, rows))
     type Count = (i64, i64, Option<i64>);
     let mut newest: HashMap<(String, String), (Count, Option<Count>)> = HashMap::new();
-    let mut failed: HashMap<(String, String), (i64, String)> = HashMap::new(); // (each fact's newest row that failed to count, and why)
+    let mut failed: HashMap<(String, String), (i64, i64, String)> = HashMap::new(); // (each fact's newest row that failed to count: its version, at, and why)
     let named_none = wanted.is_some_and(|w| w.is_empty()); // (no table named: nothing read, and no `IN ()`)
     let kept_has_note = kept.as_ref().is_some_and(|k| k.schema().field_with_name("note").is_ok());
     if let (Some(kept), false) = (kept, named_none) {
@@ -112,15 +112,15 @@ pub(crate) async fn keys(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn
                 let key = (names.value(i).to_string(), facts.value(i).to_string());
                 let count: Count = (version.value(i), at.value(i), rows.is_valid(i).then(|| rows.value(i)));
                 let e = newest.entry(key.clone()).or_insert((count, None));
-                if count.0 >= e.0 .0 {
-                    e.0 = count;
+                if (count.0, count.1) >= (e.0 .0, e.0 .1) {
+                    e.0 = count; // (the newest version, and at one version the newest row: a count after a failed one)
                 }
                 if count.2.is_some() && e.1.is_none_or(|c| count.0 >= c.0) {
                     e.1 = Some(count);
                 }
                 if let Some(notes) = notes.as_ref().map(|n| n.as_string::<i32>()).filter(|n| !n.is_null(i)) {
-                    if failed.get(&key).is_none_or(|(v, _)| count.0 >= *v) {
-                        failed.insert(key, (count.0, notes.value(i).to_string()));
+                    if failed.get(&key).is_none_or(|(v, at, _)| (count.0, count.1) >= (*v, *at)) {
+                        failed.insert(key, (count.0, count.1, notes.value(i).to_string()));
                     }
                 }
             }
@@ -139,10 +139,10 @@ pub(crate) async fn keys(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn
             let counts = reads(&name) && c.references.as_ref().is_none_or(|(p, _)| reads(p));
             let key = (name.clone(), c.name.clone());
             let (last, count) = newest.get(&key).copied().map_or((None, None), |(last, counted)| (Some(last), counted));
-            let why = failed.get(&key).filter(|(v, _)| last.is_some_and(|l| l.0 == *v)); // (the newest row is a count that failed)
+            let why = failed.get(&key).filter(|(v, at, _)| last.is_some_and(|l| (l.0, l.1) == (*v, *at))); // (the newest row is a count that failed)
             let mut detail = c.def(&crate::objects::ident);
             match (last, why) {
-                (_, Some((v, note))) => detail.push_str(&format!(": could not be counted at version {v}: {note}")),
+                (_, Some((v, _, note))) => detail.push_str(&format!(": could not be counted at version {v}: {note}")),
                 (None, _) => detail.push_str(": not counted yet (the monitors count it within the hour)"),
                 (Some((v, ..)), _) if count.is_none_or(|n| n.0 < v) => detail.push_str(&format!(": not counted at version {v}, its count ran past {} seconds{}", crate::monitors::KEY_CAP.as_secs(),
                     count.map(|n| format!("; the rows are version {}'s", n.0)).unwrap_or_default())),

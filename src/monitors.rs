@@ -169,8 +169,8 @@ struct Counted {
 /// which it moves on), each counted as the node reads it, while `KEY_BUDGET` lasts and at most `most` of them. They are
 /// taken in one order from the one after `after` (the last key fact the previous sweep wrote, as its rows say: `marks`),
 /// wrapping round, so a fact that comes late in the order is counted too (L2). It returns the counts and the last fact it
-/// wrote one of (None: none). A count that fails is written as a row too, with its error (`note`), and counted again when
-/// its version moves, as a timeout is.
+/// wrote one of (None: none). A count that fails is written as a row too, with its error (`note`), once per version, and
+/// tried again at each sweep (an error may pass); a timeout is counted again when its version moves.
 async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counted: &mut HashMap<(String, String), u64>, after: Option<(String, String)>, most: usize) -> Result<(Vec<Counted>, Option<(String, String)>)> {
     let mut objects: Objects = vec![];
     for name in holders {
@@ -223,15 +223,18 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
             Ok(Ok(Some(n))) => (Some(n), None),
             Ok(Ok(None)) => continue, // (a fact with no columns: nothing said)
             Ok(Err(e)) => {
-                let note = format!("{e:#}");
-                if kept.warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), version) != Some(version) {
-                    eprintln!("key fact {} of {object}: its count failed: {note}", c.name); // (once per version)
+                if kept.warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), version) == Some(version) {
+                    continue; // (written and logged at this version already: tried again each sweep, so an error that passes counts then)
                 }
+                let note = format!("{e:#}");
+                eprintln!("key fact {} of {object}: its count failed: {note}", c.name); // (once per version)
                 (None, Some(note))
             }
             Err(_) => (None, None),
         };
-        counted.insert(key.clone(), version);
+        if note.is_none() {
+            counted.insert(key.clone(), version); // (a failed count is not: the next sweep tries it again)
+        }
         out.push(Counted { object: object.clone(), fact: c.name.clone(), version, at: crate::clock::wall_us() as i64, rows, note });
         reached = Some(key); // (the last one written: the rows say it, so a node that starts to lead reads it back)
     }
@@ -290,7 +293,11 @@ async fn marks(lake: &Lake) -> Result<Marks> {
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
     ctx.register_table("__kept", crate::query::named(&ctx, crate::query::table_view(lake, &ctx, TABLE, &meta, false, None, &node).await?, &meta, false)?)?;
     let mut marks = Marks::default();
-    for b in crate::engine::sql(&ctx, "SELECT table_name, fact, max(version) FROM __kept GROUP BY table_name, fact").await?.collect().await? {
+    // (a failed count's row, with its `note`, is no count: the sweep tries it again. A monitors table from before the
+    // column holds no such row)
+    let noted = ctx.table("__kept").await?.schema().has_column_with_unqualified_name("note");
+    let counts = if noted { "SELECT table_name, fact, max(version) FROM __kept WHERE note IS NULL GROUP BY table_name, fact" } else { "SELECT table_name, fact, max(version) FROM __kept GROUP BY table_name, fact" };
+    for b in crate::engine::sql(&ctx, counts).await?.collect().await? {
         let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8); // (text is read as views)
         let (names, facts) = (text(0)?, text(1)?);
         let (names, facts, versions) = (names.as_string::<i32>(), facts.as_string::<i32>(), b.column(2).as_primitive::<Int64Type>());
