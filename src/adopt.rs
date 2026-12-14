@@ -31,8 +31,29 @@ use serde_json::Value;
 /// through `rules::checked` (22001, 22P02, or written the one way; 12-11 audit M5). Nor one with an enum column, named or
 /// inline: no footer says a value is one of its labels, and the Postgres port sends a named one as its type (22P02).
 pub fn fits_as_written(meta: &TableMeta) -> bool {
-    !meta.mapped() && meta.key.is_empty() && (meta.partition.is_none() || Recordings::get().is_some_and(|c| (c.followable)(meta))) && !bucketed(meta) && meta.checks.is_empty() && meta.expect.is_empty() && meta.links().next().is_none()
-        && !meta.list().columns.iter().any(|c| c.labels.is_some() || c.held.as_deref().is_some_and(crate::rules::typed::held))
+    !meta.mapped() && meta.key.is_empty() && (meta.partition.is_none() || Recordings::get().is_some_and(|c| (c.followable)(meta))) && !bucketed(meta) && values_unchecked(meta).is_none()
+}
+
+/// Why no file of the table's can vouch for its values, when none can: the rules `fits_as_written` gives (a column of a held
+/// type, an enum, CHECKs, expectations, FOREIGN KEYs checked on writes), in words a user reads. None when the table has none
+/// of them. Shared with `iceberg_own::prepare`, which refuses an engine's data files for the same reason.
+pub fn values_unchecked(meta: &TableMeta) -> Option<String> {
+    if let Some(c) = meta.list().columns.iter().find(|c| c.held.as_deref().is_some_and(crate::rules::typed::held)) {
+        return Some(format!("its column {} is of type {}", c.name, c.held.as_deref().unwrap_or_default()));
+    }
+    if let Some(c) = meta.list().columns.iter().find(|c| c.labels.is_some()) {
+        return Some(format!("its column {} is an enum", c.name));
+    }
+    if !meta.checks.is_empty() {
+        return Some("it has CHECK constraints".into());
+    }
+    if !meta.expect.is_empty() {
+        return Some("it has expectations".into());
+    }
+    if meta.links().next().is_some() {
+        return Some("it has FOREIGN KEYs checked on writes".into());
+    }
+    None
 }
 
 /// Is a field of the table's partition spec a bucket?

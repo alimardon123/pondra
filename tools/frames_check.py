@@ -127,6 +127,13 @@ def pipelines():
         lambda o, u, q: o.select("id", pl.col("item").is_in(["tea", "bun"]).alias("a"), pl.col("price").is_between(5, 10).alias("b"), pl.col("qty").is_null().alias("c"), pl.col("qty").fill_null(-1).alias("d")))
     add("is_in a frame: IN (its query)", lambda c, o, u, q: o.filter(col("user").is_in(u.filter(col("tier") == "gold").select("user"))).select("id", "user"),
         lambda o, u, q: o.filter(pl.col("user").is_in(u.filter(pl.col("tier") == "gold").select("user").collect().to_series())).select("id", "user"))
+    # A negated is_in keeps the rows not found, also over a NULL on the right (SQL's NOT IN would keep none).
+    add("negated is_in over a list with a NULL: the rows not found are kept", lambda c, o, u, q: o.filter(~col("qty").is_in([1, None])).select("id", "qty"),
+        lambda o, u, q: o.filter(~pl.col("qty").is_in([1, None])).select("id", "qty"))
+    # (the frame holds 5..9 and NULLs: qty 0..4 are not found, and a NULL in the frame must not make them NULL)
+    add("negated is_in over a frame whose column holds a NULL: the rows not found are kept",
+        lambda c, o, u, q: o.filter(~col("qty").is_in(o.filter(col("id") < 300).select(when(col("qty") > 4).then(col("qty")).otherwise(lit(None)).alias("qty")))).select("id", "qty"),
+        lambda o, u, q: o.filter(~pl.col("qty").is_in(o.filter(pl.col("id") < 300).select(pl.when(pl.col("qty") > 4).then(pl.col("qty")).otherwise(pl.lit(None)).alias("qty")).collect().to_series())).select("id", "qty"))
     add("fill_null over the frame, drop_nulls", lambda c, o, u, q: o.fill_null(0).drop_nulls("region"),
         lambda o, u, q: o.fill_null(0).drop_nulls("region"))
     add("str: case, contains, starts_with, len, slice, replace_all", lambda c, o, u, q: o.select("id", col("item").str.to_uppercase().alias("up"), col("item").str.contains("ea").alias("ea"),

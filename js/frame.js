@@ -154,10 +154,11 @@ export class Expr {
 
   cast(dtype) { return new Expr(castSql(this.sql, sqlType(dtype)), this.name); }
 
-  /** In a list of values (none: false), or in a frame's rows: `IN (its query)`, as Python's `is_in`. */
+  /** In a list of values (none: false), or in a frame's rows: `IN (its query)`, as Python's `is_in`. NULLs on the right are left out (Polars keeps the rows not found). */
   isIn(values) {
-    if (values instanceof Frame) return new Expr(`(${this.sql} IN (${values._sqlNow("isIn")}))`, this.name);
-    return values.length ? new Expr(`(${this.sql} IN (${values.map((v) => literal(v)).join(", ")}))`, this.name) : lit(false).alias(this.name);
+    if (values instanceof Frame) return new Expr(`(${this.sql} IN (SELECT v FROM (${values._sqlNow("isIn")}) AS t(v) WHERE v IS NOT NULL))`, this.name);
+    const vals = values.filter((v) => v != null);
+    return vals.length ? new Expr(`(${this.sql} IN (${vals.map((v) => literal(v)).join(", ")}))`, this.name) : lit(false).alias(this.name);
   }
 
   isBetween(lower, upper, { closed = "both" } = {}) {

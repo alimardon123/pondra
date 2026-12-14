@@ -98,7 +98,8 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
         }
         None => vec![],
     };
-    let changes = verified(lake, name, &folder, &current, &snapshots, &schemas).await?;
+    let unchecked = crate::adopt::values_unchecked(meta);
+    let changes = verified(lake, name, &folder, &current, &snapshots, &schemas, unchecked.as_deref()).await?;
     // (INSERT the door asked of every commit first: `writer::may_commit`; rows taken out, or deleted, DELETE; the definition, DEFINE)
     let defines = updates.iter().any(|u| DEFINES.iter().any(|a| u["action"] == *a));
     crate::writer::may_commit_changes(Some(who), name, crate::writer::Changes { deletes: changes, defines, ..Default::default() }).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
@@ -361,7 +362,7 @@ fn lowest_id(f: &Value) -> i64 { crate::read_iceberg::field_ids(&json!([f])).int
 /// Whether any of them changes the rows already there (a file taken out, a delete file added or taken out, a manifest of
 /// the one before let go of without its files carried): DELETE then, beside the INSERT every commit asks. Its summary's
 /// `operation` isn't read for that.
-async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots: &[&Value], schemas: &HashSet<i64>) -> Result<bool, Refusal> {
+async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots: &[&Value], schemas: &HashSet<i64>, unchecked: Option<&str>) -> Result<bool, Refusal> {
     let known: HashSet<i64> = meta["snapshots"].as_array().into_iter().flatten().filter_map(|s| s["snapshot-id"].as_i64()).collect();
     let (mut parent, mut seq) = (main_of(meta), meta["last-sequence-number"].as_i64().unwrap_or(0));
     let mut parent_list = match parent {
@@ -477,7 +478,13 @@ async fn verified(lake: &Lake, name: &str, folder: &str, meta: &Value, snapshots
                 match status {
                     // (a file it adds is a new one: one the table has would be read twice)
                     1 if was.is_some() => return Err(bad(format!("{name}: snapshot {id} adds {file}, a file the table has already"))),
-                    1 if content == 0 => {}
+                    // (a file's rows are no check of the table's values: where the table has rules a file can't vouch for, SQL's INSERT
+                    // writes them, and checks each row)
+                    1 if content == 0 => {
+                        if let Some(why) = unchecked {
+                            return Err(bad(format!("{name}: snapshot {id} adds {file}, and {why}: no file says its rows keep that, so write them with SQL's INSERT (through Pondra's Postgres port, Flight or an engine's JDBC), which checks each row")));
+                        }
+                    }
                     0 => {
                         // (a file of the table's carried into a manifest merged: the one the snapshot before has, as it has it,
                         // out of a manifest the snapshot doesn't keep, else it is listed twice)

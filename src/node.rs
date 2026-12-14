@@ -13142,14 +13142,22 @@ mod tests {
                 async move { lake.put(path, bytes).await.unwrap() }
             };
             let hadoop = "data/ev/metadata/v7.metadata.json";
-            put(hadoop, &v).await;
+            // (an engine's table: its snapshots' summaries name no `pondra.` key, as Pondra's do)
+            let theirs = |mut v: serde_json::Value| {
+                for s in v["snapshots"].as_array_mut().unwrap() {
+                    s["summary"] = serde_json::json!({"operation": "append"});
+                }
+                v
+            };
+            let foreign = theirs(v.clone());
+            put(hadoop, &foreign).await;
             let mut old = v.clone();
             old["format-version"] = 1.into();
             put("data/ev/metadata/00050-v1.metadata.json", &old).await;
             let mut moved = v.clone();
             moved["location"] = lake.full("data/elsewhere").into();
             put("data/ev/metadata/00051-moved.metadata.json", &moved).await;
-            let mut other = v.clone();
+            let mut other = theirs(v.clone());
             other["location"] = lake.full("data/other").into();
             put("data/other/metadata/00001-other.metadata.json", &other).await;
             let refused = |sql: String, code: &'static str, words: &'static str| {
@@ -13170,6 +13178,8 @@ mod tests {
             refused(from("data/other/metadata/00001-other.metadata.json"), "0A000", "a manifest list outside its folder's metadata/").await;
             refused(format!("CREATE TABLE r (a INT) USING iceberg FROM '{pointer}'"), "42601", "takes its columns from that file").await;
             refused(format!("CREATE TABLE r USING pondra FROM '{pointer}'"), "0A000", "USING iceberg FROM").await;
+            // (`ev` is dropped, its folder's last metadata still there: its snapshots are Pondra's, named by their summaries' `pondra.job`)
+            refused(format!("CREATE TABLE r USING iceberg FROM '{pointer}'"), "0A000", "pondra.job").await;
             // (a table whose data files the orphan pass swept before it was registered: its refusal says to register within a day)
             run_sql(&app, &node, "CREATE TABLE swept (id BIGINT) USING iceberg").await.unwrap();
             run_sql(&app, &node, "INSERT INTO swept VALUES (1)").await.unwrap();
@@ -13178,7 +13188,12 @@ mod tests {
             for f in under(&app, "data/swept").await.into_iter().filter(|f| !f.contains("/metadata/")) {
                 lake.delete(&f).await;
             }
-            refused(from(&swept), "58P01", "register a table within a day of its engine writing it").await;
+            refused(from(&swept), "0A000", "written by Pondra (its summary names pondra.job)").await;
+            // (the same file as an engine leaves it, beside it: its swept data file is named)
+            let file = theirs(serde_json::from_slice(&lake.object(&swept).await.unwrap()).unwrap());
+            let engines = "data/swept/metadata/00002-theirs.metadata.json";
+            lake.put(engines, serde_json::to_vec(&file).unwrap()).await.unwrap();
+            refused(from(engines), "58P01", "register a table within a day of its engine writing it").await;
             assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("r")).await.unwrap().is_none(), "nothing made");
             // (the leader takes a definition's check as its statement made it, once its file reads the same: a file changed since is 40001,
             // a pointer outside its folder refused)
@@ -13196,7 +13211,7 @@ mod tests {
             assert_eq!((m.kept_by(), m.folder("ev2")), (Some("iceberg"), "ev"));
             let at = m.ext.as_ref().unwrap().urls[0].clone();
             assert!(at.starts_with("data/ev/metadata/00007-") && at.ends_with(".metadata.json"), "{at}");
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&lake.object(&at).await.unwrap()).unwrap(), v, "a copy of the file given");
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&lake.object(&at).await.unwrap()).unwrap(), foreign, "a copy of the file given");
             let stem = at.rsplit('/').next().unwrap().trim_end_matches(".metadata.json").to_string();
             assert_eq!(hint_settles(&app, "ev2").await, stem, "its version hint names its pointer");
             let described = run_sql(&app, &node, "DESCRIBE ev2").await.unwrap();
@@ -15648,6 +15663,27 @@ mod tests {
             let mapping: Vec<serde_json::Value> = serde_json::from_str(m["properties"]["schema.name-mapping.default"].as_str().unwrap()).unwrap();
             assert!(mapping.iter().any(|e| e["names"] == json!(["d"]) && e["field-id"] == d_id), "{mapping:?}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice WHERE d IS NULL").await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// An engine's data file can't vouch for an own table's values where the table has a column of a held type (`adopt::values_unchecked`):
+    /// a uuid column. The commit that adds such a file is refused by name, and nothing goes in: SQL's INSERT checks each row.
+    /// (An own table takes no CHECK, so that rule has no case here.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_engines_files_are_refused_where_an_own_tables_values_need_a_row_read() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ids (id uuid, v BIGINT) USING iceberg").await.unwrap();
+            let (f, r, b) = engine_parquet(&app, "ids", "bad.parquet", vec![("id", 1, texts_of(vec!["NOT-A-UUID"])), ("v", 2, longs(vec![1]))]).await;
+            let asked = engine_commit(&app, "ids", &[(0, &f, r, b, "PARQUET")], "append").await;
+            let (status, said) = door_commit(&app, &node, "ids", &asked).await.expect_err("a uuid column's values");
+            assert_eq!(status, 400, "{said}");
+            assert!(said.contains("its column id is of type uuid"), "{said}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ids").await.unwrap(), "0", "nothing the refusal asked went in");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
