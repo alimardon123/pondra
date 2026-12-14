@@ -286,7 +286,7 @@ unless an endpoint is set. The variables are OpenTelemetry's own, and the node r
 |---|---|---|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none | the collector's base URL. The node posts its metrics to `/v1/metrics` under it |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | none | the full URL the metrics are posted to, taken as it is. It wins over the base URL |
-| `OTEL_EXPORTER_OTLP_HEADERS` | none | headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | none | headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d`. A push follows a redirect only on its endpoint's own scheme, host and port, so these headers never reach another host |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | how often a node pushes, in milliseconds |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | how long a push may take, in milliseconds |
 | `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/json` | the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each metrics push, or for the spans sends none, saying so once in the node's log; the message names the variable |
@@ -349,7 +349,7 @@ metrics have.
 
 | Span | Kind | Made for | Attributes |
 |---|---|---|---|
-| the statement's first word, upper case (`SELECT`, `INSERT`) | server | each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own | `db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE |
+| the letters its statement starts with, upper case (`SELECT`, `INSERT`; `STATEMENT` when it starts with none) | server | each statement a door was sent. A statement inside another (a procedure's, a script's) has none of its own | `db.system.name` (`pondra`), `db.namespace` (the lake's name), `db.operation.name`, `pondra.door` (the door it came in by, as the audit log names it), `pondra.outcome` (`ok`, `failed`, `refused` or `stopped`), `db.response.returned_rows` when the statement says how many, and on a failure `db.response.status_code` and `error.type`, both the SQLSTATE |
 | `pondra.job` followed by the job's kind | internal | each background job's run that failed or took 10 ms or more, but the telemetry push's own. A run that finds nothing to do takes far less, and an idle node makes about ten a second | `pondra.job` (the kind) |
 
 A span whose statement failed has the status error. Neither the statement's text nor an error's message is sent: the text is

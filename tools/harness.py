@@ -14738,20 +14738,32 @@ def max_rows():
     except Exception as e:
         pg_returned["error"] = str(e)[:300]
     pg_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
-    fl_returned = {}  # (the 12-13 audit M6's Flight half: an update's count is the rows written, `statement::run_count`)
+    pg_with = {}  # (the 12-14 audit M9: a writing WITH's RETURNING counts as a bare one does)
     try:
         as_(boss, "DELETE FROM u")
-        conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW}, autocommit=True)  # (else ADBC opens a transaction, rolled back at close)
-        try:
-            cur = conn.cursor()  # (held: a cursor let go closes its statement)
-            cur.adbc_statement.set_sql_query("INSERT INTO u SELECT id FROM t RETURNING id")
-            fl_returned["update count"] = cur.adbc_statement.execute_update()
-            cur.close()
-        finally:
-            conn.close()
+        pc = pg()
+        cur = pc.execute("WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")
+        pg_with.update(rows=len(cur.fetchall()), tag=cur.statusmessage)
+        pc.close()
     except Exception as e:
-        fl_returned["error"] = str(e)[:300]
-    fl_returned["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+        pg_with["error"] = str(e)[:300]
+    pg_with["count"] = as_(boss, "SELECT count(*) AS n FROM u")
+    fl_returned = {}  # (the 12-13 audit M6's Flight half, and the 12-14 audit M9's WITH: an update's count is the rows written, `statement::run_count`)
+    for form, q in [("bare", "INSERT INTO u SELECT id FROM t RETURNING id"), ("with", "WITH src AS (SELECT id FROM t) INSERT INTO u SELECT id FROM src RETURNING id")]:
+        got = fl_returned[form] = {}
+        try:
+            as_(boss, "DELETE FROM u")
+            conn = adbc.connect(f"grpc://127.0.0.1:{A.port + 30}", db_kwargs={"username": "ann", "password": PW}, autocommit=True)  # (else ADBC opens a transaction, rolled back at close)
+            try:
+                cur = conn.cursor()  # (held: a cursor let go closes its statement)
+                cur.adbc_statement.set_sql_query(q)
+                got["update count"] = cur.adbc_statement.execute_update()
+                cur.close()
+            finally:
+                conn.close()
+        except Exception as e:
+            got["error"] = str(e)[:300]
+        got["count"] = as_(boss, "SELECT count(*) AS n FROM u")
     locked = {}  # (L3's review: SELECT … FOR UPDATE in a transaction is answered by txn::locked_read, not run_query)
     try:
         as_(boss, "GRANT UPDATE ON u TO ann")  # (FOR UPDATE asks UPDATE, as Postgres's does; u holds the 10 rows just written)
@@ -14764,15 +14776,17 @@ def max_rows():
         locked["error"] = str(e)[:300]
     finally:
         as_(boss, "REVOKE UPDATE ON u FROM ann")
-    info["returned"] = {"http": returned, "pg": pg_returned, "flight": fl_returned, "locked": locked}
+    info["returned"] = {"http": returned, "pg": pg_returned, "pg with": pg_with, "flight": fl_returned, "locked": locked}
     checks["a write's answer is cut too: ann's INSERT … RETURNING and a writing WITH's answer (its query's, its RETURNING's) send 3 rows over HTTP, with x-pondra-cut 3 and the WARNING, and insert all 10"] = \
         all(isinstance(r["rows"], list) and len(r["rows"]) == 3 and r["cut"] == "3" and any(n.startswith(CUT3) for n in r["notices"])
             and r["count"] == [{"n": 10}] for r in returned.values())
     checks["...and over Postgres: INSERT … RETURNING sends 3 rows after the WARNING, its tag counting the rows it wrote (INSERT 0 10, a client's rowcount: `pg::counted`), all 10 inserted"] = \
         len(pg_returned.get("rows") or []) == 3 and pg_returned.get("tag") == "INSERT 0 10" and pg_returned["count"] == [{"n": 10}] \
         and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in pg_returned.get("notices", []))
-    checks["...and over Flight SQL: INSERT … RETURNING as an update counts the 10 rows it wrote, not the 3 it may send (`statement::run_count`), all 10 inserted"] = \
-        fl_returned.get("update count") == 10 and fl_returned["count"] == [{"n": 10}]
+    checks["...and a writing WITH's RETURNING over Postgres: 3 rows sent, its tag INSERT 0 10 (the count its write kept, `Status::rows`), all 10 inserted"] = \
+        pg_with.get("rows") == 3 and pg_with.get("tag") == "INSERT 0 10" and pg_with["count"] == [{"n": 10}]
+    checks["...and over Flight SQL: INSERT … RETURNING and a writing WITH's RETURNING, as updates, count the 10 rows they wrote, not the 3 they may send (`Status::written`), all 10 inserted"] = \
+        all(r.get("update count") == 10 and r["count"] == [{"n": 10}] for r in fl_returned.values())
     checks["...and a SELECT … FOR UPDATE in a transaction (ann granted UPDATE on u) sends 3 rows after the WARNING"] = \
         len(locked.get("rows") or []) == 3 and any(sev == "WARNING" and m.startswith("the answer is cut at 3 rows") for sev, m in locked.get("notices", []))
     # (11-22 audit M1: a live query's answer is a door's answer too, cut as the others are, and its line says so)
