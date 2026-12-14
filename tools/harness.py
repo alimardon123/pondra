@@ -35284,9 +35284,11 @@ def prepared():
                 except psycopg.Error as e:
                     return e.sqlstate, e.diag.statement_position
             whole, kept = position(psycopg.ClientCursor(c), "SELECT nope FROM t WHERE id = %s", (1,)), position(c.cursor(), "SELECT nope FROM t WHERE id = %s", (1,))
-            # (libpq describes the portal before it runs it, and the Describe's plan says the error first: where it stands
-            # comes with a Describe that plans the Parse text with its values beside it, step 10 piece 4)
+            # (libpq describes the portal before it runs it, and the Describe's plan says the error first: it says where it
+            # stood in the Parse text, as Postgres 16 does at the Parse, and as the whole statement's run does)
             info["an error's code and position (whole, prepared)"] = (whole, kept)
+            checks["a prepared statement's plan error says where it stood in its text, as Postgres 16 does: SELECT nope FROM t WHERE id = %s is 42703 at 8, whole and prepared"] = (
+                whole == kept == ("42703", "8"))
             with c.transaction():  # (a cursor without WITH HOLD lives in a transaction, as Postgres's)
                 with c.cursor(name="named") as cur:
                     cur.execute("SELECT id FROM t WHERE id < %s ORDER BY id", (4,))
