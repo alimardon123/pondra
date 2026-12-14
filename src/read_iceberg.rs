@@ -61,6 +61,7 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     given: Some(|lake, name, meta, made| Box::pin(crate::iceberg::given(lake, name, meta, made))),
     upkeep: Some(|lake, name, meta, keep| Box::pin(upkeep(lake, name, meta, keep))),
     hint: Some(crate::iceberg::version_hint),
+    write: Some(&crate::write_iceberg::WRITE),
 };
 
 pub async fn resolve(lake: &Lake, url: &str, options: &BTreeMap<String, String>, scope: &crate::rights::Scope) -> Result<(TableMeta, Option<crate::catalogs::Delegated>)> {

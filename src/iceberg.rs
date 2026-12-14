@@ -9,10 +9,10 @@
 //! rewritten. Pondra's Parquet files carry each column's Iceberg field id (`tier.rs`, `field_ids`);
 //! files written before round 26 carry none, so the metadata also maps columns by name
 //! (`schema.name-mapping.default`).
-use crate::delta::{columns, file_ranges, Column, Range};
+use crate::outside::{columns, file_ranges, Column, Range};
 use crate::outside::{publishable, state_key, Parts};
 use crate::store::*;
-use crate::write_outside::bound_bytes;
+use crate::write_iceberg::bound_bytes;
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use object_store::{path::Path, ObjectStoreExt};

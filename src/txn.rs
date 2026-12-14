@@ -2599,7 +2599,7 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
     }
     let staged = with_txn(|t| t.kept.own.iter().any(|p| p.pointer.table == name)).unwrap_or(false); // (an INSERT of it wrote before: `entry` is at its metadata)
     let base = entry.ext.as_ref().and_then(|s| s.urls.first()).cloned().with_context(|| format!("{name}: no metadata pointer"))?;
-    let out = (crate::table_formats::writer()?.own)(app, name, names, Some(query.as_str()), &crate::log::auto_job(), &by.scope, Some(base.as_str())).await?;
+    let out = crate::write_outside::own(app, name, names, Some(query.as_str()), &crate::log::auto_job(), &by.scope, Some(base.as_str())).await?;
     let to = out["staged"].as_str().with_context(|| format!("{name}: its INSERT staged no metadata"))?.to_string();
     let rows = out["rows"].as_u64().unwrap_or(0);
     let mut meta = (**entry).clone();
