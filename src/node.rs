@@ -14707,6 +14707,10 @@ mod tests {
             crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
             assert_eq!(under(&app, &folder).await, all, "guard: a day's grace");
             app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            // (the entry moved on from the metadata the move left: a RENAME and an UNDROP under the name, or a write, since)
+            let named: std::collections::HashSet<String> = chain.iter().cloned().collect();
+            crate::tier::own_orphans(&app.lake, "ice", &format!("{folder}/metadata/00000-elsewhere.metadata.json"), &named, None).await.unwrap();
+            assert_eq!(under(&app, &folder).await, all, "an entry no longer at the metadata its move left sweeps nothing");
             // (a pinned moment newer than them)
             let now = crate::log::now_ms();
             crate::tier::own_upkeep(&app.lake, "ice", now, 0, Some((now, now)), true, &app.lock).await.unwrap();
@@ -15220,6 +15224,33 @@ mod tests {
             assert_eq!([&a, &b].iter().filter(|o| o["unchanged"] == true).count(), 1, "{a} {b}");
             assert_eq!(own_metadata(&app, "t").await.1["snapshots"].as_array().map(Vec::len), Some(1));
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// 12-14 audit L2, L1's review: a transaction's INSERT into a table, committed while its give-out writes its files outside the lake's
+    /// lock (`ddl::give_written`), ends: the give-out holds none of its appends then, so a commit in its turn of the lock never waits on
+    /// one. The give-out then finds the table changed and gives it again under the lock, that row with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transaction_committed_while_a_give_out_writes_its_files_ends_and_its_row_is_given_too() {
+        use std::ops::ControlFlow::{Break, Continue};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            let giving = match crate::ddl::give_ready(&app.lake, &app.lock, "t", "iceberg").await.unwrap() {
+                Continue(giving) => giving,
+                Break(out) => panic!("{:?}", out.map(|v| v.to_string())),
+            };
+            let written = crate::ddl::give_written(&app.lake, "t", "iceberg", &giving).await.unwrap();
+            let committed = tokio::time::timeout(std::time::Duration::from_secs(30), run_sql(&app, &node, "BEGIN; INSERT INTO t VALUES (2); COMMIT")).await;
+            committed.expect("the transaction ends: no hold kept across the give-out's gap").unwrap();
+            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written).await.unwrap();
+            assert_eq!(out["kept_by"], "iceberg", "{out}");
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2", "the row committed in its gap, given with the rest");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
