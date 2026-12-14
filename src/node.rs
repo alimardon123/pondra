@@ -15118,6 +15118,33 @@ mod tests {
         .await
     }
 
+    /// 12-14 audit L2, L1's review: a transaction's INSERT into a table, committed while its give-out writes its files outside the lake's
+    /// lock (`ddl::give_written`), ends: the give-out holds none of its appends then, so a commit in its turn of the lock never waits on
+    /// one. The give-out then finds the table changed and gives it again under the lock, that row with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transaction_committed_while_a_give_out_writes_its_files_ends_and_its_row_is_given_too() {
+        use std::ops::ControlFlow::{Break, Continue};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            let giving = match crate::ddl::give_ready(&app.lake, &app.lock, "t", "iceberg").await.unwrap() {
+                Continue(giving) => giving,
+                Break(out) => panic!("{:?}", out.map(|v| v.to_string())),
+            };
+            let written = crate::ddl::give_written(&app.lake, "t", "iceberg", &giving).await.unwrap();
+            let committed = tokio::time::timeout(std::time::Duration::from_secs(30), run_sql(&app, &node, "BEGIN; INSERT INTO t VALUES (2); COMMIT")).await;
+            committed.expect("the transaction ends: no hold kept across the give-out's gap").unwrap();
+            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written).await.unwrap();
+            assert_eq!(out["kept_by"], "iceberg", "{out}");
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2", "the row committed in its gap, given with the rest");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I12b: a table given to Iceberg is read as it was before, at a version or a time, as the Pondra table it was (its entry kept aside, its
     /// changes' old rows too), by whoever reads the table (the same table; a replaced one's is an admin's); at the give-out's version its one
     /// snapshot; once what it kept aside expires, a moment before is refused by name, and the table reads as it is.

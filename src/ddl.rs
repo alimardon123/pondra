@@ -2201,53 +2201,117 @@ async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
 }
 
 /// `ALTER TABLE name SET USING format` (I12a; the leader's: `write::apply_once`, from `write::set_using`): table `name` given to `format`,
-/// which keeps its versions from now on, in one commit. Under the lake's `lock`, its rows in the log go to files and its appends are held
-/// (`still`, till the end), and its changes become position-delete files (`tier::purge`, as `iceberg::up_to_date` does before a load).
-/// Then, without the lock, its format writes its first metadata of the files and deletes its record names (`TableFormat::given`: every
-/// file's, the long part) and the lake is raised (`write::own_tables`), so writers of other tables don't wait for it (12-14 audit L2).
-/// Under the lock again, the commit, if the table is as it was read (else 40001: a DDL, a tiering or a merge of it meanwhile), and still
-/// may be given: it points the entry at that metadata (`ext`), lists none of Pondra's files in it, makes it anew at the log's version
-/// when its metadata was written (`made`: its snapshot's id and time; its rows were those till the commit), and keeps the entry it had
-/// aside with its `$deleted` (`set_aside`, `Dropped::given`; for its retention, `keeps`): a moment before reads it (`past::table`, I12b)
-/// and what it names stays while it is kept (`tier::own_orphans`, I12b). The same entry otherwise: its grants, tags, comments, meaning
-/// and column ids (its Iceberg field ids, `iceberg::fields`) stay. Given already: unchanged (a retry, or one another give-out beat, at
-/// any of its looks: `to_give`). Refused by name: `given_refused`. A resend finds it given, so it takes no once-mark.
+/// which keeps its versions from now on, in one commit, in three steps so writers of other tables don't wait for the long one (12-14
+/// audit L2). First, under the lake's `lock`, its rows in the log go to files with its appends held (`still`), its changes become
+/// position-delete files (`tier::purge`, as `iceberg::up_to_date` does before a load) and the lake is raised (`write::own_tables`):
+/// `give_ready`. Then, without the lock or the hold (a writer that submits under the lock would wait for that hold for ever, and the lock
+/// with it: L1's review), its format writes its first metadata of the files (`TableFormat::given`: every file's, the long part):
+/// `give_written`. Last, under the lock again, its appends held again till the end: if the table is as it was read, the commit; else
+/// (a write's rows, a tiering or a merge of it meanwhile) the first two again, under the lock this time, as a busy table's must be
+/// (`give_committed`). The commit, if it still may be given, points the entry at that metadata (`ext`), lists none of Pondra's files in
+/// it, makes it anew at the log's version when its metadata was written (`made`: its snapshot's id and time; its rows were those till
+/// the commit), and keeps the entry it had aside with its `$deleted` (`set_aside`, `Dropped::given`; for its retention, `keeps`): a
+/// moment before reads it (`past::table`, I12b) and what it names stays while it is kept (`tier::own_orphans`, I12b). The same entry
+/// otherwise: its grants, tags, comments, meaning and column ids (its Iceberg field ids, `iceberg::fields`) stay. Given already:
+/// unchanged (a retry, or one another give-out beat, at any of its looks: `to_give`). Refused by name: `given_refused`. A resend finds
+/// it given, so it takes no once-mark.
 pub(crate) async fn give_out(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, format: &str) -> Result<Value> {
+    let giving = match give_ready(lake, lock, name, format).await? {
+        std::ops::ControlFlow::Continue(giving) => giving,
+        std::ops::ControlFlow::Break(out) => return out,
+    };
+    let written = give_written(lake, name, format, &giving).await?;
+    give_committed(lake, lock, name, format, giving, written).await
+}
+
+/// A table `give_out` gives, as its look under the lake's lock and its appends' hold left it (`give_read`): its entry, and the bytes
+/// of its entry and its `$deleted`'s then, which its commit finds unchanged or gives it again.
+pub(crate) struct Giving {
+    meta: TableMeta,
+    raw: Option<bytes::Bytes>,
+    raw_deleted: Option<bytes::Bytes>,
+}
+
+/// The first metadata a give-out's format wrote of a table's files (`give_written`), at `path`, made at the log's version and time
+/// `made`.
+pub(crate) struct Written {
+    path: String,
+    made: (u64, u64),
+}
+
+/// The tables a give-out holds the appends of: `name` and its `$deleted`.
+fn given_tables(name: &str) -> [String; 2] { [name.to_string(), crate::sys::deleted(name)] }
+
+/// `give_out`'s first step: its looks before the lock (`to_give`, `given_refused`), then `give_read` under the lock and the hold, both
+/// let go after.
+pub(crate) async fn give_ready(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, format: &str) -> Result<std::ops::ControlFlow<Result<Value>, Giving>> {
     use std::ops::ControlFlow::{Break, Continue};
-    let key = table_key(name);
-    let deleted = crate::sys::deleted(name);
-    let meta = match to_give(name, format, lake.cat.get::<TableMeta>(&key).await?) {
+    let meta = match to_give(name, format, lake.cat.get::<TableMeta>(&table_key(name)).await?) {
         Continue(meta) => meta,
-        Break(out) => return out,
+        Break(out) => return Ok(Break(out)),
     };
     given_refused(lake, name, &meta, format).await?;
-    let Some(given) = crate::table_formats::named(format).and_then(|f| f.given) else {
-        return Err(crate::codes::coded("0A000", format!("ALTER TABLE {name} SET USING {format}: this build gives no table to {format}")));
-    };
-    let (meta, raw, raw_deleted, _held) = {
-        let _guard = lock.lock().await;
-        let held = still(lake, &[name.to_string(), deleted.clone()]).await?; // (its appends wait, then go again and are refused: `log::kept`)
-        // (every change's old rows as delete files; `retain_ms` MAX lets none of `$deleted` go here: the entry kept aside reads it)
-        crate::tier::purge(lake, name, &["here".to_string()], "here", u64::MAX, true).await?;
-        let (raw, raw_deleted) = (lake.cat.get_raw(&key).await?, lake.cat.get_raw(&table_key(&deleted)).await?);
-        let meta = match to_give(name, format, lake.cat.get::<TableMeta>(&key).await?) {
-            Continue(meta) => meta,
-            Break(out) => return out,
-        };
-        let purged = lake.cat.get::<TableMeta>(&table_key(&deleted)).await?.is_none_or(|d| !meta.changed || meta.purged() >= d.tiered);
-        ensure!(purged, crate::codes::coded("40001", format!("{name}'s changes are still being written as delete files: run ALTER TABLE {name} SET USING {format} again")));
-        (meta, raw, raw_deleted, held)
-    };
-    let made = (lake.visible(), crate::log::now_ms());
-    let (path, bytes) = given(lake, name, &meta, made).await?;
-    crate::write::own_tables(lake).await?;
-    lake.put(&path, bytes).await?; // (a fresh name: one that doesn't commit is left for its folder's orphan pass)
+    giver(name, format)?;
     let _guard = lock.lock().await;
+    let _held = still(lake, &given_tables(name)).await?; // (its appends wait, then go again: in the next step's gap, before the commit)
+    give_read(lake, name, format).await
+}
+
+/// Under the lake's lock with table `name`'s appends held: every change's old rows as delete files (`retain_ms` MAX lets none of
+/// `$deleted` go here: the entry kept aside reads it), the lake raised for it (`write::own_tables`), and the table read as it is then.
+async fn give_read(lake: &Lake, name: &str, format: &str) -> Result<std::ops::ControlFlow<Result<Value>, Giving>> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let (key, deleted) = (table_key(name), crate::sys::deleted(name));
+    crate::tier::purge(lake, name, &["here".to_string()], "here", u64::MAX, true).await?;
+    crate::write::own_tables(lake).await?;
+    let (raw, raw_deleted) = (lake.cat.get_raw(&key).await?, lake.cat.get_raw(&table_key(&deleted)).await?);
+    let meta = match to_give(name, format, lake.cat.get::<TableMeta>(&key).await?) {
+        Continue(meta) => meta,
+        Break(out) => return Ok(Break(out)),
+    };
+    let purged = lake.cat.get::<TableMeta>(&table_key(&deleted)).await?.is_none_or(|d| !meta.changed || meta.purged() >= d.tiered);
+    ensure!(purged, crate::codes::coded("40001", format!("{name}'s changes are still being written as delete files: run ALTER TABLE {name} SET USING {format} again")));
+    Ok(Continue(Giving { meta, raw, raw_deleted }))
+}
+
+/// `give_out`'s second step, the long one, without the lake's lock: `format`'s first metadata of the table's files as `giving` read
+/// them, put at a fresh name (one that doesn't commit is left for its folder's orphan pass).
+pub(crate) async fn give_written(lake: &Lake, name: &str, format: &str, giving: &Giving) -> Result<Written> {
+    let made = (lake.visible(), crate::log::now_ms());
+    let (path, bytes) = giver(name, format)?(lake, name, &giving.meta, made).await?;
+    lake.put(&path, bytes).await?;
+    Ok(Written { path, made })
+}
+
+/// The format's give-out (`TableFormat::given`), or the refusal of a build without one.
+#[allow(clippy::type_complexity)]
+fn giver(name: &str, format: &str) -> Result<for<'a> fn(&'a Lake, &'a str, &'a TableMeta, (u64, u64)) -> futures::future::BoxFuture<'a, Result<(String, Vec<u8>)>>> {
+    crate::table_formats::named(format).and_then(|f| f.given).ok_or_else(|| crate::codes::coded("0A000", format!("ALTER TABLE {name} SET USING {format}: this build gives no table to {format}")))
+}
+
+/// `give_out`'s last step, under the lake's lock with the table's appends held till its end: the commit, of what `written` wrote if
+/// the table is as `giving` read it, else of the first two steps again, here.
+pub(crate) async fn give_committed(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, format: &str, giving: Giving, written: Written) -> Result<Value> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let (key, deleted) = (table_key(name), crate::sys::deleted(name));
+    let _guard = lock.lock().await;
+    let _held = still(lake, &given_tables(name)).await?; // (till the commit: appends that come then go again and are refused, `log::kept`)
     if let Break(out) = to_give(name, format, lake.cat.get::<TableMeta>(&key).await?) {
         return out; // (another give-out's commit, or a DROP, meanwhile)
     }
-    let same = lake.cat.get_raw(&key).await? == raw && lake.cat.get_raw(&table_key(&deleted)).await? == raw_deleted;
-    ensure!(same, crate::codes::coded("40001", format!("{name} changed while it was given to {format}: run it again")));
+    let same = lake.cat.get_raw(&key).await? == giving.raw && lake.cat.get_raw(&table_key(&deleted)).await? == giving.raw_deleted;
+    let (meta, Written { path, made }) = match same {
+        true => (giving.meta, written),
+        false => {
+            // (changed in its gap: given again, its files' metadata written under the lock this time)
+            let giving = match give_read(lake, name, format).await? {
+                Continue(giving) => giving,
+                Break(out) => return out,
+            };
+            let written = give_written(lake, name, format, &giving).await?;
+            (giving.meta, written)
+        }
+    };
     given_refused(lake, name, &meta, format).await?; // (what may list, follow, share or index it, made meanwhile)
     let (mut puts, _, aside) = set_aside(lake, name, &meta, keeps(name, &meta, false), true).await?;
     let mut own = meta.clone();
