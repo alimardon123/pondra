@@ -12408,7 +12408,7 @@ mod tests {
             let (empty, asked_none) = crate::health::keys(&app.lake, &state, None, &node.scope, Some(&std::collections::HashSet::new())).await.unwrap();
             assert!(asked_none.is_empty() && keys_of(&[empty]).is_empty(), "no name, no key");
             // (the monitors' kept rows, filtered to the named tables: ka's count is read from them)
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             crate::monitors::sweep_most(app.clone(), usize::MAX).await.unwrap();
             let kept = {
                 let ctx = crate::query::session_for(&app.lake, "", "", None, &node.scope).await.unwrap();
@@ -12470,7 +12470,7 @@ mod tests {
             for sql in ["CREATE TABLE ka (x BIGINT, CONSTRAINT ka_x UNIQUE (x) NOT ENFORCED)", "CREATE TABLE kb (x BIGINT, CONSTRAINT kb_x UNIQUE (x) NOT ENFORCED)", "CREATE TABLE kc (x BIGINT, CONSTRAINT kc_x UNIQUE (x) NOT ENFORCED)", "INSERT INTO ka VALUES (1)", "INSERT INTO kb VALUES (1)", "INSERT INTO kc VALUES (1)"] {
                 write(sql).await;
             }
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             for _ in 0..3 {
                 sweep().await.unwrap();
             }
@@ -12481,12 +12481,12 @@ mod tests {
             // after it, kc, which waited, is counted next)
             write("INSERT INTO ka VALUES (2)").await;
             write("INSERT INTO kc VALUES (2)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             crate::monitors::forget(&lake); // (a node that starts to lead: the last fact reached is read from the rows)
             sweep().await.unwrap();
             assert_eq!(counted().await, ["ka 2", "kb 1", "kc 1"], "ka, which moved first, counted");
             write("INSERT INTO ka VALUES (3)").await;
-            Box::pin(app.tier_all(0)).await.unwrap();
+            app.tier_all(0).await.unwrap();
             crate::monitors::forget(&lake); // (and again: a new leader, from the rows)
             sweep().await.unwrap();
             assert_eq!(counted().await, ["ka 2", "kb 1", "kc 2"], "ka moved again, but the sweep goes on to kc, which waited");
