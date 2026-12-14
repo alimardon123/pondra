@@ -175,8 +175,9 @@ async fn rows_of(meta: &ArrowReaderMetadata, file: &Stored, b: usize, mask: Proj
     Ok(datafusion::arrow::compute::concat_batches(&schema, &batches)?)
 }
 
-/// The position of the leaf column named `column` in `meta`'s schema (the page index counts columns this way too).
-fn leaf(meta: &ParquetMetaData, column: &str) -> Option<usize> { meta.file_metadata().schema_descr().columns().iter().position(|c| c.name() == column) }
+/// The position of the leaf that is the top-level column named `column` in `meta`'s schema (the page index counts
+/// columns this way too): by its whole path, so a struct's own field of that name (`s.id` beside `id`) is not it.
+pub(crate) fn leaf(meta: &ParquetMetaData, column: &str) -> Option<usize> { meta.file_metadata().schema_descr().columns().iter().position(|c| matches!(c.path().parts(), [p] if p == column)) }
 
 /// Whether a range of values can hold `k`: `min` is at most `k` and `max` at least `k`, each where it is known (None: any).
 fn within<T: PartialOrd + ?Sized>(min: Option<&T>, max: Option<&T>, k: &T) -> bool { min.is_none_or(|m| m <= k) && max.is_none_or(|m| k <= m) }
@@ -565,6 +566,33 @@ mod tests {
         let paged = footer.1.get().expect("read again for its pages");
         let pages = &paged.metadata().offset_index().expect("its pages' places")[0][1];
         assert!(pages.page_locations().len() > 10, "{} pages", pages.page_locations().len());
+        Ok(())
+    }
+
+    /// A lookup's key is the top-level column of its name, not a struct's own field named as it (`s.id`, the file's first
+    /// leaf, beside the key `id`): row groups and pages are kept by the key's own bounds (audit 12-13 L5).
+    #[tokio::test]
+    async fn a_key_is_found_by_its_whole_path_not_a_structs_field_of_its_name() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StructArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
+        use datafusion::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+        let inner = Fields::from(vec![Field::new("id", DataType::Int64, false)]);
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Struct(inner.clone()), false), Field::new("id", DataType::Int64, false)]));
+        let props = WriterProperties::builder().set_max_row_group_row_count(Some(500)).set_data_page_row_count_limit(64).set_write_batch_size(64).build();
+        let mut w = ArrowWriter::try_new(vec![], schema.clone(), Some(props))?;
+        let s: ArrayRef = Arc::new(StructArray::new(inner, vec![Arc::new(Int64Array::from_iter_values(1_000_000..1_001_000)) as ArrayRef], None));
+        w.write(&RecordBatch::try_new(schema, vec![s, Arc::new(Int64Array::from_iter_values(0..1_000))])?)?;
+        let bytes = w.into_inner()?;
+        let store: Arc<dyn datafusion::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("t/a.parquet");
+        store.put(&path, bytes.clone().into()).await?;
+        let file = Stored { store, path, bytes: bytes.len() as u64 };
+        let footer = Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?);
+        let key = ScalarValue::Int64(Some(637));
+        assert_eq!(footer.holding("id", &key)?, vec![1], "id 637's row group (by s.id's bounds: none)");
+        footer.load_pages(&file).await?;
+        let pages = footer.pages_holding(1, "id", &key).context("id's pages")?;
+        assert!(matches!(pages[..], [(from, n)] if from <= 137 && 137 < from + n), "the one page holding its group's row 137: {pages:?}");
         Ok(())
     }
 
