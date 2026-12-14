@@ -3832,18 +3832,26 @@ impl ObjectId {
     }
 }
 
-/// The lasting id an entry's JSON carries (`OBJECT_ID`), found without a parse: the object's own key, at its top level. A
-/// map inside it may hold a key of the name (a merge table's rule or a column's default, by column), and a string may
-/// hold the text, escaped, so the walk counts the depth and steps over strings. A uuid holds no escape.
-pub fn carried_id(raw: &[u8]) -> Option<&str> {
-    const AT: &[u8] = b"\"object_id\":\"";
+/// The lasting id an entry's JSON carries (`OBJECT_ID`), found without a parse (`top_str`).
+pub fn carried_id(raw: &[u8]) -> Option<&str> { top_str(raw, OBJECT_ID) }
+
+/// The text `key` holds in `raw`, a JSON object (an entry's), found without a parse: its own key, at its top level. A map
+/// inside it may hold a key of the name (a merge table's rule or a column's default, by column), and a string may hold the
+/// text, escaped, so the walk counts the depth and steps over strings. None for an empty text, or one that holds an
+/// escape (an id or a table's marks, a uuid, holds none).
+pub fn top_str<'a>(raw: &'a [u8], key: &str) -> Option<&'a str> {
+    let at = format!("\"{key}\":\"");
     let (mut depth, mut i) = (0usize, 0);
     while i < raw.len() {
         match raw[i] {
-            b'"' if depth == 1 && raw[i..].starts_with(AT) => {
-                let start = i + AT.len();
+            b'"' if depth == 1 && raw[i..].starts_with(at.as_bytes()) => {
+                let start = i + at.len();
                 let len = raw[start..].iter().position(|&b| b == b'"')?;
-                return std::str::from_utf8(&raw[start..start + len]).ok().filter(|id| !id.is_empty());
+                let text = &raw[start..start + len];
+                if text.contains(&b'\\') {
+                    return None;
+                }
+                return std::str::from_utf8(text).ok().filter(|t| !t.is_empty());
             }
             b'"' => {
                 i += 1;
@@ -5173,7 +5181,7 @@ impl Catalog {
     /// of its kind's, ALTER and CREATE OR REPLACE keep it, and RENAME and UNDROP carry it in the value they move. A value that
     /// isn't a JSON object is left as it came. Few writes put such an entry: most put a table's, or none.
     /// With `tables`, a table's entry too (a lake whose format has no stamps yet, `STAMPS`: `stamped` gives it otherwise), by
-    /// the same rule, its marks the seed, from its parse.
+    /// the same rule, its marks the seed: the id `stamped` would give it.
     async fn identified(&self, puts: &mut [(String, Bytes)], olds: &mut Olds, carried: &mut Carried, tables: bool) -> Result<()> {
         for i in 0..puts.len() {
             let (key, value) = &puts[i];
@@ -5181,10 +5189,11 @@ impl Catalog {
                 if !tables || carried_id(value).is_some() {
                     continue;
                 }
-                let Ok(mut new) = serde_json::from_slice::<TableMeta>(value) else { continue }; // (not an entry this build reads: as it came)
-                let old = self.old(olds, key).await?;
-                new.object_id = ObjectId(id_for(old.as_deref(), puts, carried, new.marks.as_deref()));
-                puts[i].1 = Bytes::from(json(&new));
+                // (as the entry was written, its id put first: no parse, and `stamped`'s rule, its marks the seed)
+                let marks = top_str(value, "marks").map(str::to_string);
+                let old = self.old(olds, &puts[i].0).await?;
+                let id = id_for(old.as_deref(), puts, carried, marks.as_deref());
+                puts[i].1 = Bytes::from(with_id(&puts[i].1, &id));
                 continue;
             }
             if !kind_entry(key) || carried_id(value).is_some() || !matches!(serde_json::from_slice::<serde_json::Value>(value), Ok(serde_json::Value::Object(_))) {
@@ -6035,6 +6044,8 @@ pub(crate) mod tests {
         let nested = br#"{"merge":{"object_id":"sum"},"list":[{"object_id":"c"}],"x":"\"object_id\":\"no\"","object_id":"yes"}"#;
         assert_eq!(carried_id(nested), Some("yes"), "its own key, at the top: not a map's inside it, nor a string's text");
         assert_eq!(carried_id(br#"{"merge":{"object_id":"sum"}}"#), None);
+        assert_eq!(top_str(br#"{"files":[{"marks":"no"}],"marks":"m1"}"#, "marks"), Some("m1"), "a table's marks, the seed below the stamps' format");
+        assert_eq!(top_str(br#"{"marks":"a\"b"}"#, "marks"), None, "a text with an escape is none");
         assert_eq!(with_id(br#"{"x":1}"#, "abc"), br#"{"object_id":"abc","x":1}"#.to_vec(), "first, the rest as written");
         assert_eq!(with_id(b"{ }", "abc"), br#"{"object_id":"abc" }"#.to_vec(), "an empty object");
         assert_eq!(carried_id(&with_id(br#"{"x":{"y":2}}"#, "abc")), Some("abc"));
