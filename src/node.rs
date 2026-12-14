@@ -12732,6 +12732,28 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
             assert_eq!(seen, ["hidden ok", "seen ok"], "the new hidden's run is hers to read");
+            // (12-12 audit L6: a streaming task over a table hidden from her dropped, and another made under its name over one
+            // she may read: she reads the rows started at a commit past its making, a folded minute's by its first, alone)
+            let task = |target: &str| serde_json::from_value::<crate::tasks::Task>(serde_json::json!({"source": "t", "target": target, "sql": "SELECT a FROM t"})).unwrap();
+            let failed = |by: String| ran(&app, Started { by: Some(by), ..Started::of("stream_task") }, "tk", "task:tk", crate::log::now_ms(), 0, &Err(anyhow::anyhow!("a secret")), None);
+            crate::tasks::create(&app.lake, "tk", &task("tk_hidden"), &node.scope).await?;
+            failed(format!("commit {}", app.lake.visible()));
+            crate::tasks::drop_task(&app.lake, "tk").await?;
+            let made = app.lake.visible();
+            crate::tasks::create(&app.lake, "tk", &task("tk_seen"), &node.scope).await?;
+            crate::write::on_node(&app, crate::write::parse("GRANT SELECT ON tk_seen TO ann").unwrap(), None, &node).await?;
+            failed(format!("commits {}..{}", made + 1, made + 2));
+            let (her, tk) = (ann(&app).await?, "SELECT routine || ' ' || status || ' ' || started_by FROM pondra.runs WHERE kind = 'stream_task' ORDER BY 1");
+            let (mut got, want) = (vec![], vec![format!("tk failed commits {}..{}", made + 1, made + 2)]);
+            for _ in 0..34 {
+                got = read(&app, tk, &her).await;
+                if !got.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            assert_eq!(got, want, "the new tk's run alone: the old one's, over a table hidden from her, stays hidden");
+            assert_eq!(run_log_texts(&app, tk).await?.len(), 2, "the node reads both");
             marks.abort();
             Ok::<(), anyhow::Error>(())
         })

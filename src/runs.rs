@@ -1636,8 +1636,10 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
 /// `pondra.runs` as `scope` reads it (12-10 audit M4): a whole scope, every row. Else a view's runs (`view.…`) only where it
 /// sees the view, by its id (each such row's job is `{what}:{id}`, `views::job_id`: a view dropped and another made under
 /// its name shows the new one's runs alone, 12-11 audit L2), and a streaming task's (`stream_task`) only where it sees the
-/// table the task writes, as `pondra.tables` lists only what it may read; a call's and a scheduled task's rows as before. A
-/// run log from before step 11 has no `kind` and holds no view's or streaming task's rows: read as it is.
+/// table the task writes, as `pondra.tables` lists only what it may read, and of those only rows started at a commit past
+/// its making (`tasks::Task::made`: a task dropped and another made under its name shows the new one's alone, 12-12 audit
+/// L6); a call's and a scheduled task's rows as before. A run log from before step 11 has no `kind` and holds no view's or
+/// streaming task's rows: read as it is.
 pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: Arc<dyn datafusion::catalog::TableProvider>, scope: &crate::rights::Scope) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     use datafusion::prelude::{col, lit};
     use crate::rights::Object;
@@ -1645,15 +1647,22 @@ pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionConte
         return Ok(table);
     }
     use datafusion::functions::unicode::expr_fn::{strpos, substr};
-    let (mut views, mut tasks): (Vec<datafusion::prelude::Expr>, Vec<datafusion::prelude::Expr>) = (vec![], vec![]);
+    let (mut views, mut tasks, mut since): (Vec<datafusion::prelude::Expr>, Vec<datafusion::prelude::Expr>, Vec<datafusion::prelude::Expr>) = (vec![], vec![], vec![]);
     for (name, v) in crate::views::VIEWS.all(&lake.cat).await? {
         if scope.sees(Object::Table(&name)) {
             views.push(lit(crate::views::job_id(&name, &v).to_string()));
         }
     }
+    // (the commit a streaming task's run started at: `commit {n}`, or a folded minute's first, `commits {first}..{last}`, as
+    // `Fold::close` writes them)
+    use datafusion::prelude::{split_part, try_cast};
+    let first = || try_cast(split_part(split_part(col("started_by"), lit(" "), lit(2)), lit(".."), lit(1)), datafusion::arrow::datatypes::DataType::Int64);
     for (name, task) in crate::tasks::STREAMS.all(&lake.cat).await? {
         if scope.sees(Object::Table(&task.target)) {
-            tasks.push(lit(name));
+            match task.made {
+                None => tasks.push(lit(name)),
+                Some(made) => since.push(col("routine").eq(lit(name)).and(first().gt(lit(i64::try_from(made)?)))),
+            }
         }
     }
     let mut shown = col("kind").is_null().or(col("kind").in_list(vec![lit("call"), lit("task")], false));
@@ -1663,6 +1672,9 @@ pub(crate) async fn visible(lake: &Lake, ctx: &datafusion::prelude::SessionConte
     }
     if !tasks.is_empty() {
         shown = shown.or(col("kind").not_like(lit("view.%")).and(col("routine").in_list(tasks, false)));
+    }
+    for s in since {
+        shown = shown.or(col("kind").not_like(lit("view.%")).and(s));
     }
     Ok(ctx.read_table(table)?.filter(shown)?.into_view())
 }

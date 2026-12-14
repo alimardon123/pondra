@@ -37,6 +37,11 @@ pub struct Task {
     /// ones they filled before, by name from then on. None: SQL's first ones, in SQL's order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<String>>,
+    /// The lake's last commit as it was made (`create`, whatever its JSON said): its runs read only later ones, so a row of
+    /// the run log of a task of this name started at a commit past it is this one's (`runs::visible`, 12-12 audit L6).
+    /// None: made before that, its rows matched by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<u64>,
 }
 
 fn one() -> u32 { 1 }
@@ -272,6 +277,7 @@ pub async fn create(lake: &Lake, name: &str, task: &Task, scope: &crate::rights:
     let ctx = session_for(lake, &task.sql, "", None, scope).await?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(&task.sql)?).await?;
     let out = crate::query::run_schema(&ctx, df.logical_plan())?.as_arrow().clone(); // (the types as the query runs, not as the planner first typed them: the table takes them)
+    let task = &Task { made: Some(lake.visible()), ..task.clone() }; // (on the leader: past a DROP of a task of its name)
     let mut puts = vec![(task_key(name), json(task))];
     if lake.cat.get::<TableMeta>(&table_key(&task.target)).await?.is_none() {
         let columns = out.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
