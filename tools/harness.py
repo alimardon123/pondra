@@ -35213,6 +35213,34 @@ def prepared():
         checks["INSERT … VALUES (%s * 1000000000000000 + %s, 0) with str parameters lands id 2000000000000005"] = landed == [(2000000000000005,)]
         checks["UPDATE kv SET n = n + %s WHERE id = %s with str parameters gives n = 4"] = n == 4
 
+        # Bind hands its values to the run (step 10 piece 5): a `$1` inside a string is the string's, as Postgres 16 has it;
+        # an Execute's error says where it stands; a server-side cursor, a transaction's key lookup and a bigint past 2^53
+        # take their values; the history keeps the statement with its `$1`, as Postgres logs it.
+        with psycopg.connect(url, autocommit=True) as c:
+            checks["a $1 inside a string is the string's: SELECT '$1' AS a, $1 AS b bound to x answers ('$1', 'x'), Postgres 16's"] = (
+                c.execute("SELECT '$1' AS a, %s AS b", ("x",), prepare=True).fetchall() == [("$1", "x")])
+            def position(cur, q, args):
+                try:
+                    cur.execute(q, args, **({} if isinstance(cur, psycopg.ClientCursor) else {"prepare": True}))
+                except psycopg.Error as e:
+                    return e.sqlstate, e.diag.statement_position
+            whole, kept = position(psycopg.ClientCursor(c), "SELECT nope FROM t WHERE id = %s", (1,)), position(c.cursor(), "SELECT nope FROM t WHERE id = %s", (1,))
+            info["an error's code and position (whole, prepared)"] = (whole, kept)
+            checks["a prepared statement's error says where it stands, as the statement sent whole says it"] = kept == whole and kept is not None and kept[1] is not None
+            with c.cursor(name="named") as cur:
+                cur.execute("SELECT id FROM t WHERE id < %s ORDER BY id", (4,))
+                checks["a server-side cursor (DECLARE … CURSOR FOR, its value bound) takes its value"] = cur.fetchall() == [(1,), (2,), (3,)]
+            with c.transaction():
+                in_txn = c.execute("SELECT name FROM k WHERE id = %s", (2,), prepare=True).fetchall()
+            checks["a prepared key lookup in a transaction answers as one outside it"] = in_txn == [("bo",)]
+            big = [2**53 + 1, -2**63, 2**63 - 1]
+            checks["a bigint past 2^53 is bound exactly"] = [c.execute("SELECT %s::bigint AS x", (b,), prepare=True).fetchone()[0] for b in big] == big
+            tag = "history_bound_" + str(os.getpid())
+            c.execute(f"SELECT count(*) AS {tag} FROM t WHERE v = %s", ("b",), prepare=True).fetchall()
+            said = [r[0] for r in c.execute(f"SELECT statement FROM pondra.history WHERE statement LIKE '%{tag}%' AND statement NOT LIKE '%pondra.history%'").fetchall()]
+            info["the history's text"] = said[:2]
+            checks["the history keeps a prepared statement with its $1, its value apart, as Postgres logs it"] = bool(said) and all("$1" in t and "'b'" not in t for t in said)
+
         # pgbench, prepared and then extended: its script's variables in the same sum, 20 transactions into kv.
         if shutil.which("pgbench"):
             script = os.path.join(tempfile.mkdtemp(), "kv.sql")

@@ -1,6 +1,6 @@
-//! A Postgres wire value as a SQL literal: the parameters the port substitutes into a statement
-//! (`pg::bind`), a value as a request's parameter (`param`), and the TIME and INTERVAL text Postgres prints
-//! (`pg::PgTime`, `pg::PgInterval`).
+//! A Postgres wire value as a request's parameter (`param`: the JSON a client sends `POST /sql`, which the door's Bind
+//! hands the run, `pg::values_of`) and as a SQL literal (`written`, for the texts the door writes values into, `pg::bound`),
+//! and the TIME and INTERVAL text Postgres prints (`pg::PgTime`, `pg::PgInterval`).
 //! Pure, with no portal and no pgwire encoder, so the unit tests at the end run alone.
 
 use pgwire::api::Type;
@@ -10,26 +10,19 @@ use crate::pg_bytea;
 use crate::pg_text::{interval_text, time_text};
 
 // A parameter comes as its bytes, text or binary as the client chose. Binary is first written as the
-// text Postgres would have sent (`binary_text`); then `literal` reads that text strictly and writes
+// text Postgres would have sent (`binary_text`); then `read` reads that text strictly and writes
 // the literal, so nothing reaches the SQL unless it parsed as its type. Dates, times and intervals
 // become the forms DataFusion reads (`DATE '…'`, `TIMESTAMPTZ '…Z'`, `INTERVAL '… months … days …
 // microseconds'`), numbers bare (a negative one in brackets, so `5 -$1` stays a subtraction), floats
-// `CAST('…' AS DOUBLE)`, and a string, or a type with no literal of its own, a quoted string, as before.
-
-/// Parameter `raw` (None: NULL) of type `t` as a SQL literal, read as text or, binary, by its type.
-pub(crate) fn value(t: &Type, raw: Option<&[u8]>, binary: bool) -> anyhow::Result<Option<String>> {
-    let Some(raw) = raw else { return Ok(None) };
-    let text = text_of(t, raw, binary)?;
-    literal(t, &text).map(Some)
-}
+// `CAST('…' AS DOUBLE)`, and a string, or a type with no literal of its own, a text: a JSON string to the run, quoted in a
+// text (`written`).
 
 /// Parameter `raw` (None: NULL) of type `t` as the value a client sends `POST /sql` for it (`routines::Request::params`),
 /// so the run binds it as it binds that one, typed in the plan where it can (`routines::typed`): NULL `null`; a text
 /// (`Read::Text`: a string type, JSON, an enum, a UUID, UNKNOWN's non-number, or any type with no literal of its own
-/// here, an integer or a boolean `literal` quotes) a JSON string, which binds as the same
+/// here, an integer or a boolean the door reads itself) a JSON string, which binds as the same
 /// untyped `'…'` its literal is; any other its literal as an expression, `{"sql": …}` (a float's CAST, `DATE '…'`, a
-/// number bare). Read as `value` reads it, text or binary.
-#[cfg_attr(not(test), allow(dead_code))] // (the door's Bind's, step 10 piece 5a-2)
+/// number bare). Read as text or, binary, by its type (`text_of`).
 pub(crate) fn param(t: &Type, raw: Option<&[u8]>, binary: bool) -> anyhow::Result<serde_json::Value> {
     let Some(raw) = raw else { return Ok(serde_json::Value::Null) };
     let text = text_of(t, raw, binary)?;
@@ -55,22 +48,6 @@ fn utf8(raw: &[u8]) -> anyhow::Result<String> {
 enum Read {
     Text(String),
     Sql(String),
-}
-
-impl Read {
-    /// As a SQL literal: a text quoted (`quoted`).
-    fn sql(self) -> String {
-        match self {
-            Read::Text(t) => quoted(&t),
-            Read::Sql(s) => s,
-        }
-    }
-}
-
-/// The SQL literal of `text`, a value of type `t` as Postgres writes it. A typed value that doesn't
-/// read as its type is refused by name; anything else is a quoted string.
-fn literal(t: &Type, text: &str) -> anyhow::Result<String> {
-    read(t, text).map(Read::sql)
 }
 
 /// The value `text` of type `t` reads as: a text (quoted in its literal) or a literal of its own, as Postgres writes it.
@@ -99,6 +76,18 @@ fn read(t: &Type, text: &str) -> anyhow::Result<Read> {
 }
 
 fn quoted(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
+
+/// A parameter's value (`param`) as its SQL literal: a text quoted, a literal of its own as `read` wrote it, so a text it is
+/// written into reads as the substitution's always did (`pg::bound`).
+pub(crate) fn written(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Null => "NULL".into(),
+        Value::String(s) => quoted(s),
+        Value::Object(o) => o.get("sql").and_then(Value::as_str).unwrap_or("NULL").to_string(),
+        v => v.to_string(), // (a boolean, a number: as written)
+    }
+}
 
 /// A float as Postgres reads it (`2.5`, `-1e-3`, `NaN`, `inf`, `-Infinity`, any case), as a SQL literal
 /// of Postgres's float type: `CAST('2.5' AS DOUBLE)`, or REAL for a float4. The number is quoted, so the
@@ -452,9 +441,10 @@ pub(crate) fn substitute(sql: &str, values: &[String]) -> String {
 mod tests {
     use super::*;
 
-    fn lit(t: Type, text: &str) -> String { literal(&t, text).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
+    // (a value's literal as the door writes it into a text: read as a parameter, then written, `pg::bound`)
+    fn lit(t: Type, text: &str) -> String { param(&t, Some(text.as_bytes()), false).map(|v| written(&v)).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
 
-    fn bin(t: Type, raw: &[u8]) -> String { value(&t, Some(raw), true).map(|v| v.unwrap_or_default()).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
+    fn bin(t: Type, raw: &[u8]) -> String { param(&t, Some(raw), true).map(|v| written(&v)).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e))) }
 
     #[test]
     fn numeric_is_a_bare_number_and_refuses_what_is_not_one() {
@@ -591,11 +581,11 @@ mod tests {
 
     #[test]
     fn a_binary_type_without_a_decoder_is_refused_by_name_never_read_as_text() {
-        let e = value(&Type::POINT, Some(&[10, 0, 0, 1]), true).unwrap_err();
+        let e = param(&Type::POINT, Some(&[10, 0, 0, 1]), true).unwrap_err();
         assert_eq!(crate::codes::of(&e), "0A000");
         assert!(e.to_string().contains("a point parameter in binary isn't taken: send it as text"));
-        assert_eq!(value(&Type::POINT, Some(&b"(1,2)"[..]), false).unwrap(), Some("'(1,2)'".to_string()));
-        assert_eq!(value(&Type::TEXT, None, true).unwrap(), None);
+        assert_eq!(param(&Type::POINT, Some(&b"(1,2)"[..]), false).unwrap(), "(1,2)");
+        assert_eq!(param(&Type::TEXT, None, true).unwrap(), serde_json::Value::Null);
     }
 
     #[test]

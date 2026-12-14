@@ -605,7 +605,7 @@ impl Backend {
     /// (`copy_out`), a DEALLOCATE of a statement only the protocol prepared (`protocols_only`); none writes anything to
     /// wait for. What it drops of pgwire's store, once it ran (`forgets`). (Its future is copied as `caught` boxes it, so
     /// each branch here is kept a few KB: a heavy, rare one is boxed where it is made.)
-    async fn run(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+    async fn run(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
         let forget = forgets(sql);
         let out = if let Some(r) = session_command(sql) {
             self.guarded(sql, async move { Ok(r) }).await
@@ -625,7 +625,7 @@ impl Backend {
         } else if self.protocols_only(forget.as_ref()) {
             self.guarded(sql, async { Ok(Response::Execution(tag(&Kind::new("DEALLOCATE"), None))) }).await
         } else {
-            self.piped(user, sql, format).await
+            self.piped(user, sql, values, format).await
         };
         if let Some(f) = forget.filter(|_| out.is_ok()) {
             *self.forget.lock().unwrap() = Some(f); // (dropped from pgwire's store once the message is answered: `forgotten`)
@@ -655,8 +655,9 @@ impl Backend {
     /// A statement, in a transaction or out of one, through the statement path every door takes (`statement::run`): read in the
     /// session's language already (`How::read`: the door reads its own, `language`), under Postgres's catalog as this
     /// connection's user (`pg_catalog::speaking_as`), taken as the Postgres door takes rows (`Takes::KeptRows`: a key lookup's
-    /// row unplanned, a query's kept as HTTP's Arrow answer, a big one handed to `told` as its plan makes it).
-    async fn piped(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+    /// row unplanned, a query's kept as HTTP's Arrow answer, a big one handed to `told` as its plan makes it). `values`: a
+    /// Bind's (`values_of`), the request's, which the run binds typed in its plan or into its text by its tree.
+    async fn piped(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
         let err = self.err(); // (once: S3)
         let (text, placed, rewritten) = self.read_for_run(sql, user).await?;
         if debug() {
@@ -670,14 +671,14 @@ impl Backend {
         // client sent, `positioned`. E1)
         let as_sent = sql.starts_with(text.as_str());
         let how = crate::statement::How { read: Some(!as_sent), placed, ..crate::statement::How::NONE };
-        let req = crate::routines::Request { sql: text, ..Default::default() };
+        let req = crate::routines::Request { sql: text, params: values.clone(), ..Default::default() };
         let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
         let spotted = |e: anyhow::Error| {
             let at = crate::codes::at(&e).filter(|_| as_sent);
             positioned(err(e), |_| at)
         };
         match Box::pin(crate::pg_catalog::speaking_as(user, rewritten, run)).await.map_err(spotted)? {
-            Some(answer) => self.response(answer.whole().await.map_err(&err)?, sql, user, format).await,
+            Some(answer) => self.response(answer.whole().await.map_err(&err)?, sql, values, user, format).await,
             None => Ok(Response::EmptyQuery), // (its rows went to `told` as its plan made them, typed there: only the statement's end is left)
         }
     }
@@ -708,14 +709,14 @@ impl Backend {
     /// kind's tag where it counts and isn't SELECT (`rows_tag`: pgwire adds the count, or the door's writer a write's own,
     /// `counted`); else what it did (`done`). An empty
     /// answer with no columns (a plan that made no batch, a remembered empty answer) is planned for them (`planned_columns`).
-    async fn response(&self, whole: crate::answer::Whole, sql: &str, user: &str, format: &Format) -> PgWireResult<Response> {
+    async fn response(&self, whole: crate::answer::Whole, sql: &str, values: &Values, user: &str, format: &Format) -> PgWireResult<Response> {
         if !whole.is_rows() {
             return Ok(done(&whole.status, sql));
         }
         let crate::answer::Whole { schema, rows: batches, status } = whole;
         let schema = match batches.first() {
             Some(b) => b.schema(),
-            None if schema.fields().is_empty() && status.kind.is_none() => Box::pin(self.planned_columns(sql, user)).await?, // (rare, and planning's future is big: boxed)
+            None if schema.fields().is_empty() && status.kind.is_none() => Box::pin(self.planned_columns(sql, values, user)).await?, // (rare, and planning's future is big: boxed)
             None => schema,
         };
         let schema = crate::pg_types::typed(&schema, &self.shape_of(sql).await);
@@ -754,9 +755,10 @@ impl Backend {
 
     /// The columns of a query that answered no rows and no schema, planned and not run, as the run read it (the door's text,
     /// its `$name`s bound, its macros expanded); an EXECUTE's statement with each `$i` as NULL, as Describe plans one.
-    async fn planned_columns(&self, sql: &str, user: &str) -> PgWireResult<Arc<Schema>> {
+    async fn planned_columns(&self, sql: &str, values: &Values, user: &str) -> PgWireResult<Arc<Schema>> {
         let executed = crate::set::executed(sql).map(|s| nulled(&s));
-        let (text, _, _) = self.read_for_run(executed.as_deref().unwrap_or(sql), user).await?;
+        let given = (!values.is_empty()).then(|| bound(sql, values)); // (a Bind's values written in, as its Describe plans them)
+        let (text, _, _) = self.read_for_run(executed.as_deref().or(given.as_deref()).unwrap_or(sql), user).await?;
         let bound = crate::vars::bound(&text).map_err(self.err())?;
         let expanded = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?;
         self.schema(&expanded, user).await
@@ -768,7 +770,8 @@ impl Backend {
     /// (TCP's slow start after idle). `streams`: a query's answer past `query::stream_bytes` comes here as its plan makes
     /// it (`statement::query` arms the hand for rows), for a door that writes it before the next statement runs; what the statement
     /// says after its first row goes with its End (`rows_out`).
-    async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, format: &Format, streams: bool) -> PgWireResult<Response> {
+    /// `values`: a Bind's (`values_of`), moved into the statement's future.
+    async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, values: Values, format: &Format, streams: bool) -> PgWireResult<Response> {
         let t0 = crate::clock::Instant::now();
         *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
         let me = self.me.upgrade().expect("its connection holds it");
@@ -776,7 +779,7 @@ impl Backend {
         let who = self.signed().await?;
         // (boxed where it is made: a statement's future is big, and the scopes around it would each move it; `query::told`
         // takes it boxed)
-        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), crate::auth::WHO.scope(who, Box::pin(async move { me.caught(&u, &q, &f).await }))));
+        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), crate::auth::WHO.scope(who, Box::pin(async move { me.caught(&u, &q, &values, &f).await }))));
         let node = self.app.lake.node.clone();
         // (stoppable for memory, `oom.rs`, until its answer is handed over; then its rest is, aside: `query::told`)
         let told = crate::panics::work(&self.app.lake.node, true, async move { crate::query::told(&node, statement, streams, statement_end).await });
@@ -837,12 +840,12 @@ impl Backend {
     }
 
     /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
-    async fn caught(&self, user: &str, sql: &str, format: &Format) -> PgWireResult<Response> {
+    async fn caught(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
         self.stopping()?;
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
         // instructions at this door)
-        let answered = Box::pin(self.run(user, sql, format));
+        let answered = Box::pin(self.run(user, sql, values, format));
         let run = async { crate::panics::door(&self.app.lake.node, answered).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
         let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
@@ -2020,6 +2023,9 @@ impl<C: ClientInfo> ClientInfo for Corked<'_, C> {
 pub struct Prepared {
     sql: String,
     found: Arc<Found>,
+    /// Its text is another language's statement read as Pondra's (`on_parse`, `in_language`): a spot in it is no place in
+    /// the client's (E1).
+    translated: bool,
 }
 
 #[derive(Default)]
@@ -2047,7 +2053,7 @@ enum Columns {
 }
 
 impl Prepared {
-    fn new(sql: String) -> Self { Prepared { sql, found: Default::default() } }
+    fn new(sql: String) -> Self { Prepared { sql, found: Default::default(), translated: false } }
 
     /// The columns a Describe of the portal answers without planning, if kept.
     fn kept(&self, format: &Format) -> Option<Vec<FieldInfo>> {
@@ -2108,29 +2114,43 @@ impl QueryParser for Parser {
     fn get_result_schema(&self, _: &Prepared, _: Option<&Format>) -> PgWireResult<Vec<FieldInfo>> { Ok(vec![]) }
 }
 
-/// `$1`, `$2`… replaced by the portal's values, each as a SQL literal of its type (`value`). A
-/// parameter's type is the client's, or else the one the query implies (`inferred`).
-fn bind(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<String> {
-    let mut values = Vec::with_capacity(portal.parameter_len());
+/// A Bind's values by name, `"1"`, `"2"`…, as a request's params (`routines::Request::params`).
+type Values = std::collections::HashMap<String, serde_json::Value>;
+
+/// The portal's values, `$1`, `$2`…, each as the value a client sends `POST /sql` for it (`pg_values::param`), for the run
+/// to bind: typed in its plan where it can, else into its text by its tree (`statement::run`). A parameter's type is the
+/// client's, or else the one the query implies (`inferred`).
+fn values_of(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<Values> {
+    use serde_json::Value;
+    let sql = |l: Option<String>| l.map_or(Value::Null, |l| serde_json::json!({"sql": l}));
+    let mut values = Values::with_capacity(portal.parameter_len());
     for i in 0..portal.parameter_len() {
         let t = portal.statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN);
         let t = t.or_else(|| inferred.get(i).cloned()).unwrap_or(Type::UNKNOWN);
         let v = match t {
-            Type::BOOL => portal.parameter::<bool>(i, &t)?.map(|b| b.to_string()),
-            Type::INT2 => portal.parameter::<i16>(i, &t)?.map(|v| v.to_string()),
-            Type::INT4 => portal.parameter::<i32>(i, &t)?.map(|v| v.to_string()),
-            Type::INT8 => portal.parameter::<i64>(i, &t)?.map(|v| v.to_string()),
+            Type::BOOL => portal.parameter::<bool>(i, &t)?.map_or(Value::Null, Value::Bool),
+            Type::INT2 => portal.parameter::<i16>(i, &t)?.map_or(Value::Null, Value::from),
+            Type::INT4 => portal.parameter::<i32>(i, &t)?.map_or(Value::Null, Value::from),
+            Type::INT8 => portal.parameter::<i64>(i, &t)?.map_or(Value::Null, Value::from),
             // arrays (embeddings for vector search): DataFusion's `[a, b, …]`
-            Type::FLOAT4_ARRAY => list(portal.parameter::<Vec<Option<f32>>>(i, &t)?),
-            Type::FLOAT8_ARRAY => list(portal.parameter::<Vec<Option<f64>>>(i, &t)?),
-            Type::INT4_ARRAY => list(portal.parameter::<Vec<Option<i32>>>(i, &t)?),
-            Type::INT8_ARRAY => list(portal.parameter::<Vec<Option<i64>>>(i, &t)?),
-            Type::OID_ARRAY => list(portal.parameter::<Vec<Option<u32>>>(i, &t)?), // (asyncpg's type lookup, `pg_catalog::driver_query`)
-            _ => crate::pg_values::value(&t, portal.parameters[i].as_deref(), portal.parameter_format.is_binary(i)).map_err(plain)?,
+            Type::FLOAT4_ARRAY => sql(list(portal.parameter::<Vec<Option<f32>>>(i, &t)?)),
+            Type::FLOAT8_ARRAY => sql(list(portal.parameter::<Vec<Option<f64>>>(i, &t)?)),
+            Type::INT4_ARRAY => sql(list(portal.parameter::<Vec<Option<i32>>>(i, &t)?)),
+            Type::INT8_ARRAY => sql(list(portal.parameter::<Vec<Option<i64>>>(i, &t)?)),
+            Type::OID_ARRAY => sql(list(portal.parameter::<Vec<Option<u32>>>(i, &t)?)), // (asyncpg's type lookup, `pg_catalog::driver_query`)
+            _ => crate::pg_values::param(&t, portal.parameters[i].as_deref(), portal.parameter_format.is_binary(i)).map_err(plain)?,
         };
-        values.push(v.unwrap_or_else(|| "NULL".into()));
+        values.insert((i + 1).to_string(), v);
     }
-    Ok(crate::pg_values::substitute(&portal.statement.statement.sql, &values))
+    Ok(values)
+}
+
+/// `sql` with `$1`, `$2`… replaced by `values` (`values_of`), each as its SQL literal (`pg_values::written`), by their places in
+/// the text: for what reads its literals in the text before any run binds a value (a Describe's plan, a COPY's query, a
+/// read of Postgres's catalog, whose rewrite reads them: `pg_said`).
+fn bound(sql: &str, values: &Values) -> String {
+    let literals: Vec<String> = (1..=values.len()).map(|i| values.get(&i.to_string()).map_or_else(|| "NULL".into(), crate::pg_values::written)).collect();
+    crate::pg_values::substitute(sql, &literals)
 }
 
 fn list<T: ToString>(v: Option<Vec<Option<T>>>) -> Option<String> {
@@ -2178,7 +2198,7 @@ impl SimpleQueryHandler for Backend {
                 let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 let out = match Copy::of(read) {
                     Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, read, c))).await,
-                    _ => self.told(client, &user, read, &Format::UnifiedText, streams).await,
+                    _ => self.told(client, &user, read, Values::new(), &Format::UnifiedText, streams).await,
                 };
                 // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
                 out.map_err(|e| positioned(e, |at| Some(at? + stands(query, &statements, i).filter(|_| read == q)?)))
@@ -2318,9 +2338,12 @@ impl ExtendedQueryHandler for Backend {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
         self.parsed.lock().unwrap().insert(name.clone());
         let mut message = message;
-        message.query = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
+        let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
+        let translated = read != message.query;
+        message.query = read;
         match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {
+                stmt.statement.translated = translated;
                 crate::pg_values::types(&mut stmt.parameter_types, &message.type_oids); // (pgvector's `vector` too)
                 client.portal_store().put_statement(Arc::new(stmt))
             }
@@ -2363,13 +2386,25 @@ impl ExtendedQueryHandler for Backend {
             return crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &statement.sql, c))).await;
         }
         let who = self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in)
+        // (its values go to the run as its request's (`piped`), which binds them typed in its plan or into its text by its
+        // tree; a COPY's query and a read of Postgres's catalog read their literals in their text (`Copy::of`, `pg_said`'s
+        // rewrite), so theirs are written into it first, `bound`)
+        let written = portal.parameter_len() > 0 && (Copy::of(&statement.sql).is_some() || crate::pg_catalog::wanted(&statement.sql));
         let run = Box::pin(async {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
-            self.told(client, &user, &bind(portal, inferred)?, &portal.result_column_format, true).await
+            let values = values_of(portal, inferred)?;
+            let _ = crate::parsed::read(&statement.sql); // (parsed once, kept in its statement's context: each Execute's run finds it)
+            match written {
+                false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
+                true => self.told(client, &user, &bound(&statement.sql, &values), Values::new(), &portal.result_column_format, true).await,
+            }
         });
-        // (its values are bound into its text, which its Parse read in the session's language: a spot in that text is no
-        // place in the Parse's, until Bind hands values to the run (step 10 piece 5), E1)
-        let out = crate::context::carried(statement.found.context.clone(), run).await.map_err(|e| positioned(e, |_| None))?;
+        // (a spot is one in its Parse's text, the client's, unless another language's read made that text
+        // (`Prepared::translated`) or its values were written into it: E1)
+        let out = crate::context::carried(statement.found.context.clone(), run).await.map_err(|e| match statement.translated || written {
+            true => positioned(e, |_| None),
+            false => e,
+        })?;
         let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
         match statement.answered(&out, &portal.result_column_format) {
             Ok(()) => match out {
@@ -2423,7 +2458,7 @@ impl ExtendedQueryHandler for Backend {
         };
         let described = Box::pin(async {
             let inferred = self.types(statement, false).await;
-            sent = bind(portal, inferred)?;
+            sent = bound(&statement.sql, &values_of(portal, inferred)?);
             let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &portal.result_column_format).await?;
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
