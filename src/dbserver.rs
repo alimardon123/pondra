@@ -529,7 +529,7 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for Flights {
 /// browser said of its page goes no further: the databases' nodes are asked from this machine.
 async fn plain(State(s): State<Shared>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<crate::tls::Peer>, mut req: Request, next: axum::middleware::Next) -> Response {
     if !peer.allowed() {
-        return (StatusCode::FORBIDDEN, crate::tls::PLAIN).into_response();
+        return (StatusCode::FORBIDDEN, crate::net::PLAIN).into_response();
     }
     // (a password from another machine crosses only TLS, as a node's own door says: its node sees this machine)
     let credential = crate::auth::Credential::of_headers(req.headers()); // (read alike at every door: `auth::Credential`)
@@ -538,7 +538,7 @@ async fn plain(State(s): State<Shared>, axum::extract::ConnectInfo(peer): axum::
     }
     let basic = matches!(credential, crate::auth::Credential::Password { .. });
     if (basic || req.uri().path().ends_with("/login")) && !peer.may_send_password() {
-        return (StatusCode::FORBIDDEN, crate::tls::PASSWORD_PLAIN).into_response();
+        return (StatusCode::FORBIDDEN, crate::net::PASSWORD_PLAIN).into_response();
     }
     if !s.auth.on() && !req.headers().contains_key("authorization") {
         if let Some(why) = crate::auth::cross_site(req.headers(), req.method(), Some(peer.addr), &s.addr) {
@@ -582,7 +582,7 @@ async fn postgres(s: &Server, tcp: tokio::net::TcpStream) -> Result<()> {
         }
     };
     if !crate::tls::pg_allowed(client.is_tls(), addr) {
-        let fields = [("S", "FATAL"), ("V", "FATAL"), ("C", "28000"), ("M", crate::tls::PLAIN)];
+        let fields = [("S", "FATAL"), ("V", "FATAL"), ("C", "28000"), ("M", crate::net::PLAIN)];
         let body: Vec<u8> = fields.iter().flat_map(|(k, v)| [k.as_bytes(), v.as_bytes(), b"\0"].concat()).chain([0u8]).collect();
         client.write_all(&[b"E".to_vec(), ((body.len() + 4) as i32).to_be_bytes().to_vec(), body].concat()).await?;
         return Ok(());

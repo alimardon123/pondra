@@ -767,9 +767,51 @@ impl Credential {
     }
 }
 
+/// OAUTHBEARER's first message (RFC 7628, from Kafka's clients and psql 18): `n,,` then
+/// `\x01auth=Bearer <token>\x01\x01`, its token. None: not that message, or one with no `auth` (psql 18 asks with
+/// `auth=` empty first, to be told where the provider is).
+#[cfg(feature = "doors")]
+pub fn bearer(message: &[u8]) -> Option<String> {
+    let value = sasl_pair(message, "auth")?;
+    Credential::of_header(Some(value)).token().map(String::from) // (as an Authorization header is read)
+}
+
+/// The value of `key=` in an RFC 7628 first message (`n,`/`y,` first, then `\x01`-separated `key=value` pairs, UTF-8):
+/// `bearer` reads `auth` this way, and a database server reads OAUTHBEARER's `database` extension (Kafka's
+/// `extension_database`, librdkafka's `sasl.oauthbearer.extensions`). The key must match exactly. An empty value is Some("").
+#[cfg(feature = "doors")]
+pub fn sasl_pair<'a>(message: &'a [u8], key: &str) -> Option<&'a str> {
+    if !(message.starts_with(b"n,") || message.starts_with(b"y,")) {
+        return None;
+    }
+    let text = std::str::from_utf8(message).ok()?;
+    text.split('\x01').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(feature = "doors")]
+    fn bearers() {
+        // (RFC 7628's first message: Kafka's clients and psql 18; psql's first asks with `auth=` empty)
+        assert_eq!(bearer(b"n,,\x01auth=Bearer eyJ.a.b\x01\x01").as_deref(), Some("eyJ.a.b"));
+        assert_eq!(bearer(b"n,a=ana,\x01host=h\x01auth=bearer t\x01\x01").as_deref(), Some("t"));
+        assert_eq!(bearer(b"n,,\x01auth=\x01\x01"), None);
+        assert_eq!(bearer(b"\0ana\0secret"), None); // (PLAIN's)
+        assert_eq!(bearer(b"n,,\x01auth=Basic YQ==\x01\x01"), None);
+    }
+
+    #[test]
+    #[cfg(feature = "doors")]
+    fn sasl_pairs() {
+        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01database=Sales\x01\x01", "database"), Some("Sales"));
+        assert_eq!(sasl_pair(b"n,,\x01databases=x\x01\x01", "database"), None); // (the key matches exactly)
+        assert_eq!(sasl_pair(b"n,,\x01database=\x01\x01", "database"), Some(""));
+        assert_eq!(sasl_pair(b"n,,\x01auth=x\x01\x01", "database"), None);
+        assert_eq!(sasl_pair(b"\0ana\0database=x", "database"), None); // (PLAIN's: not an RFC 7628 message)
+    }
+
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
     use crate::clock::Instant;
