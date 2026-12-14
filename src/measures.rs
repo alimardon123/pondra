@@ -25,19 +25,12 @@ use crate::text;
 const CALLS: &str = "measure agg aggregate";
 /// Aggregates BI tools put around a measure (`sum(m)`): what they mean is the measure itself.
 const PLAIN_USES: &str = "sum min max avg any_value";
-/// Aggregates: a measure inside one (other than those uses) is refused, since it is already an aggregate.
-const AGGREGATES: &str = "count sum min max avg median stddev stddev_pop stddev_samp variance var_pop var_samp \
-    string_agg array_agg listagg approx_distinct approx_median approx_percentile_cont first_value last_value \
-    bool_and bool_or corr covar_pop covar_samp any_value count_distinct";
 /// Words that end a name: in `x AS measure FROM t` the alias is `measure` and names no measure.
 const ENDS_A_NAME: &str = "from where group having order limit offset union except intersect window qualify into as on join";
 
 fn listed_in(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
 }
-
-/// Whether a function is an aggregate, as measures name them (`pg_json_sets` refuses a set-returning call in one).
-pub(crate) fn aggregate(name: &datafusion::sql::sqlparser::ast::ObjectName) -> bool { listed_in(AGGREGATES, &text::object(name)) }
 
 /// A plain lower-case name, which SQL reads back the same bare.
 static BARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[a-z_][a-z0-9_]*$").expect("a regex"));
@@ -223,7 +216,7 @@ fn is_window(e: &Expr) -> bool {
 }
 
 fn is_aggregate_or_window(e: &Expr) -> bool {
-    is_window(e) || matches!(e, Expr::Function(f) if listed_in(AGGREGATES, &text::object(&f.name)))
+    is_window(e) || matches!(e, Expr::Function(f) if crate::measure_views::aggregate(&f.name))
 }
 
 fn is_subquery_or_window(e: &Expr) -> bool {
@@ -361,7 +354,7 @@ pub(crate) fn measure_arg(e: &Expr) -> Option<&Expr> {
 
 /// Whether `e` is an aggregate call, not a window: what a query works out per group beside its measures.
 pub(crate) fn is_aggregate_call(e: &Expr) -> bool {
-    matches!(e, Expr::Function(f) if f.over.is_none() && listed_in(AGGREGATES, &text::object(&f.name)))
+    matches!(e, Expr::Function(f) if f.over.is_none() && crate::measure_views::aggregate(&f.name))
 }
 
 /// A name as an identifier, bare when SQL reads it back the same.
@@ -681,12 +674,9 @@ impl<'a> Uses<'a> {
             return Ok(());
         }
         let name = match &*e {
-            Expr::Function(f) => text::object(&f.name),
-            _ => String::new(),
+            Expr::Function(f) if crate::measure_views::aggregate(&f.name) => text::object(&f.name),
+            _ => return Ok(()),
         };
-        if !listed_in(AGGREGATES, &name) {
-            return Ok(());
-        }
         match self.measure_inside(e) {
             Some(m) => Err(grouping(format!("measure {m} inside {name}(...): use MEASURE({m}) alone, or a measure of its own"))),
             None => {
