@@ -4868,6 +4868,13 @@ def schemas():
     pondra_dbs = [answer(s) for s in ("ATTACH '/tmp/pondra-harness-never-made' AS pondra", "CREATE DATABASE Pondra", "CREATE DATABASE pondra CLONE lake")]
     checks["ATTACH … AS pondra and CREATE DATABASE pondra (CLONE too) are refused 42939; pondra.tasks still answers"] = \
         all(st != 200 and code == "42939" and "system's schema" in body for st, code, body in pondra_dbs) and isinstance(q("SELECT * FROM pondra.tasks"), list)
+    # extensions is kept for what extensions keep (dashboards doc 3, D34): no schema, database or attached lake of a user's
+    # takes its name (42939); a table in it says why, with no CREATE SCHEMA hint; extensions() and SHOW EXTENSIONS still answer
+    kept = [answer(s) for s in ("CREATE SCHEMA extensions", 'CREATE SCHEMA IF NOT EXISTS "Extensions"', "CREATE DATABASE extensions", "ATTACH '/tmp/pondra-harness-never-made' AS extensions")]
+    st, code, body = answer("CREATE TABLE extensions.t (a INT)")
+    checks["CREATE SCHEMA extensions, a database or an attached lake called extensions: refused 42939; a table in it says the schema is kept, with no CREATE SCHEMA hint; extensions() still answers"] = \
+        all(s != 200 and c == "42939" and "kept for what extensions keep" in b for s, c, b in kept) and st != 200 and "kept for what extensions keep" in body \
+        and "CREATE SCHEMA" not in body and isinstance(q("SELECT count(*) AS n FROM extensions()"), list) and isinstance(q("SHOW EXTENSIONS"), list)
     q("CREATE TABLE t (k BIGINT, v DOUBLE)", 1)
     q("CREATE TABLE dbo.t (k BIGINT, v DOUBLE)", 2)
     q("INSERT INTO t VALUES (1, 1.0), (2, 2.0)", 1)
