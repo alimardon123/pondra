@@ -1751,7 +1751,7 @@ impl VisitorMut for Friendly {
         }).collect());
         let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
         let wanted = needed || s.projection.iter().any(|i| unnested(i).is_some());
-        let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
@@ -2359,8 +2359,8 @@ fn row_in(e: &Expr) -> Result<Option<String>> {
         return Err(crate::codes::coded("0A000", format!("({}) NOT IN (subquery): a NULL in the subquery changes NOT IN's answer, and NOT EXISTS doesn't keep that: write NOT EXISTS (SELECT 1 … WHERE …) with what a NULL means for you", items.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))));
     }
     let cols: Vec<String> = (1..=items.len()).map(|i| format!("__c{i}")).collect();
-    let same: Vec<String> = items.iter().zip(&cols).map(|(a, c)| format!("__in.{c} = {a}")).collect();
-    Ok(Some(format!("EXISTS (SELECT 1 FROM ({subquery}) AS __in({}) WHERE {})", cols.join(", "), same.join(" AND "))))
+    let same: Vec<String> = items.iter().zip(&cols).map(|(a, c)| format!("__in.{c} = {}", Printed(a))).collect();
+    Ok(Some(format!("EXISTS (SELECT 1 FROM ({}) AS __in({}) WHERE {})", crate::text::print(&**subquery), cols.join(", "), same.join(" AND "))))
 }
 
 /// DuckDB's names for types Pondra has under another name (each DuckDB's own alias: DATETIME is TIMESTAMP, …), by their
@@ -2980,7 +2980,7 @@ fn array_agg_limit(f: &mut Function) -> Option<String> {
     let FunctionArguments::List(l) = &mut f.args else { return None };
     let i = l.clauses.iter().position(|c| matches!(c, FunctionArgumentClause::Limit(_)))?;
     let FunctionArgumentClause::Limit(n) = l.clauses.remove(i) else { return None };
-    Some(format!("array_slice({f}, 1, {n})"))
+    Some(format!("array_slice({}, 1, {})", crate::text::print(&*f), Printed(&n)))
 }
 
 /// A string literal's text.
@@ -3569,10 +3569,10 @@ fn json_arrow(e: &Expr) -> Result<Option<String>> {
     }
     let keys = json_path(path)?.join(", ");
     let text = match (keys.is_empty(), matches!(op, BinaryOperator::LongArrow)) {
-        (true, false) => left.to_string(),
-        (true, true) => format!("json_as_text({left})"),
-        (false, false) => format!("json_get_json({left}, {keys})"),
-        (false, true) => format!("json_as_text({left}, {keys})"),
+        (true, false) => crate::text::print(&**left),
+        (true, true) => format!("json_as_text({})", Printed(left)),
+        (false, false) => format!("json_get_json({}, {keys})", Printed(left)),
+        (false, true) => format!("json_as_text({}, {keys})", Printed(left)),
     };
     Ok(Some(text))
 }
@@ -3684,7 +3684,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
                 (None, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) => s.clone(),
                 (None, e) => e.to_string(),
             };
-            (v.expr.to_string(), label)
+            (crate::text::print(&v.expr), label)
         }).collect(),
         (_, Some(found)) => found.into_iter().map(|c| (quote(&c.name), c.name)).collect(),
         (_, None) => bail!("PIVOT: no values found"),
@@ -3706,14 +3706,14 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
         for a in aggregate_functions {
             let Expr::Function(f) = &a.expr else { bail!("PIVOT's aggregates are calls: sum(x), count(*)") };
             let mut f = f.clone();
-            let only = format!("{col} = {v}");
+            let only = format!("{} = {v}", Printed(col));
             f.filter = Some(Box::new(expr(&match &f.filter {
-                Some(w) => format!("({w}) AND {only}"),
+                Some(w) => format!("({}) AND {only}", Printed(w)),
                 None => only,
             })?));
             let agg = match default_on_null {
-                Some(d) => format!("COALESCE({f}, {d})"),
-                None => f.to_string(),
+                Some(d) => format!("COALESCE({}, {})", crate::text::print(&f), Printed(d)),
+                None => crate::text::print(&f),
             };
             let named = match (&a.alias, aggregate_functions.len()) {
                 (Some(n), _) => format!("{label}_{}", n.value),
@@ -3724,7 +3724,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
         }
     }
     ensure!(!items.is_empty(), "PIVOT: no values to pivot on");
-    let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {table} GROUP BY ALL", used.join(", "), items.join(", ")))?;
+    let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {} GROUP BY ALL", used.join(", "), items.join(", "), crate::text::print(&**table)))?;
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
 }
 
@@ -5192,10 +5192,20 @@ mod tests {
             "unnest(['x''''y'], max_depth := 2)",
             "json_extract_string('x''''y', '$.a')",
             "json_extract_string('x''''y', '$')",
+            "('x''''y', b) IN (SELECT 1, 2)",
+            "(a, b) IN (SELECT 'x''''y', 2)",
+            "array_agg('x''''y' ORDER BY y LIMIT 2)",
+            "'x''''y' ->> '$.a'",
+            "'x''''y' -> '$'",
         ] {
             let out = call(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert!(out.contains("'x''''y'"), "{sql} is {out}");
         }
+        // (a PIVOT's values and its default, as `pivot` writes its GROUP BY)
+        let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT * FROM t PIVOT (sum(x) FOR g IN ('x''''y') DEFAULT ON NULL ('x''''y'))").unwrap().parse_query().unwrap();
+        let SetExpr::Select(select) = &*q.body else { panic!("a select") };
+        let pivoted = crate::text::print(&pivot(&select.from[0].relation, None).unwrap());
+        assert_eq!(pivoted.matches("'x''''y'").count(), 2, "{pivoted}");
     }
 
     #[test]
