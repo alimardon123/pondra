@@ -340,7 +340,13 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
     crate::views::LOCKED.scope(true, file_locked(lake, seq, commits)).await
 }
 
-async fn file_locked(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn file_locked<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, commits: &'a [FileCommit]) -> futures::future::BoxFuture<'a, Result<Option<u64>>> {
+    Box::pin(file_locked_body(lake, seq, commits))
+}
+
+/// `file_locked`'s body, as its box polls it.
+async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommit]) -> Result<Option<u64>> {
     use crate::log::{Append, Filing, Outcome, Src};
     let mut added = vec![];
     for c in commits {

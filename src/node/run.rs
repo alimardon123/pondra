@@ -228,7 +228,13 @@ impl Drop for Beside {
 impl Node {
     /// Everything `pondra serve` did before it served, then the HTTP door served on a task of its own.
     /// `held` takes what this start takes (the term, then the lake), so a stop during the start gives it back.
-    pub(crate) async fn start(o: Options, held: Arc<Held>) -> anyhow::Result<Node> {
+    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    pub(crate) fn start(o: Options, held: Arc<Held>) -> futures::future::BoxFuture<'static, anyhow::Result<Node>> {
+        Box::pin(Self::start_body(o, held))
+    }
+
+    /// `start`'s body, as its box polls it.
+    async fn start_body(o: Options, held: Arc<Held>) -> anyhow::Result<Node> {
         let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given } = o;
         // (a guest answers one program's statements and ends: none of the loops and doors a node that lives keeps, so
         // every `lives` below keeps them for a node that lives only)
