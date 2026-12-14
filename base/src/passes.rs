@@ -9,7 +9,7 @@
 //!
 //! The tree passes (`pondra.diff`, the measures, the expander, MATCH_RECOGNIZE, Postgres's casts, DuckDB's forms) are the
 //! registry's too, in their own section (`front::Trees`, step 8's PR 9b): they take the host, which lives a floor above.
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
@@ -142,8 +142,9 @@ impl Passes {
         self.matcher().fired(sql)
     }
 
-    /// Runs the `Refuse` passes on `sql`, each whose trigger fired.
-    pub fn refuse(&self, sql: &str) -> anyhow::Result<()> {
+    /// Runs the `Refuse` passes on `sql`, each whose trigger fired; the passes it fired, for the phases after it on the same
+    /// text (`text_from`).
+    pub fn refuse(&self, sql: &str) -> anyhow::Result<Fired> {
         let fired = self.fired(sql);
         for (i, p) in self.all.iter().enumerate() {
             if let Run::Refuse(f) = p.run {
@@ -154,14 +155,21 @@ impl Passes {
                 }
             }
         }
-        Ok(())
+        Ok(fired)
     }
 
     /// Runs the `Text` passes on `sql` in order, each whose trigger fired in the text as the passes before it left it
     /// (scanned again after a pass rewrote it, so a trigger an earlier pass wrote in is seen).
     pub fn text<'a>(&self, sql: &'a str) -> anyhow::Result<Cow<'a, str>> {
+        self.text_from(sql, None).map(|(out, _)| out)
+    }
+
+    /// `text`, from what `sql` fired already (`known`: `refuse`'s, when the text is the one it read), and the passes its
+    /// answer fires, for `wants_from`: a text is scanned once for the three phases, not once a phase, unless a pass rewrote
+    /// it (a bulk INSERT's text is long, and the scan reads all of it).
+    pub fn text_from<'a>(&self, sql: &'a str, known: Option<Fired>) -> anyhow::Result<(Cow<'a, str>, Fired)> {
         let mut out = Cow::Borrowed(sql);
-        let mut fired = self.fired(sql);
+        let mut fired = known.unwrap_or_else(|| self.fired(sql));
         for (i, p) in self.all.iter().enumerate() {
             let Run::Text(f) = p.run else { continue };
             if !fired.has(i) {
@@ -177,13 +185,18 @@ impl Passes {
                 }
             }
         }
-        Ok(out)
+        Ok((out, fired))
     }
 
     /// What the `Wants` passes say of `sql`: each look asked once, only when its trigger fired, and only when the front
     /// needs it (`Wants`).
     pub fn wants<'s>(&'s self, sql: &'s str) -> Wants<'s> {
-        Wants { passes: self, sql, fired: self.fired(sql), asked: 0, said: 0 }
+        self.wants_from(sql, self.fired(sql))
+    }
+
+    /// `wants`, with the passes `sql` fired already (`text_from`'s answer: the text it gave).
+    pub fn wants_from<'s>(&'s self, sql: &'s str, fired: Fired) -> Wants<'s> {
+        Wants { passes: self, sql, fired, asked: 0, said: 0 }
     }
 
     /// The `Wants` passes named, as bits by their place in the section (`Wants::any_of`); None when a name is no `Wants`
@@ -346,7 +359,9 @@ impl Matcher {
                 add(Kind::Mark, m[0], &m[1..], 1 << i);
             }
         }
-        let ac = (!patterns.is_empty()).then(|| AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).build(&patterns).expect("the passes' triggers"));
+        // (a DFA: the triggers' words fire often in a long text's strings, and an overlapping scan of an NFA cost ~60
+        // instructions a byte there; built once, for the build's passes)
+        let ac = (!patterns.is_empty()).then(|| AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).kind(Some(AhoCorasickKind::DFA)).build(&patterns).expect("the passes' triggers"));
         Matcher { ac, what }
     }
 
@@ -601,5 +616,21 @@ pub mod tests {
         assert_eq!(s.all().iter().map(|p| p.name).collect::<Vec<_>>(), ["a.one", "b.two"]);
         assert_eq!(s.text("SELECT one").unwrap(), "SELECT three");
         assert!(matches!(s.text("SELECT 1").unwrap(), Cow::Borrowed(_)));
+    }
+
+    /// `text_from`, given what `refuse` fired on the same text, answers as `text` does, with the passes its answer fires:
+    /// the ones a rewrite wrote in, for `wants_from`. A text is scanned again only after a pass rewrote it.
+    #[test]
+    fn one_scan_serves_the_phases_until_a_pass_rewrites() {
+        fn one(s: &str) -> anyhow::Result<Cow<'_, str>> { Ok(match s.contains("one") { true => Cow::Owned(s.replace("one", "two")), false => Cow::Borrowed(s) }) }
+        let mut s = Passes::default();
+        s.add(Pass { name: "a.one", order: 10, words: vec!["one"], marks: vec![], run: Run::Text(one) });
+        s.add(Pass { name: "b.two", order: 20, words: vec!["two"], marks: vec![], run: Run::Wants(wants_none) });
+        for sql in ["SELECT one", "SELECT two", "SELECT 1"] {
+            let (text, fired) = s.text_from(sql, Some(s.refuse(sql).unwrap())).unwrap();
+            assert_eq!(text, s.text(sql).unwrap(), "{sql}");
+            assert_eq!(fired, s.fired(&text), "{sql}: the answer's passes");
+        }
+        assert_ne!(s.fired("SELECT one"), s.fired("SELECT two"));
     }
 }

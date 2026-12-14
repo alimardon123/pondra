@@ -223,6 +223,13 @@ pub fn already(sql: &str) -> Option<Parsed> {
     THIS.try_with(|c| found(c, |c| &c.parses, sql)).ok().flatten()
 }
 
+/// `sql`'s tokens when the running statement made them (`tokens`, `keep_tokens`), and None when it didn't: nothing is
+/// tokenized here (`text::tokens` of a text past `parsed::SHORT`, which keeps only what `parsed::MOST_TOKENS` bounds).
+pub(crate) fn tokens_already(sql: &str) -> Option<Tokened> { THIS.try_with(|c| found(c, |c| &c.tokens, sql)).ok().flatten() }
+
+/// `made` kept as `sql`'s tokens in the running statement's context (none: nothing is kept).
+pub(crate) fn keep_tokens(sql: &str, made: Tokened) { let _ = THIS.try_with(|c| kept(c, |c| &c.tokens, sql, |_| made)); }
+
 /// `stmts` kept as `sql`'s parse in the running statement's context (none: nothing is kept).
 pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
     let _ = THIS.try_with(|c| kept(c, |c| &c.parses, sql, |_| Arc::new(Ok(stmts))));

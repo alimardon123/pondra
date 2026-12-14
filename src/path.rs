@@ -6,7 +6,7 @@
 //! `crm.t`, and one made without a path reads `t` as public, whoever reads it (`routines::expand_stored`).
 //! Names already full, and this lake's own `public`, come out as they went in.
 use crate::ddl::{self, lake_name};
-use crate::text::{contains_ci, join, PUBLIC};
+use crate::text::{join, PUBLIC};
 use crate::codes::{coded, Places};
 use crate::store::{table_key, Lake};
 use anyhow::{Context, Result};
@@ -431,7 +431,7 @@ fn in_other(what: &str, kind: &str, db: &str) -> String {
 }
 
 fn mentions_current(sql: &str) -> bool {
-    CURRENT.iter().any(|w| contains_ci(sql, w))
+    crate::text::contains_any_ci(sql, &CURRENT) // (one read of the text for the six: a bulk INSERT's is long)
 }
 
 /// The words a session answers its own way: its schema, its database, and who it is (Postgres's `current_user`,
@@ -449,8 +449,9 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
     if ddl::has_schema(&found, s).await? {
         return Ok(());
     }
-    // (pondra is the system's and no one's to make: its words are `ddl::no_schema`'s; any other schema says how to make it, here)
-    let why = match s.eq_ignore_ascii_case(ddl::SYSTEM_SCHEMA) {
+    // (a kept schema, pondra or extensions, is no one's to make: its words are `ddl::no_schema`'s; any other schema says how to
+    // make it, here)
+    let why = match ddl::kept_schema(s) {
         true => ddl::no_schema(s),
         false => format!("no schema {s} in {db} (CREATE SCHEMA {s})"),
     };

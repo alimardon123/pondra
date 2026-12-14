@@ -189,12 +189,12 @@ pub struct Keep {
     pub named: bool,
 }
 
-/// What an own table's upkeep did (I9g). `to`: the next metadata file it wrote (lake-relative), its snapshots let go left out, which
-/// the entry is to point at (None: nothing to let go, nothing written). `past_from_ms`: its oldest snapshot kept on its main line, when
+/// What an own table's upkeep did (I9g). `to`: the next metadata file it wrote (lake-relative), its snapshots let go left out (and its small
+/// manifests merged, `write_iceberg::merged`), which the entry is to point at (None: nothing to let go or merge, nothing written). `past_from_ms`: its oldest snapshot kept on its main line, when
 /// one before it went (its past is whole from then: the entry's `past_from`). `gone`: what only what it let go named (lake-relative,
-/// in its folder), the entry's garbage once it points at `to` (deleted past the lake's grace, `tier::own_point`). `named`: when asked (`Keep::named`) or when it wrote, every object its kept
+/// in its folder), the entry's garbage once it points at `to` (deleted past the lake's grace, `tier::own_point`). `named`: when asked (`Keep::named`) or when it let a snapshot go, every object its kept
 /// chain names (lake-relative, in its folder): `to` or its current metadata, the past metadata its log keeps, its kept snapshots'
-/// lists, their manifests and the files those name, and their statistics files.
+/// lists, their manifests and the files those name, and their statistics files (else only what it wrote, and the metadata).
 #[derive(Debug, Default)]
 pub struct Upkept {
     pub to: Option<String>,
