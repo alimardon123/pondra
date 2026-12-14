@@ -423,13 +423,22 @@ fn begin_with(tracing: &Tracing, caller: Option<Traceparent>) -> Option<Begun> {
     Some(Begun { trace, span: random::<8>()?, parent: caller.map(|c| c.span), start_ns: crate::clock::wall_us() * 1000 })
 }
 
-/// `N` random bytes, never all zero (a trace or span id is not), from the one source of random bytes (`crypto::random`):
-/// every bit random, as the ratio samplers read the id (a v4 UUID's would fix its version and variant bits). None when the
-/// system gives no randomness: then no span.
+/// A v4 UUID's bytes that have no fixed bit: byte 6 holds its version and byte 8 its variant, which would put every id the
+/// ratio samplers read in one quarter of the range (L1's review of #1720).
+const UUID_RANDOM: [usize; 14] = [0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15];
+
+/// `N` random bytes, never all zero (a trace or span id is not): every bit random, taken from v4 UUIDs' random bytes alone
+/// (`UUID_RANDOM`). (The engine floor reaches no platform module, so not `crypto::random`.) Always Some: the Option is the
+/// caller's way to make no span.
 fn random<const N: usize>() -> Option<[u8; N]> {
     loop {
         let mut out = [0u8; N];
-        crate::crypto::random(&mut out).ok()?;
+        for chunk in out.chunks_mut(UUID_RANDOM.len()) {
+            let bytes = uuid::Uuid::new_v4().into_bytes();
+            for (o, &i) in chunk.iter_mut().zip(UUID_RANDOM.iter()) {
+                *o = bytes[i];
+            }
+        }
         if out.iter().any(|b| *b != 0) {
             return Some(out);
         }
@@ -652,7 +661,8 @@ mod tests {
     }
 
     /// A ratio keeps about that share of new traces: of 10,000 random trace ids, `Ratio(0.25)` keeps 20 to 30% and `Ratio(0.75)`
-    /// 70 to 80% (L1's review of #1720: a v4 UUID's fixed bits made 0.5 or less keep none). Ids are never all zero.
+    /// 70 to 80% (L1's review of #1720: a v4 UUID's fixed bits made 0.5 or less keep none). Ids are never all zero, and no bit of
+    /// a trace id is fixed: each is set in some ids and clear in others.
     #[test]
     fn a_ratio_keeps_about_its_share_of_random_traces() {
         let ids: Vec<[u8; 16]> = (0..10_000).map(|_| random::<16>().expect("randomness")).collect();
@@ -660,6 +670,13 @@ mod tests {
         assert!((2_000..=3_000).contains(&kept(0.25)), "{} of 10000 kept at 0.25", kept(0.25));
         assert!((7_000..=8_000).contains(&kept(0.75)), "{} of 10000 kept at 0.75", kept(0.75));
         assert!(ids.iter().all(|t| t.iter().any(|b| *b != 0)) && random::<8>().is_some_and(|s| s.iter().any(|b| *b != 0)));
+        let (any, all) = ids.iter().fold(([0u8; 16], [0xffu8; 16]), |(mut any, mut all), t| {
+            for i in 0..16 {
+                (any[i], all[i]) = (any[i] | t[i], all[i] & t[i]);
+            }
+            (any, all)
+        });
+        assert_eq!((any, all), ([0xff; 16], [0; 16]), "no bit is fixed");
     }
 
     /// A statement's span as OTLP/JSON: its ids in hex (32 and 16 characters), its parent's span id when it has one, the
