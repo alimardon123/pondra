@@ -2402,7 +2402,9 @@ impl ExtendedQueryHandler for Backend {
         let run = Box::pin(async {
             let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
             let values = values_of(portal, inferred)?;
-            let _ = crate::parsed::read(&statement.sql); // (parsed once, kept in its statement's context: each Execute's run finds it)
+            if !self.pointed(&statement.sql).await {
+                let _ = crate::parsed::read(&statement.sql); // (parsed once, kept in its statement's context: each Execute's run finds it)
+            }
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
                 true => self.told(client, &user, &bound(&statement.sql, &values), Values::new(), &portal.result_column_format, true).await,
@@ -2466,8 +2468,12 @@ impl ExtendedQueryHandler for Backend {
             Err(e) => return self.noted(&statement.sql, Err(e)).await,
         };
         let described = Box::pin(async {
-            let inferred = self.types(statement, false).await;
-            let sent = bound(&statement.sql, &values_of(portal, inferred)?);
+            // (a key lookup's columns are its table's whatever its values: described as its Parse sent it, its plan kept by
+            // that text, `serve::point`)
+            let sent = match self.pointed(&statement.sql).await {
+                true => statement.sql.clone(),
+                false => bound(&statement.sql, &values_of(portal, self.types(statement, false).await)?),
+            };
             let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &portal.result_column_format).await?;
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
@@ -2478,6 +2484,10 @@ impl ExtendedQueryHandler for Backend {
 }
 
 impl Backend {
+    /// Is `sql` a key lookup this connection's user may read (`serve::point`)? Its plan is worked out once for its text,
+    /// whatever values it is sent with, and its run reads no tree.
+    async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.who().scope).await, Ok(Some(_))) }
+
     /// A Describe that failed: the client gives up on the statement at that error, so it never runs, and it
     /// is recorded here as failed, as `caught` records every statement that runs (`audit::statement`: the
     /// history and the audit log). Metabase's and DBeaver's catalog queries failed this way, unrecorded.

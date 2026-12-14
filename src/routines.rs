@@ -741,6 +741,9 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
                     let name = p.trim_start_matches('$');
                     match values.get(name) {
                         _ if !bound(p) => {}
+                        // (a literal as it is, as a statement sent with its values written in has it: `aid = '1'` is a
+                        // key's write, `aid = ('1')` none, `write::parse`; anything else in parentheses, its precedence kept)
+                        Some(to @ (Expr::Value(_) | Expr::Nested(_))) if !to.to_string().starts_with('-') => *e = to.clone(),
                         Some(to) => *e = Expr::Nested(Box::new(to.clone())),
                         None if !missing.contains(p) => missing.push(p.clone()),
                         None => {}
@@ -2379,6 +2382,22 @@ mod tests {
         assert!(refused("f(day => 1, DAY => 2)").contains("day given twice"));
     }
 
+    /// A literal is bound as it is, as a statement sent with its values written in has it (a key's write reads `k = '1'`,
+    /// not `k = ('1')`); an expression, and a negative number, in parentheses, their precedence kept.
+    #[test]
+    fn a_literal_is_bound_as_it_is_an_expression_in_parentheses() {
+        let given = HashMap::from([
+            ("1".to_string(), serde_json::json!("a")),
+            ("2".to_string(), serde_json::json!(-5)),
+            ("3".to_string(), serde_json::json!({"sql": "1 + 2"})),
+            ("4".to_string(), serde_json::json!({"sql": "(-4.5)"})),
+            ("5".to_string(), serde_json::json!(7)),
+        ]);
+        let bound = bind("UPDATE t SET n = n - $2 * $3 WHERE k = $1 AND m = $5 AND f = $4", &given).unwrap();
+        let reads = "UPDATE t SET n = n - (-5) * (1 + 2) WHERE k = 'a' AND m = 7 AND f = (-4.5)";
+        assert_eq!(crate::parsed::generic(&bound), crate::parsed::generic(reads), "bound as {bound}");
+    }
+
     /// The binder reads a text as the front reads it (`parsed::read`), so a `$name` inside DuckDB's forms that only the
     /// fallback dialect reads is bound (11-08 audit M3), and a text with MySQL's `/*! … */` is refused where binding would
     /// print it back without the comment (11-08 audit M1).
@@ -2386,8 +2405,8 @@ mod tests {
     fn the_binder_reads_what_the_front_reads() {
         let k = HashMap::from([("k".to_string(), serde_json::json!(2))]);
         for (sql, reads) in [
-            ("SELECT [x * $k FOR x IN l] AS v FROM t", "SELECT array_transform((l), x -> (x * (2))) AS v FROM t"),
-            ("SELECT list_transform(l, LAMBDA x: x * $k) AS v FROM t", "SELECT list_transform(l, x -> x * (2)) AS v FROM t"), // (a value bound in parentheses, as `literal` writes it)
+            ("SELECT [x * $k FOR x IN l] AS v FROM t", "SELECT array_transform((l), x -> (x * 2)) AS v FROM t"),
+            ("SELECT list_transform(l, LAMBDA x: x * $k) AS v FROM t", "SELECT list_transform(l, x -> x * 2) AS v FROM t"), // (a literal bound as it is)
         ] {
             let bound = bind(sql, &k).unwrap();
             assert_eq!(crate::parsed::generic(&bound), crate::parsed::generic(reads), "{sql} bound as {bound}");
