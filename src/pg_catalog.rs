@@ -549,7 +549,13 @@ fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ 
 
 /// `lake`'s catalog as `scope` may see it. `attached`: the name it is attached by here (under `USE`), whose tables only
 /// grants naming them as `name.t` give.
-async fn lakes(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &crate::rights::Scope, attached: Option<&str>) -> Result<Lakes> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn lakes<'a>(lake: &'a Lake, user: &'a str, columns: bool, counts: bool, scope: &'a crate::rights::Scope, attached: Option<&'a str>) -> futures::future::BoxFuture<'a, Result<Lakes>> {
+    Box::pin(lakes_body(lake, user, columns, counts, scope, attached))
+}
+
+/// `lakes`'s body, as its box polls it.
+async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &crate::rights::Scope, attached: Option<&str>) -> Result<Lakes> {
     let schemas = crate::ddl::schemas(lake).await?;
     // (a materialized view's query as it was written: `pg_matviews.definition` and `pg_get_viewdef`, as `View::definition` gives it)
     let mvs: BTreeMap<String, String> = lake.cat.scan::<serde_json::Value>("v/", "v0").await?.into_iter().map(|(k, v)| {
@@ -1979,7 +1985,13 @@ const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information
 
 /// The session's functions as DataFusion's own `information_schema` lists them (`Functions`): the statement's session
 /// registered every one (`engine::Calls::every`: it names `information_schema` or `pg_proc`).
-async fn functions(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<Arc<Functions>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn functions<'a>(ctx: &'a SessionContext, lake: &'a Lake, l: &'a Lakes) -> futures::future::BoxFuture<'a, Result<Arc<Functions>>> {
+    Box::pin(functions_body(ctx, lake, l))
+}
+
+/// `functions`'s body, as its box polls it.
+async fn functions_body(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<Arc<Functions>> {
     let (names, kept) = (names(ctx), lake.state::<Listed>()?);
     if let Some((at, listed)) = &*kept.0.lock().unwrap() {
         if *at == names {

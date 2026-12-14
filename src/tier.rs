@@ -431,7 +431,13 @@ async fn struct_ids(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: D
 /// so other engines read one row per key between compactions (`outside::publishable`). Pondra's own
 /// reads pass over them: the newest row per key is theirs anyway (`query::files_once`). `older`:
 /// look for the new keys in the older files (a squash's output shadows nothing new).
-async fn shadow(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[String], older: bool) -> Result<()> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn shadow<'a>(lake: &'a Lake, table: &'a str, meta: &'a mut TableMeta, new: &'a [String], older: bool) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(shadow_body(lake, table, meta, new, older))
+}
+
+/// `shadow`'s body, as its box polls it.
+async fn shadow_body(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[String], older: bool) -> Result<()> {
     use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
     use datafusion::prelude::{col, ident};
     meta.shadows &= shadowing(meta); // (published no longer, say: positions stop, and start again after a compaction)
@@ -600,7 +606,13 @@ fn mostly_deleted(f: &DataFile) -> bool { f.deleted > 0 && f.deleted * 10 >= f.r
 /// (`TableMeta::purges`). `now_anyway`: whatever waits (`CHECKPOINT`).
 /// A `{t}$deleted` file whose changes were all purged goes once every reader has passed that
 /// purge (`retain_ms` later: a reader with an older entry for the table still needs it).
-pub async fn purge(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_ms: u64, now_anyway: bool) -> Result<bool> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn purge<'a>(lake: &'a Lake, table: &'a str, nodes: &'a [String], me: &'a str, retain_ms: u64, now_anyway: bool) -> futures::future::BoxFuture<'a, Result<bool>> {
+    Box::pin(purge_body(lake, table, nodes, me, retain_ms, now_anyway))
+}
+
+/// `purge`'s body, as its box polls it.
+async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_ms: u64, now_anyway: bool) -> Result<bool> {
     use crate::sys::{deleted, with_sys};
     use crate::text::VERSION;
     let Some(mut meta) = lake.cat.get::<TableMeta>(&table_key(table)).await?.filter(|m| m.changed && m.key.is_empty()) else { return Ok(false) };
@@ -909,7 +921,13 @@ enum Kind {
 /// single jobs rotate too) and collect the files they wrote. A round with a job that failed
 /// commits nothing, so what its other jobs wrote goes at once: left to the orphan sweep (a day
 /// on), a disk the lake had filled filled again with the files of the rounds that failed on it.
-async fn deal(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> Result<Vec<DataFile>> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn deal<'a>(lake: &'a Lake, jobs: Vec<Job>, nodes: &'a [String], me: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<DataFile>>> {
+    Box::pin(deal_body(lake, jobs, nodes, me))
+}
+
+/// `deal`'s body, as its box polls it.
+async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> Result<Vec<DataFile>> {
     let rounds = lake.state::<Rounds>()?;
     let paths = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
     // (a `Positions` job hands its files back with a delete file more: never theirs to delete)
@@ -1422,7 +1440,13 @@ async fn briefs(lake: &Lake) -> Result<Tables> {
 /// reads those with replaced files past the grace, the staged ones, and the ones sharing a folder when some table has
 /// garbage due. Every table's entry only when a kept drop expired (the folders still in use). A round's reads and
 /// writes follow what is due, not the number of tables (step 5, piece 10f), and of the log what its last pass didn't read.
-pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Option<&mut LogPass>) -> Result<()> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn expire_with<'a>(lake: &'a Lake, grace_ms: u64, briefs: &'a Tables, pass: Option<&'a mut LogPass>) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(expire_with_body(lake, grace_ms, briefs, pass))
+}
+
+/// `expire_with`'s body, as its box polls it.
+async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Option<&mut LogPass>) -> Result<()> {
     let cutoff = crate::log::now_ms().saturating_sub(grace_ms);
     // (a staged table or view a node left: let go, and not read below. Its name says it is one: `sys::staged_any`)
     let mut staged = vec![];
@@ -1647,14 +1671,20 @@ pub(crate) async fn own_upkeep(lake: &Lake, name: &str, now: u64, grace_ms: u64,
 
 /// (I9g) `own_upkeep`'s reads, outside the lake's lock: the pointer its entry has (`from`), and its format's upkeep there
 /// (`TableFormat::upkeep`), which lets go of the snapshots no longer current by its retention's start (its `retention`, else
-/// `ddl::KEEP_MS`, at least the lake's grace `grace_ms`) or by the oldest pinned moment (`held`) if that is earlier, though not before the
-/// table was made (a reader older than it reads none of it); and of its past metadata current only before the grace. None: no such
-/// table, or one its format keeps none up of.
+/// `ddl::KEEP_MS`, at least the lake's grace `grace_ms`) or by the oldest pinned moment (`held`) if that is earlier; and of its past
+/// metadata current only before the grace. A pin older than the table holds none of it (its reader reads no table), so pins that
+/// all are hold nothing (12-14 audit M1: a branch's or a backup's from before turned its expiry off); with one since too, of which
+/// `held` gives no more than the span, it is held from its making. None: no such table, or one its format keeps none up of.
 pub(crate) async fn own_read(lake: &Lake, name: &str, now: u64, grace_ms: u64, held: Option<(u64, u64)>, orphans: bool) -> Result<Option<(String, crate::table_formats::Upkept)>> {
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(None) };
     let Some(upkeep) = meta.kept_by().and_then(crate::table_formats::named).and_then(|f| f.upkeep) else { return Ok(None) };
     let Some(from) = meta.ext.as_ref().and_then(|s| s.urls.first()).cloned() else { return Ok(None) };
-    let pinned = held.map_or(u64::MAX, |p| p.0).max(meta.made.map_or(0, |m| m.1)); // (a reader older than the table reads none of it)
+    let made = meta.made.map_or(0, |m| m.1);
+    let pinned = match held {
+        Some((oldest, _)) if oldest >= made => oldest,
+        Some((_, newest)) if newest >= made => made,
+        _ => u64::MAX,
+    };
     let keep = crate::table_formats::Keep {
         snapshots_from: now.saturating_sub(keep_ms(&meta).max(grace_ms)).min(pinned),
         metadata_from: now.saturating_sub(grace_ms).min(pinned),
@@ -1774,7 +1804,13 @@ async fn in_use(lake: &Lake, name: &str, m: &TableMeta, add: &mut (dyn FnMut(&st
 /// time, never the whole bucket at once (C5): `log/`, each table's folder, and the folders of
 /// tables gone, each looked at once a day at most, and in each hourly round only as many as a day
 /// of rounds needs to cover them all. Hourly, first, it hands the live own tables to their upkeep, which runs outside the lake's lock (`queue_upkeeps`, I9g).
-async fn collect_orphans(lake: &Lake) -> Result<()> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn collect_orphans<'a>(lake: &'a Lake) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(collect_orphans_body(lake))
+}
+
+/// `collect_orphans`'s body, as its box polls it.
+async fn collect_orphans_body(lake: &Lake) -> Result<()> {
     use futures::TryStreamExt;
     const HOUR: u64 = 3_600_000;
     const DAY: u64 = 24 * HOUR;

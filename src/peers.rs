@@ -459,9 +459,9 @@ async fn files(State(app): State<App>, Json(f): Json<crate::write::Files>) -> Re
 
 /// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job]`.
 /// Leader: a transaction's writes from a follower, one commit (ADR-036 §5).
-async fn txn(State(app): State<App>, Json(c): Json<crate::txn::Commit>) -> Result<Json<Value>, E> {
+async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
-    Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, c).await?))
+    Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, crate::txn::Commit::sent(&body)?).await?))
 }
 
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((sql, job, sent)): Json<(String, String, crate::change::Sent)>) -> Result<Json<Value>, E> {

@@ -1625,7 +1625,13 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
 /// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped. The leader decides it
 /// here, under the lake's lock: a follower may not see the table yet, and another statement's table under the name stays.
 /// `with`: the tables the same drop also drops (a DROP SCHEMA's, a transaction's), whose links to it go too (`droppable`).
-pub(crate) async fn drop_table(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String]) -> Result<Value> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn drop_table<'a>(lake: &'a Lake, name: &'a str, if_exists: bool, purge: bool, made_by: Option<&'a str>, with: &'a [String]) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(drop_table_body(lake, name, if_exists, purge, made_by, with))
+}
+
+/// `drop_table`'s body, as its box polls it.
+async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String]) -> Result<Value> {
     if let Some(job) = made_by {
         if lake.cat.get::<TableMeta>(&table_key(name)).await?.and_then(|m| m.made_by).as_deref() != Some(job) {
             return Ok(j!({"table": name, "dropped": false, "kept": true}));
@@ -2193,7 +2199,13 @@ pub(crate) async fn still(lake: &Lake, tables: &[String]) -> Result<crate::log::
 }
 
 /// Send `tables`' rows in the log to files, up to its end now.
-async fn to_files(lake: &Lake, tables: &[String]) -> Result<()> {
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn to_files<'a>(lake: &'a Lake, tables: &'a [String]) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(to_files_body(lake, tables))
+}
+
+/// `to_files`'s body, as its box polls it.
+async fn to_files_body(lake: &Lake, tables: &[String]) -> Result<()> {
     for t in tables {
         crate::tier::all_to_files(lake, t, lake.visible(), &["here".to_string()], "here").await?;
     }
@@ -2365,6 +2377,9 @@ async fn given_refused(lake: &Lake, name: &str, meta: &TableMeta, format: &str) 
             true => format!("{what}, nor is MERGE INTO, which would change its rows by key"),
             false => what.to_string(),
         }));
+    }
+    if let Some(what) = crate::write::column_not_taken(meta) {
+        return Err(refused(&what)); // (CREATE's words, 12-14 audit M2)
     }
     if crate::branch::is_clone(lake).await? {
         return Err(refused("a branch's tables are its base's: ALTER it in the base")); // (R1: the give-out's own words; CREATE keeps its own)
