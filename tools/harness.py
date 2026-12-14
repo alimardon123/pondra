@@ -35851,7 +35851,9 @@ def doors():
                     cur.execute(st)
                     try:
                         out.append([list(r) for r in cur.fetchall()])
-                    except Exception:
+                    except Exception as e:  # (a query's ticket that writes is refused at its fetch: its words)
+                        if not txn and "reads only" in str(e):
+                            return "refused: " + str(e).splitlines()[0][:160]
                         out.append(None)
         except Exception as e:
             meta = {(k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v) for k, v in (getattr(e, "details", None) or [])}  # (ADBC: the status's metadata)
@@ -35903,7 +35905,7 @@ finally {{ await db.close?.(); }}"""
             elif table is not None and table["borders"] == 2 and line.startswith("|"):
                 cells = [c.strip() for c in line.strip().strip("|").split("|")]
                 table["rows"].append([int(c) if re.fullmatch(r"-?\d+", c) else c for c in cells])
-            elif line.strip() and table is None:
+            elif line.strip() and table is None and line.lstrip().startswith("{"):  # (an outcome; a notice is text, before it)
                 out.append(None)
         return out
     # The shell prints its errors without a SQLSTATE (the header `x-pondra-sqlstate` carries it), so the
@@ -35965,6 +35967,95 @@ finally {{ await db.close?.(); }}"""
             refused = isinstance(got, str) and ("session" in got or got.startswith("refused") or got == "0A000")
             cell = "ok" if ok else ("refused" if refused and door in no_session.get(name, ()) else "WRONG")
             matrix.setdefault(name, {})[door] = cell if cell != "WRONG" else f"WRONG: {str(got)[:120]}"
+    # The generated rows (D1): `pondra.statements`, read over HTTP once. Each refused entry's words (its example if it has
+    # one, else its statement with each `…` as `d_x`) run at every door, which must answer its code and, where the door
+    # gives the message, its words (HTTP's: the entry's `refused` text). Each taken entry's example runs at every door, in
+    # one session a door, with `{n}` a name of that door's (`g<door><row>`). HTTP's answers are the reference, and a door
+    # differs only as docs/doors.json lists. The shell and the console run every example in one process each, with a
+    # marker between the scripts; a batch that errs runs each of its scripts again alone.
+    listing = q("SELECT statement, refused, example, code FROM pondra.statements")
+    doors_json = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "doors.json")))
+    listed = {(d["door"], d["statement"]): d for d in doors_json["differences"]}
+    refused_rows = [r for r in listing if r.get("refused") is not None]
+    taken_rows = [r for r in listing if r.get("refused") is None and r.get("example") is not None]
+    without_example = sum(1 for r in listing if r.get("refused") is None and r.get("example") is None)
+    def norm(answers):  # (a door's answers as text cells: a door that gives an integer as text reads alike)
+        return [None if a is None else [[str(c) for c in r] for r in a] for a in answers]
+    def cell_of(name, door, reference, got, words=None):
+        d = listed.get((door, name))
+        if isinstance(reference, str):  # (a refusal: the code, or the words of the refusal)
+            same = got == reference or (words is not None and isinstance(got, str) and got.startswith("refused") and words in got)
+        else:
+            def counted(a, h):  # (a statement with no rows is None at HTTP; a door may say what it wrote instead: n, or [[n]])
+                return h is None and (isinstance(a, int) or a is None or (isinstance(a, list) and len(a) == 1 and len(a[0]) == 1 and str(a[0][0]).isdigit()))
+            try:
+                same = isinstance(got, list) and len(got) == len(reference) and all(
+                    counted(a, h) or norm([a]) == norm([h]) for a, h in zip(got, reference))
+            except (TypeError, ValueError):  # (an answer that is no rows: shown as it came)
+                return f"WRONG: answers {str(got)[:120]}"
+        if same:
+            return "WRONG: listed, but it no longer differs" if d else "ok"
+        if d and (got == d["code"] or (d.get("words") and isinstance(got, str) and d["words"] in got)):
+            return "listed"
+        return f"WRONG: {str(got)[:120]}"
+    def run(door, script):
+        try:
+            return via[door](script)
+        except Exception as e:
+            return "error: " + str(e)[:160]
+    def named(stmts, i, j, again=""):  # (the statements of one example with its names: door i's, row j's; `again` marks a script run again alone)
+        return [s.replace("{n}", f"g{i}{j}{again}") for s in stmts]
+    gen_matrix, gen_passed, gen_total = {}, 0, 0
+    for r in refused_rows:
+        script = [r.get("example")] if r.get("example") else [r["statement"].replace("…", "d_x")]
+        reference = run("http", script)
+        words = r.get("refused")[:100]  # (the lake's words, as a door's text cuts them short)
+        gen_total += 1
+        row = {door: cell_of(r["statement"], door, reference, run(door, script), words) for door in DOORS}
+        if reference != r.get("code"):  # (HTTP itself doesn't refuse it by the code the entry says)
+            row = {door: f"WRONG: HTTP answers {reference}, not {r['code']}" for door in DOORS}
+        gen_matrix[f"refused: {r['statement']}"] = row
+        gen_passed += all(v in ("ok", "listed") for v in row.values())
+    marker = lambda k: f"SELECT 'entry {k}' AS pondra_entry"
+    def batched(door, i):
+        stmts = []
+        for j, r in enumerate(taken_rows):
+            stmts += named(r.get("example").split(";\n"), i, j) + [marker(j)]
+        got = run(door, stmts)
+        if not isinstance(got, list):
+            print(f"generated rows: {door}'s one-process run answered {str(got)[:300]!r}: each script runs alone", file=sys.stderr)
+            return None
+        segments, cur, k = [], [], 0
+        for ans in got:
+            if ans == [["entry %d" % k]]:
+                segments.append(cur)
+                cur, k = [], k + 1
+            else:
+                cur.append(ans)
+        return segments if len(segments) == len(taken_rows) else None
+    batches = {door: batched(door, i) for i, door in enumerate(DOORS) if door in ("cli", "console")}
+    print("generated rows: the shell and the console ran in one process each: " + ", ".join(f"{d} {'batched' if b is not None else 'run script by script'}" for d, b in batches.items()), file=sys.stderr)
+    references = {j: run("http", named(r.get("example").split(";\n"), 0, j)) for j, r in enumerate(taken_rows)}
+    for j, r in enumerate(taken_rows):
+        gen_total += 1
+        reference = references[j]
+        row = {}
+        for i, door in enumerate(DOORS):
+            if isinstance(reference, str):
+                row[door] = f"WRONG: HTTP refuses the example: {reference}"
+                continue
+            if door == "http":  # (the reference itself: its names are already made)
+                got = reference
+            elif batches.get(door) is not None:
+                got = batches[door][j]
+            else:  # (a batched door whose one-process run failed: its objects of the batch are there, so each script runs under names of its own)
+                got = run(door, named(r.get("example").split(";\n"), i, j, "r" if door in batches else ""))
+            row[door] = cell_of(r["statement"], door, reference, got)
+        gen_matrix[r["statement"]] = row
+        gen_passed += all(v in ("ok", "listed") for v in row.values())
+    for name, row in gen_matrix.items():
+        checks[f"generated {name}: " + ", ".join(f"{d} {v if v in ('ok', 'listed') else 'WRONG'}" for d, v in row.items())] = all(v in ("ok", "listed") for v in row.values())
+    checks[f"generated rows: {gen_passed} of {gen_total} pass ({without_example} taken entries have no example)"] = gen_passed == gen_total
     browser.close()
     pw.stop()
     shutil.rmtree(shell_dir, ignore_errors=True)
@@ -35976,7 +36067,10 @@ finally {{ await db.close?.(); }}"""
     print(f"{'':{width}}  " + "  ".join(f"{d:10}" for d in DOORS), file=sys.stderr)
     for n, row in matrix.items():
         print(f"{n:{width}}  " + "  ".join(f"{(row[d] if len(row[d]) < 10 else 'WRONG'):10}" for d in DOORS), file=sys.stderr)
-    print(json.dumps({"doors": checks, "ok": ok, "matrix": matrix}, indent=1))
+    print("generated rows (each statement's example, or refused words, at every door):", file=sys.stderr)
+    for n, row in gen_matrix.items():
+        print(f"{n:{width}}  " + "  ".join(f"{(row[d] if len(row[d]) < 10 else 'WRONG'):10}" for d in DOORS), file=sys.stderr)
+    print(json.dumps({"doors": checks, "ok": ok, "matrix": matrix, "generated": gen_matrix}, indent=1))
     if not ok:
         sys.exit(1)
 
