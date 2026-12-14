@@ -5304,6 +5304,27 @@ mod tests {
         .await
     }
 
+    /// A name set aside twice in one millisecond (CREATE OR REPLACE and then DROP, run back to back) keeps both copies, each
+    /// to be undropped: the second takes the next millisecond's key (`ddl::set_aside`), not the first's.
+    #[tokio::test]
+    async fn a_name_set_aside_twice_at_once_keeps_both_copies() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let meta = crate::store::TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
+            let mut keys = vec![];
+            for _ in 0..3 {
+                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false).await.unwrap();
+                lake.cat.commit(puts, &[]).await.unwrap();
+                keys.push(aside.expect("kept"));
+            }
+            let kept = crate::ddl::dropped(&lake).await.unwrap().into_iter().filter(|(n, _)| n == "z").count();
+            assert_eq!(kept, 3, "each copy kept: {keys:?}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// Every kind's object keeps one lasting id whatever it is called (the governance design's seam, `store::ObjectId`): the
     /// catalog's write gives it at CREATE (a table's is its marks); writes, ALTER, CREATE OR REPLACE, a rename and DROP then
     /// UNDROP keep it; a table cloned in the database is a new object with its own, and so is the copy a replace set aside,
