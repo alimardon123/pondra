@@ -135,7 +135,7 @@ pub fn inserted(t: &Table, table: &str, names: &[String], query: &str) -> Result
     use super::rows::{defaulted, query_width, says_default};
     let columns: Vec<String> = t.order.iter().filter(|c| *c != "_deleted").cloned().collect(); // (SQL's order)
     let parsed = super::rows::query(query).ok(); // (the rows, parsed once for each look below; one that doesn't parse says no DEFAULT)
-    let width = parsed.as_ref().and_then(query_width);
+    let width = parsed.as_deref().and_then(query_width);
     if names.is_empty() {
         // (a query that says DEFAULT somewhere is read as the named one is, below; one that doesn't, as a positional one)
         let Some(parsed) = &parsed else { return Ok(()) };

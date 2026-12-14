@@ -37,7 +37,7 @@ pub(crate) fn values_of(q: &ast::Query) -> Option<&ast::Values> {
 
 /// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. A caller that
 /// holds the tree passes it on instead (`change::Upsert::parsed`), so a statement's rows are parsed once.
-pub(crate) fn query(text: &str) -> Result<ast::Query> {
+pub(crate) fn query(text: &str) -> Result<Box<ast::Query>> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     Ok(Parser::new(&GenericDialect {}).try_with_sql(text)?.parse_query()?)
 }
@@ -167,7 +167,7 @@ pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String],
         Some(p) => p,
         None => {
             own = self::query(query)?; // (what's wrong with it, said)
-            &own
+            &*own
         }
     };
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));

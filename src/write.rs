@@ -1903,7 +1903,7 @@ pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, na
     // (one parse of the rows for every look below: the caller's, or this one; a text that doesn't parse is refused by
     // `rows_for_parsed`, after its names are checked)
     let own = if parsed.is_none() { crate::rules::rows::query(query).ok() } else { None };
-    let parsed = parsed.or(own.as_ref());
+    let parsed = parsed.or(own.as_deref());
     let columns = crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
     let order = crate::rules::rows::row_columns(meta.sql_order(), names); // (SQL's order: what a row without a column list gives, first to last)
     let names = if names.is_empty() { implicit(&order, parsed.and_then(crate::rules::rows::query_width)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
