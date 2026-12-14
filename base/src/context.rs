@@ -108,13 +108,13 @@ impl Traceparent {
         if !text.ends_with("*/") {
             return None;
         }
-        let body = &text[..text.len() - 2];
-        let start = body.rfind("/*")?;
-        // (a `--` comment runs to the end of its line: a `/*` after one on the same line is part of that comment)
-        if body[body.rfind('\n').map_or(0, |i| i + 1)..start].contains("--") {
-            return None;
-        }
-        body[start + 2..].split(',').find_map(|pair| {
+        // (the comment the text ends with, as the tokenizer reads it (`text::stretches`): a `/*` in a string or in a `--`
+        // comment begins none; read only for a text that ends with `*/`, so a statement without one pays nothing more)
+        let mut last = None;
+        crate::text::stretches(text, |s, r| last = Some((s, r)));
+        let (crate::text::Stretch::Comment, r) = last? else { return None };
+        let body = text[r].strip_prefix("/*")?.strip_suffix("*/")?;
+        body.split(',').find_map(|pair| {
             let (key, value) = pair.split_once('=')?;
             if key.trim() != "traceparent" {
                 return None;
@@ -332,6 +332,8 @@ mod tests {
         assert_eq!(commented(&format!("SELECT 1 /*action='it\\'s',traceparent='{TP}'*/")), want, "a value with a quote elsewhere in the comment");
         assert!(commented(&format!("SELECT /*traceparent='{TP}'*/ 1")).is_none(), "not one in the middle");
         assert!(commented(&format!("SELECT 1 -- x /*traceparent='{TP}'*/")).is_none(), "not one in a `--` comment");
+        assert_eq!(commented(&format!("SELECT '--' /*traceparent='{TP}'*/")), want, "a `--` in a string begins no comment");
+        assert!(commented(&format!("SELECT '/*traceparent=''{TP}''*/'")).is_none(), "not one in a string");
         assert!(commented(&format!("SELECT 1 /*traceparent='{TP}'*/ 1")).is_none(), "not one with a statement after it");
         assert!(commented("SELECT 1 /*traceparent='00-00000000000000000000000000000000-b7ad6b7169203331-01'*/").is_none(), "a bad traceparent");
         assert!(commented(&format!("SELECT 1 /*traceparent='{TP}'")).is_none(), "an unclosed comment");
