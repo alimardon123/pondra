@@ -371,8 +371,10 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
 # Skill (`AGENT_FILES`, written with the tables), so the guide an agent reads says what the product does today.
 AGENT_PAGE = os.path.join(DOCS, "reference", "agent-guide.mdx")
 MCP_TOOLS = "mcp:tools/list"
+MCP_ROUTE = "mcp:route"  # where MCP's opening words tell an agent to start: a list, not a table (no head)
 GENERATED |= {
     "agent:tools": (AGENT_PAGE, MCP_TOOLS, ("Tool", "What it does"), lambda r: (code_span(r["name"]), prose(r["description"]))),
+    "agent:route": (AGENT_PAGE, MCP_ROUTE, None, lambda r: (prose(r["line"]),)),
     "agent:refused": (AGENT_PAGE, GENERATED["refused:statements"][1], ("Statement", "What it says"), GENERATED["refused:statements"][3]),
     "agent:statements": (
         AGENT_PAGE,
@@ -414,11 +416,23 @@ def write_agent_files(page):
         print(f"wrote {os.path.relpath(path, ROOT)}", flush=True)
 
 
+def mcp_call(method, params=None):
+    """What the node's MCP door answers `method` with (its `result`)."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{PORTS['http']}/mcp", data=body, method="POST", headers={"content-type": "application/json", "accept": "application/json, text/event-stream"})
+    return json.loads(urllib.request.urlopen(req, timeout=60).read().decode())["result"]
+
+
 def mcp_tools():
     """The node's MCP tools, as `tools/list` gives them (no session: a stateless call)."""
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
-    req = urllib.request.Request(f"http://127.0.0.1:{PORTS['http']}/mcp", data=body, method="POST", headers={"content-type": "application/json", "accept": "application/json, text/event-stream"})
-    return json.loads(urllib.request.urlopen(req, timeout=60).read().decode())["result"]["tools"]
+    return mcp_call("tools/list")["tools"]
+
+
+def mcp_route():
+    """Where MCP's opening words (`initialize`'s `instructions`) tell an agent to start: their lines that begin with "- ",
+    each a row, in order (`mcp.rs`'s `ROUTE`)."""
+    said = mcp_call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "docs_check", "version": "1"}})["instructions"]
+    return [{"line": line[2:]} for line in said.split("\n") if line.startswith("- ")]
 
 
 # The statements a page must name (`pondra.statements`' taken ones): each in a code span that reads as it, a span's
@@ -442,7 +456,9 @@ def prose(text):
 
 
 def generated_table(rows, head, cells):
-    """One generated table: its head, then a line a row."""
+    """One generated table: its head, then a line a row. With no head, a list: a line a row."""
+    if head is None:
+        return "\n".join("- " + " ".join(cells(r)) for r in rows)
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     lines += ["| " + " | ".join(cells(r)) + " |" for r in rows]
     return "\n".join(lines)
@@ -458,7 +474,7 @@ def generated_rows():
     try:
         if not wait_http(f"http://127.0.0.1:{PORTS['http']}/stats"):
             raise RuntimeError("the node didn't start: " + open(os.path.join(work, "node.log")).read()[-1000:])
-        rows = lambda q: mcp_tools() if q == MCP_TOOLS else json.loads(sql(q))
+        rows = lambda q: mcp_tools() if q == MCP_TOOLS else mcp_route() if q == MCP_ROUTE else json.loads(sql(q))
         return {name: rows(q) for name, (_, q, _, _) in GENERATED.items()} | {page: rows(q) for page, q in NAMED.items()}
     finally:
         stop_node(node)

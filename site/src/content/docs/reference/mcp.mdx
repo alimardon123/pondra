@@ -64,7 +64,7 @@ Every request is a JSON-RPC message in a `POST`. A `GET` answers `405`.
 
 | Method | Answers |
 |---|---|
-| `initialize` | the protocol version the client asked for, `capabilities` of `{"tools": {}}`, `serverInfo` (`pondra` and its version), and `instructions` that tell the agent to start with `list_tables` |
+| `initialize` | the protocol version the client asked for, `capabilities` of `{"tools": {}}`, `serverInfo` (`pondra` and its version), and `instructions` that tell the agent where to start: for a business number `questions`, then `measures`; certified objects first; `describe` before quoting; `list_tables` for the rest |
 | `ping` | `{}` |
 | `tools/list` | the tools, each with its `inputSchema`, a description, and `annotations`: `query`, `list_tables` and `changes` are `readOnlyHint`, and `write` is not (it is marked `destructiveHint` and `idempotentHint`) |
 | `tools/call` | `{"content": [{"type": "text", "text": …}], "isError": false}`. The text is JSON |
