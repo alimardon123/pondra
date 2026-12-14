@@ -174,11 +174,14 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // (values a lone statement's plan binds typed in none of: bound into its text by its tree, as the script runner binds
     // them (`routines::bind_given`), and run as a statement sent with its values written in is, remembered, streamed, a
     // transaction's key lookup ahead of the front. A spot its plan says is one in the bound text, none in the caller's (E1).
-    // A bind that fails or leaves the text as it was, and a statement `one_statement` leaves to the script runner, go
-    // there as sent: it says the error where it stands in the caller's text, and lends the values to what the run calls)
+    // The values are the run's given ones while it runs, as the script runner gives them (`vars::run`): a procedure's code
+    // it calls reads them through its connection. A bind that fails or leaves the text as it was, and a statement
+    // `one_statement` leaves to the script runner, go there as sent, which says the error)
     if !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() && single_statement(&req.sql).is_some() {
         if let Some(bound) = routines::bind_given(&req.sql, &req.params).ok().filter(|b| *b != req.sql) {
-            if let Some(ran) = Box::pin(one_statement(app, &bound, &[], &HashMap::new(), &how, &who, takes, false)).await? {
+            let none = HashMap::new();
+            let run = one_statement(app, &bound, &[], &none, &how, &who, takes, false);
+            if let Some(ran) = Box::pin(crate::vars::run(req.params.clone(), run)).await? {
                 return Ok(ran);
             }
         }

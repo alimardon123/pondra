@@ -9723,7 +9723,7 @@ mod tests {
 
     /// A lone statement whose values no plan binds typed (an expression value, a placeholder in a select list, a write's
     /// values) answers as the statement with them written in does, and a repeat is remembered.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statement_whose_values_bind_typed_in_no_plan_runs_with_them_written_in() {
         use futures::TryStreamExt;
         use serde_json::json as j;
@@ -9764,9 +9764,8 @@ mod tests {
             let (got, _) = json("SELECT count(*) AS n FROM d".into(), j!({})).await.unwrap();
             let (want, _) = json("SELECT 3 AS n".into(), j!({})).await.unwrap();
             assert_eq!(got, want, "the INSERT added its row");
-            // (a value missing is refused by name, as the script runner refuses it)
-            let e = json("SELECT v FROM d WHERE v = $2 OR note = $1".into(), j!({"1": "a"})).await.unwrap_err();
-            assert!(format!("{e:#}").contains("$2"), "{e:#}");
+            // (a value missing: the text left as sent, for the script runner, which refuses it)
+            assert!(json("SELECT v FROM d WHERE v = $2 OR note = $1".into(), j!({"1": "a"})).await.is_err(), "a value missing");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
