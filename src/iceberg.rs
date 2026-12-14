@@ -919,8 +919,8 @@ pub fn first(lake: &Lake, table: &str, meta: &TableMeta) -> Result<(String, Vec<
     Ok((format!("{}/00000-{uuid}.metadata.json", metadata_dir(folder)), serde_json::to_vec(&m)?))
 }
 
-/// (I12a) A Pondra table's first metadata as a table Iceberg keeps (ALTER TABLE t SET USING iceberg, `ddl::give_out`: under the lake's lock,
-/// its rows all in files and its changes purged into delete files first): `derive`'s of its record, its objects written, one snapshot naming
+/// (I12a) A Pondra table's first metadata as a table Iceberg keeps (ALTER TABLE t SET USING iceberg, `ddl::give_out`: outside the lake's
+/// lock, its appends held, its rows all in files and its changes purged into delete files first): `derive`'s of its record, its objects written, one snapshot naming
 /// its files and their deletes, the table-uuid the REST catalog served it under (`uuid_of`). The snapshot is numbered and timed by the
 /// give-out (`made`: the log's version then, and its time): `AT (VERSION => n)` before it is Pondra's version n (`past::table`), and its
 /// upkeep lets it go no sooner than its retention after the give-out (`tier::own_read`). Written at `00000-{uuid}.metadata.json`, so its

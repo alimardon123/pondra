@@ -14608,6 +14608,10 @@ mod tests {
             crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
             assert_eq!(under(&app, &folder).await, all, "guard: a day's grace");
             app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            // (the entry moved on from the metadata the move left: a RENAME and an UNDROP under the name, or a write, since)
+            let named: std::collections::HashSet<String> = chain.iter().cloned().collect();
+            crate::tier::own_orphans(&app.lake, "ice", &format!("{folder}/metadata/00000-elsewhere.metadata.json"), &named, None).await.unwrap();
+            assert_eq!(under(&app, &folder).await, all, "an entry no longer at the metadata its move left sweeps nothing");
             // (a pinned moment newer than them)
             let now = crate::log::now_ms();
             crate::tier::own_upkeep(&app.lake, "ice", now, 0, Some((now, now)), true, &app.lock).await.unwrap();

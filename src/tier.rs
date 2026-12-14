@@ -1637,7 +1637,7 @@ pub(crate) async fn own_upkeep(lake: &Lake, name: &str, now: u64, grace_ms: u64,
         let Some((from, up)) = own_read(lake, name, now, grace_ms, held, orphans).await? else { return Ok(()) };
         if own_point(lake, lock, name, &from, &up).await? {
             if orphans {
-                own_orphans(lake, name, &up.named, held).await?; // (I9g-2: after its move, outside the lock)
+                own_orphans(lake, name, up.to.as_deref().unwrap_or(&from), &up.named, held).await?; // (I9g-2: after its move, outside the lock)
             }
             return Ok(());
         }
@@ -1696,13 +1696,15 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
 /// bucket's clock (as `collect_orphans` judges them: a bulk INSERT writes its files long before it commits them) and written after the
 /// newest pinned moment (a reader may read one nothing names): what a lost race, a killed writer or an upkeep beaten to its move left
 /// (I9d). Outside the lake's lock: a write landing meanwhile names only objects younger than that, or ones `named` has. A chain that
-/// names nothing sweeps nothing.
-async fn own_orphans(lake: &Lake, name: &str, named: &std::collections::HashSet<String>, held: Option<(u64, u64)>) -> Result<()> {
+/// names nothing sweeps nothing, and neither does an entry no longer at `at`, the metadata its move left (the chain `named` is): a
+/// RENAME and an UNDROP under the name meanwhile would have it list another table's folder (12-14 audit L4), and a write landing
+/// since leaves this folder to the next day's turn.
+pub(crate) async fn own_orphans(lake: &Lake, name: &str, at: &str, named: &std::collections::HashSet<String>, held: Option<(u64, u64)>) -> Result<()> {
     use futures::TryStreamExt;
     use object_store::path::Path;
     const DAY: i64 = 24 * 3_600_000;
     let Some(entry) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(()) };
-    if named.is_empty() {
+    if named.is_empty() || entry.ext.as_ref().and_then(|s| s.urls.first()).is_none_or(|u| u != at) {
         return Ok(());
     }
     let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
