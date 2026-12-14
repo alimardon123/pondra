@@ -1043,7 +1043,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 (ast::SqliteOnConflict::Replace, None) => Some((vec![], None)), // (an empty SET: every column the rows give, `Upsert::merge`)
                 (other, None) => return Some(Stmt::Invalid(format!("INSERT {other}: Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …"))),
             };
-            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on: vec![], update };
+            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on: vec![], update, parsed: q };
             Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
         }
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, on: Some(on), .. }) => match on {
@@ -1060,7 +1060,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                         _ => None,
                     }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| crate::text::print(&w)))),
                 };
-                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on, update };
+                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on, update, parsed: q };
                 Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
             }
             _ => Stmt::Invalid("ON DUPLICATE KEY UPDATE is MySQL's: write INSERT … ON CONFLICT (…) DO UPDATE SET …, or MERGE".into()),
@@ -1893,24 +1893,29 @@ pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str,
         Some(m) => m.with_context(|| format!("no table {table}"))?,
         None => other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?, // (as parsed: `Catalog::parsed`)
     };
-    whole_rows_of(lake, table, &meta, names, query, scope).await
+    whole_rows_of(lake, table, &meta, names, query, None, scope).await
 }
 
 /// `whole_rows` for a table whose stored meta the caller holds (`meta`, as `lake` stores it, under the name `table` the
 /// statement gives): a one-row upsert's proposed row is worked out here once, before its locks (`txn::upsert_point`).
-pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, names: &[String], query: &str, scope: &crate::rights::Scope) -> Result<String> {
+/// `parsed`: `query`'s parse when the caller holds it (an upsert's, `change::Upsert::parsed`), else `query` is parsed here once.
+pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, names: &[String], query: &str, parsed: Option<&ast::Query>, scope: &crate::rights::Scope) -> Result<String> {
+    // (one parse of the rows for every look below: the caller's, or this one; a text that doesn't parse is refused by
+    // `rows_for_parsed`, after its names are checked)
+    let own = if parsed.is_none() { crate::rules::rows::query(query).ok() } else { None };
+    let parsed = parsed.or(own.as_ref());
     let columns = crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
     let order = crate::rules::rows::row_columns(meta.sql_order(), names); // (SQL's order: what a row without a column list gives, first to last)
-    let names = if names.is_empty() { implicit(&order, crate::rules::rows::rows_width(query)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
+    let names = if names.is_empty() { implicit(&order, parsed.and_then(crate::rules::rows::query_width)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
     let default = |c: &str| crate::rules::rows::default_sql(meta, c);
-    if meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d)) && crate::rules::rows::plain_values(query).is_some() {
+    if meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d)) && parsed.and_then(crate::rules::rows::values_of).is_some() {
         // (`nextval` in rows of VALUES: taken here, in the rows' order: `seq::taken`)
         let used = std::cell::RefCell::new(vec![]);
-        crate::rules::rows::rows_for(table, &columns, names, query, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
+        crate::rules::rows::rows_for_parsed(table, &columns, names, query, parsed, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
         let taken = std::cell::RefCell::new(crate::seq::taken(lake, &used.into_inner()).await?);
-        return crate::rules::rows::rows_for(table, &columns, names, query, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope);
+        return crate::rules::rows::rows_for_parsed(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope);
     }
-    crate::rules::rows::rows_for(table, &columns, names, query, &default, scope)
+    crate::rules::rows::rows_for_parsed(table, &columns, names, query, parsed, &default, scope)
 }
 
 /// A plain INSERT (no column list) into a table that moved a column (`TableMeta::set_order`), as the INSERT that names the

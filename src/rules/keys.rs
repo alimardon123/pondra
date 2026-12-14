@@ -144,7 +144,8 @@ pub fn inserted(t: &Table, table: &str, names: &[String], query: &str) -> Result
         }
     }
     let names: Vec<String> = if names.is_empty() { implicit(&columns, width).to_vec() } else { names.to_vec() };
-    let given_names: Vec<String> = names.iter().enumerate().filter(|(i, _)| !defaulted(query, *i)).map(|(_, n)| n.clone()).collect();
+    let parsed = super::rows::query(query).ok(); // (the rows as parsed; one that doesn't parse says no DEFAULT, as before)
+    let given_names: Vec<String> = names.iter().enumerate().filter(|(i, _)| !parsed.as_ref().is_some_and(|p| defaulted(p, *i))).map(|(_, n)| n.clone()).collect();
     given(t, table, &given_names, Said::Named)
 }
 

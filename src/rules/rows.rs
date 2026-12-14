@@ -28,22 +28,28 @@ pub(crate) fn value(meta: &TableMeta, column: &str, text: &str) -> String {
 }
 
 /// The rows of a parsed query that is only `VALUES` (no ORDER BY). `plain_values` asks this of a query's text, once parsed.
-fn values_of(q: &ast::Query) -> Option<&ast::Values> {
+pub(crate) fn values_of(q: &ast::Query) -> Option<&ast::Values> {
     match (q.body.as_ref(), &q.order_by) {
         (ast::SetExpr::Values(v), None) => Some(v),
         _ => None,
     }
 }
 
+/// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. A caller that
+/// holds the tree passes it on instead (`change::Upsert::parsed`), so a statement's rows are parsed once.
+pub(crate) fn query(text: &str) -> Result<ast::Query> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    Ok(Parser::new(&GenericDialect {}).try_with_sql(text)?.parse_query()?)
+}
+
 /// The rows of a query's text that is only `VALUES` (no ORDER BY): the text is parsed, then `values_of` asks the parse.
 pub(crate) fn plain_values(query: &str) -> Option<ast::Values> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let q = Parser::new(&GenericDialect {}).try_with_sql(query).ok()?.parse_query().ok()?;
+    let q = self::query(query).ok()?;
     values_of(&q).cloned()
 }
 
 /// A query that is one row of `VALUES`: its rows can't hold a key twice (`change::merge` asks nothing more of them).
-pub(crate) fn one_row(query: &str) -> bool { plain_values(query).is_some_and(|v| v.rows.len() == 1) }
+pub(crate) fn one_row(q: &ast::Query) -> bool { values_of(q).is_some_and(|v| v.rows.len() == 1) }
 
 /// The width of a query that is one row of `VALUES` whose values read nothing but themselves: no subquery, and no
 /// function but the statement's time (`now()`, `current_date`, …), where a function may be a routine that reads a table.
@@ -74,8 +80,7 @@ pub(crate) fn query_width(q: &ast::Query) -> Option<usize> {
 
 /// The width of a query's rows, from its text: the text is parsed, then `query_width` asks the parse (see there for the rule).
 pub(crate) fn rows_width(query: &str) -> Option<usize> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let q = Parser::new(&GenericDialect {}).try_with_sql(query).ok()?.parse_query().ok()?;
+    let q = self::query(query).ok()?;
     query_width(&q)
 }
 
@@ -110,9 +115,7 @@ pub(crate) fn row_columns(columns: impl IntoIterator<Item = String>, names: &[St
 }
 
 /// Does every row of this `VALUES` say DEFAULT at position `i`?
-pub(crate) fn defaulted(query: &str, i: usize) -> bool {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let Ok(q) = Parser::new(&GenericDialect {}).try_with_sql(query).and_then(|mut p| p.parse_query()) else { return false };
+pub(crate) fn defaulted(q: &ast::Query, i: usize) -> bool {
     matches!(q.body.as_ref(), ast::SetExpr::Values(v) if v.rows.iter().all(|r| r.get(i).is_some_and(is_default)))
 }
 
@@ -144,7 +147,12 @@ pub(crate) fn says_default(q: &ast::Query) -> bool { matches!(q.body.as_ref(), a
 /// `INSERT INTO table (names) query` as a query of all its `columns`, in order (`whole_rows`; a
 /// temporary table's too, `temp.rs`).
 pub fn rows_for(table: &str, columns: &[String], names: &[String], query: &str, default: &dyn Fn(&str) -> Option<String>, scope: &crate::rights::Scope) -> Result<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    rows_for_parsed(table, columns, names, query, None, default, scope)
+}
+
+/// `rows_for` with `query`'s parse when the caller holds it (`parsed`: an upsert's rows, `change::Upsert::parsed`), so it is
+/// not parsed again; None: parsed here, once its names are checked.
+pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String], query: &str, parsed: Option<&ast::Query>, default: &dyn Fn(&str) -> Option<String>, scope: &crate::rights::Scope) -> Result<String> {
     if let Some(n) = names.iter().find(|n| !columns.contains(n)) {
         // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
         let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
@@ -154,9 +162,16 @@ pub fn rows_for(table: &str, columns: &[String], names: &[String], query: &str, 
         return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once (INSERT INTO {table})")));
     }
     let at = |c: &String| names.iter().position(|n| n == c);
-    let parsed = Parser::new(&GenericDialect {}).try_with_sql(query)?.parse_query()?; // (what's wrong with it, said)
+    let own;
+    let parsed = match parsed {
+        Some(p) => p,
+        None => {
+            own = self::query(query)?; // (what's wrong with it, said)
+            &own
+        }
+    };
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-    if let Some(v) = values_of(&parsed) {
+    if let Some(v) = values_of(parsed) {
         let mut rows = vec![];
         for r in &v.rows {
             if r.len() != names.len() {
@@ -179,7 +194,7 @@ pub fn rows_for(table: &str, columns: &[String], names: &[String], query: &str, 
         });
     }
     // A query of another width is refused as Postgres words it, not as the alias list below says it (DataFusion's error).
-    if let Some(w) = query_width(&parsed).filter(|&w| w != names.len()) {
+    if let Some(w) = query_width(parsed).filter(|&w| w != names.len()) {
         return Err(width_refused(table, names.len(), w));
     }
     let list = columns.iter().map(|c| match at(c) {
@@ -252,7 +267,8 @@ mod tests {
         assert_eq!(rows_width("SELECT unnest(s) FROM t"), None);
         assert_eq!(rows_width("SELECT 1 UNION SELECT 2"), Some(1));
         assert_eq!(rows_width("VALUES (1) ORDER BY 1"), None);
-        assert!(one_row("VALUES (1, 'a')") && !one_row("VALUES (1), (2)") && !one_row("SELECT 1") && !one_row("VALUES (1) ORDER BY 1"));
+        assert!(one_row(&parsed("VALUES (1, 'a')")) && !one_row(&parsed("VALUES (1), (2)")) && !one_row(&parsed("SELECT 1")) && !one_row(&parsed("VALUES (1) ORDER BY 1")));
+        assert!(defaulted(&parsed("VALUES (1, DEFAULT), (2, DEFAULT)"), 1) && !defaulted(&parsed("VALUES (1, DEFAULT), (2, 3)"), 1));
         assert_eq!(constant_width(&parsed("VALUES (1, 'a', -2.5, CAST('3' AS INT), DATE '2026-10-25', now(), CURRENT_DATE, $1)")), Some(8));
         assert_eq!(constant_width(&parsed("VALUES (1, (SELECT n FROM c WHERE id = 1) + 1)")), None);
         assert_eq!(constant_width(&parsed("VALUES ((SELECT max(id) + 1 FROM t), 'x')")), None);
