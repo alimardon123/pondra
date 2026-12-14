@@ -7,8 +7,8 @@ use crate::terms::LEASE;
 use std::time::Duration;
 
 /// The seeds a scenario runs over: `PONDRA_SIM_SEED`'s alone, else `PONDRA_SIM_SEEDS` of them (2 by default) from
-/// `PONDRA_SIM_FROM` (1 by default). CI runs 8 a pull request, and 200 a night from one the date names (sim.yml); a
-/// failing seed is named in its failure, and `PONDRA_SIM_SEED` runs it again alone.
+/// `PONDRA_SIM_FROM` (1 by default). CI runs 8 a pull request, and 2,000 a night from one the date names, one process a
+/// seed (sim.yml, tools/sim_seeds.py); a failing seed is named in its failure, and `PONDRA_SIM_SEED` runs it again alone.
 fn seeds() -> Vec<u64> {
     if let Some(one) = crate::env::parse::<u64>("PONDRA_SIM_SEED") {
         return vec![one];
