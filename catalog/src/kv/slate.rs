@@ -1023,7 +1023,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-cache-files-{}", uuid::Uuid::new_v4()));
         let (bucket, cache) = (dir.join("bucket"), dir.join("cache"));
         std::fs::create_dir_all(&bucket)?;
-        let store: Store = Arc::new(crate::store::Local(object_store::local::LocalFileSystem::new_with_prefix(&bucket)?));
+        let store: Store = Arc::new(pondra_platform::folders::Local(object_store::local::LocalFileSystem::new_with_prefix(&bucket)?));
         let mut held = vec![];
         for round in 0..3 {
             let w = Writer::open(store.clone(), "memory://t", Some(cache.clone()), false, crate::node_state::NodeState::unhosted()).await?;

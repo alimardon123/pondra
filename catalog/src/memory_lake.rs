@@ -23,8 +23,6 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{CopyMode, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart};
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use {bytes::Bytes, object_store::GetResultPayload, std::ops::Range};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -163,18 +161,12 @@ impl Tally {
     fn counting(spilled: &Arc<Spilled>) -> Tally { Tally { counted: Some(spilled.clone()), ..Default::default() } }
 }
 
-/// The store of a spill folder: a local folder's. A page has no folder, so there a `Disk` is never made (`Disk::make`).
-#[cfg(not(target_arch = "wasm32"))]
-type FolderStore = object_store::local::LocalFileSystem;
-#[cfg(target_arch = "wasm32")]
-type FolderStore = InMemory;
-
 /// The folder spilled objects go to: the platform's `"memory"` space (natively a `Folder` of this process's own), which goes
-/// when the lake does.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (a page's `Disk::make` refuses: none is made there)
+/// when the lake does, through the platform's store of a spill folder (`buckets::Buckets::spill`: natively `folders::spill`,
+/// which reads a file a piece at a time). A page has no folder, so there a `Disk` is never made (`Disk::make`).
 #[derive(Debug)]
 struct Disk {
-    store: FolderStore,
+    store: Store,
     space: crate::scratch::Space,
 }
 
@@ -219,12 +211,9 @@ fn already(at: &Path) -> object_store::Error { object_store::Error::AlreadyExist
 
 fn missing(at: &Path) -> object_store::Error { object_store::Error::NotFound { path: at.to_string(), source: "it is in no tier of the lake".into() } }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn spill_failed(e: std::io::Error) -> object_store::Error {
     object_store::Error::Generic { store: "memory", source: format!("past its budget, a lake in memory spills to a folder on disk (PONDRA_CACHE_DIR says where), which can't be used: {e}").into() }
 }
-
-fn read_failed(e: std::io::Error) -> object_store::Error { object_store::Error::Generic { store: "memory", source: format!("reading a lake's file spilled to disk: {e}").into() } }
 
 /// The error a spill is refused with: `what` says which limit it passed. Every refusal ends the same way out.
 fn full(what: String) -> object_store::Error {
@@ -445,47 +434,17 @@ impl Drop for Inner {
 }
 
 impl Disk {
-    /// A lake's spill folder, made on the first object that spills.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// A lake's spill folder, made on the first object that spills. Where the platform has no spill folder (a page's), a lake
+    /// in memory doesn't spill, so a write past its budget is refused here, where a node would make its spill folder.
     fn make() -> object_store::Result<Disk> {
+        let Some(spill) = crate::buckets::get().spill else {
+            let why = "out of memory: a lake in memory doesn't spill on a page (it has no folder), so a write past its budget is refused";
+            return Err(object_store::Error::Generic { store: "memory", source: Box::new(crate::codes::Coded("53200", why.into())) });
+        };
         let space = crate::scratch::process().space("memory").map_err(spill_failed)?;
-        let store = FolderStore::new_with_prefix(&space.dir)?;
+        let store = spill(&space.dir)?;
         Ok(Disk { store, space })
     }
-
-    /// A page's lake in memory doesn't spill: it has no folder, so a write past its budget is refused here, where a node
-    /// would make its spill folder.
-    #[cfg(target_arch = "wasm32")]
-    fn make() -> object_store::Result<Disk> {
-        let why = "out of memory: a lake in memory doesn't spill on a page (it has no folder), so a write past its budget is refused";
-        Err(object_store::Error::Generic { store: "memory", source: Box::new(crate::codes::Coded("53200", why.into())) })
-    }
-}
-
-/// What one blocking read of a spilled file takes; and what a move copies at a time, so a spilled file
-/// never comes into memory whole (it was spilled because memory was short).
-pub const PIECE: u64 = 8 << 20;
-
-/// `range` of a spilled file, as a stream of pieces of at most `PIECE`, each read in one blocking call.
-/// The file stays open while it is read, as a file's own stream keeps it: deleted meanwhile, it still reads.
-#[cfg(not(target_arch = "wasm32"))]
-fn pieces(file: std::fs::File, range: Range<u64>) -> BoxStream<'static, object_store::Result<Bytes>> {
-    futures::stream::try_unfold((file, range.start), move |(mut file, at)| async move {
-        if at >= range.end {
-            return Ok(None);
-        }
-        let len = (range.end - at).min(PIECE) as usize;
-        let read = tokio::task::spawn_blocking(move || {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut buf = vec![0; len];
-            file.seek(SeekFrom::Start(at))?;
-            file.read_exact(&mut buf)?;
-            Ok::<_, std::io::Error>((file, buf))
-        });
-        let (file, buf) = read.await.map_err(|e| read_failed(std::io::Error::other(e)))?.map_err(read_failed)?;
-        Ok(Some((Bytes::from(buf), (file, at + len as u64))))
-    })
-    .boxed()
 }
 
 /// A multipart upload into memory or onto disk. When it completes, the object is where its parts went:
@@ -567,15 +526,7 @@ impl ObjectStore for Held {
     async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
         let got = self.0.objects.get_opts(at, opts.clone()).await;
         let (Err(object_store::Error::NotFound { .. }), Some(disk)) = (&got, self.0.disk_of(at)) else { return got };
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut found = disk.store.get_opts(at, opts).await?;
-        // (a file's own stream reads 8 KB a blocking call, which made queries over a spilled lake 1.4x
-        // slower: read it a piece at a time instead, each piece one call)
-        #[cfg(not(target_arch = "wasm32"))] // (a page has no files: its spills are refused, `Disk::make`)
-        if let GetResultPayload::File(file, _) = found.payload {
-            found.payload = GetResultPayload::Stream(pieces(file, found.range.clone()));
-        }
-        Ok(found)
+        disk.store.get_opts(at, opts).await // (a piece at a time: the platform's spill store, `folders::spill`)
     }
 
     fn delete_stream(&self, at: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> {
@@ -656,6 +607,7 @@ pub fn torn(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buckets::PIECE;
     use futures::{StreamExt, TryStreamExt};
 
     fn bytes(n: u8) -> PutPayload { vec![n; 10].into() }

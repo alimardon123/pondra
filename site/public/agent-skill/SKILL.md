@@ -130,6 +130,10 @@ Asked to prepare a lake for other agents (or for yourself), do these five things
 5. Keys: a `PRIMARY KEY`, and `REFERENCES u (id) NOT ENFORCED` for each join; then
    `ALTER VIEW v SET TAG certified` on what to use and `SET TAG deprecated` on what to leave.
 
+A skill or prompt you save in the lake's workspace says what it relies on in its front matter (`uses: [sales.revenue,
+orders]`; in a `SKILL.md`, `metadata: {uses: "sales.revenue, orders"}`). `pondra.lineage` then lists it downstream, and a
+drop or rename of one of them is refused naming the file.
+
 ## When a call fails
 
 Every error carries a **SQLSTATE**, Postgres's five-character code (`42P01` no such table, `42703` no such column,

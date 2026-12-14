@@ -1,7 +1,6 @@
 # Uses that break the floors, as main has them (tools/layers.py --write-baseline): each edge and how many
 # `crate::` uses it has. Each redesign step removes some; nothing may add an edge or a use along one.
 auth -> crypto  2
-auth -> wasm32  2
 branch -> crypto  2
 catalogs -> crypto  2
 clock -> wasm32  4
@@ -9,9 +8,7 @@ codes -> wasm32  2
 console -> tls  1
 copy -> crypto  1
 crypto -> wasm32  4
-env -> wasm32  1
 ext -> crypto  8
-extension -> wasm32  1
 fetch -> unsafe  5
 fetch -> wasm32  15
 flight -> tls  3
@@ -25,16 +22,13 @@ kv -> wasm32  5
 lib -> unsafe  1
 lib -> wasm32  1
 machine -> wasm32  2
-memory_lake -> wasm32  10
 net -> wasm32  11
 node -> wasm32  1
 os -> unsafe  3
-page -> wasm32  2
 python -> unsafe  1
 python -> wasm32  13
 registry -> unsafe  2
 runs -> crypto  2
-scan -> wasm32  2
 scratch -> unsafe  5
 server -> apply  5
 server -> python  9
@@ -49,7 +43,6 @@ spawns -> wasm32  8
 sso -> crypto  6
 sso_flow -> crypto  2
 sso_flow -> tls  1
-store -> wasm32  7
 udf -> wasm32  4
 users -> crypto  16
 vend -> crypto  1
