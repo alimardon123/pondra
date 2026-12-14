@@ -127,8 +127,8 @@ fn is_default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i
 /// wherever it is in the item (`rows_for`).
 fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| if is_default(x) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break() }
 
-/// `item` with each DEFAULT within it the column's default, `default` (its SQL).
-fn with_default(item: &ast::Expr, default: &str) -> Result<String> {
+/// `item` with each DEFAULT within it the column's default, `default` (its SQL), as a tree.
+fn with_default_tree(item: &ast::Expr, default: &str) -> Result<ast::Expr> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let default = Parser::new(&GenericDialect {}).try_with_sql(default)?.parse_expr()?;
     let mut item = item.clone();
@@ -138,7 +138,78 @@ fn with_default(item: &ast::Expr, default: &str) -> Result<String> {
         }
         std::ops::ControlFlow::<()>::Continue(())
     });
-    Ok(item.to_string())
+    Ok(item)
+}
+
+/// One value of an INSERT's whole row of `VALUES` (`whole_for`): the row's own item, a column's default (its SQL, or
+/// NULL), or an item with each DEFAULT within it the default (`with_default_tree`).
+pub(crate) enum Cell<'q> {
+    Given(&'q ast::Expr),
+    Default(String),
+    Filled(ast::Expr),
+}
+
+/// An INSERT's rows of all its table's columns (`rows_for`): a `VALUES`, kept as its values (`Values`, the columns they fill), or
+/// any other query's text (`Sql`).
+pub(crate) enum Whole<'q> {
+    Values(Vec<String>, Vec<Vec<Cell<'q>>>),
+    Sql(String),
+}
+
+impl Whole<'_> {
+    /// The rows' text, as `rows_for` gives it (`VALUES (…), (…)`, wrapped when the columns name the delete marker).
+    pub(crate) fn sql(&self) -> String {
+        match self {
+            Whole::Values(columns, rows) => {
+                let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+                let cell = |c: &Cell| match c {
+                    Cell::Given(e) => e.to_string(),
+                    Cell::Default(s) => s.clone(),
+                    Cell::Filled(e) => e.to_string(),
+                };
+                let rows = rows.iter().map(|r| format!("({})", r.iter().map(cell).collect::<Vec<_>>().join(", ")));
+                let values = format!("VALUES {}", rows.collect::<Vec<_>>().join(", "));
+                // (a list that names the delete marker names every column: `fit_with` takes the marker by name, where a plain
+                // VALUES would fill the table's columns by position, the marker among them)
+                match columns.iter().any(|c| c == "_deleted") {
+                    true => format!("SELECT * FROM ({values}) AS __pondra_v({})", columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")),
+                    false => values,
+                }
+            }
+            Whole::Sql(s) => s.clone(),
+        }
+    }
+
+    /// The rows' values as trees, for the literal reader (`literals::literal_rows_of`): None for `Sql`, and for a `VALUES` that
+    /// names the delete marker (its SELECT wrap is no plain VALUES). A DEFAULT's text is parsed once for each text; a text
+    /// that doesn't parse is None.
+    pub(crate) fn trees(&self) -> Option<Vec<Vec<ast::Expr>>> {
+        let Whole::Values(columns, rows) = self else { return None };
+        if columns.iter().any(|c| c == "_deleted") {
+            return None;
+        }
+        let mut parsed: std::collections::HashMap<&str, Option<ast::Expr>> = std::collections::HashMap::new();
+        rows.iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| match c {
+                        Cell::Given(e) => Some((*e).clone()),
+                        Cell::Filled(e) => Some(e.clone()),
+                        Cell::Default(s) => parsed.entry(s.as_str()).or_insert_with(|| default_tree(s)).clone(),
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect()
+    }
+}
+
+/// A column's default text as an expression: NULL without a parse, else its SQL parsed (None when it doesn't parse).
+fn default_tree(default: &str) -> Option<ast::Expr> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    if default == "NULL" {
+        return Some(ast::Expr::Value(ast::Value::Null.into()));
+    }
+    Parser::new(&GenericDialect {}).try_with_sql(default).ok()?.parse_expr().ok()
 }
 
 /// `INSERT INTO t VALUES (…, DEFAULT, …)`: the query says DEFAULT somewhere, an item or within one.
@@ -153,15 +224,7 @@ pub fn rows_for(table: &str, columns: &[String], names: &[String], query: &str, 
 /// `rows_for` with `query`'s parse when the caller holds it (`parsed`: an upsert's rows, `change::Upsert::parsed`), so it is
 /// not parsed again; None: parsed here, once its names are checked.
 pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String], query: &str, parsed: Option<&ast::Query>, default: &dyn Fn(&str) -> Option<String>, scope: &crate::rights::Scope) -> Result<String> {
-    if let Some(n) = names.iter().find(|n| !columns.contains(n)) {
-        // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
-        let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
-        return Err(crate::codes::coded("42703", format!("column \"{n}\" of relation \"{table}\" does not exist{listed}")));
-    }
-    if let Some((_, n)) = names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
-        return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once (INSERT INTO {table})")));
-    }
-    let at = |c: &String| names.iter().position(|n| n == c);
+    named(table, columns, names, scope)?;
     let own;
     let parsed = match parsed {
         Some(p) => p,
@@ -170,39 +233,61 @@ pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String],
             &*own
         }
     };
-    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+    Ok(whole_unchecked(table, columns, names, query, parsed, default)?.sql())
+}
+
+/// The names of an INSERT's column list, as the table has them: 42703 for a column it hasn't, 42701 for one named twice.
+fn named(table: &str, columns: &[String], names: &[String], scope: &crate::rights::Scope) -> Result<()> {
+    if let Some(n) = names.iter().find(|n| !columns.contains(n)) {
+        // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
+        let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
+        return Err(crate::codes::coded("42703", format!("column \"{n}\" of relation \"{table}\" does not exist{listed}")));
+    }
+    if let Some((_, n)) = names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
+        return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once (INSERT INTO {table})")));
+    }
+    Ok(())
+}
+
+/// `rows_for_parsed`'s rows as a `Whole`, from the query's parse (`parsed`), its names checked first (`named`).
+pub(crate) fn whole_for<'q>(table: &str, columns: &[String], names: &[String], query: &str, parsed: &'q ast::Query, default: &dyn Fn(&str) -> Option<String>, scope: &crate::rights::Scope) -> Result<Whole<'q>> {
+    named(table, columns, names, scope)?;
+    whole_unchecked(table, columns, names, query, parsed, default)
+}
+
+/// `whole_for` once its names are checked: a `VALUES`' rows, each value by its column (`default` is asked for each column a
+/// row leaves out or gives DEFAULT, in the rows' order), else the query's rows aliased to the columns.
+fn whole_unchecked<'q>(table: &str, columns: &[String], names: &[String], query: &str, parsed: &'q ast::Query, default: &dyn Fn(&str) -> Option<String>) -> Result<Whole<'q>> {
+    let at = |c: &String| names.iter().position(|n| n == c);
     if let Some(v) = values_of(parsed) {
         let mut rows = vec![];
         for r in &v.rows {
             if r.len() != names.len() {
                 return Err(width_refused(table, names.len(), r.len()));
             }
-            let value = |c: &String| match at(c) {
-                Some(i) if is_default(&r[i]) => Ok(default(c).unwrap_or_else(|| "NULL".into())),
-                Some(i) if holds_default(&r[i]) => with_default(&r[i], &default(c).unwrap_or_else(|| "NULL".into())),
-                Some(i) => Ok(r[i].to_string()),
-                None => Ok(default(c).unwrap_or_else(|| "NULL".into())),
+            let cell = |c: &String| -> Result<Cell<'q>> {
+                match at(c) {
+                    Some(i) if is_default(&r[i]) => Ok(Cell::Default(default(c).unwrap_or_else(|| "NULL".into()))),
+                    Some(i) if holds_default(&r[i]) => Ok(Cell::Filled(with_default_tree(&r[i], &default(c).unwrap_or_else(|| "NULL".into()))?)),
+                    Some(i) => Ok(Cell::Given(&r[i])),
+                    None => Ok(Cell::Default(default(c).unwrap_or_else(|| "NULL".into()))),
+                }
             };
-            rows.push(format!("({})", columns.iter().map(value).collect::<Result<Vec<_>>>()?.join(", ")));
+            rows.push(columns.iter().map(cell).collect::<Result<Vec<_>>>()?);
         }
-        let values = format!("VALUES {}", rows.join(", "));
-        // (a list that names the delete marker names every column: `fit_with` takes the marker by name, where a plain
-        // VALUES would fill the table's columns by position, the marker among them)
-        return Ok(match columns.iter().any(|c| c == "_deleted") {
-            true => format!("SELECT * FROM ({values}) AS __pondra_v({})", columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")),
-            false => values,
-        });
+        return Ok(Whole::Values(columns.to_vec(), rows));
     }
     // A query of another width is refused as Postgres words it, not as the alias list below says it (DataFusion's error).
     if let Some(w) = query_width(parsed).filter(|&w| w != names.len()) {
         return Err(width_refused(table, names.len(), w));
     }
+    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
     let list = columns.iter().map(|c| match at(c) {
         Some(i) => format!("__pondra_q.c{i} AS {}", q(c)),
         None => format!("{} AS {}", default(c).unwrap_or_else(|| "NULL".into()), q(c)),
     });
     let aliases = (0..names.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
-    Ok(format!("SELECT {} FROM ({query}) AS __pondra_q({aliases})", list.collect::<Vec<_>>().join(", ")))
+    Ok(Whole::Sql(format!("SELECT {} FROM ({query}) AS __pondra_q({aliases})", list.collect::<Vec<_>>().join(", "))))
 }
 
 /// The 42601 for rows `given` wide written into `names` columns, in Postgres's words.

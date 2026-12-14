@@ -11654,6 +11654,43 @@ mod tests {
         .await
     }
 
+    /// An upsert's proposed rows of literals are read from the statement's own trees (`change::proposed_rows`,
+    /// `literals::literal_rows_of`), not printed and parsed again. This holds for a DEFAULT, a column left out, a sequence's
+    /// numbers taken once in the rows' order, a quote in a text, and 1e20 beside 1e-20 in a DOUBLE. Rows that aren't all
+    /// literals (`upper(DEFAULT)`) go the text's way, and take their sequence numbers once too. A one-row upsert takes the same rows.
+    #[tokio::test]
+    async fn an_upserts_literal_rows_are_read_from_its_trees() {
+        use datafusion::arrow::array::{Array, AsArray};
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| {
+                let (app, node, sql) = (app.clone(), node.clone(), sql.to_string());
+                async move { crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let rows = || {
+                let (app, node) = (app.clone(), node.clone());
+                let sql = "SELECT CAST(id AS TEXT) || ':' || CAST(n AS TEXT) || ':' || v || ':' || \
+                    CASE WHEN w = 1e20 THEN 'big' WHEN w = 1e-20 THEN 'small' ELSE CAST(CAST(w AS BIGINT) AS TEXT) END AS r FROM ut ORDER BY id";
+                async move {
+                    let b = app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    b.iter().flat_map(|b| { let c = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8).unwrap(); (0..c.len()).map(move |i| c.as_string::<i32>().value(i).to_string()).collect::<Vec<_>>() }).collect::<Vec<_>>()
+                }
+            };
+            run("CREATE SEQUENCE us").await;
+            run("CREATE TABLE ut (id BIGINT PRIMARY KEY, n BIGINT DEFAULT nextval('us'), v TEXT DEFAULT 'd''x', w DOUBLE)").await;
+            run("INSERT INTO ut (id, v, w) VALUES (1, 'it''s', 1e20), (2, DEFAULT, 1e-20) ON CONFLICT (id) DO UPDATE SET v = excluded.v").await;
+            assert_eq!(rows().await, ["1:1:it's:big", "2:2:d'x:small"]);
+            run("INSERT INTO ut (id, v, w) VALUES (1, upper(DEFAULT), 2), (3, 'z', 3) ON CONFLICT (id) DO UPDATE SET v = excluded.v, w = excluded.w").await;
+            assert_eq!(rows().await, ["1:1:D'X:2", "2:2:d'x:small", "3:4:z:3"], "(1's proposed row took 3)");
+            run("INSERT INTO ut (id, w) VALUES (4, 6) ON CONFLICT (id) DO NOTHING").await;
+            assert_eq!(rows().await, ["1:1:D'X:2", "2:2:d'x:small", "3:4:z:3", "4:5:d'x:6"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A transaction's change left out keeps the old rows, and its findings commit with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transactions_change_left_out_keeps_its_old_row() {
