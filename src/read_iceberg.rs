@@ -384,10 +384,18 @@ async fn manifest(lake: &Lake, path: String, scope: &crate::rights::Scope) -> Re
     Ok(e)
 }
 
+/// Empties the manifest cache (the tests read a table cold: its GETs are then the table's, `node.rs`).
+#[cfg(test)]
+pub(crate) fn forget_manifests(lake: &Lake) { lake.state::<Manifests>().unwrap().0.lock().unwrap().retain(|_, _| false); }
+
 /// The most past metadata files an own table's log keeps (I9g, `upkeep`): Iceberg's own default (`write.metadata.previous-versions-max`).
 const METADATA_KEPT: usize = 100;
 
 fn snapshot_id(s: &Value) -> i64 { s["snapshot-id"].as_i64().unwrap_or(-1) }
+
+/// `uri` as a path in the lake under `folder` (a table's folder, or its `metadata/`, which ends in `/`), else None: whether a file a table's
+/// metadata names is its own. `Lake::inside` refuses a `.` or `..` segment, so a name that leaves its folder never passes.
+pub(crate) fn in_folder(lake: &Lake, uri: &str, folder: &str) -> Option<String> { lake.inside(uri).filter(|p| p.starts_with(folder)) }
 
 /// An own table's upkeep (I9g, `TableFormat::upkeep`: CREATE TABLE … USING iceberg), on the metadata its entry points at. Its snapshots
 /// no longer current by `keep.snapshots_from` go: on its main line (the current snapshot, then each one's parent), the first whose next
@@ -401,7 +409,7 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     use std::collections::HashSet;
     let (pointer, folder) = crate::table_formats::own_pointer(name, meta)?;
     let (_, current) = crate::table_formats::own_metadata(lake, name, pointer).await?;
-    let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(&folder));
+    let ours = |p: &str| in_folder(lake, p, &folder);
     let snaps: Vec<Value> = current["snapshots"].as_array().cloned().unwrap_or_default();
     // (its main line, newest first)
     let mut line: Vec<&Value> = vec![];
@@ -435,14 +443,23 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     let now = crate::clock::wall_ms() as i64;
     let ends: Vec<i64> = (0..log.len()).map(|i| log.get(i + 1).map_or(now, |e| e["timestamp-ms"].as_i64().unwrap_or(0))).collect();
     let from = (0..log.len()).rev().take_while(|i| ends[*i] > keep.metadata_from as i64).last().unwrap_or(log.len()).max(log.len().saturating_sub(METADATA_KEPT));
-    let write = !let_go.is_empty() || logged > METADATA_KEPT;
+    let merged = crate::write_iceberg::merged(lake, &folder, &current, now).await?; // (its small manifests of the current snapshot, merged into one replace: 12-14 audit M7)
+    let write = !let_go.is_empty() || logged > METADATA_KEPT || merged.is_some();
     let mut up = crate::table_formats::Upkept { past_from_ms, ..Default::default() };
     if !write && !keep.named {
         return Ok(up); // (nothing to let go, nothing asked: its metadata alone read)
     }
     let kept: Vec<&Value> = snaps.iter().filter(|s| !let_go.contains(&snapshot_id(s))).collect();
-    for s in kept.iter().copied() {
-        up.named.extend(snapshot_objects(lake, &folder, s).await?);
+    // (what the kept snapshots name: asked, or to keep out of what the let-go ones name. A merge alone reads none of it, so its
+    // read stays short and an INSERT seldom lands before its move: 12-14 audit M7)
+    if keep.named || !let_go.is_empty() {
+        for s in kept.iter().copied() {
+            up.named.extend(snapshot_objects(lake, &folder, s).await?);
+        }
+    }
+    // (the merged list and manifests: no kept snapshot names them yet, and the orphan pass must not take them)
+    if let Some(m) = &merged {
+        up.named.extend(m.objects.iter().cloned());
     }
     // (a snapshot's statistics file, an engine's `set-statistics`: named while its snapshot is kept, gone with it)
     let stats = current["statistics"].as_array().cloned().unwrap_or_default();
@@ -467,6 +484,18 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     }
     next["metadata-log"] = Value::Array(log[from..].to_vec());
     next["last-updated-ms"] = serde_json::json!(now);
+    if let Some(m) = &merged {
+        // (the replace snapshot joins through `next_metadata`, which logs the file at `pointer` too: the log keeps the one it was given)
+        let mut main = serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": m.snapshot["snapshot-id"]});
+        for k in ["max-ref-age-ms", "max-snapshot-age-ms", "min-snapshots-to-keep"] {
+            if !next["refs"]["main"][k].is_null() {
+                main[k] = next["refs"]["main"][k].clone(); // (main's retention as it was: the set replaces the whole ref, and an upkeep changes none of it)
+            }
+        }
+        let updates = [serde_json::json!({"action": "add-snapshot", "snapshot": m.snapshot}), main];
+        next = next_metadata(&next, &lake.full(pointer), &updates, now).map_err(anyhow::Error::msg)?;
+        next["metadata-log"] = Value::Array(log[from..].to_vec());
+    }
     let number: u64 = pointer.rsplit('/').next().and_then(|f| f.split('-').next()).and_then(|n| n.parse().ok()).with_context(|| format!("{pointer}: which version is this metadata?"))?;
     let to = format!("{folder}metadata/{:05}-{}.metadata.json", number + 1, uuid::Uuid::new_v4());
     lake.put(&to, serde_json::to_vec_pretty(&next)?).await?;
@@ -481,10 +510,10 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
 /// The objects an own table's snapshot names, lake-relative, in `folder` only (I9g, `upkeep`): its manifest list, the manifests in it,
 /// and every file those name (data and deletes, whatever their entries' status).
 async fn snapshot_objects(lake: &Lake, folder: &str, s: &Value) -> Result<Vec<String>> {
-    let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(folder));
+    let ours = |p: &str| in_folder(lake, p, folder);
     let Some(list) = s["manifest-list"].as_str().and_then(ours) else { return Ok(vec![]) };
     let mut out = vec![];
-    for m in crate::avro::records(&lake.object(&list).await?)? {
+    for m in capped_records(lake, &list).await? {
         let Some(path) = m["manifest_path"].as_str().and_then(ours) else { continue };
         out.extend(own_manifest(lake, &path).await?.iter().filter_map(|e| e["data_file"]["file_path"].as_str().and_then(ours)));
         out.push(path);
@@ -534,7 +563,7 @@ async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table
     let columns = columns.into_iter().map(|(c, _, t)| (c, crate::answer::type_name(&t))).collect();
     let ours = |uri: &Value, under: &str, what: &str| -> Result<String> {
         let uri = uri.as_str().unwrap_or_default();
-        lake.inside(uri).filter(|p| p.starts_with(under)).ok_or_else(|| said(format!("it names {uri}, {what}")))
+        in_folder(lake, uri, under).ok_or_else(|| said(format!("it names {uri}, {what}")))
     };
     let metadata = format!("{root}metadata/");
     let snaps = meta["snapshots"].as_array().cloned().unwrap_or_default();
@@ -555,12 +584,12 @@ async fn registered(lake: &Lake, name: &str, given: &str) -> Result<crate::table
             return Err(said(format!("its snapshot {} was written by Pondra (its summary names {k}): a dropped table is UNDROP's, not registered, and a table's files are its own", snapshot_id(s))));
         }
         let list = ours(&s["manifest-list"], &metadata, "a manifest list outside its folder's metadata/")?;
-        for m in crate::avro::records(&lake.object(&list).await?)? {
+        for m in capped_records(lake, &list).await.map_err(|e| said(format!("{e:#}")))? {
             let at = ours(&m["manifest_path"], &metadata, "a manifest outside its folder's metadata/")?;
             if !read.insert(at.clone()) {
                 continue;
             }
-            for e in own_manifest(lake, &at).await?.iter() {
+            for e in capped_records(lake, &at).await.map_err(|e| said(format!("{e:#}")))? {
                 let d = &e["data_file"];
                 files.insert(ours(&d["file_path"], &root, "a file outside its folder: an own table's files are in it")?);
                 file_taken(name, d).map_err(said)?;
@@ -597,6 +626,23 @@ pub(crate) fn file_taken(name: &str, d: &Value) -> std::result::Result<(), Strin
         (2, _) => Err(format!("{name}: {}: an equality-delete file: an own table takes deletes by position (Spark writes those: write.delete.mode = merge-on-read), or its files rewritten (copy-on-write)", d["file_path"])),
         (_, f) => Err(format!("{name}: {}: a {f} file: an own table's are Parquet", d["file_path"])),
     }
+}
+
+/// The most bytes of a manifest list or a manifest read (64 MB): one bigger is refused, so a commit can't fill the node.
+const MANIFEST_MAX: u64 = 64 << 20;
+
+/// The records of the Avro file at `path` (lake-relative: a manifest list, a manifest), MANIFEST_MAX bytes at most. One GET, its size
+/// checked before its body is read: one over the cap is refused before a byte of it is, and no other object put between a HEAD and the
+/// read is read in its place (L1 S3). A plain error, named by its path.
+pub(crate) async fn capped_records(lake: &Lake, path: &str) -> Result<Vec<Value>> {
+    use object_store::ObjectStoreExt as _;
+    let (store, at) = lake.reader(path)?;
+    let got = store.get(&at).await.map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    if got.meta.size > MANIFEST_MAX {
+        bail!("{path}: {} bytes, over the {} MB a manifest list or manifest read may be", got.meta.size, MANIFEST_MAX >> 20);
+    }
+    let bytes = got.bytes().await.map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    crate::avro::records(&bytes).map_err(|e| anyhow::anyhow!("{path}: {}", crate::codes::said(&e)))
 }
 
 /// An own table's manifest (lake-relative), read with the lake's own client and kept as `manifest` keeps one, by its full URL (I9g).

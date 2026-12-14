@@ -30,6 +30,12 @@ pub trait Machine: Send + Sync {
         false
     }
 
+    /// This machine's name, as its OS says (`auth::rebinding`: a request from this machine by a name that isn't its own is
+    /// refused). None where the platform has none (a page: its host is the browser's).
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
     /// This process's resident memory now, if the OS says (on a page, the bytes its program reads).
     fn resident(&self) -> Option<usize>;
 

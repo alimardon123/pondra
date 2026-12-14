@@ -358,7 +358,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::serve::TailKeys>();
         }
         #[cfg(feature = "lake")] // (the engine floor's catalog records: `records`)
-        for p in [crate::backup::PREFIXES, crate::branch::PREFIXES, crate::copy::PREFIXES, crate::ddl::PREFIXES, crate::undrop::PREFIXES, crate::ext::PREFIXES, crate::protect::PREFIXES,
+        for p in [crate::backup::PREFIXES, crate::branch::PREFIXES, crate::copy::PREFIXES, crate::ddl::PREFIXES, crate::file_uses::PREFIXES, crate::undrop::PREFIXES, crate::ext::PREFIXES, crate::protect::PREFIXES,
                   crate::runs::PREFIXES, crate::tasks::PREFIXES, crate::users::PREFIXES, crate::views::PREFIXES, crate::about::PREFIXES] {
             r.section_mut::<crate::records::Prefixes>().add(p);
         }
@@ -864,8 +864,9 @@ fn query_head(sql: &str) -> bool { ["select", "with", "values", "from"].contains
 /// its text's, made here once (`parsed::shared`: its door's, kept) and left in `parse` for its plan (`planned_from`). So
 /// what it names (`query::named_records`) and its plan read one parse. A text that doesn't begin as a query's (`EXPLAIN …`,
 /// `(SELECT …)`) gets no parse made here, which DataFusion might not take: its door's parse where there is one; else None,
-/// and DataFusion parses the text itself. A text past `parsed::LONGEST` is held no longer than this look, as
-/// `parsed::keep` holds none: its parse is not left in `parse`, and its plan parses the text again, as before.
+/// and DataFusion parses the text itself. A text whose parse the statement doesn't keep (`parsed::keeps`) is held no
+/// longer than this look, as `parsed::keep` holds none: its parse is not left in `parse`, and its plan parses the text
+/// again, as before.
 pub(crate) fn handed_query(state: &datafusion::execution::SessionState, sql: &str, parse: &std::sync::OnceLock<crate::context::Parsed>) -> Option<datafusion::sql::parser::Statement> {
     if !parses_as_looks(state) {
         return None;
@@ -875,7 +876,7 @@ pub(crate) fn handed_query(state: &datafusion::execution::SessionState, sql: &st
             true => crate::parsed::shared(sql),
             false => crate::parsed::already(sql)?,
         };
-        if sql.len() > crate::parsed::LONGEST {
+        if !crate::parsed::keeps(sql) {
             return parsed_query(Some(made));
         }
         let _ = parse.set(made);

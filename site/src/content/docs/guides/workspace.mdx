@@ -190,6 +190,44 @@ there too:
 DROP TASK nightly;
 ```
 
+## Files that say what they use
+
+A skill, a prompt or a notebook can list the tables, views and measures it depends on as its `upstream`.
+Then `pondra.lineage` lists the file downstream of them, and a change that would break it names the file,
+as it names a view. A Markdown file says it in its front matter, the YAML block at its very top:
+
+```markdown
+---
+name: revenue-report
+description: Explain this week's revenue.
+upstream: [sales.revenue, sales.orders]
+---
+```
+
+An Agent Skill's `SKILL.md` takes only the skill spec's keys there, so it puts the list in the spec's
+`metadata` instead, as one text: `metadata: {upstream: "sales.revenue, sales.orders"}`. A notebook puts it
+in its own metadata: `{"metadata": {"pondra": {"upstream": ["sales.revenue"]}}}`.
+
+- **Each name** is a table or a view (`orders`, `sales.orders`), or a view's measure (`sales.revenue`: the
+  measure `revenue` of the view `sales`). Names read as SQL reads them: `Sales` is `sales`, `"Sales"` keeps
+  its case. A name the lake has no object of is said back when the file is saved (`unknown_upstream` in
+  `PUT /files`' answer), and the file is saved all the same. A table made later under that name is the
+  file's too.
+- **In `pondra.lineage`**, each name is a row from the table or view (and the measure, in
+  `source_column`) to the file's path, with `target_kind` and `how` both `file`. `pondra.depends` lists the
+  file as a reader of kind `file`.
+- **A `DROP` or a rename** of a table or view a file names is refused (`2BP01`), naming the file.
+  `DROP … CASCADE` drops the views that read it, never a file: it is refused the same way. Save the file
+  without the name, or with the new name, first:
+
+```text
+ERROR 2BP01: other is listed in the upstream of file files/skills/revenue/SKILL.md: take other out of the files' upstream (their front matter) first
+```
+
+Every save through Pondra keeps the list: `PUT /files`, a restore, `UNDROP FILE`, a workspace push and a git
+pull. A delete lets it go. A file written straight into the bucket says nothing until it is saved through
+Pondra, as its versions aren't kept either.
+
 ## In git
 
 `pondra workspace pull DIR` writes the lake's files into a folder of your own, and `pondra workspace

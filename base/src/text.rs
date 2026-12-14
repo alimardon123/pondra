@@ -365,7 +365,25 @@ pub fn distance(a: &str, b: &str) -> usize {
 }
 
 /// Does `hay` hold `needle`, whatever its case? (A byte scan: a query is not lower-cased to ask.)
-pub fn contains_ci(hay: &str, needle: &str) -> bool { hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes())) }
+pub fn contains_ci(hay: &str, needle: &str) -> bool { contains_any_ci(hay, &[needle]) }
+
+/// Does `hay` hold one of `needles`, whatever its case (ASCII's)? A short text is read byte by byte, a needle at a time. A
+/// long one (a bulk INSERT's rows, past `SCANNED_BY_BYTES`) is read once for all of them by an automaton that skips to the
+/// bytes a needle may start with: byte by byte, a 124 KB upsert's text cost about 4 instructions a byte a needle, and the
+/// front asks of it some 20 needles a statement.
+pub fn contains_any_ci(hay: &str, needles: &[&str]) -> bool {
+    let by_bytes = || needles.iter().any(|n| n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n.as_bytes())));
+    if hay.len() <= SCANNED_BY_BYTES {
+        return by_bytes();
+    }
+    match aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(needles) {
+        Ok(ac) => ac.is_match(hay), // (an empty needle matches anywhere, as it does byte by byte)
+        Err(_) => by_bytes(), // (an automaton too big to build: byte by byte)
+    }
+}
+
+/// The longest text `contains_any_ci` reads byte by byte: building its automaton costs about what reading this much does.
+const SCANNED_BY_BYTES: usize = 4 << 10;
 
 /// The word of the write a query makes (`WITH … INSERT`, `… UPDATE`, `… DELETE`, `… MERGE`), or None for one that only
 /// reads. sqlparser reads each of those as a query whose body is the write, so the body is what says it.
@@ -588,11 +606,24 @@ impl Tokens {
 /// `sql`'s tokens (None: the tokenizer refuses it, an unclosed string), tokenized once in the statement's context
 /// (`context::tokens`): the front's passes over one statement, and the looks after them, share them.
 pub fn tokens(sql: &str) -> Option<std::sync::Arc<Tokens>> {
-    if sql.len() > crate::parsed::LONGEST {
-        return tokenized(sql).map(std::sync::Arc::new); // (a bulk INSERT's rows: tokenized each time, as they are parsed)
+    use crate::parsed::{LONGEST, MOST_TOKENS, SHORT};
+    if sql.len() <= SHORT {
+        return crate::context::tokens(sql, |sql| tokenized(sql).map(std::sync::Arc::new));
     }
-    crate::context::tokens(sql, |sql| tokenized(sql).map(std::sync::Arc::new))
+    if let Some(kept) = crate::context::tokens_already(sql) {
+        return kept;
+    }
+    // (a longer text's are kept up to LONGEST and MOST_TOKENS, which bound what it holds: a bulk INSERT's rows are tokenized
+    // each time, as they are parsed, `parsed::keeps`)
+    let made = tokenized(sql).map(std::sync::Arc::new);
+    if sql.len() <= LONGEST && made.as_ref().is_some_and(|t| t.toks.len() <= MOST_TOKENS) {
+        crate::context::keep_tokens(sql, made.clone());
+    }
+    made
 }
+
+/// Whether the running statement keeps `sql`'s tokens (`tokens`), asked of its context only: nothing is tokenized here.
+pub(crate) fn kept_tokens(sql: &str) -> bool { crate::context::tokens_already(sql).is_some_and(|t| t.is_some()) }
 
 /// Where MySQL's executable comment `/*! … */` starts in `sql`, when the tokenizer reads one. sqlparser reads its words as
 /// code (`supports_multiline_comment_hints`), Postgres and DuckDB as a comment, so a text with one would run otherwise
@@ -919,6 +950,28 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long text is read by one automaton for every needle, a short one byte by byte: they answer alike, ASCII case
+    /// aside, an empty needle found anywhere and no needle nowhere.
+    #[test]
+    fn a_long_text_is_searched_as_a_short_one() {
+        let rows = "(1, 'abc', NULL), ".repeat(1000);
+        assert!(rows.len() > SCANNED_BY_BYTES);
+        let cases: [(String, &[&str], bool); 6] = [
+            (format!("{rows} Current_Date"), &["current_date", "now"], true),
+            (format!("CURRENT_DATE {rows}"), &["current_date"], true),
+            (rows.clone(), &["current_date", "now"], false),
+            (rows.clone(), &["now", ""], true),
+            (rows.clone(), &[], false),
+            ("SELECT now()".to_string(), &["NOW"], true),
+        ];
+        for (hay, needles, found) in cases {
+            assert_eq!(contains_any_ci(&hay, needles), found, "{needles:?}");
+            let lower = hay.to_ascii_lowercase();
+            assert_eq!(needles.iter().any(|n| lower.contains(&n.to_ascii_lowercase())), found, "{needles:?} as a plain search");
+        }
+        assert!(contains_ci(&format!("{rows}xyz"), "XYZ") && !contains_ci(&rows, "xyz"));
+    }
 
     /// A plain name is a lower-case word SQL reads bare: no dot, no capital, no leading digit.
     #[test]

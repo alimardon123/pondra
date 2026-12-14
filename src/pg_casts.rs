@@ -494,7 +494,7 @@ mod tests {
         assert!(names_a_type("SELECT CAST(a AS INT) AS m1, f(CAST(b AS s.mood)) AS m2"), "the second cast, after an alias");
         assert!(!names_a_type("SELECT CAST(CAST(a AS INT) AS TEXT) AS mood, (b) AS m, CAST((c) AS VARCHAR) AS t"));
         // (a long text with an AS in each of thousands of items, as `pondra.find`'s rows are: its tokens walked once, not once an AS)
-        let items: Vec<String> = (0..6000).map(|i| format!("CAST(f(a, '{i}') AS VARCHAR) AS c{i}")).collect();
+        let items: Vec<String> = (0..crate::parsed::LONGEST / 30).map(|i| format!("CAST(f(a, '{i}') AS VARCHAR) AS c{i}")).collect();
         let long = format!("SELECT {} FROM t", items.join(", "));
         assert!(long.len() > crate::parsed::LONGEST);
         let started = std::time::Instant::now();

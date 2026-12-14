@@ -11,12 +11,13 @@ extern crate pondra_tokio_web as tokio;
 #[cfg(feature = "lake")] use pondra_base::{byte_range, calls, clock, env, fetch, net, node_state, store_wire, text};
 #[cfg(all(feature = "lake", not(target_arch = "wasm32")))] use pondra_base::cipher;
 #[cfg(all(feature = "lake", any(target_arch = "wasm32", test)))] use pondra_base::codes;
-#[cfg(feature = "doors")] use pondra_base::{machine, spawns};
+#[cfg(feature = "doors")] use pondra_base::{buckets, machine, spawns};
 
 // The platform's modules, each with the floor's gate it is built under.
 #[cfg(feature = "lake")] pub mod budget;
 #[cfg(feature = "lake")] pub mod crypto;
 #[cfg(feature = "lake")] pub mod dial;
+#[cfg(feature = "doors")] pub mod folders; // (a machine's folders: a lake's and a lake in memory's spill folder, the hosts install them)
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] pub mod jemalloc;
 #[cfg(feature = "lake")] pub mod joined; // (a page's store for the lake it joined: its node's `/store`, read with the page's sign-in)
 #[cfg(feature = "doors")] pub mod os; // (the native machine: the program's and a library's process install it)

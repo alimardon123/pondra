@@ -1667,6 +1667,10 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
             }
             continue;
         }
+        if crate::ddl::file_label(&r) {
+            // (a workspace file that lists `name` upstream: its upstream is its text, changed by saving it, `file_uses.rs`)
+            return Err(crate::codes::coded("2BP01", format!("{name} is listed in the upstream of {r}, which DROP … CASCADE never drops: take {name} out of its upstream (its front matter) first")));
+        }
         let Some((kind, view)) = crate::ddl::view_label(&r) else { return Err(crate::codes::coded("2BP01", format!("{r} {how} {name}: DROP … CASCADE drops views only: drop it first"))) };
         let drop = format!("DROP {kind} {}", crate::write::sql_name(view)); // (quoted as stored: a view named "V" stays V)
         if out.iter().any(|(s, _)| *s == drop) {

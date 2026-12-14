@@ -68,8 +68,15 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
     if job.is_none() && added().next().is_some() && added().all(has) {
         return Ok(Prepared::Done(answer(&at, current)));
     }
+    // (a schema or properties change sent again once it landed: the table moved on, so the request is keyed on the file it was at
+    // before, the metadata log's last, as `job_of` keyed it then; the one before that is another change)
+    let before = current["metadata-log"].as_array().and_then(|l| l.last()).and_then(|e| e["metadata-file"].as_str()).filter(|_| job.is_none() && added().next().is_none());
     let job = job_of(&current, &at, asked, &updates, job);
-    if crate::write::recorded(lake, &job).await.map_err(failed)? {
+    let mut landed = crate::write::recorded(lake, &job).await.map_err(failed)?;
+    if let (false, Some(before)) = (landed, before) {
+        landed = crate::write::recorded(lake, &job_of(&current, before, asked, &updates, None)).await.map_err(failed)?;
+    }
+    if landed {
         let now = lake.cat.meta(&crate::store::table_key(name)).await.map_err(failed)?.ok_or_else(|| bad(format!("no table {name}")))?;
         return Ok(Prepared::Done(loaded(lake, name, &now).await.map_err(failed)?)); // (its commit is in: answered as the table is)
     }
@@ -200,7 +207,8 @@ pub(crate) async fn add_columns(app: &crate::app::App, name: &str, columns: &[(S
 /// A commit's job, once (`write::recorded`): `job` when its caller has one (`rest:{uuid}:job:{job}`, kept as that job is), else
 /// its last snapshot's id (an engine's retry sends the same one), else what it asks on the metadata it read, `at` (a schema's
 /// or the properties' change: the same request again on the same table is the same change; sent again once the table moved
-/// on, it is another), under the table's uuid. An engine's two are kept for the retry window (`store::kept_ms`).
+/// on, it is another, but a retry of the change that moved it is keyed on the file before: `prepare` takes that one too), under the
+/// table's uuid. An engine's two are kept for the retry window (`store::kept_ms`).
 fn job_of(meta: &Value, at: &str, asked: &Value, updates: &[Value], job: Option<&str>) -> String {
     let uuid = meta["table-uuid"].as_str().unwrap_or_default();
     if let Some(job) = job {
@@ -222,7 +230,7 @@ fn statistics(lake: &Lake, name: &str, folder: &str, current: &Value, updates: &
     for u in updates.iter().filter(|u| u["action"] == "set-statistics") {
         let st = &u["statistics"];
         let path = st["statistics-path"].as_str().unwrap_or_default();
-        let inside = lake.inside(path).is_some_and(|p| p.starts_with(&metadata) && !p.split('/').any(|part| part == ".." || part == "."));
+        let inside = crate::read_iceberg::in_folder(lake, path, &metadata).is_some();
         if !inside {
             return Err(bad(format!("{name}: set-statistics: its file {path} isn't in the table's metadata/: an own table's files are in its folder")));
         }
@@ -530,27 +538,15 @@ const LISTED: &[&str] = &["manifest_length", "partition_spec_id", "content", "se
 /// A minute, in ms: how far a snapshot's time may be off (Iceberg's readers allow its log a minute out of order).
 const MINUTE_MS: i64 = 60_000;
 
-/// The most bytes of a manifest list or a manifest read (64 MB): one bigger is refused, so a commit can't fill the node.
-const MANIFEST_MAX: u64 = 64 << 20;
-
 /// `uri` as a path in the lake under `under` (the table's folder, or its `metadata/`), else refused naming which.
 fn inside(lake: &Lake, name: &str, uri: &Value, under: &str) -> Result<String, Refusal> {
     let uri = uri.as_str().unwrap_or_default();
-    lake.inside(uri).filter(|p| p.starts_with(under) && !crate::lake_files::leaves(p)).ok_or_else(|| bad(format!("{name}: {uri} isn't in its folder's {}", if under.ends_with("metadata/") { "metadata/" } else { "files" })))
+    crate::read_iceberg::in_folder(lake, uri, under).ok_or_else(|| bad(format!("{name}: {uri} isn't in its folder's {}", if under.ends_with("metadata/") { "metadata/" } else { "files" })))
 }
 
-/// The records of the Avro file at `path` (a manifest list, a manifest), MANIFEST_MAX bytes at most.
+/// The records of the Avro file at `path` (a manifest list, a manifest), MANIFEST_MAX bytes at most (`read_iceberg::capped_records`).
 async fn records_at(lake: &Lake, path: String) -> Result<Vec<Value>, Refusal> {
-    // (one GET, its size checked before its body is read: one over the cap is refused before a byte of it is, and no other
-    // object put between a HEAD and the read is read in its place, L1 S3)
-    use object_store::ObjectStoreExt as _;
-    let (store, at) = lake.reader(&path).map_err(failed)?;
-    let got = store.get(&at).await.map_err(|e| bad(format!("{path}: {e}")))?;
-    if got.meta.size > MANIFEST_MAX {
-        return Err(bad(format!("{path}: {} bytes, over the {} MB a manifest of an own table's commit may be", got.meta.size, MANIFEST_MAX >> 20)));
-    }
-    let bytes = got.bytes().await.map_err(|e| bad(format!("{path}: {e}")))?;
-    crate::avro::records(&bytes).map_err(|e| bad(format!("{path}: {}", crate::codes::said(&e))))
+    crate::read_iceberg::capped_records(lake, &path).await.map_err(|e| bad(format!("{e:#}")))
 }
 
 /// The live entries (not deleted) of the manifests the snapshot before lists (`before`, its list's records by manifest path,

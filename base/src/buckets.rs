@@ -1,7 +1,8 @@
 //! What opens a lake's bucket (redesign step 5, piece 8g): the platform's object stores, which only the hosts name (the
 //! floors: a platform's implementation of a base trait is reached by hosts alone). A lake's store (`store::open_store`)
-//! opens a folder and a lake in memory itself, and asks this section for the rest: a cloud bucket, a node's door
-//! (`pondra://`), a branch's base read with a share of its bucket's turns, and how DataFusion reads a lake in memory.
+//! opens a lake in memory itself, and asks this section for the rest: a folder on this machine's disk, a cloud bucket, a
+//! node's door (`pondra://`), a branch's base read with a share of its bucket's turns, and how DataFusion reads a lake in
+//! memory; and a lake in memory its spill folder (`memory_lake`).
 //! The hosts fill it (`hosted`); a form that fills a part in no way refuses it by name.
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -9,6 +10,10 @@ use std::sync::Arc;
 
 /// An object store, as the catalog keeps one (`store::Store`).
 pub type Store = Arc<dyn object_store::ObjectStore>;
+
+/// What one blocking read of a spilled file takes (`Buckets::spill`'s store reads a piece at a time); and what a move copies
+/// at a time, so a spilled file never comes into memory whole (it was spilled because memory was short).
+pub const PIECE: u64 = 8 << 20;
 
 /// A bucket a lake is in: `s3://bucket/prefix` is scheme `s3`, bucket `bucket`, root `s3://bucket`.
 pub struct At<'a> {
@@ -20,6 +25,15 @@ pub struct At<'a> {
 /// The platform's stores, by what a lake's URL says.
 #[derive(Default)]
 pub struct Buckets {
+    /// A folder on this machine's disk (`/data/lake`), made if it isn't there (its user's alone): its path as the store
+    /// names it, and its store. None where the platform has no folder (a page): a lake in a folder is refused by name.
+    pub folder: Option<fn(&str) -> Result<(String, Store)>>,
+    /// The store of the folder a lake in memory spills to past its budget (its `"memory"` space, `scratch::Scratch`). None
+    /// where the platform has no folder (a page): a write past the budget is refused.
+    pub spill: Option<fn(&std::path::Path) -> object_store::Result<Store>>,
+    /// A path on this machine as a `file://` URL, if it is one (`scan::url_of`). None where the platform has no folder (a
+    /// page, whose files are `mem://` and the web's): a path there is refused as not one.
+    pub file_url: Option<fn(&str) -> Option<url::Url>>,
     /// A cloud bucket (s3, gs, az, abfss), with the environment's credentials or a secret's settings (`params`): the
     /// whole bucket, which the lake's store narrows to its prefix.
     pub open: Option<fn(&At, Option<&BTreeMap<String, String>>) -> Result<Store>>,

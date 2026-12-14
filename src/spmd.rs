@@ -3783,10 +3783,11 @@ fn named(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Vec<String> {
 /// when it names none and isn't only queries (a COPY, a CALL, EXECUTE TASK, OPTIMIZE: what those touch isn't in their
 /// relations). A query that names none (`SELECT 1`) is `Some(vec![])`.
 pub fn relations(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    use datafusion::sql::sqlparser::ast::Statement;
+    let parsed = crate::parsed::shared(sql); // (the statement's own parse, kept for its looks: `parsed.rs`)
+    let stmts = parsed.as_ref().as_ref().ok()?;
     let queries = !stmts.is_empty() && stmts.iter().all(|s| matches!(s, Statement::Query(_)));
-    let names = named(&stmts);
+    let names = named(stmts);
     (!names.is_empty() || queries).then_some(names)
 }
 

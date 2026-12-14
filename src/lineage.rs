@@ -7,7 +7,9 @@
 //!   `CREATE TABLE … AS`), an edge per object read and table written and user, `how` = `query`, with the user, the last
 //!   time, how many statements and the version the last one read;
 //! - a view's measures (`measure_views::Definition`): a measure defined from another, `how` = `measure`, the two named in
-//!   `source_column` and `target_column`, so the metric tree never drifts from its definitions (Trellis T5).
+//!   `source_column` and `target_column`, so the metric tree never drifts from its definitions (Trellis T5);
+//! - the workspace's files (`file_uses::Declared`): a skill, prompt or notebook that says it uses a table, view or measure,
+//!   `how` = `file`, the file's path the target and a measure in `source_column` (A3).
 //!
 //! A row is shown where its asker may see both ends, as `pondra.depends` shows them; the history's are the asker's own
 //! statements, or every user's for a superuser, as `pondra.history` shows them.
@@ -55,6 +57,7 @@ pub(crate) async fn table(lake: &Lake, ctx: &datafusion::prelude::SessionContext
     // (each part boxed: their futures hold DataFusion's plans and the catalog's walks, too big to nest in a query's)
     let mut rows = Box::pin(catalog_edges(lake, scope)).await?;
     rows.extend(Box::pin(measure_edges(lake, scope)).await?);
+    rows.extend(Box::pin(file_edges(lake, scope)).await?);
     if let Some(history) = history {
         rows.extend(Box::pin(history_edges(lake, ctx, history, scope)).await?);
     }
@@ -132,6 +135,24 @@ async fn measure_edges(lake: &Lake, scope: &Scope) -> Result<Vec<Edge>> {
                 how: "measure",
                 ..Edge::default()
             }));
+        }
+    }
+    Ok(out)
+}
+
+/// Each name a workspace file says it uses (`file_uses.rs`), from the table, view or measure to the file: shown where `scope`
+/// sees the object, as the catalog's edges are (anyone who may query may list the files). A name this lake has no object of is
+/// no edge.
+async fn file_edges(lake: &Lake, scope: &Scope) -> Result<Vec<Edge>> {
+    let mut out = vec![];
+    let mut kinds = std::collections::HashMap::new();
+    for (path, declared) in crate::file_uses::RECORDS.all(&lake.cat).await? {
+        for u in declared.uses {
+            let kind = kind_of(lake, &mut kinds, &u.name).await?;
+            if kind.is_none() || !crate::ddl::seen_by(lake, scope, &u.name, kind) {
+                continue;
+            }
+            out.push(Edge { source: u.name, source_kind: kind, source_column: u.measure, target: path.clone(), target_kind: Some("file"), how: "file", ..Edge::default() });
         }
     }
     Ok(out)

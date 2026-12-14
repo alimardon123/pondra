@@ -191,9 +191,10 @@ pub fn node_memory_of(config: &datafusion::prelude::SessionConfig, process: impl
     config.get_extension::<NodeMemory>().map_or_else(process, |m| m.0)
 }
 
-/// What a refusal tells a user to raise for a query's memory: a page's query pool (`memory_gb`), else a node's (`--memory-gb`).
+/// What a refusal tells a user to raise for a query's memory: where the platform draws the memory line itself (a page's
+/// device, `Machine::line`), its query pool (`memory_gb`); else a node's (`--memory-gb`).
 pub fn raise_memory() -> &'static str {
-    if cfg!(target_arch = "wasm32") { "raise memory_gb" } else { "give the node more memory (--memory-gb)" }
+    if crate::machine::process().line().is_some() { "raise memory_gb" } else { "give the node more memory (--memory-gb)" }
 }
 
 /// A page's memory line when `PONDRA_MEMORY_MAX_GB` isn't set and its device doesn't say: 3 GiB, a quarter below the 4 GiB a

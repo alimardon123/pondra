@@ -474,6 +474,9 @@ def project_check(bin, work, port, checks):
     pondra("apply", "prod")
     q("prod", "INSERT INTO sales.notes VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
+    # A skill in prod's workspace that says it uses sales.big (file_uses.rs): a branch is made with it and its uses, and
+    # `pondra diff` names it once the branch changes sales.big, below.
+    call("PUT", "/db/prod/files/skills/big/SKILL.md", b"---\nname: big-orders\ndescription: Explain the big orders.\nmetadata:\n  upstream: \"sales.big\"\n---\n")
     # A branch: a Git branch and a database of its name, prod as it is; its own view and rows.
     made = pondra("branch", "orders-by-channel")
     checks["pondra branch: a git branch and a database named after it, prod as it is"] = "a branch with prod's data" in made \
@@ -497,6 +500,11 @@ def project_check(bin, work, port, checks):
     q("orders_by_channel", "CREATE VIEW sales.scratch AS SELECT count(*) AS n FROM sales.memos")
     q("orders_by_channel", "CREATE OR REPLACE VIEW sales.by_channel AS SELECT channel, count(*) AS n, sum(total) AS total FROM sales.orders GROUP BY channel")
     q("orders_by_channel", "CREATE OR REPLACE VIEW sales.big AS SELECT * FROM sales.orders WHERE total > 60")
+    changed = pondra("diff")
+    checks["pondra diff after the branch changed sales.big: prod's skill that says it uses sales.big is listed"] = \
+        "Files that use what changed:" in changed and "- `files/skills/big/SKILL.md` uses sales.big" in changed
+    if not checks["pondra diff after the branch changed sales.big: prod's skill that says it uses sales.big is listed"]:
+        checks["(diff files)"] = changed
     deadline = time.time() + 20
     while q("orders_by_channel", "SELECT count(*) AS n FROM pondra.history WHERE statement LIKE '%sales.scratch%'")[0]["n"] == 0 and time.time() < deadline:
         time.sleep(0.5)

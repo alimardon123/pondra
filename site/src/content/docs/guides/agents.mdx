@@ -71,11 +71,18 @@ An agent with a write token can insert, update and delete any row it can reach, 
 can drop tables. Both can do it in a loop, so give them only what their job needs.
 </Aside>
 
-## Start with the tables
+## Where an agent starts
 
-The node tells the agent to start with `list_tables`. It answers every table and view with its columns and
-its kind: `append`, `upsert` (a primary key: the newest row per key wins), `merge` (rows per key combine, as
-a sum does) or `view`. A view also gives its SQL, so the agent can see how it is built.
+The node's opening words send the agent to what the owners defined before the raw tables, as Anthropic's own
+analytics agents work. For a business number, it calls `questions` first, for a query the owners checked, and then
+`measures` on the view that defines the number. It reads what is tagged `certified` before anything else, takes a
+`deprecated` object's replacement from the tag's value, and calls `describe` before it quotes a number. The
+[guide for AI agents](/pondra/reference/agent-guide/#find-your-way-first) lists the same steps, written from the same
+lines.
+
+For anything else, `list_tables` answers every table and view with its columns and its kind: `append`, `upsert` (a
+primary key: the newest row per key wins), `merge` (rows per key combine, as a sum does) or `view`. A view also gives its
+SQL, so the agent can see how it is built.
 
 ## Find what the data means
 
@@ -123,6 +130,10 @@ CREATE VIEW paid_sales AS
   WHERE o.status = 'paid';
 ALTER VIEW paid_sales SET TAG certified;
 ```
+
+A skill or prompt written for these numbers can say so in its front matter (`upstream: [paid_sales.revenue]`). Then
+`pondra.lineage` lists it downstream of them, and a drop or rename that would break it names it
+([files that say what they use](/pondra/guides/workspace/#files-that-say-what-they-use)).
 
 ## Query
 

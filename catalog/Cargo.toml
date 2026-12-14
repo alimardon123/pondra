@@ -68,3 +68,4 @@ object_store = { version = "0.14", default-features = false, features = ["aws-ba
 
 [dev-dependencies]
 pondra-base = { path = "../base", features = ["testing"] }
+pondra-platform = { path = "../platform", features = ["doors"] } # (the tests' folders, as the hosts install them: `folders.rs`)

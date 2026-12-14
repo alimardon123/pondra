@@ -302,7 +302,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     // (the registry's passes, each where its trigger is in the text, `passes.rs`: first the refusals, by name and with what
     // to write (1.1's statements, `kept.rs`; another database's, `dialect_stmts.rs`; MATCH_RECOGNIZE's SUBSET, `pattern.rs`))
     let (passes, input) = (crate::passes::get(), sql);
-    passes.refuse(sql)?;
+    let fired = passes.refuse(sql)?;
     let sql = &match Host::own(host, sql).await? {
         Own::Answer(q) => return Ok(Expanded::of_text(q)),
         Own::Go(sql) => sql,
@@ -321,7 +321,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let sql: &str = by_name.as_deref().unwrap_or(sql);
     // (then the text's passes, in order: `t AT (VERSION => n)`, ADR-043; `PIVOT t ON g`, `[x FOR x IN l]`, DuckDB's ASOF … ON; FINAL and RUNNING before a
     // measure, a subquery before MATCH_RECOGNIZE: each as SQL that parses)
-    let sql: &str = &passes.text(sql)?.into_owned();
+    let (text, fired) = passes.text_from(sql, (sql == input).then_some(fired))?; // (the text scanned once for its passes' triggers, unless one rewrote it)
+    let sql: &str = &text.into_owned();
     let routines = Host::routines(host).await?;
     let outside = Host::attached(host).await?;
     let formats = Host::formats(host).await?;
@@ -337,7 +338,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     };
     let measure_views = Host::measure_views(host, sql).await?;
     let measured = crate::measure_views::Semantics::get().is_some_and(|s| (s.wanted)(sql, &measure_views)); // (a view with measures read, or a measure named)
-    let mut wants = passes.wants(sql);
+    let mut wants = passes.wants_from(sql, fired);
     if !expands && !from_first && !measured && !wants.any()? { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
         return as_written();
     }
