@@ -545,11 +545,11 @@ impl App {
     }
 
     /// Another engine's append (`iceberg_rest::update`), recorded by the leader under the lake's lock.
-    pub async fn record_iceberg(&self, c: Vec<crate::iceberg::Commit>) -> anyhow::Result<Value> {
+    pub async fn record_iceberg(&self, c: Vec<crate::adopt::Commit>) -> anyhow::Result<Value> {
         let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Iceberg(c)).await };
         let _guard = self.lock.lock().await;
         let nodes = self.workers();
-        crate::iceberg::record(&self.lake, seq, c, &nodes, self.members.me(), self.retain_ms).await
+        crate::adopt::record(&self.lake, seq, c, &nodes, self.members.me(), self.retain_ms).await
     }
 
     /// An own table's metadata pointer moved (I9d, `write_outside::own`): checked and committed here under the lake's lock when

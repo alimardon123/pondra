@@ -1262,7 +1262,13 @@ impl crate::lake_state::LakeState for SignIns {
 /// The lake's sign-in state, when this build keeps it (`None`: nothing is cached, and each answer is worked out again).
 fn sign_ins(lake: &Lake) -> Option<Arc<SignIns>> { lake.state::<SignIns>().ok() }
 
-async fn keys(lake: &Lake) -> Result<Keys> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn keys<'a>(lake: &'a Lake) -> futures::future::BoxFuture<'a, Result<Keys>> {
+    Box::pin(keys_body(lake))
+}
+
+/// `keys`'s body, as its box polls it.
+async fn keys_body(lake: &Lake) -> Result<Keys> {
     let signs = sign_ins(lake);
     if let Some(k) = signs.as_ref().and_then(|s| s.keys.lock().unwrap().clone()) {
         return Ok(k);

@@ -28,8 +28,17 @@ pub struct Statement {
     pub needs: &'static [Need],
     /// One line: what it does.
     pub about: &'static str,
+    /// A short script that shows the statement working, each element one statement, run by every door (the doors matrix,
+    /// `tools/harness.py` `doors`): `{n}` in it is a name part fresh for each run, so an object one door makes is never
+    /// another door's. Empty: none yet.
+    pub example: &'static [&'static str],
     /// The extension that adds it (`CORE` for the core's).
     pub extension: &'static str,
+}
+
+impl Statement {
+    /// The entry with `script` for its example (`entry(&["CREATE", "SEQUENCE"], …).example(&["CREATE SEQUENCE s_{n}"])`).
+    pub const fn example(self, script: &'static [&'static str]) -> Statement { Statement { example: script, ..self } }
 }
 
 /// An entry's reader: one per family of statements, so no family is read in two places (step 8's PR 8,
@@ -247,8 +256,9 @@ pub(crate) fn claims(sql: &str) -> bool {
 }
 
 /// `pondra.statements`' columns: a statement's words (`…` a name), the extension that adds it, what it does, the right
-/// it needs and what a form must offer to run it; or, for one refused by its words (`refusals.rs`), what it says, the
-/// statement that is said of when it reads what follows the words (`example`), and its SQLSTATE.
+/// it needs and what a form must offer to run it, and its example (its script, statements joined by `;` and a newline:
+/// null when it has none); or, for one refused by its words (`refusals.rs`), what it says, the statement that is said of
+/// when it reads what follows the words (`example`), and its SQLSTATE.
 pub(crate) const COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::Text;
     &[("statement", Text), ("extension", Text), ("about", Text), ("right", Text), ("needs", Text), ("refused", Text), ("example", Text), ("code", Text)]
@@ -264,7 +274,8 @@ pub(crate) fn rows(r: &Registry) -> Vec<Value> {
     };
     let taken = r.find::<Statements>().into_iter().flat_map(|s| s.all.iter()).map(|s| {
         let needs: Vec<&str> = s.needs.iter().map(|n| n.word()).collect();
-        serde_json::json!({"statement": words(s.words), "extension": s.extension, "about": s.about, "right": right(&s.right), "needs": needs, "refused": null, "example": null, "code": null})
+        let example = (!s.example.is_empty()).then(|| s.example.join(";\n"));
+        serde_json::json!({"statement": words(s.words), "extension": s.extension, "about": s.about, "right": right(&s.right), "needs": needs, "refused": null, "example": example, "code": null})
     });
     let taken_words = |w: &[&str]| r.find::<Statements>().is_some_and(|s| s.all.iter().any(|t| t.words == w)); // (taken: the refusal is gone)
     let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.all()).filter(|e| !taken_words(e.words)).map(|e| {
@@ -427,11 +438,11 @@ mod tests {
     fn made<'a>(_: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move { Ok(json!({"made": tree["name"], "big": tree["big"]})) })
     }
-    static THING: Statement = Statement { words: &["MAKE", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a thing", extension: "things" };
-    static BIG: Statement = Statement { words: &["MAKE", "BIG", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a big thing", extension: "things" };
-    static COPIED: Statement = Statement { words: &["MAKE", "*", "COPY"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "copies a thing", extension: "things" };
-    static MOVED: Statement = Statement { words: &["MAKE", "*", "INTO", "*", "NOW"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "moves a thing", extension: "things" };
-    static SERVED: Statement = Statement { words: &["SERVE", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[Need::Listening], about: "serves a thing", extension: "things" };
+    static THING: Statement = Statement { words: &["MAKE", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a thing", example: &[], extension: "things" };
+    static BIG: Statement = Statement { words: &["MAKE", "BIG", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a big thing", example: &[], extension: "things" };
+    static COPIED: Statement = Statement { words: &["MAKE", "*", "COPY"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "copies a thing", example: &[], extension: "things" };
+    static MOVED: Statement = Statement { words: &["MAKE", "*", "INTO", "*", "NOW"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "moves a thing", example: &[], extension: "things" };
+    static SERVED: Statement = Statement { words: &["SERVE", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[Need::Listening], about: "serves a thing", example: &[], extension: "things" };
     static THINGS: BuiltIn = BuiltIn {
         name: "things",
         requires: &[],
@@ -520,6 +531,8 @@ mod tests {
         assert!(pipelines["example"].is_null(), "{pipelines}");
         assert_eq!(row("PRAGMA")["refused"], "PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders");
         assert_eq!(row("PRAGMA")["example"], "PRAGMA table_info('orders')");
+        assert_eq!(row("CREATE SEQUENCE")["example"], "CREATE SEQUENCE s_{n} START 5 INCREMENT 2;\nCREATE TABLE t_{n} (v BIGINT);\nINSERT INTO t_{n} SELECT nextval('s_{n}');\nINSERT INTO t_{n} SELECT nextval('s_{n}');\nSELECT max(v) AS v FROM t_{n}", "a taken entry's script, its statements joined");
+        assert!(row("CREATE TABLE … CLONE")["example"].as_str().is_some_and(|e| e.contains("CLONE src_{n}")), "{}", row("CREATE TABLE … CLONE"));
         assert!(row("PREPARE … FROM")["refused"].as_str().is_some_and(|w| w.starts_with("PREPARE … FROM is MySQL's")));
         let mut words: Vec<&str> = rows.iter().filter_map(|r| r["statement"].as_str()).collect();
         let all = words.len();
@@ -531,11 +544,11 @@ mod tests {
     /// an entry or elsewhere today, and a core entry may not begin as an extension's does.
     #[test]
     fn no_extension_takes_a_core_statement() {
-        static GRANTED: Statement = Statement { words: &["GRANT", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", extension: "things" };
-        static TABLED: Statement = Statement { words: &["CREATE", "OR", "REPLACE", "TEMP", "TABLE", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", extension: "things" };
-        static CLONE: Statement = Statement { words: &["CREATE", "THING", "*", "CLONE"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::FromStmt, needs: &[], about: "", extension: CORE };
-        static LONGER: Statement = Statement { words: &["CREATE", "THING", "*", "CLONE", "NOW"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", extension: "things" };
-        static NAMED: Statement = Statement { words: &["*", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", extension: "things" };
+        static GRANTED: Statement = Statement { words: &["GRANT", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
+        static TABLED: Statement = Statement { words: &["CREATE", "OR", "REPLACE", "TEMP", "TABLE", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
+        static CLONE: Statement = Statement { words: &["CREATE", "THING", "*", "CLONE"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::FromStmt, needs: &[], about: "", example: &[], extension: CORE };
+        static LONGER: Statement = Statement { words: &["CREATE", "THING", "*", "CLONE", "NOW"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
+        static NAMED: Statement = Statement { words: &["*", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
         let refused = |entries: &[&'static Statement]| {
             std::panic::catch_unwind(|| {
                 let mut s = Statements::default();
@@ -556,12 +569,12 @@ mod tests {
     /// extension's run takes says its right.
     #[test]
     fn an_entrys_reader_run_and_right_are_its_kinds() {
-        static CORE_TEXT: Statement = Statement { words: &["MAKE", "CORE"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::FromStmt, needs: &[], about: "", extension: CORE };
-        static CORE_LEADER: Statement = Statement { words: &["MAKE", "CORE"], read: Read::Core(core_thing), run: Run::Leader(made), right: Right::FromStmt, needs: &[], about: "", extension: CORE };
-        static EXT_CORE: Statement = Statement { words: &["MAKE", "OURS"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::Admin, needs: &[], about: "", extension: "things" };
-        static EXT_STAND_IN: Statement = Statement { words: &["MAKE", "OURS"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::FromStmt, needs: &[], about: "", extension: "things" };
-        static CORE_OK: Statement = Statement { words: &["KEEP", "CORE"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::FromStmt, needs: &[], about: "", extension: CORE };
-        static EXT_OK: Statement = Statement { words: &["MAKE", "OURS"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::FromStmt, needs: &[], about: "", extension: "things" };
+        static CORE_TEXT: Statement = Statement { words: &["MAKE", "CORE"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::FromStmt, needs: &[], about: "", example: &[], extension: CORE };
+        static CORE_LEADER: Statement = Statement { words: &["MAKE", "CORE"], read: Read::Core(core_thing), run: Run::Leader(made), right: Right::FromStmt, needs: &[], about: "", example: &[], extension: CORE };
+        static EXT_CORE: Statement = Statement { words: &["MAKE", "OURS"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
+        static EXT_STAND_IN: Statement = Statement { words: &["MAKE", "OURS"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::FromStmt, needs: &[], about: "", example: &[], extension: "things" };
+        static CORE_OK: Statement = Statement { words: &["KEEP", "CORE"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::FromStmt, needs: &[], about: "", example: &[], extension: CORE };
+        static EXT_OK: Statement = Statement { words: &["MAKE", "OURS"], read: Read::Core(core_thing), run: Run::Stmt, right: Right::FromStmt, needs: &[], about: "", example: &[], extension: "things" };
         for bad in [&CORE_TEXT, &CORE_LEADER, &EXT_CORE, &EXT_STAND_IN] {
             assert!(std::panic::catch_unwind(|| Statements::default().add(bad)).is_err(), "{}", bad.words.join(" "));
         }
@@ -579,13 +592,38 @@ mod tests {
     /// no reader could tell apart.
     #[test]
     fn an_entrys_names_are_two_at_most() {
-        static FIRST: Statement = Statement { words: &["*", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", extension: "things" };
-        static SIDE: Statement = Statement { words: &["MAKE", "*", "*", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", extension: "things" };
-        static THREE: Statement = Statement { words: &["MAKE", "*", "A", "*", "B", "*"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", extension: "things" };
+        static FIRST: Statement = Statement { words: &["*", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
+        static SIDE: Statement = Statement { words: &["MAKE", "*", "*", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
+        static THREE: Statement = Statement { words: &["MAKE", "*", "A", "*", "B", "*"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "", example: &[], extension: "things" };
         for bad in [&FIRST, &SIDE, &THREE] {
             assert!(std::panic::catch_unwind(|| Statements::default().add(bad)).is_err(), "{}", bad.words.join(" "));
         }
         Statements::default().add(&MOVED);
+    }
+
+    /// Each taken entry the core or a built-in extension has, with an example or without: a new statement without one is
+    /// no test every door runs (`doors_generated` runs each example). The count is exact: an example added without
+    /// lowering WITHOUT_EXAMPLE fails here, so a later entry without one cannot hide in the room it left.
+    #[test]
+    fn entries_without_an_example_are_these() {
+        const WITHOUT_EXAMPLE: usize = 22;
+        let without: Vec<String> = crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()).filter(|s| s.example.is_empty()).map(|s| s.words.join(" ")).collect();
+        assert_eq!(without.len(), WITHOUT_EXAMPLE, "a new statement needs an example (`.example(&[…])`), and a piece that adds examples lowers WITHOUT_EXAMPLE: {} taken entries have none, {}", without.len(), without.join(", "));
+    }
+
+    /// An example's objects are named with `{n}`: every statement of its script that begins CREATE has `{n}` in it, so a
+    /// door's run makes objects of its own name part (`doors_generated`). A statement holds no `;`: the examples are
+    /// joined with `;` and split back at a door's batch, so a `$$` body with one would split wrong.
+    #[test]
+    fn an_example_names_what_it_makes_with_n() {
+        for s in crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()) {
+            for st in s.example.iter() {
+                assert!(!st.contains(';'), "{}: an example statement holds `;`, which a batch splits on: {st}", s.words.join(" "));
+            }
+            for create in s.example.iter().filter(|st| st.to_ascii_uppercase().starts_with("CREATE")) {
+                assert!(create.contains("{n}"), "{}: its example makes an object without {{n}} in its name: {create}", s.words.join(" "));
+            }
+        }
     }
 
     #[test]

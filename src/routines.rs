@@ -959,7 +959,13 @@ fn found(e: &Expr) -> ControlFlow<()> {
 pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { Ok(expand_front(lake, sql, scope).await?.text) }
 
 /// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
-pub(crate) async fn expand_front(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn expand_front<'a>(lake: &'a Lake, input: &'a str, scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<crate::front::Expanded>> {
+    Box::pin(expand_front_body(lake, input, scope))
+}
+
+/// `expand_front`'s body, as its box polls it.
+async fn expand_front_body(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
     let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new()).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
     let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)

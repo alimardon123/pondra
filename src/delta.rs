@@ -14,12 +14,11 @@
 //! versions of a key between compactions, so they are published whenever a single file holds
 //! exactly one row per key: after each compaction (at most 8 tiering rounds apart).
 use crate::store::*;
-use crate::outside::{publishable, Parts};
-use crate::write_outside::stat_json;
+use crate::outside::{columns, decimal, file_ranges, publishable, Column, Parts};
+use crate::write_delta::stat_json;
 use anyhow::Result;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
 use datafusion::arrow::json as arrow_json;
-use datafusion::common::ScalarValue;
 use object_store::{path::Path, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,12 +99,6 @@ fn forget(lake: &Lake, folder: &str) {
 /// Delta's logs: open-format files Pondra writes but never reads (`store::Published`).
 pub fn delta_log(path: &str) -> bool { path.contains("/_delta_log/") }
 
-/// A Decimal128(p, s) column's precision and scale.
-pub fn decimal(t: &str) -> Option<(u8, i8)> {
-    let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;
-    Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
-}
-
 /// Delta's log as an outside format (`outside::View`).
 pub static VIEW: crate::outside::View = crate::outside::View {
     name: "delta",
@@ -116,6 +109,7 @@ pub static VIEW: crate::outside::View = crate::outside::View {
     publish: publish_view,
     in_use: crate::outside::none_in_use,
     forget,
+    reset: None,
 };
 
 fn publish_view<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMeta, _: Option<&'a crate::outside::Named<'a>>, at: u64) -> futures::future::BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
@@ -466,43 +460,6 @@ fn stats(f: &DataFile, cols: &[Column], tight: bool) -> Value {
     };
     let no_nulls: serde_json::Map<String, Value> = ranges.iter().filter(|r| r.no_nulls).map(|r| (r.name.clone(), json!(0))).collect();
     json!({"numRecords": f.rows, "minValues": bound(false), "maxValues": bound(true), "nullCount": no_nulls, "tightBounds": tight})
-}
-
-/// A table column as the open formats publish it: its place among the stored columns (Iceberg's
-/// field id is that place + 1), its stored name (the key of Delta's statistics) and its type.
-pub(crate) struct Column {
-    pub i: usize,
-    pub name: String,
-    pub t: DataType,
-}
-
-/// A file's range in one column: its min and max (None when the text doesn't parse as the column's
-/// type, so that bound is left out), and whether the file holds no NULL in the column.
-pub(crate) struct Range {
-    pub i: usize,
-    pub name: String,
-    pub lo: Option<ScalarValue>,
-    pub hi: Option<ScalarValue>,
-    pub no_nulls: bool,
-}
-
-/// The table's columns the formats publish, worked out once per publish. Each keeps its place
-/// among ALL the stored columns, counted before the dropped and marker columns are skipped: after a
-/// DROP COLUMN, a later column's Iceberg field id must not land on another column's.
-/// A column whose type doesn't parse is left out: its files then publish no ranges for it, and the table is still published.
-pub(crate) fn columns(meta: &TableMeta) -> Vec<Column> {
-    let list = meta.column_list();
-    let published = list.stored_order().filter(|c| !meta.marker(&c.stored));
-    published.filter_map(|c| Some(Column { i: c.id as usize - 1, name: c.stored.clone(), t: crate::answer::dtype(&c.dtype).ok()? })).collect()
-}
-
-/// A file's ranges, for the columns `cols` has a range for in the file's statistics. Both open
-/// formats publish these, so a file's bounds are the same in each.
-pub(crate) fn file_ranges(cols: &[Column], f: &DataFile) -> Vec<Range> {
-    cols.iter().filter_map(|c| {
-        let (lo, hi) = crate::bounds::Ranged::range(f, &c.name, &c.t)?;
-        Some(Range { i: c.i, name: c.name.clone(), lo: Some(lo), hi: Some(hi), no_nulls: f.nulls.as_ref().is_some_and(|n| !n.contains(&c.name)) })
-    }).collect()
 }
 
 fn remove(path: &str, at: u64, dv: Option<&Value>, change: bool) -> Value {

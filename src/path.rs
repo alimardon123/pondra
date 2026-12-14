@@ -637,7 +637,13 @@ fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement]
 
 /// What exists of `wanted`, in each place the path has it. A name in one place is looked up only
 /// when there is more than one (a table is that place whether it exists or not).
-async fn world(lake: &Lake, path: &Path, wanted: &[(Fam, String)]) -> Result<World> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, String)]) -> futures::future::BoxFuture<'a, Result<World>> {
+    Box::pin(world_body(lake, path, wanted))
+}
+
+/// `world`'s body, as its box polls it.
+async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, String)]) -> Result<World> {
     let mut w = World::default();
     if path.database() != path.here {
         match ddl::database(lake, path.database()).await? {

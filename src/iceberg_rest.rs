@@ -42,13 +42,14 @@ fn rest(_: &crate::statement::App) -> axum::Router<crate::statement::App> {
     let endpoints = ["GET /v1/{prefix}/namespaces", "POST /v1/{prefix}/namespaces", "GET /v1/{prefix}/namespaces/{namespace}", "HEAD /v1/{prefix}/namespaces/{namespace}", "DELETE /v1/{prefix}/namespaces/{namespace}", "POST /v1/{prefix}/namespaces/{namespace}/properties",
         "GET /v1/{prefix}/namespaces/{namespace}/tables", "POST /v1/{prefix}/namespaces/{namespace}/tables", "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
         "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks"];
+        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}", "POST /v1/{prefix}/tables/rename", "POST /v1/{prefix}/transactions/commit", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan", "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/tasks", "POST /v1/{prefix}/namespaces/{namespace}/register"];
     axum::Router::new()
         .route("/v1/config", get(move || async move { axum::Json(json!({"defaults": {"scan-planning-mode": "server"}, "overrides": {}, "endpoints": endpoints})) }))
         .route("/v1/namespaces", get(namespaces).post(create_namespace))
         .route("/v1/namespaces/{ns}", get(namespace).head(namespace).delete(drop_namespace))
         .route("/v1/namespaces/{ns}/properties", post(namespace_properties))
         .route("/v1/namespaces/{ns}/tables", get(tables).post(create))
+        .route("/v1/namespaces/{ns}/register", post(register))
         .route("/v1/namespaces/{ns}/tables/{table}", get(load).head(exists).post(update).delete(drop_table))
         .route("/v1/namespaces/{ns}/tables/{table}/plan", post(plan))
         .route("/v1/namespaces/{ns}/tables/{table}/tasks", post(tasks))
@@ -349,6 +350,26 @@ async fn create(axum::extract::State(app): axum::extract::State<crate::statement
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     Err(refused(500, "ServiceUnavailableException", format!("{name} was made, and isn't published yet: load it again")))
+}
+
+/// `POST /v1/namespaces/{ns}/register`: a table another engine wrote in the lake made Pondra's own, on its metadata file
+/// (`metadata-location`, C2), as `CREATE TABLE t USING iceberg FROM '…'` makes it, run as the caller (one function:
+/// `TableFormat::registered`): its columns that file's, every snapshot checked. The answer is its load. A name that is there is
+/// AlreadyExists; `overwrite` (a table there registered anew) is refused by name, and a file outside the lake names ATTACH.
+async fn register(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path(ns): axum::extract::Path<String>, body: bytes::Bytes) -> Reply {
+    let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
+    let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the table: {e}")))?;
+    let table = asked["name"].as_str().filter(|n| !n.is_empty()).ok_or_else(|| bad("a table without its name".into()))?;
+    let at = asked["metadata-location"].as_str().filter(|m| !m.is_empty()).ok_or_else(|| bad(format!("{table}: register names its metadata-location")))?;
+    if asked["overwrite"].as_bool().unwrap_or(false) {
+        return Err(bad(format!("{table}: register with overwrite isn't taken: DROP TABLE it first, then register it")));
+    }
+    let name = crate::text::join(&schema, table);
+    let sql = format!("CREATE TABLE {} USING iceberg FROM '{}'", sql_name(&app, &parts, &lake, &schema, table), at.replace('\'', "''"));
+    as_caller(&app, &who, &sql, Doing::Other).await?;
+    let mut v = loaded(&lake, &name).await.map_err(|e| refused(500, "ServiceUnavailableException", format!("{name} was registered, and isn't loaded: load it again ({})", crate::codes::said(&e))))?;
+    signing(&mut v, &lake, &ns, table);
+    Ok(axum::Json(v))
 }
 
 /// A staged create's table as the catalog answers it before it is made (`create`): the request's schema with the field ids
@@ -985,26 +1006,27 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
 async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
-    let (mut ready, mut kinds, mut done, mut adds) = (vec![], std::collections::BTreeSet::new(), 0, false);
+    let (mut ready, mut done, mut adds) = (vec![], 0, false);
+    // (each table's kind decided once, its entry kept from here on: one dropped and made again `USING iceberg` between two
+    // looks would slip a mixed transaction through as two commits, L1 N6)
+    let mut tables = vec![];
     for change in asked["table-changes"].as_array().into_iter().flatten() {
         let ns: Vec<&str> = change["identifier"]["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
         let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
-        kinds.insert(crate::iceberg_own::own(&lake, &crate::text::join(&schema, change["identifier"]["name"].as_str().unwrap_or_default())).await.is_some());
+        let table = change["identifier"]["name"].as_str().unwrap_or_default();
+        let name = crate::text::join(&schema, table);
+        let own = crate::iceberg_own::own(&lake, &name).await;
+        tables.push((change, ns, lake, table, name, own));
     }
-    if kinds.len() > 1 {
+    if tables.iter().any(|t| t.5.is_some()) && tables.iter().any(|t| t.5.is_none()) {
         return Err(bad("a transaction over tables this lake keeps in Iceberg and Pondra's own: commit each kind alone, in 1.0".into()));
     }
-    for change in asked["table-changes"].as_array().into_iter().flatten() {
-        let id = &change["identifier"];
-        let ns: Vec<&str> = id["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
-        let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
+    for (change, ns, lake, table, name, own) in tables {
         if at.as_ref().is_some_and(|l| !std::sync::Arc::ptr_eq(l, &lake)) {
             return Err(bad("a transaction over tables of two databases: each database commits its own".into()));
         }
-        let table = id["name"].as_str().unwrap_or_default();
-        let name = crate::text::join(&schema, table);
         crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
-        if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
+        if let Some(meta) = own {
             match crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
                 crate::iceberg_own::Prepared::Ready(r) => {
                     adds |= change["updates"].as_array().is_some_and(|us| us.iter().any(|u| u["action"] == "add-snapshot"));

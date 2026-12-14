@@ -48,7 +48,8 @@ impl Host for Asking {
     // (A free function, not the method's body: its awaits reach the front again through queries, and
     // a method's future is checked against the trait's `+ Send` while its own type is still being made,
     // which the compiler reports as a cycle (E0391). `own` below is the same pass.)
-    fn own(&self, sql: &str) -> impl Future<Output = Result<Own>> + Send { own(&self.lake, sql, &self.scope) }
+    // (`own` is boxed where it is made; this block only awaits the box, so the lifetimes of `self` and `sql` stay apart)
+    fn own(&self, sql: &str) -> impl Future<Output = Result<Own>> + Send { async move { own(&self.lake, sql, &self.scope).await } }
 
     async fn routines(&self) -> Result<crate::front::Routines> {
         let lake = crate::routines::listed(&self.lake).await?;
@@ -154,7 +155,13 @@ impl TableCalls {
 
 /// The node's own statements, asked before anything else (`Host::own`): the six passes of the
 /// front, in their order.
-async fn own(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn own<'a>(lake: &'a Lake, sql: &'a str, scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<Own>> {
+    Box::pin(own_body(lake, sql, scope))
+}
+
+/// `own`'s body, as its box polls it.
+async fn own_body(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     let sql = &crate::find::functions_in(lake, sql, scope).await?; // (`pondra.find('revenue')`: the catalog searched, as rows)
     let sql = &crate::describe::functions_in(lake, sql, scope).await?; // (`pondra.describe('sales.revenue')`: all that is known of it, as rows)
     // (an extension's own table functions, as rows: `pondra.parameters('etl/orders.sql')`, a file's parameters; `pondra.git_status('sales')`, a Git folder's local changes)
@@ -194,7 +201,13 @@ impl crate::lake_state::LakeState for MeasureViews {
 
 /// The views with measures a lake holds, by local name (`sales`, or `crm.sales`). Read again only after a commit, as
 /// `routines::listed` is: every query asks.
-pub(crate) async fn own_measure_views(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub(crate) fn own_measure_views<'a>(lake: &'a Lake) -> futures::future::BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>> {
+    Box::pin(own_measure_views_body(lake))
+}
+
+/// `own_measure_views`'s body, as its box polls it.
+async fn own_measure_views_body(lake: &Lake) -> Result<Arc<HashMap<String, Arc<Definition>>>> {
     let seen = lake.state::<MeasureViews>()?;
     let version = lake.cat.version();
     if let (Some(v), Some((at, all))) = (version, seen.0.lock().unwrap().as_ref()) {

@@ -101,7 +101,13 @@ pub async fn with_deletes(lake: &crate::store::Lake, ctx: &datafusion::prelude::
 }
 
 /// A lake's files' deleted rows (positions), from their deletes (whose paths are in the lake).
-async fn lake_gone(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile]) -> Result<Vec<Option<Arc<Vec<u64>>>>> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+fn lake_gone<'a>(lake: &'a crate::store::Lake, ctx: &'a datafusion::prelude::SessionContext, files: &'a [&'a crate::store::DataFile]) -> futures::future::BoxFuture<'a, Result<Vec<Option<Arc<Vec<u64>>>>>> {
+    Box::pin(lake_gone_body(lake, ctx, files))
+}
+
+/// `lake_gone`'s body, as its box polls it.
+async fn lake_gone_body(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile]) -> Result<Vec<Option<Arc<Vec<u64>>>>> {
     let full = |d: &Delete| match d {
         Delete::Positions { path, file, rows, bytes } => Delete::Positions { path: lake.full(path), file: file.clone(), rows: *rows, bytes: *bytes },
         Delete::Blob { path, offset, size } => Delete::Blob { path: lake.full(path), offset: *offset, size: *size },
@@ -114,7 +120,13 @@ async fn lake_gone(lake: &crate::store::Lake, ctx: &datafusion::prelude::Session
 /// Rows `from..to` (by their place) of one of a lake's own files, as `schema` (stored names, the
 /// system columns too): from its lineage (`adopted`), or from the file itself. What the log's
 /// readers read of a file commit, a piece at a time (a Kafka fetch of a big one).
-pub async fn file_rows(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, f: &crate::store::DataFile, meta: &crate::store::TableMeta, schema: &SchemaRef, pick: Pick) -> Result<datafusion::prelude::DataFrame> {
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn file_rows<'a>(lake: &'a crate::store::Lake, ctx: &'a datafusion::prelude::SessionContext, f: &'a crate::store::DataFile, meta: &'a crate::store::TableMeta, schema: &'a SchemaRef, pick: Pick) -> futures::future::BoxFuture<'a, Result<datafusion::prelude::DataFrame>> {
+    Box::pin(file_rows_body(lake, ctx, f, meta, schema, pick))
+}
+
+/// `file_rows`'s body, as its box polls it.
+async fn file_rows_body(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, f: &crate::store::DataFile, meta: &crate::store::TableMeta, schema: &SchemaRef, pick: Pick) -> Result<datafusion::prelude::DataFrame> {
     let f = &crate::store::DataFile { deletes: vec![], ..f.clone() }; // (rows by their place: deleted since or not)
     if f.lineage.is_some() {
         return adopted_in(lake, ctx, &[f], meta, schema, pick).await;

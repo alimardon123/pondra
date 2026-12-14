@@ -145,7 +145,8 @@ impl Logs {
 /// replayed (`Logs`) until the record changes, and a file's deletion vector is made again only once more of its rows
 /// are deleted. None: a table Delta can't carry (a keyed table's files before they are merged, a type Delta has none of).
 pub async fn served(lake: &crate::store::Lake, table: &str, meta: &crate::store::TableMeta, at: Option<u64>) -> anyhow::Result<Option<Arc<Log>>> {
-    use crate::delta::{add, columns, load, metadata, name, protocol, table_schema, vector};
+    use crate::delta::{add, load, metadata, name, protocol, table_schema, vector};
+    use crate::outside::columns;
     use crate::outside::publishable;
     use crate::stamps::{files_at, held_at, newest, rewound};
     let Some(parts) = publishable(lake, meta).await? else { return Ok(None) };
@@ -229,6 +230,8 @@ pub const FORMAT: crate::table_formats::TableFormat = crate::table_formats::Tabl
     given: None,
     upkeep: None,
     hint: None,
+    registered: None,
+    write: Some(&crate::write_delta::WRITE),
 };
 
 pub async fn resolve(reach: &impl Reach, root: &str, version: Option<i64>) -> Result<Found> {

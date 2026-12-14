@@ -91,6 +91,13 @@ pub struct TableFormat {
     /// The version hint of a table it keeps (`hint_own`): the file in its folder that names its current metadata, and the name it
     /// says (`hint_of`). None: it keeps none (Delta's come in 1.1).
     pub hint: Option<fn(&TableMeta, &str) -> Option<(String, String)>>,
+    /// A table it keeps made on a metadata file another engine wrote in the lake (C2: `CREATE TABLE t USING x FROM '…'`, the REST
+    /// door's register), of the table's name and the file as given (a URL, or lake-relative): the file checked, and what the entry
+    /// takes of it (`Registered`). None: this build registers none (Delta's come in 1.1).
+    pub registered: Option<for<'a> fn(&'a Lake, &'a str, &'a str) -> BoxFuture<'a, Result<Registered>>>,
+    /// Its tables' writer (`write_outside`: INSERT, a guest INSERT's columns, COPY … TO, an own table's write), its part's. None: this
+    /// build reads its tables and writes none.
+    pub write: Option<&'static Write>,
 }
 
 /// The version hint of own table `table` as its entry names its metadata now (`TableFormat::hint`), None when the format keeps none
@@ -144,6 +151,34 @@ async fn put_hint(lake: &Lake, table: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What an own table registered on another engine's metadata file takes of it (C2, `TableFormat::registered`): checked where the
+/// statement is planned, outside the lake's lock, and carried in its definition (`write::TableSpec`), whose leader reads the file once
+/// more to find it the same (`hash`) before it writes anything (`write::kept_registered`).
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Registered {
+    /// The metadata file given, lake-relative.
+    pub file: String,
+    /// Its bytes' SHA-256, in hex.
+    pub hash: String,
+    /// The metadata file its entry points at, lake-relative, in its folder's `metadata/`: `file`, or the path of a copy of it named as
+    /// Pondra's writers name theirs, which the leader writes once nothing refused it.
+    pub pointer: String,
+    /// Its folder under `data/` (one part, as every table's), which no other table may have.
+    pub folder: String,
+    /// Its columns, as its record keeps them (a name and the type a read of the metadata gives it).
+    pub columns: Vec<(String, String)>,
+}
+
+impl Registered {
+    /// Its `file` and `pointer` are metadata files of its folder (`folder` one part under `data/`), as the check made them: so a
+    /// definition naming others is refused by the leader too, whoever sent it.
+    pub fn in_its_folder(&self) -> bool {
+        let at = format!("data/{}/metadata/", self.folder);
+        let shaped = |p: &str| p.strip_prefix(&at).is_some_and(|f| !f.contains('/') && f.ends_with(".metadata.json")) && !crate::lake_files::leaves(p);
+        !self.folder.is_empty() && !self.folder.contains('/') && shaped(&self.file) && shaped(&self.pointer)
+    }
+}
+
 /// What an own table's upkeep keeps (I9g, `TableFormat::upkeep`), in ms: its snapshots current at or after `snapshots_from`, and its
 /// past metadata files current at or after `metadata_from`. `named`: it says every object its kept chain names too (the orphan pass's,
 /// `tier::own_upkeep`).
@@ -159,7 +194,7 @@ pub struct Keep {
 /// one before it went (its past is whole from then: the entry's `past_from`). `gone`: what only what it let go named (lake-relative,
 /// in its folder), the entry's garbage once it points at `to` (deleted past the lake's grace, `tier::own_point`). `named`: when asked (`Keep::named`) or when it wrote, every object its kept
 /// chain names (lake-relative, in its folder): `to` or its current metadata, the past metadata its log keeps, its kept snapshots'
-/// lists, their manifests and the files those name.
+/// lists, their manifests and the files those name, and their statistics files.
 #[derive(Debug, Default)]
 pub struct Upkept {
     pub to: Option<String>,
@@ -278,36 +313,28 @@ impl TableFormats {
     pub fn add(&mut self, f: &'static TableFormat) { self.0.push(f) }
 }
 
-/// The writer of other engines' tables (`write_outside`: Delta's and Iceberg's): an INSERT's rows, the columns a guest's
-/// INSERT fills, and COPY … TO's table. Its extension adds it (`Writers`); a build without it refuses those by name.
-pub struct Writer {
-    pub insert: for<'a> fn(&'a Lake, &'a str, &'a str, Option<Vec<String>>, &'a str, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
-    pub columns: for<'a> fn(&'a Lake, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<Vec<String>>>,
+/// A format's writer of its tables, which its part fills (`TableFormat::write`: `write_delta::WRITE`, `write_iceberg::WRITE`), on the
+/// engine's rows and files (`write_outside`): the engine's INSERT and COPY … TO name no format's module, so a build may leave one out.
+pub struct Write {
+    /// Rows into the table `spec` names (`write_outside::Rows`): added, or (`replace`) instead of its rows. The answer: its rows,
+    /// its version, or a duplicate's.
     #[allow(clippy::type_complexity)]
-    pub copy_table: for<'a> fn(&'a Lake, &'a datafusion::prelude::SessionContext, datafusion::prelude::DataFrame, &'a str, &'a str, bool, bool, &'a str, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
-    /// An own table's write (I9d, `write_outside::own`): an INSERT's rows (`query`, into the columns the list names), or none in
-    /// place of its rows (`query` None: TRUNCATE), as its next snapshot, whose metadata the leader then points its entry at. With a
-    /// base (I9t: in a transaction, the metadata its last INSERT wrote, else its entry's), on top of that one, the pointer left where
-    /// it is: the answer names the file it put (`staged`), which the transaction's COMMIT moves the pointer to.
+    pub rows: for<'a> fn(&'a Lake, &'a Spec, crate::write_outside::Rows, &'a str, bool, &'a crate::rights::Scope) -> BoxFuture<'a, Result<serde_json::Value>>,
+    /// The table's columns as SQL names them, in its order: what a guest's INSERT that names some of them fills the rest of with NULL.
+    pub columns: for<'a> fn(&'a Lake, &'a Spec, &'a crate::rights::Scope) -> BoxFuture<'a, Result<Vec<String>>>,
+    /// What a folder holding a table of it holds (`/_delta_log/`), as COPY … TO finds one there.
+    pub marker: &'static str,
+    /// COPY … TO's new table at a folder that holds none (its URL, its name, its columns and their types): its first files. False:
+    /// another writer made one there first.
     #[allow(clippy::type_complexity)]
-    pub own: for<'a> fn(&'a crate::app::App, &'a str, Option<Vec<String>>, Option<&'a str>, &'a str, &'a crate::rights::Scope, Option<&'a str>) -> BoxFuture<'a, Result<serde_json::Value>>,
-}
-
-/// The registry's writer of other engines' tables: one, or none.
-#[derive(Default)]
-pub struct Writers(Option<&'static Writer>);
-
-impl crate::registry::Section for Writers {
-    const NAME: &'static str = "other engines' table writer";
-}
-
-impl Writers {
-    pub fn set(&mut self, w: &'static Writer) { self.0 = Some(w) }
-}
-
-/// The writer of other engines' tables, or why there is none.
-pub fn writer() -> Result<&'static Writer> {
-    crate::registry::get().find::<Writers>().and_then(|w| w.0).ok_or_else(|| anyhow::anyhow!("this build writes no other engine's table"))
+    pub make: for<'a> fn(&'a Lake, &'a str, &'a str, &'a [(String, String)], &'a crate::rights::Scope) -> BoxFuture<'a, Result<bool>>,
+    /// An own table's write (I9d, `write_outside::own`, its entry given): an INSERT's rows (`query`, into the columns the list names), or
+    /// none in place of its rows (`query` None: TRUNCATE), as its next snapshot, whose metadata the leader then points its entry at.
+    /// With a base (I9t: in a transaction, the metadata its last INSERT wrote, else its entry's), on top of that one, the pointer left
+    /// where it is: the answer names the file it put (`staged`), which the transaction's COMMIT moves the pointer to. None: it keeps
+    /// none of the lake's tables.
+    #[allow(clippy::type_complexity)]
+    pub own: Option<for<'a> fn(&'a crate::app::App, &'a str, &'a TableMeta, Option<Vec<String>>, Option<&'a str>, &'a str, &'a crate::rights::Scope, Option<&'a str>) -> BoxFuture<'a, Result<serde_json::Value>>>,
 }
 
 /// The table format a spec's `format` names, if one does.
@@ -548,9 +575,9 @@ mod tests {
 
     #[test]
     fn a_format_is_named_once_and_reads() {
-        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None };
-        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None };
-        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None };
+        static A: TableFormat = TableFormat { name: "a", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None, write: None };
+        static UPPER: TableFormat = TableFormat { name: "B", abilities: &[Ability::Read], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None, write: None };
+        static BLIND: TableFormat = TableFormat { name: "c", abilities: &[Ability::Insert], options: &[], past: &[], resolve: none, prime: None, splits: None, first: None, given: None, upkeep: None, hint: None, registered: None, write: None };
         for (two, said) in [([&A, &A], "a: a table format's name"), ([&A, &UPPER], "B: a table format's name"), ([&A, &BLIND], "c: a table format reads")] {
             let built = std::panic::catch_unwind(|| {
                 static TWO: std::sync::Mutex<Vec<&'static TableFormat>> = std::sync::Mutex::new(vec![]);
