@@ -4,8 +4,10 @@
 Six shapes (agg, seg, bykey, lj, top, win) are each made as a view and beside a twin that always runs whole
 (`{name}_w`: its query wrapped as SELECT * FROM (...) AS w LIMIT 1000000000). Both are SCHEDULE '1 day', so only
 REFRESH moves them. Five changes (ticks) go to the lake, and after each one every shape is refreshed, view first and
-then its twin. Per refresh: the bytes and GETs the node read from the bucket (a local sim's counters, exact) and the
-run's time (pondra.runs' started..ended on the node's clock).
+then its twin. Per refresh: the bytes and GETs the node read of the tables' files (`data/`, a local sim's counters, exact),
+and apart from them the catalog's own reads (its kv store reads a new manifest on its own time, whichever refresh that lands
+in) and the files' footers (a node reads a new file's footer once and keeps it: the first refresh to read the file after a
+tick pays it, and the view goes first), and the run's time (pondra.runs' started..ended on the node's clock).
 
   PONDRA_BIN=/path/to/pondra python3 tools/bench/never_slower.py [--orders 200000] [--customers 20000]
                                                                 [--port 7700] [--out ns.json] [--clustered] [--settle]
@@ -15,7 +17,7 @@ ranges don't meet and a run from the change can skip the files of keys it doesn'
 refreshes, a CHECKPOINT (a tier round over every table, the views' own too) and a quiet bucket, so each view's table is
 merged as a node's rounds would keep it before the next tick is measured.
 
-Verdict per (tick, shape): `ok` when view bytes <= twin bytes × 1.1 + 64 KiB and view ms <= twin ms × 1.2 + 50, else
+Verdict per (tick, shape): `ok` when view bytes (footers apart, both shown) <= twin bytes × 1.1 + 64 KiB and view ms <= twin ms × 1.2 + 50, else
 `SLOWER`. A run with no row is `NO ROW`. A count (or, for top, row) mismatch against the twin is a `FAIL` line.
 Times on a shared container are indicative; bytes and GETs are exact. The thresholds are not to be tuned to a result.
 The node runs no tier rounds of its own (`--tier-secs=0`: CHECKPOINT files the rows), and each REFRESH waits for a quiet bucket
@@ -87,8 +89,13 @@ def refresh(port, sim_port, name):
 
     harness.until(fresh, True, 10)  # (rows are written in batches: wait for this run's row)
     r = box.get("r")
+    # (the tables' files it read, `data/`, but their footers: the catalog's own objects, which its kv store reads on its own
+    # time (a new manifest after a write, 0.5 MB here, landed in whichever refresh came first after a tick), and a new file's
+    # footer (a 512 KiB read to its end, once, then kept: the first refresh after a tick, a view's, paid it), are apart, 12-14)
+    d = lambda k: s1.get(k, 0) - s0.get(k, 0)
     return {"ms": r["e"] - r["s"] if r else None, "why": r["why"] if r else None,
-            "bytes": s1.get("bytes", 0) - s0.get("bytes", 0), "gets": s1.get("GET", 0) - s0.get("GET", 0)}
+            "bytes": d("bytes_data") - d("bytes_data_tail"), "gets": d("GET_data"), "footer_bytes": d("bytes_data_tail"),
+            "catalog_bytes": d("bytes_catalog"), "all_bytes": d("bytes")}
 
 
 def check(port, name):
@@ -217,6 +224,8 @@ def main():
                 why = v["why"] or flow_of.get(name, {}).get("reason") or ""
                 out_rows.append({"tick": label, "shape": name, "why": why, "view_ms": v["ms"], "twin_ms": t["ms"],
                                  "view_bytes": v["bytes"], "twin_bytes": t["bytes"], "view_gets": v["gets"], "twin_gets": t["gets"],
+                                 "view_footer_bytes": v["footer_bytes"], "twin_footer_bytes": t["footer_bytes"],
+                                 "view_catalog_bytes": v["catalog_bytes"], "twin_catalog_bytes": t["catalog_bytes"],
                                  "verdict": verdict(v, t), "count_check": "FAIL" if bad else "ok"})
             if A.settle:  # (the views' own tables merged as a node's rounds would, before the next tick)
                 harness.sql(port, "CHECKPOINT")
@@ -225,11 +234,13 @@ def main():
         def ms(x):
             return "-" if x is None else str(x)
 
-        lines = ["| tick | shape | why | view ms | twin ms | view MB | twin MB | view GETs | twin GETs | verdict |",
-                 "|---|---|---|---|---|---|---|---|---|---|"]
+        lines = ["| tick | shape | why | view ms | twin ms | view MB | twin MB | view GETs | twin GETs | footer MB (view, twin) | catalog MB (view, twin) | verdict |",
+                 "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in out_rows:
             lines.append(f"| {r['tick']} | {r['shape']} | {r['why'][:60].replace('|', '/')} | {ms(r['view_ms'])} | {ms(r['twin_ms'])} | "
-                         f"{r['view_bytes'] / 1e6:.3f} | {r['twin_bytes'] / 1e6:.3f} | {r['view_gets']} | {r['twin_gets']} | {r['verdict']} |")
+                         f"{r['view_bytes'] / 1e6:.3f} | {r['twin_bytes'] / 1e6:.3f} | {r['view_gets']} | {r['twin_gets']} | "
+                         f"{r['view_footer_bytes'] / 1e6:.3f}, {r['twin_footer_bytes'] / 1e6:.3f} | "
+                         f"{r['view_catalog_bytes'] / 1e6:.3f}, {r['twin_catalog_bytes'] / 1e6:.3f} | {r['verdict']} |")
         ok = sum(r["verdict"] == "ok" for r in out_rows)
         slower = sum(r["verdict"] == "SLOWER" for r in out_rows)
         norow = sum(r["verdict"] == "NO ROW" for r in out_rows)
