@@ -9721,6 +9721,58 @@ mod tests {
         .await
     }
 
+    /// A lone statement whose values no plan binds typed (an expression value, a placeholder in a select list, a write's
+    /// values) answers as the statement with them written in does, and a repeat is remembered.
+    #[tokio::test]
+    async fn a_statement_whose_values_bind_typed_in_no_plan_runs_with_them_written_in() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE d (day DATE, v BIGINT, note VARCHAR)", "INSERT INTO d VALUES (DATE '2026-01-01', 1, 'a'), (DATE '2026-02-01', 2, 'b')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (the answer in JSON, and whether a note says it was remembered: `chosen`'s)
+            let json = |sql: String, params: serde_json::Value| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+                    let req = crate::routines::Request { sql, params, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let answer = answer?.expect("an answer");
+                    let parts: Vec<bytes::Bytes> = answer.encoded().try_collect().await?;
+                    anyhow::Ok((serde_json::from_slice::<serde_json::Value>(&parts.concat())?, chosen.iter().any(|c| c.starts_with("remembered"))))
+                }
+            };
+            // (an expression value is never typed: bound into the text, not remembered at first, remembered once asked again)
+            const N: &str = "SELECT count(*) AS n FROM d WHERE day > $1";
+            let day = j!({"1": {"sql": "DATE '2026-01-15'"}});
+            let (want, _) = json("SELECT count(*) AS n FROM d WHERE day > DATE '2026-01-15'".into(), j!({})).await.unwrap();
+            let (got, kept) = json(N.into(), day.clone()).await.unwrap();
+            assert_eq!(got, want, "{N} with an expression value");
+            assert!(!kept, "{N}: the first run is not remembered");
+            let (again, kept) = json(N.into(), day).await.unwrap();
+            assert!(kept && again == want, "{N}: asked again, remembered");
+            // (a placeholder in a select list is bound too: the `$1` inside a string stays)
+            let (got, _) = json("SELECT '$1' AS a, $1 AS b".into(), j!({"1": "x"})).await.unwrap();
+            let (want, _) = json("SELECT '$1' AS a, 'x' AS b".into(), j!({})).await.unwrap();
+            assert_eq!(got, want, "a placeholder in the select list");
+            // (a write's values written in: the rows go in as the literal ones do)
+            json("INSERT INTO d VALUES ($1, $2, $3)".into(), j!({"1": {"sql": "DATE '2026-03-01'"}, "2": 3, "3": "c"})).await.unwrap_or_else(|e| panic!("INSERT with values: {e:#}"));
+            let (got, _) = json("SELECT count(*) AS n FROM d".into(), j!({})).await.unwrap();
+            let (want, _) = json("SELECT 3 AS n".into(), j!({})).await.unwrap();
+            assert_eq!(got, want, "the INSERT added its row");
+            // (a value missing is refused by name, as the script runner refuses it)
+            let e = json("SELECT v FROM d WHERE v = $2 OR note = $1".into(), j!({"1": "a"})).await.unwrap_err();
+            assert!(format!("{e:#}").contains("$2"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// 12-04 audit L4: an attached lake's view with measures is one its asker sees by grants naming it, as a read of it asks
     /// (`Scope::sees_named`): this lake's ON ALL TABLES shows none of it, even with the table under it granted by name.
     #[tokio::test]
