@@ -227,9 +227,8 @@ jobs:
           code=false; unit=false; harness=false; docs=false; site=false; deploy=false; full=false
           if has "$bin|$pkg|$self"; then code=true; fi
           if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|^tools/scans(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
-          # (whose: the root crate's, and a crate below it only when the change reaches it, tools/crates.py: a crate it
-          # changes, or one under that; every crate for the lock file, the root manifest or the workflow)
-          crates=$(if has "$self"; then echo ALL; else echo "$files"; fi | python3 tools/crates.py tests)
+          # (every crate's, whatever the change: tools/crates.py says why)
+          crates=$(python3 tools/crates.py tests)
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
           # (a check, or what one starts: tools/bench/, tools/cloud/, tools/soak.py and tools/train*.py are the benches', the
           # soak's and the merge train's own: train.yml tests the train's)
@@ -658,7 +657,7 @@ jobs:
           name: unit
       - run: cargo test --release --lib $CRATES
         env:
-          CRATES: ${{ needs.plan.outputs.crates }} # (the crates the change reaches, `-p` each: `plan`)
+          CRATES: ${{ needs.plan.outputs.crates }} # (every crate, `-p` each: `plan`)
           PONDRA_SIM_SEEDS: 8 # (the sim's scenarios over 8 seeds, a few seconds: 200 a night, sim.yml)
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/crate-cache/save
